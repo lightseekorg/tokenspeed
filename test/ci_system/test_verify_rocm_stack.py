@@ -104,3 +104,46 @@ def test_torch_requires_an_exact_local_version_and_device_package(tmp_path):
     assert result.returncode == 1
     assert "torch: expected 2.14.0+rocm10.3.0a20261108" in result.stderr
     assert "amd-torch-device-gfx1250" in result.stderr
+
+
+ROCM_MOONCAKE = "0.3.13.post20261119+rocm7.2"
+
+
+@pytest.mark.parametrize(
+    "installed",
+    # The pinned build; another ROCm build; PyPI's CUDA wheel of the same
+    # and of a newer post-release; nothing installed.
+    [
+        ROCM_MOONCAKE,
+        "0.3.13.post20261119+rocm7.1",
+        "0.3.13.post20261119",
+        "0.3.13.post20261201",
+        None,
+    ],
+)
+def test_mooncake_requires_the_pinned_rocm_build(tmp_path, installed):
+    if installed is not None:
+        write_distribution(tmp_path, "tokenspeed-mooncake", installed)
+
+    result = run_checker(tmp_path, "mooncake", ROCM_MOONCAKE)
+
+    assert (result.returncode == 0) == (installed == ROCM_MOONCAKE), result.stderr
+    if result.returncode:
+        expected = (
+            f"tokenspeed-mooncake: expected {ROCM_MOONCAKE}, "
+            f"found {installed or 'missing'}"
+        )
+        assert expected in result.stderr
+
+
+def test_mooncake_rejects_a_public_version_pin(tmp_path):
+    # A pin without the local tag would accept PyPI's CUDA wheel.
+    write_distribution(tmp_path, "tokenspeed-mooncake", "0.3.13.post20261119")
+
+    result = run_checker(tmp_path, "mooncake", "0.3.13.post20261119")
+
+    assert result.returncode == 1
+    assert (
+        "tokenspeed-mooncake: pin 0.3.13.post20261119 must include the local "
+        "build tag" in result.stderr
+    )

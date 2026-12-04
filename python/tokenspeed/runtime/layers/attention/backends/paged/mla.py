@@ -41,7 +41,6 @@ from tokenspeed_kernel.ops.metadata import broadcast_block_lengths
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedMLABackend,
@@ -65,7 +64,6 @@ from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     MLA_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -1140,7 +1138,3 @@ class MLAAttnBackend(MLAMetadataBackend):
         if isinstance(result, tuple):
             return result[0]
         return result
-
-
-for _backend_name in ("mla", "gluon"):
-    register_backend(_backend_name, {AttentionArch.MLA}, MLAAttnBackend)

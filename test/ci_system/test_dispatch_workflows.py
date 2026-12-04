@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import os
 import re
@@ -435,9 +436,8 @@ def test_k8s_dispatch_lists_every_supported_ci_yaml():
 
 
 def test_kernel_ut_tasks_cover_every_test_once_per_runner():
-    # NVIDIA runners split the kernel suite across part-i, part-ii and the
-    # post-submit task; AMD splits it across the base task and the two
-    # part-amd tasks.
+    # Include the remainder partitions and post-submit so future files cannot
+    # silently fall out of coverage or run twice on the same runner.
     root = REPO_ROOT / "tokenspeed-kernel/test"
     files = {
         path
@@ -450,9 +450,13 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         for suffix in (
             "-part-i",
             "-part-ii",
+            "-part-iii",
+            "-part-iv",
+            "-part-v",
             "-post-submit",
             "",
             "-part-amd-gfx950",
+            "-part-amd-monokernel",
             "-part-amd-ops",
         )
     ]
@@ -463,7 +467,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         "b200-1gpu",
         "gb200-1gpu",
         "b300-1gpu",
-        "amd-mi355-1gpu",
+        "amd-mi35x-1gpu-test",
     }
     for label in labels:
         executions = Counter()
@@ -474,18 +478,29 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
                 tokens = shlex.split(command)
                 arguments = tokens[tokens.index("pytest") + 1 :]
                 targets = [
-                    REPO_ROOT / arg for arg in arguments if not arg.startswith("-")
+                    path
+                    for arg in arguments
+                    if not arg.startswith("-")
+                    for path in REPO_ROOT.glob(arg.rstrip("/"))
                 ]
                 ignores = [
                     REPO_ROOT / arg.removeprefix("--ignore=")
                     for arg in arguments
                     if arg.startswith("--ignore=")
                 ]
+                patterns = [
+                    arg.removeprefix("--ignore-glob=")
+                    for arg in arguments
+                    if arg.startswith("--ignore-glob=")
+                ]
                 executions.update(
                     path
                     for path in files
                     if any(path.is_relative_to(target) for target in targets)
                     and not any(path.is_relative_to(ignore) for ignore in ignores)
+                    and not any(
+                        fnmatch.fnmatch(str(path), pattern) for pattern in patterns
+                    )
                 )
 
         assert executions == Counter({path: 1 for path in files}), label
@@ -514,7 +529,7 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         "h100-1gpu",
         "b200-1gpu",
         "gb200-1gpu",
-        "amd-mi355-1gpu",
+        "amd-mi35x-1gpu-test",
     }
     for label, parts in partitions.items():
         size = parts[0][1]
@@ -604,7 +619,7 @@ def test_kernel_benchmark_task_uses_shared_ci_contract():
     assert task["type"] == "perf"
     assert task["workflow_stage"] == "kernel-benchmark"
     assert task["triggers"] == ["per-commit", "manual"]
-    assert task["runner"]["labels"] == ["amd-mi355-1gpu"]
+    assert task["runner"]["labels"] == ["amd-mi350-1gpu-bench"]
     assert task["env"]["TOKENSPEED_KERNEL_BENCHMARK_PROFILER"] == "none"
     assert ".ci-artifacts/published" in task["perf"]["command"]
     for variable in ("BASE_REF", "CANDIDATE_REF", "PR_NUMBER", "MERGE_SHA"):

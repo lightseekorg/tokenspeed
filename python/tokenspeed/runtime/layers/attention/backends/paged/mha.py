@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.quantization import quantize_mxfp8
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.breakable_cuda_graph import slice_to_real_tokens
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -59,7 +58,7 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     GLUON_MHA_DECODE_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -69,13 +68,9 @@ if TYPE_CHECKING:
     )
 
 
-_KERNEL_SOLUTION_BY_BACKEND = {
-    "mha": None,
-    "fa3": "fa3",
-    "fa4": "fa4",
-    "triton": "triton",
-    "flashinfer": "flashinfer",
-}
+from tokenspeed.runtime.layers.attention.registration import (
+    MHA_KERNEL_SOLUTIONS as _KERNEL_SOLUTION_BY_BACKEND,
+)
 
 
 def _fp8_scale_kwargs(layer: PagedAttention) -> dict:
@@ -120,6 +115,7 @@ class MHAExtendMetadata:
     # Mixed target queries are cache-backed even when the leading prefills
     # have no prefix; the fresh-prefill path must not discard decode history.
     is_mixed: bool
+    num_extends: int
     max_extend_prefix_len: int = 0
 
 
@@ -147,6 +143,11 @@ class MHAAttnBackend(PagedAttentionBackend):
     # only the Triton decode leaf, so a backend pinned to another solution
     # cannot serve one and says so before a layer declares a sink.
     supports_layer_window_sink: bool = False
+    # ``batch_invariant`` below reaches every decode call site. Set from the
+    # resolved kernel solution in __init__: only the Triton decode leaf declares
+    # ``batch_invariant``, so a backend pinned to another solution would fail
+    # kernel selection at its first decode. A subclass declaring False stays so.
+    supports_draft_forward_batch_invariance: bool = True
 
     @classmethod
     def resolve_kernel_page_size(
@@ -169,12 +170,22 @@ class MHAAttnBackend(PagedAttentionBackend):
 
     def __init__(self, config: AttnConfig, spec: MHAConfig, *, kernel_page_size: int):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
+        # --enable-draft-forward-batch-invariant: the draft's decode takes a leaf whose rows
+        # do not move with the batch, and selection fails at startup when none
+        # serves the call. The target's backend keeps the adaptive leaf.
+        self.batch_invariant = (
+            bool(config.is_draft)
+            and global_server_args_dict["enable_draft_forward_batch_invariant"]
+        )
         # Map the selected backend to the corresponding kernel solution string.
         backend_name = spec.backend_name or "mha"
         self.kernel_solution = _KERNEL_SOLUTION_BY_BACKEND[backend_name]
         # ``None`` leaves selection free, so the sink-capable leaf is reachable;
         # a pinned solution must be the one that declares the trait.
         self.supports_layer_window_sink = self.kernel_solution in (None, "triton")
+        solution_serves_invariant_decode = self.kernel_solution in (None, "triton")
+        if not solution_serves_invariant_decode:
+            self.supports_draft_forward_batch_invariance = False
 
         self.skip_softmax_threshold = spec.skip_softmax_threshold
 
@@ -368,6 +379,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             max_extend_seq_len=max(query_lens_cpu),
             max_seqlen_k=max_seqlen_k,
             is_mixed=is_mixed,
+            num_extends=num_extends,
             # Only prefills have a host prefix mirror. Mixed batches always
             # use cached attention, without reading decode lengths back to CPU.
             max_extend_prefix_len=int(
@@ -605,6 +617,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             # and length (refresh_decode_metadata): one key read per block.
             uniform_row_groups=self.block_decode_expansion,
             solution=self.kernel_solution,
+            batch_invariant=self.batch_invariant,
             **scale_kwargs,
         )
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
@@ -669,6 +682,7 @@ class MHAAttnBackend(PagedAttentionBackend):
                 softmax_scale=layer.scaling,
                 solution="triton",
                 block_draft=False,
+                batch_invariant=self.batch_invariant,
             )
         else:
             prefix_out, prefix_lse = self._lane_prefix_decode(
@@ -727,6 +741,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             softmax_scale=layer.scaling,
             solution="triton",
             block_draft=False,
+            batch_invariant=self.batch_invariant,
         )
         out = out.view(num_reqs, heads, rows, -1).transpose(1, 2)
         lse = lse.view(num_reqs, heads, rows).transpose(1, 2)
@@ -759,6 +774,12 @@ class MHAAttnBackend(PagedAttentionBackend):
         )
         extend_mode = plan.get("extend_mode", "prewrite")
         if (
+            metadata.is_mixed
+            and plan.get("mixed_decode", False)
+            and self.spec_num_tokens == 1
+        ):
+            return self._forward_mixed(q, layer, token_to_kv_pool, metadata, sinks)
+        if (
             not metadata.is_mixed
             and metadata.max_extend_prefix_len == 0
             and extend_mode == "postwrite"
@@ -771,6 +792,56 @@ class MHAAttnBackend(PagedAttentionBackend):
                 self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
             return self._forward_prefill(q, k, v, layer, metadata, sinks)
         return self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+
+    def _forward_mixed(
+        self,
+        q: torch.Tensor,
+        layer: PagedAttention,
+        token_to_kv_pool,
+        metadata: MHAExtendMetadata,
+        sinks: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Prefill attention for the leading extends, decode attention for the
+        trailing single-token rows."""
+        n = metadata.num_extends
+        (q,) = _slice_extend_inputs(metadata, q)
+        prefill_tokens = metadata.cu_extend_seq_lens_cpu[n]
+        prefill_metadata = replace(
+            metadata,
+            page_table=metadata.page_table[:n],
+            seq_lens=metadata.seq_lens[:n],
+            extend_seq_lens=metadata.extend_seq_lens[:n],
+            cu_extend_seq_lens=metadata.cu_extend_seq_lens[: n + 1],
+            cu_seqlens_kv=metadata.cu_seqlens_kv[: n + 1],
+            extend_prefix_lens=metadata.extend_prefix_lens[:n],
+            extend_seq_lens_cpu=metadata.extend_seq_lens_cpu[:n],
+            cu_extend_seq_lens_cpu=metadata.cu_extend_seq_lens_cpu[: n + 1],
+            max_extend_seq_len=max(metadata.extend_seq_lens_cpu[:n]),
+            is_mixed=False,
+        )
+        prefill_output = self._forward_extend(
+            q[:prefill_tokens], layer, token_to_kv_pool, prefill_metadata, sinks
+        )
+        k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
+        decode_output = mha_decode_with_kvcache(
+            q=q[prefill_tokens:],
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=metadata.page_table[n:],
+            cache_seqlens=metadata.seq_lens[n:],
+            window_left=layer.sliding_window_size,
+            logit_cap=layer.logit_cap,
+            sinks=sinks,
+            max_seqlen_k=self.max_context_len,
+            max_seqlen_q=1,
+            block_draft=False,
+            solution=self.kernel_solution,
+            batch_invariant=self.batch_invariant,
+        )
+        decode_output = decode_output.reshape(
+            -1, layer.tp_q_head_num * layer.v_head_dim
+        )
+        return torch.cat((prefill_output, decode_output), dim=0)
 
     def _forward_prefill(
         self,
@@ -878,7 +949,3 @@ class MHAAttnBackend(PagedAttentionBackend):
             layer.v_head_dim,
         )
         return k_cache, v_cache
-
-
-for _backend_name in _KERNEL_SOLUTION_BY_BACKEND:
-    register_backend(_backend_name, {AttentionArch.MHA}, MHAAttnBackend)

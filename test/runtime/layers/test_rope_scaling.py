@@ -319,6 +319,15 @@ def test_deepseek_yarn_cache_position_limit(fresh_rope_cache, monkeypatch):
         assert (bounded is full) == (limit >= full.cos_sin_cache.shape[0])
         assert bounded is _get_rope(scaling, cache_position_limit=limit)
         assert torch.equal(bounded.cos_sin_cache, full.cos_sin_cache[:limit])
+    extent = 26 + 32
+    extended = _get_rope(scaling, cache_position_count=extent)
+    assert extended.position_capacity == extent
+    assert torch.equal(extended.cos_sin_cache[:26], full.cos_sin_cache)
+    assert extended is _get_rope(scaling, cache_position_count=extent)
+    assert full is _get_rope(scaling, cache_position_limit=extent)
+    assert _get_rope(scaling, cache_position_count=9) is _get_rope(
+        scaling, cache_position_limit=9
+    )
     for limit in (0, -1, True, 1.0, 1.5):
         with pytest.raises(
             ValueError, match="cache_position_limit must be a positive integer"

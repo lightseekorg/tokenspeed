@@ -22,30 +22,18 @@
 
 import pytest
 import torch
-from test_gdn_wy_cute_dsl import make_case, reference
+from test_gdn_wy_cute_dsl import make_case, recurrence, reference
 from tokenspeed_kernel.ops.attention.gdn import GdnPendingReplay, gdn_decode_mtp
 from utils import assert_no_cute_compile, move_pages_past_int32
 
 
 def accepted_state(case, counts):
-    k = case["k"].double()
-    if case["use_qk_l2norm"]:
-        k = k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-    k = k.repeat_interleave(case["v"].shape[2] // k.shape[2], 2)
-    decay = (
-        -case["A_log"].double().exp()
-        * torch.nn.functional.softplus(case["a"].double() + case["dt_bias"].double())
-    ).exp()
-    beta = case["b"].double().sigmoid()
-    h = case["initial_state"][case["initial_state_indices"].long()].double()
-    for t in range(4):
-        decayed = h * decay[:, t, :, None, None]
-        update = (
-            case["v"][:, t].double() - (decayed * k[:, t, :, None, :]).sum(-1)
-        ) * beta[:, t, :, None]
-        changed = decayed + update[..., None] * k[:, t, :, None, :]
-        h = torch.where((counts > t)[:, None, None, None], changed, h)
-    return h
+    """FP64 state of each chain request after its first ``counts`` tokens."""
+    _, states = recurrence(case)
+    initial = case["initial_state"][case["initial_state_indices"].long()].double()
+    steps = counts.long().to(states.device)
+    accepted = states[torch.arange(states.shape[0]), (steps - 1).clamp_min(0)]
+    return torch.where((steps > 0)[:, None, None, None], accepted, initial)
 
 
 @pytest.mark.parametrize(

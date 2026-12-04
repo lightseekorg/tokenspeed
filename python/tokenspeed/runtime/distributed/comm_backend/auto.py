@@ -740,6 +740,41 @@ class AutoBackend(CommBackend):
             )
         return None
 
+    def supports_gather_owned_topk(
+        self, rows: int, topk: int, group: Group, rider_bytes: int
+    ) -> bool:
+        # The selection is the gathered one's, bit for bit.
+        return self._iris_reaches(group) and self._iris.supports_gather_owned_topk(
+            rows, topk, group, rider_bytes
+        )
+
+    def gather_owned_topk(
+        self,
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        group: Group,
+        *,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+        rider: torch.Tensor | None = None,
+        gathered_rider: torch.Tensor | None = None,
+    ) -> None:
+        self._iris.gather_owned_topk(
+            scores,
+            positions,
+            local_page_table,
+            query_requests,
+            group,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+            rider=rider,
+            gathered_rider=gathered_rider,
+        )
+
     def prepare_small_exchange(
         self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
     ) -> bool:
@@ -869,9 +904,10 @@ class AutoBackend(CommBackend):
             not current_platform().is_nvidia
             or dtype != torch.bfloat16
             or world_size not in (2, 4, 8)
+            or channels <= 0
             or channels % (2 * world_size)
             or max_rows < 1
-            or 3 * max_rows * channels // 2 > 2**31 - 1
+            or 3 * (max_rows * channels // 2) + 2 * world_size > 2**31 - 1
             or self._group_spans_nodes(group)
         ):
             return False

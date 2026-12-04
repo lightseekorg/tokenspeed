@@ -36,9 +36,11 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (  # noqa: E402
 )
 
 _K = 8192
-# The configured weight shape ([N, 8192]) and the first row it takes.
-_SHAPES = (4608,)
-_FIRST = {4608: 17}
+# The configured weight shapes ([N, K]): Muse Spark's TP4 QKV slice, and
+# Qwen3.8-Flash-Next's GDN/attention output projection and QSA indexer.
+_SHAPES = ((4608, _K), (2560, 6144), (640, 2560))
+# The first row each takes.
+_FIRST = {shape: 17 for shape in _SHAPES}
 _NAME = "gluon_mm_fp8_skinny_gfx950"
 
 
@@ -86,9 +88,9 @@ def test_row_code_is_the_ieee_division_definition():
     )
 
 
-@pytest.mark.parametrize("n", _SHAPES)
+@pytest.mark.parametrize("n,k", _SHAPES)
 @pytest.mark.parametrize("m", ["first", 48, 64, 65, 96, 128])
-def test_matches_the_fp64_product_of_its_operands(n, m):
+def test_matches_the_fp64_product_of_its_operands(n, k, m):
     """Against FP64 ``(A * a_s) @ (B * b_s).T`` of the same codes, the errors
     are the MFMA's accumulation and the one BF16 rounding of the output.
     BF16 keeps 8 significant bits, so rounding to nearest is within half a
@@ -96,12 +98,12 @@ def test_matches_the_fp64_product_of_its_operands(n, m):
     exact per product: its partial sums measured within 2^-15.7 of the
     partial's largest magnitude, which near-zero outputs see as absolute
     error, so atol is 2^-12 of the largest output (16x that)."""
-    m = _FIRST[n] if m == "first" else m
+    m = _FIRST[(n, k)] if m == "first" else m
     torch.manual_seed(n + m)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(m, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(m, k, device="cuda").bfloat16())
     out = _skinny(codes, scales, weight, weight_scales)
     reference = (codes.double() * scales.double().view(-1, 1)) @ (
         weight.double() * weight_scales.double().view(-1, 1)
@@ -110,18 +112,16 @@ def test_matches_the_fp64_product_of_its_operands(n, m):
     torch.testing.assert_close(out.double(), reference, atol=atol, rtol=2**-8)
 
 
-@pytest.mark.parametrize("n", _SHAPES)
+@pytest.mark.parametrize("n,k", _SHAPES)
 @pytest.mark.parametrize("m", ["first", 64, 65, 128])
-def test_small_integer_codes_are_bit_exact(n, m):
+def test_small_integer_codes_are_bit_exact(n, k, m):
     """Codes in -2..2 with unit scales make every product and partial sum an
     exact small integer, so the output is the FP64 product rounded once to
     BF16: the tiling, the split order and the scaling are exact."""
-    m = _FIRST[n] if m == "first" else m
+    m = _FIRST[(n, k)] if m == "first" else m
     torch.manual_seed(n * m)
-    codes = torch.randint(-2, 3, (m, _K), device="cuda").float().to(torch.float8_e4m3fn)
-    weight = (
-        torch.randint(-2, 3, (n, _K), device="cuda").float().to(torch.float8_e4m3fn)
-    )
+    codes = torch.randint(-2, 3, (m, k), device="cuda").float().to(torch.float8_e4m3fn)
+    weight = torch.randint(-2, 3, (n, k), device="cuda").float().to(torch.float8_e4m3fn)
     ones_m = torch.ones(m, device="cuda")
     ones_n = torch.ones(n, device="cuda")
     out = _skinny(codes, ones_m, weight, ones_n)
@@ -129,40 +129,42 @@ def test_small_integer_codes_are_bit_exact(n, m):
     assert torch.equal(_bits(out), _bits(reference))
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_deterministic_and_row_batch_invariant(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_deterministic_and_row_batch_invariant(n, k):
     """Repeated launches give the same bits, and every row's bits are the same
     whatever rows share its launch, across both row tiles."""
     torch.manual_seed(n)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(128, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(128, k, device="cuda").bfloat16())
     full = _skinny(codes, scales, weight, weight_scales)
     assert torch.equal(
         _bits(full), _bits(_skinny(codes, scales, weight, weight_scales))
     )
-    for m in (_FIRST[n], 40, 64, 65, 100):
+    for m in (_FIRST[(n, k)], 40, 64, 65, 100):
         part = _skinny(
             codes[:m].contiguous(), scales[:m].contiguous(), weight, weight_scales
         )
         assert torch.equal(_bits(part), _bits(full[:m])), m
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_row_counts_compile_nothing_new(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_row_counts_compile_nothing_new(n, k):
     """M is a runtime argument: one binary per row tile serves the window."""
     weight, weight_scales = prepare_fp8_channel_weight(
-        torch.randn(n, _K, device="cuda").bfloat16()
+        torch.randn(n, k, device="cuda").bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(128, _K, device="cuda").bfloat16())
-    for m in (_FIRST[n], 65):
+    codes, scales = _rows_fp8(torch.randn(128, k, device="cuda").bfloat16())
+    for m in (_FIRST[(n, k)], 65):
         _skinny(codes[:m].contiguous(), scales[:m].contiguous(), weight, weight_scales)
     with assert_no_triton_compile(
         gluon_mm_fp8_skinny_gfx950, gluon_mm_fp8_skinny_reduce_gfx950
     ):
         for m in [
-            m for m in (18, 31, 32, 34, 47, 63, 64, 66, 97, 127, 128) if m > _FIRST[n]
+            m
+            for m in (18, 31, 32, 34, 47, 63, 64, 66, 97, 127, 128)
+            if m > _FIRST[(n, k)]
         ]:
             _skinny(
                 codes[:m].contiguous(), scales[:m].contiguous(), weight, weight_scales
@@ -188,17 +190,17 @@ def test_refuses_problems_without_a_config():
         )
 
 
-@pytest.mark.parametrize("n", _SHAPES)
+@pytest.mark.parametrize("n,k", _SHAPES)
 @pytest.mark.parametrize("m", [33, 63, 127])
-def test_writes_no_row_past_m(n, m):
+def test_writes_no_row_past_m(n, k, m):
     """Into a larger NaN-filled buffer, rows at and past M keep their bits: M
     fills neither its row tile (64 or 128) nor its 16-row reduce tile, and
     63 and 127 are one below a tile. Rows below M match the plain launch."""
     torch.manual_seed(m)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(m, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(m, k, device="cuda").bfloat16())
     buffer = torch.full((m + 16, n), float("nan"), dtype=torch.bfloat16, device="cuda")
     before = buffer[m:].clone()
     out = _skinny(codes, scales, weight, weight_scales)
@@ -216,21 +218,21 @@ def test_writes_no_row_past_m(n, m):
     assert torch.equal(_bits(buffer[m:]), _bits(before))
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_startup_warmup_compiles_every_row_tile(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_startup_warmup_compiles_every_row_tile(n, k):
     """One call at the shape's first row under warm-up compiles both row tiles
     and the reduce, so no row count of the window compiles while serving."""
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
 
     weight, weight_scales = prepare_fp8_channel_weight(
-        torch.randn(n, _K, device="cuda").bfloat16()
+        torch.randn(n, k, device="cuda").bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(128, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(128, k, device="cuda").bfloat16())
     for kernel in (gluon_mm_fp8_skinny_gfx950, gluon_mm_fp8_skinny_reduce_gfx950):
         kernel.device_caches.clear()
     skinny._warmed.clear()
-    first = _FIRST[n]
+    first = _FIRST[(n, k)]
     with kernel_warmup(enabled=True):
         _skinny(
             codes[:first].contiguous(),
@@ -247,8 +249,8 @@ def test_startup_warmup_compiles_every_row_tile(n):
             )
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_selected_inside_its_window_and_declined_outside(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_selected_inside_its_window_and_declined_outside(n, k):
     """An FP8 call with row and channel scales selects this kernel at the
     configured shape and 17-128 rows; outside that window, for another shape,
     for a per-tensor activation scale, or for an offset or strided operand it
@@ -258,9 +260,9 @@ def test_selected_inside_its_window_and_declined_outside(n):
 
     torch.manual_seed(n)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(130, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(130, k, device="cuda").bfloat16())
 
     def name(m, features, a=None, a_s=None, w=weight, ws=weight_scales):
         return mm_kernel_name(
@@ -292,13 +294,13 @@ def test_selected_inside_its_window_and_declined_outside(n):
         assert name(m, None) == "triton_mm_fp8_scaled"
         assert name(m, streaming) is None
     other, other_scales = prepare_fp8_channel_weight(
-        torch.randn(2304, _K, device="cuda").bfloat16()
+        torch.randn(2304, k, device="cuda").bfloat16()
     )
     assert name(48, None, w=other, ws=other_scales) == "triton_mm_fp8_scaled"
     # A_scales 4 bytes off 16-byte alignment, a row-strided A, and a
     # row-strided weight copy (every other row of a wider one).
-    wide = torch.zeros(n, 2 * _K, dtype=weight.dtype, device="cuda")
-    wide[:, :_K] = weight
+    wide = torch.zeros(n, 2 * k, dtype=weight.dtype, device="cuda")
+    wide[:, :k] = weight
     # An [M, 1] column view of [M, 2] scales: per row, but not contiguous.
     paired = torch.zeros(130, 2, device="cuda")
     paired[:, :1] = scales.reshape(-1, 1)
@@ -306,7 +308,7 @@ def test_selected_inside_its_window_and_declined_outside(n):
     for odd in (
         {"a_s": scales[1:49]},
         {"a": codes[:96:2]},
-        {"w": wide[:, :_K]},
+        {"w": wide[:, :k]},
         {"a_s": column},
     ):
         assert name(48, None, **odd) == "triton_mm_fp8_scaled"
@@ -339,7 +341,7 @@ def test_selected_inside_its_window_and_declined_outside(n):
     # An online-quantized call (BF16 rows, no activation scales): mm quantizes
     # the rows per token first, so the kernel serves it, as it serves those
     # quantized rows passed in.
-    rows_bf16 = torch.randn(64, _K, device="cuda").bfloat16()
+    rows_bf16 = torch.randn(64, k, device="cuda").bfloat16()
     online = dict(
         A_scales=None, B_scales=weight_scales, out_dtype=torch.bfloat16, quant="fp8"
     )
@@ -357,8 +359,8 @@ def test_selected_inside_its_window_and_declined_outside(n):
     assert torch.equal(_bits(by_online), _bits(by_codes))
     # A BF16 call (quant None) never selects this FP8 kernel.
     plain = mm_kernel_name(
-        torch.randn(48, _K, device="cuda").bfloat16(),
-        torch.randn(n, _K, device="cuda").bfloat16(),
+        torch.randn(48, k, device="cuda").bfloat16(),
+        torch.randn(n, k, device="cuda").bfloat16(),
         A_scales=None,
         B_scales=None,
         out_dtype=torch.bfloat16,
@@ -368,8 +370,8 @@ def test_selected_inside_its_window_and_declined_outside(n):
     assert plain != _NAME
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_binaries_do_not_depend_on_where_the_tensors_live(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_binaries_do_not_depend_on_where_the_tensors_live(n, k):
     """Triton keys a binary on a tensor's 16-byte alignment and, on AMD, on
     whether its storage fits in 2 GB. The kernels specialize no pointer, so
     the binaries warmed from small fresh tensors serve a weight copy, codes,
@@ -380,9 +382,9 @@ def test_binaries_do_not_depend_on_where_the_tensors_live(n):
 
     torch.manual_seed(n)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(128, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(128, k, device="cuda").bfloat16())
     for kernel in (gluon_mm_fp8_skinny_gfx950, gluon_mm_fp8_skinny_reduce_gfx950):
         kernel.device_caches.clear()
     skinny._warmed.clear()
@@ -406,7 +408,7 @@ def test_binaries_do_not_depend_on_where_the_tensors_live(n):
     with assert_no_triton_compile(
         gluon_mm_fp8_skinny_gfx950, gluon_mm_fp8_skinny_reduce_gfx950
     ):
-        for m in (_FIRST[n], 64, 65, 128):
+        for m in (_FIRST[(n, k)], 64, 65, 128):
             far_codes, far_scales = far_end(codes[:m]), far_end(scales[:m])
             out = far_end(torch.empty(m, n, dtype=torch.bfloat16, device="cuda"))
             mm(
@@ -426,15 +428,15 @@ def test_binaries_do_not_depend_on_where_the_tensors_live(n):
             del far_codes, far_scales, out
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_runs_the_unscaled_fp8_mfma(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_runs_the_unscaled_fp8_mfma(n, k):
     """Every compiled binary multiplies with the unscaled FP8 MFMA, not the
     scaled one with unit scales."""
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
 
     gluon_mm_fp8_skinny_gfx950.device_caches.clear()
     skinny._warmed.clear()
-    skinny.warm_gluon_mm_fp8_skinny_gfx950(n, _K, torch.device("cuda"))
+    skinny.warm_gluon_mm_fp8_skinny_gfx950(n, k, torch.device("cuda"))
     # The compiled binaries of the warm hook's compile-ahead calls; their
     # AMDGCN is what runs.
     binaries = compiled_kernels(gluon_mm_fp8_skinny_gfx950)
@@ -445,22 +447,22 @@ def test_runs_the_unscaled_fp8_mfma(n):
         assert "v_mfma_scale" not in isa
 
 
-@pytest.mark.parametrize("n", _SHAPES)
-def test_graph_replay_matches_eager(n):
+@pytest.mark.parametrize("n,k", _SHAPES)
+def test_graph_replay_matches_eager(n, k):
     """Captured in a HIP graph, one row count inside each row tile replays the
     eager bits, with new inputs copied into the captured buffers."""
     torch.manual_seed(n)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
     for m in (48, 100):
-        codes, scales = _rows_fp8(torch.randn(m, _K, device="cuda").bfloat16())
+        codes, scales = _rows_fp8(torch.randn(m, k, device="cuda").bfloat16())
         _skinny(codes, scales, weight, weight_scales)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = _skinny(codes, scales, weight, weight_scales)
-        new_codes, new_scales = _rows_fp8(torch.randn(m, _K, device="cuda").bfloat16())
+        new_codes, new_scales = _rows_fp8(torch.randn(m, k, device="cuda").bfloat16())
         codes.copy_(new_codes)
         scales.copy_(new_scales)
         graph.replay()
@@ -481,18 +483,18 @@ def _fp64_error_bound(codes, scales, weight, weight_scales):
     return exact, ulp / 2 + a.shape[1] * 2.0**-24 * magnitude
 
 
-@pytest.mark.parametrize("n", _SHAPES)
+@pytest.mark.parametrize("n,k", _SHAPES)
 @pytest.mark.parametrize("m", [17, 33, 64, 65, 128])
-def test_same_rounding_class_as_the_scaled_fp8_gemm(n, m):
+def test_same_rounding_class_as_the_scaled_fp8_gemm(n, k, m):
     """Against the FP64 product, the skinny kernel and triton_mm_fp8_scaled
     each stay within one BF16 rounding of the output plus FP32 summation
     error, so callers that switch kernels at these shapes keep their
     precision."""
     torch.manual_seed(1000 * m + n)
     weight, weight_scales = prepare_fp8_channel_weight(
-        (torch.randn(n, _K, device="cuda") * 0.02).bfloat16()
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
     )
-    codes, scales = _rows_fp8(torch.randn(m, _K, device="cuda").bfloat16())
+    codes, scales = _rows_fp8(torch.randn(m, k, device="cuda").bfloat16())
     exact, bound = _fp64_error_bound(codes, scales, weight, weight_scales)
     for override in (_NAME, "triton_mm_fp8_scaled"):
         out = mm(

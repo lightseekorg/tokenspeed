@@ -1,6 +1,10 @@
 # RFC 0004: Sharing cached prefixes between engines
 
-Status: Draft for discussion.
+Historical proposal. The original same-layout wire protocol and its independent
+Host and Device drivers have been retired. Current deployments use registered
+peer reads on both single-member and sharded replicas. The current wire,
+publication and DMA retirement rules are documented in
+[Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
 ## Summary
 
@@ -121,13 +125,17 @@ while it waits for the previous forward (`complete`), which for a long
 prefill chunk is hundreds of milliseconds; answering at the next round would
 make every lookup and pin wait that long. The scheduler is therefore shared
 with the servicer under a lock that the control thread holds through a
-round's scheduler work and releases while it waits on the device or on an
-idle frontend. A loop waiting on a transfer -- a prefill replica on its PD
-sends, a landing on its reads -- does neither and spins through
-empty rounds, so the control thread also hands the lock to a waiting servicer
-once per round. The servicer answers with reads only (`AnswerPeerLookup`,
-`PeerPagesMatch`, `PeerLeaseHeld`, `PlanCalls`): an answer costs a network
-round trip plus at most the rest of a round's scheduler work.
+round's scheduler work and releases while it waits on the device, on an idle
+frontend, on a paused round's sleep (when no device copies were just queued),
+or on an attention-DP collective (`gate`'s `all_reduce` on single-member
+replicas and `dp_round`'s `all_gather` on frozen rounds) or idle forward when
+no forward or device copy batch is still queued on the device. A loop waiting
+on a transfer -- a prefill replica on its PD sends, a landing on its reads --
+does none of those and spins through empty rounds, so the control thread also
+hands the lock to a waiting servicer once per round. The servicer answers with
+reads only (`AnswerPeerLookup`, `PeerPagesMatch`, `PeerLeaseHeld`,
+`PlanCalls`), dropping and retaking the lock per RPC: an answer costs a
+network round trip plus at most the rest of a round's scheduler work.
 
 **Changes at the head.** What a message changes -- a lookup's soft pin, a
 pin's block references, a release's demotion -- is not applied by the
@@ -136,7 +144,12 @@ results the round feeds back, it would interleave differently from the
 other members' and their access epochs, hence their eviction orders, would
 diverge. The servicer queues each change instead; the round's relay carries
 the queue to every member, and each applies it at the next head before any
-other event, in the order the answers were given (`advance_peer`).
+other event, in the order the answers were given (`advance_peer`). Mid-round
+points that follow an unlocked window before planning, flushing, or draining
+(`gate`, `finish_drain` when a reload or `kv_cache` release drain is active,
+and warm-up cache clears) also drain and share queued holder changes across
+the replica (`sync_peer_holder_changes`) so hard pins are visible before a
+cache clear or next plan runs.
 
 The answers hold until then because nothing leaves a holder's cache outside
 a plan: eviction, dead-entry collection and compaction run only while one is
@@ -154,8 +167,10 @@ boundary its SWA window and State checkpoints can resume from, and lists the
 pages a reader's table would hold at each slot. A soft pin holds no block
 reference: the lookup's change refreshes the entries, as a hit does, so they
 leave last, and keeps the prompt up to the answered boundary. A soft pin
-expires after a short deadline (hundreds of milliseconds). Soft pins never
-cost the holder capacity it needs.
+expires after a bounded deadline (about 2 s at the default 50 ms answer timeout,
+scaled with `--peer-prefix-answer-timeout-ms` and capped at the 30 s hard-pin
+lifetime so a hard pin never shortens it and the servicer's record lifetime
+always outlives it). Soft pins never cost the holder capacity it needs.
 
 **Admission.** The reader admits the request against its own Device
 capacity, treating the peer span as tokens that will arrive rather than be
@@ -277,7 +292,10 @@ Device cache arena and its Host pool once at startup.
 Each reader rank runs at most four reads concurrently through the engine's
 thread-safe entry points. Workers share a queue and report each job only
 after its synchronous read returns; queued jobs retain their landing's pages
-too. Shutdown drains the queue and joins every worker before the transfer
+too. If a request is cancelled while a prefix is landing, stopping its P/D
+room does not retire the prefix read. The reader keeps the destination pages
+until the peer read finishes; a frozen versioned target stays pinned until its
+lease retires. A cancelled prefix is never published. Shutdown drains the queue and joins every worker before the transfer
 engine can unregister its memory.
 
 - Across nodes: RDMA, GPUDirect where the NIC and GPU allow it.
@@ -285,7 +303,11 @@ engine can unregister its memory.
   peer-to-peer path), selected by the transfer engine from the two endpoints.
 
 Control messages (lookup, pin, release) travel between the replicas'
-servicers over ZMQ, not through the data plane. A holder's name is its
+servicers over ZMQ, not through the data plane. A fast demux thread delivers
+replies and answers layout queries without waiting on the scheduler lock,
+while the servicer thread drains queued lookup, pin and release RPCs, releasing
+the scheduler lock after each RPC so a burst does not delay the control loop.
+A holder's name is its
 logical endpoint on its node's shared control port, which the
 router's hint carries; on first contact a reader fetches the holder's layout:
 its incarnation and identity, and per rank its transfer engine session and
@@ -357,18 +379,19 @@ gain falls below a minimum fetch size.
 
 ### Engine roles and scope
 
-The first version covers every role, with
-attention TP and KV parallelism; replicated cache groups only, no KV-page
-sharding; no pipeline stages and no query context parallelism. It needs the
-Host tier (`--enable-kvstore`): the Host is half of the capacity a holder
-serves, and its layout is the field list both sides read by. A prefill
-replica that reuses a peer's prefix then transfers to its decode peer through
-the ordinary PD path. A decode replica holds and never reads: it serves the
-history it decoded, prompts and replies, so the next turn's prefill replica
-reads a reply instead of computing it, and its own prompts come from its
-prefill peer (RFC 0005, which also gives the decode role a Host tier under
-write-back). Hybrid models (sliding window, State checkpoints) are in scope
-through the holder's matchers.
+The original protocol covers replicated cache groups with attention TP and KV
+parallelism. Peer sharing requires a single pipeline stage and a single query
+context rank. A prefill replica keeps Host L2 and transfers its prompt to the
+decode replica through the [ordinary PD path](0005-runtime-pd-roles.md).
+A decode replica serves its prompt and generated history to peers. With
+TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`
+and `--peer-prefix-landing-tier device`. Keep prefix caching enabled and
+omit the Host write-back policy. This holder registers only its Device
+arena, including draft cache fields when present. Once a prefix leaves
+Device memory, the holder cannot serve it from L2. Retraction snapshots, if
+configured, remain private. A TP8/KVP8 prefill reader can reuse the
+resident history through the sharded peer protocol. The holder's matchers
+also support hybrid models with sliding windows and state checkpoints.
 
 Out of scope: a storage tier, a central owner, sharing across namespaces, and
 moving PD itself onto the new read entry point.
@@ -387,9 +410,48 @@ layout, pin, release) and `--peer-prefix-min-fetch-tokens` the smallest read
 worth a landing. Lease lifetimes, the lease limit and the read quarantine are
 fixed (`cache/peer.py`). A process draws a random nonzero 32-bit incarnation
 at startup, which its attention-TP members share. The engine host starts one
-transfer engine per rank with the Device arena and the Host pool registered,
+transfer engine per rank with the Device arena and any Host L2 pool registered,
 and the replica's members exchange their geometries over the rank mesh before
 serving.
+
+### WeightStore maintenance on Ascend
+
+The initial memory-saver configuration is a single-member Ascend P/D replica
+using Device Peer with local cache tiers, target discard and an explicitly
+versioned WeightStore checkpoint. The model recipe must identify a transferable
+state ABI and the retained DFlash draft. All ranks in the memory domain must
+agree on the memory transition protocol and on remappable Peer participation.
+
+A KV release closes discovery, new reader attempts and new pins. Granted
+leases still process completion and release messages. Peers in the remappable
+namespace retain holder pins until the reader reports actual READ retirement.
+An unknown retirement or a drain timeout leaves the affected memory mapped.
+When a release is refused before any deregistration, the old layout can reopen
+while the old hard pins are retained. A failed handoff after deregistration
+keeps the affected peers closed until they register a new layout.
+
+Every rank in the memory domain must unregister Peer memory before any rank
+unmaps KV. After a flushed WeightStore load commits, each rank restores and
+synchronizes its arena before registering the active layout with a fresh
+Mooncake session. If the transport returns a retired address, the rank retries
+with a bounded number of attempts. Discovery continues on the original logical
+endpoint. A reader with a cached holder layout can get a miss on the first
+request after holder-only maintenance. An empty offer ends that lookup and
+triggers discovery for the next request, keeping the original lookup budget.
+The request can compute the prefix locally.
+
+Readers must obtain a grant under the current generation before submitting a
+READ. Mooncake can retain remote descriptors keyed by transport address. A
+reader that has submitted work to an address fences off a different holder
+generation at that address for the lifetime of its native engine. The request
+computes the prefix locally. A fresh holder address or a subsequent reader KV
+remap allows a new READ.
+
+Every rank installs its prepared layout before Peer admission reopens.
+Dispatch stays paused across partial and complete memory resume calls until
+the controller explicitly resumes the scheduler after both endpoints wake.
+If registration fails anywhere after remap, the group cleans up its staged
+registrations and fails closed through the memory-transition error path.
 
 ### Observability
 
@@ -533,7 +595,12 @@ namespace, prefix length and full source-page mapping against the lookup
 and its writable grant before issuing DMA. Eviction or a changed mapping
 falls back to local prefill without a second lookup. While the holder has
 unretired replay work, both ordinary and checkpoint PINs reject any mapping
-containing Device pages. Host-only mappings remain eligible.
+containing Device pages. Host-only mappings remain eligible. In coordinated
+mode, the control loop's idle/DP-round/`gate()` lock-release windows also wait
+until pending device `pages_to_copy` batches have retired behind a completed
+forward before handing `scheduler.lock()` to `ts-peer-servicer`; the
+pre-existing round-head `bump` and `complete()` lock windows remain unchanged
+and can still hand the scheduler over while an in-flight copy batch is pending.
 
 Coordinated replicas keep their existing namespace. Independent Host and Device
 replicas use `async-host-v2:` and `async-device-v3:` respectively. During a
@@ -576,3 +643,12 @@ from arrival to collection by the control loop. Device landings with complete
 timestamps also expose `grant_to_writable`, `writable_to_terminal`, and
 `terminal_to_scheduler` through the stage histogram. The writable-to-terminal
 interval includes the protocol work that follows the destination fence.
+
+### Paired draft checkpoints
+
+A recipe can opt a DFLASH sliding-window draft into the sharded Device protocol.
+Set the same explicit `--weight-version` on the reader and holder. The version
+identifies the immutable target and draft pair and must change when either
+checkpoint changes. Register the draft fields alongside the target fields.
+An unsharded sliding-window group retains the sink and the window at the
+landing boundary. Its per-rank K and V fields can still be head-partitioned.

@@ -124,6 +124,9 @@ class TestServerArgs:
         args.validate_tp_batch_invariant_weights(None, ())
         args.validate_tp_batch_invariant_weights("fp8", ("self_attn", "dense_mlp"))
         args.validate_tp_batch_invariant_weights("fp8", ("self_attn", "mlps"))
+        args.validate_tp_batch_invariant_weights("w8a16_fp8_block", ("self_attn",))
+        with pytest.raises(ValueError, match="unquantized o_proj"):
+            args.validate_tp_batch_invariant_weights("w8a16_fp8_block", ())
         with pytest.raises(ValueError, match="unquantized o_proj"):
             args.validate_tp_batch_invariant_weights("fp8", ("dense_mlp",))
         with pytest.raises(ValueError, match="unquantized dense down_proj"):

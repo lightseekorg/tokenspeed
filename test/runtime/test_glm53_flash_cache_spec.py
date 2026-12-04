@@ -48,6 +48,7 @@ def _recipe(
     pd_disaggregation_enabled: bool = False,
     index_k_format: str = "fp8_scaled",
     mamba_ssm_dtype: str = "float32",
+    kda_history_capacity: int | None = None,
 ) -> Glm53FlashRecipe:
     linear_tp_size = linear_tp_size or tp_size
     dsa = DSAConfig(
@@ -68,6 +69,7 @@ def _recipe(
         index_n_heads=32,
         index_k_format=index_k_format,
         index_kpool=4,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=64,
@@ -77,6 +79,7 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
+        kda_history_capacity=kda_history_capacity,
     )
     attn_config = AttnConfig(
         device="cpu",
@@ -384,35 +387,50 @@ def test_lcm_parent_budget_preserves_heterogeneous_group_demand(
     assert recipe.select_num_lcm_blocks(layout, max_lcm_blocks=budgeted) == expected
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])
-def test_glm_workspace_reserves_retained_verify_and_kpool_tail(width: int) -> None:
-    recipe = _recipe(tp_size=8, mla_cache_dtype=torch.float8_e4m3fn)
+@pytest.mark.parametrize(
+    ("width", "history_capacity", "capacity"),
+    [(1, None, 16), (4, None, 16), (20, 20, 20)],
+)
+def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
+    width: int, history_capacity: int | None, capacity: int
+) -> None:
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
     recipe.attn_config = replace(
         recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
     )
-    layers, groups, batch, heads, dim = 34, 3, 16, 8, 128
+    layers, batch, heads, dim = 34, 16, 8, 128
     conv_channels = 3 * heads * dim
-    # 24 resident requests plus the two reserved request slots each hold FP32
-    # U/K/decay records and one INT32 accepted count per layer.
-    slots = 26
+    # The 16 execution slots plus the null and graph-padding rows each hold
+    # FP32 U/K/decay records per layer, plus one INT32 accepted count every
+    # layer shares. The 8 resident requests past max_bs hold none; the
+    # request-keyed KPool tail still has a row for each of the 26.
+    slots = 18
+    assert recipe.pool_options().num_request_slots == 26
     expected = (
         layers * batch * width * conv_channels * 2
-        + layers * slots * (3 * heads * max(16, width) * dim * 4 + 4)
-        + layers * (14 * 8 + 4)
-        + groups * 4 * 8
-        + (2 * groups + 1) * batch * 4
-        + batch * 4 * 8
-        + layers * batch * width * 2 * 8
+        + slots * (layers * 3 * heads * capacity * dim * 4 + 4)
+        + layers * (12 * 8 + 4)
+        + batch * 8
     )
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])
-def test_glm_checkpoint_fields_are_independent_of_verify_width(width):
+@pytest.mark.parametrize(
+    ("width", "history_capacity"), [(1, None), (4, None), (20, 20)]
+)
+def test_glm_checkpoint_fields_are_independent_of_verify_width(width, history_capacity):
     """Retained decode history stays in the request-slot workspace."""
-    recipe = _recipe(tp_size=8, mla_cache_dtype=torch.float8_e4m3fn)
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
     schema = recipe.groups()
     recipe.attn_config = replace(recipe.attn_config, speculative_num_draft_tokens=width)
     assert recipe.groups() == schema

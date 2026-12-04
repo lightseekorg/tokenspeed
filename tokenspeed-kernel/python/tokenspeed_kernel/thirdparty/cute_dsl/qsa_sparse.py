@@ -103,7 +103,34 @@ def _select_head_tile(heads_per_kv: int, bf16_kv: bool, query_group: int) -> int
     return _head_tile_for_geometry(heads_per_kv * query_group, bf16_kv, query_group)
 
 
-def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, device):
+def _fp8_tail_geometry(
+    bf16_kv: bool,
+    heads_per_kv: int,
+    kv_heads: int,
+    kv_splits: int,
+    query_rows_per_cta: int,
+) -> bool:
+    """Whether a launch leaves its spare MMA warp free for the FP8 private tail."""
+    return (
+        not bf16_kv
+        and heads_per_kv == 12
+        and kv_heads == 2
+        and kv_splits == 1
+        and query_rows_per_cta == 1
+    )
+
+
+def _configuration(
+    rows: int,
+    q_heads: int,
+    kv_heads: int,
+    max_seqlen_q: int,
+    bf16_kv: bool,
+    sm_count: int,
+    device: int,
+    *,
+    prefill: bool,
+) -> tuple[int, int, int, int, int, int, bool, bool, bool]:
     heads_per_kv = q_heads // kv_heads
     query_group = _query_group_size(
         rows, kv_heads, heads_per_kv, max_seqlen_q, bf16_kv, sm_count
@@ -121,6 +148,15 @@ def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, dev
             else 0
         ),
     )
+    if prefill and not _fp8_tail_geometry(
+        bf16_kv, heads_per_kv, kv_heads, kv_splits, query_rows_per_cta
+    ):
+        raise ValueError(
+            f"QSA FP8 prefill tactic has no launch for {rows} rows of {q_heads} "
+            f"query and {kv_heads} {'BF16' if bf16_kv else 'FP8'} KV heads: it "
+            "needs FP8 K/V, 12 query heads per KV head over 2 KV heads, and one "
+            "query row and one KV split per CTA"
+        )
     return (
         head_tile,
         query_group,
@@ -130,6 +166,7 @@ def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, dev
         smem_slots,
         async_ready,
         heads_per_kv == 12 and kv_heads == 2 and query_group == 2 and rows > 128,
+        prefill,
     )
 
 
@@ -173,6 +210,7 @@ def warmup(query, key_cache, value_cache, *, max_rows, enable_pdl):
                     bf16_kv,
                     sm_count,
                     query.device.index,
+                    prefill=False,
                 )
                 configurations.setdefault(config, (rows, width))
     warmup_rows = max(rows for rows, _ in configurations.values())
@@ -194,6 +232,7 @@ def warmup(query, key_cache, value_cache, *, max_rows, enable_pdl):
             k_scale=None,
             v_scale=None,
             enable_pdl=enable_pdl,
+            prefill=False,
         )
     _WARMED.add(key)
 
@@ -214,6 +253,7 @@ def _compile_kernel(
     query_group: int,
     prefix_shared: torch.Tensor,
     distinct_bf16_smem_slots: int,
+    prefill: bool,
 ):
     bf16_kv = key_cache.dtype is torch.bfloat16
     kv_heads = key_cache.shape[1]
@@ -248,12 +288,8 @@ def _compile_kernel(
         )
     else:
         register_budget = None
-    prefetch_fp8_tail = (
-        not bf16_kv
-        and heads_per_kv == 12
-        and kv_heads == 2
-        and kv_splits == 1
-        and query_rows_per_cta == 1
+    prefetch_fp8_tail = not prefill and _fp8_tail_geometry(
+        bf16_kv, heads_per_kv, kv_heads, kv_splits, query_rows_per_cta
     )
     fmha = MixedInputFusedMultiHeadAttentionDecode(
         kv_splits,
@@ -304,6 +340,7 @@ def _compile_kernel(
         # private K/V, and the remaining shared-memory budget for copy lookahead.
         fp8_gather_depth=4 if prefetch_fp8_tail else 3,
         prefetch_fp8_tail=prefetch_fp8_tail,
+        fp8_tail_worker=prefill,
     )
 
     def dynamic_rows(tensor):
@@ -349,6 +386,7 @@ def kernel(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     enable_pdl: bool,
+    prefill: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run direct-slot QSA with exact prefix reuse within uniform requests.
@@ -359,6 +397,8 @@ def kernel(
     last 128-entry tile holding a positive id (at least one tile); the skipped
     tiles hold only masked entries, so the output matches the full loop. K/V
     offsets are 64-bit. The enable_pdl flag is retained by CUDA graph capture.
+    ``prefill`` selects the FP8 prefill tactic (QSA README) and raises
+    ValueError for a launch configuration without one.
     Returns BF16 output with the query's shape, written into ``out`` when
     given (contiguous, the query's shape and dtype).
     """
@@ -414,6 +454,7 @@ def kernel(
         bf16_kv,
         sm_count,
         query.device.index,
+        prefill=prefill,
     )
     (
         head_tile,
@@ -423,6 +464,7 @@ def kernel(
         bf16_smem_slots,
         distinct_bf16_smem_slots,
         bf16_async_ready,
+        _,
         _,
     ) = config
     query_head_tile = _query_head_tile(heads_per_kv, head_tile, bf16_kv)
@@ -480,6 +522,7 @@ def kernel(
             query_group,
             prefix_shared,
             distinct_bf16_smem_slots,
+            prefill,
         )
         _COMPILED_KERNELS[cache_key] = compiled
     compiled(

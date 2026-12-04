@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -42,7 +42,6 @@ from tokenspeed_kernel.ops.communication import (
 from tokenspeed_kernel.ops.communication.multimem import (
     multimem_all_reduce_staged,
     multimem_prealloc,
-    multimem_stage,
     multimem_view,
 )
 from tokenspeed_kernel.ops.gemm import mm
@@ -114,6 +113,17 @@ def _unified_tail_applicable(
     )
 
 
+def _kept(owner: str, name: str, initial: Any) -> Any:
+    """Return ``initial``, or the live ``owner`` class's value on re-execution.
+
+    A forward reload re-executes this module and patches the live classes in
+    place from the new class bodies; keeping their prepared values keeps K3's
+    startup workspaces.
+    """
+    live = globals().get(owner)
+    return initial if live is None else vars(live).get(name, initial)
+
+
 def project_attention_partial(
     activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
@@ -136,15 +146,22 @@ class K3AttnComm:
     Layers reuse this state and supply their own weights at each call.
     """
 
-    _prepared_hidden_size: ClassVar[int | None] = None
-    attn_ar_fusion_ok: ClassVar[bool] = False
-    dummy_norm: ClassVar[RMSNorm | None] = None
-    cute_ar: ClassVar[Callable | None] = None
+    # Prepared once per process; a forward reload keeps the live class's state.
+    _prepared_hidden_size: ClassVar[int | None] = _kept(
+        "K3AttnComm", "_prepared_hidden_size", None
+    )
+    attn_ar_fusion_ok: ClassVar[bool] = _kept("K3AttnComm", "attn_ar_fusion_ok", False)
+    dummy_norm: ClassVar[RMSNorm | None] = _kept("K3AttnComm", "dummy_norm", None)
+    cute_ar: ClassVar[Callable | None] = _kept("K3AttnComm", "cute_ar", None)
     # The multimem staging group and row capacity of an o-projection past
     # _MULTIMEM_AR_MIN_TOKENS rows (NVIDIA), or None.
-    staged_projection: ClassVar[tuple[str, int] | None] = None
+    staged_projection: ClassVar[tuple[str, int] | None] = _kept(
+        "K3AttnComm", "staged_projection", None
+    )
     # Target and draft execute sequentially and share each group's fixed buffers.
-    iris_states: ClassVar[dict[tuple[int, ...], K3IrisState]] = {}
+    iris_states: ClassVar[dict[tuple[int, ...], K3IrisState]] = _kept(
+        "K3AttnComm", "iris_states", {}
+    )
 
     def __init__(self, *, mapping, hidden_size: int) -> None:
         self.mapping = mapping
@@ -304,7 +321,12 @@ class K3AttnComm:
         *,
         producer_direct: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return the residual and optional delta consumed by the AttnRes mixer."""
+        """Return the residual and optional delta consumed by the AttnRes mixer.
+
+        A multimem-reduced delta stays in the staging buffer: add it into owned
+        storage before the MoE's shared partial (``acquire_shared_output``)
+        overwrites it.
+        """
         # The reduce lands in owned storage, which outlives the producer's input reuse.
         reduced = (
             self.iris_state.reduce_attention(partial)
@@ -314,16 +336,69 @@ class K3AttnComm:
             else None
         )
         if reduced is None and producer_direct and self.staged_projection is not None:
-            # The MoE tail restages the buffer; AttnRes keeps the sum past it.
-            reduced = multimem_all_reduce_staged(
-                partial, self.staged_projection[0]
-            ).clone()
+            reduced = multimem_all_reduce_staged(partial, self.staged_projection[0])
+            if prefix is None:
+                # This residual outlives the shared partial that lands in the buffer.
+                reduced = reduced.clone()
         if reduced is None:
             if producer_direct:
                 reduced = all_reduce((partial,), self.mapping.attn.tp_group)[0]
             else:
                 reduced = all_reduce(partial, self.mapping.attn.tp_group)
         return (reduced, None) if prefix is None else (prefix, reduced)
+
+    def reduce_and_mix(
+        self,
+        partial: torch.Tensor,
+        prefix: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce ``partial`` and finish its AttnRes mix in one collective.
+
+        Args:
+            partial: This rank's contiguous BF16 attention partial.
+            prefix: Residual prefix to add the reduced partial to, or None to
+                use the reduction itself as the residual.
+            block_residual: Block-major ``[blocks, rows, hidden]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization, and output-normalization
+                weights, in that order.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+
+        Returns:
+            ``(residual, hidden)``, or None where the separate reduce and mix
+            are faster.
+        """
+        if (
+            self.iris_state is None
+            or self.iris_state.attnres is None
+            or global_server_args_dict.get("force_deterministic_rsag", False)
+            or global_server_args_dict.get("batch_invariant_collectives", False)
+        ):
+            return None
+        state = self.iris_state.attnres
+        if not state.bank_preferred(
+            partial.shape[0], num_valid_blocks
+        ) or not state.bank_supported(
+            partial, prefix, block_residual, num_valid_blocks, weights
+        ):
+            return None
+        hidden, residual = state.bank(
+            partial,
+            prefix,
+            block_residual,
+            num_valid_blocks,
+            weights,
+            score_eps=eps,
+            output_eps=out_norm_eps,
+        )
+        return residual, hidden
 
     def mix_for_moe(
         self,
@@ -607,11 +682,22 @@ class K3MoeTailComm:
     layer supplies its own normalization and projection weights.
     """
 
-    _routed_workspace: ClassVar[AllReduceFusionWorkspace | None] = None
-    _latent_tail: ClassVar[KimiK3LatentTailOp | None] = None
-    _stage2_capacity: ClassVar[int | None] = None
-    _multimem_group_name: ClassVar[str | None] = None
-    _workspace_config: ClassVar[tuple[tuple[int, ...], int, int, float] | None] = None
+    # Prepared once per process; a forward reload keeps the live class's state.
+    _routed_workspace: ClassVar[AllReduceFusionWorkspace | None] = _kept(
+        "K3MoeTailComm", "_routed_workspace", None
+    )
+    _latent_tail: ClassVar[KimiK3LatentTailOp | None] = _kept(
+        "K3MoeTailComm", "_latent_tail", None
+    )
+    _stage2_capacity: ClassVar[int | None] = _kept(
+        "K3MoeTailComm", "_stage2_capacity", None
+    )
+    _multimem_group_name: ClassVar[str | None] = _kept(
+        "K3MoeTailComm", "_multimem_group_name", None
+    )
+    _workspace_config: ClassVar[tuple[tuple[int, ...], int, int, float] | None] = _kept(
+        "K3MoeTailComm", "_workspace_config", None
+    )
 
     def __init__(
         self,
@@ -793,6 +879,30 @@ class K3MoeTailComm:
             num_tokens, self.hidden_size
         )[:, start : start + width]
 
+    def acquire_shared_output(self, num_tokens: int) -> torch.Tensor | None:
+        """Return the staging view the shared experts write their partial into.
+
+        Args:
+            num_tokens: Rows of the current MoE forward on this rank.
+
+        Returns:
+            A BF16 ``[num_tokens, hidden_size]`` view of the Multimem staging
+            buffer, which ``up_proj_inject_ar`` later reduces in place. None at
+            or below ``_MULTIMEM_AR_MIN_TOKENS`` rows and for one-rank groups,
+            where the shared experts allocate their own output.
+        """
+        if self.mapping.moe.tp_ep_size == 1 or num_tokens <= _MULTIMEM_AR_MIN_TOKENS:
+            return None
+        capacity = self._stage2_capacity
+        if capacity is None:
+            raise RuntimeError("K3 MoE tail must be prepared before forward")
+        if num_tokens > capacity:
+            raise ValueError("K3 token count exceeds the prepared MoE workspace")
+        view = multimem_view(num_tokens, self.hidden_size, self._multimem_group_name)
+        if view is None:
+            raise RuntimeError("K3 Multimem staging was not prepared")
+        return view
+
     def up_proj_inject_ar(
         self,
         routed_latent: torch.Tensor,
@@ -803,7 +913,8 @@ class K3MoeTailComm:
 
         Args:
             routed_latent: Replicated normalized BF16 [M,L].
-            shared_partial: Unreduced rank-local BF16 [M,H] shared-expert output.
+            shared_partial: Unreduced rank-local BF16 [M,H] shared-expert
+                output, in the ``acquire_shared_output`` view for M>1024.
             prefix_sum: Replicated BF16 [M,H] attention residual, or None
                 when inject_residual already added it to ``shared_partial``.
 
@@ -822,12 +933,6 @@ class K3MoeTailComm:
         if num_tokens > capacity:
             raise ValueError("K3 token count exceeds the prepared MoE workspace")
         shared_partial = shared_partial.view(num_tokens, self.hidden_size)
-        if num_tokens > _MULTIMEM_AR_MIN_TOKENS:
-            shared_partial = multimem_stage(
-                shared_partial, self._multimem_group_name, capacity
-            )
-            if shared_partial is None:
-                raise RuntimeError("K3 Multimem staging was not prepared")
         if prefix_sum is not None:
             self.inject_residual(shared_partial, prefix_sum)
         start, width = self.up_proj.shard_slice

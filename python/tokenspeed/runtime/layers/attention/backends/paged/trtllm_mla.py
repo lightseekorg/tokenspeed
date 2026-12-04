@@ -34,7 +34,6 @@ from tokenspeed_kernel.ops.attention.mha.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.tree import tree_window_attention
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedMLABackend,
 )
@@ -51,7 +50,6 @@ from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     TRTLLM_MLA_DEFAULT_PAGE_SIZE,
     TRTLLM_MLA_SUPPORTED_PAGE_SIZES,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.triton import triton
 
@@ -589,6 +587,3 @@ class TRTLLMMLABackend(PagedMLABackend):
         if isinstance(result, tuple):
             return result[0], result[1]
         return result, None
-
-
-register_backend("trtllm_mla", {AttentionArch.MLA}, TRTLLMMLABackend)

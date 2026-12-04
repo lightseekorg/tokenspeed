@@ -27,8 +27,10 @@ remain control-plane responsibilities.
 
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple
+
+from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
 
 from tokenspeed.runtime.cache.transfer.ops import PrefixLoadTelemetry, RestoreTelemetry
 
@@ -61,9 +63,20 @@ class CopyCounts:
 
 
 def count_owned_rows(
-    rows: Iterable[tuple[int, int, int]], groups: Sequence["CacheGroupLayout"]
+    rows: BlockTransferBatch | Iterable[tuple[int, int, int]],
+    groups: Sequence["CacheGroupLayout"],
 ) -> CopyCounts:
     """Count local CacheBlocks and the payload bytes that their fields copy."""
+    if isinstance(rows, BlockTransferBatch):
+        if rows.num_groups > len(groups):
+            raise ValueError(f"Unknown cache group {len(groups)}")
+        nbytes = 0
+        for group, count in enumerate(rows.group_counts):
+            if count:
+                nbytes += count * sum(
+                    field.payload_bytes for field in groups[group].fields
+                )
+        return CopyCounts(rows.total_blocks, nbytes)
     count = 0
     nbytes = 0
     for group, _device, _host in rows:
@@ -72,6 +85,75 @@ def count_owned_rows(
         count += 1
         nbytes += sum(field.payload_bytes for field in groups[group].fields)
     return CopyCounts(count, nbytes)
+
+
+@dataclass(frozen=True, slots=True)
+class CopyBatchTiming:
+    """One local copy-stream sample shared by every operation in the batch.
+
+    Group counts identify the State/history mix through the run's cache layout.
+    An unsupported device reports a missing duration, never CPU ACK latency.
+    """
+
+    batch_id: int
+    backend: str
+    group_ids: tuple[str, ...]
+    rows_by_group: tuple[int, ...]
+    bytes: int
+    elapsed_ms: float | None
+    status: str
+
+
+class PendingCopyTiming:
+    """Timing events owned by the normal copy ACK, without an extra wait."""
+
+    def __init__(
+        self, *, batch_id, backend, groups, rows, device_kind, device_module, stream
+    ):
+        if isinstance(rows, BlockTransferBatch):
+            if len(rows.group_counts) != len(groups):
+                raise ValueError(
+                    f"BlockTransferBatch has {len(rows.group_counts)} groups, "
+                    f"expected {len(groups)}"
+                )
+            counts = list(rows.group_counts)
+        else:
+            counts = [0] * len(groups)
+            for group, _device, _host in rows:
+                counts[group] += 1
+        self.batch_id = batch_id
+        self.backend = backend
+        self.group_ids = tuple(group.group_id for group in groups)
+        self.rows_by_group = tuple(counts)
+        self.bytes = count_owned_rows(rows, groups).bytes
+        supported = device_kind in ("cuda", "npu")
+        self.start = device_module.Event(enable_timing=True) if supported else None
+        self.finish = device_module.Event(enable_timing=True) if supported else None
+        if self.start is not None:
+            self.start.record(stream)
+
+    def complete(self, batch: "ObservationBatch") -> "ObservationBatch":
+        """Read a retired sample once; the ACK queue has already queried finish."""
+        timing = CopyBatchTiming(
+            self.batch_id,
+            self.backend,
+            self.group_ids,
+            self.rows_by_group,
+            self.bytes,
+            self.start.elapsed_time(self.finish) if self.start is not None else None,
+            "measured" if self.start is not None else "unsupported",
+        )
+        return ObservationBatch(
+            tuple(
+                replace(
+                    record,
+                    copy_batch_id=self.batch_id,
+                    h2d_batch_timing=timing if i == 0 else None,
+                )
+                for i, record in enumerate(batch.records)
+            ),
+            batch.dropped + (not batch.records),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +183,8 @@ class CopyObservation:
     l2: CopyCounts
     pool: CopyCounts
     slot_state_image_bytes: int
+    copy_batch_id: int | None = None
+    h2d_batch_timing: CopyBatchTiming | None = None
 
     def payload(self) -> dict[str, object]:
         """Return scalar CPU metadata for the host's bounded export queue."""
@@ -115,6 +199,12 @@ class CopyObservation:
             "pool_rows": self.pool.rows,
             "pool_bytes": self.pool.bytes,
             "slot_state_image_bytes": self.slot_state_image_bytes,
+            "copy_batch_id": self.copy_batch_id,
+            "h2d_batch_timing": (
+                asdict(self.h2d_batch_timing)
+                if self.h2d_batch_timing is not None
+                else None
+            ),
         }
 
 

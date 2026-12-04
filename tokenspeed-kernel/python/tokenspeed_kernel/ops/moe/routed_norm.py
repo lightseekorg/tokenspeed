@@ -62,6 +62,49 @@ def gather_moe_routes(
     return kernel(routes, route_map, num_tokens, topk, hidden_size, output)
 
 
+def moe_finalize_add_shared(
+    route_outputs: torch.Tensor,
+    row_map: torch.Tensor | None,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Finalize a MoE kernel's deferred routes under the slot-sum contract.
+
+    ``out[t] = bf16(bf16(sum_k w[t, k] * route_outputs[row(t, k)]) +
+    shared_outputs[t])``: the FP32 top-k slot-order sum of a kernel declaring
+    ``deferred_finalize_is_slot_sum``, one FMA per route, rounded to BF16,
+    then the separate ``routed + shared`` addition rounded again (without
+    ``shared_outputs`` the rounded routed sum alone). Every provider computes
+    these bits.
+
+    Args:
+        route_outputs: BF16 ``[rows, >= hidden_size]`` route rows with unit
+            column stride.
+        row_map: Contiguous int32 ``[tokens * top_k]`` route rows (``-1``:
+            absent, adds zero), or None for token order (row
+            ``token * top_k + slot``, every row defined).
+        route_weights: ``[tokens, top_k]`` route weights.
+        shared_outputs: BF16 ``[tokens, hidden_size]`` contiguous shared-expert
+            rows, or None.
+        hidden_size: Output width.
+
+    Returns:
+        A new BF16 ``[tokens, hidden_size]`` tensor.
+    """
+    kernel = select_kernel(
+        "moe",
+        "finalize_add_shared",
+        dense_format_signature(("routes",), (route_outputs.dtype,)),
+        traits={
+            "hidden": hidden_size,
+            "token_order": row_map is None,
+            "topk": int(route_weights.shape[-1]),
+        },
+    )
+    return kernel(route_outputs, row_map, route_weights, shared_outputs, hidden_size)
+
+
 def routed_input_scale_rmsnorm_sum(
     routes: torch.Tensor,
     route_weights: torch.Tensor,

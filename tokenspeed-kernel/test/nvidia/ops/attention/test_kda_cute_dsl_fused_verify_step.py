@@ -20,16 +20,18 @@
 
 """CuTe DSL one-token verify with fused producers against the split producers.
 
-The reference projects the gate with ``F.linear``, convolves with the Triton
-verify producer and runs the registered record verify, as serving's split
-producers do. Inputs are serving-shaped: q|k|v,
+The reference projects the gate exactly and rounds it to BF16 once, convolves
+with the Triton verify producer and runs the registered record verify, as
+serving's split producers do. Inputs are serving-shaped: q|k|v,
 f_a and beta are column views of one packed projection row, records view padded
 payload rows, and pages include padding (0 and -1). Destinations start as
 sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records, stamps and retained rows must match exactly;
-the gate projection sums in a different order, so a raw gate may differ by one
-BF16 step and outputs and corrections by what that step propagates. The fused
-output norm is checked against the norm kernel on the plain output.
+write set changes. Key records and retained rows must match exactly.
+f_a and f_b hold grid values whose gate projection every FP32 summation order
+computes exactly, so both paths round the same raw gate, BF16 ties included,
+and the gates match exactly; outputs and corrections differ by the two kernels'
+arithmetic. The fused output norm is checked against the norm kernel on the
+plain output.
 """
 
 from __future__ import annotations
@@ -39,16 +41,16 @@ import dataclasses
 import pytest
 import torch
 import torch.nn.functional as F
-from utils import assert_no_cute_compile, is_nvidia
+from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
 pytest.importorskip("quack")
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+import tokenspeed_kernel.ops.attention.kda  # noqa: F401
 
-if not ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+if not kernel_supported("cute_dsl_kda_fused_paged_verify_step"):
+    pytest.skip("requires the CuTe DSL KDA verify step", allow_module_level=True)
 from kda_retained_reference import prepare_history  # noqa: E402
 from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
     rmsnorm_gated_sigmoid,
@@ -68,11 +70,16 @@ HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
 # q|k|v|g, f_a, beta and padding, as in the Kimi-K3 TP8 projection row.
 PROJECTION = 4 * WIDTH + RANK + HEADS + 4
-CORRECTION_FILL, KEY_GATE_FILL, STAMP_FILL, ORIGINAL_FILL = 13.0, 5.0, -7, 3.0
+CORRECTION_FILL, KEY_GATE_FILL, ORIGINAL_FILL = 13.0, 5.0, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
 
-def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
+def _grid(values, bits):
+    """BF16 multiples of ``2**-bits`` with at most eight significant bits."""
+    return (values * 2**bits).round().clamp(-255, 255).div(2**bits).bfloat16()
+
+
+def _inputs(batch, *, seed, lower_bound=-5.0, f_a_pitch=0):
     """Request 1 has padding page 0 and request 2 page -1 (zero history)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -80,37 +87,29 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
         return torch.randn(*shape, device="cuda", generator=gen) * scale
 
     projection = randn(batch, PROJECTION + f_a_pitch).bfloat16()
+    f_a = slice(4 * WIDTH + f_a_pitch, 4 * WIDTH + f_a_pitch + RANK)
+    # Products are multiples of 2**-15 below 2, so 128-term sums stay exact in FP32.
+    projection[:, f_a] = _grid(projection[:, f_a].float(), 6)
     pages = batch + 6
     state_indices = torch.randperm(pages - 1, device="cuda")[:batch].to(torch.int32) + 1
     if batch > 2:
         state_indices[1] = 0
         state_indices[2] = -1
     slots = batch + 2
-    record_metadata = None
-    if metadata:
-        record_metadata = torch.stack(
-            [
-                torch.randperm(slots, device="cuda")[:batch],
-                torch.randint(1, 99, (batch,), device="cuda"),
-                torch.randint(0, 1000, (batch,), device="cuda"),
-            ],
-            1,
-        ).to(torch.int64)
     return dict(
         mixed_qkv=projection[:, : 3 * WIDTH],
         out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
-        f_a_out=projection[:, 4 * WIDTH + f_a_pitch : 4 * WIDTH + f_a_pitch + RANK],
+        f_a_out=projection[:, f_a],
         beta_logits=projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
         conv_weights=randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
         # Pages carry more channels than q|k|v, as serving pools may.
         conv_states=randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
-        f_b_weight=randn(WIDTH, RANK, scale=0.1).bfloat16(),
+        f_b_weight=_grid(randn(WIDTH, RANK, scale=0.1), 9),
         A_log=randn(HEADS, scale=0.5),
         dt_bias=randn(HEADS * DIM, scale=0.5),
         state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
         state_indices=state_indices,
         query_start_loc=torch.arange(batch + 1, device="cuda", dtype=torch.int32),
-        record_metadata=record_metadata,
         slots=slots,
         lower_bound=lower_bound,
     )
@@ -142,20 +141,15 @@ def _records(x, *, original, capacity=1, correction_stride=1):
         x["state_indices"],
         torch.arange(x["state_indices"].numel(), device="cuda", dtype=torch.int32),
     )
-    stamps = torch.full(
-        (x["slots"], capacity, 2), STAMP_FILL, device="cuda", dtype=torch.int64
-    )
     retained = torch.full(
         (rows, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
         original_qkv=retained[:, : 3 * WIDTH] if original else None,
         history=history,
-        metadata=x["record_metadata"],
-        stamps=stamps if x["record_metadata"] is not None else None,
         query_start_loc=x["query_start_loc"],
     )
-    return records, (correction_rows, key_gate_rows, stamps, retained)
+    return records, (correction_rows, key_gate_rows, retained)
 
 
 def _verify(x, records, output_norm, *, override=None, **producers):
@@ -202,10 +196,10 @@ def _split(x, prepared=None):
         num_heads=HEADS,
         head_dim=DIM,
         draft_token_num=1,
-        original_qkv=buffers[3][:, : 3 * WIDTH],
+        original_qkv=buffers[2][:, : 3 * WIDTH],
         query_start_loc=x["query_start_loc"],
     )
-    g_raw = F.linear(x["f_a_out"], x["f_b_weight"])
+    g_raw = F.linear(x["f_a_out"].double(), x["f_b_weight"].double()).bfloat16()
     return _verify(x, records, None, g_raw=g_raw, conv_qkv=conv_qkv), buffers
 
 
@@ -215,10 +209,9 @@ def _fused(x, output_norm=None):
 
 
 def _assert_matches(expected, actual):
-    out_ref, (corr_ref, kg_ref, stamps_ref, kept_ref) = expected
-    out, (corr, kg, stamps, kept) = actual
+    out_ref, (corr_ref, kg_ref, kept_ref) = expected
+    out, (corr, kg, kept) = actual
     assert torch.equal(kept, kept_ref)
-    assert torch.equal(stamps, stamps_ref)
     key_cols = torch.cat(
         [torch.arange(h * 2 * DIM, h * 2 * DIM + DIM) for h in range(HEADS)]
     ).cuda()
@@ -226,12 +219,8 @@ def _assert_matches(expected, actual):
         kg[:, key_cols], kg_ref[:, key_cols], atol=1e-7, rtol=2e-6
     )
     assert torch.equal(kg[:, 2 * WIDTH :], kg_ref[:, 2 * WIDTH :])
-    gate_cols = key_cols + DIM
-    gates, gates_ref = kg[:, gate_cols].float(), kg_ref[:, gate_cols].float()
-    # One BF16 step of the larger gate, plus a floor for sums that cancel to near zero.
-    step = torch.maximum(gates.abs(), gates_ref.abs()) * 2.0**-7
-    step = step + gates_ref.abs().max() * 2.0**-16
-    assert ((gates - gates_ref).abs() <= step).all()
+    # Both kernels evaluate the same gate expression on the same raw gate.
+    assert torch.equal(kg[:, key_cols + DIM], kg_ref[:, key_cols + DIM])
     assert torch.equal(corr[:, WIDTH:], corr_ref[:, WIDTH:])
     written = corr_ref != CORRECTION_FILL
     assert torch.equal(written, corr != CORRECTION_FILL)
@@ -351,9 +340,11 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
         (history.decay, reference.history.decay),
     ):
         torch.testing.assert_close(field, peer, atol=5e-5, rtol=2e-3)
-    assert torch.equal(records.stamps, reference.stamps)
-    assert torch.equal(records.original_qkv, buffers[3][:, : 3 * WIDTH])
-    assert history.length[:13, 0].tolist() == [0, 5, 7, 1, 2, 3, 8, 9, 15, 16, 17, 0, 0]
+    assert torch.equal(records.original_qkv, buffers[2][:, : 3 * WIDTH])
+    # The prepare only reads the counts: row 11's overflowing count folded
+    # into its page and the verify read none of it; row 12's copy keeps its 8.
+    counts = [0, 5, 7, 1, 2, 3, 8, 9, 15, 16, 17, 32, 8]
+    assert history.length[:13, 0].tolist() == counts
     assert torch.equal(history.length, reference.history.length)
     torch.testing.assert_close(
         x["state_pool"].float(), ref_x["state_pool"].float(), atol=2e-6, rtol=2e-5
@@ -389,26 +380,6 @@ def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
     assert torch.equal(far[0], near[0])
     for got, want in zip(far[1], near[1]):
         assert torch.equal(got, want)
-
-
-def test_fused_step_without_metadata_records_by_request():
-    x = _inputs(4, seed=40, metadata=False)
-    _assert_matches(_split(x), _fused(x))
-
-
-@pytest.mark.parametrize("strided", ["metadata", "stamps"])
-def test_strided_replay_records_are_rejected(strided):
-    """The kernel reads the record metadata and stamps as dense INT64 rows."""
-    x = _inputs(3, seed=42)
-    records = _records(x, original=True)[0]
-    dense = records.metadata if strided == "metadata" else records.stamps
-    wide = dense.new_zeros(*dense.shape[:-1], 2 * dense.shape[-1])
-    view = wide[..., ::2]
-    view.copy_(dense)
-    assert not view.is_contiguous() and torch.equal(view, dense)
-    records = dataclasses.replace(records, **{strided: view})
-    with pytest.raises(ValueError, match="contiguous INT64"):
-        _verify(x, records, None)
 
 
 @pytest.mark.parametrize(

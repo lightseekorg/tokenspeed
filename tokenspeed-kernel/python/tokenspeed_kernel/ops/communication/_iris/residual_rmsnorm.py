@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_subgroup_any,
     iris_arch_policy,
 )
+from tokenspeed_kernel.ops.communication.iris import check_fp8_group_outputs
 from tokenspeed_kernel.platform import current_platform
 
 
@@ -102,29 +103,166 @@ class LamportResidualRMSNorm:
         residual: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
+        *,
+        norm_out: torch.Tensor | None = None,
+        residual_out: torch.Tensor | None = None,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(rmsnorm(sum + residual) * weight, sum + residual)``.
 
         ``sum`` is the BF16-rounded group sum of ``tensor``; the residual add
         stays in FP32 for the norm and is rounded to BF16 when stored, as
-        ``rmsnorm(x, weight, eps, residual=residual)`` computes it. Both
-        outputs are new tensors.
+        ``rmsnorm(x, weight, eps, residual=residual)`` computes it.
+
+        Args:
+            tensor: BF16 ``[rows, width]`` partial, at most ``max_rows`` rows.
+            residual: BF16 ``[rows, width]`` residual, the same on every rank.
+            weight: ``[width]`` RMSNorm weight.
+            eps: RMSNorm epsilon, a model constant (it is compiled in).
+            norm_out: Contiguous BF16 ``[rows, width]`` destination of the
+                normalized rows, such as a row window of a larger output; a
+                new tensor when None.
+            residual_out: Contiguous BF16 ``[rows, width]`` destination of
+                the new residual; a new tensor when None.
+            fp8_out: Contiguous FP8 E4M3 ``[rows, width]`` destination of
+                the BF16 normalized rows quantized per 128-column group, as
+                the reciprocal-form token-group quantizer would
+                (``fp8_group_quantize_into``), in the same launch; None for
+                no FP8 output. Given exactly when ``fp8_scales_out`` is.
+            fp8_scales_out: Contiguous FP32 ``[rows, width // 128]``
+                destination of the groups' scales.
+
+        Returns:
+            ``(norm_out, residual_out)``.
         """
         rows, width = tensor.shape
-        assert 0 < rows <= self.max_rows and width == self.width
-        assert residual.shape == tensor.shape and weight.shape == (width,)
-        assert tensor.dtype == residual.dtype == torch.bfloat16
+        assert tensor.dtype == torch.bfloat16
         # Local layout fix-ups only: every rank still runs the same launch.
         if not tensor.is_contiguous() or tensor.data_ptr() % 4:
             tensor = tensor.clone(memory_format=torch.contiguous_format)
+        return self._launch(
+            tensor,
+            # Unread without the MoE combine.
+            tensor,
+            tensor,
+            rows,
+            residual,
+            weight,
+            eps,
+            norm_out,
+            residual_out,
+            fp8_out,
+            fp8_scales_out,
+            moe_combine=False,
+            top_k=1,
+            has_shared=False,
+        )
+
+    def run_moe_combine(
+        self,
+        route_outputs: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        norm_out: torch.Tensor | None = None,
+        residual_out: torch.Tensor | None = None,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``run`` on the MoE finalize of each rank's deferred routes.
+
+        Each rank's partial is the finalize of its routes, computed by the
+        chunk workgroups as they read them: BF16 route rows times their FP32
+        weights summed with FMAs in top-k slot order in FP32 and rounded to
+        BF16, then the shared expert's row, if any, added in FP32 and rounded
+        again. It is bitwise the finalize of a MoE kernel declaring
+        ``deferred_finalize_is_slot_sum`` (and of ``moe_finalize_add_shared``),
+        so the outputs are bitwise those of ``run`` on it, with one launch
+        less.
+
+        Args:
+            route_outputs: BF16 ``[rows * top_k, width]`` contiguous route
+                rows in token order (row ``row * top_k + slot``), every row
+                defined (dropped routes hold zeros).
+            route_weights: FP32 ``[rows, top_k]`` route weights, contiguous.
+            shared_outputs: BF16 ``[rows, width]`` contiguous shared-expert
+                rows, or None.
+            residual, weight, eps, norm_out, residual_out, fp8_out,
+            fp8_scales_out: As for ``run``.
+
+        Returns:
+            ``(norm_out, residual_out)``.
+        """
+        rows, top_k = route_weights.shape
+        assert route_weights.dtype == torch.float32
+        assert route_outputs.dtype == torch.bfloat16
+        assert route_outputs.shape[0] == rows * top_k
+        has_shared = shared_outputs is not None
+        if has_shared:
+            assert shared_outputs.shape == (rows, route_outputs.shape[1])
+            assert shared_outputs.dtype == torch.bfloat16
+        for tensor in (route_outputs, route_weights) + (
+            (shared_outputs,) if has_shared else ()
+        ):
+            assert tensor.is_contiguous()
+        return self._launch(
+            route_outputs,
+            route_weights,
+            # Unread without a shared expert.
+            shared_outputs if has_shared else route_outputs,
+            rows,
+            residual,
+            weight,
+            eps,
+            norm_out,
+            residual_out,
+            fp8_out,
+            fp8_scales_out,
+            moe_combine=True,
+            top_k=top_k,
+            has_shared=has_shared,
+        )
+
+    def _launch(
+        self,
+        partial: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared: torch.Tensor,
+        rows: int,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        norm_out: torch.Tensor | None,
+        residual_out: torch.Tensor | None,
+        fp8_out: torch.Tensor | None,
+        fp8_scales_out: torch.Tensor | None,
+        *,
+        moe_combine: bool,
+        top_k: int,
+        has_shared: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        width = partial.shape[1]
+        assert 0 < rows <= self.max_rows and width == self.width
+        assert residual.shape == (rows, width) and weight.shape == (width,)
+        assert residual.dtype == torch.bfloat16
         residual = residual.contiguous()
         weight = weight.contiguous()
-        norm_out = torch.empty_like(tensor)
-        residual_out = torch.empty_like(tensor)
+        if norm_out is None:
+            norm_out = torch.empty_like(residual)
+        if residual_out is None:
+            residual_out = torch.empty_like(residual)
+        for out in (norm_out, residual_out):
+            assert out.shape == (rows, width) and out.dtype == torch.bfloat16
+            assert out.is_contiguous()
+        fp8 = check_fp8_group_outputs(rows, width, fp8_out, fp8_scales_out)
         world_size = self.peers.world_size
         policy = iris_arch_policy()
         iris_lamport_residual_rmsnorm[(rows, self.CHUNKS + 1)](
-            tensor,
+            partial,
             residual,
             weight,
             norm_out,
@@ -133,6 +271,11 @@ class LamportResidualRMSNorm:
             self.gather,
             self.peers.addresses[:world_size],
             rows,
+            route_weights,
+            shared,
+            # Unwritten without the FP8 outputs.
+            fp8_out if fp8 else norm_out,
+            fp8_scales_out if fp8 else norm_out,
             RANK=self.peers.rank,
             WIDTH=width,
             MAX_LOCAL_ROWS=self.max_local_rows,
@@ -144,9 +287,46 @@ class LamportResidualRMSNorm:
             NUM_WARPS=self.NUM_WARPS,
             PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
             WAIT_STORES=policy.wait_stores,
+            MOE_COMBINE=moe_combine,
+            TOP_K=top_k,
+            HAS_SHARED=has_shared,
+            FP8_OUT=fp8,
             num_warps=self.NUM_WARPS,
         )
         return norm_out, residual_out
+
+
+def _residual_rmsnorm_metadata(grid, kernel, args):
+    """Proton bytes and FLOPs of one launch.
+
+    Local memory: the partial (or the route outputs it finalizes), residual
+    and weight reads and the two output writes, plus the FP8 codes and
+    scales when requested. Fabric: each rank sends ``(world - 1) / world`` of
+    its partial to the owners and, as an owner, its reduced rows to the
+    other ranks.
+    """
+    rows = args["rows"]
+    width = args["WIDTH"]
+    world = len(args["heaps"])
+    elements = rows * width
+    fabric = 2 * elements * (world - 1) // world
+    routes = 1
+    combine_flops = 0
+    if args["MOE_COMBINE"]:
+        routes = args["TOP_K"] + int(args["HAS_SHARED"])
+        combine_flops = 2 * elements * routes
+    fp8_bytes = 0
+    fp8_flops = 0
+    if args["FP8_OUT"]:
+        # One code byte per element and an FP32 scale per 128 elements; the
+        # group max, the scaling and the clamp.
+        fp8_bytes = elements + elements // 32
+        fp8_flops = 3 * elements
+    return {
+        "name": kernel.name,
+        "bytes": ((3 + routes) * elements + width + fabric) * 2 + fp8_bytes,
+        "flops32": elements * (world + 5) + combine_flops + fp8_flops,
+    }
 
 
 @gluon.jit
@@ -158,8 +338,61 @@ def _iris_pack_bf16x2(even, odd):
 
 
 @gluon.jit
+def _iris_moe_combine_pairs(
+    route_ptr,
+    route_weights_ptr,
+    shared_ptr,
+    row,
+    pair,
+    valid,
+    PAIRS: gl.constexpr,
+    TOP_K: gl.constexpr,
+    HAS_SHARED: gl.constexpr,
+):
+    """One row's MoE finalize over BF16 column pairs, packed as BF16x2 words.
+
+    The slot-sum finalize of a MoE kernel's deferred routes
+    (``deferred_finalize_is_slot_sum``, e.g. the gfx950 A4W4 combine): BF16
+    route rows ``route_ptr[row * TOP_K + slot]`` (every row defined) times
+    their FP32 weights summed in top-k slot order in FP32, rounded to BF16;
+    with ``HAS_SHARED`` the shared expert's BF16 row ``shared_ptr[row]`` is
+    added in FP32 and the sum rounded again.
+    """
+    # A launch covers at most MAX_ROWS (128) rows, so route offsets fit int32.
+    words = route_ptr.to(gl.pointer_type(gl.uint32), bitcast=True)
+    acc_even = gl.zeros(pair.shape, gl.float32, pair.type.layout)
+    acc_odd = gl.zeros(pair.shape, gl.float32, pair.type.layout)
+    for slot in gl.static_range(TOP_K):
+        weight = gl.load(route_weights_ptr + row * TOP_K + slot)
+        word = gl.amd.cdna4.buffer_load(
+            words, (row * TOP_K + slot) * PAIRS + pair, mask=valid, other=0
+        )
+        # Explicit FMAs, the finalize's arithmetic.
+        acc_even = gl.fma((word << 16).to(gl.float32, bitcast=True), weight, acc_even)
+        acc_odd = gl.fma(
+            (word & 0xFFFF0000).to(gl.float32, bitcast=True), weight, acc_odd
+        )
+    if HAS_SHARED:
+        shared = gl.amd.cdna4.buffer_load(
+            shared_ptr.to(gl.pointer_type(gl.uint32), bitcast=True),
+            row * PAIRS + pair,
+            mask=valid,
+            other=0,
+        )
+        acc_even = acc_even.to(gl.bfloat16).to(gl.float32) + (shared << 16).to(
+            gl.float32, bitcast=True
+        )
+        acc_odd = acc_odd.to(gl.bfloat16).to(gl.float32) + (shared & 0xFFFF0000).to(
+            gl.float32, bitcast=True
+        )
+    return _iris_pack_bf16x2(acc_even, acc_odd)
+
+
+@gluon.jit
 def _iris_residual_rmsnorm_chunk(
     input_ptr,
+    route_weights_ptr,
+    shared_ptr,
     scatter_ptr,
     gather_ptr,
     heaps,
@@ -173,12 +406,17 @@ def _iris_residual_rmsnorm_chunk(
     NUM_WARPS: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
+    MOE_COMBINE: gl.constexpr,
+    TOP_K: gl.constexpr,
+    HAS_SHARED: gl.constexpr,
 ):
     """Send one column chunk of a row to its owner, or reduce it as the owner.
 
     The owner waits for every peer's chunk, sums in FP32 rank order, rounds
     once to BF16, restores its scatter slot's markers and only then pushes the
-    reduced chunk to every rank's gather mailbox, itself included.
+    reduced chunk to every rank's gather mailbox, itself included. With
+    ``MOE_COMBINE`` the rank's partial is the MoE finalize of its routes
+    (``_iris_moe_combine_pairs``), computed here instead of read.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     PAIRS: gl.constexpr = WIDTH // 2
@@ -195,11 +433,23 @@ def _iris_residual_rmsnorm_chunk(
     owner = row // local_rows
     slot = row - owner * local_rows
     words = gl.pointer_type(gl.uint32)
-    local = _iris_sanitize_lamport_bf16x2(
-        gl.amd.cdna4.buffer_load(
+    if MOE_COMBINE:
+        local = _iris_moe_combine_pairs(
+            input_ptr,
+            route_weights_ptr,
+            shared_ptr,
+            row,
+            pair,
+            valid,
+            PAIRS,
+            TOP_K,
+            HAS_SHARED,
+        )
+    else:
+        local = gl.amd.cdna4.buffer_load(
             input_ptr.to(words, bitcast=True), row * PAIRS + pair, mask=valid
         )
-    )
+    local = _iris_sanitize_lamport_bf16x2(local)
     local_base = _iris_group_heap_base(RANK, heaps)
     scatter_offset = scatter_ptr.to(gl.uint64) - local_base
     if owner != RANK:
@@ -275,23 +525,69 @@ def _iris_residual_rmsnorm_chunk(
 
 
 @gluon.jit
+def _iris_fp8_group_quantize(
+    normed,
+    offsets,
+    in_row,
+    fp8_out_ptr,
+    fp8_scales_ptr,
+    row,
+    WIDTH: gl.constexpr,
+    BLOCK: gl.constexpr,
+):
+    """Quantize one BF16 row per contiguous 128-column group to FP8 E4M3.
+
+    Bitwise the standalone token-group quantizer in its reciprocal form
+    (``fp8_group_quantize_into``), run on the BF16 values just stored:
+    ``scale = max(amax, 1e-10) / 448`` per group, ``code = e4m3(clamp(y *
+    (1 / scale), -448, 448))``. A wave holds whole groups (it covers at least
+    128 columns), so the group max needs no shared memory. Groups past
+    ``WIDTH`` are padding and are not stored.
+    """
+    GROUP: gl.constexpr = 128
+    GROUPS: gl.constexpr = BLOCK // GROUP
+    gl.static_assert(WIDTH % GROUP == 0 and BLOCK % GROUP == 0)
+    values = gl.reshape(normed.to(gl.float32), [GROUPS, GROUP])
+    scale = gl.maximum(gl.max(gl.abs(values), 1), 1e-10) / 448.0
+    inverse_scale = 1.0 / scale
+    codes = gl.clamp(values * inverse_scale[:, None], -448.0, 448.0)
+    gl.amd.cdna4.buffer_store(
+        codes.to(gl.float8e4nv),
+        fp8_out_ptr,
+        gl.reshape(offsets, [GROUPS, GROUP]),
+        mask=gl.reshape(in_row, [GROUPS, GROUP]),
+    )
+    group = gl.arange(0, GROUPS, layout=gl.SliceLayout(1, values.type.layout))
+    gl.amd.cdna4.buffer_store(
+        scale,
+        fp8_scales_ptr,
+        row * (WIDTH // GROUP) + group,
+        mask=group < WIDTH // GROUP,
+    )
+
+
+@gluon.jit
 def _iris_residual_rmsnorm_finish(
     gather_ptr,
     residual_ptr,
     weight_ptr,
     norm_out_ptr,
     residual_out_ptr,
+    fp8_out_ptr,
+    fp8_scales_ptr,
     row,
     WIDTH: gl.constexpr,
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    FP8_OUT: gl.constexpr,
 ):
     """Wait for a reduced row, then add the residual and normalize it.
 
     The row is laid out over ``BLOCK`` columns, the power of two the lanes
     cover; columns past ``WIDTH`` load as zeros and are neither awaited nor
-    stored.
+    stored. With ``FP8_OUT`` the stored BF16 row is also quantized per
+    128-column group (``_iris_fp8_group_quantize``).
     """
     PAIRS: gl.constexpr = WIDTH // 2
     THREADS: gl.constexpr = 64 * NUM_WARPS
@@ -344,12 +640,15 @@ def _iris_residual_rmsnorm_finish(
         total.to(gl.bfloat16), residual_out_ptr, offsets, mask=in_row
     )
     total *= gl.rsqrt(gl.sum(total * total, 0) / WIDTH + EPS)
-    gl.amd.cdna4.buffer_store(
-        (total * weight).to(gl.bfloat16), norm_out_ptr, offsets, mask=in_row
-    )
+    normed = (total * weight).to(gl.bfloat16)
+    gl.amd.cdna4.buffer_store(normed, norm_out_ptr, offsets, mask=in_row)
+    if FP8_OUT:
+        _iris_fp8_group_quantize(
+            normed, offsets, in_row, fp8_out_ptr, fp8_scales_ptr, row, WIDTH, BLOCK
+        )
 
 
-@gluon.jit(do_not_specialize=["rows"])
+@gluon.jit(launch_metadata=_residual_rmsnorm_metadata, do_not_specialize=["rows"])
 def iris_lamport_residual_rmsnorm(
     input_ptr,
     residual_ptr,
@@ -360,6 +659,10 @@ def iris_lamport_residual_rmsnorm(
     gather_ptr,
     heaps,
     rows,
+    route_weights_ptr,
+    shared_ptr,
+    fp8_out_ptr,
+    fp8_scales_ptr,
     RANK: gl.constexpr,
     WIDTH: gl.constexpr,
     MAX_LOCAL_ROWS: gl.constexpr,
@@ -369,6 +672,10 @@ def iris_lamport_residual_rmsnorm(
     NUM_WARPS: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
+    MOE_COMBINE: gl.constexpr,
+    TOP_K: gl.constexpr,
+    HAS_SHARED: gl.constexpr,
+    FP8_OUT: gl.constexpr,
 ):
     """All-reduce BF16 rows across TP4/TP8, then add the residual and RMSNorm.
 
@@ -376,10 +683,15 @@ def iris_lamport_residual_rmsnorm(
     of the row: a non-owner pushes its partial to the row's owner, the owner
     reduces and broadcasts it. Workgroup (row, CHUNKS) waits for the reduced
     row, then writes ``residual_out = bf16(sum + residual)`` and
-    ``norm_out = bf16(rmsnorm(sum + residual) * weight)`` from the FP32 sum.
+    ``norm_out = bf16(rmsnorm(sum + residual) * weight)`` from the FP32 sum,
+    and with ``FP8_OUT`` also ``norm_out`` quantized per 128-column group into
+    FP8 codes ``[rows, WIDTH]`` and FP32 scales ``[rows, WIDTH // 128]``.
     The normalizing workgroups are dispatched last, so the chunk workgroups
     they and the owners wait for are never stuck behind them. Negative zero
-    is sent as zero.
+    is sent as zero. With ``MOE_COMBINE``, ``input_ptr`` holds a MoE layer's
+    deferred BF16 route rows ``[rows * TOP_K, WIDTH]`` (``shared_ptr`` its
+    ``[rows, WIDTH]`` shared-expert rows with ``HAS_SHARED``) and each rank's
+    partial is their finalize (see ``LamportResidualRMSNorm.run_moe_combine``).
     """
     gl.static_assert(len(heaps) == 4 or len(heaps) == 8)
     row = gl.program_id(0)
@@ -391,15 +703,20 @@ def iris_lamport_residual_rmsnorm(
             weight_ptr,
             norm_out_ptr,
             residual_out_ptr,
+            fp8_out_ptr,
+            fp8_scales_ptr,
             row,
             WIDTH,
             EPS,
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
+            FP8_OUT,
         )
     else:
         _iris_residual_rmsnorm_chunk(
             input_ptr,
+            route_weights_ptr,
+            shared_ptr,
             scatter_ptr,
             gather_ptr,
             heaps,
@@ -413,4 +730,7 @@ def iris_lamport_residual_rmsnorm(
             NUM_WARPS,
             PEER_SIGNAL_STORE_CACHE,
             WAIT_STORES,
+            MOE_COMBINE,
+            TOP_K,
+            HAS_SHARED,
         )

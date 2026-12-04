@@ -127,6 +127,12 @@ public:
     submitted_cv_.wait(lock, [&] { return submitted_ >= job; });
   }
 
+  // Blocks until every previously pushed job has been submitted to the copy stream.
+  void drain() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    submitted_cv_.wait(lock, [&] { return submitted_ >= pushed_; });
+  }
+
 private:
   void run() {
     cudaError_t error = cudaSetDevice(device_);
@@ -271,6 +277,8 @@ int64_t fetch(int64_t handle, int64_t layer, TensorView flags, int64_t wait_inde
 
 void wait_submitted(int64_t handle, int64_t job) { worker(handle).wait_submitted(job); }
 
+void drain(int64_t handle) { worker(handle).drain(); }
+
 void wait_flag(TensorView flags, int64_t index, int64_t value, int64_t stream) {
   CUresult result = driver().wait(reinterpret_cast<CUstream>(stream), flag_address(flags, index),
                                   static_cast<uint64_t>(value), CU_STREAM_WAIT_VALUE_GEQ);
@@ -288,5 +296,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(destroy_worker, destroy_worker);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(set_layer, set_layer);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fetch, fetch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(wait_submitted, wait_submitted);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(drain, drain);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(wait_flag, wait_flag);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(write_flag, write_flag);

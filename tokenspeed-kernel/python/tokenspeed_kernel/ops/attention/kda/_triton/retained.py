@@ -22,9 +22,21 @@
 
 from tokenspeed_kernel._triton import tl, triton
 
-# Row width of the retained commit descriptor ABI
-# (KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS).
-_DESCRIPTOR_COLUMNS = tl.constexpr(14)
+# The retained commit descriptor ABI (KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS):
+# one UINT64 row per layer, these columns.
+_DESCRIPTOR_COLUMNS = tl.constexpr(12)
+_QKV = tl.constexpr(0)
+_CONV = tl.constexpr(1)
+_PAGES = tl.constexpr(2)
+_QKV_ROW_STRIDE = tl.constexpr(3)
+_CONV_PAGE_STRIDE = tl.constexpr(4)
+_CONV_CHANNEL_STRIDE = tl.constexpr(5)
+_CONV_TAP_STRIDE = tl.constexpr(6)
+_STATE = tl.constexpr(7)
+_STATE_PAGE_STRIDE = tl.constexpr(8)
+_STATE_HEAD_STRIDE = tl.constexpr(9)
+_STATE_VALUE_STRIDE = tl.constexpr(10)
+_STATE_KEY_STRIDE = tl.constexpr(11)
 # Records a fold applies per unrolled step, so their loads issue together.
 _FOLD_RECORDS = tl.constexpr(8)
 
@@ -39,7 +51,6 @@ _FOLD_RECORDS = tl.constexpr(8)
         "source_stride",
         "slot_stride",
         "slots",
-        "pages",
     ]
 )
 def retained_materialize_kernel(
@@ -57,9 +68,7 @@ def retained_materialize_kernel(
     length_stride,
     source_stride,
     slot_stride,
-    pages,
     slots,
-    PAGED: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -69,19 +78,17 @@ def retained_materialize_kernel(
     row, head = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     source = tl.load(sources + row * source_stride).to(tl.int64)
     slot = tl.load(record_slots + row * slot_stride).to(tl.int64)
-    valid = (source > 0) & (slot >= 0) & (slot < slots)
-    if PAGED:
-        valid = valid & (source < pages)
-    count = tl.load(length + slot * length_stride, mask=valid, other=0)
+    if not ((source > 0) & (slot >= 0) & (slot < slots)):
+        return
+    count = tl.load(length + slot * length_stride)
     if count <= 0 or count > CAPACITY:
         return
-    state_row = source if PAGED else row
     offsets = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     v, k = (offsets // K).to(tl.int64), (offsets % K).to(tl.int64)
     if V_MAJOR:
         ptr = (
             state
-            + state_row * state_strides[0]
+            + row * state_strides[0]
             + head * state_strides[1]
             + v * state_strides[2]
             + k * state_strides[3]
@@ -89,7 +96,7 @@ def retained_materialize_kernel(
     else:
         ptr = (
             state
-            + state_row * state_strides[0]
+            + row * state_strides[0]
             + head * state_strides[1]
             + k * state_strides[2]
             + v * state_strides[3]
@@ -128,6 +135,8 @@ def retained_materialize_kernel(
     tl.store(ptr, value, mask=mask)
 
 
+# Retraction folds pack CSR starts, pages and slots into one buffer, so
+# indices and record_slots may start at any element.
 @triton.jit(
     do_not_specialize=[
         "rows",
@@ -136,7 +145,8 @@ def retained_materialize_kernel(
         "slot_stride",
         "slot_count",
         "pages",
-    ]
+    ],
+    do_not_specialize_on_alignment=["indices", "record_slots"],
 )
 def retained_reset_length_kernel(
     length,
@@ -176,8 +186,7 @@ def retained_batched_accept(
     accepted,
     starts,
     record_slots,
-    metadata,
-    stamps,
+    replay_length,
     layer,
     row,
     group_count,
@@ -189,12 +198,17 @@ def retained_batched_accept(
     query_stride,
     record_slot_stride,
     record_slot_count,
-    stamp_strides,
-    stamp_slots,
-    stamp_capacity,
+    length_stride,
     CAPACITY: tl.constexpr,
     WINDOW: tl.constexpr,
 ):
+    """One layer's checks of a request row's commit.
+
+    ``valid`` says the layer carries the row: its group's source and live
+    pages lie in the pool, the record slot is resident and the window is
+    non-empty. ``old`` is the count of records the round's verify read
+    before its candidates.
+    """
     group = tl.load(groups + layer).to(tl.int64)
     valid = (group >= 0) & (group < group_count)
     source = tl.load(
@@ -205,10 +219,7 @@ def retained_batched_accept(
         mask=valid,
         other=0,
     ).to(tl.int64)
-    base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    pages = tl.load(base + 3).to(tl.int64)
-    length = tl.load(base + 2).to(tl.pointer_type(tl.int32))
-    length_stride = tl.load(base + 6).to(tl.int64)
+    pages = tl.load(descriptors + layer * _DESCRIPTOR_COLUMNS + _PAGES).to(tl.int64)
     begin = tl.load(starts + row * query_stride).to(tl.int64)
     count = tl.load(starts + (row + 1) * query_stride).to(tl.int64) - begin
     record_slot = tl.load(record_slots + row * record_slot_stride).to(tl.int64)
@@ -224,47 +235,16 @@ def retained_batched_accept(
         & (count > 0)
         & (count <= WINDOW)
     )
-    # The row carries a request of this forward, whatever its commit holds.
-    live = valid
     take = tl.minimum(
-        tl.maximum(tl.load(accepted + row * accepted_stride), 0),
+        tl.maximum(tl.load(accepted + row * accepted_stride), 1),
         tl.minimum(count, WINDOW),
     )
-    # The request's accepted count lives in its slot, not in the cache page.
-    length = length + record_slot * length_stride
-    old = tl.load(length, mask=valid, other=0)
-    valid = valid & (old >= 0) & (old + take <= CAPACITY)
-    stamp_slot = tl.load(metadata + row * 3).to(tl.int64)
-    generation = tl.load(metadata + row * 3 + 1)
-    absolute = tl.load(metadata + row * 3 + 2)
-    valid = (
-        valid
-        & (stamp_slot >= 0)
-        & (stamp_slot < stamp_slots)
-        & (generation >= 0)
-        & (absolute >= 0)
-    )
-    offsets = tl.arange(0, triton.next_power_of_2(WINDOW))
-    positions = absolute + offsets
-    ptr = (
-        stamps
-        + layer * stamp_strides[0]
-        + stamp_slot * stamp_strides[1]
-        + (positions % stamp_capacity) * stamp_strides[2]
-    )
-    mask = valid & (offsets < take)
-    position = tl.load(ptr, mask=mask, other=-1)
-    stamp_generation = tl.load(ptr + stamp_strides[3], mask=mask, other=-1)
-    fresh = (
-        tl.sum(
-            (mask & ((position != positions) | (stamp_generation != generation))).to(
-                tl.int32
-            ),
-            0,
-        )
-        == 0
-    )
-    return source, target, begin, take, old, valid & fresh, live, length, record_slot
+    # Every layer of the request shares its slot's count. The verify read it
+    # whole when it lies in [0, CAPACITY - WINDOW], else none (the prepare
+    # folded the records into the live page), so old + take <= CAPACITY.
+    old = tl.load(replay_length + record_slot * length_stride, mask=valid, other=0)
+    old = tl.where((old < 0) | (old > CAPACITY - WINDOW), 0, old)
+    return source, target, begin, take, old, valid, record_slot
 
 
 @triton.jit
@@ -291,11 +271,11 @@ def retained_fold_ended_request(
     applies the records to its heads' ``[value, key]`` planes in order.
     """
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    state = tl.load(base + 9).to(tl.pointer_type(STATE))
-    page_stride = tl.load(base + 10).to(tl.int64)
-    head_stride = tl.load(base + 11).to(tl.int64)
-    value_stride = tl.load(base + 12).to(tl.int64)
-    key_stride = tl.load(base + 13).to(tl.int64)
+    state = tl.load(base + _STATE).to(tl.pointer_type(STATE))
+    page_stride = tl.load(base + _STATE_PAGE_STRIDE).to(tl.int64)
+    head_stride = tl.load(base + _STATE_HEAD_STRIDE).to(tl.int64)
+    value_stride = tl.load(base + _STATE_VALUE_STRIDE).to(tl.int64)
+    key_stride = tl.load(base + _STATE_KEY_STRIDE).to(tl.int64)
     u = correction + record_slot * correction_strides[0] + layer * correction_strides[1]
     k = retained_key + record_slot * key_strides[0] + layer * key_strides[1]
     d = retained_decay + record_slot * decay_strides[0] + layer * decay_strides[1]
@@ -340,7 +320,7 @@ def retained_fold_ended_request(
 # Triton specializes each element of a tuple argument whatever
 # do_not_specialize lists, so a stride that follows the batch size -- the row
 # stride of a [groups, batch] page table -- is a scalar here. The tuples left
-# (stamps and records) hold strides fixed by their storage layout.
+# (records) hold strides fixed by their storage layout.
 _BATCHED_RUNTIME_ARGUMENTS = [
     "group_count",
     "read_group_stride",
@@ -351,13 +331,18 @@ _BATCHED_RUNTIME_ARGUMENTS = [
     "query_stride",
     "record_slot_stride",
     "record_slot_count",
-    "stamp_slots",
-    "stamp_capacity",
+    "request_slot_stride",
+    "length_stride",
     "stopped_count",
 ]
 
 
-@triton.jit(do_not_specialize=_BATCHED_RUNTIME_ARGUMENTS)
+# A mixed forward's decode rows follow its extend rows, so accepted and
+# request_slots may start at any element.
+@triton.jit(
+    do_not_specialize=_BATCHED_RUNTIME_ARGUMENTS,
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
+)
 def retained_batched_conv_kernel(
     descriptors,
     groups,
@@ -366,9 +351,9 @@ def retained_batched_conv_kernel(
     accepted,
     starts,
     record_slots,
-    metadata,
-    stamps,
+    request_slots,
     request_stopped,
+    replay_length,
     group_count,
     read_group_stride,
     read_row_stride,
@@ -378,9 +363,8 @@ def retained_batched_conv_kernel(
     query_stride,
     record_slot_stride,
     record_slot_count,
-    stamp_strides,
-    stamp_slots,
-    stamp_capacity,
+    request_slot_stride,
+    length_stride,
     stopped_count,
     correction,
     retained_key,
@@ -399,44 +383,42 @@ def retained_batched_conv_kernel(
     BLOCK: tl.constexpr,
 ):
     layer, row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    source, target, begin, take, old, valid, _, length, record_slot = (
-        retained_batched_accept(
-            descriptors,
-            groups,
-            reads,
-            writes,
-            accepted,
-            starts,
-            record_slots,
-            metadata,
-            stamps,
-            layer,
-            row,
-            group_count,
-            read_group_stride,
-            read_row_stride,
-            write_group_stride,
-            write_row_stride,
-            accepted_stride,
-            query_stride,
-            record_slot_stride,
-            record_slot_count,
-            stamp_strides,
-            stamp_slots,
-            stamp_capacity,
-            CAPACITY,
-            WINDOW,
-        )
+    source, target, begin, take, old, valid, record_slot = retained_batched_accept(
+        descriptors,
+        groups,
+        reads,
+        writes,
+        accepted,
+        starts,
+        record_slots,
+        replay_length,
+        layer,
+        row,
+        group_count,
+        read_group_stride,
+        read_row_stride,
+        write_group_stride,
+        write_row_stride,
+        accepted_stride,
+        query_stride,
+        record_slot_stride,
+        record_slot_count,
+        length_stride,
+        CAPACITY,
+        WINDOW,
     )
+    # Stop flags are per request row, records and counts per record slot.
+    # Issued ahead of the window so its latency overlaps the window's loads.
+    request_slot = tl.load(request_slots + row * request_slot_stride).to(tl.int64)
     if not valid:
         return
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    original = tl.load(base).to(tl.pointer_type(ACTIVATION))
-    conv = tl.load(base + 1).to(tl.pointer_type(CONV))
-    qkv_stride = tl.load(base + 4).to(tl.int64)
-    conv_stride = tl.load(base + 5).to(tl.int64)
-    channel_stride = tl.load(base + 7).to(tl.int64)
-    tap_stride = tl.load(base + 8).to(tl.int64)
+    original = tl.load(base + _QKV).to(tl.pointer_type(ACTIVATION))
+    conv = tl.load(base + _CONV).to(tl.pointer_type(CONV))
+    qkv_stride = tl.load(base + _QKV_ROW_STRIDE).to(tl.int64)
+    conv_stride = tl.load(base + _CONV_PAGE_STRIDE).to(tl.int64)
+    channel_stride = tl.load(base + _CONV_CHANNEL_STRIDE).to(tl.int64)
+    tap_stride = tl.load(base + _CONV_TAP_STRIDE).to(tl.int64)
     channel = (tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     mask = channel < CHANNELS
     ptr = conv + source * conv_stride + channel * channel_stride
@@ -458,9 +440,12 @@ def retained_batched_conv_kernel(
     tl.store(ptr + 2 * tap_stride, h2, mask=mask)
     # The request ended in this forward: its live page becomes a dense
     # checkpoint others may read. The publish launch clears the count after
-    # every program of this one has folded its heads.
+    # every program of this one has folded its heads. A request row outside
+    # the stop flags reads as not ended.
     if tl.load(
-        request_stopped + record_slot, mask=record_slot < stopped_count, other=0
+        request_stopped + request_slot,
+        mask=(request_slot >= 0) & (request_slot < stopped_count),
+        other=0,
     ):
         retained_fold_ended_request(
             descriptors,
@@ -470,7 +455,6 @@ def retained_batched_conv_kernel(
             layer,
             target,
             record_slot,
-            # Validated against the history capacity above.
             (old + take).to(tl.int32),
             correction_strides,
             key_strides,
@@ -482,7 +466,27 @@ def retained_batched_conv_kernel(
         )
 
 
-@triton.jit(do_not_specialize=_BATCHED_RUNTIME_ARGUMENTS)
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "layers",
+        "group_count",
+        "read_group_stride",
+        "read_row_stride",
+        "write_group_stride",
+        "write_row_stride",
+        "accepted_stride",
+        "query_stride",
+        "record_slot_stride",
+        "record_slot_count",
+        "request_slot_stride",
+        "length_stride",
+        "stopped_count",
+    ],
+    # A mixed forward's decode rows follow its extend rows, so accepted and
+    # request_slots may start at any element.
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
+)
 def retained_batched_publish_kernel(
     descriptors,
     groups,
@@ -491,9 +495,11 @@ def retained_batched_publish_kernel(
     accepted,
     starts,
     record_slots,
-    metadata,
-    stamps,
+    request_slots,
     request_stopped,
+    replay_length,
+    batch,
+    layers,
     group_count,
     read_group_stride,
     read_row_stride,
@@ -503,57 +509,90 @@ def retained_batched_publish_kernel(
     query_stride,
     record_slot_stride,
     record_slot_count,
-    stamp_strides,
-    stamp_slots,
-    stamp_capacity,
+    request_slot_stride,
+    length_stride,
     stopped_count,
-    request_ends,
     CAPACITY: tl.constexpr,
     WINDOW: tl.constexpr,
-    INCOMPLETE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    layer, row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    source, target, begin, take, old, valid, live, length, record_slot = (
-        retained_batched_accept(
-            descriptors,
-            groups,
-            reads,
-            writes,
-            accepted,
-            starts,
-            record_slots,
-            metadata,
-            stamps,
-            layer,
-            row,
-            group_count,
-            read_group_stride,
-            read_row_stride,
-            write_group_stride,
-            write_row_stride,
-            accepted_stride,
-            query_stride,
-            record_slot_stride,
-            record_slot_count,
-            stamp_strides,
-            stamp_slots,
-            stamp_capacity,
-            CAPACITY,
-            WINDOW,
-        )
+    """Publish each carried row's shared count once after the conv launch.
+
+    Sets ``replay_length[record_slot]`` to ``eff + take`` (or ``0`` when
+    ``request_stopped[request_slot]`` is set); uncarried rows stay untouched.
+    """
+    lanes = tl.arange(0, BLOCK)
+    row = tl.program_id(0).to(tl.int64) * BLOCK + lanes
+    in_batch = row < batch
+    # Every layer shares the State pool's page count.
+    pages = tl.load(descriptors + _PAGES).to(tl.int64)
+    # Issued ahead of the group loop: their latency overlaps the page loads'.
+    begin = tl.load(starts + row * query_stride, mask=in_batch, other=0).to(tl.int64)
+    count = (
+        tl.load(starts + (row + 1) * query_stride, mask=in_batch, other=0).to(tl.int64)
+        - begin
     )
+    record_slot = tl.load(
+        record_slots + row * record_slot_stride, mask=in_batch, other=-1
+    ).to(tl.int64)
+    request_slot = tl.load(
+        request_slots + row * request_slot_stride, mask=in_batch, other=-1
+    ).to(tl.int64)
+    paged = tl.zeros([BLOCK], dtype=tl.int32)
+    for group in range(group_count):
+        source = tl.load(
+            reads + group.to(tl.int64) * read_group_stride + row * read_row_stride,
+            mask=in_batch,
+            other=0,
+        ).to(tl.int64)
+        target = tl.load(
+            writes + group.to(tl.int64) * write_group_stride + row * write_row_stride,
+            mask=in_batch,
+            other=0,
+        ).to(tl.int64)
+        # A group carries rows only when a launched layer lists it; the page
+        # loads above do not wait for this check.
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for first in range(0, layers, BLOCK):
+            hits += (
+                tl.load(groups + first + lanes, mask=first + lanes < layers, other=-1)
+                == group
+            ).to(tl.int32)
+        paged += (
+            (tl.max(hits, 0) > 0)
+            & (source > 0)
+            & (source < pages)
+            & (target > 0)
+            & (target < pages)
+        ).to(tl.int32)
+    carried = (
+        in_batch
+        & (paged > 0)
+        & (record_slot >= 0)
+        & (record_slot < record_slot_count)
+        & (begin >= 0)
+        & (count > 0)
+        & (count <= WINDOW)
+    )
+    take = tl.minimum(
+        tl.maximum(
+            tl.load(accepted + row * accepted_stride, mask=carried, other=0),
+            1,
+        ),
+        tl.minimum(count, WINDOW),
+    )
+    old = tl.load(replay_length + record_slot * length_stride, mask=carried, other=0)
+    old = tl.where((old < 0) | (old > CAPACITY - WINDOW), 0, old)
     stopped = tl.load(
-        request_stopped + record_slot,
-        mask=live & (record_slot < stopped_count),
+        request_stopped + request_slot,
+        mask=carried & (request_slot >= 0) & (request_slot < stopped_count),
         other=0,
     )
-    if valid:
-        # An ended request's records are folded into its live page.
-        tl.store(length, tl.where(stopped, 0, old + take))
-    # A request that ended in this forward but whose commit this layer
-    # rejected keeps records outside its live page; its finish must not
-    # publish that page.
-    tl.store(request_ends + row, INCOMPLETE, mask=live & (stopped != 0) & (valid == 0))
+    tl.store(
+        replay_length + record_slot * length_stride,
+        tl.where(stopped, 0, old + take).to(tl.int32),
+        mask=carried,
+    )
 
 
 # Readying retained history for a verify forward, every layer in one launch.
@@ -561,7 +600,6 @@ def retained_batched_publish_kernel(
 # scalars, since a table's row stride follows the padded batch size; the
 # record stride tuples are fixed by the records' storage.
 _PREPARE_RUNTIME_ARGUMENTS = [
-    "batch",
     "group_count",
     "source_group_stride",
     "source_row_stride",
@@ -570,101 +608,22 @@ _PREPARE_RUNTIME_ARGUMENTS = [
     "query_stride",
     "record_slot_stride",
     "record_slot_count",
+    "length_stride",
 ]
 
 
-@triton.jit
-def retained_prepare_rows(
-    descriptors,
-    groups,
-    sources,
-    lives,
-    starts,
-    record_slots,
-    layer,
-    row,
-    batch,
-    group_count,
-    source_group_stride,
-    source_row_stride,
-    live_group_stride,
-    live_row_stride,
-    query_stride,
-    record_slot_stride,
-    record_slot_count,
-    CAPACITY: tl.constexpr,
-    WINDOW: tl.constexpr,
-):
-    """Read one layer's request rows (a scalar or a vector) and pick its folds.
-
-    A row takes part when its layer's group is listed, its source and live
-    pages lie inside the pool, its window is non-empty and its record slot is
-    resident. Its accepted count L and window T are valid when
-    0 <= L <= CAPACITY and 0 < T <= CAPACITY. A valid row folds when it moves
-    to a private live page or when L plus the larger of T and the verify's
-    WINDOW exceeds CAPACITY: the verify kernels read at most CAPACITY - WINDOW
-    records, so a row whose window is shorter than the verify's folds no later
-    than a full one. The consolidation and the length reset decide with this
-    one rule over the same inputs.
-    """
-    base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    lengths = tl.load(base + 2).to(tl.pointer_type(tl.int32))
-    pages = tl.load(base + 3).to(tl.int64)
-    length_stride = tl.load(base + 6).to(tl.int64)
-    group = tl.load(groups + layer).to(tl.int64)
-    active = (row < batch) & (group >= 0) & (group < group_count)
-    source = tl.load(
-        sources + group * source_group_stride + row * source_row_stride,
-        mask=active,
-        other=0,
-    ).to(tl.int64)
-    live = tl.load(
-        lives + group * live_group_stride + row * live_row_stride,
-        mask=active,
-        other=0,
-    ).to(tl.int64)
-    begin = tl.load(starts + row * query_stride, mask=active, other=0).to(tl.int64)
-    tokens = (
-        tl.load(starts + (row + 1) * query_stride, mask=active, other=0).to(tl.int64)
-        - begin
-    )
-    slot = tl.load(record_slots + row * record_slot_stride, mask=active, other=-1).to(
-        tl.int64
-    )
-    active = (
-        active
-        & (source > 0)
-        & (source < pages)
-        & (live > 0)
-        & (live < pages)
-        & (tokens != 0)
-        & (slot >= 0)
-        & (slot < record_slot_count)
-    )
-    # The accepted count belongs to the request slot, not to either page.
-    length = lengths + slot * length_stride
-    count = tl.load(length, mask=active, other=0)
-    valid = (count >= 0) & (count <= CAPACITY) & (tokens > 0) & (tokens <= CAPACITY)
-    fold = (
-        active
-        & valid
-        & ((source != live) | (count + tl.maximum(tokens, WINDOW) > CAPACITY))
-    )
-    return source, live, slot, length, count, active, valid, fold
-
-
 @triton.jit(do_not_specialize=_PREPARE_RUNTIME_ARGUMENTS)
-def retained_batched_consolidate_kernel(
+def retained_batched_prepare_kernel(
     descriptors,
     groups,
     sources,
     lives,
     starts,
     record_slots,
+    replay_length,
     correction,
     retained_key,
     retained_decay,
-    batch,
     group_count,
     source_group_stride,
     source_row_stride,
@@ -673,6 +632,7 @@ def retained_batched_consolidate_kernel(
     query_stride,
     record_slot_stride,
     record_slot_count,
+    length_stride,
     correction_strides,
     key_strides,
     decay_strides,
@@ -684,43 +644,54 @@ def retained_batched_consolidate_kernel(
     KEYS: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    """Write source state plus records [0, L) into a folding row's live page.
+    """Ready one layer's live page for verify without modifying counts.
 
-    Program (layer, row, split) handles every head h with h % splits == split,
-    in ROWS x KEYS tiles; KEYS is DIM rounded up to a power of two. Lengths
-    and records stay untouched: the reset launch clears L once every tile
-    has read it.
+    Folds ``[0, H)`` when ``H`` overflows ``[0, CAPACITY - WINDOW]`` (up to
+    ``CAPACITY``), copies the source base when fitting with ``live != source``
+    or when ``H`` is invalid, and skips padding rows.
     """
     layer, row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    source, live, slot, _, count, _, _, fold = retained_prepare_rows(
-        descriptors,
-        groups,
-        sources,
-        lives,
-        starts,
-        record_slots,
-        layer,
-        row,
-        batch,
-        group_count,
-        source_group_stride,
-        source_row_stride,
-        live_group_stride,
-        live_row_stride,
-        query_stride,
-        record_slot_stride,
-        record_slot_count,
-        CAPACITY,
-        WINDOW,
-    )
-    if not fold:
-        return
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    state = tl.load(base + 9).to(tl.pointer_type(STATE))
-    page_stride = tl.load(base + 10).to(tl.int64)
-    head_stride = tl.load(base + 11).to(tl.int64)
-    value_stride = tl.load(base + 12).to(tl.int64)
-    key_stride = tl.load(base + 13).to(tl.int64)
+    pages = tl.load(base + _PAGES).to(tl.int64)
+    group = tl.load(groups + layer).to(tl.int64)
+    listed = (group >= 0) & (group < group_count)
+    source = tl.load(
+        sources + group * source_group_stride + row * source_row_stride,
+        mask=listed,
+        other=0,
+    ).to(tl.int64)
+    live = tl.load(
+        lives + group * live_group_stride + row * live_row_stride,
+        mask=listed,
+        other=0,
+    ).to(tl.int64)
+    begin = tl.load(starts + row * query_stride).to(tl.int64)
+    tokens = tl.load(starts + (row + 1) * query_stride).to(tl.int64) - begin
+    slot = tl.load(record_slots + row * record_slot_stride).to(tl.int64)
+    active = (
+        listed
+        & (source > 0)
+        & (source < pages)
+        & (live > 0)
+        & (live < pages)
+        & (tokens != 0)
+        & (slot >= 0)
+        & (slot < record_slot_count)
+    )
+    # The accepted count belongs to the request slot, not to either page.
+    count = tl.load(replay_length + slot * length_stride, mask=active, other=0)
+    overflow = (count < 0) | (count > CAPACITY - WINDOW)
+    if not (active & (overflow | (source != live))):
+        return
+    # The bound keeps the fold loop's trip count known to the compiler.
+    count = tl.minimum(
+        tl.where(overflow & (count > 0) & (count <= CAPACITY), count, 0), CAPACITY
+    )
+    state = tl.load(base + _STATE).to(tl.pointer_type(STATE))
+    page_stride = tl.load(base + _STATE_PAGE_STRIDE).to(tl.int64)
+    head_stride = tl.load(base + _STATE_HEAD_STRIDE).to(tl.int64)
+    value_stride = tl.load(base + _STATE_VALUE_STRIDE).to(tl.int64)
+    key_stride = tl.load(base + _STATE_KEY_STRIDE).to(tl.int64)
     source_page = state + source * page_stride
     live_page = state + live * page_stride
     u = correction + slot * correction_strides[0] + layer * correction_strides[1]
@@ -773,50 +744,130 @@ def retained_batched_consolidate_kernel(
             tl.store(live_page + tile, running.to(STATE), mask=mask)
 
 
-@triton.jit(do_not_specialize=_PREPARE_RUNTIME_ARGUMENTS)
-def retained_batched_reset_kernel(
+_MATERIALIZE_RUNTIME_ARGUMENTS = [
+    "group_count",
+    "group_start_stride",
+    "page_stride",
+    "record_slot_stride",
+    "record_slot_count",
+    "length_stride",
+]
+
+
+# Retraction folds pack CSR starts, pages and slots into one buffer, so
+# these slices may start at any element.
+@triton.jit(
+    do_not_specialize=_MATERIALIZE_RUNTIME_ARGUMENTS,
+    do_not_specialize_on_alignment=["group_starts", "pages", "record_slots"],
+)
+def retained_batched_materialize_kernel(
     descriptors,
     groups,
-    sources,
-    lives,
-    starts,
+    group_starts,
+    pages,
     record_slots,
-    batch,
+    replay_length,
+    correction,
+    retained_key,
+    retained_decay,
     group_count,
-    source_group_stride,
-    source_row_stride,
-    live_group_stride,
-    live_row_stride,
-    query_stride,
+    group_start_stride,
+    page_stride,
     record_slot_stride,
     record_slot_count,
+    length_stride,
+    correction_strides,
+    key_strides,
+    decay_strides,
     CAPACITY: tl.constexpr,
-    WINDOW: tl.constexpr,
-    BLOCK: tl.constexpr,
+    STATE: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    KEYS: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
-    """Clear the length of every row the consolidation folded, BLOCK rows a program."""
-    layer = tl.program_id(0).to(tl.int64)
-    row = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    _, _, _, length, _, active, valid, fold = retained_prepare_rows(
-        descriptors,
-        groups,
-        sources,
-        lives,
-        starts,
-        record_slots,
-        layer,
-        row,
-        batch,
-        group_count,
-        source_group_stride,
-        source_row_stride,
-        live_group_stride,
-        live_row_stride,
-        query_stride,
-        record_slot_stride,
-        record_slot_count,
-        CAPACITY,
-        WINDOW,
-    )
-    tl.device_assert(valid | (active == 0), "invalid retained history interval")
-    tl.store(length, 0, mask=fold)
+    """Fold CSR-grouped retracted victim records into ``state[page]`` in place.
+
+    Counts outside ``(0, CAPACITY]`` leave state untouched.
+    """
+    layer, local_row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    base = descriptors + layer * _DESCRIPTOR_COLUMNS
+    pages_cap = tl.load(base + _PAGES).to(tl.int64)
+    group = tl.load(groups + layer).to(tl.int64)
+    listed = (group >= 0) & (group < group_count)
+    g_begin = tl.load(
+        group_starts + group * group_start_stride, mask=listed, other=0
+    ).to(tl.int64)
+    g_end = tl.load(
+        group_starts + (group + 1) * group_start_stride, mask=listed, other=0
+    ).to(tl.int64)
+    if not (listed & (local_row < g_end - g_begin)):
+        return
+    idx = g_begin + local_row
+    page = tl.load(pages + idx * page_stride).to(tl.int64)
+    slot = tl.load(record_slots + idx * record_slot_stride).to(tl.int64)
+    if not ((page > 0) & (page < pages_cap) & (slot >= 0) & (slot < record_slot_count)):
+        return
+    count = tl.load(replay_length + slot * length_stride)
+    if count <= 0 or count > CAPACITY:
+        return
+    # A no-op at run time: the guard above returned for counts past CAPACITY,
+    # but the compiler does not carry that bound past the branch, so this
+    # minimum is what bounds the fold loop's trip count by CAPACITY.
+    count = tl.minimum(count, CAPACITY)
+    state = tl.load(base + _STATE).to(tl.pointer_type(STATE))
+    state_page_stride = tl.load(base + _STATE_PAGE_STRIDE).to(tl.int64)
+    head_stride = tl.load(base + _STATE_HEAD_STRIDE).to(tl.int64)
+    value_stride = tl.load(base + _STATE_VALUE_STRIDE).to(tl.int64)
+    key_stride = tl.load(base + _STATE_KEY_STRIDE).to(tl.int64)
+    live_page = state + page * state_page_stride
+    u = correction + slot * correction_strides[0] + layer * correction_strides[1]
+    k = retained_key + slot * key_strides[0] + layer * key_strides[1]
+    d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
+    keys = tl.arange(0, KEYS)
+    key_mask = keys < DIM
+    keys64 = keys.to(tl.int64)
+    for head in range(tl.program_id(2), HEADS, tl.num_programs(2)):
+        head64 = head.to(tl.int64)
+        for start in range(0, DIM, ROWS):
+            values = start + tl.arange(0, ROWS)
+            value_mask = values < DIM
+            values64 = values.to(tl.int64)
+            mask = value_mask[:, None] & key_mask[None, :]
+            tile = (
+                head64 * head_stride
+                + values64[:, None] * value_stride
+                + keys64[None, :] * key_stride
+            )
+            running = tl.load(live_page + tile, mask=mask, other=0).to(tl.float32)
+            for first in range(0, count, _FOLD_RECORDS):
+                for offset in tl.static_range(_FOLD_RECORDS):
+                    position = first + offset
+                    present = position < count
+                    pos64 = position.to(tl.int64)
+                    uv = tl.load(
+                        u
+                        + head64 * correction_strides[2]
+                        + pos64 * correction_strides[3]
+                        + values64 * correction_strides[4],
+                        mask=value_mask & present,
+                        other=0.0,
+                    )
+                    kv = tl.load(
+                        k
+                        + head64 * key_strides[2]
+                        + pos64 * key_strides[3]
+                        + keys64 * key_strides[4],
+                        mask=key_mask & present,
+                        other=-0.0,
+                    )
+                    dv = tl.load(
+                        d
+                        + head64 * decay_strides[2]
+                        + pos64 * decay_strides[3]
+                        + keys64 * decay_strides[4],
+                        mask=key_mask & present,
+                        other=1.0,
+                    )
+                    running = running * dv[None, :] + uv[:, None] * kv[None, :]
+            tl.store(live_page + tile, running.to(STATE), mask=mask)

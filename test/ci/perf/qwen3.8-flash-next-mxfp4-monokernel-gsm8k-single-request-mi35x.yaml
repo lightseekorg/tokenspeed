@@ -31,8 +31,6 @@ model_sources:
 runner:
   labels:
     - amd-mi35x-2gpu-test
-# Non-blocking until later runs confirm perf_reference.
-optional: true
 env:
   CI: "true"
 install:
@@ -78,10 +76,12 @@ perf:
     --output .ci-artifacts/published/gsm8k-single-request/requests.jsonl
 report:
   github_step_summary: true
-perf_threshold: 0.9
+perf_threshold: 0.95
 # Values are [Latency (tps/user), Throughput (tps/gpu)].
 #
-# Rounded down from the median of three runs on this runner (443.0 tok/s per
-# request, 401.7 tok/s per GPU, 122 / 128 correct).
+# Set from 37 main runs on this runner, through 2e9583db7: 586-599 tok/s per
+# request and 521-543 tok/s per GPU, apart from one run at 569 / 490 (at
+# a3db01e8d) that this floor fails. The reference sits just below the latest
+# run (586.3 / 529.4), so the gate fails a slowdown of about 5%.
 perf_reference:
-  1: [440, 400]
+  1: [585, 525]

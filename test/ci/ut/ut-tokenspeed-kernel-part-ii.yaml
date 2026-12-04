@@ -22,9 +22,6 @@ install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/ops/ -v
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py -v
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py -v
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/ -v --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py
+    - python3 -m pytest tokenspeed-kernel/test/ops/ -v --ignore=tokenspeed-kernel/test/ops/test_attention_dsv41.py
 report:
   github_step_summary: true

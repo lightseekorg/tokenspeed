@@ -40,10 +40,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("tokens,heads", [(1, 32), (8, 32), (37, 64), (513, 32)])
 def test_quantize_index_query_weights_matches_quantizer_then_combine(
-    weights_dtype, tokens, heads
+    weights_dtype, tokens, heads, logits_dtype
 ):
     torch.manual_seed(tokens + heads)
     softmax_scale = 128**-0.5 * heads**-0.5
@@ -60,8 +61,13 @@ def test_quantize_index_query_weights_matches_quantizer_then_combine(
         scale_encoding="float32",
     )
     ref_w = combine_topk_weights(weights, ref_scale, softmax_scale)
-    got_q, got_w = quantize_index_query_weights(q, weights, softmax_scale)
+    got_q, got_w = quantize_index_query_weights(
+        q,
+        weights,
+        softmax_scale,
+        weights_out=torch.empty(weights.shape, device=q.device, dtype=logits_dtype),
+    )
 
     assert got_q.shape == (tokens, heads, 128) and got_q.is_contiguous()
     assert torch.equal(got_q.view(torch.uint8), ref_q.view_as(q).view(torch.uint8))
-    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_w, ref_w.to(logits_dtype))

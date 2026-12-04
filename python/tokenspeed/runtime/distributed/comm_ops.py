@@ -718,6 +718,54 @@ def try_combine_records(
     )
 
 
+def supports_gather_owned_topk(
+    rows: int,
+    topk: int,
+    group: Group,
+    rider_bytes: int,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Whether the group can run :func:`gather_owned_topk` on ``rows`` rows of
+    ``topk`` local candidates, each with ``rider_bytes`` of rider, as
+    ``CommBackend.supports_gather_owned_topk``. Host values only."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.supports_gather_owned_topk(rows, topk, group, rider_bytes)
+
+
+def gather_owned_topk(
+    scores: torch.Tensor,
+    positions: torch.Tensor,
+    local_page_table: torch.Tensor,
+    query_requests: torch.Tensor,
+    group: Group,
+    *,
+    page_size: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    rider: torch.Tensor | None = None,
+    gathered_rider: torch.Tensor | None = None,
+    backend: CommBackend | None = None,
+) -> None:
+    """This rank's share of the global top-k over ``group``'s local
+    candidates as local slots, without gathering the scores, and every
+    rank's ``rider`` rows; see ``CommBackend.gather_owned_topk``."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.gather_owned_topk(
+        scores,
+        positions,
+        local_page_table,
+        query_requests,
+        group,
+        page_size=page_size,
+        out=out,
+        lens_out=lens_out,
+        rider=rider,
+        gathered_rider=gathered_rider,
+    )
+
+
 def all_gather(
     tensor: torch.Tensor,
     group: Group,

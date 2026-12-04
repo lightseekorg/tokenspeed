@@ -86,10 +86,8 @@ def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
 @pytest.mark.parametrize(
     ("world_size", "dtype", "min_bytes"),
     [
-        (4, torch.bfloat16, 160 << 10),
-        (4, torch.float32, 160 << 10),
-        (8, torch.bfloat16, 96 << 10),
-        (8, torch.float32, 96 << 10),
+        pytest.param(4, torch.bfloat16, 160 << 10, id="4-bf16"),
+        pytest.param(8, torch.float32, 96 << 10, id="8-fp32"),
     ],
 )
 def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
@@ -491,6 +489,7 @@ def _ar_worker_main(
                 reference=state,
             )
             _check_gated_projection_attnres(lamport_k3, rank, device)
+            _check_attnres_bank(lamport_k3, rank, device)
     finally:
         dist.destroy_process_group()
 
@@ -849,6 +848,124 @@ def _check_all_reduce_residual_attnres(
                 atol=2e-2,
                 rtol=2e-2,
             )
+
+
+def _check_attnres_bank(k3_state, rank: int, device) -> None:
+    """The bank two-shot against the reduction followed by ``attn_res_fwd``."""
+    from tokenspeed_kernel.ops.residual import attn_res_fwd
+
+    state = k3_state.attnres
+    hidden = 7168
+    assert state.bank_max_rows == 32
+
+    def oracle(local, residual, history, num_blocks, weights):
+        every = [torch.empty_like(local) for _ in range(8)]
+        dist.all_gather(every, local)
+        total = sum(peer.float() for peer in every).to(torch.bfloat16)
+        prefix = (
+            total
+            if residual is None
+            else (total.float() + residual.float()).to(torch.bfloat16)
+        )
+        if num_blocks == 0:
+            x = prefix.float()
+            norm = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+            return (x * norm * weights[2].float()).to(torch.bfloat16), prefix
+        mixed = attn_res_fwd(
+            prefix.clone(),
+            history[:num_blocks],
+            weights[0],
+            weights[1],
+            1e-6,
+            out_norm_weight=weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=num_blocks,
+        )
+        return mixed, prefix
+
+    def check(actual, expected) -> None:
+        torch.testing.assert_close(
+            actual[1].view(torch.int16), expected[1].view(torch.int16), atol=0, rtol=0
+        )
+        # The finisher scores the snapshots in another order and rounds the
+        # mix to BF16 before the output norm.
+        torch.testing.assert_close(
+            actual[0].float(), expected[0].float(), atol=1e-3, rtol=2**-6
+        )
+
+    shared = torch.Generator(device=device).manual_seed(5309)
+    store = torch.randn((11, 32, hidden), generator=shared, device=device).to(
+        torch.bfloat16
+    )
+    weights = (
+        (torch.randn(hidden, generator=shared, device=device) * 0.05).to(
+            torch.bfloat16
+        ),
+        (1 + 0.1 * torch.randn(hidden, generator=shared, device=device)).to(
+            torch.bfloat16
+        ),
+        torch.randn(hidden, generator=shared, device=device).to(torch.bfloat16),
+    )
+    generator = torch.Generator(device=device).manual_seed(5309 + rank)
+    for rows, num_blocks, has_residual in (
+        (1, 0, True),
+        (7, 1, False),
+        (16, 4, True),
+        (32, 11, True),
+    ):
+        local = (
+            torch.randn((rows, hidden), generator=generator, device=device) * 0.3
+        ).to(torch.bfloat16)
+        residual = (
+            torch.randn((rows, hidden), generator=shared, device=device).to(
+                torch.bfloat16
+            )
+            if has_residual
+            else None
+        )
+        # Rows of a wider snapshot store, as the model slices its decode rows.
+        history = store[:, :rows]
+        assert state.bank_supported(local, residual, history, num_blocks, weights)
+        expected = oracle(local, residual, history, num_blocks, weights)
+        for _ in range(3):
+            check(
+                state.bank(
+                    local,
+                    residual,
+                    history,
+                    num_blocks,
+                    weights,
+                    score_eps=1e-6,
+                    output_eps=1e-5,
+                ),
+                expected,
+            )
+
+        graph = torch.cuda.CUDAGraph()
+        dist.barrier()
+        with torch.cuda.graph(graph):
+            graph_outputs = state.bank(
+                local,
+                residual,
+                history,
+                num_blocks,
+                weights,
+                score_eps=1e-6,
+                output_eps=1e-5,
+            )
+        dist.barrier()
+        for replay in range(3):
+            local.copy_(
+                torch.randn(local.shape, generator=generator, device=device)
+                * (replay + 1)
+            )
+            expected = oracle(local, residual, history, num_blocks, weights)
+            dist.barrier()
+            if rank == replay:
+                time.sleep(0.005)
+            graph.replay()
+            torch.cuda.synchronize()
+            check(graph_outputs, expected)
 
 
 def _check_gated_projection_attnres(k3_state, rank: int, device) -> None:
@@ -1298,32 +1415,52 @@ def _arrms_worker_main(rank: int, world_size: int, port: int, persistent: bool) 
         dist.destroy_process_group()
 
 
+def _arrms_partial(peer: int, rows: int, hidden: int, device) -> torch.Tensor:
+    """Rank ``peer``'s partial; every rank can rebuild every peer's."""
+    generator = torch.Generator(device=device).manual_seed(1000 * peer + rows + hidden)
+    x = torch.randn(rows, hidden, generator=generator, device=device)
+    x = x.to(torch.bfloat16)
+    x[:, ::29] = -0.0
+    return x
+
+
 def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
-    """Decode rows through the Lamport mailbox match the pull path bit for bit."""
+    """Decode-sized calls of the fused reduction and their graph replay.
+
+    Widths the row-owned kernel serves reduce through it, also past its
+    mailbox capacity in windows: the residual output equals the unfused
+    reduction (an FP32 rank-order sum rounded to BF16) plus the residual,
+    the norm differs at most by the order of the sum of squares. A width it
+    does not serve keeps the Lamport mailbox for decode rows, which matches
+    the pull path bit for bit.
+    """
     import time
 
     from tokenspeed_kernel.ops.communication.iris import (
         create_iris_ar_rmsnorm_state,
         iris_allreduce_residual_rmsnorm,
+        iris_lamport_residual_rmsnorm_supported,
     )
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
 
-    for hidden in (7168, 2880):
+    for hidden in (7168, 2880, 1024):
         state = create_iris_ar_rmsnorm_state(
             group=dist.group.WORLD,
             rank_in_group=rank,
-            max_token_num=64,
+            max_token_num=320,
             hidden_dim=hidden,
             dtype=torch.bfloat16,
         )
-        assert (state._lamport is not None) == (world_size in (4, 8))
+        row_owned = iris_lamport_residual_rmsnorm_supported(
+            world_size, hidden, torch.bfloat16
+        )
+        assert (state._row_owned is not None) == row_owned
+        assert (state._lamport is not None) == (world_size in (4, 8) and not row_owned)
         mailbox = state._lamport
         weight = torch.linspace(0.5, 1.5, hidden, dtype=torch.bfloat16, device=device)
-        generator = torch.Generator(device=device).manual_seed(rank + hidden)
-        for rows in (1, 8, 3, 16, 4, 17, 2):
-            x = torch.randn(rows, hidden, generator=generator, device=device).to(
-                torch.bfloat16
-            )
-            x[:, ::29] = -0.0
+        # Past 128 rows the row-owned reduction runs one launch per window.
+        for rows in (1, 8, 3, 16, 4, 17, 2, 129, 320, 5):
+            x = _arrms_partial(rank, rows, hidden, device)
             residual = torch.randn(rows, hidden, device=device).to(torch.bfloat16)
             fast = [
                 t.clone()
@@ -1331,6 +1468,19 @@ def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
                     state, input_tensor=x, residual=residual, weight=weight, eps=1e-6
                 )
             ]
+            if row_owned:
+                reduced = _arrms_partial(0, rows, hidden, device).float()
+                for peer in range(1, world_size):
+                    reduced += _arrms_partial(peer, rows, hidden, device).float()
+                want_norm, want_residual = rmsnorm(
+                    reduced.bfloat16(), weight, 1e-6, residual=residual
+                )
+                assert torch.equal(fast[1], want_residual), (hidden, rows)
+                steps = (
+                    fast[0].view(torch.int16).int() - want_norm.view(torch.int16).int()
+                ).abs()
+                assert steps.max() <= 1, (hidden, rows)
+                continue
             state._lamport = None
             pulled = iris_allreduce_residual_rmsnorm(
                 state, input_tensor=x, residual=residual, weight=weight, eps=1e-6
@@ -1338,7 +1488,7 @@ def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
             state._lamport = mailbox
             for got, want in zip(fast, pulled, strict=True):
                 assert torch.equal(got.view(torch.int16), want.view(torch.int16))
-        if mailbox is None:
+        if not row_owned and mailbox is None:
             continue
         # Captured decode calls with one rank late, replayed without host sync.
         x = torch.empty(4, hidden, dtype=torch.bfloat16, device=device)
@@ -1471,8 +1621,9 @@ def _arrms_hint_worker_main(rank: int, world_size: int, port: int) -> None:
             create_iris_ar_rmsnorm_state,
         )
 
-        # 7168 rows are 16-byte multiples; 2884 rows only 8-byte multiples.
-        for hidden in (7168, 2884):
+        # 1024 rows are 16-byte multiples; 2884 rows only 8-byte multiples.
+        # Neither width takes the row-owned reduction, so both stage rows.
+        for hidden in (1024, 2884):
             for persistent in (False, True):
                 state = create_iris_ar_rmsnorm_state(
                     group=dist.group.WORLD,

@@ -38,6 +38,9 @@ if TYPE_CHECKING:
         ProducerAllReduce,
     )
     from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+        IrisTopkGatherMerge,
+    )
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
     )
@@ -46,6 +49,9 @@ if TYPE_CHECKING:
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
 _DEFAULT_ALL_REDUCE_MAX_BYTES = 512 * 1024
+# Fewer decode rows keep the gathered owned top-k: the gather-merge's
+# whole-row round, which skewed rows take, costs more than it saves there.
+_TOPK_MERGE_MIN_ROWS = 48
 
 
 class IrisBackend(CommBackend):
@@ -63,6 +69,7 @@ class IrisBackend(CommBackend):
         self._ordinary_all_reduces: dict[Group, ProducerAllReduce] = {}
         self._pull_exchanges: dict[Group, IrisPullExchange] = {}
         self._word_maxes: dict[Group, LamportWordMax] = {}
+        self._topk_merges: dict[Group, IrisTopkGatherMerge] = {}
         self._producer_direct_max_bytes = producer_direct_max_bytes
         self._max_numel = (
             min(producer_direct_max_bytes, _DEFAULT_ALL_REDUCE_MAX_BYTES)
@@ -124,6 +131,50 @@ class IrisBackend(CommBackend):
         ):
             return None
         return reduction
+
+    def install_topk_merge(self, group: Group, state: "IrisTopkGatherMerge") -> None:
+        """Bind a prepared top-k gather-merge without replacing captured
+        mailboxes."""
+        previous = self._topk_merges.get(group)
+        if previous is not None and previous is not state:
+            raise RuntimeError("cannot replace a prepared Iris top-k gather-merge")
+        self._topk_merges[group] = state
+
+    def supports_gather_owned_topk(
+        self, rows: int, topk: int, group: Group, rider_bytes: int
+    ) -> bool:
+        state = self._topk_merges.get(group)
+        return (
+            state is not None
+            and rows >= _TOPK_MERGE_MIN_ROWS
+            and state.serves(rows, topk, rider_bytes)
+        )
+
+    def gather_owned_topk(
+        self,
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        group: Group,
+        *,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+        rider: torch.Tensor | None = None,
+        gathered_rider: torch.Tensor | None = None,
+    ) -> None:
+        self._topk_merges[group].select(
+            scores,
+            positions,
+            local_page_table,
+            query_requests,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+            rider=rider,
+            gathered_rider=gathered_rider,
+        )
 
     def install_pull_exchange(self, group: Group, state: "IrisPullExchange") -> None:
         """Bind a prepared pull exchange without replacing captured storage."""

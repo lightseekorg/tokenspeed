@@ -79,6 +79,7 @@ class MoeBackend(Enum):
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     FLASHINFER_CUTLASS = "flashinfer_cutlass"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
+    FLASHINFER_CAKE = "flashinfer_cake"
     GLUON_PETIT = "gluon_petit"
 
     DEEP_GEMM = "deep_gemm"
@@ -91,8 +92,10 @@ class MoeBackend(Enum):
         # participate through registration and need no new enum member here.
         from tokenspeed_kernel.registry import KernelRegistry
 
-        if not isinstance(value, str) or not KernelRegistry.get().get_for_operator(
-            "moe", "apply", solution=value
+        # Name validation reads declarations; SDK availability belongs to planning.
+        if not isinstance(value, str) or not any(
+            spec.solution == value
+            for spec in KernelRegistry.get().list_kernels(family="moe", mode="apply")
         ):
             return None
         member = object.__new__(cls)
@@ -120,6 +123,9 @@ class MoeBackend(Enum):
 
     def is_flashinfer_cutedsl(self):
         return self == MoeBackend.FLASHINFER_CUTEDSL
+
+    def is_flashinfer_cake(self):
+        return self == MoeBackend.FLASHINFER_CAKE
 
     def is_gluon_petit(self):
         return self == MoeBackend.GLUON_PETIT

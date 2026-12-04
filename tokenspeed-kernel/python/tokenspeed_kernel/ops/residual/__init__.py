@@ -24,6 +24,10 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -814,8 +818,8 @@ def try_mhc_shifted_post_pre_norm(
         The input uses ``pre``, not the newly generated pre-mix. All tensors
         must be contiguous and colocated on an SM100-family GPU, with H a
         positive multiple of 1024 and 0<T<=2**20. Inputs are never mutated.
-        Not safe under CUDA graph replay: split barriers can read the previous
-        replay's partials.
+        Before CUDA graph capture, warm up on the capture stream to initialize
+        MegaMHC's split barriers.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
 
@@ -1257,8 +1261,10 @@ __all__ = [
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
+    "prepare_mhc_decode_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
+    "try_mhc_decode_boundary",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]

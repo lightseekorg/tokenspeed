@@ -51,8 +51,14 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.thirdparty.flashinfer.kda import cutedsl_kda_prefill
+from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
+    KdaPrefillPlan,
+    build_kda_prefill_plan,
+)
 
-_SUPPORTED_ARCHES = frozenset({ArchVersion(10, 0), ArchVersion(10, 3)})
+_SUPPORTED_ARCHES = frozenset(
+    {ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7)}
+)
 
 
 def cutedsl_kda_supported() -> bool:
@@ -75,21 +81,28 @@ __all__ = ["cutedsl_kda_chunk_prefill", "cutedsl_kda_supported"]
     solution="cutedsl_kda",
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
     priority=Priority.SPECIALIZED,
     traits={
         "prefill_capacity": frozenset({True}),
+        "prefill_plan": frozenset({True}),
         "recurrent_layout": frozenset({"v_major"}),
     },
 )
 def cutedsl_kda_nvidia_paged_prefill(
-    *, capacity: KdaPrefillCapacity | None, **kwargs
+    *,
+    capacity: KdaPrefillCapacity | None,
+    plan: KdaPrefillPlan | None,
+    plan_layer: int,
+    **kwargs,
 ) -> KdaPrefillResult:
     """Use tensor extent and live boundaries after the facade admits capacity."""
-    return _nvidia_kda_prefill(cutedsl_kda_chunk_prefill, **kwargs)
+    return _nvidia_kda_prefill(
+        cutedsl_kda_chunk_prefill, plan=plan, plan_layer=plan_layer, **kwargs
+    )
 
 
 def cutedsl_kda_chunk_prefill(
@@ -106,6 +119,8 @@ def cutedsl_kda_chunk_prefill(
     cu_seqlens_cpu: torch.Tensor | None = None,
     lower_bound: float | None = None,
     beta_is_logit: bool = True,
+    plan: KdaPrefillPlan | None,
+    plan_layer: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scan BF16 Q/K/V views with FlashInfer's CuTe kernels.
 
@@ -113,7 +128,9 @@ def cutedsl_kda_chunk_prefill(
     logits. State uses FP32 [sequences, H, V, K]. Packed inputs have B=1
     and device sequence boundaries; fixed batches flatten without copying.
     The CPU boundary mirror is retained for the shared facade contract;
-    this backend generates its plan from device boundaries without a D2H.
+    this backend plans from device boundaries without a D2H. ``plan`` is a
+    ``build_kda_prefill_plan`` shared by the batch's layers, ``plan_layer``
+    this launch's row in it; without one, this call builds its own.
     Returns BF16 output and a separate FP32 final state.
     """
     if not beta_is_logit:
@@ -138,6 +155,9 @@ def cutedsl_kda_chunk_prefill(
         initial_state = torch.zeros(
             sequences, heads, dim, dim, dtype=torch.float32, device=q.device
         )
+    cu_seqlens = cu_seqlens.to(torch.int64)
+    if plan is None:
+        plan = build_kda_prefill_plan(cu_seqlens, heads=heads, layers=1)
     out, final_state = cutedsl_kda_prefill(
         q,
         k,
@@ -147,8 +167,10 @@ def cutedsl_kda_chunk_prefill(
         A_log,
         dt_bias,
         initial_state=initial_state.float().contiguous(),
-        cu_seqlens=cu_seqlens.to(torch.int64),
+        cu_seqlens=cu_seqlens,
         lower_bound=lower_bound,
+        plan=plan,
+        plan_layer=plan_layer,
     )
     return out.view(batch, tokens, heads, dim), final_state
 
@@ -162,7 +184,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -192,8 +214,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         spec_query_len: int,
         lower_bound: float | None,
         out: torch.Tensor,
-        record_metadata: torch.Tensor | None,
-        record_stamps: torch.Tensor | None,
     ) -> torch.Tensor:
         """Verify candidates and save current-window recovery records.
 
@@ -206,9 +226,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         offsets for windows of at most spec_query_len tokens. retained_history
         owns FP32 correction, normalized key and multiplicative decay records
         and writes candidates after each request slot's accepted length.
-        record_metadata is INT64 [batch, 3] (slot, generation,
-        absolute start) and record_stamps INT64 [slots, capacity, 2]; both may
-        be None only for unstamped diagnostics.
 
         Inputs the CuTe DSL kernel cannot address run the Triton verify
         instead: token rows or state not 16-byte aligned, state tiles that are
@@ -254,8 +271,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
                 spec_query_len=spec_query_len,
                 lower_bound=lower_bound,
                 out=out,
-                record_metadata=record_metadata,
-                record_stamps=record_stamps,
             )
         return recoverssm_verify(
             q,
@@ -272,8 +287,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             state_indices=state_indices,
             spec_query_len=spec_query_len,
             out=out,
-            record_metadata=record_metadata,
-            record_stamps=record_stamps,
         )
 
     @register_kernel(
@@ -283,7 +296,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -324,8 +337,8 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
 
         Same results as the split producers (``f_a_out @ f_b_weight.T`` and
         ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify``:
-        outputs, correction and key/gate records, stamps, and the
-        pre-convolution rows in ``retained_records.original_qkv``. The recurrent
+        outputs, correction and key/gate records, and the pre-convolution rows
+        in ``retained_records.original_qkv``. The recurrent
         and convolution states are read only. Inputs the CuTe DSL kernel
         cannot address run those split producers instead. ``output_norm``
         is applied before the store.
@@ -421,8 +434,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             num_heads,
             head_dim,
             out.view(rows, num_heads * head_dim),
-            retained_records.metadata,
-            retained_records.stamps,
             output_norm,
         )
         return out if output_norm is None else out.view(rows, num_heads * head_dim)
@@ -434,7 +445,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -477,8 +488,8 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
 
         Same results as the split producers (``f_a_out @ f_b_weight.T`` and
         ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for
-        windows of 2 to 16 tokens: outputs, correction and key/gate records,
-        stamps, and the pre-convolution rows in ``retained_records.original_qkv``.
+        windows of 2 to 16 tokens: outputs, correction and key/gate records, and
+        the pre-convolution rows in ``retained_records.original_qkv``.
         The recurrent and convolution states are read only. Inputs the CuTe
         DSL kernel cannot address run those split producers instead.
         ``output_norm`` is applied before the store.
@@ -572,8 +583,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             head_dim,
             draft_token_num,
             out.view(rows, num_heads * head_dim),
-            retained_records.metadata,
-            retained_records.stamps,
             output_norm,
         )
         return out if output_norm is None else out.view(rows, num_heads * head_dim)

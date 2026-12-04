@@ -61,7 +61,6 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
     CONV_TAPS,
     _bf16,
     _check_output_norm,
-    _check_records,
     _silu,
     _transpose_sum,
     fused_verify_step_supported,
@@ -83,6 +82,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _unpack_bf16x4,
     _value_tile_rows,
 )
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 
 __all__ = ["fused_verify_window", "fused_verify_window_supported"]
 
@@ -94,9 +94,10 @@ NORM_GROUPS = DIM // 32
 
 
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
+    applied_length,
     fake_retained_arguments,
     retained_arguments,
-    retained_length,
+    retained_count,
     retained_row,
 )
 
@@ -218,10 +219,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
         capacity: int,
         bounded_gate: bool,
         factored: bool,
-        has_metadata: bool,
         gated_norm: bool,
         smem_floor: int,
         copy_records: bool,
+        enable_pdl: bool,
     ) -> None:
         super().__init__(
             DIM,
@@ -231,8 +232,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
             capacity,
             bounded_gate,
             factored,
-            has_metadata,
         )
+        self.enable_pdl = enable_pdl
         self.heads = heads
         self.width = heads * DIM
         self.cluster = DIM // value_tile_rows
@@ -322,25 +323,17 @@ class FusedVerifyWindow(RecoverSsmVerify):
         a_log: cute.Tensor,
         dt_bias: cute.Tensor,
         retained: tuple,
-        ring_capacity: Int64,
         correction: cute.Tensor,
         original: cute.Tensor,
         out: cute.Tensor,
         query_start_loc: cute.Tensor,
         state_indices: cute.Tensor,
-        metadata: cute.Tensor | None,
-        stamps: cute.Tensor | None,
         gate: cute.Tensor | None,
         norm_weight: cute.Tensor | None,
         lower_bound: Float32,
         norm_eps: Float32,
         stream: CUstream,
     ):
-        metadata_ptr = None
-        stamps_ptr = None
-        if const_expr(self.has_metadata):
-            metadata_ptr = metadata.iterator
-            stamps_ptr = stamps.iterator
         gate_ptr = None
         norm_weight_ptr = None
         gate_token_stride = Int64(0)
@@ -358,14 +351,11 @@ class FusedVerifyWindow(RecoverSsmVerify):
             a_log.iterator,
             dt_bias.iterator,
             retained,
-            ring_capacity,
             correction.iterator,
             original.iterator,
             out.iterator,
             query_start_loc.iterator,
             state_indices.iterator,
-            metadata_ptr,
-            stamps_ptr,
             gate_ptr,
             norm_weight_ptr,
             lower_bound,
@@ -386,7 +376,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             cluster=[self.cluster, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -401,14 +391,11 @@ class FusedVerifyWindow(RecoverSsmVerify):
         a_log,
         dt_bias,
         retained: tuple,
-        ring_capacity: Int64,
         correction,
         original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         gate,
         norm_weight,
         lower_bound: Float32,
@@ -474,14 +461,18 @@ class FusedVerifyWindow(RecoverSsmVerify):
             # Pairs with the wait before the first store into a peer.
             cute.arch.cluster_arrive_relaxed()
         cute.arch.barrier()
-        # Loaded once, early: phase 1 branches on it.
+        # Loaded once, early: phase 1 branches on it. Bounded by
+        # ``applied_length`` only once every warp uses it, after the row loads.
         count = Int32(0)
         history_keys, history_decays, history_us = self._early_history_registers()
         if const_expr(self.preload_history_channel):
             history_keys = cute.make_rmem_tensor((self.history_rows,), Float32)
             history_decays = cute.make_rmem_tensor((self.history_rows,), Float32)
         if live:
-            count = retained_length(retained, slot)
+            count = retained_count(retained, slot)
+            if const_expr(self.early_history_loads):
+                # The early record loads branch on it at once.
+                count = applied_length(count, self.capacity - W)
             self._start_early_history(
                 retained,
                 slot,
@@ -534,27 +525,19 @@ class FusedVerifyWindow(RecoverSsmVerify):
         if live:
             # After this warp's own loads. A 32-row tile prefetches every
             # position the records can take, so its last warp does not wait
-            # for the count before its row loads; larger tiles prefetch the
-            # counted records, their wait for the count overlapping the loads.
+            # for the count before its row loads; a 64-row tile prefetches the
+            # counted records, its wait for the count overlapping the loads.
             prefetched = count
             if const_expr(self.value_tile_rows == 32):
                 prefetched = Int32(max(self.capacity - W, 0))
-            if const_expr(not self.copy_records):
+            if const_expr(not self.copy_records and not self.early_history_loads):
                 self._prefetch_records(
                     retained, slot, head, value_start, prefetched, warp, lane
                 )
 
-        # The metadata was written before this forward; the previous launch's
-        # rows are not, but their addresses need only the batch layout, so
-        # they are formed before the wait and every row load issues right
-        # after it.
-        stamp_slot = Int64(request)
-        generation = Int64(0)
-        start = Int64(0)
-        if const_expr(self.has_metadata):
-            stamp_slot = Int64(_load(metadata, request * 3))
-            generation = Int64(_load(metadata, request * 3 + 1))
-            start = Int64(_load(metadata, request * 3 + 2))
+        # The previous launch's rows are not ready yet, but their addresses
+        # need only the batch layout, so they are formed before the wait and
+        # every row load issues right after it.
         raw_offsets = []
         for item in cutlass.range_constexpr(self.conv_items):
             for t in cutlass.range_constexpr(W):
@@ -584,6 +567,9 @@ class FusedVerifyWindow(RecoverSsmVerify):
             gate_inputs = [_ldg_b32x2(address) for address in gate_addresses]
             raw_beta = _load(beta, beta_offset)
             logits = [_load(gate, offset) for offset in logit_offsets]
+            if const_expr(not self.early_history_loads):
+                # Every warp uses the count from here on.
+                count = applied_length(count, self.capacity - W)
             if const_expr(self.copy_records):
                 if live:
                     self._copy_records(
@@ -635,17 +621,6 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     shared.sums[self.sums.beta + tidx] = _div(
                         Float32(1.0), Float32(1.0) + _exp(-raw_beta.to(Float32))
                     )
-                if const_expr(self.has_metadata):
-                    # One CTA per request stamps the positions this window records.
-                    if (
-                        (value_tile == 0)
-                        & (head == 0)
-                        & (tidx < W)
-                        & (tidx < valid_tokens)
-                    ):
-                        self._stamp_position(
-                            stamps, stamp_slot, ring_capacity, start, generation, tidx
-                        )
                 decay_steps = self._project_window(
                     shared,
                     tidx,
@@ -752,8 +727,9 @@ class FusedVerifyWindow(RecoverSsmVerify):
 
         The last warp issues them, lane l for records l, l + 32, ..., after
         lane 0 posts their bytes on the records' mbarrier, which phase 1 waits
-        on. The prepare leaves at most ``capacity - window`` records, so they
-        fit the region's ``history_rows`` rows.
+        on. ``count`` is the applied length, at most ``capacity - window``
+        (0 when the prepare folded the records), so they fit the region's
+        ``history_rows`` rows.
         """
         K = self.key_dim
         VT = self.value_tile_rows
@@ -1059,7 +1035,6 @@ def _compile(
     slot_dtype: torch.dtype,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     norm_dtype: torch.dtype | None,
     beta_dtype: torch.dtype,
     param_dtype: torch.dtype,
@@ -1068,6 +1043,7 @@ def _compile(
     index_dtype: torch.dtype,
     smem_floor: int,
     copy_records: bool,
+    enable_pdl: bool,
 ):
     tokens = cute.sym_int()
     slots = cute.sym_int()
@@ -1094,10 +1070,6 @@ def _compile(
     out = make_fake_tensor(BFloat16, (tokens, width))
     query_start_loc = make_fake_tensor(_DTYPES[start_dtype], (cute.sym_int(),))
     state_indices = make_fake_tensor(_DTYPES[index_dtype], (batch,))
-    metadata = stamps = None
-    if has_metadata:
-        metadata = make_fake_tensor(Int64, (batch, 3))
-        stamps = make_fake_tensor(Int64, (cute.sym_int(), cute.sym_int(), 2))
     gate = norm_weight = None
     if norm_dtype is not None:
         gate = make_fake_tensor(BFloat16, (tokens, width))
@@ -1117,10 +1089,10 @@ def _compile(
         capacity,
         bounded_gate,
         factored,
-        has_metadata,
         norm_dtype is not None,
         smem_floor,
         copy_records,
+        enable_pdl,
     )
     return cute.compile(
         kernel,
@@ -1133,14 +1105,11 @@ def _compile(
         a_log,
         dt_bias,
         retained,
-        Int64(0),
         correction,
         original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         gate,
         norm_weight,
         Float32(0.0),
@@ -1170,7 +1139,6 @@ def _record_copy_smem(
     capacity: int,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     gated_norm: bool,
 ) -> int:
     """Shared memory of a 64-row-tile CTA that copies its records."""
@@ -1181,10 +1149,10 @@ def _record_copy_smem(
         capacity,
         bounded_gate,
         factored,
-        has_metadata,
         gated_norm,
         0,
         True,
+        False,
     ).smem_bytes
 
 
@@ -1197,7 +1165,6 @@ def _copies_records(
     capacity: int,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     gated_norm: bool,
     device: torch.device,
 ) -> bool:
@@ -1218,7 +1185,7 @@ def _copies_records(
         return False
     sms, _ = _two_per_sm(device.index)
     return ctas <= sms and _record_copy_smem(
-        heads, window, capacity, bounded_gate, factored, has_metadata, gated_norm
+        heads, window, capacity, bounded_gate, factored, gated_norm
     ) <= _smem_per_block(device.index)
 
 
@@ -1231,6 +1198,26 @@ def _smem_floor(ctas: int, device: torch.device) -> int:
     """
     sms, floor = _two_per_sm(device.index)
     return floor if sms < ctas <= 2 * sms else 0
+
+
+def _window_value_tile_rows(
+    batch: int, heads: int, window: int, device: torch.device
+) -> int:
+    """Value tile rows of a launch: ``_value_tile_rows``, retuned for SM107.
+
+    On SM107 (Kimi-K3 TP8 rank, W = 8, graph replay), 32-row tiles stay the
+    fastest while the grid holds at most two CTAs per SM, which
+    ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
+    tiles; 8 requests: 8.7 us, 9.5 us).
+    """
+    sms, _ = _two_per_sm(device.index)
+    if (
+        window <= 8
+        and current_platform().arch_version == ArchVersion(10, 7)
+        and batch * heads * (DIM // 32) <= 2 * sms
+    ):
+        return 32
+    return _value_tile_rows(batch, heads, window, DIM)
 
 
 def fused_verify_window_supported(
@@ -1316,8 +1303,6 @@ def fused_verify_window(
     head_dim: int,
     window: int,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     output_norm: KdaOutputNorm | None,
 ) -> torch.Tensor:
     """Run multi-token record verify with the gate and convolution producers fused.
@@ -1351,11 +1336,6 @@ def fused_verify_window(
         window: Tokens per request window, 2 to 16.
         out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
             ``output_norm`` its gated RMSNorm; written.
-        record_metadata: ``[batch, 3]`` int64 record slot, generation and
-            start position per request, or None to record request r at slot
-            r from position 0.
-        record_stamps: ``[slots, capacity, 2]`` int64 start and generation of
-            each record position, written with ``record_metadata``; else None.
         output_norm: The layer's gated output RMSNorm to apply before the
             store, or None to store the verify output.
 
@@ -1363,10 +1343,8 @@ def fused_verify_window(
         ``out``.
 
     Raises:
-        ValueError: If ``fused_verify_window_supported`` rejects the inputs,
-            the record metadata and stamps are not dense INT64 views of the
-            record layout, or the output norm's gate or weight are laid out
-            otherwise.
+        ValueError: If ``fused_verify_window_supported`` rejects the inputs or
+            the output norm's gate or weight are laid out otherwise.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:
@@ -1390,18 +1368,14 @@ def fused_verify_window(
         lower_bound,
     ):
         raise ValueError("CuTe DSL fused KDA verify window cannot address these inputs")
-    _check_records(
-        record_metadata, record_stamps, state_indices.shape[0], correction_cache
-    )
     _check_output_norm(output_norm, out, head_dim)
     bounded = lower_bound is not None
-    value_tile_rows = _value_tile_rows(
-        state_indices.shape[0], num_heads, window, head_dim
+    value_tile_rows = _window_value_tile_rows(
+        state_indices.shape[0], num_heads, window, mixed_qkv.device
     )
     ctas = state_indices.shape[0] * num_heads * (head_dim // value_tile_rows)
     factored = bounded and window * abs(lower_bound) <= FACTORED_DECAY
     capacity = correction_cache.shape[2]
-    has_metadata = record_metadata is not None
     copy_records = _copies_records(
         value_tile_rows,
         ctas,
@@ -1411,7 +1385,6 @@ def fused_verify_window(
         capacity,
         bounded,
         factored,
-        has_metadata,
         output_norm is not None,
         mixed_qkv.device,
     )
@@ -1425,7 +1398,6 @@ def fused_verify_window(
         retained_history.record_slots.dtype,
         bounded,
         factored,
-        has_metadata,
         None if output_norm is None else output_norm.weight.dtype,
         beta_logits.dtype,
         A_log.dtype,
@@ -1434,6 +1406,7 @@ def fused_verify_window(
         state_indices.dtype,
         _smem_floor(ctas, mixed_qkv.device),
         copy_records,
+        pdl_enabled(),
     )
     kernel(
         mixed_qkv,
@@ -1445,18 +1418,11 @@ def fused_verify_window(
         A_log,
         dt_bias.reshape(-1),
         retained_arguments(checkpoint_state, retained_history),
-        (
-            record_stamps.shape[1]
-            if record_stamps is not None
-            else correction_cache.shape[2]
-        ),
         correction_cache,
         original_qkv,
         out,
         query_start_loc,
         state_indices,
-        record_metadata,
-        record_stamps,
         None if output_norm is None else output_norm.gate,
         None if output_norm is None else output_norm.weight,
         float(lower_bound) if bounded else 0.0,

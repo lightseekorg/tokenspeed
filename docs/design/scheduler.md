@@ -45,6 +45,34 @@ Forward resources belong to the request's current FSM state. Admission may
 reuse a reference to those resources within one attempt; the reference must
 not cross a state transition or outlive the request.
 
+### Execution slots
+
+Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
+`Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
+workspace outside KV pages (e.g. KDA retained decode records) so it does not
+grow with `max_resident_requests`:
+
+- **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
+  acquisition).
+- **P / fused roles:** the request row (`-1` on `plan.remote_decode`, run by
+  the peer).
+
+Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
+
+- Rows in one batch hold distinct execution slots; a slot is released only once
+  no forward is in flight for its holder.
+- `execution_slot_fresh` is true only on a request's first forward under its
+  current `ForwardResources` (after admission, peer landing, or restore),
+  telling the runtime to clear that slot's workspace before the forward.
+- **Fold, then clear.** Retraction captures the victim's execution slot in
+  `state_folds` (column 1 of `state_folds_arrays()`) before releasing it, so a
+  later row in the same plan may take it fresh; the runtime runs folds ahead of
+  stores, copies, zeroing, fresh clears, and forward on the same stream.
+- **Only forwarded slots fold.** `liveDeferredStatePages` requires
+  `Request::ExecutionSlotForwarded()` (set on the first forward); a restored
+  victim retracted before its first resumed forward emits no fold, preventing
+  stale records from a prior owner overwriting its restored live block.
+
 ## 1. Admission is per chunk
 
 An optional `--chunk-prefill-kv-size` also bounds the KV read by a local
@@ -113,6 +141,60 @@ The D role probes Device and Host history and receives missing data from
 its peer.
 See [asynchronous L3](async-l3-cache.md) for lifetime and admission limits.
 
+**A shared L2 pool is asked before admission, never by it.** With
+`shared_l2_config` the rank's Host tier is the proxy of one Host L2 pool that
+every rank of the prefill and fused instances shares (the decode role does
+not use one): an owner process keeps the pool's index
+(`SharedL2Pool`, the Host L2 code over pages it holds no bytes of) and
+provider processes its bytes. The main rule is three sentences:
+
+1. At the head of each scheduling round a rank sends the prefixes of
+   its newly arrived prompts to the pool's owner in one blocking call, and
+   applies the answers before it plans.
+2. A hit is admitted like a local Host L2 hit: Device pages are allocated,
+   the pages are read from the pool by RDMA behind the forward, and the
+   prompt computes only the tokens after the hit.
+3. Pages a forward completes are written to the pool once that forward has
+   landed; the owner registers them under the Host L2's retention rules, and
+   every rank's later lookups can hit them.
+
+The scheduler's part of each sentence follows. The loop's part, and the one
+list of the special cases with where each is handled, is the *Shared L2
+pool* entry of `event-loop.md`.
+
+- *Lookups.* `StartSharedL2Lookups()` hands the runtime each waiting prompt's
+  lookup once, and none for a prompt whose Device prefix already covers what
+  it may reuse. Before a plan the runtime asks the owner about all of them
+  in one request, waits for the reply and applies the answers
+  (`ApplySharedL2Answers`), each of which names its prompt by its request
+  id; a `Submitted` prompt is absent from forward candidates until its
+  lookup is settled, that is answered or turned out not to be needed
+  (`AdmissionResources::shared_l2_lookup_state`). A miss is an answer that
+  names no page, and its prompt computes.
+- *Hits.* An answer becomes proxy Host entries, each standing for a pool
+  page the owner pinned under the answer's ticket; from there admission,
+  junction cuts and load-back are the Host L2 code. The prompt's
+  pre-admission state holds the entries
+  (`AdmissionResources::shared_l2_hit_blocks`): dropping it lets them go,
+  while a load-back the admission started holds its sources until its ACK.
+  Each plan drops a ticket's proxy entries from its answer's last one back,
+  up to the first one a waiting prompt or a load-back still holds, and
+  releases the tickets left without an entry: an entry nothing
+  holds stays while a later one of its ticket is held, and the owner keeps
+  the ticket's pages pinned meanwhile.
+- *Writes.* Publications are written to the pool from the write-through
+  store queue (`TierTransferManager::StartSharedL2Writes`): at most
+  `max_writes_in_flight` writes of `max_keys_per_write` blocks are in
+  flight, and only those pin their Device sources, until the runtime reports
+  each one done; the rest wait as keys. A plan starts them after its
+  admissions; a request's finish starts them too, before its pages are
+  released, so that the next plan's admissions cannot evict the pages those
+  writes read, and the next plan carries those writes, even one that runs no
+  forward. A write carries each State
+  checkpoint among its blocks (its tokens, page hashes and tail), which the
+  owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
+  touch) to its pool client and none blocks it.
+
 A first admission with no free request-pool row skips prefix matching; with
 prefix caching, the prompt was hashed when it was submitted. This is a slot
 constraint, not a KV capacity failure: it does not trigger retraction.
@@ -173,19 +255,20 @@ the drain, so its keys cannot keep a later plan waiting. Each probe uses fresh
 cache residency with this maintained key set; it does not rebuild the set or
 reuse a previous reachability result.
 
-Decode consumes an existing reserve in place when no page or pending State
-checkpoint became complete and no sliding-window block needs reclaiming; such
-a step needs no admission. Any other step publishes and admits on progress
-staged in place (see "resources and publication progress land when an
-admission succeeds" in §2), so a failed admission still leaves the request
-unchanged. Previously published checkpoint holders are
+Decode consumes an existing reserve and reclaims any expired sliding-window
+blocks in place when no page or pending State checkpoint became complete and no
+group needs new blocks; such a step needs no admission. Any other step
+publishes and admits on progress staged in place (see "resources and publication
+progress land when an admission succeeds" in §2), so a failed admission still
+leaves the request unchanged. Previously published checkpoint holders are
 released after the in-place step, as they are after a successful admission.
 
 Two adjustments ride on top of the raw chunk size. Both are pure token
 arithmetic kept out of the planner: how a chunk is cut lives in
 `scheduler/operations/prefill_chunk.h` (`PrefillChunkTokens` is the one
 entry both prefill paths call), what each group demands for it in
-`scheduler/operations/group_demands.h`.
+`scheduler/operations/group_demands.h` (`ReservePrefillDemands` and
+`ShapeReplayablePrefillDemands`).
 
 **Junction cut.** A chunk is never shortened to a page boundary: a prompt
 end publishes its partial page as a tail (§1.2), so a chunk ending mid-page
@@ -244,8 +327,15 @@ It picks the rule by the group's kind, never by call site:
   larger of two terms: a prefix hit (a shared page frees nothing when it
   slides out), and the rest of the prompt when a local chunk leaves some
   behind (the next chunk reads this one's lookback before any of it can slide
-  out). The hit term is 0 in a replayable group, whose pages over the hit are
-  private (§1.3), and once the prompt's own tokens after the hit reach
+  out). A replayable group skips both prepay terms and holds only the decode
+  slot: its hit pages are private, and each local chunk materializes only its
+  trailing retention window as a sparse suffix (§1.3), so slots prepaid right
+  after chunk 1's boundary would sit unused whenever chunk 2 jumps past the
+  window; chunk 2 therefore asks the pool for its fresh boundary window (while
+  chunk 1's boundary remains readable, after which chunk 3+ recycles the prior
+  boundary window), and unfunded chunk-2 growth falls back to empty-round
+  retraction (§2). For non-replayable sliding groups the hit term also drops to
+  0 once the prompt's own tokens after the hit reach
   `window - 1 + block_granularity`: every hit page then slides out before the
   first decode. A remote landing has no later local chunk, so it prepays only
   the hit. Any other page holder raises the reserve, not only one sharing the
@@ -273,7 +363,26 @@ capacity model (§1.4) states the same split.
 
 ### 1.1 Head-of-line: an incomplete prefill holds the queue
 
-`holdsHeadOfLine` breaks the candidate loop after scheduling a chunk of a
+Local prefill scheduling is selected once when Scheduler is constructed.
+The PrefillPolicy factory selects fifo or short-prefill-first through
+`--prefill-scheduling-policy`. The `--enable-short-prefill-first` flag is
+temporarily retained for backward compatibility; use
+`--prefill-scheduling-policy short-prefill-first` for new configurations and
+migrate existing uses to it. Omitting both selectors preserves the existing
+default; supplying both is rejected.
+This controls local engine admission order; gateway routing is configured
+separately.
+These are the two production policies. Their Schedule methods
+run one shared serial template, and PrefillSchedulingContext reuses the
+scheduler's existing admission operations. Policies carry the request pointer
+and its position in the round's stable candidate span together. The context
+checks both in constant time before peer landing or admission, rejecting
+out-of-range positions and mismatched requests without rescanning the queue.
+Peer selection and the prefill
+gate run before carry probes, preserving the bounded probe window. Head-of-line stopping,
+oldest-request protection and P-role carry/fill retain the rules below.
+
+The serial policy stops selecting candidates after scheduling a chunk of a
 prefill that is still incomplete. Nothing behind it is scheduled that round
 (on the P role, whole prompts complete beside it in the budget its chunk
 leaves; see the end of this section). A resident chunk that fails
@@ -296,7 +405,7 @@ inside the same plan build (`SchedulePrefillEvent` picks the successor state
 by whether the window reaches `PrefillSize()`), so a prompt scheduled in full
 never holds the line. A round can therefore carry **several prefills that
 complete this round plus at most one truncated one — and the truncated one is
-necessarily last**, because `holdsHeadOfLine` seals the phase the moment it
+necessarily last**, because the serial policy seals the phase the moment it
 appears; a chunk that carries whole prompts (end of this section) is admitted
 before them, but its row moves behind theirs. The runtime relies on this order
 (`unified_path.md`, "Prefill requests without generated outputs"). With 6K of
@@ -342,8 +451,8 @@ keeps the prompts within N or the budget left, whichever is more: N bounds
 what the chunk gives way to, not what completes beside it. A prompt sharing
 the junction the chunk ends at is not filled — the State there is published
 only when the next chunk is admitted — and resumes there later. With
-`--enable-short-prefill-first` the fill takes the ranked prompts instead of
-the list (see the following paragraphs).
+`--prefill-scheduling-policy short-prefill-first` the fill takes the ranked
+prompts instead of the list (see the following paragraphs).
 No carried or filled prompt holds the head of line, so the round is still
 *completing prefills + at most one truncated prefill*, and the truncated one
 still runs last: `carryWholePrompts` then moves its row behind the carried
@@ -376,9 +485,10 @@ carried prompt could make the chunk's own request that victim.
 
 
 **New prompts retain submission order by default.**
-`--enable-short-prefill-first` opts in to ordering by prompt tokens minus
-currently reusable Device or Host prefixes, plus any tokens replayed to
-regenerate replayable groups; equal work preserves submission order. Resident chunks retain priority. The policy applies to P and fused
+`--prefill-scheduling-policy short-prefill-first` opts in to ordering by prompt
+tokens minus currently reusable Device or Host prefixes, plus any tokens
+replayed to regenerate replayable groups; equal work preserves submission
+order. Resident chunks retain priority. The policy applies to P and fused
 local prefill; D's remote admission and decode ordering are unchanged.
 
 Only the oldest waiting prompt counts successful later first admissions.
@@ -787,6 +897,14 @@ retention window: retention keeps exactly what the queries after the hit
 read, and every page the group retains must be regenerated, so there is no
 second number to declare.
 
+**Prefill read contract.** In prefill, a replayable group reads nothing from
+cache below the previous chunk's trailing retention window (and reads nothing
+from cache over its own replayed prefix window); current-chunk rows pass
+through forward activations or registers rather than being read back from the
+cache, and cache writes skip null-hole slots (`0`). Only the trailing retention
+window `[max(0, extent − window + 1), extent)` needs backing pages at a chunk's
+end so the next chunk or decode can read it.
+
 The cache facts live on the `CacheCoordinator`, next to the specs they
 derive from: `ReplayWindowTokens()` (`W`, the largest `sliding_window_tokens`
 over the replayable groups) and `ReplayTokens(P)` (`min(W, P)`, what a hit at
@@ -822,13 +940,24 @@ written into any other group, whose rows already sit in the shared cached
 pages the hit claimed.
 
 Capacity: a replayable group claims no hit pages, so at first admission its
-table is empty and `CacheCoordinator::Admit` itself materializes it as a
-sparse private suffix from the replay window's first token — slots below stay
-null holes, exactly as absolute-slot tables require — while closed groups keep
-the dense demand beyond `P` the caller stated. The FSM derives the window's
-`replay` from the same coordinator (`SchedulePrefillFirstChunkEvent`), so no
-event or scheduler operation carries a replay parameter. Later chunks change
-nothing.
+table is empty. Under the prefill read contract above,
+`ShapeReplayablePrefillDemands` (`scheduler/operations/group_demands.h`) shapes
+every local prefill chunk — first and later — to a sparse private suffix
+starting at `first_block = max(0, extent − window + 1) / block_granularity`
+whenever `first_block > table.NumBlocks()`, leaving interior chunk slots as null
+holes while keeping the previous chunk's trailing boundary blocks readable
+across a later chunk until the next admission reclaims them. When a hit's first
+chunk has `first_block == 0` (or when a caller admits a dense demand directly),
+`CacheCoordinator::Admit` (`CacheStore::ReplayedDemands`) still materializes the
+sparse private suffix from the replay window's first token; demands already
+shaped to a `SparseSuffix` pass through untouched, while closed groups keep the
+dense demand beyond `P`. Because each chunk's boundary window jumps past the
+prior table rather than continuing densely, `ReservePrefillDemands` holds only
+the decode slot on the completing chunk (no `swa_later_chunk_tokens` prepay on
+chunk 1; chunk 2 allocates one fresh boundary window while chunk 1's stays
+readable, and chunk 3+ recycles the prior boundary window). The FSM derives the
+window's `replay` from the same coordinator (`SchedulePrefillFirstChunkEvent`),
+so no event or scheduler operation carries a replay parameter.
 
 Budget: `SchedulerConfig::Validate` requires `max_scheduled_tokens ≥ W +
 max(W, P)` — a hit chunk re-feeds up to `W` and must still carry the prompt's
@@ -943,7 +1072,9 @@ parents they leave return to the empty FIFO, and the admission is retried once
 in the same plan build. It runs only when all of these hold: the admission
 failed in its last variant, no other request holds pages, no forward result or
 PD transfer of the request is out, no load-back or pinned store is in flight
-(a retraction's two global gates, §2), and a dense layout of the blocks plus
+(a retraction's two global gates, §2), with a shared L2 pool no publication
+waits in the store queue for its write (the special cases of the *Shared L2
+pool* entry in `event-loop.md` say why), and a dense layout of the blocks plus
 the demand fits the pool bucket by bucket (`DenseLayoutParents`:
 `ParentsNeededForBucketsAndPairs`, the demand's copy-in pairs counted) —
 otherwise the shortfall is the bound's own and compacting would only churn.
@@ -1259,7 +1390,7 @@ A State group may defer its decode state
 (`CacheGroupConfig::deferred_decode_state`: the runtime commits a decoding
 request's state to slot 1 only at its end or at this retraction, first thing
 in the plan). The retraction lists a decoded victim's slot-1 block in each
-such group in the plan's `state_folds`, as (request pool index, page id),
+such group in the plan's `state_folds`, as (page id, execution slot),
 once its publication is done and before the split: a victim whose image the
 split then refuses is aborted, but the publication stands and still needs
 the fold. A block the publication swapped for another request's equal entry
@@ -1700,15 +1831,16 @@ phase does not exist in its grammar; `Validate` refuses a snapshot pool on it.
    a cache op: no token budget, no batch slot, no forward.
 2. The decode batch (`scheduleDecodeBatch`) — every PrefillDone first decode
    and Decoding step; decodes consume no token budget on this role.
-3. At most **one** remote admission — the whole prompt at once (the peer
-   prefills it), riding `plan.remote_prefill` **beside** the decode batch: it
-   consumes no token budget and no batch slot, so there is nothing to defer
-   for. Capped at one per round because each reserves an entire prompt's
-   pages; a queue's worth in one round would drain the pool before any KV
-   arrives. Head-of-line (1.1) does not apply — there is no mid-way. A restore
-   that failed for capacity in phase 1 **seals** this phase: a newcomer taking
-   the pages it waits for would starve it. So does a lone-request compaction
-   in phase 2: evicting a block it moved, an admission would store bytes the
+3. Up to `max_remote_admissions_per_round` (default **one**) remote admissions
+   — each covering a whole prompt at once (the peer prefills it), riding
+   `plan.remote_prefill` **beside** the decode batch: they consume no token
+   budget and no batch slot, so there is nothing to defer for. Bounded per
+   round because each reserves an entire prompt's pages; admitting an unbounded
+   queue's worth in one round would drain the pool before any KV arrives.
+   Head-of-line (1.1) does not apply — there is no mid-way. A restore that
+   failed for capacity in phase 1 **seals** this phase: a newcomer taking the
+   pages it waits for would starve it. So does a lone-request compaction in
+   phase 2: evicting a block it moved, an admission would store bytes the
    plan's copies have not written yet (§1.4).
    Remote admission therefore bypasses local prefill chunking and prefix
    promotion boundaries; the destination tables must cover the entire
@@ -2420,3 +2552,41 @@ completed on the replica, since the source execution stream cannot order an
 incoming RDMA read. The reader can use local compute. PINs for prefixes held
 entirely in Host or Disk and existing leases continue independently. The same
 completion tracking protects cache clear and drain.
+
+## Checkpoint production and retention
+
+Resolve production configuration, publication rules and retention hints once at
+startup. Runtime capability validation still requires every State consumer to
+write an interior output. Scheduler production and finish paths consume the
+resolved contracts; default LRU preserves its filters and hints, while GDS
+suppresses superseded hints on both tiers. Unsupported configurations fail
+before constructing cache pools.
+
+The materialization plan carries each group's extra State output demand and
+history/window/sink requirements. These enter the existing allocation and
+publication-before-reclaim path. A materialized result records the computed
+frontier as well as owning output handles. `CheckpointPublication` describes
+completed views; `CompletedPages` remains its adapter name.
+
+The output's RAII lifecycle distinguishes allocated, materialized, published
+and cancelled outputs. A failed admission can retry its already materialized
+output without registering it or counting it twice. Only publication commit
+marks it published; destruction of an unpublished output records cancellation.
+
+`CheckpointMaterializationPlan` resolves chunk shaping, the existing checkpoint
+target and its in-forward offset together. Its extra State output is an
+allocation demand, not a published recovery point. If that output does not fit,
+`WithoutExtraOutput` keeps the same target and ends the chunk there; a carried
+prompt that must complete still waits instead. Both first and subsequent
+chunks use this contract. Existing runtime checkpoint offsets and output-block
+adapters remain unchanged.
+
+Once the computed frontier reaches a reserved checkpoint,
+`TakeMaterializedCheckpoint` returns its owning `MaterializedCheckpoint` value.
+Publication moves those outputs into the published holder and registers their
+existing canonical identities. Natural prompt/end filtering is unchanged.
+Retention is a later decision under capacity pressure, using the Device
+LRU/GDS policy described in [cache-concepts](cache-concepts.md#hybrid-recovery-eviction).
+Explicit demotion causes distinguish superseded retention hints from a peer
+handoff. A policy choice changes retention without adding another forward path
+or requesting different checkpoint targets.

@@ -81,6 +81,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _store_if,
     _unpack_bf16x4,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 __all__ = ["fused_verify_step", "fused_verify_step_supported"]
 
@@ -194,16 +195,16 @@ class FusedVerifyStep:
         heads: int,
         capacity: int,
         bounded_gate: bool,
-        has_metadata: bool,
         gated_norm: bool,
         fp32_checkpoint: bool,
         packed_history: bool,
+        enable_pdl: bool,
     ) -> None:
         self.key_dim = self.value_dim = self.gate_rank = THREADS
+        self.enable_pdl = enable_pdl
         self.heads = heads
         self.capacity = capacity
         self.bounded_gate = bounded_gate
-        self.has_metadata = has_metadata
         self.gated_norm = gated_norm
         self.fp32_checkpoint = fp32_checkpoint
         self.packed_history = packed_history
@@ -237,25 +238,17 @@ class FusedVerifyStep:
         dt_bias: cute.Tensor,
         state: cute.Tensor,
         retained: tuple,
-        ring_capacity: Int64,
         correction: cute.Tensor,
         original: cute.Tensor,
         out: cute.Tensor,
         query_start_loc: cute.Tensor,
         state_indices: cute.Tensor,
-        metadata: cute.Tensor | None,
-        stamps: cute.Tensor | None,
         gate: cute.Tensor | None,
         norm_weight: cute.Tensor | None,
         lower_bound: Float32,
         norm_eps: Float32,
         stream: CUstream,
     ):
-        metadata_ptr = None
-        stamps_ptr = None
-        if const_expr(self.has_metadata):
-            metadata_ptr = metadata.iterator
-            stamps_ptr = stamps.iterator
         gate_ptr = None
         norm_weight_ptr = None
         gate_token_stride = Int64(0)
@@ -274,14 +267,11 @@ class FusedVerifyStep:
             dt_bias.iterator,
             state.iterator,
             retained,
-            ring_capacity,
             correction.iterator,
             original.iterator,
             out.iterator,
             query_start_loc.iterator,
             state_indices.iterator,
-            metadata_ptr,
-            stamps_ptr,
             gate_ptr,
             norm_weight_ptr,
             lower_bound,
@@ -303,7 +293,7 @@ class FusedVerifyStep:
             block=[2 * THREADS, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
             # Two CTAs per SM, which caps a thread at 128 registers.
             min_blocks_per_mp=2,
         )
@@ -321,14 +311,11 @@ class FusedVerifyStep:
         dt_bias,
         state,
         retained: tuple,
-        ring_capacity: Int64,
         correction,
         original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         norm_gate,
         norm_weight,
         lower_bound: Float32,
@@ -463,7 +450,8 @@ class FusedVerifyStep:
             if warp >= WARPS:
                 # The gate warps wait on the history copy barrier.
                 _sync_history_warps()
-            accepted = retained_length(retained, slot)
+            # A one-token verify window.
+            accepted = retained_length(retained, slot, self.capacity - 1)
             projected_history = (accepted > 0) & (accepted <= _MAX_PROJECTED_HISTORY)
             if (accepted == 0) | projected_history:
                 tile_src = state + (
@@ -639,23 +627,6 @@ class FusedVerifyStep:
                     dst = out + (token_start * out_token_stride + head * V + tidx)
                     _store_if(Int32(1), dst.toint(), Float32(0.0), True)
             if live:
-                if const_expr(self.has_metadata):
-                    if (head == 0) & (thread == 2 * THREADS - 1):
-                        meta = metadata + Int64(request) * 3
-                        stamp_slot = Int64(_load(meta, 0))
-                        generation = Int64(_load(meta, 1))
-                        start = Int64(_load(meta, 2))
-                        position = Int64(0)
-                        if ring_capacity == self.capacity:
-                            position = start % Int64(self.capacity)
-                        else:
-                            position = start % ring_capacity
-                        tag = cute.make_tensor(
-                            stamps + (stamp_slot * ring_capacity + position) * 2,
-                            cute.make_layout((2,)),
-                        )
-                        tag[0] = start
-                        tag[1] = generation
                 projected_history = (accepted > 0) & (
                     accepted <= _MAX_PROJECTED_HISTORY
                 )
@@ -1032,13 +1003,13 @@ def _compile(
     slot_dtype: torch.dtype,
     packed_history: bool,
     bounded_gate: bool,
-    has_metadata: bool,
     norm_dtype: torch.dtype | None,
     beta_dtype: torch.dtype,
     param_dtype: torch.dtype,
     bias_dtype: torch.dtype,
     start_dtype: torch.dtype,
     index_dtype: torch.dtype,
+    enable_pdl: bool,
 ):
     key_dim = value_dim = gate_rank = THREADS
     tokens = cute.sym_int()
@@ -1068,10 +1039,6 @@ def _compile(
     out = make_fake_tensor(BFloat16, (tokens, heads * value_dim))
     query_start_loc = make_fake_tensor(_DTYPES[start_dtype], (cute.sym_int(),))
     state_indices = make_fake_tensor(_DTYPES[index_dtype], (batch,))
-    metadata = stamps = None
-    if has_metadata:
-        metadata = make_fake_tensor(Int64, (batch, 3))
-        stamps = make_fake_tensor(Int64, (cute.sym_int(), cute.sym_int(), 2))
     gate = norm_weight = None
     if norm_dtype is not None:
         gate = make_fake_tensor(BFloat16, (tokens, heads * value_dim))
@@ -1088,10 +1055,10 @@ def _compile(
         heads,
         capacity,
         bounded_gate,
-        has_metadata,
         norm_dtype is not None,
         state_dtype == torch.float32,
         packed_history,
+        enable_pdl,
     )
     return cute.compile(
         kernel,
@@ -1105,14 +1072,11 @@ def _compile(
         dt_bias,
         state,
         retained,
-        Int64(0),
         correction,
         original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         gate,
         norm_weight,
         Float32(0.0),
@@ -1219,40 +1183,6 @@ def fused_verify_step_supported(
     )
 
 
-def _check_records(
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
-    batch: int,
-    correction_cache: torch.Tensor,
-) -> None:
-    """Raise ValueError unless the replay records are laid out as the kernel reads them.
-
-    The metadata must be dense INT64 ``[batch, 3]`` and the stamps dense INT64
-    ``[slots, capacity, 2]``, both on the cache's device.
-    """
-    if (record_metadata is None) != (record_stamps is None):
-        raise ValueError("record metadata and stamps must be supplied together")
-    if record_metadata is None:
-        return
-    if (
-        record_metadata.shape != (batch, 3)
-        or record_stamps.ndim != 3
-        or record_stamps.shape[-1] != 2
-    ):
-        raise ValueError(
-            "retained metadata needs [batch,3] and stamps [slots,capacity,2]"
-        )
-    if any(
-        x.dtype != torch.int64
-        or not x.is_contiguous()
-        or x.device != correction_cache.device
-        for x in (record_metadata, record_stamps)
-    ):
-        raise ValueError(
-            "replay metadata and stamps must be contiguous INT64 on the input device"
-        )
-
-
 def _check_output_norm(
     output_norm: KdaOutputNorm | None, out: torch.Tensor, head_dim: int
 ) -> None:
@@ -1299,8 +1229,6 @@ def fused_verify_step(
     num_heads: int,
     head_dim: int,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     output_norm: KdaOutputNorm | None,
 ) -> torch.Tensor:
     """Run one-token record verify with the gate and convolution producers fused.
@@ -1332,11 +1260,6 @@ def fused_verify_step(
         head_dim: Head width; 128.
         out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
             ``output_norm`` its gated RMSNorm; written.
-        record_metadata: ``[batch, 3]`` int64 record slot, generation and
-            start position per request, or None to record request r at slot
-            r, position 0.
-        record_stamps: ``[slots, capacity, 2]`` int64 start and generation of
-            each record position, written with ``record_metadata``; else None.
         output_norm: The layer's gated output RMSNorm to apply before the
             store, or None to store the verify output.
 
@@ -1344,9 +1267,8 @@ def fused_verify_step(
         ``out``.
 
     Raises:
-        ValueError: If ``fused_verify_step_supported`` rejects the inputs, the
-            record metadata and stamps are not dense INT64 views of the record
-            layout, or the output norm's gate or weight are laid out otherwise.
+        ValueError: If ``fused_verify_step_supported`` rejects the inputs or
+            the output norm's gate or weight are laid out otherwise.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:
@@ -1369,9 +1291,6 @@ def fused_verify_step(
         lower_bound,
     ):
         raise ValueError("CuTe DSL fused KDA verify step cannot address these inputs")
-    _check_records(
-        record_metadata, record_stamps, state_indices.shape[0], correction_cache
-    )
     _check_output_norm(output_norm, out, head_dim)
     bounded = lower_bound is not None
     kernel = _compile(
@@ -1382,13 +1301,13 @@ def fused_verify_step(
         retained_history.record_slots.dtype,
         retained_history.packed_record_width == head_dim,
         bounded,
-        record_metadata is not None,
         None if output_norm is None else output_norm.weight.dtype,
         beta_logits.dtype,
         A_log.dtype,
         dt_bias.dtype,
         query_start_loc.dtype,
         state_indices.dtype,
+        pdl_enabled(),
     )
     kernel(
         mixed_qkv,
@@ -1401,18 +1320,11 @@ def fused_verify_step(
         dt_bias.reshape(-1),
         checkpoint_state,
         retained_arguments(checkpoint_state, retained_history),
-        (
-            record_stamps.shape[1]
-            if record_stamps is not None
-            else correction_cache.shape[2]
-        ),
         correction_cache,
         original_qkv,
         out,
         query_start_loc,
         state_indices,
-        record_metadata,
-        record_stamps,
         None if output_norm is None else output_norm.gate,
         None if output_norm is None else output_norm.weight,
         float(lower_bound) if bounded else 0.0,

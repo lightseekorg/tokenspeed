@@ -147,9 +147,13 @@ def mha_plan(
         - "extend_mode":
           "postwrite" means prefill attends the new K/V rows directly;
           "prewrite" means extend attention reads them from the KV cache.
+        - "mixed_decode": whether the single-token decode rows of a mixed
+          prefill/decode batch run decode attention (``mha_decode_with_kvcache``)
+          instead of extend attention: a decode kernel registered with the
+          ``mixed_batch_rows`` feature asks for them.
     """
     if dtype == torch.float8_e4m3fn:
-        return {"extend_mode": "prewrite"}
+        return {"extend_mode": "prewrite", "mixed_decode": False}
 
     traits = {
         "head_dim": head_dim,
@@ -183,7 +187,21 @@ def mha_plan(
         if any(spec.priority >= Priority.PERFORMANT for spec in candidates)
         else "prewrite"
     )
-    return {"extend_mode": extend_mode}
+    mixed_decode = bool(
+        KernelRegistry.get().get_for_operator(
+            "attention",
+            "mha_decode_with_kvcache",
+            features=_MIXED_BATCH_ROWS,
+            platform=current_platform(),
+            format_signature=format_signature(
+                q=dense_tensor_format(dtype),
+                k_cache=dense_tensor_format(dtype),
+                v_cache=dense_tensor_format(dtype),
+            ),
+            solution=solution,
+        )
+    )
+    return {"extend_mode": extend_mode, "mixed_decode": mixed_decode}
 
 
 def mha_prefill(
@@ -459,6 +477,12 @@ _RMSNORM_OUTPUT_GATE = frozenset({"rmsnorm_output_gate"})
 # Feature of decode kernels that read mha_decode_with_kvcache's
 # uniform_row_groups and run each group of one-row requests as one request.
 _UNIFORM_ROW_GROUPS = frozenset({"uniform_row_groups"})
+# Feature of decode kernels that should take the single-token decode rows of
+# a mixed prefill/decode batch (see mha_plan).
+_MIXED_BATCH_ROWS = frozenset({"mixed_batch_rows"})
+
+# Decode kernels whose rows do not depend on the batch they ride in.
+_BATCH_INVARIANT = frozenset({"batch_invariant"})
 
 # Schedule-reading decode kernel -> whether calls of a shape (num_q_heads,
 # num_kv_heads, max_seqlen_q) should take it; the others keep the default.
@@ -539,6 +563,7 @@ def mha_decode_with_kvcache(
     solution: str | None = None,
     *,
     block_draft: bool,
+    batch_invariant: bool,
     output_gate: torch.Tensor | None = None,
     output_gate_eps: float | None = None,
     uniform_row_groups: int = 1,
@@ -593,6 +618,11 @@ def mha_decode_with_kvcache(
         solution: Optional kernel solution to force through normal selection.
         block_draft: Select noncausal draft-block attention via its trait.
             Pass False for ordinary decode and True for a noncausal draft block.
+        batch_invariant: Require a leaf declaring ``batch_invariant``. A caller
+            that needs rows independent of the batch passes True (the DFLASH draft
+            under ``--enable-draft-forward-batch-invariant``); selection then fails
+            rather than falling back to the adaptive leaf. Such a leaf takes no
+            split ``schedule``.
     """
     signature, scale_kwargs, traits = _decode_selection(
         q,
@@ -624,6 +654,8 @@ def mha_decode_with_kvcache(
             f"uniform_row_groups {uniform_row_groups} needs one row per request"
         )
     features = _SPLIT_SCHEDULE if schedule is not None else frozenset()
+    if batch_invariant:
+        features = features | _BATCH_INVARIANT
     gate_kwargs = {}
     group_kwargs = {}
     kernel = None

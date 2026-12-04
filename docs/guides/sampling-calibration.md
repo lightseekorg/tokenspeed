@@ -230,3 +230,9 @@ tokens inside a bin, or opposite errors across contexts, can cancel. The test
 also cannot detect model-logit errors shared by the sampler and its probability
 diagnostic. Statistical rejection identifies inconsistency with reported
 probabilities and does not by itself locate a faulty kernel.
+
+During prefill, Sonic and the Ascend, FlashInfer and Triton full samplers count a sampled
+token only when its chunk completes the prompt. FlashInfer and Ascend preview
+per-request generator draws for intermediate chunks. A cached prefix follows
+the same rule. Completed rows and the decode suffix of a mixed batch continue
+to advance independently.

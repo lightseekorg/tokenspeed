@@ -130,6 +130,14 @@ def dsa_history_gather_page_size(config: AttnConfig) -> int:
     return dsa_kernel_page_size(config)
 
 
+def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
+    """Stored elements per latent row, including packed scales and padding."""
+    spec = config.component(DSAConfig)
+    if spec is None:
+        raise ValueError("latent row geometry requires a DSA component")
+    return spec.cache_row_elements(config)
+
+
 def dsa_history_gather_workspace_bytes(
     config: AttnConfig, *, max_model_len: int
 ) -> int:
@@ -153,7 +161,8 @@ def dsa_history_gather_workspace_bytes(
         max_model_len, page_size=dsa_history_gather_page_size(config)
     )
     kv_bytes = (
-        spec.kv_cache_dim * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
+        dsa_kv_cache_row_elements(config)
+        * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
     )
     row_bytes = index_k_row_bytes(spec.index_head_dim, spec.index_k_format)
     if dsa_kvp_history_prefill(config):
@@ -219,6 +228,7 @@ class DSAConfig(MLAConfig):
     index_n_heads: int
     # Storage of the index-key plane, one of INDEX_K_FORMATS.
     index_k_format: str
+    indexer_logits_dtype: torch.dtype
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
@@ -242,6 +252,9 @@ class DSAConfig(MLAConfig):
             # keeps the FP8-with-scale rows every in-tree scoring leaf reads; a
             # plugin that scores the checkpoint's bf16 keys names "bf16".
             index_k_format=model_config.index_k_format,
+            indexer_logits_dtype={"float32": torch.float32, "bfloat16": torch.bfloat16}[
+                server_args.indexer_logits_dtype
+            ],
             index_kpool=getattr(model_config, "index_kpool", None),
             padded_prefill_replay=dsa_padded_prefill_replay(
                 server_args, model_config, is_draft

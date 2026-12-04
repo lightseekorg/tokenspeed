@@ -20,10 +20,10 @@
 
 """Check the one-hop LL all-gather and all-to-all against NCCL.
 
-On node-local SM100 or SM103 GPUs: every byte value at sizes from one unit to
-the capacity, many calls through both parity slots, calls past the point a
-32-bit epoch would wrap to the zeroed workspace's, graph replays with fresh
-inputs, the refusal vote and argument errors.
+On node-local GPUs that run the LL exchange kernels: every byte value at sizes
+from one unit to the capacity, many calls through both parity slots, calls past
+the point a 32-bit epoch would wrap to the zeroed workspace's, graph replays
+with fresh inputs, the refusal vote and argument errors.
 """
 
 from datetime import timedelta
@@ -279,9 +279,8 @@ def _spawn(target, tmp_path):
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
     or not kernel_supported("cute_dsl_ll_all_gather"),
-    reason="requires two SM100 or SM103 GPUs",
+    reason="requires two GPUs that run the LL exchange kernels",
 )
 
 

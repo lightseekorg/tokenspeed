@@ -96,6 +96,10 @@ __all__ = [
     "swizzle_blockscale_2d",
     # DeepSeek V4.1 projections
     "dsv4_linear_fp32",
+    # Low-latency BF16 router GEMM
+    "cute_dsl_ll_bf16_router",
+    "ll_bf16_router_supported",
+    "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
     "fp8_projection",
@@ -389,6 +393,13 @@ def _kernel_handles_online_mxfp8(kernel_name: str) -> bool:
     return spec is not None and spec.solution == "torch"
 
 
+def _kernel_reads_16bit_rows(kernel_name: str) -> bool:
+    """Whether an FP8 kernel takes the 16-bit rows of an online-quantized
+    ``mm(quant="fp8")`` call as they are (feature ``a16_activations``)."""
+    spec = KernelRegistry.get().get_by_name(kernel_name)
+    return spec is not None and "a16_activations" in spec.features
+
+
 def _scales_major(scales: torch.Tensor | None) -> str | frozenset[str]:
     """Which axis of 2-D scales is contiguous; empty when both orders fit."""
     if scales is None or scales.dim() != 2:
@@ -662,6 +673,9 @@ def _mm_traits(
         # channel (B, [N], [N, 1] or [1, N]), and whether A's are contiguous.
         # An online-quantized call gets contiguous per-token scales from mm.
         online = _online_fp8_rows(A, A_scales, B_scales, quant)
+        # Whether A arrives as 16-bit rows mm quantizes (or, for a kernel with
+        # the a16_activations feature, hands over as they are).
+        traits["a_online_fp8"] = online
         traits["a_scales_per_row"] = online or (
             A_scales is not None and tuple(A_scales.shape) in ((M,), (M, 1))
         )
@@ -886,7 +900,10 @@ def mm(
         B: Weight matrix.
         A_scales: Activation scales. With ``quant="fp8"``, None for BF16/FP16
             ``A`` quantizes it per token here before the call (FP8 E4M3, one
-            FP32 scale per row, by ``quantize_fp8(granularity="token")``).
+            FP32 scale per row, by ``quantize_fp8(granularity="token")``),
+            unless the selected kernel has the ``a16_activations`` feature:
+            such a weight-streaming decode kernel multiplies the 16-bit rows
+            as they are (see the ops README, "Per-token/per-channel FP8").
         B_scales: Weight scales (layout depends on quant type).
         bias: Optional bias vector of shape ``[N]`` added to the
             output.  When the selected kernel supports a fused bias
@@ -1022,6 +1039,7 @@ def mm(
         if is_warming_up():
             warm_tgv_decode_gemm(A, B)
             warm_gluon_mm_a16w16_skinny(A, B)
+            warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
         # Let the registry check the small-N policy's layout/alignment traits.
         small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
@@ -1144,12 +1162,10 @@ def mm(
             # This kernel reads MN-major scales; the online quantizer writes K-major.
             A_scales = A_scales.t().contiguous().t()
 
-    # Online per-token FP8 quantization of 16-bit activations.
-    if (
-        quant == "fp8"
-        and A_scales is None
-        and A.dtype != _fp8_dtype
-        and B_scales is not None
+    # Online per-token FP8 quantization of 16-bit activations, unless the
+    # kernel reads the 16-bit rows itself.
+    if _online_fp8_rows(A, A_scales, B_scales, quant) and not _kernel_reads_16bit_rows(
+        kernel.name
     ):
         A, A_scales = quantize_fp8(A, granularity="token", enable_pdl=enable_pdl)
 
@@ -2012,6 +2028,19 @@ def dsv4_linear_fp32(
 
     enable_pdl = pdl_enabled()
     k = int(weight.shape[1])
+    if (
+        is_warming_up()
+        and hidden_states.ndim == 2
+        and override is None
+        and solution in (None, "cute_dsl")
+    ):
+        warm_ll_bf16_splitk(
+            hidden_states,
+            weight,
+            out_dtype=torch.float32,
+            has_bias=False,
+            enable_pdl=enable_pdl,
+        )
     traits = {
         "n": int(weight.shape[0]),
         "k": k,
@@ -3185,6 +3214,10 @@ _KIMI3_SHAPES = {
     (KIMI3_HIDDEN_SIZE, KIMI3_LATENT_SIZE),
     (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE),
 }
+# Through the decode-verify rows one CDNA4 GEMM over the packed QKV/gate
+# weight beats two over its halves: hipBLASLt runs each half no faster than
+# the whole. Larger prefill keeps the split, which gathers only QKV rows.
+_KIMI3_MLA_CDNA4_FUSED_MAX_M = 512
 
 
 @dataclass(frozen=True)
@@ -3206,6 +3239,28 @@ def _use_gluon_mediumm(m: int, k: int, n: int) -> bool:
 
 def _use_gluon_largem(m: int, k: int, n: int) -> bool:
     return (k, n) in _KIMI3_SHAPES and supports_gluon_mm_a16w16_prefill_gfx950(m, n, k)
+
+
+# Above the K3 decode chain; in situ the split-K won at 128 rows and tied at 256.
+_KIMI3_SHARED_SPLITK_ROWS = range(65, 129)
+
+
+def _try_cute_dsl_splitk_sm107(
+    activation: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    """Run K3's shared gate/up on the SM107 cluster split-K into a new BF16
+    output, or return None when the call is ineligible."""
+    tactic = splitk_projection_tactic(
+        activation,
+        weight,
+        None,
+        rows=_KIMI3_SHARED_SPLITK_ROWS,
+        max_ctas=SPLITK_PROJECTION_CTAS,
+    )
+    if tactic is None:
+        return None
+    out = activation.new_empty((activation.shape[0], weight.shape[0]))
+    return cute_dsl_splitk_projection(activation, weight, out, tactic)
 
 
 def _try_gluon_largem_gfx950(
@@ -3536,7 +3591,9 @@ def kimi3_mla_qkv_gate_projection(
                 if gfx1250_largem
                 else (
                     "fused"
-                    if m <= 32 or _use_mv(hidden_states, weight, None)
+                    if m <= 32
+                    or (Platform.get().is_cdna4 and m <= _KIMI3_MLA_CDNA4_FUSED_MAX_M)
+                    or _use_mv(hidden_states, weight, None)
                     else "split"
                 )
             )
@@ -3992,10 +4049,10 @@ def kimi3_shared_situ_projection(
         beta: Positive SiTU gate soft-clipping scale.
         linear_beta: Optional positive SiTU up-branch soft-clipping scale.
         out: Optional contiguous BF16 output shaped ``[M, 768]``.
-        solution: ``"auto"`` selects the fused gfx950 decode kernel, or the
-            Gluon large-M projection for measured prefill token counts, and
-            otherwise uses the portable Torch projection plus TokenSpeed SiTU
-            kernel.
+        solution: ``"auto"`` selects the fused gfx950 decode kernel, the
+            Gluon large-M projection for measured prefill token counts, or the
+            SM107 cluster split-K at its decode widths, and otherwise uses the
+            portable Torch projection plus TokenSpeed SiTU kernel.
 
     Returns:
         The local activated shared-expert rows shaped ``[M, 768]``.
@@ -4058,6 +4115,8 @@ def kimi3_shared_situ_projection(
             gate_up = _try_gluon_largem_gfx1250(hidden_states, gate_up_weight)
             if gate_up is None:
                 gate_up = _try_gluon_largem_gfx950(hidden_states, gate_up_weight)
+            if gate_up is None:
+                gate_up = _try_cute_dsl_splitk_sm107(hidden_states, gate_up_weight)
         if gate_up is None:
             gate_up = torch.nn.functional.linear(hidden_states, gate_up_weight)
     if gate_up.is_cuda:
@@ -4534,6 +4593,14 @@ def kimi3_router_projection(
         ):
             solution = "gluon_decode"
         elif platform.is_hopper_plus and specialized:
+            if is_warming_up():
+                warm_ll_bf16_splitk(
+                    hidden_states,
+                    weight,
+                    out_dtype=torch.float32,
+                    has_bias=False,
+                    enable_pdl=pdl_enabled(),
+                )
             if _ll_bf16_usable(hidden_states, weight, m):
                 solution = "ll_bf16"
             elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
@@ -4636,7 +4703,11 @@ import tokenspeed_kernel.ops.gemm.trtllm  # noqa: E402,F401
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm  # noqa: E402
 from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     cute_dsl_ll_bf16_router,
+    cute_dsl_splitk_projection,
     ll_bf16_router_supported,
+    SPLITK_PROJECTION_CTAS,
+    splitk_projection_tactic,
+    warm_ll_bf16_splitk,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
     BF16_GEMM_MAX_M,
@@ -4662,6 +4733,7 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
     prepare_mxfp4_linear_mfma_weight,
     warm_gluon_mm_a16w16_decode,
+    warm_gluon_mm_a16w16_pipelined,
     warm_gluon_mm_a16w16_skinny,
 )
 from tokenspeed_kernel.ops.gemm.native import (  # noqa: E402

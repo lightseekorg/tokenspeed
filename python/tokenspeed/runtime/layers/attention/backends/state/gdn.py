@@ -29,9 +29,11 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GdnPendingReplay,
     gdn_chunk_prefill_capturable,
     gdn_chunk_prefill_stores_state_checkpoints,
+    gdn_chunk_prefill_supports_state_pages,
     gdn_decode_supports,
     gdn_pending_replay_supported,
     gdn_tree_verify_needs_node_states,
+    gdn_verify_fuses_output_norm,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import pack_gdn_projection
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
@@ -93,6 +95,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "value_head_dim": linear_attn.head_v_dim,
             "num_q_heads": linear_attn.num_k_heads // linear_attn.tp_size,
             "num_v_heads": linear_attn.num_v_heads // linear_attn.tp_size,
+            # Both chunk-prefill kernels admit either norm setting, which the fold decides per call.
             "qk_l2norm": True,
         }
         # A captured scan of a server writing in-forward checkpoints stores
@@ -144,13 +147,19 @@ class GdnAttnBackend(CapacityPrefillBackend):
             and self._stores_in_forward_state_checkpoints
             else None
         )
+        ssm_state = self._state_components(self._state_layer_ids()[0])[1]
+        ssm_dtype = ssm_state.dtype
+        self._prefill_uses_state_pages = gdn_chunk_prefill_supports_state_pages(
+            self.dtype,
+            **self._scan_geometry,
+            state_dtype=ssm_dtype,
+            state_checkpoints=self._writes_state_checkpoints_in_forward,
+        )
         # Where the verify kernel takes a separate destination pool, verify
         # reads the committed state in place instead of seeding the scratch
         # with a copy of it. Where a decode or verify kernel takes strided
         # q/k/v (and a/b), it reads the projection views as handed over
         # instead of a packed copy.
-        ssm_state = self._state_components(self._state_layer_ids()[0])[1]
-        ssm_dtype = ssm_state.dtype
         decode_traits = {
             "head_dim": self._head_k_dim,
             "value_head_dim": self._head_v_dim,
@@ -194,9 +203,19 @@ class GdnAttnBackend(CapacityPrefillBackend):
             traits=decode_traits,
             solution=None,
         )
+        # A verify kernel applying the gated output norm saves its launch.
+        self._verify_fuses_output_norm = gdn_verify_fuses_output_norm(
+            self.dtype, state_dtype=ssm_dtype, traits=verify_traits, solution=None
+        )
 
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
+
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Only capturable indexed scans support zero-token prefill slots."""
+        # Indexed scans do no work and write no state for repeated boundaries.
+        return self._prefill_capturable and self._prefill_uses_state_pages
 
     def _capacity_checkpoint_interval(self) -> int | None:
         return self._state_checkpoint_interval

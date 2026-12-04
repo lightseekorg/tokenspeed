@@ -50,3 +50,6 @@ On NVIDIA from Hopper on, the CuTe DSL kernel serves it: the same tile and arith
 Other GPUs use the Triton kernel.
 GDN, KDA and Mamba2 prefill use it, in place of the convolution and the split pass, on every platform but Hopper; there the split also zeroes the rows past the live tokens.
 Backends whose scan reads strided q/k/v views (KDA with `cutedsl_kda` or cuDNN) keep those views.
+With `l2norm_head_dim=128` the CuTe DSL kernel also L2-normalizes every q and k head on its way out, bit for bit as `l2norm_fwd` would.
+A 128-channel head is one warp, and each lane pair stands for one thread of `l2norm_fwd`: the same FP32 sum order (its eight channels, then a 16-lane butterfly), eps 1e-6, `sqrt.approx.ftz` and division.
+Only that kernel's trait admits the option; `causal_conv1d_qkv_l2norm_supported` tells a caller whether it applies, and GDN prefill then skips the scan's own q/k L2 norm.

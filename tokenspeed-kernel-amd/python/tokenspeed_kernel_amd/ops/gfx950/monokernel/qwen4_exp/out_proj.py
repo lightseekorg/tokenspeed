@@ -21,8 +21,8 @@
 """Attention output projection and residual combine (C1).
 
 160 tasks, each 16 hidden columns. A task computes ``out = o @ W_o.T``
-(BF16 ``[HIDDEN, VALUE]``, 192 KiB a task, on the attention output's BF16
-row, K split over 8 waves). Then it runs TokenSpeed's ``gated_residual_combine`` for the 4
+(BF16 ``[HIDDEN, VALUE]``, 192 KiB a task, or weight-only FP8 with FP32 row
+scales, on the attention output's BF16 row, K split over 8 waves). Then it runs TokenSpeed's ``gated_residual_combine`` for the 4
 streams of those columns: ``h_b + bf16(out) * 2 sigmoid(bf16(inject_b))``.
 The combine uses the attention mixer's inject logits (sums of the two stream
 halves). The new streams go to the ``w`` region for the MLP mixer.
@@ -76,7 +76,9 @@ def out_stage(
     row.
 
     Args:
-        w: ``o_proj`` / ``out_proj``, BF16 ``[HIDDEN, VALUE]`` (``weights.bf16_tiles``).
+        w: ``o_proj`` / ``out_proj`` as ``(weight, scales)``: BF16 ``[HIDDEN,
+            VALUE]`` (``weights.bf16_tiles``) and None, or FP8 E4M3 and its
+            FP32 row scales.
         streams: The layer's input :class:`hc.Streams`.
         O: Region prefix of the attention output's BF16 row (``obf``).
         P: Region prefix of the attention mixer (its ``inj`` logits).
@@ -85,7 +87,7 @@ def out_stage(
     SRC: gl.constexpr = streams.src
     mb.stamp(STAGE, trace.START)
     tiles = bf16.load_weight_tiles(
-        w,
+        w[0],
         nb0=task,
         K=VALUE,
         kit0=0,
@@ -95,6 +97,7 @@ def out_stage(
         GROUP=1,
         GROUP_STRIDE=0,
     )
+    scales = bf16.load_row_scales(w[1], task, 1, 1, 0)
     RP: gl.constexpr = triton.next_power_of_2(R)
     # [rows, 4 streams, 16 columns], a BF16 pair per lane.
     sc: gl.constexpr = _stream_columns(gl.num_warps())
@@ -129,7 +132,7 @@ def out_stage(
     gate = 2.0 * mx.sigmoid(logit.to(gl.bfloat16).to(gl.float32))
     gate = gl.convert_layout(gate, gl.SliceLayout(2, sc))[:, :, None]
     mb.stamp(STAGE, trace.READY)
-    outs = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
+    outs = bf16.scale_rows(bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R), scales)
     mb.stamp(STAGE, trace.COMPUTED)
     out = gl.convert_layout(outs.to(gl.bfloat16).to(gl.float32), gl.SliceLayout(1, sc))
     streams = (residual + out[:, None, :] * gate).to(gl.bfloat16)

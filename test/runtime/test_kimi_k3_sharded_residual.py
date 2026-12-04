@@ -176,7 +176,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         prefix, history = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream
+            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream, None
         )
 
     assert layer.self_attn.call_args.kwargs["hidden_states"] is activation
@@ -210,6 +210,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(return_value=None),
+        reduce_and_mix=mock.Mock(return_value=None),
         reduce_for_attnres=mock.Mock(return_value=(reduced, delta)),
     )
     layer = _moe_layer(comm, moe, writes_block=False)
@@ -225,7 +226,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         mock.patch.object(kimi_k3, "_apply_attn_res", return_value=mlp_input) as mix,
     ):
         prefix, _ = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream
+            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream, None
         )
 
     everyone = torch.cat([_peer_rows(q) for q in range(8)])
@@ -240,17 +241,26 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
 
 
 class _FakeLayer:
-    def __init__(self, index, rank):
+    def __init__(self, index, rank, write_idx=-1):
         self.index = index
         self.rank = rank
+        self.write_idx = write_idx
         self.seen = []
 
     def pre_attention_mix(self, block_residual, rows):
         assert rows == _ROWS
-        return SimpleNamespace(name=("pre", self.index), block_write_idx=-1)
+        return SimpleNamespace(name=("pre", self.index), block_write_idx=self.write_idx)
 
-    def __call__(self, positions, prefix_sum, ctx, block_residual, residual_stream):
+    def __call__(
+        self, positions, prefix_sum, ctx, block_residual, residual_stream=None
+    ):
+        if residual_stream is None:
+            self.seen.append((prefix_sum, None))
+            return prefix_sum + 1, block_residual
         self.seen.append((prefix_sum, residual_stream.next_mix))
+        if residual_stream.next_mix is None:
+            full = torch.full((_ROWS, _HIDDEN), float(self.index + 1))
+            return residual_stream.finish(full, block_residual), block_residual
         own = _peer_rows(self.rank) * (self.index + 1)
         return (
             residual_stream.finish(
@@ -266,7 +276,7 @@ def test_backbone_captures_gathered_rows_and_returns_the_premixed_output():
     layers = [_FakeLayer(index, rank) for index in range(3)]
     stream = kimi_k3._ShardedResidualStream("group", rank, 8, _ROWS)
     model = SimpleNamespace(
-        embed_tokens=lambda input_ids: torch.zeros((_ROWS, _HIDDEN)),
+        _embed=lambda input_ids: torch.zeros((_ROWS, _HIDDEN)),
         config=SimpleNamespace(num_hidden_layers=3, attn_res_block_size=2),
         pp_start_layer=0,
         pp_end_layer=3,
@@ -313,6 +323,69 @@ def test_backbone_captures_gathered_rows_and_returns_the_premixed_output():
     assert hidden.data_ptr() != stream.activation.data_ptr()
 
 
+def test_backbone_ends_the_stream_at_the_first_drafter_tap():
+    rank = 2
+    layers = [
+        _FakeLayer(0, rank),
+        _FakeLayer(1, rank, write_idx=0),
+        _FakeLayer(2, rank),
+    ]
+    stream = kimi_k3._ShardedResidualStream("group", rank, 8, _ROWS)
+    everyone = torch.cat([_peer_rows(q) for q in range(8)])
+    taps = []
+    model = SimpleNamespace(
+        _embed=lambda input_ids: torch.zeros((_ROWS, _HIDDEN)),
+        config=SimpleNamespace(num_hidden_layers=3, attn_res_block_size=2),
+        pp_start_layer=0,
+        pp_end_layer=3,
+        mapping=SimpleNamespace(is_last_pp_rank=True),
+        layers=layers,
+        layers_to_capture=[1],
+        dflash_aux_stream="prefix",
+        eagle3_layers_to_capture=(),
+        decode_final=None,
+        decode_chain=None,
+        peer_weights=None,
+        output_attn_res_proj=None,
+        output_attn_res_norm=None,
+        norm=None,
+        _capture_tap=lambda ctx, layer_idx, prefix, blocks, projected, aux: (
+            taps.append((layer_idx, prefix.clone(), blocks[0].clone()))
+        ),
+    )
+
+    def output_mix(prefix, blocks, *args, **kwargs):
+        return prefix
+
+    calls = []
+    with (
+        mock.patch.object(
+            kimi_k3.KimiLinearModel, "_sharded_residual_stream", return_value=stream
+        ),
+        mock.patch.object(kimi_k3, "all_gather", _fake_all_gather(calls)),
+        mock.patch.object(kimi_k3, "_apply_attn_res", side_effect=output_mix),
+    ):
+        hidden, _ = kimi_k3.KimiLinearModel.forward(
+            model,
+            torch.zeros(_ROWS, dtype=torch.long),
+            positions=None,
+            ctx=SimpleNamespace(dspark_context_producer=None),
+        )
+
+    assert [layer.seen[0][1] for layer in layers[1:]] == [None, None]
+    assert layers[0].seen[0][1].name == ("pre", 1)
+    # The tapped layer reads layer 0's owned rows and returns every row.
+    torch.testing.assert_close(layers[1].seen[0][0], _peer_rows(rank))
+    # Only the snapshot slot the stream left row-sharded is gathered.
+    assert len(calls) == 1
+    tap_layer, tap_prefix, tap_block = taps[0]
+    assert len(taps) == 1 and tap_layer == 1
+    torch.testing.assert_close(tap_prefix, torch.full((_ROWS, _HIDDEN), 2.0))
+    torch.testing.assert_close(tap_block, everyone)
+    torch.testing.assert_close(hidden, torch.full((_ROWS, _HIDDEN), 3.0))
+    assert not stream.sharded and stream.sharded_blocks == []
+
+
 def test_stream_is_limited_to_tp8_prefill_rows():
     group = ("tp",)
     attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=4, tp_group=group)
@@ -321,7 +394,7 @@ def test_stream_is_limited_to_tp8_prefill_rows():
         mapping=SimpleNamespace(pp_size=1, attn=attn, moe=moe), norm=object()
     )
 
-    def stream(rows, capturing=False, **changes):
+    def stream(rows, **changes):
         hidden = torch.empty((rows, _HIDDEN), device="meta")
         mapping = SimpleNamespace(
             pp_size=changes.get("pp_size", 1),
@@ -335,7 +408,7 @@ def test_stream_is_limited_to_tp8_prefill_rows():
             mock.patch.object(kimi_k3, "get_is_capture_mode", return_value=False),
         ):
             return kimi_k3.KimiLinearModel._sharded_residual_stream(
-                SimpleNamespace(mapping=mapping, norm=model.norm), hidden, capturing
+                SimpleNamespace(mapping=mapping, norm=model.norm), hidden
             )
 
     accepted = stream(8192)
@@ -349,7 +422,6 @@ def test_stream_is_limited_to_tp8_prefill_rows():
         stream(1016),
         stream(8200),
         stream(2052),
-        stream(2048, capturing=True),
         stream(2048, pp_size=2),
         stream(2048, attn={"dp_size": 2}),
         stream(2048, attn={"tp_size": 4}),
@@ -478,7 +550,13 @@ def test_kda_layer_takes_the_precomputed_projection():
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), _peer_rows(1), SimpleNamespace(), blocks, stream
+            layer,
+            torch.empty(0),
+            _peer_rows(1),
+            SimpleNamespace(),
+            blocks,
+            stream,
+            None,
         )
     kwargs = layer.self_attn.call_args.kwargs
     assert kwargs["precomputed_projection"] is projection

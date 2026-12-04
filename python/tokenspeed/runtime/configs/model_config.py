@@ -26,16 +26,20 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from enum import IntEnum, auto
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.configs.qwen4_exp_config import (
+    QWEN4_ARCHITECTURES,
+    QWEN4_MULTIMODAL_ARCHITECTURES,
+)
 from tokenspeed.runtime.layers.quantization import QUANTIZATION_METHODS
 from tokenspeed.runtime.layers.quantization.inkling2 import is_inkling2_manifest_stub
 from tokenspeed.runtime.layers.rotary_embedding import yarn_get_mscale
@@ -62,13 +66,6 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
-_QWEN4_EXP_ARCHITECTURES = frozenset(
-    {
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForCausalLMNextN",
-    }
-)
 _MLA_ARCHITECTURES = frozenset(
     {
         "DeepseekV3ForCausalLM",
@@ -120,13 +117,6 @@ _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
 )
 
 
-class AttentionArch(IntEnum):
-    MLA = auto()
-    MHA = auto()
-    DSA = auto()
-    MSA = auto()
-
-
 @dataclass(frozen=True)
 class _AttentionFamilySpec:
     name: str
@@ -156,9 +146,11 @@ def override_model_config(model_config, ext_yaml):
 
 
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
+    """Return whether the model uses the Qwen4-Exp hybrid runtime."""
     return (
-        getattr(config, "model_type", None) in {"qwen4_exp", "qwen4_exp_text"}
-        or resolve_architecture(config) in _QWEN4_EXP_ARCHITECTURES
+        getattr(config, "model_type", None)
+        in {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
+        or resolve_architecture(config) in QWEN4_ARCHITECTURES
     )
 
 
@@ -750,10 +742,12 @@ def _apply_constrained_decoding_policy(
 
 
 class ModelConfig:
+    download_dir: str | None
+
     def __init__(
         self,
         model_path: str,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         revision: str | None = None,
         context_length: int | None = None,
         model_override_args: dict | None = None,
@@ -788,6 +782,8 @@ class ModelConfig:
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
 
+        download_dir = server_args.download_dir if server_args is not None else None
+        self.download_dir = download_dir
         self.hf_config = get_config(
             model_path,
             trust_remote_code=trust_remote_code,
@@ -799,6 +795,7 @@ class ModelConfig:
                 if is_draft_worker
                 else None
             ),
+            download_dir=download_dir,
             **kwargs,
         )
         _apply_constrained_decoding_policy(
@@ -810,6 +807,7 @@ class ModelConfig:
             self.model_path,
             trust_remote_code=trust_remote_code,
             revision=revision,
+            download_dir=download_dir,
             **kwargs,
         )
 
@@ -830,6 +828,7 @@ class ModelConfig:
         self.model_profile: ModelProfile | None = (
             resolved_profile[1] if resolved_profile is not None else None
         )
+        self.runtime_config: object | None = None
         self.spec_block_size: int | None = None
         self.draft_sample_from_anchor: bool = False
         if is_draft_worker:
@@ -858,6 +857,7 @@ class ModelConfig:
             dspark_num_stages = count_dspark_stages(
                 model_path,
                 revision=revision,
+                download_dir=download_dir,
             )
             if dspark_num_stages is None:
                 raise ValueError(
@@ -976,7 +976,7 @@ class ModelConfig:
             not is_qwen4_exp_model or not self.hf_text_config.ple_layer_ids
         ):
             raise ValueError(
-                "--enable-ple-hot-cache requires a Qwen4-Exp target model with PLE layers"
+                "--enable-ple-hot-cache requires a Qwen4 target model with PLE layers"
             )
         if is_qwen4_exp_model:
             self.hf_text_config.enable_ple_hot_cache = enable_ple_hot_cache
@@ -1039,6 +1039,10 @@ class ModelConfig:
                 attention_family, resolve_architecture(self.hf_config), server_args
             )
         if self.model_profile is not None:
+            if self.model_profile.create_runtime_config is not None:
+                self.runtime_config = self.model_profile.create_runtime_config(
+                    self, server_args
+                )
             _apply_attention_defaults(
                 server_args,
                 name=resolve_architecture(self.hf_config),
@@ -1175,10 +1179,18 @@ class ModelConfig:
         fallback = quant_cfg is None or is_inkling2_manifest_stub(quant_cfg)
         if fallback or inkling2_summary:
             # modelopt NVFP4 checkpoints store quant config in hf_quant_config.json
-            # Resolve the local snapshot directory (model_path may be a HF hub ID)
-            if os.path.isdir(self.model_path):
-                model_dir = self.model_path
-            else:
+            # Resolve the local snapshot directory (model_path may be a local dir,
+            # object-store URI, or HF hub ID)
+            from tokenspeed.runtime.model_loader.object_store import (
+                resolve_checkpoint_metadata_dir,
+            )
+
+            model_dir = resolve_checkpoint_metadata_dir(
+                self.model_path,
+                download_dir=self.download_dir,
+                sync=True,
+            )
+            if model_dir is None:
                 try:
                     from huggingface_hub import snapshot_download
 
@@ -1392,7 +1404,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "DeepseekV41ForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
-        "Qwen4ExpForConditionalGeneration",
+        *QWEN4_MULTIMODAL_ARCHITECTURES,
         "Qwen3OmniMoeForConditionalGeneration",
         "Qwen3ASRForConditionalGeneration",
         "KimiK25ForConditionalGeneration",

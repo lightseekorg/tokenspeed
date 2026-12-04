@@ -181,8 +181,6 @@ def triton_nvidia_kda_fused_paged_verify_split(
         spec_query_len=draft_token_num,
         lower_bound=lower_bound,
         out=torch.empty_like(v),
-        record_metadata=records.metadata,
-        record_stamps=records.stamps,
     )
     if destination is not None:
         destination.copy_(mixed_qkv)
@@ -203,6 +201,7 @@ def _nvidia_kda_prefill(
     cu_seqlens: torch.Tensor,
     cu_seqlens_cpu: torch.Tensor,
     lower_bound: float | None,
+    **implementation_kwargs,
 ) -> KdaPrefillResult:
     out, final_state = implementation(
         q,
@@ -217,6 +216,7 @@ def _nvidia_kda_prefill(
         cu_seqlens_cpu=cu_seqlens_cpu,
         lower_bound=lower_bound,
         beta_is_logit=True,
+        **implementation_kwargs,
     )
     return KdaPrefillResult(out, final_state)
 
@@ -244,7 +244,6 @@ def triton_nvidia_kda_paged_prefill(**kwargs) -> KdaPrefillResult:
 # Re-exported: the runtime's state backends plan their verify and commit pages
 # through the Triton solution (mamba, KDA and Qwen4 PLE backends).
 from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (  # noqa: E402, F401
-    commit_state_groups,
     commit_state_pages,
     verify_state_blocks,
     verify_state_groups,
@@ -266,7 +265,7 @@ from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (  # noqa: E
     },
 )
 def triton_nvidia_kda_batched_retained_commit(**kwargs) -> None:
-    """Commit packed convolution windows across layers, then publish lengths."""
+    """Commit packed convolution windows across layers, then publish counts."""
     from tokenspeed_kernel.ops.attention.kda._retained import batched_commit
 
     batched_commit(**kwargs)
@@ -287,7 +286,28 @@ def triton_nvidia_kda_batched_retained_commit(**kwargs) -> None:
     },
 )
 def triton_kda_batched_retained_prepare(**kwargs) -> None:
-    """Fold accepted records into live pages across layers, then clear lengths."""
+    """Ready every layer's live pages for verify; the counts stay as they are."""
     from tokenspeed_kernel.ops.attention.kda._retained import batched_prepare
 
     batched_prepare(**kwargs)
+
+
+@register_kernel(
+    "attention",
+    "kda_retained_materialize",
+    name="triton_nvidia_kda_batched_retained_materialize",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=_DENSE_HALF_SIGNATURES,
+    priority=Priority.SPECIALIZED,
+    traits={
+        "batched_layers": frozenset({True}),
+        "retained_history": frozenset({True}),
+        "recurrent_layout": frozenset({"v_major"}),
+    },
+)
+def triton_nvidia_kda_batched_retained_materialize(**kwargs) -> None:
+    """Fold every layer's retracted victim records into their pages in one launch."""
+    from tokenspeed_kernel.ops.attention.kda._retained import batched_materialize
+
+    batched_materialize(**kwargs)

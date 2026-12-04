@@ -15,11 +15,16 @@ For a compact compatibility table, see
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Select tokenizer behavior. `auto` uses fast tokenizers and model-specific hooks when available. |
-| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `instanttensor`, `npcache`, `dummy`, or `extensible`. See [InstantTensor](/guides/instanttensor) for the accelerated NVIDIA loader. |
-| `--trust-remote-code` | Allow custom model code from the model repository. |
+| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
+| `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` (requires `runai-model-streamer>=0.16.1`, or `pip install "tokenspeed[runai]"`): `concurrency` (positive int), `memory_limit` (non-negative int bytes), `distributed` (bool), and `distributed_scope` (`"local"` or `"global"`, required when `distributed` is `true` and rejected when `false`). `"local"` sets `RUNAI_STREAMER_DIST_GLOBAL=0` (broadcast within each node); `"global"` sets `RUNAI_STREAMER_DIST_GLOBAL=1` (shard reads and broadcast across all hosts in the default NCCL process group). Distributed streaming requires CUDA and a multi-rank process group with NCCL serving CUDA, pins `RUNAI_STREAMER_DIST=1`, and streams through `cuda:<rank>` (subject to `runai-model-streamer`'s internal `2 * max_chunk` free-VRAM check). Yielded tensors are copied out of streamer staging buffers to standalone CPU storage in both distributed and non-distributed modes. |
+| `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |
 | `--revision` | Model branch, tag, or commit. |
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
+
+When constructing `ServerArgs` or `ModelConfig` in Python, remote code is
+disabled by default. Pass `trust_remote_code=True` to allow custom code from
+the model repository.
 
 Safetensors checkpoints only need read permission. The loader does not create
 shared writable mappings of source shards. Models that need shared writable
@@ -50,6 +55,17 @@ files with the checkpoint. Pass a custom filename pattern through
 `{"pattern": "model-rank-{rank}-part-{part}.safetensors"}`. The serving CLI does
 not expose this loader or its extra configuration.
 
+## Plugin server arguments
+
+Installed plugins may register typed options for the flat `--extra-server-args`
+JSON object, for example `--extra-server-args '{"extension_tile_size":64}'` when
+a plugin owns that field. This is the only CLI entry for plugin options;
+registration does not add per-field flags. Python callers pass the same dictionary through
+`ServerArgs(extra_server_args=...)`. Unknown fields, invalid values and duplicate
+field registrations are rejected. HF overrides remain for model definitions.
+See [plugin server arguments](../design/plugin-server-args.md) for registration
+and model-construction contracts.
+
 ## Sparse KV offloading
 
 `--kv-offload-config` accepts a JSON object with four required fields:
@@ -59,9 +75,10 @@ boolean enabling cross-layer prefetch). Omitting the argument disables offload.
 The model cache recipe validates supported fields, selection capacity, and
 execution constraints; unsupported recipes reject the configuration.
 
-Model-specific behavior stays in `--hf-overrides`. For a plugin supporting a
-window ring, set its `kv_offload_window_ring` option explicitly. Do not put
-`window_ring` in the runtime object or use the legacy `hf_overrides.kv_offload`
+Plugin execution options use `--extra-server-args`, a flat JSON object whose
+fields are registered and validated by the owning plugin. For a plugin supporting
+a window ring, set `kv_offload_window_ring` there explicitly. Do not put
+`window_ring` in the offload object or use the legacy `hf_overrides.kv_offload`
 entry; both are rejected. This option does not enable MTP, CUDA Graph, scheduler
 overlap, or change numerical settings implicitly.
 
@@ -78,7 +95,7 @@ its request partition is invalidated before another PD owner uses it.
 | Parameter | Purpose |
 | --- | --- |
 | `--dtype` | Model weight and activation dtype. `auto` follows model metadata. |
-| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. |
+| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. `nvfp4` stores packed E2M1 payloads with one E4M3 scale per 16 `head_dim` elements (no global scale) for Qwen4-Exp QSA attention. FlatKV stores scales inline by default. `--no-qwen4-exp-flat-kv` uses separate scale planes. Prefill, decode and verify use FlashInfer PrimTS on SM100/SM103 for 256-wide heads and compatible logical top-k metadata, and FlashInfer's default `qsa_sparse_paged_attention` on SM90 for inline-scale 256-wide FlatKV when `flashinfer.sparse` exposes it. Other FP4 QSA calls use Triton. The indexer's compressed keys stay BF16. FP4 KV and `--decode-monokernel` are incompatible. |
 | `--kv-cache-quant-method` | KV cache quantization method. |
 | `--mamba-ssm-dtype` | Stored linear-attention recurrent state dtype (GDN and KDA): `float32` (default) or `bfloat16`. Scans still accumulate in FP32; `bfloat16` halves state memory. |
 | `--enable-deferred-gdn-state` | Defer accepted recurrent replay to the next GDN layer's WY state read. Off by default. NVIDIA BF16 state, K128/V128 chain MTP3/T4 with value-head counts divisible by four and one pipeline stage; convolution commits immediately. Stopped rows and distinct source/destination state blocks commit immediately; unsupported forwards first materialize pending rows. Reserves a second batch payload bank (about 291 MiB at batch 128 and 36 GDN layers) plus small slot metadata. See [the execution contract](../design/unified_path.md#deferred-gdn-accepted-state). |
@@ -139,7 +156,7 @@ switch an envelope folds is also available individually under `auto`.
 | --- | --- |
 | `--numerics {auto,rl-bitwise}` | `auto` uses each option's default. `rl-bitwise` folds the determinism switches (`--batch-invariant-collectives`, `--disable-autotune`, `--disable-tf32`, `--disable-pdl`, no fused all-reduce, batch-invariant MoE planning, `--sampling-stream per-request`, `--dsa-slot-order selection`) so tokens and logprobs are bitwise identical across runs and batch compositions, and the trainer-operation-order switches below so a teacher-forced pass reproduces the RL trainer's logprobs. Needs MoE TP 1 and a vocabulary that is a multiple of 32768; a model serves it only once its profile lists it. |
 | `--disable-autotune` | Disable startup FlashInfer tactic profiling. Matching caches still load; CuTe warmup continues except under pipeline parallelism. PrimTS skips extra group enumeration. |
-| `--enable-startup-requests` | Before reporting ready, the engine serves a few requests of its own through the ordinary serving path: one one-token request, one each of a thirty-second of a prefill chunk, a sixteenth, one token more, and three sixteenths, one of a full chunk, then a full batch, sized from the server's limits. The first client requests then compile nothing that path reaches. Not supported with `--disaggregation-mode` or `--kvstore-storage-backend`. See [Startup requests](../design/event-loop.md#startup-requests). |
+| `--enable-startup-requests` | Before reporting ready, the engine serves a few requests of its own through the ordinary serving path: one one-token request, one each of a thirty-second of a prefill chunk, a sixteenth, one token more, and three sixteenths, one of a full chunk, then a full batch, sized from the server's limits. The first client requests then compile nothing that path reaches. Not supported with `--disaggregation-mode`, `--kvstore-storage-backend` or `--shared-l2-config`. See [Startup requests](../design/event-loop.md#startup-requests). |
 | `--batch-invariant-collectives` | One association order per reduction, independent of the batch: every reduction runs as NCCL data movement plus a fixed-rank-order fp32 fold (an all-reduce costs world_size x the traffic); gathers keep the multicast kernels. Folded in by `rl-bitwise`. |
 | `--force-deterministic-rsag` | NCCL and the fold only: no symmetric-memory path (multicast gathers, the trtllm/Triton all-reduce tiers, distributed argmax). Not folded in by `rl-bitwise`, under which it only moves the gathers to NCCL. |
 | `--sampling-stream {batch,per-request}` | `per-request` draws every non-greedy row from a stream keyed by the request's seed and position only, so a request samples the same tokens alone and inside any batch. Folded in by `rl-bitwise`. |
@@ -206,6 +223,8 @@ policy applies in eager execution, graph replay and chain verification.
 | Parameter | Purpose |
 | --- | --- |
 | `--enable-output-logprobs` | Gate for every logprob request. Off by default; the sampler gathers logprobs only when on, and a request asking for them on a server without the flag is rejected. |
+| `--full-vocab-top-k K` | Enable fixed-width binary head/tail scoring for requests with `return_full_vocab_topk=true`; 0 disables it. Requires output logprobs, a blockwise logprob order, and request `top_logprobs_num=K` (1–128). See [binary output](../design/full-vocabulary-output.md). |
+| `--full-vocab-top-k-solution SOLUTION` | Explicit block-sum-exp provider for binary full-vocabulary scoring; required when K is nonzero. Choose the provider matching the deployment's numerical contract. |
 | `--input-logprob-chunk-tokens` | Prompt rows pushed through the LM head per chunk when a request asks for prompt (input) logprobs. Defaults to `256`. A sizing knob only: the transient per-chunk cost is about `chunk × vocab × (2 + 2 + 4)` bytes (the bf16 logits shard, the bf16 TP-gathered logits, the fp32 log-softmax), so the default costs about 256 MiB at a 128K vocabulary, and the value never changes a result (log-softmax is row-local). |
 
 A request asks for logprobs with `return_logprob`. Its output frames carry
@@ -321,6 +340,14 @@ DP rank holds it (see
 [Weight updates under attention DP](#weight-updates-under-attention-dp)).
 Real rollout log probabilities require `--enable-output-logprobs`.
 
+A one-rank world (TP1, no DP) defaults `NCCL_BUFFSIZE` to 64 KiB for its
+process, since its own communicators move no data between peers. NCCL reads
+the size once per process, so the NCCL group that `init_weights_update_group`
+joins inherits it, and weight broadcasts stage through those small buffers;
+the engine warns when it joins. For RL weight sync on a single-GPU engine, set
+`NCCL_BUFFSIZE` in the server environment (for example `4194304`, NCCL's
+default); an explicit setting is never overridden.
+
 #### Releasing GPU memory (`--enable-memory-saver`)
 
 Set `--weight-memory-policy cpu_backup|discard` explicitly whenever
@@ -340,6 +367,7 @@ restores whatever is released:
 | `kv_cache` | the cache arena's device regions | zeroed; a PD engine registers it with the transfer engine again |
 | `weights` | model and draft parameters, persistent attention/runtime buffers and shared workspaces | parameters use CPU backup or remain invalid until a complete update; frozen drafts and attention/runtime buffers retain CPU backup |
 | `cuda_graph` | the decode CUDA graphs' memory pool | discarded; replays rewrite it |
+| `acl_graph` | Ascend decode graph private pools | `--acl-graph-memory-policy` selects `discard` (default) or `cpu_backup`; see [Ascend Memory Saver](../serving/ascend-memory-saver.md) for eligibility, dependencies and wake order |
 | `nccl` | NCCL communicator buffers (`ProcessGroupNCCL.suspend`); requires a PyTorch build with suspend support and NCCL 2.29.7 or later | resumed in place |
 
 A release waits until the scheduler is drained, and on a disaggregated
@@ -402,7 +430,14 @@ kernel, or the Gluon kernel on gfx950), reload in place.
 For a safetensors checkpoint the shard headers are read before the first
 write. A shard shorter than its header declares (for example, one still being
 written) or a tensor whose shape differs from the same name in the checkpoint
-the model holds fails the request with the weights unchanged. A failure after
+the model holds fails the request with the weights unchanged. The held shapes
+are captured from the files selected at startup, so this check survives removal
+of the original source. A dummy/config-only startup snapshots already-local
+safetensors headers if readable; it does not download weights for this check.
+Unreadable optional dummy headers produce a warning and an empty snapshot.
+Without a snapshot (including object-store streams and loaders that do not
+provide canonical checkpoint shapes), only the new shards' header validity is
+checked, without a held-source shape comparison. A failure after
 the load has started says that the worker's weights may now mix the two
 checkpoints: reload a complete checkpoint or restart the engine before relying
 on its output. The weight version does not advance on any failure.
@@ -503,10 +538,27 @@ Trainer-side contract:
 
 ## Scheduler and memory
 
-Host L2 allocation honors PyTorch's original allocator environment variables;
+By default, Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override the user's registration or thread
-settings. With no allocator configuration, the original serial path is used.
-To opt into parallel page touching and `cudaHostRegister`, set before startup:
+settings. With no registration option set, NVIDIA uses the original serial
+path. On ROCm the launcher instead defaults to parallel registration
+(`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
+page-locks large buffers faster than serial `hipHostMalloc`, most of all on
+cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
+L2 can hold startup for a long time. Setting any registration
+option, in either the `cuda` or `hip` spelling, keeps your choice.
+
+On hosts with kernel NUMA balancing enabled (`/proc/sys/kernel/numa_balancing`
+nonzero), ROCm keeps the serial `hipHostMalloc` default instead. Registered
+buffers are private anonymous memory that NUMA balancing migrates between NUMA
+nodes, and each migration makes the GPU driver suspend the process's queues
+while it revalidates the registered range, which stalls decoding requests;
+`hipHostMalloc` memory is a shared mapping that NUMA balancing skips. To keep
+parallel registration on such a host, disable NUMA balancing
+(`sysctl kernel.numa_balancing=0`); setting the registration options explicitly
+on a host that keeps NUMA balancing brings the stalls back.
+To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
+startup:
 
 ```bash
 export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8"
@@ -515,7 +567,7 @@ export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_registe
 The legacy name `PYTORCH_CUDA_ALLOC_CONF` remains supported by PyTorch; older
 builds that ignore `PYTORCH_ALLOC_CONF` require this legacy name. Keep any
 existing allocator options in the same value. `pinned_num_register_threads`
-accepts powers of two from 1 to 128; use 1 for serial registration, or disable
+accepts powers of two from 1 to 128; use 1 for serial page touching, or disable
 registration with `pinned_use_cuda_host_register:False`.
 
 The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
@@ -524,6 +576,13 @@ Choosing 2 or 4 tasks still creates that pool. Leave registration disabled or
 use one task in environments with tight thread or virtual-memory limits.
 These options affect all PyTorch pinned allocations, including the snapshot
 pool. They do not bind CPUs or memory to NUMA nodes.
+
+On NVIDIA, TokenSpeed binds the Host L2 and snapshot pools to the host NUMA
+node the GPU reports (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`; this needs libnuma).
+Binding reclaims that node's page cache, such as checkpoint files just read,
+instead of placing pages on another node, where the GPU's write-through stores
+run several times slower and stall its other kernels meanwhile. Pages that
+PyTorch's parallel registration threads touch keep those threads' policy.
 
 The L2 buffer uses a 4 KiB-aligned view when the Disk tier requires direct I/O
 alignment, or on NVIDIA with the native allocator and registration enabled.
@@ -539,7 +598,8 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`. Set `-1` to disable chunked prefill. On Muse Spark with Iris owned-row prefill (gfx950, attention TP 4 or 8), chunks above 8192 tokens stay on the owned-row layout instead of replicated rows: their attention-output and expert sums are then taken in another order, and the owned-row buffers grow with the chunk size (three per-rank buffers of that many 8192-wide BF16 rows), up to 24576 rows: larger chunks replicate their rows; `--numerics rl-bitwise` keeps 8192. |
 | `--prefill-chunk-yield-tokens` | Prefill servers: the room, in tokens, a prefill chunk that cannot finish its prompt makes for bootstrapped prompts waiting behind it that fit whole (counted past their prefix hit), so they run complete in the same forward instead of waiting for the long prompt's chunk to pass. The chunk ends on an earlier page and gives up fewer than N plus one page, only while such prompts wait and only what they take, so the long prompt keeps about half of every round or more. `0` (default) is off: no chunk gives way; at most half of `--chunked-prefill-size`; a decode server ignores it. Whatever N, a prefill server fills the budget a chunk leaves on its own with bootstrapped prompts that fit whole in it; [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue) describes both. |
 | `--max-prefill-tokens` | Prefill token budget used when chunked prefill is disabled. Defaults to `8192`. |
-| `--enable-short-prefill-first` | Prefill and aggregated servers: rank new local prefills by remaining work after Device/Host prefix reuse, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Resident chunks keep priority. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--prefill-scheduling-policy` | Select local engine prefill admission order: fifo preserves submission order; short-prefill-first ranks remaining work after reusable Device/Host prefixes, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Both policies keep resident chunks first. Unset preserves the default or the legacy short-prefill flag; cannot be combined with `--enable-short-prefill-first` ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--enable-short-prefill-first` | Legacy flag temporarily retained for backward compatibility. Use `--prefill-scheduling-policy short-prefill-first` for new configurations and migrate existing uses to that option. Selects the same short-prefill-first policy on prefill and aggregated servers. Cannot be combined with `--prefill-scheduling-policy`. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
 | `--prefill-decode-interval` | After a round that runs a prefill chunk, run this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Every chunk starts a new interval, but no prompt is held back more than this many decode rounds in total (per chunk under `--max-consecutive-prefill-rounds`; below `--prefill-interval-min-decoding` the count may pass it), so running decodes stall less often and, while that threshold is met or unset, TTFT grows by at most this many decode steps; below it, one decode round follows each run of at most `--max-consecutive-prefill-rounds` prefill rounds that held decodes back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md) ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
 | `--prefill-decode-min-interval` | After every round that runs a prefill chunk, run at least this many decode rounds before the next prefill round, unless no decode can run or `--prefill-interval-min-decoding` waives it. Unlike `--prefill-decode-interval`, this floor still applies once a prompt has been held back for its full interval, so a long prompt's chunks alternate with decode rounds instead of stalling running decodes back to back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md). |
 | `--max-consecutive-prefill-rounds` | With `--prefill-decode-interval`: the most back-to-back prefill rounds that hold a decode back while an overdue prompt suspends the interval. The round that reaches it owes the decodes the whole interval again, and a prompt's held-back count restarts whenever one of its chunks runs, so the interval's bound applies to each chunk. Rounds with nothing to decode, and in mixed mode rounds that decode beside their prefill, end the run. Aggregated serving only. `0` (default) keeps the unbounded suspension ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
@@ -548,7 +608,7 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--prefill-any-attempt-interval` | ANY attempt interval, in scheduling rounds, for the [DP prefill gate](../design/prefill-delay.md): one eligible rank is enough to open the window. Must be set together with `--prefill-attempt-interval` and be at least its value (`1 <= ALL <= ANY`). This is an admission opportunity, not a hard TTFT deadline. Aggregated (fused) serving only (`--disaggregation-mode null`); mutually exclusive with nonzero `--prefill-decode-interval` or `--prefill-decode-min-interval`. |
 | `--prefill-single-round` | One prefill round per window for the [DP prefill gate](../design/prefill-delay.md#1-the-two-attempt-points): the round after a prefill round is not an ALL point while any rank has decode work, so a backlog does not drain in consecutive prefill rounds; the next ALL point is `--prefill-attempt-interval` rounds later. An idle engine still admits at once, and ANY points are unchanged. Off by default; requires `--prefill-attempt-interval` and `--prefill-any-attempt-interval`. |
 | `--max-total-tokens` | Override the automatically calculated token pool size. |
-| `--enable-state-checkpoint-in-forward` | Hybrid (recurrent-state) models: the prefill forward that spans the last prefix-page boundary before a long prompt's replay tail (normally the final token) also writes the recurrent state there, so a later request that resends the prompt or diverges from it after that boundary resumes there. No extra prefill round; that forward holds one more state block. The recurrent-state checkpoints, and their KV tails, that a next turn re-rendering the end of the previous prompt and its reply cannot resume at are then kept out of the prefix cache. On prefill and fused servers this is the prompt end when it lies inside the page that boundary starts and the request did not resume past it; a prompt end published at the request's finish, as on a prefill server, is kept if the state at the boundary has left the cache by then. On fused servers it is also every finish past the prompt end, including that of a prompt too short to have such a boundary. A next turn that repeats the previous reply verbatim therefore resumes at an earlier checkpoint and recomputes the reply. Requires prefix caching; a decode server ignores it; startup refuses it unless every State group is GDN (FlashInfer prefill, a prefix granularity that is a multiple of its 64-token scan chunk), KDA, or Qwen4-Exp PLE. With prefill graphs, the GDN layers of a forward that writes one stay captured; every captured shape shares one float32 scan scratch of (largest prefill-graph token capacity / prefix granularity) recurrent states. The KDA layers of such a forward run at their eager breaks and scan each checkpointed row's tokens before its checkpoint a second time. When a request publishes an in-forward checkpoint past the one it resumed from, which its own predecessor wrote past an earlier one, that earlier checkpoint -- two turns back on the conversation -- is evicted early from the device and host caches, and no new store or eviction write-back copies it to host, unless another request also resumed from it, or acquired or republished it after the conversation's previous turn resumed there, so multi-turn traffic keeps more live prefixes cached. On a prefill server, a prompt too short for the in-forward checkpoint (by default, one no longer than the chunk budget) whose end lies inside a prefix page also leaves only its full pages in the prefix cache, with no recurrent state and no KV tail at its end; a longer prompt that repeats it whole resumes at an earlier checkpoint instead, a page-aligned prompt end keeps its state, and a fused server keeps short prompt ends. Off by default ([scheduler §1.2](../design/scheduler.md#12-state-groups-two-slots-natural-checkpoints)). |
+| `--enable-state-checkpoint-in-forward` | Hybrid (recurrent-state) models: the prefill forward that spans the last prefix-page boundary before a long prompt's replay tail (normally the final token) also writes the recurrent state there, so a later request that resends the prompt or diverges from it after that boundary resumes there. No extra prefill round; that forward holds one more state block. The recurrent-state checkpoints, and their KV tails, that a next turn re-rendering the end of the previous prompt and its reply cannot resume at are then kept out of the prefix cache. On prefill and fused servers this is the prompt end when it lies inside the page that boundary starts and the request did not resume past it; a prompt end published at the request's finish, as on a prefill server, is kept if the state at the boundary has left the cache by then. On fused servers it is also every finish past the prompt end, including that of a prompt too short to have such a boundary. A next turn that repeats the previous reply verbatim therefore resumes at an earlier checkpoint and recomputes the reply. Requires prefix caching; a decode server ignores it; startup refuses it unless every State group is GDN (FlashInfer prefill, a prefix granularity that is a multiple of its 64-token scan chunk), KDA, or Qwen4-Exp PLE. With prefill graphs, the GDN layers of a forward that writes one stay captured; every captured shape shares one scan scratch of (largest prefill-graph token capacity / prefix granularity) recurrent states in the scan's state dtype. The KDA layers of such a forward run at their eager breaks and scan each checkpointed row's tokens before its checkpoint a second time. When a request publishes an in-forward checkpoint past the one it resumed from, which its own predecessor wrote past an earlier one, that earlier checkpoint -- two turns back on the conversation -- is evicted early from the device and host caches, and no new store or eviction write-back copies it to host, unless another request also resumed from it, or acquired or republished it after the conversation's previous turn resumed there, so multi-turn traffic keeps more live prefixes cached. On a prefill server, a prompt too short for the in-forward checkpoint (by default, one no longer than the chunk budget) whose end lies inside a prefix page also leaves only its full pages in the prefix cache, with no recurrent state and no KV tail at its end; a longer prompt that repeats it whole resumes at an earlier checkpoint instead, a page-aligned prompt end keeps its state, and a fused server keeps short prompt ends. Off by default ([scheduler §1.2](../design/scheduler.md#12-state-groups-two-slots-natural-checkpoints)). |
 | `--enable-prefix-caching` / `--disable-prefix-caching` | Enable or disable prefix cache reuse. |
 | `--enforce-eager` | Disable device-graph execution (CUDA Graph on CUDA, ACL Graph on NPU). |
 | `--disable-prefill-graph` | Keep prefill eager while leaving decode device graphs enabled. |
@@ -558,12 +618,13 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--inkling2-loop-num-passes` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: run the looped core this many times (at least 1) instead of the checkpoint's `num_passes`. Each pass is 12 more layer visits, each with its own KV cache and convolution state unless `--inkling2-loop-share-cache` is set. DSpark drafts read hidden states at fixed visits, so with a draft model only the checkpoint's count is accepted; model-free `DUMMY` drafting serves any count. With `--decode-monokernel` each visit takes one of a step's 64 launch tags, so the 24-layer checkpoint serves at most 4 passes there. Unset by default; other checkpoints refuse it. |
 | `--inkling2-loop-share-cache` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: every pass of a core layer reads and writes that layer's one KV cache, so the KV pool holds one cache layer per decoder layer regardless of the pass count; each visit keeps its own convolution state. Off by default; other checkpoints refuse it. |
 | `--disable-kda-prefill-graph` | Disable KDA prefill CUDA graphs while retaining ordinary prefill and decode graph settings. Enabled by default for supported `cutedsl_kda` prefill attention when prefill graphs are enabled. |
-| `--kda-history-capacity` | KDA models: how many accepted decode records each request keeps per KDA layer, counting the verify window, before they are folded into the dense recurrent state. Defaults to 16, or the verify width (`--speculative-num-draft-tokens`) when larger; it must be at least the verify width. A smaller capacity shrinks the per-request workspace taken from the KV cache budget but folds more often (at the verify width, every round that accepts a token). Cache checkpoints are the same either way. |
+| `--kda-history-capacity` | KDA models: how many accepted decode records each request keeps per KDA layer, counting the verify window, before they are folded into the dense recurrent state. Defaults to 16; it must be at least the verify width (`--speculative-num-draft-tokens`), so a window wider than 16 requires setting it. A smaller capacity shrinks the per-request workspace taken from the KV cache budget but folds more often (at the verify width, every round that accepts a token). Cache checkpoints are the same either way. |
 | `--disable-cudagraph-memory-reserve` | Size the KV cache from free memory instead of reserving what the device graphs will cost and, on CUDA, what startup keeps resident. |
 | `--max-cudagraph-capture-size` | Largest decode batch size to capture as a device graph. |
 | `--cudagraph-capture-sizes` | Explicit decode batch sizes to capture as device graphs. |
 | `--prefill-graph-capture-token-sizes` | Total input-token capacities per forward, summed across the batch. Shorter inputs are padded. |
-| `--prefill-graph-capture-batch-sizes` | Request capacities for inline recurrent-layer (KDA, Mamba2, GDN) prefill capture. Replay selects the smallest compatible capacity that fits the batch, padding the missing requests. Unset: `4` (capped by `--max-num-seqs` per data-parallel rank), so a prefill round of up to 4 requests runs its recurrent layers inside the graph; a round of more requests, or one too full for the padding, runs them at eager breaks. Each added count is one more graph per token bucket, with its capture time and memory. |
+| `--prefill-graph-decoder-capture-token-sizes` | CED decoder graph capacities in retained token rows. By default, sizes follow the decoder window. Explicit sizes may exceed the largest encoder bucket within the forward token budget and per-rank request capacity. |
+| `--prefill-graph-capture-batch-sizes` | Request capacities for inline recurrent prefill capture. Indexed GDN captures one capacity per bucket, capped by the bucket's token count. It uses the largest configured count or defaults to `--max-num-seqs` per attention-DP rank. Empty slots take zero tokens. Other recurrent scans capture each compatible count and default to `4` within the bucket's valid range. They reserve one token per empty slot. Batches exceeding the captured capacity run their recurrent layers at eager breaks. |
 | `--retraction-snapshot-host-gb` | Explicit size, in gigabytes, of the per-rank pinned Host pool that holds a retraction image's tail (a retracted request's blocks of groups Host L2 never holds, a state group's unpublished input block, and its slot state; the published blocks, the partial last page and the live state block included, go to Host L2 and stay pinned there until the request is restored; with `--disable-kvstore` the pool holds whole images). Wins over `--retraction-snapshot-ratio` when set; `0` (the default) means not set, like `--kvstore-size` against `--kvstore-ratio`. A request a capacity retraction suspends is imaged here and resumes exactly where it stopped once the image is copied back; nothing is recomputed. When no resident's image fits -- the pool or its rows are exhausted -- the scheduler aborts the newest resident instead (finish `err_type` 524, see "Retraction snapshot pool" below), so the pool bounds how much can be suspended at once, never how long an admission waits. Fused and decode roles only; the prefill and encode roles never retract and ignore it with a log. Allowed under `--kv-parallel-size > 1`. |
 | `--retraction-snapshot-ratio` | Size of the retraction snapshot pool as a multiple of this rank's Device KV capacity (the base `--kvstore-ratio` scales too), used when `--retraction-snapshot-host-gb` is not set. Unset (the default) derives the pool at device build: 0.1 of the Device KV without the Host KVStore (whole images, kept cheap to pin; `1` uses the Device KV pool's usable LCM-block count, with request rows limited separately), else the image tails of `--retraction-snapshot-max-requests` requests (table below). An explicit `0` is the one way to run **without a pool**: nothing can be imaged, so every capacity block aborts its victim (the newest resident). |
 | `--retraction-snapshot-max-requests` | Slot-state image rows of the retraction snapshot pool, that is, the most requests suspended at once, and the request count the derived pool size is multiplied by. `0` (the default) derives to the rank-local resident capacity C: B+E on decode and B on fused, where B is max-num-seqs divided by attention-DP size. An explicit positive cap is preserved. Refused with `--retraction-snapshot-ratio 0`, which has no rows to size. When no row is free the scheduler aborts a resident rather than waiting. |
@@ -588,6 +649,36 @@ the model context.
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
 
+For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
+continuous, OS-page-aligned mapping registered in sequential chunks of at most
+1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+The default `0` retains the PyTorch allocator. This controls registration
+chunk size, not KV cache pages or OS page size. Different ranks register
+concurrently; add `--kvstore-host-register-serialize` to serialize their
+registrations with a node-local, per-user lock. Serialization requires a
+positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
+same `/tmp` when it is unset. The lock directory must belong to the current
+user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
+`/tmp/tokenspeed-host-register-<uid>`. Lock files use mode `0600`. Symlinks,
+hard-linked files, and unsafe ownership or permissions are rejected. The
+lock file remains in place after release so workers keep using one inode.
+Use an umask that preserves owner access, such as `0077`. Permission validation
+errors also identify the process umask as a possible cause.
+
+This path bypasses the PyTorch pinned allocator, including its registration
+thread setting and power-of-two reservation buckets. It pins the L2 payload
+rounded up to OS pages. Snapshot and slot-state pools keep the original
+PyTorch allocation policy. Failed registration releases completed chunks;
+Tensor views retain the mapping. Final release waits for the allocating
+worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
+individual registration size, not total pinned memory or host budget checks.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
+
 ## Parallelism
 
 | Parameter | Purpose |
@@ -599,7 +690,7 @@ issue budget, while `--max-total-tokens` controls the global token pool.
 | `--attn-head-tp-size` | Shard the MLA head projections (`q_b_proj`, `kv_b_proj`, `o_proj`) by heads over this many contiguous ranks that hold different rows; the attention exchanges heads for tokens around its core. Over attention-DP ranks (needs attention TP 1, attention DP and `--disaggregation-mode decode`; each rank keeps its own KV) the layout serves decode rows only, so it sets `--disable-prefill-graph` and tunes on a decode step; it admits any `max_new_tokens`, because a retracted request resumes by restore rather than by a recovery prefill. Over the query shards of a prefill engine (must equal `--query-context-parallel-size`) the extend rows run the absorbed sparse prefill through the exchange and none of the decode-only rules apply. Defaults to the ranks holding the same rows: the attention TP size, or 1 (head-replicated) under `--query-context-parallel-size`. See [Parallelism](../serving/parallelism.md#decode-side-tp-layouts-under-attention-dp). |
 | `--ple-table-layout` | Qwen4-Exp PLE vocabulary layout. `global_sharded` (default) shards one table across the pipeline stage. `attn_tp_sharded` shards within each attention TP group, replicating across DP. Both support GPU and host storage. With PLE offloading enabled, `shared` maps one complete host table per node and `peer_sharded` maps every rank-owned shard on the same node (the whole table group must fit on that node). Both shared layouts read local IDs directly. The PLE hot cache supports single-table addressing and cannot be enabled with `peer_sharded`. |
 | `--lm-head-tp-size` | Vocab-shard the LM head over this many contiguous ranks. Under attention DP the default 1 replicates it; a wider group gathers distinct DP groups' rows before the logits GEMM and transposes the vocabulary shards back. Attention TP greater than one is supported; LM-head and attention TP widths must tile each other. Without attention DP it must equal the attention TP size. Not combinable with `--dp-sampling`; under attention DP, requests asking for prompt logprobs (`logprob_start_len`) are refused. |
-| `--tp-batch-invariant` | `none` (default), `attn`, or `attn+dense`: make the head-sharded `o_proj` and the dense `down_proj` column-parallel on hidden (all-gather of the reduction dim, full-K GEMM, all-to-all back to own rows) so no cross-rank sum remains outside MoE and the bits equal a TP1 full-K GEMM. `attn` needs `--attn-head-tp-size` > 1; `attn+dense` also needs a dense TP group wider than attention TP (so not under `--query-context-parallel-size`, whose dense group is 1 or the attention TP width; only `attn` applies there); both need unquantized `o_proj` / `down_proj`, judged on the checkpoint's resolved quantization (a quantized checkpoint passes when its `disable_quant_module` excludes `self_attn` and, for `attn+dense`, `dense_mlp` / `mlps`). |
+| `--tp-batch-invariant` | `none` (default), `attn`, or `attn+dense`: make the head-sharded `o_proj` and the dense `down_proj` column-parallel on hidden (all-gather of the reduction dim, full-K GEMM, all-to-all back to own rows) so no cross-rank sum remains outside MoE and the bits equal a TP1 full-K GEMM. `attn` needs `--attn-head-tp-size` > 1; `attn+dense` also needs a dense TP group wider than attention TP (so not under `--query-context-parallel-size`, whose dense group is 1 or the attention TP width; only `attn` applies there). Both require unquantized `o_proj`; `attn+dense` accepts unquantized or weight-only block FP8 (`w8a16_fp8_block`) `down_proj`. Admission uses the checkpoint's resolved quantization: a quantized checkpoint must exclude `self_attn` in `disable_quant_module`; for `attn+dense`, it must also exclude `dense_mlp` / `mlps` unless the resolved method is `w8a16_fp8_block`. |
 | `--head-tp-exchange-max-rows` | Rows per rank the head-TP Lamport exchanges are prepared for (the absorbed query, the latent attention output, and, under `--tp-batch-invariant`, the `o_proj` rows). The symmetric-memory scratch is allocated before CUDA-graph capture; larger forwards fall back to the generic all-to-all. Only used with `--attn-head-tp-size` > 1. 256 (default). |
 | `--query-context-parallel-size` | Query context parallelism (QCP) on the PD prefill role: shard every extend forward's rows over the attention TP group, each request split into `2N` near-equal segments with rank `r` computing segments `r` and `2N - 1 - r` against the gathered KV history (the KV write, index-K write, sampled rows and prompt-logprob rows are gathered across the group; the scheduler, cache allocation and PD transfer are unchanged, and `--chunked-prefill-size` keeps counting the whole chunk). Requires `--disaggregation-mode prefill` and must equal both `--attn-tp-size` and `--kv-parallel-size` (the shard is a layout over the sharded pages, so it inherits KVP's rules: Host KVStore, snapshot pool and L3 use the same owner translation); attention DP 1, no `--enable-mixed-batch`, `--dense-tp-size` and the MoE TP×EP group each 1 or the attention TP width; GPU DSA attention with a bf16 KV cache (the gathered write stores native latent rows), checked where the attention config is built. The prefill stays eager -- the GPU DSA backend declares no prefill graph under a shard -- without `--disable-prefill-graph` on the launch. The attention weights are head-replicated unless `--attn-head-tp-size` equals it, which shards them over the shard group. 1 (default) is off. |
 | `--dense-tp-size` | Tensor parallel size for dense layers. Defaults to the attention TP width: the full world without DP attention, one replica with it. |
@@ -632,12 +723,15 @@ split knobs.
 | `--ep-dispatch-algorithm` | How routing picks among an expert's replicas; required with any of the flags above or below. `static_with_zero_expert` for models with zero experts (LongCat), `static` otherwise; `dynamic`/`dynamic_with_zero_expert`/`fake` draw at random (refused under `--numerics rl-bitwise` and on replicated-input EP). |
 | `--eplb-algorithm` | `auto` (default), `deepseek`, or `deepseek_hierarchical`. |
 | `--expert-distribution-recorder-mode` | `stat` (the only mode): count the routes to every physical expert so the `EXPERT_LOAD` profile activity can write each rank's load record when its profile stops and `--enable-eplb` can rebalance from the counters. |
-| `--enable-eplb` | Online expert rebalancing: every `--eplb-rebalance-num-iterations` forwards the routing load since the previous snapshot is rebalanced with the EPLB algorithm and the expert weights move between slots. Requires `--expert-distribution-recorder-mode stat` and a static `--ep-dispatch-algorithm`, both explicit, and `ep_size > 1`; `--ep-num-redundant-experts 0` is allowed (permutation only). The `RebalanceExpertsReqInput` control operation starts one rebalance now. Under a `--numerics` envelope it rides the placement-independent slot-order MoE combine the envelope folds in (`--moe-combine-order slot`). |
+| `--enable-eplb` | Online expert rebalancing: every `--eplb-rebalance-num-iterations` forwards the sampled routing load is rebalanced with the EPLB algorithm and the expert weights move between slots. Requires `--expert-distribution-recorder-mode stat` and a static `--ep-dispatch-algorithm`, both explicit, and `ep_size > 1`; `--ep-num-redundant-experts 0` is allowed (permutation only). `RebalanceExpertsReqInput` triggers a manual cycle. Under a `--numerics` envelope it rides the placement-independent slot-order MoE combine the envelope folds in (`--moe-combine-order slot`). |
 | `--eplb-rebalance-num-iterations` | Forwards between two load snapshots; required with `--enable-eplb`, `> 0`. |
-| `--eplb-rebalance-layers-per-chunk` | MoE layers whose experts move in one scheduling round; required with `--enable-eplb`, `1..num MoE layers`. Fewer layers per chunk bound the per-round stall. |
+| `--eplb-window-size` | Forwards sampled per snapshot (1 ≤ W ≤ interval). The first snapshot is taken after W forwards, then one per interval. Defaults to the entire interval. |
+| `--[no-]eplb-balance-draft` | Choose whether to rebalance the draft independently. An explicit choice is required with `--enable-eplb` and an eligible draft. |
+| `--eplb-rebalance-layers-per-chunk` | MoE layers whose experts move in one scheduling round; `1..num MoE layers`, default `min(8, target MoE layers)`. Fewer layers per chunk bound the per-round stall. |
 
 All of these apply only to models that opt in to expert placement
-(LongCat-Flash; Inkling2 for static placements; Kimi-K3 with attention DP
+(LongCat-Flash, DeepSeek-V4.1-Flash with attention TP1 and MegaMoE,
+Inkling2 for static placements, and Kimi-K3 with attention DP
 and EP-only MoE, a `static` dispatch and no load recording); other models
 refuse them at startup. See
 [static expert placement](../serving/parallelism.md#static-expert-placement-with-redundant-experts)
@@ -651,9 +745,9 @@ for the online variant.
 | --- | --- |
 | `--attention-backend` | Attention kernel backend. Common values include `mha`, `fa3`, `fa4`, `triton`, `flashinfer`, `trtllm_mla`, and `tokenspeed_mla`. Names are checked against the backend registry at startup, after plugins load, so an installed plugin's backends are accepted too. On SM103 (B300/GB300), `fa4` ranks below every other attention kernel: naming it here or in `--drafter-attention-backend` selects it, and the default selection is unchanged. |
 | `--drafter-attention-backend` | Attention backend for the speculative decoding drafter model; accepts the same names as `--attention-backend`. |
-| `--enable-qsa-prefill-bf16-scratch` | Opt-in for QSA sparse-attention models (Qwen4-Exp) with `--kv-cache-dtype fp8_e4m3` (or `fp8`) on SM100 to SM107. A target prefill call of at least 2048 query rows copies the FP8 KV pages it can read into a BF16 scratch and attends there with the CuTe QSA kernel's BF16 path instead of the FP8 prefill kernel (FlashInfer FA2 by default, or the CuTe kernel's FP8 path under a kernel override); smaller or mixed calls, calls whose context exceeds the scratch or 128 cache tokens per query row, decode, verify and drafts keep the FP8 path, and the cache stays FP8. The scratch holds one maximum-length context plus one `--chunked-prefill-size` chunk of pages, with that chunk's remapped slots and attention output; it is reserved from the KV cache budget before the pool is sized, so the pool shrinks by its size (logged at startup). Startup fails for a model without QSA layers, another KV cache dtype (`mxfp8` included), `--chunked-prefill-size` below 2048 or disabled, or a GPU without the CuTe QSA kernel. The decode role, which runs no prefill, reserves no scratch. Part of the L3 storage identity when set. Off by default. |
+| `--enable-qsa-prefill-bf16-scratch` | Opt-in for QSA sparse-attention models (Qwen4-Exp) with `--kv-cache-dtype fp8_e4m3` (or `fp8`) on SM100 to SM107. A target prefill call of at least 2048 query rows copies the FP8 KV pages it can read into a BF16 scratch and attends there with the CuTe QSA kernel's BF16 path instead of the FP8 prefill kernel (by default the native FP8 CuTe prefill kernel on SM107 with 12 query heads per KV head and FlashInfer FA2 otherwise, or the CuTe kernel's FP8 path under a kernel override); smaller or mixed calls, calls whose context exceeds the scratch or 128 cache tokens per query row, decode, verify and drafts keep the FP8 path, and the cache stays FP8. The scratch holds one maximum-length context plus one `--chunked-prefill-size` chunk of pages, with that chunk's remapped slots and attention output; it is reserved from the KV cache budget before the pool is sized, so the pool shrinks by its size (logged at startup). On SM107 with 24 query and 2 KV heads per rank, every such call of 2048 to `--chunked-prefill-size` rows instead reads the FP8 cache directly with the CuTe kernel's FP8 prefill tactic, producing output bitwise equal to the scratch path's output, and only the attention output is reserved; the context limits guard only the copy, so this also serves the longer contexts the scratch would leave to the FP8 prefill kernel. Startup fails for a model without QSA layers, another KV cache dtype (`mxfp8` included), `--chunked-prefill-size` below 2048 or disabled, or a GPU without the CuTe QSA kernel. The decode role, which runs no prefill, reserves no scratch. Part of the L3 storage identity when set. Off by default. |
 | `--enable-ple-hot-cache` | Cache rows from offloaded PLE tables in GPU memory. Off by default. Requires a Qwen4-Exp target with PLE layers and PLE offloading. Unsupported targets and cache geometry fail at startup. See [PLE hot cache](../recipes/models.md#optional-ple-hot-cache) for eligible formats, lookup sizes, and memory usage. |
-| `--qwen4-exp-flat-kv` / `--no-qwen4-exp-flat-kv` | Qwen4-Exp layout: target/draft KV, GDN, PLE and QSA share one physical plane. All GDN layers use one state group; PLE and QSA retain their own groups. Full-history tables translate scheduler blocks to contiguous atom pages; state and recent windows retain explicit strides. Requires PP=1, uniform per-view K/V heads and non-MXFP8 KV. On by default; use `--no-qwen4-exp-flat-kv` for the plane-based layout. L3 identity follows the actual cache layout. |
+| `--qwen4-exp-flat-kv` / `--no-qwen4-exp-flat-kv` | Qwen4-Exp target and draft KV, GDN, PLE and QSA share one physical plane per pipeline stage. All GDN layers use one state group. PLE and QSA retain their own groups. Full-history tables translate scheduler blocks to contiguous atom pages. State and recent windows retain explicit strides. Requires uniform per-view K/V heads and excludes MXFP8 KV. On by default. Use `--no-qwen4-exp-flat-kv` for the plane-based layout. L3 identity follows the actual cache layout. |
 | `--moe-backend` | MoE backend. |
 | `--moe-cutlass-fused-finalize` / `--no-moe-cutlass-fused-finalize` | GEMM2 atomic expert combine for unquantized FP16/BF16 MoE on `flashinfer_cutlass`, for both target and draft models. On by default and forced off by `--numerics rl-bitwise`. The fused reduction order is nondeterministic. |
 | `--moe-mxfp4-fp8-activation` | Opt-in: run MXFP4 routed experts with FP8 activations. On Hopper this is the FlashInfer cutlass W4A8 MoE (faster than the default W4A16 kernel, a few percent of extra error on expert outputs). Applies to every MXFP4 expert layer, target and draft; startup fails where the selected MoE backend has no FP8-activation kernel for a layer, when a model's routed experts are not MXFP4, when the model pins another activation precision (Kimi-K3 on Hopper Marlin), or when the layer's SwiGLU is unclamped (the W4A8 FC2 scale relies on the clamp). |
@@ -688,8 +782,48 @@ with the logits output.
 
 | Parameter | Purpose |
 | --- | --- |
-| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`; parsers without known markers report zero. |
+| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`, and to enforce a request's `thinking_budget` (see below), which needs `--grammar-backend xgrammar`; parsers without known markers report zero. |
 | `--tool-call-parser` | Parser for OpenAI-compatible tool-call payloads (handled by the smg gateway). |
+
+### Thinking budget
+
+A request's `thinking_budget` bounds how many tokens its reasoning block may
+hold. The engine reads it from the request's sampling parameters: the Dynamo
+frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`, and a
+gateway whose request schema has no such field cannot pass it on, the block then
+staying unbounded. It needs `--reasoning-parser` with known single-token block
+markers (for example `longcat_xml`) and `--grammar-backend xgrammar`, and applies
+only when
+the prompt ends inside an open block, that is, when the last marker in the
+prompt is the opening marker (a chat template run with thinking on). Once the
+block holds `thinking_budget` tokens, the only token the next position may take
+is the closing marker, and the answer follows. A budget of 0 closes the block at
+the first token. The model may close the block earlier, or leave it through a
+token that implicitly ends it (DeepSeek V4.1's tool-block opener); the budget
+then has nothing left to enforce.
+
+The closing marker is an ordinary sampled token, enforced through the grammar
+bitmask: speculative verify, the accepted frontier and the request's token
+history see no rewritten token. The count depends only on the prompt and the
+committed output, so it holds the same whether or not a prefix was cached and
+on either role of a disaggregated deployment.
+
+A budget can be combined with `json_schema`. The reasoning block is then held to
+the budget inside the same structural tag that makes the schema wait for the
+block, so one grammar carries both. Each distinct budget value compiles and
+caches its own grammar for a given schema.
+
+A request whose prompt does not end inside an open block, or that runs on a
+server whose parser has no known single-token markers, carries a budget the
+engine has nothing to bound, and runs as if it had none. On an open block these
+are refused as the request's error (HTTP 400):
+
+- a negative budget (refused on any prompt);
+- a budget when the server runs with `--grammar-backend none`, because the
+  budget rides the grammar bitmask;
+- a budget together with `regex`, `ebnf` or `structural_tag`, or with a
+  json_object response or a `json_schema` that is not valid JSON: these
+  constrain the reply from its first token, the reasoning block included.
 
 Common reasoning parser values include `kimi_k25`, `base`, `qwen3`,
 `deepseek_r1`, `deepseek_v31`, and `deepseek_v41`. Common tool-call parser values include
@@ -714,11 +848,14 @@ parser option keeps its existing behavior.
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
+| `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8 MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
+| `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config` and `--decode-monokernel`. `none` (default) keeps them BF16. |
 | `--speculative-num-steps` | Number of draft model steps. Defaults to `3`. |
 | `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees. |
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
 | `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` (base or DFlash2 draft, see below). Off by default. |
+| `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4` or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)) or `synthetic` (set by `--synthetic-acceptance-length`). |
 | `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft, which records a sparse `q`. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
@@ -730,6 +867,17 @@ parser option keeps its existing behavior.
 
 Prefer `--speculative-config` for recipe-style launches because it keeps method,
 draft model, and token count together.
+
+### Draft graph overlap
+
+Where the configuration supports it (an MTP greedy chain of at least two steps
+on NVIDIA decode graphs with DP1/PP1 and a draft model that declares support;
+today the Qwen4-Exp MTP head), the decode graph releases the execution stream
+after its first draft step, so the verified-state commit, output copies and the
+next round's metadata refresh run beside the rest of the draft chain. Rank 0
+logs whether it is on. `TOKENSPEED_DRAFT_GRAPH_OVERLAP=0` turns it off; `=1`
+requires it and fails at startup when the configuration does not support it.
+See [the design note](../design/unified_path.md#whole-graph-draft-overlap).
 
 ### Synthetic acceptance length
 
@@ -1214,6 +1362,29 @@ server fails the request at its waiting timeout; pages it had already
 allocated go back only when the prefill ranks acknowledge the cancellation,
 which a dead prefill process never does, as under `early`.
 
+### Failed Decode receive retirement
+
+After a receive fails or is cancelled, its destination KV pages stay pinned
+until every writer acknowledges cancellation or the transport establishes a
+remote-write fence. A request error alone does not permit reuse. RDMA can
+revoke a registration; TCP cannot currently provide that guarantee when a
+Prefill process dies before acknowledging.
+
+Decode servers may set `--disaggregation-retirement-timeout SECONDS` to fail
+the engine if a cancelled receive remains unfenced for that long. The deadline
+starts at cancellation/failure, not at request arrival. It never releases
+unfenced pages, and every member of the attention replica agrees to fail.
+The existing launcher cleans up the engine's ranks; an external supervisor
+must restart that complete engine. Other requests on that engine can fail
+as well, so configure routing/retry and restart budgets together. If relying
+on RDMA revocation first, allow more time than
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
+
+Omitting this option preserves the existing wait-for-fence behavior. It does
+not change fused or Prefill serving, normal request timeouts or successful
+cancellation. A `ts_decode_retirement_timeout` error identifies this recovery
+cause; it is not a successful cancellation acknowledgement.
+
 ## Observability
 
 | Parameter | Purpose |
@@ -1589,15 +1760,29 @@ The ZMQ publisher sends three frames: topic bytes, an 8-byte big-endian sequence
 number, and a msgpack payload. The payload is an array-like `KVEventBatch`:
 
 ```python
-[timestamp, [["BlockStored", [block_hash], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
-[timestamp, [["BlockRemoved", [block_hash], medium]], attn_dp_rank]
+[timestamp, [["BlockStored", [block_hash, ...], parent_hash, token_ids, block_size, None, medium]], attn_dp_rank]
+[timestamp, [["BlockRemoved", [block_hash, ...], medium]], attn_dp_rank]
 ```
 
 This is vLLM's layout: the `None` is `lora_id`, and `medium` is `None` for
-the GPU cache or `"CPU_PINNED"` for the Host cache.
+the GPU cache, `"CPU_PINNED"` for the Host cache, or `"DISK"` for the Disk
+tier. Each `BlockStored` or `BlockRemoved` event may carry multiple block
+hashes (for `BlockStored`, `block_hashes` forms a linear `parent -> child`
+chain whose first block's parent is `parent_hash`, and `token_ids` is the
+concatenated token list across those blocks).
 
 With attention data parallelism, each attention DP rank publishes on an offset
 port from the configured endpoint.
+
+By default, the publisher coalesces single-round `BlockStored` linear
+`parent -> child` chains and contiguous same-medium `BlockRemoved` runs into
+multi-block wire events without adding cross-round batching delay, preserving
+phase boundaries and cross-medium parent-first / leaf-first ordering.
+`TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
+wire event (default `128`, valid range `0..=1024`). Subscribers that assume
+one block per event can roll back to byte-identical single-block payloads by
+setting `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or
+out-of-range values fail startup.
 
 ### PD KV transfer metrics
 
@@ -1638,6 +1823,7 @@ features directly:
 - `--moe-tp-size`
 - `--kvstore-*`
 - `--retraction-snapshot-*`
+- `--shared-l2-config`
 - `--kv-events-config`
 - `--mla-chunk-multiplier`
 - `--disaggregation-*`
@@ -1822,6 +2008,36 @@ prompt resumes from both. The cost: a step that evicts must finish copying
 the evicted pages to the Host before its forward pass can write over them,
 so the copy adds to that step's time.
 
+For hybrid models, `--prefix-cache-evict-policy gds` with explicit
+`--prefix-cache-gds-prefill-cost D E` coordinates Device and Host logical
+retention. It requires prefix caching after role resolution; the vision-only
+`encode` role disables that cache and rejects GDS. Enabling GDS requires an
+engine whose bundled scheduler supports it. Default `lru` and disabled
+checkpoint options leave optional native fields unset for older engines;
+explicit unsupported options fail instead of being ignored.
+Under write-back it reserves necessary Host copies before releasing
+Device addresses; this may copy additional history needed for a legal Host
+suffix. Pure migration and duplicate removal do not advance logical eviction
+watermarks. Host pressure uses the same dependency contract. Under
+write-through, an optional replica may be skipped to preserve another point's
+only recovery route; sources remain pinned until ACK. See
+[hybrid recovery eviction](../design/cache-concepts.md#hybrid-recovery-eviction).
+The default `lru` policy retains the existing retention policy. With a Disk
+tier, both policies reclaim safe clean Host copies before dirty entries.
+
+GDS with Disk additionally requires `--prefix-cache-gds-disk-read-cost A B`,
+where finite `A >= 0` is cost per read block and `B > 0` is cost per aligned
+byte, in the same units as the prefill coefficients. The estimate sums unique
+blocks across cache groups; it does not model queue delay or SSD concurrency.
+Published Disk copies preserve recovery routes and lower Host placement cost;
+Disk itself keeps its existing LRU/retention policy and requires write-back L2.
+Cleaning follows current Host GDS scores, with history written before State.
+
+See the [GDS calibration tools](https://github.com/lightseekorg/tokenspeed/blob/main/test/cache_gds_calibration/README.md) for
+measuring prefill and native Disk costs, fitting `D/E` and `A/B`, and validating
+the coefficients before exporting configuration; native collection defaults to
+the eight-case `cases_quick.json` matrix.
+
 `write_back` runs on every role. On `--disaggregation-mode decode` the
 history a decode server evicted stays reusable from its Host: a later
 request's remote admission loads its Host hit, and the prefill server sends
@@ -1838,7 +2054,7 @@ Under `write_back`:
   when it releases `kv_cache`, loses what only the GPU holds. The Host pages
   that continue a prefix only the GPU held stay in Host L2: they serve hits
   again once a request recomputes that prefix on the GPU, and otherwise leave
-  only through Host LRU eviction. `/flush_cache` clears both tiers under
+  through Host pressure eviction. `/flush_cache` clears both tiers under
   either policy.
 - Not everything the GPU evicts reaches the Host: what a request releases
   itself, what nothing can resume from any more, and pages evicted together
@@ -2075,6 +2291,201 @@ On a host whose address is IPv6, the PD transfer engine sets `MC_USE_IPV6=1`
 store client reads `MC_USE_IPV6` on its own when the store starts, so export
 `MC_USE_IPV6=1` yourself when the L3 store runs on an IPv6 host.
 
+### Shared L2 pool
+
+`--shared-l2-config` joins a rank to one paged pool that every rank of a
+deployment's prefill and fused instances uses in place of its Host L2: one cache index and one eviction
+policy (the Host L2's), with the bytes spread over the nodes' host memory. A
+prefix one rank computed is loaded by any rank on any node, straight from the
+pool into its GPU cache by RDMA.
+
+**Scope of the first version.** Prefill and fused instances with attention TP 1
+(attention DP is fine), replicated cache groups (no KV sharding:
+`--kv-parallel-size` above 1 is refused) and `--pipeline-parallel-size 1`. A
+rank passes `--disable-kvstore`: the pool takes
+the Host L2's place and the rank allocates no Host memory for it. The pool is
+written when a page is published, so `--kvstore-write-policy` stays at its
+default (`write_back` is refused). It cannot be combined with
+`--kvstore-storage-backend` or KV offloading, and `--enable-memory-saver` is
+refused: the pool's client registers the Device cache memory for RDMA once,
+and nothing registers it again after a memory release and resume. Peer
+prefix sharing (`--peer-prefix-port`) is refused: it needs the local Host L2
+(`--enable-kvstore`), and the scheduler's configuration check refuses the
+pair as well. A `DSPARK` draft that needs captured-context replay is refused,
+as it is with the local Host L2: the Host tier cannot restore a
+drafter-private context. Pool ranks never retract: a fused instance runs
+without a retraction snapshot pool and refuses the
+`--retraction-snapshot-*` and `--debug-force-retraction-interval` overrides.
+`--enable-startup-requests` is refused: the flush after the startup requests
+clears the rank's own caches, so their prefixes would stay in the pool.
+Weight loads (`update_weights_from_distributed`, `update_weights_from_disk`,
+`update_weights_from_mooncake`) and forward reloads (`reload_forward`) are
+refused on a rank with a pool, with the message "a shared L2 pool holds KV of
+the weights and forward the server started with; restart the ranks and clear
+the pool instead": a rank is admitted by the checkpoint it loaded at start,
+and the pool would go on serving KV of the old weights or the old forward.
+
+Two services run beside the engines (`python -m
+tokenspeed.runtime.cache.shared_l2`); nothing starts them for you. Start the
+owner, then the providers, then the engines.
+
+* `owner`: one per deployment. It serves the cache index and holds no bytes.
+  Every flag is required. Its service runs in the engine's host extension and
+  logs as a rank's host does, to stderr (`TS_HOST_LOG` sets the level).
+
+  | Flag | Meaning |
+  |---|---|
+  | `--address tcp://HOST:PORT` | Where the ranks and providers reach it. There is no authentication: bind it to a cluster-internal address. |
+  | `--num-providers K` | Provider processes to wait for (a node may run several). The pool is built when all `K` have joined and the first rank reports its cache geometry: the owner takes that rank's LCM block size and cuts each provider's bytes into whole blocks (a provider smaller than one block stops the pool from being built: every rank's start fails with that provider's name and both byte counts). The pool's size is fixed from then on. |
+  | `--headroom-lcm-blocks H` | When fewer than `H/2` LCM blocks are empty, a write evicts back up to `H` in one pass. |
+  | `--client-timeout-s S` | A rank silent for `S` seconds loses its pins and reservations, and the owner answers its next request with an error, which stops the rank's engine. A rank pings the owner whenever it has had no release or touch to send for 5 seconds; a ping fails after at most the rank's `request_timeout_ms`, and the engine's loop reads the failure at the head of its next round (an idle rank runs a round about every 10 ms). A running rank that cannot reach the owner therefore stops about 5 seconds plus its `request_timeout_ms` after the owner last heard it: keep `S` well above that, so that it stops before the owner drops its pins, and well above any pause a rank process can take (the frozen rank under *Known limits*). |
+  | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. A rank sends one lookup for each new prompt its own GPU cache does not cover already; a prompt it covers sends none and is not counted. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
+  | `--checkpoint-retention-leaf-distance D` | As the scheduler's option of that name. |
+
+* `provider --owner-address ADDRESS --hostname HOST --device-name NICS --bytes B`: one
+  or more per node, each a process hosting `B` bytes of pool memory registered
+  for RDMA on the NICs it names. A provider
+  announces its memory once, at start, and the owner counts every
+  announcement as one provider: a provider that is started again counts as one
+  more until `--num-providers` have joined, and is refused after that. The owner
+  cannot tell that the earlier one's memory is gone, so restart the owner
+  together with a provider.
+
+  A provider does not bind its CPUs or memory to a NUMA node. On a node with
+  several NUMA domains, run one provider per domain under `numactl` and give
+  it the NICs of that domain (`cat /sys/class/infiniband/NIC/device/numa_node`),
+  so that a provider's memory and the NICs that read and write it are in one
+  domain. `--num-providers` counts each of these processes:
+
+  ```bash
+  numactl --cpunodebind=0 --membind=0 python -m tokenspeed.runtime.cache.shared_l2 provider \
+      --owner-address tcp://HOST:PORT --hostname NODE --device-name mlx5_0,mlx5_1 --bytes B
+  numactl --cpunodebind=1 --membind=1 python -m tokenspeed.runtime.cache.shared_l2 provider \
+      --owner-address tcp://HOST:PORT --hostname NODE --device-name mlx5_2,mlx5_3 --bytes B
+  ```
+
+The owner keeps everything in memory, and a provider announces its memory
+only when it starts: a restarted owner waits for new providers and knows none
+of the ranks that joined the owner before it. **A restart of the owner is
+therefore a restart of the providers and of the ranks too:** stop the ranks,
+the owner and the providers, then start the owner, the providers and the
+ranks again. A rank that is still running when its owner goes away stops by
+itself, at its first request the owner does not answer.
+
+A provider that is stopped or killed stops the ranks that use it: a load whose
+RDMA read fails and a write whose RDMA copy fails each stop the rank's engine
+and, under attention DP, its whole instance.
+
+A rank that is stopped or restarted does not release what it holds at the
+owner. The owner drops that client's pins and reservations once it has been
+silent for `--client-timeout-s`, which it checks every quarter of that time.
+Until then the pages they cover are not evicted. A restarted rank joins the
+pool as a new client.
+
+**Flushing.** The engine's cache flush clears a rank's Device cache and leaves
+the pool as it is. To empty the pool, send the owner `clear`:
+
+```bash
+python -c "from tokenspeed.runtime.cache.shared_l2.wire import OwnerConnection as C; print(C('tcp://HOST:PORT', timeout_ms=5000).request('clear'))"
+```
+
+It answers `cleared: False` and changes nothing while a rank holds pins or
+reservations. Those of a rank that is gone count until the owner has dropped
+them: after stopping the ranks, `clear` succeeds within 1.25 x
+`--client-timeout-s`. `request('stats')` shows the pool's counters, its
+providers and how many ranks have joined.
+
+**Sizing.** The pool is laid out as a rank's compact Host L2: one LCM block is
+as large as the largest block of any cache group, a KV group packs as many
+pages into a block as fit, and a State checkpoint takes one LCM block for each
+State group. A pool therefore holds about `pool bytes / (State groups x LCM
+block bytes)` checkpoints, less the blocks its KV pages take. A rank logs the
+block size when it joins (`shared L2 client ... joined: ... LCM blocks of N
+bytes`). Measured on K3 with attention DP: an LCM block of about 143 MiB and
+about three LCM blocks (about 429 MiB) a checkpoint, so about 150 checkpoints
+in a 64 GiB pool.
+
+The rank's JSON names every field:
+
+```json
+{"owner_address": "tcp://HOST:PORT",
+ "device_names": ["mlx5_0,mlx5_1", "mlx5_0,mlx5_1"],
+ "request_timeout_ms": 2000, "join_timeout_s": 600,
+ "read_workers": 4, "write_workers": 4,
+ "scheduler": {"max_writes_in_flight": 4, "max_keys_per_write": 512}}
+```
+
+| Field | Meaning |
+|---|---|
+| `owner_address` | The owner's address. |
+| `device_names` | A list: the RDMA devices of each local GPU index, as Mooncake names them. Name the fastest GPU-side NICs. |
+| `request_timeout_ms` | How long a request may wait for the owner's answer, from the moment the rank sends it. A request that passes it has failed, which stops the rank's engine: set it above the longest pause the owner can have. A lookup holds the rank's scheduling until it is answered or has failed, for up to this long. |
+| `join_timeout_s` | How long a starting rank waits for the pool to be ready; the rank fails to start after it. |
+| `read_workers` | Threads reading one load's providers in parallel. A layer is read with one request for each provider that holds its pages, so more threads than providers are never busy. |
+| `write_workers` | Threads writing newly published blocks to the pool. |
+| `scheduler.max_writes_in_flight`, `scheduler.max_keys_per_write` | Writes in flight at once, and blocks in one write; Device blocks stay pinned only while their write is in flight. |
+
+Before it plans a round, the engine's loop sends the owner one request with
+the lookup of each waiting prompt that has none yet, and waits for the answer.
+A prompt the pool holds no prefix of is a miss and is computed.
+
+A write reserves pool pages for newly published blocks, copies the blocks by
+RDMA and commits them. A block the owner gives no page (the pool holds it,
+another rank is writing it, or the pool has no room) is skipped. A rank tells
+the owner when it is done with a hit (a release) and when it reuses blocks of
+its own GPU cache that the pool holds too (a touch), and pings it whenever it
+has had neither to send for 5 seconds.
+
+With `--kv-events-config`, a pool rank reports the Host entries that stand
+for the pages of a hit with the Host medium (`CPU_PINNED`) for as long as it
+holds the hit, although the bytes are in the pool.
+
+A starting rank repeats its hello until the pool is ready; after the join no
+request is sent twice, and a rank does not serve without its pool. Each of
+these failures stops the rank's engine, as a failed forward does; under
+attention DP the other ranks of the instance stop with it (they report that a
+rank left the mesh):
+
+| What fails | How |
+|---|---|
+| A lookup | The owner does not answer within `request_timeout_ms` (after a restart of the owner too: the rank's next request leaves on the connection to the earlier owner and is lost), answers with an error (an owner that does not know the rank answers so: it dropped the rank after `--client-timeout-s` of silence), or answers with anything but one well-formed hit for each prompt. A failed lookup is never taken for a miss. |
+| A write | Its reservation or its commit is not answered within `request_timeout_ms` or is answered with an error, or its RDMA copy fails (a dead provider included). |
+| A release, a touch or a ping | It is not answered within `request_timeout_ms` or is answered with an error. |
+| A load of an admitted prompt | A provider died or an RDMA read failed (reported after the RDMA retries, some seconds), or a hit named a page the pool does not have (refused before any read). The forward already depends on the pages; none of its results is returned. |
+
+The engine's loop reads a failed write, release, touch or ping at the head of
+its next round, before that round plans, on an idle rank as on a serving one.
+
+Known limits:
+
+* An owner that is paused or unreachable for longer than `request_timeout_ms`
+  stops every rank that uses the pool.
+* After a restart of the owner every rank has to be restarted.
+* A rank process that is frozen for longer than the owner's
+  `--client-timeout-s` loses its pins and reservations at the owner. After it
+  resumes, and until its next poll or request to the owner fails and stops it,
+  a load may read pool pages that now hold another rank's blocks, and a write
+  that was in progress may finish into pages the owner has since given to
+  another rank. That rank's entry then serves wrong KV to every rank that hits
+  it, until it is evicted. Nothing in the engine guards against this: keep
+  `--client-timeout-s` well above any pause a rank process can take, and send
+  the owner `clear` after a rank was frozen for that long.
+
+The owner admits a rank by two checks: its cache geometry (prefix page, group
+kinds and packing, LCM block bytes) and its deployment identity, the one L3
+names its objects under (checkpoint, cache layout and quantization, attention
+backends, runtime compatibility). The first rank sets both; a rank that
+differs is refused at start.
+
+A load reads the pool pages layer by layer, `read_workers` providers at a
+time, and the forward waits per layer as for a Host L2 load. It needs GPUDirect
+RDMA writes ordered for the GPU that owns the memory and CUDA stream memory
+operations; a rank refuses to start on a device without either.
+
+Not in this version: a pool that survives its owner, providers joining a
+running pool, a quota per rank, one pool for several models, KV sharding and
+attention TP above 1.
+
 ### Peer prefix sharing
 
 `--peer-prefix-port PORT` lets replicas reuse each other's cached prefixes
@@ -2094,17 +2505,23 @@ request computes the prefix itself.
 | `--peer-prefix-min-fetch-tokens` | 256 | The fewest tokens past the local prefix hit worth reading from a peer. |
 | `--peer-prefix-landing-tier` | required | `device` reads the prefix into the GPU pages the request's admission allocates, which wait out the transfer; `host` reads it into Host blocks before the admission, which then takes it as a Host hit, at the cost of Host capacity and one host-to-device copy ([RFC 0006](../rfcs/0006-disk-tier.md)). |
 
-Peer sharing needs the Host tier (`--enable-kvstore`) and prefix caching.
-A `--disaggregation-mode decode` server serves the history it decoded, its
-prompts and replies, so the next turn's prefill server reads a reply rather
-than computing it; it never reads itself, since its prefill server sends what
-it lacks ([RFC 0005](../rfcs/0005-runtime-pd-roles.md)). Run it with
-`--kvstore-write-policy write_back` for its Host to hold what its GPU evicts.
+Peer sharing requires prefix caching. Prefill and fused workers also require
+Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through
+the [PD path](../rfcs/0005-runtime-pd-roles.md) and offers the prompt and
+generated tokens to subsequent Prefill requests. With Host L2 enabled, use
+`--kvstore-write-policy write_back` to retain pages evicted from Device.
+
+A TP1/KVP1 Decode worker can serve device-resident prefixes with
+`--disable-kvstore --peer-prefix-landing-tier device` and a configured
+`--peer-prefix-port`. Omit the Host write-back policy in this mode. A
+TP8/KVP8 Prefill worker can read the resident history, including draft cache
+fields. Once the Decode worker evicts those pages, it cannot serve them.
+
 Peer sharing is refused with
-`--kvstore-storage-backend`, `--pipeline-parallel-size > 1` and
-`--query-context-parallel-size > 1`; the
-scheduler also refuses KV-page sharding (`--kv-parallel-size` with sharded
-groups). RDMA devices come from `--disaggregation-ib-device`. Replicas read
+`--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
+`--query-context-parallel-size > 1`. KV-page sharding
+requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
+RDMA devices come from `--disaggregation-ib-device`. Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At
@@ -2112,6 +2529,14 @@ startup, rank 0 warns if the version is left at its default and any loaded targe
 or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
+
+With `--enable-memory-saver`, the supported configuration is Ascend Prefill
+or Decode with a single member per replica (attention TP1/KVP1), Device
+landing and local cache tiers. It uses a model recipe with a transferable
+cache ABI, DFlash draft retention, target weight discard and an explicit
+weight version with the WeightStore updater. After releasing Peer KV, call
+`resume_scheduler` after restoring all memory regions on both P/D endpoints.
+Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
 ### Local Disk tier
 
@@ -2137,7 +2562,7 @@ that supports `O_DIRECT` (XFS or ext4, not tmpfs).
 | `queue_depth` | 32 | Requests in flight on the drive; with `psync`, threads. |
 | `write_queue_depth` | 8 | Of those, at most this many writes. |
 | `max_io_bytes` | 4194304 | Longer ranges are issued as several requests; a multiple of 4096. |
-| `max_operations` | 16 | Disk operations in flight, reads and writes. |
+| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations, and one operation is reserved for reads when `max_operations > 1`. |
 | `max_blocks_per_operation` | 4096 | Blocks one operation moves. |
 | `host_blocks_fraction` | 0.25 | The share of Host L2 blocks Disk operations may hold at once. |
 | `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold. |
@@ -2146,6 +2571,8 @@ that supports `O_DIRECT` (XFS or ext4, not tmpfs).
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |
 | `ready_timeout_ms` | 5000 | How long a finished read is held for its prompt. |
 | `push_ring_mb` | 512 | With `--peer-prefix-port`, the staging memory a peer push reads Disk blocks into, rounded up to whole blocks. |
+| `min_clean_tokens` | 0 | Minimum prefix branch length (in tokens) required to clean a Host tip to Disk when the branch length is known; `0` disables the length filter. |
+| `require_reuse_for_cleaning` | false | When `true`, skip cleaning Host tips that were never reused after initial publication. |
 
 The Disk tier needs `--kvstore-write-policy write_back` and prefix caching,
 and is refused with `--kvstore-storage-backend` and

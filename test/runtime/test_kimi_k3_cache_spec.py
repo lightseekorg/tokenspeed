@@ -190,20 +190,16 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
         ),
     )
 
-    # Four batch rows stage QKV. Twelve resident requests and the two
-    # reserved request slots each hold sixteen FP32 U/K/decay records and
-    # one INT32 accepted count per layer.
+    # Four batch rows stage QKV. The four execution slots and the two
+    # reserved rows (null and graph padding) each hold sixteen (the default
+    # capacity) FP32 U/K/decay records per layer, plus one INT32 accepted
+    # count every layer shares; the eight extra resident requests hold none.
     qkv_bytes = 69 * 4 * 8 * 4608 * 2
-    retained_bytes = 69 * 14 * (12 * 16 * 128 * 3 * 4 + 4)
-    descriptor_bytes = 69 * (14 * 8 + 4) + 3 * 4 * 8
-    page_and_step_bytes = (2 * 3 + 1) * 4 * 4
-    record_metadata_bytes = 4 * 4 * 8 + 69 * 4 * 8 * 2 * 8
+    retained_bytes = 6 * (69 * 12 * 16 * 128 * 3 * 4 + 4)
+    descriptor_bytes = 69 * (12 * 8 + 4)
+    record_slot_bytes = 4 * 8
     expected_workspace_bytes = (
-        qkv_bytes
-        + retained_bytes
-        + descriptor_bytes
-        + page_and_step_bytes
-        + record_metadata_bytes
+        qkv_bytes + retained_bytes + descriptor_bytes + record_slot_bytes
     )
 
     setup = recipe.setup()
@@ -390,8 +386,13 @@ def test_token_limit_retains_kda_working_set(limit, kvp_size):
 
 
 @pytest.mark.parametrize("capacity", [4, 8, 24])
-def test_kda_history_capacity_sizes_each_request_slot(capacity):
-    """--kda-history-capacity sets the records a request slot keeps per layer."""
+def test_kda_history_capacity_sizes_each_execution_slot(capacity):
+    """--kda-history-capacity sets the records an execution slot keeps per
+    layer; resident requests beyond max_bs keep none."""
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
+        kda_execution_slot_bytes,
+    )
+
     recipe = kimi_recipe(
         speculative_num_draft_tokens=4,
         max_resident_requests=7,
@@ -402,20 +403,35 @@ def test_kda_history_capacity_sizes_each_request_slot(capacity):
         max_resident_requests=6,
         kda_history_capacity=capacity,
     )
-    assert recipe.workspace_bytes() - smaller.workspace_bytes() == (
-        69 * (3 * 12 * capacity * 128 * 4 + 4)
-    )
+    assert recipe.workspace_bytes() == smaller.workspace_bytes()
+    assert kda_execution_slot_bytes(
+        recipe.attn_config, recipe.groups(), draft_token_num=4
+    ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
 
 
-def test_kda_history_capacity_below_the_verify_window_is_refused():
-    recipe = kimi_recipe(speculative_num_draft_tokens=8, kda_history_capacity=4)
+def test_default_kda_history_capacity_refuses_a_window_wider_than_16():
+    """The default of 16 does not stretch: a wider window sets the option."""
+    recipe = kimi_recipe(speculative_num_draft_tokens=20)
     with pytest.raises(ValueError, match="at least the verify window"):
         recipe.workspace_bytes()
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])
-def test_kimi_checkpoint_is_independent_of_request_history(width):
-    recipe = kimi_recipe(speculative_num_draft_tokens=width, max_resident_requests=7)
+@pytest.mark.parametrize(
+    ("width", "history_capacity", "capacity"),
+    [(1, None, 16), (4, None, 16), (20, 20, 20)],
+)
+def test_kimi_checkpoint_is_independent_of_request_history(
+    width, history_capacity, capacity
+):
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
+        kda_execution_slot_bytes,
+    )
+
+    recipe = kimi_recipe(
+        speculative_num_draft_tokens=width,
+        max_resident_requests=7,
+        kda_history_capacity=history_capacity,
+    )
     schema = recipe.groups()
     assert schema == kimi_recipe().groups()
     fields = {
@@ -429,12 +445,17 @@ def test_kimi_checkpoint_is_independent_of_request_history(width):
         "conv_state",
         "recurrent_state",
     }
-    # Increasing residency by one adds the FP32 records and the INT32 accepted
-    # count of that request's slot.
-    smaller = kimi_recipe(speculative_num_draft_tokens=width, max_resident_requests=6)
-    assert recipe.workspace_bytes() - smaller.workspace_bytes() == (
-        69 * (3 * 12 * max(16, width) * 128 * 4 + 4)
+    # Records live in execution slots, so residency adds none; each
+    # execution slot holds the FP32 records and the count every layer shares.
+    smaller = kimi_recipe(
+        speculative_num_draft_tokens=width,
+        max_resident_requests=6,
+        kda_history_capacity=history_capacity,
     )
+    assert recipe.workspace_bytes() == smaller.workspace_bytes()
+    assert kda_execution_slot_bytes(
+        recipe.attn_config, schema, draft_token_num=width
+    ) == (69 * 3 * 12 * capacity * 128 * 4 + 4)
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.groups() == schema
     assert recipe.workspace_bytes() == 0

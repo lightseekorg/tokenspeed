@@ -98,16 +98,19 @@ perf:
     --output .ci-artifacts/published/gsm8k-single-request/requests.jsonl
 report:
   github_step_summary: true
-perf_threshold: 0.9
+perf_threshold: 0.95
 # Values are [Latency (tps/user), Throughput (tps/gpu)].
 #
-# 1: rounded down from the median of three runs on this runner (771.7 tok/s
-# per request, 79.4 tok/s per GPU, 125 / 128 correct). The regular path
-# decodes about 20% slower on this recipe, below 0.9 of the reference.
-# 2: rounded down from the median of three runs on this runner (558.3 tok/s
-# per request, 121.8 tok/s per GPU, 124 / 128 correct). At two requests the
-# monokernel is only about 4% faster end to end than the regular path, which
-# stays above 0.9 of this reference, so this entry does not catch a fallback.
+# Set from 36 main runs on this runner, through 2e9583db7. Each floor sits
+# 2.5-4% below the slowest of those runs, so the gate fails a slowdown of
+# about 6-7% from the median.
+# 1: 779-810 tok/s per request (median 793), 81.9-87.7 tok/s per GPU (median
+# 85.5). The regular path decodes about 20% slower on this recipe, below the
+# floor.
+# 2: 561-581 tok/s per request (median 571), 123.0-129.3 tok/s per GPU
+# (median 126.6). At two requests the monokernel is only about 4% faster end
+# to end than the regular path, which stays above the floor, so this entry
+# does not catch a fallback.
 perf_reference:
-  1: [770, 79]
-  2: [558, 121]
+  1: [785, 84]
+  2: [565, 125]

@@ -45,10 +45,8 @@ the dense layout. K3 does not require an identity-expert `x_ori` argument on
 low-latency combine.
 
 EP32 low latency requires the installed DeepEP build's inter-node transport
-prerequisites. Use consistent dependency builds on all ranks. For initial
-validation, `--load-format auto` keeps checkpoint loading independent of
-InstantTensor. Optional InstantTensor context loading uses each P stage's
-TP group because stages consume different weight subsets.
+prerequisites. Use consistent dependency builds on all ranks and
+`--load-format auto` for checkpoint loading.
 
 ## Engine arguments
 

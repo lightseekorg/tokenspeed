@@ -186,11 +186,14 @@ class _WindowAttention:
         fused_decode_groups,
         out_rope_cache=None,
         key_rows,
+        fp8_out=None,
     ):
         if key_rows is not None:
             raise ValueError("DSpark window attention does not accept query sharding")
         if index_q is not None or index_weights is not None:
             raise ValueError("DSpark window attention has no indexer")
+        if fp8_out is not None and fused_decode_groups is None:
+            raise ValueError("An FP8 destination requires fused DSpark attention")
         if fused_decode_groups is not None and (
             not forward_mode.is_decode()
             or swa_rope_cache is None
@@ -218,6 +221,7 @@ class _WindowAttention:
                 fused_decode_groups,
                 kv.view(-1, 1, kv.shape[-1]),
                 self.selection.indices,
+                out=fp8_out,
             )
         if q.is_cuda and q.shape[-1] == 512:
             out = self._kernel_forward(q, kv, attn_sink, softmax_scale)
@@ -327,9 +331,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         draft.kv_source_layer_ids = []
         draft.index_source_layer_ids = []
         draft.compress_ratios = [0] * stages
-        super().__init__(
-            draft, mapping, quant_config, prefix, False, "replicated", None
-        )
+        super().__init__(draft, mapping, quant_config, prefix, host_table=False)
         self.num_stages = stages
         self.block_size = block_size
         self.target_layer_ids = taps
@@ -547,6 +549,8 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     # Match the target-only blacklist: proposals stay unmasked; target verify
     # still rejects them through the target's masked distribution.
     logits_processor_cls = LogitsProcessor
+
+    supports_draft_eplb = True
 
     def configure_target(self, target_model, target_config) -> None:
         """Install the checkpoint's target taps before draft execution exists."""

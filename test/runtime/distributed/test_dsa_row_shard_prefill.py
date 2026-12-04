@@ -74,6 +74,7 @@ def _leaf(pool, rank: int):
         index_head_dim=128,
         index_n_heads=32,
         index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",

@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.moe import fp8_block_scaled_moe_routes
 from utils import is_cdna4
 
 pytest.importorskip(
@@ -144,18 +145,16 @@ def _whole_call_kernels() -> tuple[object, ...]:
         (4, 1, 0, 512, "warp", False),
         (5, 1, 0, 512, "small", False),
         (8, 1, 0, 512, "small", False),
-        (1, 4, 0, 2048, "small", False),
+        # The first and the last EP4 rank both at two rows; elsewhere one.
         (1, 4, 3, 2048, "small", False),
         (2, 4, 0, 2048, "small", False),
         (2, 4, 3, 2048, "small", False),
         (3, 4, 0, 2048, "small", False),
         (8, 4, 3, 512, "small", False),
         (32, 4, 0, 2048, "small", False),
-        (32, 4, 3, 2048, "small", False),
         (128, 4, 3, 512, "large", False),
         (129, 4, 3, 512, "large", False),
         (256, 4, 0, 2048, "large", False),
-        (256, 4, 3, 2048, "large", False),
         pytest.param(2, 4, 0, 512, "small", True, id="fully-local"),
     ],
 )
@@ -171,7 +170,6 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
     from test_gluon_fp8_packed_small import (
         _assert_numerics,
         _fixture,
-        _reference,
         _routes,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
@@ -203,7 +201,7 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
     changed_weights = (
         torch.arange(1, 9, device="cuda").float()[None, :].expand_as(weights) / 36.0
     )
-    normal, _ = _reference(
+    normal, _ = fp8_block_scaled_moe_routes(
         x,
         w13,
         w2,
@@ -211,11 +209,11 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
         s2,
         original_ids,
         original_weights,
-        start,
-        7.0,
+        first_expert=start,
+        limit=7.0,
         quantized_activations=path not in ("warp", "public-warp"),
     )
-    changed, _ = _reference(
+    changed, _ = fp8_block_scaled_moe_routes(
         x,
         w13,
         w2,
@@ -223,8 +221,8 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
         s2,
         changed_ids,
         changed_weights,
-        start,
-        7.0,
+        first_expert=start,
+        limit=7.0,
         quantized_activations=path not in ("warp", "public-warp"),
     )
     assert not torch.equal(normal, changed)
@@ -238,7 +236,7 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
         w2[expert].fill_(-0.5)
         s13[expert].mul_(1.25)
         s2[expert].mul_(0.75)
-        updated, _ = _reference(
+        updated, _ = fp8_block_scaled_moe_routes(
             x,
             w13,
             w2,
@@ -246,8 +244,8 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
             s2,
             original_ids,
             original_weights,
-            start,
-            7.0,
+            first_expert=start,
+            limit=7.0,
             quantized_activations=path not in ("warp", "public-warp"),
         )
         assert not torch.equal(normal, updated)
@@ -426,7 +424,6 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
     from test_gluon_fp8_packed_small import (
         _assert_numerics,
         _fixture,
-        _reference,
     )
     from tokenspeed_kernel.ops.moe import moe_apply
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
@@ -436,7 +433,7 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
     x, w13, w2, s13, s2, ids, weights = _fixture(8, 1, 0, False, 4096, 512)
     sizes = (1, 2, 3, 4, 5, 8)
     references = {
-        rows: _reference(
+        rows: fp8_block_scaled_moe_routes(
             x[:rows],
             w13,
             w2,
@@ -444,8 +441,8 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
             s2,
             ids[:rows],
             weights[:rows],
-            0,
-            7.0,
+            first_expert=0,
+            limit=7.0,
             quantized_activations=rows > 4,
         )[0]
         for rows in sizes

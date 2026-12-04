@@ -75,6 +75,13 @@ def _reference_apply_attn_res(prefix_sum, block_residual, proj, norm):
     )
 
 
+def _bind_dense_mlp(layer):
+    """Give a fake decoder layer the real ``dense_mlp`` over its ``mlp``,
+    with no dense reduce on the attention reducer."""
+    layer._dense_reduce_on_attn = False
+    layer.dense_mlp = MethodType(kimi_k3.KimiLinearDecoderLayer.dense_mlp, layer)
+
+
 class TestAttnResTests:
     def test_batched_iris_reduce_consumes_attnres_combine(self):
 
@@ -480,14 +487,19 @@ class TestAttnResTests:
                     self_attn=SelfAttention(),
                     comm_manager=object(),
                     mapping=SimpleNamespace(attn=SimpleNamespace(tp_group=object())),
-                    mlp_res_proj=object(),
-                    mlp_res_norm=object(),
-                    post_attention_layernorm=object(),
+                    mlp_res_proj=SimpleNamespace(weight=torch.empty(1, _HIDDEN)),
+                    mlp_res_norm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
+                    post_attention_layernorm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
                     is_moe_layer=False,
                     mlp=mlp,
                     _prepare_next_fallback_attnres_partial=mock.Mock(),
                     _next_fallback_attnres_partial_args=mock.Mock(return_value=None),
                 )
+                _bind_dense_mlp(layer)
                 layer.k3_comm = kimi_k3_comm.K3AttnComm.__new__(kimi_k3_comm.K3AttnComm)
                 layer.k3_comm.iris_state = None
                 layer.k3_comm.mapping = layer.mapping
@@ -507,6 +519,7 @@ class TestAttnResTests:
                             ctx=SimpleNamespace(forward_mode=forward_mode),
                             block_residual=block_residual,
                             stream=None,
+                            banked=None,
                         )
                     )
 
@@ -559,14 +572,19 @@ class TestAttnResTests:
                     self_attn=self_attn,
                     comm_manager=object(),
                     mapping=SimpleNamespace(attn=SimpleNamespace(tp_group=object())),
-                    mlp_res_proj=object(),
-                    mlp_res_norm=object(),
-                    post_attention_layernorm=object(),
+                    mlp_res_proj=SimpleNamespace(weight=torch.empty(1, _HIDDEN)),
+                    mlp_res_norm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
+                    post_attention_layernorm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
                     is_moe_layer=False,
                     mlp=lambda value: torch.full_like(value, 5),
                     _prepare_next_fallback_attnres_partial=mock.Mock(),
                     _next_fallback_attnres_partial_args=mock.Mock(return_value=owed),
                 )
+                _bind_dense_mlp(layer)
                 layer.k3_comm = kimi_k3_comm.K3AttnComm.__new__(kimi_k3_comm.K3AttnComm)
                 layer.k3_comm.iris_state = None
                 layer.k3_comm.mapping = layer.mapping
@@ -587,6 +605,7 @@ class TestAttnResTests:
                         ctx=SimpleNamespace(forward_mode=ForwardMode.DECODE),
                         block_residual=block_residual,
                         stream=None,
+                        banked=None,
                     )
 
                 carried = owed is dual and fusable
@@ -649,7 +668,7 @@ class TestAttnResTests:
                 ) as pre_mix:
                     actual, actual_history = (
                         kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-                            layer, torch.empty(0), hidden, ctx, history, None
+                            layer, torch.empty(0), hidden, ctx, history, None, None
                         )
                     )
                 assert (actual) is (output)
@@ -721,8 +740,9 @@ class TestAttnResTests:
     def test_fused_attention_reduce_preempts_decomposed_graph(self):
         weight = torch.empty(_HIDDEN, dtype=torch.bfloat16)
         norm = SimpleNamespace(weight=weight, variance_epsilon=_EPS)
+        split_limit = kimi_k3.ATTNRES_SPLIT_MAX_TOKENS
         use_fused_reduce = mock.Mock(
-            side_effect=lambda partial, *_args: partial.shape[0] <= 16
+            side_effect=lambda partial, *_args: partial.shape[0] <= split_limit
         )
         layer = SimpleNamespace(
             is_block_write_layer=False,
@@ -739,8 +759,10 @@ class TestAttnResTests:
             post_attention_layernorm=norm,
             k3_comm=SimpleNamespace(fused_attnres_reduce_available=use_fused_reduce),
         )
-        hidden_states = SimpleNamespace(shape=(16, _HIDDEN), is_cuda=True)
-        fallback_hidden_states = SimpleNamespace(shape=(17, _HIDDEN), is_cuda=True)
+        hidden_states = SimpleNamespace(shape=(split_limit, _HIDDEN), is_cuda=True)
+        fallback_hidden_states = SimpleNamespace(
+            shape=(split_limit + 1, _HIDDEN), is_cuda=True
+        )
         scratch = (object(), object(), object())
 
         with (
@@ -765,13 +787,12 @@ class TestAttnResTests:
             )
 
         assert (available.call_count) == (2)
-        assert (use_fused_reduce.call_count) == (2)
+        assert (use_fused_reduce.call_count) == (1)
         fused_args = use_fused_reduce.call_args_list[0].args
         assert (fused_args[0]) is (hidden_states)
         assert (fused_args[1]) is (hidden_states)
         assert (fused_args[2][0]) is (scratch)
         assert (fused_args[3]) is (weight)
-        assert (use_fused_reduce.call_args_list[1].args[0]) is (fallback_hidden_states)
 
     def test_fused_attention_reduce_runs_after_scratch_production(self, subtests):
         events = []
@@ -804,6 +825,7 @@ class TestAttnResTests:
         attention.return_value = object()
         layer = SimpleNamespace(
             _premixed_input=None,
+            _banked_input=None,
             moe_tail=None,
             _fused_attnres_graph_available=mock.Mock(return_value=False),
             _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -829,6 +851,7 @@ class TestAttnResTests:
             is_moe_layer=False,
             mlp=mock.Mock(return_value=torch.zeros_like(prefix)),
         )
+        _bind_dense_mlp(layer)
 
         # Exercise NVIDIA (0) and AMD (16) thresholds on either host. Scratch
         # consumers must follow scope exit even when the producer overlaps.
@@ -978,6 +1001,7 @@ class TestAttnResTests:
                 self_attn.o_proj = object()
                 layer = SimpleNamespace(
                     _premixed_input=None,
+                    _banked_input=None,
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -1007,6 +1031,7 @@ class TestAttnResTests:
                     is_moe_layer=False,
                     mlp=mock.Mock(return_value=torch.zeros_like(prefix)),
                 )
+                _bind_dense_mlp(layer)
                 with (
                     mock.patch.object(kimi_k3, "ATTNRES_STREAM_FORK_THRESHOLD", 0),
                     mock.patch.object(
@@ -1205,6 +1230,7 @@ class TestAttnResTests:
                 premixed = object()
                 layer = SimpleNamespace(
                     _premixed_input=premixed,
+                    _banked_input=None,
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),

@@ -58,6 +58,8 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/prefill_policy.cpp
+    csrc/scheduler/prefill_scheduling.cpp
     csrc/scheduler/outside_event_handler.cpp
     csrc/scheduler/scheduler.cpp
 
@@ -65,6 +67,10 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/cache_admission.cpp
     csrc/cache/coordinator/session_registry.cpp
     csrc/cache/coordinator/cache_store.cpp
+    csrc/cache/coordinator/gds_planner.cpp
+    csrc/cache/coordinator/publication_preview.cpp
+    csrc/cache/coordinator/gds_tiered.cpp
+    csrc/cache/coordinator/recovery_index.cpp
     csrc/cache/coordinator/cache_evictor.cpp
     csrc/cache/coordinator/admission_history.cpp
     csrc/cache/coordinator/host_cache.cpp
@@ -78,10 +84,13 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/cache.cpp
     csrc/cache/tier/transfer_manager.cpp
     csrc/cache/tier/storage_manager.cpp
+    csrc/cache/tier/shared_l2_pool.cpp
+    csrc/cache/tier/shared_l2_proxy.cpp
     csrc/cache/tier/disk_manager.cpp
     csrc/cache/tier/peer_exports.cpp
     csrc/cache/tier/peer_host_landings.cpp
     csrc/scheduler/operations/storage.cpp
+    csrc/scheduler/operations/shared_l2.cpp
     csrc/scheduler/operations/disk.cpp
     csrc/scheduler/operations/peer.cpp
 )
@@ -165,6 +174,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_match_host_pages.cpp
         tests/cpp/test_cache_coordinator.cpp
         tests/cpp/test_checkpoint_retention.cpp
+        tests/cpp/test_gds_eviction.cpp
         tests/cpp/test_checkpoint_demotion.cpp
         tests/cpp/test_peer_exports.cpp
         tests/cpp/test_peer_scheduler.cpp
@@ -184,6 +194,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_parent_fit_eviction.cpp
         tests/cpp/test_kv_cache_lifecycle.cpp
         tests/cpp/test_cache_scenarios.cpp
+        tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
         tests/cpp/test_delayed_decode_admission.cpp
         tests/cpp/test_token_level_hits.cpp
@@ -195,6 +206,8 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_event_ownership.cpp
         tests/cpp/test_forced_retraction_limit.cpp
         tests/cpp/test_capacity_model.cpp
+        tests/cpp/test_shared_l2_pool.cpp
+        tests/cpp/test_shared_l2_proxy.cpp
         tests/cpp/test_shadow_occupancy.cpp
         tests/cpp/test_cache_data_flow.cpp
         tests/cpp/test_flat_hash_map.cpp
@@ -221,6 +234,15 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
+    add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
+    target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)
+    target_compile_definitions(tokenspeed_scheduler_gds_benchmark PRIVATE TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK)
+
+    add_executable(tokenspeed_scheduler_hybrid_policy_benchmark tests/cpp/benchmark_hybrid_policy.cpp)
+    target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE csrc tests/cpp)
+
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp
     )

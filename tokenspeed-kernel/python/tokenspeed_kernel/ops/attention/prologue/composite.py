@@ -44,9 +44,11 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     Rotary,
 )
 from tokenspeed_kernel.ops.embedding import apply_rope, apply_rope_mla
+from tokenspeed_kernel.ops.kvcache._triton.mxfp8_latent import store_mxfp8_latent
 from tokenspeed_kernel.ops.kvcache.per_token_head import store_latent_per_token_head
 from tokenspeed_kernel.ops.kvcache.triton import (
     fused_fp8_set_kv_buffer,
+    quantize_store_kv_fp4,
     quantize_store_kv_mxfp8,
     set_mla_kv_buffer_triton,
     store_kv_cache,
@@ -91,8 +93,8 @@ def _write_kv(
     rows = cache.slots.numel()
     if rows == 0:
         return
-    k = k[:rows].view(rows, *cache.k_cache.shape[-2:])
-    v = v[:rows].view(rows, *cache.v_cache.shape[-2:])
+    k = k[:rows].view(rows, cache.k_cache.shape[-2], cache.head_dim)
+    v = v[:rows].view(rows, cache.v_cache.shape[-2], cache.head_dim)
     if cache.format is KVCacheFormat.NATIVE:
         store_kv_cache(
             k, v, cache.k_cache, cache.v_cache, cache.slots, enable_pdl=enable_pdl
@@ -105,6 +107,18 @@ def _write_kv(
             cache.v_cache,
             cache.slots,
             page_size=cache.k_cache.shape[1] if cache.k_cache.ndim == 4 else 1,
+            enable_pdl=enable_pdl,
+        )
+    elif cache.format is KVCacheFormat.FP4:
+        scales = cache.scales
+        quantize_store_kv_fp4(
+            k,
+            v,
+            cache.k_cache,
+            cache.v_cache,
+            None if scales is None else scales.k,
+            None if scales is None else scales.v,
+            cache.slots,
             enable_pdl=enable_pdl,
         )
     else:
@@ -134,7 +148,7 @@ def _write_kv(
         "has_norm": BOOLS,
         "relative_norm": BOOLS,
         "kv_conv": KV_CONVS,
-        "kv_format": frozenset({"native", "fp8", "mxfp8"}),
+        "kv_format": frozenset({"native", "fp8", "mxfp8", "fp4"}),
         "kv_convert": BOOLS,
         "mrope": BOOLS,
         "partial_rotary": BOOLS,
@@ -172,7 +186,7 @@ def composite_gqa_prologue(
             positions,
             q,
             k,
-            cache.k_cache.shape[-1],
+            cache.head_dim,
             table,
             is_neox=rotary.style is RopeStyle.NEOX,
         )
@@ -203,7 +217,7 @@ def _relative_prologue(
 
     if rotary is not None:
         raise ValueError("relative head steps take no rotary embedding")
-    kv_heads, head_dim = cache.k_cache.shape[1:]
+    kv_heads, head_dim = cache.k_cache.shape[-2], cache.head_dim
     tokens = q.shape[0]
     if norm.kv_conv is not None:
         k = _convolve(k, norm.kv_conv.k, norm.kv_conv)
@@ -282,7 +296,7 @@ def _rope_quantize(
 def composite_latent_store(
     latent: torch.Tensor, *, kv_lora_rank: int, cache: LatentKVCache, enable_pdl: bool
 ) -> None:
-    """Store rotated latent rows into a native latent cache.
+    """Store rotated latent rows into a native or packed MXFP8 latent cache.
 
     The composite prologue's own store step, for rows ``mla_prologue(cache=None)``
     rotated (and a caller may have gathered from other ranks since): the
@@ -332,6 +346,16 @@ def _write_latent(
     cache: LatentKVCache, k_nope: torch.Tensor, k_rope: torch.Tensor, enable_pdl: bool
 ) -> None:
     if cache.slots.numel() == 0:
+        return
+    if cache.format is KVCacheFormat.MXFP8_PACKED:
+        store_mxfp8_latent(
+            cache.kv_cache.rows,
+            cache.slots,
+            k_nope,
+            k_rope,
+            sanitize=cache.sanitize,
+            write_mask=cache.write_mask,
+        )
         return
     if cache.format is KVCacheFormat.FP8_PER_TOKEN_HEAD:
         planes = cache.kv_cache
@@ -385,7 +409,7 @@ def _write_latent(
     traits={
         "expanded": BOOLS,
         "full_write": BOOLS,
-        "kv_format": frozenset({"native", "fp8", "fp8_per_token_head"}),
+        "kv_format": frozenset({"native", "fp8", "fp8_per_token_head", "mxfp8_packed"}),
         "kv_convert": BOOLS,
         "rope_style": ROPE_STYLES,
         "sanitize": BOOLS,
