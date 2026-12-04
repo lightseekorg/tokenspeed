@@ -79,7 +79,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         priority=Priority.SPECIALIZED,
         traits={
             "delta_compatible": frozenset({True}),
-            "fused_output_norm": frozenset({True}),
+            "fused_output_norm": frozenset({False, True}),
             "has_delta": frozenset({False, True}),
             "hidden_dimension_contiguous": frozenset({True}),
             "inputs_on_same_gpu": frozenset({True}),
@@ -104,8 +104,6 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         block_write_idx: int,
     ) -> torch.Tensor:
         """Adapt block-major runtime storage to the Gluon token-major kernel."""
-        if out_norm_weight is None:
-            raise ValueError("Gluon AttnRes forward requires an output RMSNorm")
         return _attn_res_rmsnorm_gfx950_impl(
             layer_residual=layer_residual,
             block_residual=block_residual.transpose(0, 1),
