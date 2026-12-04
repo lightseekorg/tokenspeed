@@ -6498,9 +6498,8 @@ class ServerArgs:
             "them (every core). 'sorted': ascending token position, so the "
             "reduction is batch-invariant whenever the selected set is; "
             "served only by cores declaring the slot_order trait (the "
-            "registered batch-invariant leaves, and gfx950's Gluon cores, "
-            "which split keys by batch size and so are not batch-invariant). "
-            "Folded to selection by --numerics rl-bitwise.",
+            "registered batch-invariant leaves). Folded to selection by --numerics "
+            "rl-bitwise.",
         )
         parser.add_argument(
             "--dsa-index-k-format",
