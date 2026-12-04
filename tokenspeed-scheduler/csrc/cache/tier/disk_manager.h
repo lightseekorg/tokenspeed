@@ -126,10 +126,19 @@ private:
         HostStateFingerprint host;
         std::uint64_t disk_pool_version{0};
         std::uint64_t disk_index_version{0};
+        std::uint64_t device_pool_version{0};
         std::uint64_t device_index_version{0};
         std::uint64_t transfer_version{0};
 
         bool operator==(const CleaningStateFingerprint&) const = default;
+    };
+
+    struct PeerUnpinVersions {
+        std::uint64_t host{0};
+        std::uint64_t disk{0};
+        std::uint64_t device{0};
+
+        bool operator==(const PeerUnpinVersions&) const = default;
     };
 
     struct Ticket {
@@ -141,6 +150,11 @@ private:
             // shared prefix rows deduplicated into an earlier branch of the
             // same ticket.
             std::vector<CacheKey> required_published_deps;
+            // Device-tier prerequisites along the recovery route (prefix below
+            // `split`, `device_tail`, or split Device State groups) that must
+            // remain cleanable on Device (or already published on Disk) before
+            // issuing or publishing this branch.
+            std::vector<CacheKey> required_device_deps;
             // Pin handles for prerequisites already on Disk when the write was
             // planned, keeping Disk eviction from reclaiming them before ACK.
             std::vector<CacheBlockRef> disk_dependencies;
@@ -160,7 +174,6 @@ private:
         std::optional<TailPublication> tail;
         bool detached{false};
         bool completed{false};
-        bool saturated_disk{false};
         CacheCoordinator::RecoveryMetadata recovery_metadata;
     };
 
@@ -171,9 +184,12 @@ private:
     DiskOperation command(std::uint64_t id, const Ticket& ticket) const;
     bool mayClean(const CacheKey& key) const;
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
+    bool devicePrerequisiteValid(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
     HostStateFingerprint hostStateFingerprint() const;
     CleaningStateFingerprint cleaningStateFingerprint(const HostStateFingerprint& host_fp) const;
+    PeerUnpinVersions peerUnpinVersions() const;
+    void resetCleaningCaches();
 
     CacheCoordinator& coordinator_;
     const DiskConfig config_;
@@ -182,7 +198,8 @@ private:
     std::uint64_t next_id_{1};
     std::uint64_t transfer_version_{0};
     std::optional<CleaningStateFingerprint> idle_fingerprint_;
-    std::optional<HostStateFingerprint> disk_saturated_host_fingerprint_;
+    std::optional<CleaningStateFingerprint> placement_retry_fingerprint_;
+    std::unordered_set<ContentHash> unplaceable_tips_;
     std::uint64_t written_blocks_{0};
     std::uint64_t read_blocks_{0};
     std::uint64_t failed_reads_{0};

@@ -223,6 +223,17 @@ public:
     std::int32_t NumFreeLcmBlocks() const {
         return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumEmptyLcmBlocks();
     }
+    struct CleanReserveReport {
+        // True when Host empty whole parents plus legally reclaimable
+        // Disk-clean whole parents under the active policy already meet target.
+        bool meets_target{false};
+        // True when Disk has no free capacity and every unpinned Disk entry
+        // already backs a counted clean-reserve Host parent (and no partial
+        // Host-resident branch on Disk can unlock additional clean parents),
+        // so further cleaning cannot increase the Host clean reserve.
+        bool disk_saturated{false};
+    };
+    CleanReserveReport CleanReserveStatus(std::int32_t target_parents) const;
     // Whether no Host entry is pinned, so ClearCache may drop them all.
     bool IsClearable() const;
     // The store candidates ClearDeviceCache dropped before any drain took

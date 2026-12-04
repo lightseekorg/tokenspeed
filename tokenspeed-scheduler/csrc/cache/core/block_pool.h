@@ -174,8 +174,12 @@ public:
     // Monotonic version bumped on every allocation, release, and pin/unpin
     // transition (1 <-> 2) so maintenance passes can skip unchanged tiers in O(1).
     std::uint64_t MutationVersion() const noexcept {
-        return mutation_version_ + pin_version_.load(std::memory_order_relaxed);
+        return mutation_version_ + pin_version_.load(std::memory_order_relaxed) +
+               peer_unpin_version_.load(std::memory_order_seq_cst);
     }
+    // Monotonic version bumped with seq_cst ordering whenever a peer thread
+    // drops a block's refcount from 2 to 1 via releaseFromPeer().
+    std::uint64_t PeerUnpinVersion() const noexcept { return peer_unpin_version_.load(std::memory_order_seq_cst); }
 
     // Unoccupied child slots in parents already bound to this group.
     std::int32_t NumFreeSlots(std::uint32_t group_id) const noexcept {
@@ -742,6 +746,7 @@ private:
     friend class internal_cache_block_ref::CacheBlockControl;
     friend class CacheBlockRef;
     void notePinChange() const noexcept { pin_version_.fetch_add(1, std::memory_order_relaxed); }
+    void notePeerUnpin() const noexcept { peer_unpin_version_.fetch_add(1, std::memory_order_seq_cst); }
     void destroyBlockControl(internal_cache_block_ref::CacheBlockControl* control) const noexcept {
         using Control = internal_cache_block_ref::CacheBlockControl;
         control->~Control();  // Releases its physical slot exactly once.
@@ -764,6 +769,7 @@ private:
     std::size_t wide_occupancy_words_{0};
     std::uint64_t mutation_version_{0};
     mutable std::atomic<std::uint64_t> pin_version_{0};
+    mutable std::atomic<std::uint64_t> peer_unpin_version_{0};
 };
 
 }  // namespace tokenspeed

@@ -59,7 +59,7 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
         object_.OwnerPool().destroyBlockControl(this);
         return;
     }
-    if (state == 1) {
+    if ((state & ~kPending) == 1) {
         object_.OwnerPool().notePinChange();
     }
     if (state == 1 && unique_observers_ != nullptr) {
@@ -133,10 +133,10 @@ void CacheBlockRef::releaseFromPeer() noexcept {
     auto prior = count.load(std::memory_order_relaxed);
     do {
         FatalCheck((prior & ~pending) != 0, "cannot unpin a released block");
-    } while (!count.compare_exchange_weak(prior, (prior - 1) | pending, std::memory_order_acq_rel,
+    } while (!count.compare_exchange_weak(prior, (prior - 1) | pending, std::memory_order_seq_cst,
                                           std::memory_order_relaxed));
     if ((prior & ~pending) == 2) {
-        owner_pool.notePinChange();
+        owner_pool.notePeerUnpin();
     }
     if (prior & pending) control_ = nullptr;
 }

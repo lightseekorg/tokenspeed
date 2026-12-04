@@ -398,8 +398,11 @@ public:
             _assert(existing_it->key == key, "one cache block location cannot change cache key");
             if (existing_it->boundary_kind < boundary_kind) {
                 existing_it->boundary_kind = boundary_kind;
+                ++cache_index.mutation_version;
             }
-            mergeSession(*existing_it, session);
+            if (mergeSession(*existing_it, session)) {
+                ++cache_index.mutation_version;
+            }
             touchEntry(cache_index, existing_it, access_epoch);
             return;
         }
@@ -410,8 +413,11 @@ public:
         if (!inserted) {
             if (entry_it->boundary_kind < boundary_kind) {
                 entry_it->boundary_kind = boundary_kind;
+                ++cache_index.mutation_version;
             }
-            mergeSession(*entry_it, session);
+            if (mergeSession(*entry_it, session)) {
+                ++cache_index.mutation_version;
+            }
             touchEntry(cache_index, entry_it, access_epoch);
             block_ref = entry_it->block_ref;
             return;
@@ -1058,7 +1064,9 @@ public:
             }
             auto entry = findEntry(*entries, keys[i]);
             if (entry != entries->entries.end()) {
-                mergeSession(*entry, session);
+                if (mergeSession(*entry, session)) {
+                    ++entries->mutation_version;
+                }
                 touchEntry(*entries, entry, std::max(entry->last_access_epoch, access_epoch));
             }
         }
@@ -1117,8 +1125,13 @@ private:
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
 
-    static void mergeSession(CacheEntry& entry, const SessionCacheOwner& session) {
-        if (entry.session != session) entry.session.reset();
+    static bool mergeSession(CacheEntry& entry, const SessionCacheOwner& session) {
+        if (entry.session != session) {
+            const bool had_session = static_cast<bool>(entry.session);
+            entry.session.reset();
+            return had_session;
+        }
+        return false;
     }
 
     struct EntryKey {

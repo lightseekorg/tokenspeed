@@ -594,6 +594,7 @@ private:
         releasePrefix(node.full_prefix);
         nodes_.erase(it);
         refresh(parent);
+        ++mutation_version_;
     }
 
     // The segment of the last full page, and how many leading pages were
