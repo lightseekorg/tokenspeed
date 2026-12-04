@@ -61,10 +61,21 @@ std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t 
 }
 
 void HostCache::QueueCachedBlocksForStore(std::span<const std::string> content_hashes) {
+    queueCachedBlocksForStore(content_hashes, /*state_only=*/false);
+}
+
+void HostCache::QueueCachedStateBlocksForStore(std::span<const std::string> content_hashes) {
+    queueCachedBlocksForStore(content_hashes, /*state_only=*/true);
+}
+
+void HostCache::queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only) {
     if (store_.HostPool() == nullptr) {
         return;
     }
     for (const CacheGroup& group : store_.Groups()) {
+        if (state_only && !store_.GroupIsState(group.Id())) {
+            continue;
+        }
         const PrefixCacheIndex& index = group.Index();
         // A tail hash holds fewer blocks than a page; Contains filters.
         for (CacheKey& key : store_.KeysForGroup(content_hashes, group.Id())) {

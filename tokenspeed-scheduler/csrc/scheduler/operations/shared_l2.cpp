@@ -82,14 +82,15 @@ std::vector<SharedL2ProxyBlock> Scheduler::ApplySharedL2Answers(const std::vecto
             (answer.num_tokens - tail_tokens) % config_.prefix_granularity != 0) {
             throw std::invalid_argument("a shared L2 answer lies outside the prompt it answers");
         }
+        const std::int32_t full_pages = (answer.num_tokens - tail_tokens) / config_.prefix_granularity;
         ContentHash tail_prior;
-        if (const std::int32_t full_pages = (answer.num_tokens - tail_tokens) / config_.prefix_granularity;
-            answer.tail && full_pages > 0) {
+        if (answer.tail && full_pages > 0) {
             tail_prior = ContentHash{request->PromptPrefixHashes()[static_cast<std::size_t>(full_pages - 1)]};
         }
         std::vector<SharedL2ProxyBlock> created =
             shared_l2_proxy_->MirrorAnswer(answer, tail_prior, admission->shared_l2_hit_blocks);
         admission->shared_l2_kv_tokens = answer.kv_tokens;
+        admission->shared_l2_hit_prefix_pages = full_pages;
         admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
         proxy_blocks.insert(proxy_blocks.end(), created.begin(), created.end());
     }

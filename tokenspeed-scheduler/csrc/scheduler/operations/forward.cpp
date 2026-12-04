@@ -742,6 +742,15 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                 first_extension_prefix_page + static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk);
         }
     }
+    const std::int32_t shared_l2_hit_prefix_pages =
+        shared_l2_proxy_ ? request->GetIf<fsm::Submitted>()->admission.shared_l2_hit_prefix_pages : 0;
+    _assert(shared_l2_hit_prefix_pages >= 0, "shared L2 hit prefix pages must be non-negative");
+    _assert(match.prefix_hashes.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
+            "matched prefix hashes size overflows int32");
+    // A waiting prompt's hit tail can be displaced from TailTable under
+    // kMaxTailsPerPrior before first admission, shrinking the actual match.
+    const std::int32_t shared_l2_covered_prefix_pages =
+        std::min(shared_l2_hit_prefix_pages, static_cast<std::int32_t>(match.prefix_hashes.size()));
     fsm::CacheProgress cache_progress{
         .prefix_hashes = std::vector<std::string>(match.prefix_hashes.begin(), match.prefix_hashes.end()),
         .access_epoch = admission->access_epoch,
@@ -750,6 +759,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                  ? std::optional<std::string>{admission->resumed_tail_hash->ToString()}
                                  : std::nullopt,
         .resume_tokens = hit_tokens,
+        .shared_l2_covered_prefix_pages = shared_l2_covered_prefix_pages,
     };
     // Checkpoint demotion counts the first admissions that resume at each
     // page boundary: one more than a conversation's own makes it shared
@@ -874,6 +884,11 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     const std::optional<CopyInPoint> copy_in_point = promptEndCopyInPoint(*request, cache_progress.resume_tokens);
     // As for a first chunk: without room for the in-forward checkpoint's
     // block the chunk ends at the boundary instead.
+    const std::int32_t next_covered_pages =
+        shared_l2_proxy_ && progress.completed_pages
+            ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
+                                             *progress.completed_pages)
+            : cache_progress.shared_l2_covered_prefix_pages;
     std::optional<AdmissionResult> admission;
     if (writes_checkpoint) {
         ++checkpoint_stats_->planned;
@@ -895,6 +910,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         return std::nullopt;
     }
     staged.Commit();
+    cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
     holdCopyInBlocks(request->CopyInBlocksRef(), std::move(admission->copy_in_blocks));
     const bool completes_prefill = prefill_tokens == unscheduled;
     const std::int32_t decode_reserve = completes_prefill ? reserve_num_tokens_in_next_schedule_event : 0;
@@ -1011,6 +1027,11 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         MakeGroupDemands(tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{reserve_tokens}}, state_step);
     // The first decode spends the prompt end's copy-in blocks; a decode
     // reserves none.
+    const std::int32_t next_covered_pages =
+        shared_l2_proxy_ && progress.completed_pages
+            ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
+                                             *progress.completed_pages)
+            : cache_progress.shared_l2_covered_prefix_pages;
     if (!admitStep(plan, feedback, *request, staged, demands, progress, /*copy_in_point=*/std::nullopt)) {
         // Deferred decode allocation rests on a prompt's remote decode
         // taking no block: the Decode node allocated because the prompt
@@ -1030,6 +1051,7 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         return std::nullopt;
     }
     staged.Commit();
+    cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
     ++decode_admissions_;
     if (prompt_end) {
         cache_progress.prompt_end_rotated = true;
