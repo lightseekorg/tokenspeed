@@ -2562,6 +2562,21 @@ FP8_CHANNEL_PREFERRED_MIN_M: dict[tuple[int, int], int] = {
     (13312, 2560): 1024,
     (2560, 6144): 4096,
     (640, 2560): 16384,
+    # Qwen4-35B-A3B TP1 (audit harness: weights rotated over >= 2 GB,
+    # graph replay, 10 interleaved rounds, both after the same token
+    # quantizer): the input projection is 0.72-0.95x of the Triton row-wise
+    # GEMM from 2048 rows (1536 and 2047 tie it), the output projection
+    # 0.82-0.89x from 4097 to 8192 rows (4096 ties; 8704-10752 lose 9-20%,
+    # see FP8_CHANNEL_PREFERRED_MAX_M). QKV is not listed: 6656-16384 rows win
+    # only 4-10% and 6144 and 9000 rows lose 5%.
+    (12352, 2048): 2048,
+    (2048, 4096): 4097,
+}
+# (N, K) -> most rows the per-channel GEMM takes where the Triton row-wise GEMM
+# is faster again past them: the Qwen4 output projection loses 9-20% at
+# 8704-10752 rows (the largest prefill chunk of the default scheduler is 8192).
+FP8_CHANNEL_PREFERRED_MAX_M: dict[tuple[int, int], int] = {
+    (2048, 4096): 8192,
 }
 
 
@@ -2576,9 +2591,11 @@ def prefers_gluon_mm_fp8_channel_gfx950(m: int, n: int, k: int) -> bool:
     """Whether the per-channel GEMM measured faster than the Triton row-wise
     GEMM for this problem (``FP8_CHANNEL_PREFERRED_MIN_M``)."""
     min_m = FP8_CHANNEL_PREFERRED_MIN_M.get((n, k))
+    max_m = FP8_CHANNEL_PREFERRED_MAX_M.get((n, k))
     return (
         min_m is not None
         and m >= min_m
+        and (max_m is None or m <= max_m)
         and supports_gluon_mm_fp8_channel_gfx950(m, n, k)
     )
 
