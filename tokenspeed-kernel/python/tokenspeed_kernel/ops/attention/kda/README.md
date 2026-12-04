@@ -9,10 +9,10 @@ logical endpoint is the base followed by
 `--mamba-ssm-dtype` (FP32 or BF16). Accumulation and history remain FP32.
 Materialization casts the result to the dense base dtype.
 
-Each slot also keeps a per-layer pre-convolution ring (`KdaPreconvRing`) of
+Each slot also keeps a per-layer pre-convolution ring (`KdaQkvRing`) of
 `R = T + 3` raw QKV rows in `conv_state.dtype` with disjoint row/slot strides,
-paired with an INT32 `[slots, 2]` retained slot state `(count, ring_state)` where
-`ring_state == 0` means unseeded and `> 0` stores `head + 1`. Seeding fills
+paired with an INT32 `[slots, 2]` retained slot state `(count, qkv_ring_state)` where
+`qkv_ring_state == 0` means unseeded and `> 0` stores `head + 1`. Seeding fills
 rows `0..2` from the source page's taps (`head = 3`); verify reads `(head - 3 +
 i) mod R` and writes candidate `t` to `(head + t) mod R` without overlap.
 Ongoing decode rounds never write page `conv_state`; the last 3 ring rows are
@@ -53,7 +53,7 @@ only its own source.
 
 All verify producers (CuTe fused step/window, Triton split conv, AMD Gluon)
 read 3 taps from `(head - 3 + i) mod R` and store candidate `t` to `(head + t)
-mod R` using the prepare-snapshotted `KdaPreconvRing.heads` and compile-time
+mod R` using the prepare-snapshotted `KdaQkvRing.heads` and compile-time
 `R`. Padding rows (invalid source/live page or non-resident slot) read zero
 history and never write any ring row (the window kernel redirects padding tap
 loads to immutable conv weights and discards them to avoid predication
@@ -195,7 +195,7 @@ Retained tests cover accepted-prefix rounds, single-launch commit (publish +
 ended-row fold/conv write), ring seeding/wrap/materialization, batched
 retraction and prefill gathers, out-of-range skips, graph refresh, 64-bit
 offsets, FP32/BF16 base, norm fusion, and compile reuse (plus backend ring
-lifecycle in `test/runtime/test_kda_preconv_ring.py`). AMD follows the same
+lifecycle in `test/runtime/test_kda_qkv_ring.py`). AMD follows the same
 contract via Gluon kernels and the shared prepare.
 
 The `kda_fused_paged_verify` and `kda_retained_commit` benchmarks accept

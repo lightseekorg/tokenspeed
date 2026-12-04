@@ -305,7 +305,7 @@ def test_retained_benchmark_repetitions_restore_mutable_state(
                     layer["state"],
                     layer["conv"],
                     layer["replay"],
-                    layer["records"].preconv.rows,
+                    layer["records"].qkv_ring.rows,
                     history.length,
                     history.correction,
                     history.key,
@@ -402,7 +402,7 @@ def test_retained_verify_benchmark_keeps_the_raw_qkv_rows(monkeypatch, batch):
     (layer,) = layers
     # Each request's ring holds its page's taps in rows 0..2 and takes its
     # window's raw rows from row 3.
-    ring = layer["records"].preconv.rows
+    ring = layer["records"].qkv_ring.rows
     ring[:, 3:].fill_(float("nan"))
     prepared.invocation.reset()
     prepared.invocation.invoke()

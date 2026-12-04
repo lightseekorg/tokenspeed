@@ -633,7 +633,7 @@ def _retained_benchmark_layer(
         slots,
     )
     records = kda_ops.KdaRetainedRecords(
-        kda_ops.KdaPreconvRing(ring, heads),
+        kda_ops.KdaQkvRing(ring, heads),
         history,
         torch.arange(reads.numel() + 1, device="cuda", dtype=torch.int32) * window,
     )
@@ -678,7 +678,7 @@ def _invoke_retained_layer(layer, common, *, override, solution):
             weights.conv_weights,
             layer["reads"],
             live_indices=records.history.live_state_indices,
-            preconv=records.preconv,
+            qkv_ring=records.qkv_ring,
             record_slots=records.history.record_slots,
             page_count=layer["state"].shape[0],
             num_heads=profile.heads,
@@ -687,7 +687,7 @@ def _invoke_retained_layer(layer, common, *, override, solution):
             query_start_loc=records.query_start_loc,
             recurrent_layout=common["recurrent_layout"],
         )
-        records = replace(records, preconv=None)
+        records = replace(records, qkv_ring=None)
     return kda_ops.kda_fused_paged_verify(
         projection.mixed_qkv,
         weights.conv_weights,
@@ -852,7 +852,7 @@ def prepare_kda_retained_commit(
         )
         _invoke_retained_layer(layer, common, override=None, solution=None)
         conv = layer["conv"]
-        ring, state = layer["records"].preconv.rows, layer["state"]
+        ring, state = layer["records"].qkv_ring.rows, layer["state"]
         descriptors.append(
             [
                 ring.data_ptr(),

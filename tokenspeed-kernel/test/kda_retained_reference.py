@@ -34,7 +34,7 @@ def replay_length(slots, *, pad=0, device="cuda"):
 
 
 def retained_slot_state(history):
-    """Return the INT32 [slots, 2] (count, ring_state) buffer backing history.length."""
+    """Return the INT32 [slots, 2] (count, qkv_ring_state) buffer backing history.length."""
     length = history.length
     slots = length.shape[0]
     end = length.storage_offset() + (slots - 1) * length.stride(0) + 2
@@ -61,7 +61,7 @@ def snapshot(history, batch):
     return _SNAPSHOTS[key]
 
 
-def preconv_ring(history, rows, channels, *, width, dtype=torch.bfloat16):
+def make_qkv_ring(history, rows, channels, *, width, dtype=torch.bfloat16):
     """Allocate a zeroed [slots, width + 3, channels] ring and initial heads tensor."""
     ring = torch.zeros(
         history.length.shape[0],
@@ -70,17 +70,17 @@ def preconv_ring(history, rows, channels, *, width, dtype=torch.bfloat16):
         device=history.length.device,
         dtype=dtype,
     )
-    return kda.KdaPreconvRing(ring, snapshot(history, rows)[:, 1])
+    return kda.KdaQkvRing(ring, snapshot(history, rows)[:, 1])
 
 
-def ring_taps(history, preconv, slot):
+def ring_taps(history, qkv_ring, slot):
     """Return a slot's 3 ring rows before its published head as [channels, 3]."""
     state = int(retained_slot_state(history)[slot, 1])
     if state == 0:
         return None
-    rows = preconv.rows.shape[1]
+    rows = qkv_ring.rows.shape[1]
     head = state - 1
-    return preconv.rows[slot, [(head - 3 + i) % rows for i in range(3)]].T
+    return qkv_ring.rows[slot, [(head - 3 + i) % rows for i in range(3)]].T
 
 
 def make_case(
@@ -149,7 +149,7 @@ def make_case(
     slots = torch.arange(batch, device="cuda", dtype=torch.int32)
     history = kda.KdaRetainedHistory(correction, key, decay, length, live, slots)
     records = kda.KdaRetainedRecords(
-        preconv_ring(history, batch, channels, width=width, dtype=conv.dtype),
+        make_qkv_ring(history, batch, channels, width=width, dtype=conv.dtype),
         history,
         starts,
     )
@@ -184,7 +184,7 @@ def prepare_history(
     *,
     draft_token_num,
     conv=None,
-    preconv=None,
+    qkv_ring=None,
 ):
     """Run retained prepare for one layer (fold overflows, copy moved bases, seed rings, snapshot)."""
     _, heads, dim, _ = state_pool.shape
@@ -195,8 +195,8 @@ def prepare_history(
             (state_pool.shape[0], channels, 3),
             state_pool.device,
         )
-    if preconv is None:
-        preconv = kda.KdaPreconvRing(
+    if qkv_ring is None:
+        qkv_ring = kda.KdaQkvRing(
             _scratch(
                 (
                     "ring",
@@ -210,7 +210,7 @@ def prepare_history(
             ),
             snapshot(history, read_indices.numel())[:, 1],
         )
-    row = _descriptor(preconv.rows, conv, state_pool)
+    row = _descriptor(qkv_ring.rows, conv, state_pool)
     # Uploaded on the first, eager call; a CUDA-graph capture reuses it.
     key = (*row, str(state_pool.device))
     if key not in _PREPARED_LAYERS:
@@ -313,14 +313,14 @@ def check_fused_retained_append(
         records.query_start_loc,
         draft_token_num=width,
         conv=x["conv_states"],
-        preconv=expected.preconv,
+        qkv_ring=expected.qkv_ring,
     )
     convolved = kda.kda_verify_conv_update(
         x["mixed_qkv"],
         x["conv_weights"],
         x["state_indices"],
         live_indices=reference_history.live_state_indices,
-        preconv=expected.preconv,
+        qkv_ring=expected.qkv_ring,
         record_slots=reference_history.record_slots,
         page_count=x["state_pool"].shape[0],
         num_heads=heads,
@@ -331,7 +331,7 @@ def check_fused_retained_append(
     )
     reference_output = run_verify(
         x,
-        replace(expected, preconv=None),
+        replace(expected, qkv_ring=None),
         None,
         prepare=False,
         g_raw=raw_gate,
@@ -360,16 +360,16 @@ def check_fused_retained_append(
     ):
         torch.testing.assert_close(field, reference_field, atol=atol, rtol=rtol)
     # Both paths retained every candidate's raw row in its slot's ring.
-    assert torch.equal(records.preconv.rows, expected.preconv.rows)
+    assert torch.equal(records.qkv_ring.rows, expected.qkv_ring.rows)
     for row, page in enumerate(x["state_indices"].tolist()):
         if page > 0:
             slot = int(history.record_slots[row])
-            head = int(records.preconv.heads[row])
+            head = int(records.qkv_ring.heads[row])
             kept = [(head + t) % (width + 3) for t in range(width)]
             begin = int(records.query_start_loc[row])
             assert torch.equal(
-                records.preconv.rows[slot, kept],
-                x["mixed_qkv"][begin : begin + width].to(records.preconv.rows.dtype),
+                records.qkv_ring.rows[slot, kept],
+                x["mixed_qkv"][begin : begin + width].to(records.qkv_ring.rows.dtype),
             )
     for actual, before in zip(
         (x["state_pool"], x["conv_states"], retained_slot_state(history)), initial
@@ -389,7 +389,7 @@ def check_fused_retained_append(
         records.query_start_loc,
         torch.tensor([1, width], device="cuda", dtype=torch.int32),
         width=width,
-        preconv=records.preconv,
+        qkv_ring=records.qkv_ring,
         conv=x["conv_states"],
     )
     assert history.length[slots, 0].tolist() == [accepted + 1, accepted + width]
@@ -416,7 +416,7 @@ def reference(case):
         running = endpoint(case["state"][page], records.history, row)
         # A seeded ring, not the page, holds a decoding request's taps.
         taps = ring_taps(
-            records.history, records.preconv, int(records.history.record_slots[row])
+            records.history, records.qkv_ring, int(records.history.record_slots[row])
         )
         taps = (case["conv"][page] if taps is None else taps).float().clone()
         row_windows = [taps.clone()]
@@ -467,7 +467,7 @@ def verify(case):
         records.query_start_loc,
         draft_token_num=case["width"],
         conv=case["conv"],
-        preconv=records.preconv,
+        qkv_ring=records.qkv_ring,
     )
     producers = {}
     if current_platform().is_nvidia:
@@ -476,7 +476,7 @@ def verify(case):
             case["weights"],
             case["reads"],
             live_indices=records.history.live_state_indices,
-            preconv=records.preconv,
+            qkv_ring=records.qkv_ring,
             record_slots=records.history.record_slots,
             page_count=case["state"].shape[0],
             num_heads=case["heads"],
@@ -485,7 +485,7 @@ def verify(case):
             query_start_loc=case["records"].query_start_loc,
             recurrent_layout="v_major",
         )
-        records = replace(records, preconv=None)
+        records = replace(records, qkv_ring=None)
     return kda.kda_fused_paged_verify(
         case["raw"],
         case["weights"],
@@ -581,7 +581,7 @@ def commit(case, accepted, *, ended_slots):
     request_stopped[list(ended_slots)] = True
     _run_commit(
         descriptors=torch.tensor(
-            [_descriptor(records.preconv.rows, conv, state)],
+            [_descriptor(records.qkv_ring.rows, conv, state)],
             device="cuda",
             dtype=torch.uint64,
         ),
@@ -609,7 +609,7 @@ def publish(
     accepted,
     *,
     width,
-    preconv=None,
+    qkv_ring=None,
     conv=None,
 ):
     """Publish one layer's accepted counts and ring heads through the batched commit kernel."""
@@ -629,8 +629,8 @@ def publish(
             (history.length.shape[0], width + 3, channels),
             device,
         )
-        if preconv is None
-        else preconv.rows
+        if qkv_ring is None
+        else qkv_ring.rows
     )
     layout = (
         state.data_ptr(),
@@ -675,7 +675,7 @@ def materialize(case):
     pages = torch.where(case["reads"] > 0, history.live_state_indices, 0).to(
         history.live_state_indices.dtype
     )
-    ring = records.preconv.rows
+    ring = records.qkv_ring.rows
     conv = case["conv"]
     state = case["state"]
     _, heads, capacity, dim = history.key.shape
@@ -716,7 +716,7 @@ def materialize(case):
         retained_key=history.key.unsqueeze(1),
         retained_decay=history.decay.unsqueeze(1),
         retained_slot_state=retained_slot_state(history),
-        draft_token_num=records.preconv.window,
+        draft_token_num=records.qkv_ring.window,
         history_capacity=capacity,
         num_heads=heads,
         head_dim=dim,
@@ -745,7 +745,7 @@ def check_prefix(case, accepted, expected, *, ended_slots=()):
         torch.testing.assert_close(actual, states[row][count], atol=2e-4, rtol=1e-2)
         window = windows[row][count].to(case["conv"].dtype)
         slot = int(history.record_slots[row])
-        taps = ring_taps(history, records.preconv, slot)
+        taps = ring_taps(history, records.qkv_ring, slot)
         if slot in ended_slots:
             assert taps is None
             torch.testing.assert_close(case["conv"][page], window, atol=0, rtol=0)

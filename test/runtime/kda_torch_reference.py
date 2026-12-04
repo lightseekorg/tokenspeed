@@ -94,7 +94,7 @@ def checked_convolution(raw, conv, *, conv_weights, bias, prefill):
             ),
         ).T.reshape_as(raw)
     else:
-        from tokenspeed_kernel.ops.attention.kda import KdaPreconvRing
+        from tokenspeed_kernel.ops.attention.kda import KdaQkvRing
 
         # Each request's ring holds its taps before row 3, as a first round's
         # prepare seeds it.
@@ -108,7 +108,7 @@ def checked_convolution(raw, conv, *, conv_weights, bias, prefill):
             conv_weights,
             pages,
             live_indices=pages,
-            preconv=KdaPreconvRing(ring, heads),
+            qkv_ring=KdaQkvRing(ring, heads),
             record_slots=pages - 1,
             page_count=pool.shape[0],
             num_heads=channels // (3 * 128),
@@ -268,15 +268,17 @@ def kda_logical_conv(backend, layer, pages, slots):
     page_ids = [int(pages)] if scalar else pages
     slot_ids = [int(slots)] if scalar else slots
     conv = backend.kv_pool.get_component(layer, "conv_state")[page_ids].clone()
-    if backend._preconv_ring is not None:
-        ring = backend._preconv_ring[:, backend._descriptor_row_by_layer[layer]]
+    if backend._qkv_ring is not None:
+        ring = backend._qkv_ring[:, backend._descriptor_row_by_layer[layer]]
         rows = ring.shape[1]
         slot_list = (
             slot_ids.tolist() if isinstance(slot_ids, torch.Tensor) else slot_ids
         )
         states = backend._retained_slot_state[slot_ids, 1].tolist()
-        for row, (slot, ring_state) in enumerate(zip(slot_list, states, strict=True)):
-            if ring_state:
-                head = ring_state - 1
+        for row, (slot, qkv_ring_state) in enumerate(
+            zip(slot_list, states, strict=True)
+        ):
+            if qkv_ring_state:
+                head = qkv_ring_state - 1
                 conv[row] = ring[slot, [(head - 3 + i) % rows for i in range(3)]].T
     return conv[0] if scalar else conv

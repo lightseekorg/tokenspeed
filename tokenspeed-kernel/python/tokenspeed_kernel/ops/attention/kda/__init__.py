@@ -316,7 +316,7 @@ class KdaRetainedHistory:
 #  12: ring record-slot stride
 # All strides count elements. Per-layer values support different arena layouts.
 # The ring holds window + 3 rows per record slot and layer, in the convolution
-# state's dtype with unit channel stride (KdaPreconvRing).
+# state's dtype with unit channel stride (KdaQkvRing).
 # A request's accepted count and ring state are not a layer's: every layer
 # shares them, and the prepare, materialize and commit take them as a tensor.
 # Verify already stores U/K/decay records and its candidates' ring rows; the
@@ -346,7 +346,7 @@ def _elements_are_disjoint(tensor: torch.Tensor) -> bool:
 
 
 @dataclass(frozen=True)
-class KdaPreconvRing:
+class KdaQkvRing:
     """Per-layer pre-convolution ring ``[record_slots, window + 3, channels]`` and INT32
     per-request ``heads`` (prepare-snapshotted ring row of each request's first candidate).
     Rejects expanded or overlapping row/slot strides.
@@ -408,11 +408,11 @@ def _split_verify_beta(
 
 @dataclass(frozen=True)
 class KdaRetainedRecords:
-    """Per-layer retained decode operands: optional ``preconv`` ring (``None`` when split
+    """Per-layer retained decode operands: optional ``qkv_ring`` ring (``None`` when split
     conv already ran), ``history``, and packed ``query_start_loc``.
     """
 
-    preconv: KdaPreconvRing | None
+    qkv_ring: KdaQkvRing | None
     history: KdaRetainedHistory
     query_start_loc: torch.Tensor
 
@@ -640,7 +640,7 @@ def kda_fused_paged_verify(
     conv_qkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused KDA speculative verify over paged state (and optional retained history/ring).
-    When ``retained_records`` is given, reads history from ``preconv`` ring and writes
+    When ``retained_records`` is given, reads history from ``qkv_ring`` ring and writes
     candidates without modifying cache pages or replay state.
     """
     if (
@@ -657,16 +657,16 @@ def kda_fused_paged_verify(
         raise ValueError("Retained KDA candidate window exceeds history capacity")
     if conv_qkv is not None and g_raw is None:
         raise ValueError("Precomputed convolution requires a projected raw gate")
-    preconv = retained_records.preconv
-    if (conv_qkv is None) != (preconv is not None):
+    qkv_ring = retained_records.qkv_ring
+    if (conv_qkv is None) != (qkv_ring is not None):
         raise ValueError(
             "KDA verify takes the pre-convolution ring exactly when it convolves"
         )
-    if preconv is not None and (
-        preconv.window != draft_token_num
-        or preconv.heads.shape != (read_indices.shape[0],)
-        or preconv.rows.shape[0] != retained_records.history.correction.shape[0]
-        or preconv.rows.shape[2] != mixed_qkv.shape[-1]
+    if qkv_ring is not None and (
+        qkv_ring.window != draft_token_num
+        or qkv_ring.heads.shape != (read_indices.shape[0],)
+        or qkv_ring.rows.shape[0] != retained_records.history.correction.shape[0]
+        or qkv_ring.rows.shape[2] != mixed_qkv.shape[-1]
     ):
         raise ValueError(
             "pre-convolution ring must hold window + 3 rows of the input channels "
@@ -913,7 +913,7 @@ def kda_verify_conv_update(
     read_indices: torch.Tensor,
     *,
     live_indices: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     record_slots: torch.Tensor,
     page_count: int,
     num_heads: int,
@@ -923,7 +923,7 @@ def kda_verify_conv_update(
     bias: torch.Tensor | None = None,
     recurrent_layout: str,
 ) -> torch.Tensor:
-    """Split verify convolution producer: reads 3 taps from ``preconv`` ring, computes
+    """Split verify convolution producer: reads 3 taps from ``qkv_ring`` ring, computes
     causal depthwise conv1d + SiLU, and writes raw candidate rows back to the ring.
     """
     signature = _attention_format_signature(
@@ -946,7 +946,7 @@ def kda_verify_conv_update(
         conv_weights=conv_weights,
         read_indices=read_indices,
         live_indices=live_indices,
-        preconv=preconv,
+        qkv_ring=qkv_ring,
         record_slots=record_slots,
         page_count=page_count,
         num_heads=num_heads,
@@ -964,8 +964,8 @@ def kda_materialize_retained_state(
     source_indices: torch.Tensor,
     recurrent_layout: str,
     conv_pool: torch.Tensor,
-    preconv: torch.Tensor,
-    ring_state: torch.Tensor,
+    qkv_ring: torch.Tensor,
+    qkv_ring_state: torch.Tensor,
 ) -> None:
     """Apply accepted retained records to gathered ``recurrent`` state in place and
     copy seeded ring taps into live ``conv_pool`` pages. Leaves ``retained_slot_state`` unchanged.
@@ -978,8 +978,8 @@ def kda_materialize_retained_state(
         source_indices=source_indices,
         recurrent_layout=recurrent_layout,
         conv_pool=conv_pool,
-        preconv=preconv,
-        ring_state=ring_state,
+        qkv_ring=qkv_ring,
+        qkv_ring_state=qkv_ring_state,
     )
 
 
@@ -1159,7 +1159,7 @@ __all__ = [
     "kda_fused_paged_verify_fuses_producers",
     "KdaFusesProducersMemo",
     "KdaRetainedHistory",
-    "KdaPreconvRing",
+    "KdaQkvRing",
     "KdaRetainedRecords",
     "check_kda_output_norm",
     "KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS",

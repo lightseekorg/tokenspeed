@@ -25,10 +25,10 @@ from tokenspeed_kernel._triton import tl, triton
 # The retained commit descriptor ABI (KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS):
 # one UINT64 row per layer, these columns.
 _DESCRIPTOR_COLUMNS = tl.constexpr(13)
-_RING = tl.constexpr(0)
+_QKV_RING = tl.constexpr(0)
 _CONV = tl.constexpr(1)
 _PAGES = tl.constexpr(2)
-_RING_ROW_STRIDE = tl.constexpr(3)
+_QKV_RING_ROW_STRIDE = tl.constexpr(3)
 _CONV_PAGE_STRIDE = tl.constexpr(4)
 _CONV_CHANNEL_STRIDE = tl.constexpr(5)
 _CONV_TAP_STRIDE = tl.constexpr(6)
@@ -37,10 +37,10 @@ _STATE_PAGE_STRIDE = tl.constexpr(8)
 _STATE_HEAD_STRIDE = tl.constexpr(9)
 _STATE_VALUE_STRIDE = tl.constexpr(10)
 _STATE_KEY_STRIDE = tl.constexpr(11)
-_RING_SLOT_STRIDE = tl.constexpr(12)
+_QKV_RING_SLOT_STRIDE = tl.constexpr(12)
 # The pre-convolution ring keeps the convolution's 3 past inputs ahead of a
 # verify window's candidates: RING = WINDOW + 3 rows per request slot.
-_RING_HISTORY = tl.constexpr(3)
+_QKV_RING_HISTORY = tl.constexpr(3)
 # Records a fold applies per unrolled step, so their loads issue together.
 _FOLD_RECORDS = tl.constexpr(8)
 
@@ -57,9 +57,9 @@ _FOLD_RECORDS = tl.constexpr(8)
         "slots",
         "live_stride",
         "conv_pages",
-        "ring_slot_stride",
-        "ring_row_stride",
-        "ring_state_stride",
+        "qkv_ring_slot_stride",
+        "qkv_ring_row_stride",
+        "qkv_ring_state_stride",
     ]
 )
 def retained_materialize_kernel(
@@ -79,15 +79,15 @@ def retained_materialize_kernel(
     slot_stride,
     slots,
     conv,
-    ring,
-    ring_state,
+    qkv_ring,
+    qkv_ring_state,
     lives,
     live_stride,
     conv_pages,
     conv_strides,
-    ring_slot_stride,
-    ring_row_stride,
-    ring_state_stride,
+    qkv_ring_slot_stride,
+    qkv_ring_row_stride,
+    qkv_ring_state_stride,
     K: tl.constexpr,
     V: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -105,12 +105,12 @@ def retained_materialize_kernel(
     # live page's convolution state may lack: the row's programs copy them,
     # BLOCK channels at a time.
     live = tl.load(lives + row * live_stride, mask=valid, other=0).to(tl.int64)
-    seeded = tl.load(ring_state + slot * ring_state_stride, mask=valid, other=0)
+    seeded = tl.load(qkv_ring_state + slot * qkv_ring_state_stride, mask=valid, other=0)
     if valid & (seeded > 0) & (live > 0) & (live < conv_pages):
         blocks = tl.num_programs(2)
         retained_materialize_conv(
-            ring + slot * ring_slot_stride,
-            ring_row_stride,
+            qkv_ring + slot * qkv_ring_slot_stride,
+            qkv_ring_row_stride,
             conv + live * conv_strides[0],
             conv_strides[1],
             conv_strides[2],
@@ -350,14 +350,16 @@ def retained_fold_ended_request(
 @triton.jit
 def retained_ring_row(row, WINDOW: tl.constexpr):
     """Wrap a ring row index into ``[0, WINDOW + 3)`` using one compare/add."""
-    row = tl.where(row >= WINDOW + _RING_HISTORY, row - (WINDOW + _RING_HISTORY), row)
-    return tl.where(row < 0, row + (WINDOW + _RING_HISTORY), row)
+    row = tl.where(
+        row >= WINDOW + _QKV_RING_HISTORY, row - (WINDOW + _QKV_RING_HISTORY), row
+    )
+    return tl.where(row < 0, row + (WINDOW + _QKV_RING_HISTORY), row)
 
 
 @triton.jit
 def retained_materialize_conv(
-    ring_rows,
-    ring_row_stride,
+    qkv_ring_rows,
+    qkv_ring_row_stride,
     conv_page,
     channel_stride,
     tap_stride,
@@ -370,15 +372,15 @@ def retained_materialize_conv(
 ):
     """Copy the 3 ring rows before ``last`` (oldest first) into the live page's ``conv_state``."""
     lanes = tl.arange(0, BLOCK)
-    row0 = retained_ring_row(last - 3, WINDOW).to(tl.int64) * ring_row_stride
-    row1 = retained_ring_row(last - 2, WINDOW).to(tl.int64) * ring_row_stride
-    row2 = retained_ring_row(last - 1, WINDOW).to(tl.int64) * ring_row_stride
+    row0 = retained_ring_row(last - 3, WINDOW).to(tl.int64) * qkv_ring_row_stride
+    row1 = retained_ring_row(last - 2, WINDOW).to(tl.int64) * qkv_ring_row_stride
+    row2 = retained_ring_row(last - 1, WINDOW).to(tl.int64) * qkv_ring_row_stride
     for start in range(first_channel, CHANNELS, channel_step):
         channel = (start + lanes).to(tl.int64)
         mask = channel < CHANNELS
-        x0 = tl.load(ring_rows + row0 + channel, mask=mask, other=0)
-        x1 = tl.load(ring_rows + row1 + channel, mask=mask, other=0)
-        x2 = tl.load(ring_rows + row2 + channel, mask=mask, other=0)
+        x0 = tl.load(qkv_ring_rows + row0 + channel, mask=mask, other=0)
+        x1 = tl.load(qkv_ring_rows + row1 + channel, mask=mask, other=0)
+        x2 = tl.load(qkv_ring_rows + row2 + channel, mask=mask, other=0)
         ptr = conv_page + channel * channel_stride
         tl.store(ptr, x0, mask=mask)
         tl.store(ptr + tap_stride, x1, mask=mask)
@@ -419,7 +421,7 @@ def retained_publish_rows(
     LAYERS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Publish updated ``(count, ring_state)`` (or ``(0, 0)`` if stopped) for carried rows."""
+    """Publish updated ``(count, qkv_ring_state)`` (or ``(0, 0)`` if stopped) for carried rows."""
     lanes = tl.arange(0, BLOCK)
     row = block.to(tl.int64) * BLOCK + lanes
     in_batch = row < batch
@@ -477,7 +479,7 @@ def retained_publish_rows(
     take = tl.minimum(tl.maximum(take, 1), tl.minimum(count, WINDOW))
     head = head + take
     head = tl.where(
-        head >= WINDOW + _RING_HISTORY, head - (WINDOW + _RING_HISTORY), head
+        head >= WINDOW + _QKV_RING_HISTORY, head - (WINDOW + _QKV_RING_HISTORY), head
     )
     slot_state = retained_slot_state + record_slot * state_stride
     tl.store(slot_state, tl.where(stopped, 0, old + take).to(tl.int32), mask=carried)
@@ -572,18 +574,20 @@ def retained_end_rows(
             )
             if valid:
                 base = descriptors + layer * _DESCRIPTOR_COLUMNS
-                ring = tl.load(base + _RING).to(tl.pointer_type(CONV))
+                qkv_ring = tl.load(base + _QKV_RING).to(tl.pointer_type(CONV))
                 conv = tl.load(base + _CONV).to(tl.pointer_type(CONV))
-                ring_row_stride = tl.load(base + _RING_ROW_STRIDE).to(tl.int64)
-                ring_slot_stride = tl.load(base + _RING_SLOT_STRIDE).to(tl.int64)
+                qkv_ring_row_stride = tl.load(base + _QKV_RING_ROW_STRIDE).to(tl.int64)
+                qkv_ring_slot_stride = tl.load(base + _QKV_RING_SLOT_STRIDE).to(
+                    tl.int64
+                )
                 conv_stride = tl.load(base + _CONV_PAGE_STRIDE).to(tl.int64)
                 channel_stride = tl.load(base + _CONV_CHANNEL_STRIDE).to(tl.int64)
                 tap_stride = tl.load(base + _CONV_TAP_STRIDE).to(tl.int64)
                 # The verify wrote candidate t to ring row (head + t) mod RING:
                 # the window after the accepted ones ends at row head + take.
                 retained_materialize_conv(
-                    ring + record_slot * ring_slot_stride,
-                    ring_row_stride,
+                    qkv_ring + record_slot * qkv_ring_slot_stride,
+                    qkv_ring_row_stride,
                     conv + target * conv_stride,
                     channel_stride,
                     tap_stride,
@@ -856,7 +860,7 @@ def retained_batched_prepare_kernel(
     # The accepted count and the ring state belong to the record slot, not
     # to either page.
     count = tl.load(retained_slot_state + slot * state_stride, mask=resident, other=0)
-    ring_state = tl.load(
+    qkv_ring_state = tl.load(
         retained_slot_state + slot * state_stride + 1, mask=resident, other=0
     )
     overflow = (count < 0) | (count > CAPACITY - WINDOW)
@@ -864,32 +868,32 @@ def retained_batched_prepare_kernel(
         tl.store(snapshot + row * 2, tl.where(overflow, 0, count))
         tl.store(
             snapshot + row * 2 + 1,
-            tl.where(ring_state > 0, ring_state - 1, _RING_HISTORY),
+            tl.where(qkv_ring_state > 0, qkv_ring_state - 1, _QKV_RING_HISTORY),
         )
-    if active & (ring_state == 0):
+    if active & (qkv_ring_state == 0):
         # Seed ring rows 0..2 with the taps the verify read from the page
         # before the ring held them, oldest first.
-        ring = tl.load(base + _RING).to(tl.pointer_type(CONV))
+        qkv_ring = tl.load(base + _QKV_RING).to(tl.pointer_type(CONV))
         conv = tl.load(base + _CONV).to(tl.pointer_type(CONV))
-        ring_row_stride = tl.load(base + _RING_ROW_STRIDE).to(tl.int64)
-        ring_slot_stride = tl.load(base + _RING_SLOT_STRIDE).to(tl.int64)
+        qkv_ring_row_stride = tl.load(base + _QKV_RING_ROW_STRIDE).to(tl.int64)
+        qkv_ring_slot_stride = tl.load(base + _QKV_RING_SLOT_STRIDE).to(tl.int64)
         conv_stride = tl.load(base + _CONV_PAGE_STRIDE).to(tl.int64)
         channel_stride = tl.load(base + _CONV_CHANNEL_STRIDE).to(tl.int64)
         tap_stride = tl.load(base + _CONV_TAP_STRIDE).to(tl.int64)
         taps = conv + source * conv_stride
-        rows = ring + slot * ring_slot_stride
+        rows = qkv_ring + slot * qkv_ring_slot_stride
         lanes = tl.arange(0, SEED_BLOCK)
         first = tl.program_id(2) * SEED_BLOCK
         for start in range(first, CHANNELS, tl.num_programs(2) * SEED_BLOCK):
             channel = (start + lanes).to(tl.int64)
             mask = channel < CHANNELS
-            for tap in tl.static_range(_RING_HISTORY):
+            for tap in tl.static_range(_QKV_RING_HISTORY):
                 value = tl.load(
                     taps + channel * channel_stride + tap * tap_stride,
                     mask=mask,
                     other=0,
                 )
-                tl.store(rows + tap * ring_row_stride + channel, value, mask=mask)
+                tl.store(rows + tap * qkv_ring_row_stride + channel, value, mask=mask)
     if not (active & (overflow | (source != live))):
         return
     # The bound keeps the fold loop's trip count known to the compiler.
@@ -1025,16 +1029,16 @@ def retained_batched_materialize_kernel(
     count = tl.load(retained_slot_state + slot * state_stride)
     seeded = tl.load(retained_slot_state + slot * state_stride + 1)
     if seeded > 0:
-        ring = tl.load(base + _RING).to(tl.pointer_type(CONV))
+        qkv_ring = tl.load(base + _QKV_RING).to(tl.pointer_type(CONV))
         conv = tl.load(base + _CONV).to(tl.pointer_type(CONV))
-        ring_row_stride = tl.load(base + _RING_ROW_STRIDE).to(tl.int64)
-        ring_slot_stride = tl.load(base + _RING_SLOT_STRIDE).to(tl.int64)
+        qkv_ring_row_stride = tl.load(base + _QKV_RING_ROW_STRIDE).to(tl.int64)
+        qkv_ring_slot_stride = tl.load(base + _QKV_RING_SLOT_STRIDE).to(tl.int64)
         conv_stride = tl.load(base + _CONV_PAGE_STRIDE).to(tl.int64)
         channel_stride = tl.load(base + _CONV_CHANNEL_STRIDE).to(tl.int64)
         tap_stride = tl.load(base + _CONV_TAP_STRIDE).to(tl.int64)
         retained_materialize_conv(
-            ring + slot * ring_slot_stride,
-            ring_row_stride,
+            qkv_ring + slot * qkv_ring_slot_stride,
+            qkv_ring_row_stride,
             conv + page * conv_stride,
             channel_stride,
             tap_stride,

@@ -39,7 +39,7 @@ def test_retained_capture_matches_original_rows(batch, width, strided):
     expected = reference(case)
     output = verify(case)
     records = case["records"]
-    ring, starts = records.preconv.rows, records.query_start_loc.tolist()
+    ring, starts = records.qkv_ring.rows, records.query_start_loc.tolist()
     for row, page in enumerate(case["reads"].tolist()):
         slot = int(records.history.record_slots[row])
         begin, end = starts[row], starts[row + 1]

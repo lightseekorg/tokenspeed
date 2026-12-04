@@ -763,7 +763,7 @@ def test_kda_backend_slot_state_is_complete():
         "_retained_records",
         "_retained_slot_state",
         "_replay_length",
-        "_preconv_ring",
+        "_qkv_ring",
     )
     assert set(retained) <= set(backend.workspace_slot_state)
     execution_rows = RequestSlotLayout(MAX_BS).capacity

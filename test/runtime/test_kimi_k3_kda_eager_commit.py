@@ -486,7 +486,7 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
 
     first_layer = captured.layer_ids[0]
     # The graph writes each request's raw rows into its slot's ring.
-    payload = captured.backend._preconv_ring[
+    payload = captured.backend._qkv_ring[
         :, captured.backend._descriptor_row_by_layer[first_layer]
     ]
     payload_ptr = payload.data_ptr()
@@ -523,7 +523,7 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
         torch.cuda.synchronize()
         _assert_committed_pages_equal(captured, eager, pages, rpis)
         assert torch.equal(
-            captured.backend._preconv_ring[rpis], eager.backend._preconv_ring[rpis]
+            captured.backend._qkv_ring[rpis], eager.backend._qkv_ring[rpis]
         )
         seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
 
@@ -708,7 +708,7 @@ def test_rebinding_the_pool_reissues_the_retained_workspace():
     replacement = _make_kimi_pool(DEV, usable_pages=24)
 
     harness.backend.set_kv_pool(replacement)
-    assert harness.backend._preconv_ring is None
+    assert harness.backend._qkv_ring is None
     assert harness.backend._verify_page_bank is None
     assert harness.backend._replay_descriptors is None
     harness.backend.preallocate_verify_workspace(harness.config.max_bs, T)
@@ -1184,7 +1184,7 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
         return tuple(
             tensor
             for tensor in (
-                backend._preconv_ring,
+                backend._qkv_ring,
                 backend._retained_slot_state,
                 backend._prepared_round_state,
                 backend._retained_records,
@@ -1382,7 +1382,7 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
 @pytest.mark.parametrize("width", [1, 4])
 def test_verify_convolution_bias_matches_torch(width):
     from tokenspeed_kernel.ops.attention.kda import (
-        KdaPreconvRing,
+        KdaQkvRing,
         kda_verify_conv_update,
     )
 
@@ -1411,9 +1411,7 @@ def test_verify_convolution_bias_matches_torch(width):
         weight,
         pages,
         live_indices=pages,
-        preconv=KdaPreconvRing(
-            ring, torch.full((2,), 3, device=DEV, dtype=torch.int32)
-        ),
+        qkv_ring=KdaQkvRing(ring, torch.full((2,), 3, device=DEV, dtype=torch.int32)),
         record_slots=torch.arange(2, device=DEV, dtype=torch.int32),
         page_count=state.shape[0],
         num_heads=H,
@@ -1978,7 +1976,7 @@ def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     # it is): its window, which wraps past the last ring row, holds positive
     # inputs that neither page's stale convolution state (-1) has.
     rows, head = harness.width + 3, 1
-    ring = harness.backend._preconv_ring
+    ring = harness.backend._qkv_ring
     ring[slot].copy_(torch.randint(1, 17, ring[slot].shape, device=DEV) * 0.125)
     harness.backend._retained_slot_state[slot, 1] = head + 1
     for each in harness.layer_ids:
@@ -2126,8 +2124,8 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
     slot = [3]
     # Every execution slot (max_bs and the null and padding slots) keeps a ring
     # of T + 3 pre-convolution rows per layer, in the convolution state's dtype.
-    assert harness.backend._preconv_ring.shape == (10, 69, 7, CONV_DIM)
-    assert harness.backend._preconv_ring.dtype == torch.bfloat16
+    assert harness.backend._qkv_ring.shape == (10, 69, 7, CONV_DIM)
+    assert harness.backend._qkv_ring.dtype == torch.bfloat16
     # Each group holds its own page: the last round commits every layer.
     pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
     page = pages[harness.pool.state_group_by_layer[harness.layer_ids[0]]]

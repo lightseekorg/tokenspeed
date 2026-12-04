@@ -783,7 +783,7 @@ decode round writes a block's `conv_state`.
 
 Verify replays accepted updates and appends candidates after that prefix. Commit
 runs as a single launch per round: for continuing requests it only updates
-`(count, ring_state)` without touching cache blocks; for requests ending in the
+`(count, qkv_ring_state)` without touching cache blocks; for requests ending in the
 forward it folds accepted records, writes the ring's last 3 accepted rows into
 the live block, and clears both fields. Eager execution and CUDA graphs share
 the refreshed page bank and execution-slot routing (`bind_execution_slots`),
@@ -818,11 +818,11 @@ from `eff`. The base uses `--mamba-ssm-dtype` (FP32 or BF16). Replay
 accumulates in FP32 and rounds when it writes the dense base.
 
 The ring window is materialized into a block's `conv_state` only at three
-boundaries (all clearing `(count, ring_state)` to `(0, 0)` afterward):
+boundaries (all clearing `(count, qkv_ring_state)` to `(0, 0)` afterward):
 
 - **Request end**: commit folds records and writes the last 3 accepted ring rows into the live block.
 - **Retraction**: `fold_deferred_state` folds records and writes seeded ring rows across all layers before imaging; restore starts unseeded.
-- **Prefill continuation**: each layer's gather writes seeded ring rows over copied taps before prefill convolution, and a single reset clears `(count, ring_state)` after the last KDA layer.
+- **Prefill continuation**: each layer's gather writes seeded ring rows over copied taps before prefill convolution, and a single reset clears `(count, qkv_ring_state)` after the last KDA layer.
 
 Overflow folds, page moves, and `weights` memory-saver release/resume do not
 materialize or clear the ring (the ring and `retained_slot_state` live in the restorable

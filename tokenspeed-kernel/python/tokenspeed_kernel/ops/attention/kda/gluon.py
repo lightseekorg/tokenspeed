@@ -25,9 +25,9 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
-    KdaPreconvRing,
     KdaPrefillConv,
     KdaPrefillResult,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     apply_kda_output_norm,
@@ -161,16 +161,16 @@ if current_platform().is_amd:
 
 
 def _validate_retained_request(
-    history, preconv, reads, starts, *, heads, dim, window, device
+    history, qkv_ring, reads, starts, *, heads, dim, window, device
 ):
     """Check current request geometry; immutable storage was checked at construction."""
     batch = reads.numel()
     if (
-        preconv.window != window
-        or preconv.rows.shape[0] != history.correction.shape[0]
-        or preconv.rows.shape[2] != 3 * heads * dim
-        or preconv.heads.shape != (batch,)
-        or preconv.rows.device != device
+        qkv_ring.window != window
+        or qkv_ring.rows.shape[0] != history.correction.shape[0]
+        or qkv_ring.rows.shape[2] != 3 * heads * dim
+        or qkv_ring.heads.shape != (batch,)
+        or qkv_ring.rows.device != device
     ):
         raise ValueError(
             "the pre-convolution ring must keep window + 3 rows of every "
@@ -199,7 +199,7 @@ def _validate_retained_request(
 def gluon_kda_retained_verify_gfx950(
     *,
     mixed_qkv: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     conv_weights: torch.Tensor,
     raw_g: torch.Tensor | None,
     f_a_out: torch.Tensor | None,
@@ -228,7 +228,7 @@ def gluon_kda_retained_verify_gfx950(
         )
     _validate_retained_request(
         retained_history,
-        preconv,
+        qkv_ring,
         read_indices,
         query_start_loc,
         heads=num_heads,
@@ -249,8 +249,8 @@ def gluon_kda_retained_verify_gfx950(
     )
     result = _retained_verify_gfx950(
         mixed_qkv=mixed_qkv,
-        ring=preconv.rows,
-        ring_heads=preconv.heads,
+        qkv_ring=qkv_ring.rows,
+        qkv_ring_heads=qkv_ring.heads,
         conv_weights=conv_weights,
         raw_g=raw_g,
         f_a_out=f_a_out,
@@ -285,7 +285,7 @@ def gluon_kda_retained_verify_gfx950(
 def gluon_kda_retained_verify_gfx1250(
     *,
     mixed_qkv: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     conv_weights: torch.Tensor,
     raw_g: torch.Tensor | None,
     f_a_out: torch.Tensor | None,
@@ -313,7 +313,7 @@ def gluon_kda_retained_verify_gfx1250(
         )
     _validate_retained_request(
         retained_history,
-        preconv,
+        qkv_ring,
         read_indices,
         query_start_loc,
         heads=num_heads,
@@ -323,8 +323,8 @@ def gluon_kda_retained_verify_gfx1250(
     )
     return _retained_verify_gfx1250(
         mixed_qkv=mixed_qkv,
-        ring=preconv.rows,
-        ring_heads=preconv.heads,
+        qkv_ring=qkv_ring.rows,
+        qkv_ring_heads=qkv_ring.heads,
         conv_weights=conv_weights,
         raw_g=raw_g,
         f_a_out=f_a_out,
@@ -370,7 +370,7 @@ def _gluon_kda_fused_paged_verify(
     fuses_norm: bool = False,
 ) -> torch.Tensor:
     """Shared AMD Gluon verify wrapper validating output norm before device launch."""
-    if retained_records.preconv is None:
+    if retained_records.qkv_ring is None:
         raise ValueError("fused KDA verify requires a pre-convolution ring")
     if output_norm is not None:
         check_kda_output_norm(
@@ -383,7 +383,7 @@ def _gluon_kda_fused_paged_verify(
     extra = {"output_norm": output_norm} if fuses_norm else {}
     result = verify(
         mixed_qkv=mixed_qkv,
-        preconv=retained_records.preconv,
+        qkv_ring=retained_records.qkv_ring,
         conv_weights=conv_weights,
         raw_g=g_raw,
         f_a_out=f_a_out if g_raw is None else None,

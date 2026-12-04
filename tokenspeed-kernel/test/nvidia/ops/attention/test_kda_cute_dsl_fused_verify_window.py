@@ -47,7 +47,7 @@ from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
     KdaOutputNorm,
-    KdaPreconvRing,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     kda_fused_paged_verify,
@@ -156,7 +156,7 @@ def _records(x, *, capacity, correction_stride=1, history_length=0):
         (slots, x["window"] + 3, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
-        preconv=KdaPreconvRing(
+        qkv_ring=KdaQkvRing(
             retained[..., : 3 * WIDTH],
             snapshot(history, x["state_indices"].numel())[:, 1],
         ),
@@ -175,7 +175,7 @@ def _prepare(x, records):
         x["query_start_loc"],
         draft_token_num=x["window"],
         conv=x["conv_states"],
-        preconv=records.preconv,
+        qkv_ring=records.qkv_ring,
     )
 
 
@@ -219,7 +219,7 @@ def _split(x, capacity, *, correction_stride=1, history_length=0):
         x["conv_weights"],
         x["state_indices"],
         live_indices=records.history.live_state_indices,
-        preconv=records.preconv,
+        qkv_ring=records.qkv_ring,
         record_slots=records.history.record_slots,
         page_count=x["state_pool"].shape[0],
         num_heads=HEADS,
@@ -228,7 +228,7 @@ def _split(x, capacity, *, correction_stride=1, history_length=0):
         query_start_loc=x["query_start_loc"],
     )
     g_raw = F.linear(x["f_a_out"], x["f_b_weight"])
-    records = dataclasses.replace(records, preconv=None)
+    records = dataclasses.replace(records, qkv_ring=None)
     out = _verify(x, records, None, prepare=False, g_raw=g_raw, conv_qkv=conv_qkv)
     return out, buffers
 
@@ -645,7 +645,7 @@ def _packed_records(x, capacity, history_length, first_slot=0):
         device="cuda",
     ).bfloat16()
     records = KdaRetainedRecords(
-        preconv=KdaPreconvRing(
+        qkv_ring=KdaQkvRing(
             retained[..., : 3 * WIDTH], snapshot(history, requests)[:, 1]
         ),
         history=history,
@@ -867,7 +867,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
             ),
         )
         _prepare(x, records)
-        records.preconv.heads[1:4] = 0
+        records.qkv_ring.heads[1:4] = 0
         if fused:
             out = _verify(
                 x,
@@ -882,7 +882,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
                 x["conv_weights"],
                 x["state_indices"],
                 live_indices=live,
-                preconv=records.preconv,
+                qkv_ring=records.qkv_ring,
                 record_slots=slots,
                 page_count=x["state_pool"].shape[0],
                 num_heads=HEADS,
@@ -892,7 +892,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
             )
             out = _verify(
                 x,
-                dataclasses.replace(records, preconv=None),
+                dataclasses.replace(records, qkv_ring=None),
                 None,
                 prepare=False,
                 g_raw=F.linear(x["f_a_out"], x["f_b_weight"]),

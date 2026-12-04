@@ -16,8 +16,8 @@ from collections.abc import Callable
 import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
-    KdaPreconvRing,
     KdaPrefillResult,
+    KdaQkvRing,
     KdaRetainedRecords,
     _split_verify_beta,
     apply_kda_output_norm,
@@ -51,7 +51,7 @@ def triton_kda_verify_conv_update(
     read_indices: torch.Tensor,
     *,
     live_indices: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     record_slots: torch.Tensor,
     page_count: int,
     num_heads: int,
@@ -60,7 +60,7 @@ def triton_kda_verify_conv_update(
     query_start_loc: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Triton split verify convolution producer over ``KdaPreconvRing``."""
+    """Triton split verify convolution producer over ``KdaQkvRing``."""
     from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
         fused_kda_verify_conv_update,
     )
@@ -70,7 +70,7 @@ def triton_kda_verify_conv_update(
         conv_weights,
         read_indices,
         live_indices=live_indices,
-        preconv=preconv,
+        qkv_ring=qkv_ring,
         record_slots=record_slots,
         page_count=page_count,
         num_heads=num_heads,
@@ -122,7 +122,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
     from tokenspeed_kernel.ops.attention.kda import _attention_format_signature
     from tokenspeed_kernel.selection import select_kernel
 
-    if (conv_qkv is None) == (records.preconv is None):
+    if (conv_qkv is None) == (records.qkv_ring is None):
         raise ValueError(
             "split KDA verify takes the pre-convolution ring exactly when it "
             "runs the convolution producer"
@@ -136,7 +136,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
             conv_weights,
             read_indices,
             live_indices=records.history.live_state_indices,
-            preconv=records.preconv,
+            qkv_ring=records.qkv_ring,
             record_slots=records.history.record_slots,
             page_count=state_pool.shape[0],
             num_heads=num_heads,

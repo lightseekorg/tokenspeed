@@ -36,7 +36,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
-    KdaPreconvRing,
+    KdaQkvRing,
     KdaRetainedHistory,
 )
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
@@ -62,7 +62,7 @@ WARPS = THREADS // 32
 CONV_TAPS = 4
 # Ring rows a slot keeps per layer: the 3 previous inputs and the one-token
 # window.
-RING_ROWS = CONV_TAPS
+QKV_RING_ROWS = CONV_TAPS
 _MAX_PROJECTED_HISTORY = 16
 _DTYPES = {
     torch.bfloat16: BFloat16,
@@ -218,7 +218,7 @@ class FusedVerifyStep:
         self.width = heads * THREADS
         # A ring whose rows of a slot are contiguous (the runtime's layout)
         # compiles their pitch, 3 P channels: a row offset then stays below
-        # RING_ROWS * 3 P, so INT32 math cannot wrap, and no runtime stride
+        # QKV_RING_ROWS * 3 P, so INT32 math cannot wrap, and no runtime stride
         # feeds the tap addresses. Other row pitches are INT64 runtime values.
         self.row_pitch = 3 * self.width if contiguous_rows else None
         # Checkpoint, convolution and gate vectors, reduction partials and copy barriers.
@@ -237,19 +237,19 @@ class FusedVerifyStep:
             + 384
         )
 
-    def _ring_row_offset(self, row: Int32, ring_row_stride: Int64):
+    def _ring_row_offset(self, row: Int32, qkv_ring_row_stride: Int64):
         """Elements from a slot's first ring row to its row ``row``."""
         if self.row_pitch is not None:
             return row * Int32(self.row_pitch)
-        return Int64(row) * ring_row_stride
+        return Int64(row) * qkv_ring_row_stride
 
     @cute.jit
     def __call__(
         self,
         qkv: cute.Tensor,
         conv_weights: cute.Tensor,
-        ring: cute.Tensor,
-        ring_heads: cute.Tensor,
+        qkv_ring: cute.Tensor,
+        qkv_ring_heads: cute.Tensor,
         f_a: cute.Tensor,
         f_b: cute.Tensor,
         beta: cute.Tensor,
@@ -277,8 +277,8 @@ class FusedVerifyStep:
         self.kernel(
             qkv.iterator,
             conv_weights.iterator,
-            ring.iterator,
-            ring_heads,
+            qkv_ring.iterator,
+            qkv_ring_heads,
             f_a.iterator,
             f_b.iterator,
             beta.iterator,
@@ -295,8 +295,8 @@ class FusedVerifyStep:
             lower_bound,
             norm_eps,
             qkv.stride[0],
-            ring.stride[0],
-            ring.stride[1],
+            qkv_ring.stride[0],
+            qkv_ring.stride[1],
             f_a.stride[0],
             beta.stride[0],
             state.stride[0],
@@ -321,8 +321,8 @@ class FusedVerifyStep:
         self,
         qkv,
         conv_weights,
-        ring,
-        ring_heads,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
@@ -339,8 +339,8 @@ class FusedVerifyStep:
         lower_bound: Float32,
         norm_eps: Float32,
         qkv_token_stride: Int64,
-        ring_slot_stride: Int64,
-        ring_row_stride: Int64,
+        qkv_ring_slot_stride: Int64,
+        qkv_ring_row_stride: Int64,
         f_a_token_stride: Int64,
         beta_token_stride: Int64,
         state_page_stride: Int64,
@@ -434,7 +434,7 @@ class FusedVerifyStep:
         page = Int64(_load(state_indices, request))
         live_page, slot = retained_row(retained, request)
         # The prepare's snapshot: the ring row of this request's candidate.
-        ring_head = Int32(ring_heads[Int64(request)])
+        qkv_ring_head = Int32(qkv_ring_heads[Int64(request)])
         # A page past the checkpoint pool is padding, like a nonpositive one.
         live = (
             (page > 0)
@@ -587,8 +587,8 @@ class FusedVerifyStep:
                 k_taps = _ldg_bf16x4((conv_weights + k_channel * CONV_TAPS).toint())
                 v_taps = _ldg_bf16x4((conv_weights + v_channel * CONV_TAPS).toint())
                 # The slot's ring: the 3 previous inputs are rows
-                # (head - 3 + i) mod RING_ROWS. The row index stays below
-                # RING_ROWS, so its INT32 math cannot wrap; the row pitch is
+                # (head - 3 + i) mod QKV_RING_ROWS. The row index stays below
+                # QKV_RING_ROWS, so its INT32 math cannot wrap; the row pitch is
                 # compiled for contiguous rows, else an INT64 runtime stride
                 # (``_ring_row_offset``). Only a live request touches
                 # its slot: padding rows read a zero history and write no row,
@@ -598,16 +598,16 @@ class FusedVerifyStep:
                 # them from the weight and row loads into dependent memory
                 # round trips. A live head already lies in the ring; the clamp
                 # keeps any head's addresses inside the slot.
-                history = ring + Int64(slot) * ring_slot_stride
+                history = qkv_ring + Int64(slot) * qkv_ring_slot_stride
                 first_row = cutlass.min(
-                    cutlass.max(ring_head, Int32(0)), Int32(RING_ROWS - 1)
+                    cutlass.max(qkv_ring_head, Int32(0)), Int32(QKV_RING_ROWS - 1)
                 )
                 past_offsets = []
                 for i in cutlass.range_constexpr(CONV_TAPS - 1):
                     past_row = first_row + Int32(i - (CONV_TAPS - 1))
-                    past_row = past_row + Int32(RING_ROWS) * Int32(past_row < 0)
+                    past_row = past_row + Int32(QKV_RING_ROWS) * Int32(past_row < 0)
                     past_offsets.append(
-                        self._ring_row_offset(past_row, ring_row_stride)
+                        self._ring_row_offset(past_row, qkv_ring_row_stride)
                     )
                 channels = [q_channel, k_channel, v_channel]
                 pasts = []
@@ -632,7 +632,7 @@ class FusedVerifyStep:
                     convolved.append(_bf16(_silu(acc)))
                 query, key_value, value = convolved
                 # The candidate's ring row: head itself, the window being one row.
-                kept = history + self._ring_row_offset(first_row, ring_row_stride)
+                kept = history + self._ring_row_offset(first_row, qkv_ring_row_stride)
                 for c in cutlass.range_constexpr(3):
                     _store_ring_bf16_if(
                         Int32(live), (kept + channels[c]).toint(), raw[c].to(Float32)
@@ -1064,8 +1064,10 @@ def _compile(
     width = heads * key_dim
     qkv = make_fake_tensor(BFloat16, (tokens, 3 * width), divisibility=8)
     conv_weights = make_fake_tensor(BFloat16, (3 * width, 4), divisibility=4)
-    ring = make_fake_tensor(BFloat16, (slots, RING_ROWS, 3 * width), divisibility=1)
-    ring_heads = make_fake_tensor(Int32, (batch,), leading_dim=None)
+    qkv_ring = make_fake_tensor(
+        BFloat16, (slots, QKV_RING_ROWS, 3 * width), divisibility=1
+    )
+    qkv_ring_heads = make_fake_tensor(Int32, (batch,), leading_dim=None)
     f_a = make_fake_tensor(BFloat16, (tokens, gate_rank), divisibility=8)
     f_b = make_fake_tensor(BFloat16, (width, gate_rank), divisibility=8)
     beta = make_fake_tensor(_DTYPES[beta_dtype], (tokens, heads))
@@ -1109,8 +1111,8 @@ def _compile(
         kernel,
         qkv,
         conv_weights,
-        ring,
-        ring_heads,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
@@ -1137,7 +1139,7 @@ _INDEX_DTYPES = (torch.int32, torch.int64)
 def fused_verify_step_supported(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1164,16 +1166,16 @@ def fused_verify_step_supported(
         and beta_logits.shape[1] >= num_heads
         and mixed_qkv.dtype == torch.bfloat16
         and conv_weights.dtype == torch.bfloat16
-        and preconv.rows.dtype == torch.bfloat16
+        and qkv_ring.rows.dtype == torch.bfloat16
         and f_a_out.dtype == f_b_weight.dtype == torch.bfloat16
         and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
         and mixed_qkv.shape[-1] == 3 * width
         and conv_weights.shape == (3 * width, CONV_TAPS)
         and conv_weights.is_contiguous()
-        and preconv.rows.shape[2] == 3 * width
+        and qkv_ring.rows.shape[2] == 3 * width
         # The kernel bounds ring slots by the records' slot count.
-        and preconv.rows.shape[0] == retained_history.correction.shape[0]
-        and preconv.heads.shape == state_indices.shape
+        and qkv_ring.rows.shape[0] == retained_history.correction.shape[0]
+        and qkv_ring.heads.shape == state_indices.shape
         and f_b_weight.shape == (width, rank)
         and f_b_weight.is_contiguous()
         and rank == 128
@@ -1210,7 +1212,7 @@ def fused_verify_step_supported(
         and _on_device(
             mixed_qkv.device,
             conv_weights,
-            preconv.rows,
+            qkv_ring.rows,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -1290,7 +1292,7 @@ def _check_output_norm(
 def fused_verify_step(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1317,7 +1319,7 @@ def fused_verify_step(
     if not _validated and not fused_verify_step_supported(
         mixed_qkv,
         conv_weights,
-        preconv,
+        qkv_ring,
         f_a_out,
         f_b_weight,
         beta_logits,
@@ -1332,9 +1334,9 @@ def fused_verify_step(
         lower_bound,
     ):
         raise ValueError("CuTe DSL fused KDA verify step cannot address these inputs")
-    if preconv.rows.shape[1] != RING_ROWS:
+    if qkv_ring.rows.shape[1] != QKV_RING_ROWS:
         raise ValueError(
-            f"the one-token verify needs a {RING_ROWS}-row pre-convolution ring"
+            f"the one-token verify needs a {QKV_RING_ROWS}-row pre-convolution ring"
         )
     _check_output(out, mixed_qkv.shape[0], num_heads * head_dim, mixed_qkv.device)
     _check_output_norm(output_norm, out, head_dim)
@@ -1354,13 +1356,13 @@ def fused_verify_step(
         query_start_loc.dtype,
         state_indices.dtype,
         pdl_enabled(),
-        preconv.rows.stride(1) == preconv.rows.shape[2],
+        qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2],
     )
     kernel(
         mixed_qkv,
         conv_weights,
-        preconv.rows,
-        preconv.heads,
+        qkv_ring.rows,
+        qkv_ring.heads,
         f_a_out,
         f_b_weight,
         beta_logits,

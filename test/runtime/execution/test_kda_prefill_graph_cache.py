@@ -476,7 +476,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
     backend._retained_slot_state = torch.zeros(10, 2, device="cuda", dtype=torch.int32)
     length = backend._replay_length = backend._retained_slot_state[:, :1]
     # Each slot's pre-convolution ring, unseeded: the pages hold the windows.
-    backend._preconv_ring = torch.zeros(
+    backend._qkv_ring = torch.zeros(
         10, 1, 4, 3 * channels, device="cuda", dtype=torch.bfloat16
     )
     # InputBuffers.execution_slots_buf, as the executor binds it for max_bs 8:

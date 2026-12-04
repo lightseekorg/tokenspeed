@@ -34,10 +34,10 @@ from tokenspeed_kernel.ops.attention.kda import (
     KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     KdaFusesProducersMemo,
     KdaOutputNorm,
-    KdaPreconvRing,
     KdaPrefillCapacity,
     KdaPrefillConv,
     KdaPrefillPlan,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     build_kda_prefill_plan,
@@ -183,7 +183,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         "_retained_records",
         "_retained_slot_state",
         "_replay_length",
-        "_preconv_ring",
+        "_qkv_ring",
     )
     _verify_reads_committed_recurrent_state = True
     _verify_packed_qkv_views = True
@@ -300,7 +300,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # convolution state's dtype: each executing request's last raw
         # pre-convolution QKV rows per layer; row r holds the input at
         # position p with p mod (window + 3) == r.
-        self._preconv_ring: torch.Tensor | None = None
+        self._qkv_ring: torch.Tensor | None = None
         self._retained_records: torch.Tensor | None = None
         # INT32 [execution slots, 2]: per execution slot, the records accepted
         # since the dense base of its request's live page (one count every
@@ -313,7 +313,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._retained_slot_state: torch.Tensor | None = None
         # Non-owning view into column 0 of _retained_slot_state (_retained_slot_state[:, :1],
         # stride=(2, 1)), not a separate allocation. Sharing one [slots, 2]
-        # buffer with ring_state (column 1) keeps both fields paired so commit,
+        # buffer with qkv_ring_state (column 1) keeps both fields paired so commit,
         # fold, and slot reset update or clear them together; this alias exposes
         # the count column to KdaRetainedHistory readers.
         self._replay_length: torch.Tensor | None = None
@@ -329,7 +329,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # The recurrent state dtype every layer shares (validate_cache_pool).
         self._retained_state_dtype: torch.dtype | None = None
         self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
-        self._preconv_rings: dict[tuple[int, int], KdaPreconvRing] = {}
+        self._qkv_rings: dict[tuple[int, int], KdaQkvRing] = {}
         self._replay_descriptors: torch.Tensor | None = None
         self._replay_group_indices: torch.Tensor | None = None
         self._descriptor_row_by_layer: dict[int, int] = {}
@@ -431,7 +431,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def _reset_graph_state(self) -> None:
         super()._reset_graph_state()
         self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
-        self._preconv_rings: dict[tuple[int, int], KdaPreconvRing] = {}
+        self._qkv_rings: dict[tuple[int, int], KdaQkvRing] = {}
 
     def _history_for_rows(self, layer_id, live_indices, record_slots):
         row = self._descriptor_row_by_layer[layer_id]
@@ -457,20 +457,20 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self._retained_histories[key] = history
         return history
 
-    def _layer_preconv_ring(self, layer_id: int) -> torch.Tensor:
+    def _layer_qkv_ring(self, layer_id: int) -> torch.Tensor:
         """The layer's [record slots, window + 3, channels] pre-convolution ring rows."""
-        return self._preconv_ring[:, self._descriptor_row_by_layer[layer_id]]
+        return self._qkv_ring[:, self._descriptor_row_by_layer[layer_id]]
 
-    def _preconv_ring_rows(self, layer_id: int, batch_size: int) -> KdaPreconvRing:
+    def _qkv_ring_rows(self, layer_id: int, batch_size: int) -> KdaQkvRing:
         """The layer's pre-convolution ring with the first batch_size rows' heads."""
         key = (layer_id, batch_size)
-        ring = self._preconv_rings.get(key)
+        ring = self._qkv_rings.get(key)
         if ring is None:
-            ring = KdaPreconvRing(
-                self._layer_preconv_ring(layer_id),
+            ring = KdaQkvRing(
+                self._layer_qkv_ring(layer_id),
                 self._prepared_round_state[:batch_size, 1],
             )
-            self._preconv_rings[key] = ring
+            self._qkv_rings[key] = ring
         return ring
 
     @override
@@ -621,8 +621,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 source_indices=source_indices,
                 recurrent_layout=self.kda_recurrent_layout,
                 conv_pool=conv_states,
-                preconv=self._layer_preconv_ring(layer_id),
-                ring_state=self._retained_slot_state[:, 1:],
+                qkv_ring=self._layer_qkv_ring(layer_id),
+                qkv_ring_state=self._retained_slot_state[:, 1:],
             )
             # The scan starts from the gathered logical state and stores a
             # dense one into the live page, so these rows' execution slots
@@ -707,7 +707,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # The convolution's 3 past inputs and one window per execution slot
             # and layer, in the convolution state's dtype: verify reads the
             # same values the page holds.
-            self._preconv_ring = torch.zeros(
+            self._qkv_ring = torch.zeros(
                 (
                     self._record_slot_count,
                     len(layer_ids),
@@ -720,7 +720,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             descriptors = []
             for row, layer in enumerate(layer_ids):
                 conv, recurrent = self._state_components(layer)
-                ring = self._preconv_ring[:, row]
+                ring = self._qkv_ring[:, row]
                 descriptors.append(
                     [
                         ring.data_ptr(),
@@ -880,7 +880,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         self._ensure_verify_scratch(max_bs, draft_token_num)
         payload_bytes = (
-            self._preconv_ring.nbytes
+            self._qkv_ring.nbytes
             + self._retained_records.nbytes
             + self._retained_slot_state.nbytes
         )
@@ -951,7 +951,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         output_norm: KdaOutputNorm | None,
     ) -> torch.Tensor:
         """Run retained verify (fused or split producers) reading/writing the slot's pre-convolution ring."""
-        preconv = self._preconv_ring_rows(layer_id, batch_size)
+        qkv_ring = self._qkv_ring_rows(layer_id, batch_size)
         rows = batch_size * draft_token_num
         heads = value_dim // attn_tp_size // head_v_dim
         # Preserve main's small-batch fused producers within the retained path.
@@ -992,7 +992,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     conv_weights,
                     read_indices,
                     live_indices=live_rows,
-                    preconv=preconv,
+                    qkv_ring=qkv_ring,
                     record_slots=slot_rows,
                     page_count=ssm_comp.shape[0],
                     num_heads=heads,
@@ -1019,7 +1019,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         retained_records = KdaRetainedRecords(
             history=history,
             # The split convolution producer already read and wrote the ring.
-            preconv=None if split else preconv,
+            qkv_ring=None if split else qkv_ring,
             query_start_loc=query_start_loc,
         )
         num_value_heads = value_dim // attn_tp_size // head_v_dim

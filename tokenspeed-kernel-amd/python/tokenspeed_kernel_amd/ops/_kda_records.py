@@ -25,10 +25,10 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 # The retained commit descriptor ABI (KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS):
 # one UINT64 row per layer, these columns.
 _DESCRIPTOR_COLUMNS = gl.constexpr(13)
-_RING = gl.constexpr(0)
+_QKV_RING = gl.constexpr(0)
 _CONV = gl.constexpr(1)
 _PAGES = gl.constexpr(2)
-_RING_ROW_STRIDE = gl.constexpr(3)
+_QKV_RING_ROW_STRIDE = gl.constexpr(3)
 _CONV_PAGE_STRIDE = gl.constexpr(4)
 _CONV_CHANNEL_STRIDE = gl.constexpr(5)
 _CONV_TAP_STRIDE = gl.constexpr(6)
@@ -37,10 +37,10 @@ _STATE_PAGE_STRIDE = gl.constexpr(8)
 _STATE_HEAD_STRIDE = gl.constexpr(9)
 _STATE_VALUE_STRIDE = gl.constexpr(10)
 _STATE_KEY_STRIDE = gl.constexpr(11)
-_RING_SLOT_STRIDE = gl.constexpr(12)
+_QKV_RING_SLOT_STRIDE = gl.constexpr(12)
 # The pre-convolution ring keeps the convolution's 3 past inputs ahead of a
 # verify window's candidates: RING = WINDOW + 3 rows per request slot.
-_RING_HISTORY = gl.constexpr(3)
+_QKV_RING_HISTORY = gl.constexpr(3)
 _FOLD_RECORDS = gl.constexpr(8)
 
 
@@ -127,8 +127,8 @@ def _elements_are_disjoint(tensor) -> bool:
 
 def validate_kda_retained_verify(
     mixed,
-    ring,
-    ring_heads,
+    qkv_ring,
+    qkv_ring_heads,
     weights,
     raw_g,
     f_a,
@@ -200,18 +200,18 @@ def validate_kda_retained_verify(
     ):
         raise ValueError("retained KDA requires four-tap convolution and V-major state")
     if (
-        ring.ndim != 3
-        or ring.shape != (correction.shape[0], window + 3, 3 * heads * dim)
-        or ring.stride(2) != 1
-        or ring.dtype not in (mixed.dtype, torch.bfloat16)
-        or ring_heads.shape != (batch,)
-        or ring_heads.dtype != torch.int32
+        qkv_ring.ndim != 3
+        or qkv_ring.shape != (correction.shape[0], window + 3, 3 * heads * dim)
+        or qkv_ring.stride(2) != 1
+        or qkv_ring.dtype not in (mixed.dtype, torch.bfloat16)
+        or qkv_ring_heads.shape != (batch,)
+        or qkv_ring_heads.dtype != torch.int32
     ):
         raise ValueError(
             "retained KDA requires a [record slots, window + 3, channels] "
             "pre-convolution ring and one INT32 ring head per request"
         )
-    if not _elements_are_disjoint(ring):
+    if not _elements_are_disjoint(qkv_ring):
         # A verify reads some rows of a slot while it writes others, and
         # requests of different slots write concurrently.
         raise ValueError("pre-convolution ring rows and slots must not share memory")
@@ -240,7 +240,7 @@ def validate_kda_retained_verify(
     operands = (
         mixed,
         weights,
-        ring_heads,
+        qkv_ring_heads,
         *gate_inputs,
         beta,
         a_log,
@@ -264,21 +264,23 @@ def validate_kda_retained_verify(
             "retained KDA correction, key and decay must be FP32 "
             "[record slots, heads, capacity, dim]"
         )
-    if any(x.device != mixed.device for x in (ring, *operands)):
+    if any(x.device != mixed.device for x in (qkv_ring, *operands)):
         raise ValueError("retained KDA inputs must be on the same device")
 
 
 @gluon.jit
 def retained_ring_row(row, WINDOW: gl.constexpr):
     """Wrap a ring row index into ``[0, WINDOW + 3)``."""
-    row = gl.where(row >= WINDOW + _RING_HISTORY, row - (WINDOW + _RING_HISTORY), row)
-    return gl.where(row < 0, row + (WINDOW + _RING_HISTORY), row)
+    row = gl.where(
+        row >= WINDOW + _QKV_RING_HISTORY, row - (WINDOW + _QKV_RING_HISTORY), row
+    )
+    return gl.where(row < 0, row + (WINDOW + _QKV_RING_HISTORY), row)
 
 
 @gluon.jit
 def retained_materialize_conv(
-    ring_rows,
-    ring_row_stride,
+    qkv_ring_rows,
+    qkv_ring_row_stride,
     conv_page,
     channel_stride,
     tap_stride,
@@ -292,15 +294,15 @@ def retained_materialize_conv(
 ):
     """Copy the 3 ring rows before ``last`` (oldest first) into the live page's ``conv_state``."""
     lanes = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0]))
-    row0 = retained_ring_row(last - 3, WINDOW).to(gl.int64) * ring_row_stride
-    row1 = retained_ring_row(last - 2, WINDOW).to(gl.int64) * ring_row_stride
-    row2 = retained_ring_row(last - 1, WINDOW).to(gl.int64) * ring_row_stride
+    row0 = retained_ring_row(last - 3, WINDOW).to(gl.int64) * qkv_ring_row_stride
+    row1 = retained_ring_row(last - 2, WINDOW).to(gl.int64) * qkv_ring_row_stride
+    row2 = retained_ring_row(last - 1, WINDOW).to(gl.int64) * qkv_ring_row_stride
     for start in range(first_channel, CHANNELS, channel_step):
         channel = (start + lanes).to(gl.int64)
         mask = channel < CHANNELS
-        x0 = gl.load(ring_rows + row0 + channel, mask=mask, other=0)
-        x1 = gl.load(ring_rows + row1 + channel, mask=mask, other=0)
-        x2 = gl.load(ring_rows + row2 + channel, mask=mask, other=0)
+        x0 = gl.load(qkv_ring_rows + row0 + channel, mask=mask, other=0)
+        x1 = gl.load(qkv_ring_rows + row1 + channel, mask=mask, other=0)
+        x2 = gl.load(qkv_ring_rows + row2 + channel, mask=mask, other=0)
         ptr = conv_page + channel * channel_stride
         gl.store(ptr, x0, mask=mask)
         gl.store(ptr + tap_stride, x1, mask=mask)
@@ -320,9 +322,9 @@ def retained_materialize_conv(
         "slots",
         "live_stride",
         "conv_pages",
-        "ring_slot_stride",
-        "ring_row_stride",
-        "ring_state_stride",
+        "qkv_ring_slot_stride",
+        "qkv_ring_row_stride",
+        "qkv_ring_state_stride",
     ],
 )
 def retained_materialize_kernel(
@@ -342,15 +344,15 @@ def retained_materialize_kernel(
     slot_stride,
     slots,
     conv,
-    ring,
-    ring_state,
+    qkv_ring,
+    qkv_ring_state,
     lives,
     live_stride,
     conv_pages,
     conv_strides,
-    ring_slot_stride,
-    ring_row_stride,
-    ring_state_stride,
+    qkv_ring_slot_stride,
+    qkv_ring_row_stride,
+    qkv_ring_state_stride,
     K: gl.constexpr,
     V: gl.constexpr,
     CAPACITY: gl.constexpr,
@@ -366,12 +368,12 @@ def retained_materialize_kernel(
     valid = (source > 0) & (slot >= 0) & (slot < slots)
     count = gl.load(length + slot * length_stride, mask=valid, other=0)
     live = gl.load(lives + row * live_stride, mask=valid, other=0).to(gl.int64)
-    seeded = gl.load(ring_state + slot * ring_state_stride, mask=valid, other=0)
+    seeded = gl.load(qkv_ring_state + slot * qkv_ring_state_stride, mask=valid, other=0)
     if valid & (seeded > 0) & (live > 0) & (live < conv_pages):
         blocks = gl.num_programs(2)
         retained_materialize_conv(
-            ring + slot * ring_slot_stride,
-            ring_row_stride,
+            qkv_ring + slot * qkv_ring_slot_stride,
+            qkv_ring_row_stride,
             conv + live * conv_strides[0],
             conv_strides[1],
             conv_strides[2],
@@ -704,7 +706,7 @@ def retained_publish_rows(
     take = gl.minimum(gl.maximum(take, 1), gl.minimum(count, WINDOW))
     head = head + take
     head = gl.where(
-        head >= WINDOW + _RING_HISTORY, head - (WINDOW + _RING_HISTORY), head
+        head >= WINDOW + _QKV_RING_HISTORY, head - (WINDOW + _QKV_RING_HISTORY), head
     )
     slot_state = retained_slot_state + record_slot * state_stride
     gl.store(slot_state, gl.where(stopped, 0, old + take).to(gl.int32), mask=carried)
@@ -800,16 +802,18 @@ def retained_end_rows(
             )
             if valid:
                 base = descriptors + layer * _DESCRIPTOR_COLUMNS
-                ring = gl.load(base + _RING).to(gl.pointer_type(CONV))
+                qkv_ring = gl.load(base + _QKV_RING).to(gl.pointer_type(CONV))
                 conv = gl.load(base + _CONV).to(gl.pointer_type(CONV))
-                ring_row_stride = gl.load(base + _RING_ROW_STRIDE).to(gl.int64)
-                ring_slot_stride = gl.load(base + _RING_SLOT_STRIDE).to(gl.int64)
+                qkv_ring_row_stride = gl.load(base + _QKV_RING_ROW_STRIDE).to(gl.int64)
+                qkv_ring_slot_stride = gl.load(base + _QKV_RING_SLOT_STRIDE).to(
+                    gl.int64
+                )
                 conv_stride = gl.load(base + _CONV_PAGE_STRIDE).to(gl.int64)
                 channel_stride = gl.load(base + _CONV_CHANNEL_STRIDE).to(gl.int64)
                 tap_stride = gl.load(base + _CONV_TAP_STRIDE).to(gl.int64)
                 retained_materialize_conv(
-                    ring + record_slot * ring_slot_stride,
-                    ring_row_stride,
+                    qkv_ring + record_slot * qkv_ring_slot_stride,
+                    qkv_ring_row_stride,
                     conv + target * conv_stride,
                     channel_stride,
                     tap_stride,
@@ -1067,16 +1071,16 @@ def retained_batched_materialize_kernel(
     count = gl.load(retained_slot_state + slot * state_stride)
     seeded = gl.load(retained_slot_state + slot * state_stride + 1)
     if seeded > 0:
-        ring = gl.load(base + _RING).to(gl.pointer_type(CONV))
+        qkv_ring = gl.load(base + _QKV_RING).to(gl.pointer_type(CONV))
         conv = gl.load(base + _CONV).to(gl.pointer_type(CONV))
-        ring_row_stride = gl.load(base + _RING_ROW_STRIDE).to(gl.int64)
-        ring_slot_stride = gl.load(base + _RING_SLOT_STRIDE).to(gl.int64)
+        qkv_ring_row_stride = gl.load(base + _QKV_RING_ROW_STRIDE).to(gl.int64)
+        qkv_ring_slot_stride = gl.load(base + _QKV_RING_SLOT_STRIDE).to(gl.int64)
         conv_stride = gl.load(base + _CONV_PAGE_STRIDE).to(gl.int64)
         channel_stride = gl.load(base + _CONV_CHANNEL_STRIDE).to(gl.int64)
         tap_stride = gl.load(base + _CONV_TAP_STRIDE).to(gl.int64)
         retained_materialize_conv(
-            ring + slot * ring_slot_stride,
-            ring_row_stride,
+            qkv_ring + slot * qkv_ring_slot_stride,
+            qkv_ring_row_stride,
             conv + page * conv_stride,
             channel_stride,
             tap_stride,

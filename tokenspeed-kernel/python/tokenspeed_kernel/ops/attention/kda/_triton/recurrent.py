@@ -14,13 +14,13 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.attention.kda import KdaPreconvRing
+    from tokenspeed_kernel.ops.attention.kda import KdaQkvRing
 
 
 # The input row, output row and ring row strides are compile-time values:
 # they are fixed for a model, and folding them into the addresses lets each
 # row's loads and stores vectorize. The ring's slot stride is a runtime value;
-# RING_SLOT_ALIGN states the power of two that divides it, so the slot base
+# QKV_RING_SLOT_ALIGN states the power of two that divides it, so the slot base
 # keeps the alignment the row vectors need.
 @triton.jit(
     do_not_specialize=[
@@ -32,18 +32,18 @@ if TYPE_CHECKING:
         "total_tokens",
         "pages",
         "slots",
-        "ring_slot_stride",
+        "qkv_ring_slot_stride",
     ]
 )
 def fused_kda_verify_conv_update_kernel(
     qkv_raw,
     conv_w,
     conv_bias,
-    ring,
+    qkv_ring,
     read_indices,
     live_indices,
     record_slots,
-    ring_heads,
+    qkv_ring_heads,
     query_start_loc,
     query_stride,
     read_stride,
@@ -53,12 +53,12 @@ def fused_kda_verify_conv_update_kernel(
     total_tokens,
     pages,
     slots,
-    ring_slot_stride,
+    qkv_ring_slot_stride,
     out,
     stride_raw_tok: tl.constexpr,
     stride_out_tok: tl.constexpr,
-    stride_ring_row: tl.constexpr,
-    RING_SLOT_ALIGN: tl.constexpr,
+    stride_qkv_ring_row: tl.constexpr,
+    QKV_RING_SLOT_ALIGN: tl.constexpr,
     T: tl.constexpr,
     BLOCK_T: tl.constexpr,
     C: tl.constexpr,
@@ -94,7 +94,7 @@ def fused_kda_verify_conv_update_kernel(
     b_read = tl.load(read_indices + i_n * read_stride).to(tl.int64)
     b_live = tl.load(live_indices + i_n * live_stride).to(tl.int64)
     slot = tl.load(record_slots + i_n * slot_stride).to(tl.int64)
-    head = tl.load(ring_heads + i_n * head_stride).to(tl.int32)
+    head = tl.load(qkv_ring_heads + i_n * head_stride).to(tl.int32)
     # A row takes part as in the retained prepare: its source and live pages
     # lie in the pool and its record slot is resident. Other rows are padding:
     # they read a zero history and keep the ring as it is.
@@ -108,7 +108,10 @@ def fused_kda_verify_conv_update_kernel(
     )
     # The slot's rows: one scalar base, so each row adds a scalar offset to
     # the channel vector and its loads and stores vectorize.
-    slot_rows = ring + slot * (ring_slot_stride // RING_SLOT_ALIGN) * RING_SLOT_ALIGN
+    slot_rows = (
+        qkv_ring
+        + slot * (qkv_ring_slot_stride // QKV_RING_SLOT_ALIGN) * QKV_RING_SLOT_ALIGN
+    )
     rows = qkv_raw + begin * stride_raw_tok + o_c[None, :]
     acc = tl.zeros([BLOCK_T, BLOCK_C], dtype=tl.float32)
     for i_w in tl.static_range(4):
@@ -123,7 +126,9 @@ def fused_kda_verify_conv_update_kernel(
         i_past = head + i_raw
         i_past = tl.where(i_past < 0, i_past + R, i_past)
         b_state = tl.load(
-            slot_rows + i_past.to(tl.int64)[:, None] * stride_ring_row + o_c[None, :],
+            slot_rows
+            + i_past.to(tl.int64)[:, None] * stride_qkv_ring_row
+            + o_c[None, :],
             mask=mask_c & ~from_raw & has_ring,
             other=0.0,
         ).to(tl.float32)
@@ -141,8 +146,8 @@ def fused_kda_verify_conv_update_kernel(
     i_kept = head + o_t
     i_kept = tl.where(i_kept >= R, i_kept - R, i_kept)
     tl.store(
-        slot_rows + i_kept.to(tl.int64)[:, None] * stride_ring_row + o_c[None, :],
-        kept.to(ring.dtype.element_ty),
+        slot_rows + i_kept.to(tl.int64)[:, None] * stride_qkv_ring_row + o_c[None, :],
+        kept.to(qkv_ring.dtype.element_ty),
         mask=mask_c & has_ring,
     )
     if HAS_BIAS:
@@ -161,7 +166,7 @@ def fused_kda_verify_conv_update(
     read_indices: torch.Tensor,
     *,
     live_indices: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     record_slots: torch.Tensor,
     page_count: int,
     num_heads: int,
@@ -173,7 +178,7 @@ def fused_kda_verify_conv_update(
     block_c: int = 512,
     num_warps: int = 4,
 ) -> torch.Tensor:
-    """Compute verify conv1d + SiLU reading 3 taps from ``preconv`` ring and storing
+    """Compute verify conv1d + SiLU reading 3 taps from ``qkv_ring`` ring and storing
     raw candidate rows back into the ring for active requests.
     """
     T = draft_token_num
@@ -199,22 +204,22 @@ def fused_kda_verify_conv_update(
         raise ValueError(f"conv_w must be contiguous with shape [{C}, 4]")
     if conv_w.dtype != qkv_raw.dtype:
         raise ValueError(f"conv_w must have dtype {qkv_raw.dtype}, got {conv_w.dtype}")
-    ring = preconv.rows
-    if ring.shape[1:] != (T + 3, C) or ring.device != qkv_raw.device:
+    qkv_ring_rows = qkv_ring.rows
+    if qkv_ring_rows.shape[1:] != (T + 3, C) or qkv_ring_rows.device != qkv_raw.device:
         raise ValueError(
             f"the pre-convolution ring must have shape [slots, {T + 3}, {C}], got "
-            f"{tuple(ring.shape)}"
+            f"{tuple(qkv_ring_rows.shape)}"
         )
-    if ring.dtype not in (qkv_raw.dtype, torch.bfloat16):
+    if qkv_ring_rows.dtype not in (qkv_raw.dtype, torch.bfloat16):
         raise ValueError(
             f"the pre-convolution ring must have dtype {qkv_raw.dtype} or "
-            f"torch.bfloat16, got {ring.dtype}"
+            f"torch.bfloat16, got {qkv_ring_rows.dtype}"
         )
     if read_indices.ndim != 1 or read_indices.numel() != N:
         raise ValueError(f"read_indices must have shape [{N}]")
     if any(
         x.shape != (N,) or x.dtype not in (torch.int32, torch.int64)
-        for x in (read_indices, live_indices, record_slots, preconv.heads)
+        for x in (read_indices, live_indices, record_slots, qkv_ring.heads)
     ):
         raise ValueError(
             "read_indices, live_indices, record_slots and ring heads must be "
@@ -246,7 +251,7 @@ def fused_kda_verify_conv_update(
         if operand.device != device:
             raise ValueError("the verify convolution's operands must share one device")
     # 16-byte row vectors need the slot base 16-byte aligned.
-    vector = 16 // ring.element_size()
+    vector = 16 // qkv_ring_rows.element_size()
     # Cap BLOCK_T so BLOCK_T * block_c stays well below Triton's per-program
     # element limit even for large T; decode windows (T <= 16) stay in one tile.
     max_block_t = min(16, max(1, (1 << 16) // block_c))
@@ -256,26 +261,26 @@ def fused_kda_verify_conv_update(
         qkv_raw=qkv_raw,
         conv_w=conv_w,
         conv_bias=bias,
-        ring=ring,
+        qkv_ring=qkv_ring_rows,
         read_indices=read_indices,
         live_indices=live_indices,
         record_slots=record_slots,
-        ring_heads=preconv.heads,
+        qkv_ring_heads=qkv_ring.heads,
         query_start_loc=query_start_loc,
         query_stride=query_start_loc.stride(0),
         read_stride=read_indices.stride(0),
         live_stride=live_indices.stride(0),
         slot_stride=record_slots.stride(0),
-        head_stride=preconv.heads.stride(0),
+        head_stride=qkv_ring.heads.stride(0),
         total_tokens=total,
         pages=page_count,
-        slots=ring.shape[0],
-        ring_slot_stride=ring.stride(0),
+        slots=qkv_ring_rows.shape[0],
+        qkv_ring_slot_stride=qkv_ring_rows.stride(0),
         out=out,
         stride_raw_tok=qkv_raw.stride(0),
         stride_out_tok=out.stride(0),
-        stride_ring_row=ring.stride(1),
-        RING_SLOT_ALIGN=vector if ring.stride(0) % vector == 0 else 1,
+        stride_qkv_ring_row=qkv_ring_rows.stride(1),
+        QKV_RING_SLOT_ALIGN=vector if qkv_ring_rows.stride(0) % vector == 0 else 1,
         T=T,
         BLOCK_T=block_t,
         C=C,

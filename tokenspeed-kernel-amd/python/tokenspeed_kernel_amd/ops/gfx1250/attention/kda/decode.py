@@ -126,8 +126,8 @@ def _kda_value_panels(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[
         "MIXED_ROW_STRIDE",
-        "RING_SLOT_STRIDE",
-        "RING_HEAD_STRIDE",
+        "QKV_RING_SLOT_STRIDE",
+        "QKV_RING_HEAD_STRIDE",
         "GATE_ROW_STRIDE",
         "F_A_ROW_STRIDE",
         "BETA_ROW_STRIDE",
@@ -157,9 +157,9 @@ def _kda_value_panels(
 )
 def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     mixed_qkv: tl.const,
-    ring,
+    qkv_ring,
     conv_weights: tl.const,
-    ring_heads: tl.const,
+    qkv_ring_heads: tl.const,
     raw_g: tl.const,
     f_a_out,
     f_b_weight: tl.const,
@@ -203,11 +203,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     VALUE_SPLITS: gl.constexpr,
     PANEL: gl.constexpr,
     MIXED_ROW_STRIDE,
-    RING_SLOT_STRIDE,
+    QKV_RING_SLOT_STRIDE,
     CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
     CONV_WEIGHT_COL_STRIDE: gl.constexpr,
-    RING_HEAD_STRIDE,
-    RING_ROW_STRIDE: gl.constexpr,
+    QKV_RING_HEAD_STRIDE,
+    QKV_RING_ROW_STRIDE: gl.constexpr,
     GATE_ROW_STRIDE,
     F_A_ROW_STRIDE,
     BETA_ROW_STRIDE,
@@ -296,9 +296,9 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     )
     slot = gl.load(record_slots + sequence_idx.to(gl.int64) * slot_stride).to(gl.int64)
     # The prepare's snapshot: the ring row of this request's first candidate.
-    ring_head = gl.load(ring_heads + sequence_idx.to(gl.int64) * RING_HEAD_STRIDE).to(
-        gl.int64
-    )
+    qkv_ring_head = gl.load(
+        qkv_ring_heads + sequence_idx.to(gl.int64) * QKV_RING_HEAD_STRIDE
+    ).to(gl.int64)
     # Candidates append after the request slot's accepted records. Every
     # layer shares the slot's count; one outside
     # [0, CAPACITY - TOKENS_PER_SEQUENCE] overflowed, and the prepare folded
@@ -371,22 +371,22 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # The slot's ring keeps the 3 inputs before the window at rows
     # (head - 3 + i) mod RING, and takes candidate t at row (head + t) mod RING.
     RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
-    ring_rows = ring + slot * RING_SLOT_STRIDE
-    history_row0 = ring_head - 3
+    qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
+    history_row0 = qkv_ring_head - 3
     history_row0 = gl.where(history_row0 < 0, history_row0 + RING, history_row0)
-    history_row1 = ring_head - 2
+    history_row1 = qkv_ring_head - 2
     history_row1 = gl.where(history_row1 < 0, history_row1 + RING, history_row1)
-    history_row2 = ring_head - 1
+    history_row2 = qkv_ring_head - 1
     history_row2 = gl.where(history_row2 < 0, history_row2 + RING, history_row2)
-    qkv_history0 = gl.load(ring_rows + history_row0 * RING_ROW_STRIDE + qkv_channel).to(
-        gl.float32
-    )
-    qkv_history1 = gl.load(ring_rows + history_row1 * RING_ROW_STRIDE + qkv_channel).to(
-        gl.float32
-    )
-    qkv_history2 = gl.load(ring_rows + history_row2 * RING_ROW_STRIDE + qkv_channel).to(
-        gl.float32
-    )
+    qkv_history0 = gl.load(
+        qkv_ring_rows + history_row0 * QKV_RING_ROW_STRIDE + qkv_channel
+    ).to(gl.float32)
+    qkv_history1 = gl.load(
+        qkv_ring_rows + history_row1 * QKV_RING_ROW_STRIDE + qkv_channel
+    ).to(gl.float32)
+    qkv_history2 = gl.load(
+        qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + qkv_channel
+    ).to(gl.float32)
     qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
     weight0 = gl.load(qkv_weight_base)
     weight1 = gl.load(qkv_weight_base + CONV_WEIGHT_COL_STRIDE)
@@ -455,11 +455,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         live = token_offset < token_count
         # One value split retains the pre-convolution bytes for commit, in
         # the candidate's ring row.
-        kept_row = ring_head + token_offset
+        kept_row = qkv_ring_head + token_offset
         kept_row = gl.where(kept_row >= RING, kept_row - RING, kept_row)
         cdna5.buffer_store(
-            qkv_input_raw.to(ring.dtype.element_ty),
-            ring_rows + kept_row * RING_ROW_STRIDE,
+            qkv_input_raw.to(qkv_ring.dtype.element_ty),
+            qkv_ring_rows + kept_row * QKV_RING_ROW_STRIDE,
             qkv_channel,
             mask=(slot_id != 3) & owner_split & live,
         )
@@ -636,8 +636,8 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
 def _launch_kda_verify_gfx1250(
     *,
     mixed_qkv: torch.Tensor,
-    ring: torch.Tensor,
-    ring_heads: torch.Tensor,
+    qkv_ring: torch.Tensor,
+    qkv_ring_heads: torch.Tensor,
     conv_weights: torch.Tensor,
     raw_g: torch.Tensor | None,
     beta_logits: torch.Tensor,
@@ -669,9 +669,9 @@ def _launch_kda_verify_gfx1250(
         return output
     if (
         conv_weights.shape != (3 * num_heads * head_dim, 4)
-        or ring.ndim != 3
-        or ring.shape[1:] != (draft_token_num + 3, 3 * num_heads * head_dim)
-        or ring.stride(2) != 1
+        or qkv_ring.ndim != 3
+        or qkv_ring.shape[1:] != (draft_token_num + 3, 3 * num_heads * head_dim)
+        or qkv_ring.stride(2) != 1
         or state_pool.stride()[1:] != (head_dim * head_dim, head_dim, 1)
     ):
         raise ValueError(
@@ -686,9 +686,9 @@ def _launch_kda_verify_gfx1250(
         )
     gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250[(head_programs, batch)](
         mixed_qkv,
-        ring,
+        qkv_ring,
         conv_weights,
-        ring_heads,
+        qkv_ring_heads,
         raw_g,
         f_a_out,
         f_b_weight,
@@ -732,11 +732,11 @@ def _launch_kda_verify_gfx1250(
         VALUE_SPLITS=value_splits,
         PANEL=_kda_verify_panel_rows(value_splits),
         MIXED_ROW_STRIDE=mixed_qkv.stride(0),
-        RING_SLOT_STRIDE=ring.stride(0),
+        QKV_RING_SLOT_STRIDE=qkv_ring.stride(0),
         CONV_WEIGHT_ROW_STRIDE=conv_weights.stride(0),
         CONV_WEIGHT_COL_STRIDE=conv_weights.stride(1),
-        RING_HEAD_STRIDE=ring_heads.stride(0),
-        RING_ROW_STRIDE=ring.stride(1),
+        QKV_RING_HEAD_STRIDE=qkv_ring_heads.stride(0),
+        QKV_RING_ROW_STRIDE=qkv_ring.stride(1),
         GATE_ROW_STRIDE=0 if raw_g is None else raw_g.stride(0),
         F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
         BETA_ROW_STRIDE=beta_logits.stride(0),
@@ -762,8 +762,8 @@ __all__ = [
 def launch_gluon_kda_retained_verify_gfx1250(
     *,
     mixed_qkv,
-    ring,
-    ring_heads,
+    qkv_ring,
+    qkv_ring_heads,
     conv_weights,
     raw_g,
     f_a_out,
@@ -788,8 +788,8 @@ def launch_gluon_kda_retained_verify_gfx1250(
     """Verify from prepared live history, convolving from the pre-convolution ring."""
     validate_kda_retained_verify(
         mixed_qkv,
-        ring,
-        ring_heads,
+        qkv_ring,
+        qkv_ring_heads,
         conv_weights,
         raw_g,
         f_a_out,
@@ -812,8 +812,8 @@ def launch_gluon_kda_retained_verify_gfx1250(
     )
     return _launch_kda_verify_gfx1250(
         mixed_qkv=mixed_qkv,
-        ring=ring,
-        ring_heads=ring_heads,
+        qkv_ring=qkv_ring,
+        qkv_ring_heads=qkv_ring_heads,
         conv_weights=conv_weights,
         raw_g=raw_g,
         f_a_out=f_a_out,

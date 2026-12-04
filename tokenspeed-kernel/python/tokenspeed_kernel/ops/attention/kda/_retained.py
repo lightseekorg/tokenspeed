@@ -137,8 +137,8 @@ def materialize(
     source_indices,
     recurrent_layout,
     conv_pool,
-    preconv,
-    ring_state,
+    qkv_ring,
+    qkv_ring_state,
 ):
     """Materialize accepted retained records and seeded ring taps into gathered state."""
     slots, heads, capacity, values = history.correction.shape
@@ -160,16 +160,18 @@ def materialize(
             "gathered recurrent state and source indices must match retained history"
         )
     if (
-        preconv.ndim != 3
-        or preconv.shape[0] != slots
-        or preconv.shape[1] <= 3
-        or preconv.stride(2) != 1
+        qkv_ring.ndim != 3
+        or qkv_ring.shape[0] != slots
+        or qkv_ring.shape[1] <= 3
+        or qkv_ring.stride(2) != 1
         or conv_pool.ndim != 3
-        or conv_pool.shape[1:] != (preconv.shape[2], 3)
-        or conv_pool.dtype != preconv.dtype
-        or ring_state.shape != (slots, 1)
-        or ring_state.dtype != torch.int32
-        or any(x.device != recurrent.device for x in (conv_pool, preconv, ring_state))
+        or conv_pool.shape[1:] != (qkv_ring.shape[2], 3)
+        or conv_pool.dtype != qkv_ring.dtype
+        or qkv_ring_state.shape != (slots, 1)
+        or qkv_ring_state.dtype != torch.int32
+        or any(
+            x.device != recurrent.device for x in (conv_pool, qkv_ring, qkv_ring_state)
+        )
     ):
         raise ValueError(
             "convolution pool [pages, channels, 3], pre-convolution ring "
@@ -196,21 +198,21 @@ def materialize(
         history.record_slots.stride(0),
         slots,
         conv_pool,
-        preconv,
-        ring_state,
+        qkv_ring,
+        qkv_ring_state,
         history.live_state_indices,
         history.live_state_indices.stride(0),
         conv_pool.shape[0],
         conv_pool.stride(),
-        preconv.stride(0),
-        preconv.stride(1),
-        ring_state.stride(0),
+        qkv_ring.stride(0),
+        qkv_ring.stride(1),
+        qkv_ring_state.stride(0),
         K=keys,
         V=values,
         CAPACITY=capacity,
         V_MAJOR=recurrent_layout == "v_major",
-        CHANNELS=preconv.shape[2],
-        WINDOW=preconv.shape[1] - 3,
+        CHANNELS=qkv_ring.shape[2],
+        WINDOW=qkv_ring.shape[1] - 3,
         BLOCK=256,
         num_warps=4,
         **options,

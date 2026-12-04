@@ -574,7 +574,7 @@ an unseeded slot has its pre-convolution rings seeded from the input block's
 convolution taps (`KdaAttnBackend._prepare_retained_history`). The launch also
 snapshots each row's `(eff, head)` for verify and commit. An extend
 materializes any seeded ring into its live blocks before prefill convolution
-and clears `(count, ring_state)` once after the last KDA layer's gather.
+and clears `(count, qkv_ring_state)` once after the last KDA layer's gather.
 
 After verification, GDN, KDA, and PLE resolve the accepted state's destination
 with `commit_state_pages`, once per state group and only for live requests:
@@ -1782,7 +1782,7 @@ its convolution history from, and writes its candidates' raw QKV rows to, the
 request slot's pre-convolution ring. The registered backend owns the gate
 projection when the model does not supply a gate. Split convolution producers
 do both in the same launch. After acceptance, KDA runs `commit_state_groups`
-and a single cross-layer retained commit that updates `(count, ring_state)`
+and a single cross-layer retained commit that updates `(count, qkv_ring_state)`
 for continuing requests and materializes records + ring taps only for requests
 ending in that forward. A missing batched binding is an error,
 not a reason to recompute each layer through a second commit path. Since forward

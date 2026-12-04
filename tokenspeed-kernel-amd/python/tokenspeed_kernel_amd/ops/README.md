@@ -2622,7 +2622,7 @@ private live page.
 
 Each slot also keeps a per-layer pre-convolution ring of `R = T + 3` raw QKV
 rows in `conv_state.dtype`, paired with INT32 `[slots, 2]` `retained_slot_state`
-`(count, ring_state)` (`0` when unseeded, else `head + 1`). Seeding fills rows
+`(count, qkv_ring_state)` (`0` when unseeded, else `head + 1`). Seeding fills rows
 `0..2` (`head = 3`); ongoing decode commits never write page `conv_state`. The
 last 3 ring rows materialize into the live page only on request end, retraction
 fold, or prefill continuation (overflow folds and page moves keep the ring).

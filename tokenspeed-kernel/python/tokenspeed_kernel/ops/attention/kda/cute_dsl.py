@@ -204,7 +204,7 @@ def _split_producer_verify(
         conv_weights,
         read_indices,
         live_indices=retained_records.history.live_state_indices,
-        preconv=retained_records.preconv,
+        qkv_ring=retained_records.qkv_ring,
         record_slots=retained_records.history.record_slots,
         page_count=state_pool.shape[0],
         num_heads=num_heads,
@@ -227,7 +227,7 @@ def _split_producer_verify(
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
-        retained_records=replace(retained_records, preconv=None),
+        retained_records=replace(retained_records, qkv_ring=None),
         output_norm=output_norm,
         g_raw=g_raw,
         conv_qkv=conv_qkv,
@@ -397,7 +397,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             fused_verify_step_supported,
         )
 
-        if retained_records is None or retained_records.preconv is None:
+        if retained_records is None or retained_records.qkv_ring is None:
             raise ValueError(
                 "fused verify step requires records with a pre-convolution ring"
             )
@@ -414,7 +414,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         if g_raw is not None or not fused_verify_step_supported(
             mixed_qkv,
             conv_weights,
-            retained_records.preconv,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -454,7 +454,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         fused_verify_step(
             mixed_qkv,
             conv_weights,
-            retained_records.preconv,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -525,7 +525,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             fused_verify_window_supported,
         )
 
-        if retained_records is None or retained_records.preconv is None:
+        if retained_records is None or retained_records.qkv_ring is None:
             raise ValueError(
                 "fused verify window requires records with a pre-convolution ring"
             )
@@ -538,7 +538,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         if g_raw is not None or not fused_verify_window_supported(
             mixed_qkv,
             conv_weights,
-            retained_records.preconv,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -579,7 +579,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         fused_verify_window(
             mixed_qkv,
             conv_weights,
-            retained_records.preconv,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,

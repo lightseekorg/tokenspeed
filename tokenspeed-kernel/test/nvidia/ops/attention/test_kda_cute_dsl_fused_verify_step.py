@@ -47,7 +47,7 @@ from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
     KdaOutputNorm,
-    KdaPreconvRing,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     kda_fused_paged_verify,
@@ -137,7 +137,7 @@ def _records(x, *, capacity=1, correction_stride=1):
         (slots, 4, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
-        preconv=KdaPreconvRing(
+        qkv_ring=KdaQkvRing(
             retained[..., : 3 * WIDTH],
             snapshot(history, x["state_indices"].numel())[:, 1],
         ),
@@ -156,7 +156,7 @@ def _prepare(x, records):
         x["query_start_loc"],
         draft_token_num=1,
         conv=x["conv_states"],
-        preconv=records.preconv,
+        qkv_ring=records.qkv_ring,
     )
 
 
@@ -195,7 +195,7 @@ def _split(x, prepared=None):
         x["conv_weights"],
         x["state_indices"],
         live_indices=records.history.live_state_indices,
-        preconv=records.preconv,
+        qkv_ring=records.qkv_ring,
         record_slots=records.history.record_slots,
         page_count=x["state_pool"].shape[0],
         num_heads=HEADS,
@@ -204,7 +204,7 @@ def _split(x, prepared=None):
         query_start_loc=x["query_start_loc"],
     )
     g_raw = F.linear(x["f_a_out"].double(), x["f_b_weight"].double()).bfloat16()
-    records = dataclasses.replace(records, preconv=None)
+    records = dataclasses.replace(records, qkv_ring=None)
     out = _verify(x, records, None, prepare=False, g_raw=g_raw, conv_qkv=conv_qkv)
     return out, buffers
 
@@ -346,7 +346,7 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
         (history.decay, reference.history.decay),
     ):
         torch.testing.assert_close(field, peer, atol=5e-5, rtol=2e-3)
-    assert torch.equal(records.preconv.rows, buffers[2][..., : 3 * WIDTH])
+    assert torch.equal(records.qkv_ring.rows, buffers[2][..., : 3 * WIDTH])
     # The prepare only reads the counts: row 11's overflowing count folded
     # into its page and the verify read none of it; row 12's copy keeps its 8.
     counts = [0, 5, 7, 1, 2, 3, 8, 9, 15, 16, 17, 32, 8]
@@ -364,7 +364,7 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
 def test_far_ring_slots_past_int32_verify_like_near_ones():
     """Verify step addresses ring slots past 2**31 elements identically to near slots."""
     x = _inputs(2, seed=71)
-    ring_rows, slots = 4, x["slots"]
+    qkv_ring_rows, slots = 4, x["slots"]
 
     def run(ring):
         records, buffers = _records(x)
@@ -375,18 +375,20 @@ def test_far_ring_slots_past_int32_verify_like_near_ones():
         records = dataclasses.replace(
             records,
             history=history,
-            preconv=KdaPreconvRing(ring, records.preconv.heads),
+            qkv_ring=KdaQkvRing(ring, records.qkv_ring.heads),
         )
         return _verify(x, records, None), buffers
 
-    near_ring = torch.zeros(slots, ring_rows, 3 * WIDTH, device="cuda").bfloat16()
-    stride = (1 << 30) + ring_rows * 3 * WIDTH
+    near_ring = torch.zeros(slots, qkv_ring_rows, 3 * WIDTH, device="cuda").bfloat16()
+    stride = (1 << 30) + qkv_ring_rows * 3 * WIDTH
     storage = torch.zeros(
-        (slots - 1) * stride + ring_rows * 3 * WIDTH,
+        (slots - 1) * stride + qkv_ring_rows * 3 * WIDTH,
         device="cuda",
         dtype=torch.bfloat16,
     )
-    far_ring = storage.as_strided((slots, ring_rows, 3 * WIDTH), (stride, 3 * WIDTH, 1))
+    far_ring = storage.as_strided(
+        (slots, qkv_ring_rows, 3 * WIDTH), (stride, 3 * WIDTH, 1)
+    )
     assert 2 * stride > 2**31
     near, far = run(near_ring), run(far_ring)
     assert torch.equal(far[0], near[0])
@@ -582,7 +584,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row():
         records, buffers = _records(x)
         records = _share_live_slot_zero(records)
         _prepare(x, records)
-        records.preconv.heads[1:4] = 0
+        records.qkv_ring.heads[1:4] = 0
         if fused:
             out = _verify(
                 x,
@@ -597,7 +599,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row():
                 x["conv_weights"],
                 x["state_indices"],
                 live_indices=records.history.live_state_indices,
-                preconv=records.preconv,
+                qkv_ring=records.qkv_ring,
                 record_slots=records.history.record_slots,
                 page_count=x["state_pool"].shape[0],
                 num_heads=HEADS,
@@ -607,7 +609,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row():
             )
             out = _verify(
                 x,
-                dataclasses.replace(records, preconv=None),
+                dataclasses.replace(records, qkv_ring=None),
                 None,
                 prepare=False,
                 g_raw=F.linear(x["f_a_out"], x["f_b_weight"]),

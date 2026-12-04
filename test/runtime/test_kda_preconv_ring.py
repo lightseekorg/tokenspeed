@@ -597,7 +597,7 @@ def _check_ring_lifecycle_survives_release_on_cuda():
     _write_pages(harness, successors, _page_values(harness, successors, 3970))
     seq_lens = [seq_lens[0], 30, 30]
     persistent = {
-        "ring": backend._preconv_ring,
+        "ring": backend._qkv_ring,
         "retained_slot_state": backend._retained_slot_state,
         "records": backend._retained_records,
         "snapshot": backend._prepared_round_state,
@@ -617,7 +617,7 @@ def _check_ring_lifecycle_survives_release_on_cuda():
     snapshot = {name: tensor.cpu() for name, tensor in persistent.items()}
     page_snapshot = host_pages()
     expected = round_(following, seq_lens, 3980, [2, width, 1])
-    after = (backend._preconv_ring.cpu(), backend._retained_slot_state.cpu())
+    after = (backend._qkv_ring.cpu(), backend._retained_slot_state.cpu())
     # Put back everything the round changed, so it can run again.
     for name, tensor in persistent.items():
         tensor.copy_(snapshot[name])
@@ -649,7 +649,7 @@ def _check_ring_lifecycle_survives_release_on_cuda():
         round_(following, seq_lens, 3980, [2, width, 1]), expected, strict=True
     ):
         assert torch.equal(_bits(got), _bits(want))
-    assert torch.equal(_bits(backend._preconv_ring.cpu()), _bits(after[0]))
+    assert torch.equal(_bits(backend._qkv_ring.cpu()), _bits(after[0]))
     assert torch.equal(backend._retained_slot_state.cpu(), after[1])
 
 
@@ -683,7 +683,7 @@ def test_far_record_slots_address_rings_and_records_past_int32():
     near = _Harness(draft_tokens=width, seed=4001)
     near.params = far.params
     far_slots, near_slots = [1000, 999], [1, 2]
-    for tensor in (far.backend._preconv_ring, far.backend._retained_records):
+    for tensor in (far.backend._qkv_ring, far.backend._retained_records):
         assert min(far_slots) * tensor.stride(0) > 2**31
     pages = _pages(far_slots)
     values = _page_values(far, pages, 4002)
@@ -705,7 +705,7 @@ def test_far_record_slots_address_rings_and_records_past_int32():
             == near.backend._retained_slot_state[near_slots].tolist()
         )
         _assert_same_bits(
-            far.backend._preconv_ring[far_slots], near.backend._preconv_ring[near_slots]
+            far.backend._qkv_ring[far_slots], near.backend._qkv_ring[near_slots]
         )
         _assert_same_requests(far, near, pages, pages, (far_slots, near_slots))
         seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
@@ -734,7 +734,7 @@ def _kernel_test_utils():
         "test",
     )
     spec = importlib.util.spec_from_file_location(
-        "kda_preconv_ring_kernel_test_utils", os.path.join(kernel_test_dir, "utils.py")
+        "kda_qkv_ring_kernel_test_utils", os.path.join(kernel_test_dir, "utils.py")
     )
     utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(utils)

@@ -99,7 +99,7 @@ def test_retraction_writes_the_rings_window_into_the_live_page(width, cross_page
         for row, page in enumerate(history.live_state_indices.tolist())
     ]
     taps = [
-        ring_taps(history, case["records"].preconv, row).clone() for row in range(4)
+        ring_taps(history, case["records"].qkv_ring, row).clone() for row in range(4)
     ]
     materialize(case)
     assert retained_slot_state(history).tolist() == [[0, 0]] * 4

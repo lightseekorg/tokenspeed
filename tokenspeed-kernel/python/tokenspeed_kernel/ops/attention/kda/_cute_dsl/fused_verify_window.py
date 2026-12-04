@@ -35,7 +35,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
-    KdaPreconvRing,
+    KdaQkvRing,
     KdaRetainedHistory,
 )
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
@@ -302,11 +302,11 @@ class FusedVerifyWindow(RecoverSsmVerify):
             self.norm_words = _round_up(NORM_GROUPS * window, 4)
             self.smem_bytes += 4 * self.norm_words + 16
 
-    def _ring_row_offset(self, row: Int32, ring_row_stride: Int64):
+    def _ring_row_offset(self, row: Int32, qkv_ring_row_stride: Int64):
         """Elements from a slot's first ring row to its row ``row``."""
         if self.row_pitch is not None:
             return row * Int32(self.row_pitch)
-        return Int64(row) * ring_row_stride
+        return Int64(row) * qkv_ring_row_stride
 
     @cute.jit
     def _publish_pairs(self, row_addr: Int32, values, lane: Int32, barrier_addr: Int32):
@@ -345,8 +345,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self,
         qkv: cute.Tensor,
         conv_weights: cute.Tensor,
-        ring: cute.Tensor,
-        ring_heads: cute.Tensor,
+        qkv_ring: cute.Tensor,
+        qkv_ring_heads: cute.Tensor,
         f_a: cute.Tensor,
         f_b: cute.Tensor,
         beta: cute.Tensor,
@@ -373,8 +373,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self.kernel(
             qkv.iterator,
             conv_weights.iterator,
-            ring.iterator,
-            ring_heads,
+            qkv_ring.iterator,
+            qkv_ring_heads,
             f_a.iterator,
             f_b.iterator,
             beta.iterator,
@@ -390,8 +390,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
             lower_bound,
             norm_eps,
             qkv.stride[0],
-            ring.stride[0],
-            ring.stride[1],
+            qkv_ring.stride[0],
+            qkv_ring.stride[1],
             f_a.stride[0],
             beta.stride[0],
             correction.stride[0],
@@ -413,8 +413,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self,
         qkv,
         conv_weights,
-        ring,
-        ring_heads,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
@@ -430,8 +430,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         lower_bound: Float32,
         norm_eps: Float32,
         qkv_token_stride: Int64,
-        ring_slot_stride: Int64,
-        ring_row_stride: Int64,
+        qkv_ring_slot_stride: Int64,
+        qkv_ring_row_stride: Int64,
         f_a_token_stride: Int64,
         beta_token_stride: Int64,
         correction_slot_stride: Int64,
@@ -459,7 +459,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         page = Int64(_load(state_indices, request))
         live_page, slot = retained_row(retained, request)
         # The prepare's snapshot: the ring row of this request's first candidate.
-        ring_head = Int32(ring_heads[Int64(request)])
+        qkv_ring_head = Int32(qkv_ring_heads[Int64(request)])
         # A page past the checkpoint pool is padding, like a nonpositive one.
         live = (
             (page > 0)
@@ -548,18 +548,18 @@ class FusedVerifyWindow(RecoverSsmVerify):
         # round slower.
         R = W + CONV_TAPS - 1
         has_history = live
-        history = ring + slot * ring_slot_stride
+        history = qkv_ring + slot * qkv_ring_slot_stride
         taps_base = cute.make_ptr(
             BFloat16,
             history.toint() if live else conv_weights.toint(),
             cute.AddressSpace.gmem,
             assumed_align=2,
         )
-        live_pitch = self._ring_row_offset(Int32(live), ring_row_stride)
+        live_pitch = self._ring_row_offset(Int32(live), qkv_ring_row_stride)
         # A live head already lies in the ring; the clamp only bounds padding.
         # Scaling the head by ``live`` instead would make the live branch copy
         # it, and that copy waits for its load ahead of the bulk copies.
-        first_row = cutlass.min(cutlass.max(ring_head, Int32(0)), Int32(R - 1))
+        first_row = cutlass.min(cutlass.max(qkv_ring_head, Int32(0)), Int32(R - 1))
         past_offsets = []
         for i in cutlass.range_constexpr(CONV_TAPS - 1):
             past_row = first_row + Int32(i - (CONV_TAPS - 1))
@@ -654,7 +654,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 shared,
                 history,
                 first_row,
-                ring_row_stride,
+                qkv_ring_row_stride,
                 valid_tokens,
                 live,
                 tidx,
@@ -681,7 +681,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         shared,
                         history,
                         first_row,
-                        ring_row_stride,
+                        qkv_ring_row_stride,
                         valid_tokens,
                         head,
                         value_start,
@@ -902,7 +902,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         shared,
         history,
         first_row: Int32,
-        ring_row_stride: Int64,
+        qkv_ring_row_stride: Int64,
         valid_tokens: Int32,
         live,
         tidx: Int32,
@@ -937,7 +937,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     _store_if(
                         Int32(live) & in_range & Int32(t < valid_tokens),
                         (
-                            kept + self._ring_row_offset(kept_row, ring_row_stride)
+                            kept + self._ring_row_offset(kept_row, qkv_ring_row_stride)
                         ).toint(),
                         raws[t],
                         True,
@@ -981,7 +981,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         shared,
         history,
         first_row: Int32,
-        ring_row_stride: Int64,
+        qkv_ring_row_stride: Int64,
         valid_tokens: Int32,
         head: Int32,
         value_start: Int32,
@@ -1006,7 +1006,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 Int32(j * THREADS + tidx < chunks) & Int32(t < valid_tokens),
                 shared.tokens_addr + staged * 2,
                 (
-                    history + (self._ring_row_offset(row, ring_row_stride) + channel)
+                    history
+                    + (self._ring_row_offset(row, qkv_ring_row_stride) + channel)
                 ).toint(),
             )
 
@@ -1164,10 +1165,10 @@ def _compile(
     width = heads * DIM
     qkv = make_fake_tensor(BFloat16, (tokens, 3 * width), divisibility=8)
     conv_weights = make_fake_tensor(BFloat16, (3 * width, 4), divisibility=4)
-    ring = make_fake_tensor(
+    qkv_ring = make_fake_tensor(
         BFloat16, (slots, window + CONV_TAPS - 1, 3 * width), divisibility=1
     )
-    ring_heads = make_fake_tensor(Int32, (batch,), leading_dim=None)
+    qkv_ring_heads = make_fake_tensor(Int32, (batch,), leading_dim=None)
     f_a = make_fake_tensor(BFloat16, (tokens, GATE_RANK), divisibility=8)
     f_b = make_fake_tensor(BFloat16, (width, GATE_RANK), divisibility=8)
     beta = make_fake_tensor(_DTYPES[beta_dtype], (tokens, heads))
@@ -1212,8 +1213,8 @@ def _compile(
         kernel,
         qkv,
         conv_weights,
-        ring,
-        ring_heads,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
@@ -1337,7 +1338,7 @@ def _window_value_tile_rows(
 def fused_verify_window_supported(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1353,10 +1354,10 @@ def fused_verify_window_supported(
     lower_bound: float | None,
 ) -> bool:
     """Return whether the CuTe DSL fused verify window kernel supports the given operands."""
-    rows = preconv.rows
+    rows = qkv_ring.rows
     return (
         2 <= window <= MAX_WINDOW
-        and preconv.window == window
+        and qkv_ring.window == window
         and retained_history.correction.shape[2] >= window
         and rows.stride(-1) == 1
         and rows.stride(0) % 8 == 0
@@ -1365,7 +1366,7 @@ def fused_verify_window_supported(
         and fused_verify_step_supported(
             mixed_qkv,
             conv_weights,
-            preconv,
+            qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -1385,7 +1386,7 @@ def fused_verify_window_supported(
 def fused_verify_window(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    preconv: KdaPreconvRing,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1413,7 +1414,7 @@ def fused_verify_window(
     if not _validated and not fused_verify_window_supported(
         mixed_qkv,
         conv_weights,
-        preconv,
+        qkv_ring,
         f_a_out,
         f_b_weight,
         beta_logits,
@@ -1467,7 +1468,7 @@ def fused_verify_window(
         query_start_loc.dtype,
         state_indices.dtype,
         _smem_floor(ctas, mixed_qkv.device),
-        preconv.rows.stride(1) == preconv.rows.shape[2]
+        qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2]
         and (value_tile_rows == 32 or copy_records),
         copy_records,
         pdl_enabled(),
@@ -1475,8 +1476,8 @@ def fused_verify_window(
     kernel(
         mixed_qkv,
         conv_weights,
-        preconv.rows,
-        preconv.heads,
+        qkv_ring.rows,
+        qkv_ring.heads,
         f_a_out,
         f_b_weight,
         beta_logits,
