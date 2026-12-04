@@ -4796,6 +4796,16 @@ mod tests {
         assert_eq!(spans4.destinations, vec![0x20_000, 0x21_000]);
     }
 
+    #[test]
+    fn validate_spans_rejects_out_of_bounds_source_span() {
+        let spans = [PushSpan {
+            offset: 4096,
+            address: 0x20_000,
+            length: 256,
+        }];
+        assert!(!validate_spans(&spans, 4096));
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "batch_spans must be validated against range_size")]

@@ -75,8 +75,31 @@ pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
     }
 }
 
+/// Log and drop a caught gate-predicate panic payload outside locks.
+pub(crate) fn drop_gate_panic(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+        tracing::error!("disk job issue gate predicate panicked");
+    })) {
+        drop_panic_payload(log_payload);
+    }
+    drop_panic_payload(payload);
+}
+
 pub(crate) fn drop_panic_payloads(payloads: Vec<Box<dyn std::any::Any + Send>>) {
     for payload in payloads {
+        drop_gate_panic(payload);
+    }
+}
+
+/// Drop an [`IssueGate`] outside locks while isolating any panic thrown by its
+/// destructor so neither workers nor callers unwind on gate cleanup.
+pub(crate) fn drop_issue_gate(gate: IssueGate) {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(gate))) {
+        if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+            tracing::error!("disk job issue gate destructor panicked");
+        })) {
+            drop_panic_payload(log_payload);
+        }
         drop_panic_payload(payload);
     }
 }
@@ -103,14 +126,7 @@ pub(crate) fn report(finished: Finished) {
             drop_panic_payload(payload);
         }
         if let Some(gate) = gate {
-            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(gate))) {
-                if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
-                    tracing::error!("disk job issue gate destructor panicked");
-                })) {
-                    drop_panic_payload(log_payload);
-                }
-                drop_panic_payload(payload);
-            }
+            drop_issue_gate(gate);
         }
     }
 }
@@ -425,12 +441,16 @@ impl Queues {
         self.reads.is_empty() && self.writes.is_empty() && self.backlog.is_empty()
     }
 
-    /// The size of the next live write waiting for the byte budget, discarding
-    /// any stopped gated writes at the backlog head without charging the pacer.
-    pub(crate) fn backlog_front_or_cancel(&mut self, cancelled: &mut Finished) -> Option<usize> {
+    /// The size and gated status of the next live write waiting for the byte
+    /// budget, discarding any stopped gated writes at the backlog head without
+    /// charging the pacer.
+    pub(crate) fn backlog_front_or_cancel(
+        &mut self,
+        cancelled: &mut Finished,
+    ) -> Option<(usize, bool)> {
         loop {
             let chunk = *self.backlog.front()?;
-            let stopped = match self
+            let (has_gate, stopped) = match self
                 .jobs
                 .get(&chunk.job)
                 .expect("a queued chunk's job")
@@ -438,16 +458,16 @@ impl Queues {
                 .as_ref()
             {
                 Some(gate) => match eval_gate_catching(gate) {
-                    Ok(keep) => !keep,
+                    Ok(keep) => (true, !keep),
                     Err(payload) => {
                         self.deferred_panics.push(payload);
-                        true
+                        (true, true)
                     }
                 },
-                None => false,
+                None => (false, false),
             };
             if !stopped {
-                return Some(chunk.len);
+                return Some((chunk.len, has_gate));
             }
             self.backlog.pop_front();
             let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
@@ -632,6 +652,11 @@ impl TokenBucket {
     }
 }
 
+/// Upper bound on a single pacer wait when the backlog head is gated, so an
+/// expired deadline or cancelled gate does not stall a smaller live write behind
+/// a long token-bucket refill wait even without external queue activity.
+const GATED_BACKLOG_RECHECK_CAP: Duration = Duration::from_millis(25);
+
 /// The pacer thread: moves writes from the backlog to the issue queue at
 /// `rate` bytes per second until the queues close.
 pub(crate) fn pace(shared: &Shared, rate: u64, max_chunk: usize) {
@@ -664,7 +689,7 @@ pub(crate) fn pace(shared: &Shared, rate: u64, max_chunk: usize) {
             queues = shared.queues.lock();
             continue;
         }
-        let Some(bytes) = next else {
+        let Some((bytes, gated)) = next else {
             shared.work.wait(&mut queues);
             continue;
         };
@@ -676,6 +701,11 @@ pub(crate) fn pace(shared: &Shared, rate: u64, max_chunk: usize) {
                 queues = shared.queues.lock();
             }
             Err(wait) => {
+                let wait = if gated {
+                    wait.min(GATED_BACKLOG_RECHECK_CAP)
+                } else {
+                    wait
+                };
                 shared.work.wait_for(&mut queues, wait);
             }
         }
@@ -859,7 +889,10 @@ mod tests {
 
         // Backlog head is expired: cancelled without debiting the pacer.
         let mut cancelled = Vec::new();
-        assert_eq!(queues.backlog_front_or_cancel(&mut cancelled), Some(4096));
+        assert_eq!(
+            queues.backlog_front_or_cancel(&mut cancelled),
+            Some((4096, false))
+        );
         assert_eq!(cancelled.len(), 1);
         report(cancelled);
         assert_eq!(*seen1.lock(), vec![Err(IoError::Cancelled)]);
@@ -1031,5 +1064,86 @@ mod tests {
         let retired = queues.finish(inflight, Err(IoError::Cancelled)).unwrap();
         report(vec![retired]);
         assert_eq!(*seen.lock(), vec![Err(IoError::Cancelled)]);
+    }
+
+    #[test]
+    fn pacer_rechecks_gated_backlog_head_without_external_wake() {
+        const BURST: usize = 262_144; // 256 KiB -> 16 s refill at 16 KiB/s
+        const SMALL: usize = 4096; // 4 KiB -> 250 ms refill at 16 KiB/s
+        const RATE: u64 = 16_384;
+
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 4,
+                write_depth: 4,
+            },
+            None,
+        ));
+        let now = Instant::now();
+        let (done_burst, _seen_burst) = recorder();
+        let (done_gated, seen_gated) = recorder();
+        let (done_live, _seen_live) = recorder();
+        let gate_deadline = Instant::now() + Duration::from_millis(40);
+
+        let live_job = {
+            let mut queues = shared.queues.lock();
+            // Spend the entire 256 KiB burst immediately.
+            queues.admit(
+                Direction::Write,
+                [chunk(Direction::Write, BURST)],
+                done_burst,
+                now,
+            );
+            // Queue a 256 KiB gated write whose deadline expires in 40 ms
+            // (16 s token deficit), followed by a live 4 KiB write (250 ms).
+            queues.admit_gated(
+                Direction::Write,
+                [chunk(Direction::Write, BURST)],
+                done_gated,
+                Some(Arc::new(move || Instant::now() < gate_deadline)),
+                now,
+            );
+            queues.admit(
+                Direction::Write,
+                [chunk(Direction::Write, SMALL)],
+                done_live,
+                now,
+            )
+        };
+
+        struct CloseQueuesOnDrop<'a>(&'a Shared);
+        impl Drop for CloseQueuesOnDrop<'_> {
+            fn drop(&mut self) {
+                let finished = self.0.queues.lock().close();
+                self.0.wake();
+                report(finished);
+            }
+        }
+
+        std::thread::scope(|scope| {
+            let pacer_shared = &shared;
+            let pacer = scope.spawn(move || pace(pacer_shared, RATE, BURST));
+            let _cleanup = CloseQueuesOnDrop(&shared);
+
+            // Send NO further wakes: the pacer must recheck the gated head on
+            // its own, cancel the expired 256 KiB write, and release the 4 KiB
+            // live write well before the 16-second deficit would have refilled.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let queues = shared.queues.lock();
+                if queues.writes.iter().any(|c| c.job == live_job) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pacer stalled live 4 KiB write behind expired 256 KiB gated head"
+                );
+                drop(queues);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(*seen_gated.lock(), vec![Err(IoError::Cancelled)]);
+            drop(_cleanup);
+            pacer.join().unwrap();
+        });
     }
 }
