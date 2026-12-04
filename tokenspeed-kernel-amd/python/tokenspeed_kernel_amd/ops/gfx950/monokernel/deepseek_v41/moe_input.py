@@ -175,7 +175,6 @@ def xq_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     q = gl.arange(0, 4, lanes)
     mb.poll_flags("yflag", task * 4 + q)
-    # Every group's row's norm scale (a row's groups poll the same pair).
     rs = mb.poll("rs", mb.row_offset(gr)).to(gl.float32, bitcast=True)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)

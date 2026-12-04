@@ -241,7 +241,6 @@ def seam_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
                 other=0.0,
             ),
         )
-    # Wait for every rank's partial of these columns.
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     src = gl.arange(0, W, fl)
     mb.poll_flags("aflag", src * T + task)

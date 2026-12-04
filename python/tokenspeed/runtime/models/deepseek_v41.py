@@ -2560,8 +2560,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.register_parameter(f"hc_{name}_{suffix}", param)
         self.register_buffer("hc_attn_packed_weight", None, persistent=False)
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
-        # The model's decode monokernel seam when it launches this layer's FFN
-        # half (deepseek_v41_monokernel.py; set after loading).
+        # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
 
     def prepare_decode_mhc_weights(self) -> None:
@@ -2644,11 +2643,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                     defer_reduce=False,
                 )
             return residual[:0], pre_mix[:0], None, captured
-        if (
-            self.monokernel is not None
-            and rows.keep_rows is None
-            and decoder_view is None
-            and self.monokernel.serves(ctx, hidden_states.shape[0], image_mask)
+        if self.monokernel is not None and self.monokernel.serves(
+            ctx, hidden_states.shape[0], image_mask
         ):
             return self._forward_monokernel(
                 hidden_states,
@@ -2656,8 +2652,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 positions,
                 ctx,
                 rows,
-                pending_post=pending_post,
-                capture_input=capture_input,
+                pending_post,
+                capture_input,
             )
         decode_hc = ctx.forward_mode.is_decode()
         can_overlap = (
@@ -2769,12 +2765,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         positions,
         ctx,
         rows: V41RowPlan,
-        *,
         pending_post: V41HCPost | None,
         capture_input: bool,
     ):
-        """A decode step whose FFN half runs as one monokernel launch: the
-        attention sublayer's regular code hands the launch its TP partial."""
+        """The attention sublayer, then the FFN half as one monokernel launch
+        from the attention's unreduced output."""
         residual, partial, (attn_pre, post, comb), _, captured = (
             self._attention_sublayer(
                 hidden_states,
@@ -3239,7 +3234,7 @@ class DeepseekV41Model(nn.Module):
         self.decoder_uses_engram = any(
             layer_id > self.ced_decoder_start for layer_id in config.engram_layer_ids
         )
-        # The decode monokernel seam (--decode-monokernel), built after loading.
+        # Set when --decode-monokernel launches the layers' FFN halves.
         self.monokernel: DeepseekV41Monokernel | None = None
 
     def initialize_engram(self, tokenizer) -> None:
@@ -3939,6 +3934,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         self.vision = None
         self.vision_embedder = None
         self.image_encoder = None
+        self.monokernel: DeepseekV41Monokernel | None = None
         if is_multimodal_active:
             dtype = (
                 self.get_input_embeddings().weight.dtype
@@ -4494,13 +4490,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             torch.distributed.barrier()
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
-        """Allocate the decode monokernel's mailbox on the Iris heap and
-        compile its launches (eager, before cache planning and capture)."""
-        monokernel = self.model.monokernel
-        if monokernel is not None and monokernel.state is None:
-            monokernel.reserve()
-            monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
-        return monokernel is not None
+        if self.monokernel is None:
+            return False
+        self.monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
+        return True
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
@@ -4509,15 +4502,13 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         self.post_load_weights()
         for module in self.modules():
             if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
-                # Pack every layer's FFN launch from the final weights.
-                if module.monokernel is None:
-                    draft_tokens = global_server_args_dict[
-                        "speculative_num_draft_tokens"
-                    ]
-                    module.monokernel = DeepseekV41Monokernel(
-                        module, self.mapping, draft_tokens or 1
+                if self.monokernel is None:
+                    self.monokernel = DeepseekV41Monokernel(
+                        module,
+                        self.mapping,
+                        global_server_args_dict["speculative_num_draft_tokens"] or 1,
                     )
-                module.monokernel.pack()
+                self.monokernel.pack()
         warmed = set()
         for module in self.modules():
             if (

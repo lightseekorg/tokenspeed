@@ -287,7 +287,6 @@ def up_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.cons
                 False,
             ),
         )
-    # The MoE input of every row.
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     q = gl.arange(0, triton.next_power_of_2(H // moe_input.COLUMNS), lanes)
     mb.poll_flags("xflag", gl.minimum(q, H // moe_input.COLUMNS - 1))
@@ -391,7 +390,6 @@ def down_stage(
     n_cols_s = cb * DOWN_N + bsn
     K_PACKED: gl.constexpr = INTER // 2
     NKT: gl.constexpr = (K_PACKED + KP - 1) // KP
-    # Every route's expert and weight, then every route's weight tiles.
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     i = gl.arange(0, 2 * 8, lanes)
     got = mr.poll("rt", gl.minimum(i, 2 * TOP_K - 1))
@@ -432,7 +430,6 @@ def down_stage(
                 False,
             ),
         )
-    # The row's intermediates (every route's) and the shared expert's output.
     NF: gl.constexpr = TOP_K * (2 * INTER // up_n(schedule.rows(mb.plan)))
     f = gl.arange(0, triton.next_power_of_2(NF), lanes)
     mr.poll_flags("hflag", gl.minimum(f, NF - 1))

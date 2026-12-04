@@ -88,7 +88,6 @@ BASES = {
     "nrm": 0,
     "xq": 200,
     "router": 0,
-    # The shared expert's projection (180 tasks) on CTAs 211 .. 134.
     "shu": 211,
     # On CTAs that run no shu task before it: the routes are on the
     # experts' critical path.
@@ -208,15 +207,9 @@ def gluon_deepseek_v41_ffn_gfx950(
             router.router_stage(mb, task, rops, H, "router")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shu"):
-        # 5 x (2 inter / 32) tasks: one round at TP4, two at TP2.
-        if schedule.stage_tasks(PLAN, "shu") <= G:
-            task, active = schedule.stage_task(PLAN, "shu")
-            if active:
-                shared.shu_stage(mb, task, sops, H, INTER, "shu")
-        else:
-            task, rounds = schedule.stage_rounds(PLAN, "shu")
-            for i in range(rounds):
-                shared.shu_stage(mb, task + i * G, sops, H, INTER, "shu")
+        task, rounds = schedule.stage_rounds(PLAN, "shu")
+        for i in range(rounds):
+            shared.shu_stage(mb, task + i * G, sops, H, INTER, "shu")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "topk"):
         task, active = schedule.stage_task(PLAN, "topk")
@@ -257,7 +250,6 @@ def gluon_deepseek_v41_ffn_gfx950(
 
 def launch_gluon_deepseek_v41_ffn_gfx950(
     plan: Plan,
-    *,
     scratch: torch.Tensor,
     step: torch.Tensor,
     layer: int,
@@ -289,8 +281,6 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         expert_ops: ``experts.ExpertOps``'s fields in order.
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
     """
-    if scratch.dtype != torch.int64 or scratch.numel() < plan.scratch_pairs:
-        raise ValueError("the mailbox scratch is too small or not int64")
     gluon_deepseek_v41_ffn_gfx950[(plan.grid,)](
         scratch,
         step,

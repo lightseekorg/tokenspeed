@@ -15,7 +15,7 @@ Iris symmetric heap (`bases`).
 
 | Op | Packs or runs |
 |---|---|
-| `prepare_deepseek_v41_ffn(max_rows=, tensors=, world=)`, `deepseek_v41_ffn_decode(layer, *, attn_part, residual, ...)` | A decoder layer's FFN half for the token rows of a decode step: the attention all-reduce, the attention sublayer's mHC post, the FFN sublayer's mixes and norm, the router, the shared and routed experts and the MoE all-reduce. |
+| `prepare_deepseek_v41_ffn(max_rows, tensors, world)`, `deepseek_v41_ffn_decode(layer, attn_part, residual, ...)` | A decoder layer's FFN half for the token rows of a decode step: the attention all-reduce, the attention sublayer's mHC post, the FFN sublayer's mixes and norm, the router, the shared and routed experts and the MoE all-reduce. |
 | `deepseek_v41_ffn_compile(layer, rows, device, rank)` | Compiles a row count's launch without running it, so every rank holds its binaries before the first launch that waits on the others. |
 
 The caller owns the mailbox scratch (at least each packed layer's

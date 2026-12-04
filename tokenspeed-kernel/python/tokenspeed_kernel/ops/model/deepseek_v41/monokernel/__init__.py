@@ -25,8 +25,7 @@ tensor-parallel rank: the attention output's all-reduce, the attention
 sublayer's mHC post, the FFN sublayer's mixes and norm, the router, the
 shared and routed experts and the MoE output's all-reduce. The runtime packs
 a layer once after loading (:func:`prepare_deepseek_v41_ffn`) and runs it each
-decode step (:func:`deepseek_v41_ffn_decode`). The prepare function returns
-None when no kernel of this platform serves the layer.
+decode step (:func:`deepseek_v41_ffn_decode`).
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
@@ -66,21 +65,16 @@ class FusedFfnLayer:
     max_rows: int
 
 
-def _select(mode: str, max_rows: int, override: str | None):
+def _select(mode: str, max_rows: int):
     signature = format_signature(h=dense_tensor_format(torch.bfloat16))
-    return select_kernel(
-        "monokernel", mode, signature, traits={"rows": max_rows}, override=override
-    )
+    return select_kernel("monokernel", mode, signature, traits={"rows": max_rows})
 
 
 def prepare_deepseek_v41_ffn(
-    *,
-    max_rows: int,
-    tensors: dict[str, Any],
-    world: int,
-    override: str | None = None,
-) -> FusedFfnLayer | None:
+    max_rows: int, tensors: dict[str, Any], world: int
+) -> FusedFfnLayer:
     """Pack a DeepSeek V4.1 decoder layer's FFN half for its monokernel.
+    Raises when no kernel serves this platform or the layer.
 
     Args:
         max_rows: The most token rows a decode step will launch it with.
@@ -97,30 +91,15 @@ def prepare_deepseek_v41_ffn(
               scales ``[H, I / 32]`` (this rank's ``I``);
             * ``experts``: the routed experts' MoE layer (its gfx950 Gluon
               MXFP4 weights, read in place);
-            * ``constants``: ``rms_eps``, ``hc_eps``, ``sinkhorn_iters``,
-              ``routed_scale``, ``swiglu`` (``(alpha, limit, beta)``) and
-              ``top_k``, checked against the kernel's.
+            * ``constants``: the model constants the kernel bakes in, checked
+              against them.
         world: Ranks of the tensor-parallel group.
-        override: Optional registered kernel name to force.
-
-    Returns:
-        The packed layer, or None when no monokernel serves it here.
     """
-    try:
-        prepare = _select("deepseek_v41_ffn_prepare", max_rows, override)
-        decode = _select("deepseek_v41_ffn_decode", max_rows, override)
-        compile_ = _select("deepseek_v41_ffn_compile", max_rows, override)
-    except NoKernelFoundError:
-        if override is not None:
-            raise
-        return None
-    packed = prepare(tensors=tensors, max_rows=max_rows, world=world)
-    if packed is None:
-        return None
-    weights, scratch_pairs = packed
+    prepare = _select("deepseek_v41_ffn_prepare", max_rows)
+    weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)
     return FusedFfnLayer(
-        decode=decode,
-        compile=compile_,
+        decode=_select("deepseek_v41_ffn_decode", max_rows),
+        compile=_select("deepseek_v41_ffn_compile", max_rows),
         weights=weights,
         scratch_pairs=scratch_pairs,
         max_rows=max_rows,
@@ -129,7 +108,6 @@ def prepare_deepseek_v41_ffn(
 
 def deepseek_v41_ffn_decode(
     layer: FusedFfnLayer,
-    *,
     attn_part: torch.Tensor,
     residual: torch.Tensor,
     post: torch.Tensor,

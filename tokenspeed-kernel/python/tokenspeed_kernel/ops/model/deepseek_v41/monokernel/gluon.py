@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +32,7 @@ from tokenspeed_kernel.signature import format_signatures
 
 try:
     from tokenspeed_kernel_amd._extern import extern_compile_options
+    from tokenspeed_kernel_amd._triton import compile_ahead
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
         _extract_gluon_raw_s,
         _extract_gluon_raw_w,
@@ -61,8 +61,10 @@ if _dsv41_layer is not None:
         "hc_eps": _dsv41_layer.HC_EPS,
         "sinkhorn_iters": 20,
         "routed_scale": _dsv41_dims.ROUTED_SCALE,
-        "swiglu": (1.0, _dsv41_dims.SWIGLU_LIMIT, 0.0),
+        # Plain SwiGLU: the MoE layer leaves alpha and beta unset.
+        "swiglu": (None, _dsv41_dims.SWIGLU_LIMIT, None),
         "top_k": _dsv41_dims.TOP_K,
+        "hash_routing": False,
     }
 
     @dataclass(frozen=True)
@@ -72,41 +74,29 @@ if _dsv41_layer is not None:
         norm_ops: tuple
         router_ops: tuple
         shared_ops: tuple
-        experts: tuple  # raw (w13, s13, w2, s2)
+        experts: tuple  # raw gdot128 (w13, s13, w2, s2)
 
-    def _check(cond: bool, what: str, errors: list[str]) -> None:
+    def _require(cond: bool, what: str) -> None:
         if not cond:
-            errors.append(what)
+            raise ValueError(f"DeepSeek V4.1 FFN monokernel: {what}")
 
-    def _same(a: Any, b: Any) -> bool:
-        if isinstance(a, tuple):
-            return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
-        return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=0.0)
-
-    def _pack(tensors: dict[str, Any], world: int) -> _Weights | None:
-        """The layer's operands, or None (with the reasons raised) for
-        weights other than the kernel reads."""
+    def _pack(tensors: dict[str, Any], world: int) -> _Weights:
         t = tensors
-        errors: list[str] = []
         for name, value in _CONSTANTS.items():
-            _check(_same(t["constants"][name], value), f"{name} != {value}", errors)
+            _require(t["constants"][name] == value, f"{name} is not {value}")
         fn, scale, base = t["hc_fn"], t["hc_scale"], t["hc_base"]
-        H = t["norm"].shape[0]
+        norm, gate, bias = t["norm"], t["gate"], t["bias"]
         w13, s13, w2, s2 = t["shared"]
+        H = norm.shape[0]
         inter = w13.shape[0] // 2
-        try:
-            dims = _dsv41_dims.Dims(hidden=H, inter=inter, world=world)
-        except ValueError as exc:
-            raise ValueError(str(exc)) from None
-        _check(fn.dtype == torch.float32 and fn.shape == (24, 4 * H), "hc_fn", errors)
-        _check(scale.dtype == torch.float32 and scale.shape == (3,), "hc_scale", errors)
-        _check(base.dtype == torch.float32 and base.shape == (24,), "hc_base", errors)
-        _check(t["norm"].dtype == torch.bfloat16, "norm dtype", errors)
-        gate, bias = t["gate"], t["bias"]
         E = _dsv41_dims.EXPERTS
-        _check(gate.dtype == torch.bfloat16 and gate.shape == (E, H), "router", errors)
-        _check(bias.dtype == torch.float32 and bias.shape == (E,), "bias", errors)
-        _check(
+        _require(fn.dtype == torch.float32 and fn.shape == (24, 4 * H), "hc_fn")
+        _require(scale.dtype == torch.float32 and scale.shape == (3,), "hc_scale")
+        _require(base.dtype == torch.float32 and base.shape == (24,), "hc_base")
+        _require(norm.dtype == torch.bfloat16, "norm")
+        _require(gate.dtype == torch.bfloat16 and gate.shape == (E, H), "router")
+        _require(bias.dtype == torch.float32 and bias.shape == (E,), "router bias")
+        _require(
             w13.dtype == torch.float8_e4m3fn
             and w13.shape == (2 * inter, H)
             and s13.dtype == torch.uint8
@@ -116,39 +106,34 @@ if _dsv41_layer is not None:
             and s2.dtype == torch.uint8
             and s2.shape == (H, inter // 32),
             "shared expert layout",
-            errors,
         )
         ex = t["experts"]
         rw13 = _extract_gluon_raw_w(ex.w13_weight_triton_tensor)
         rs13 = _extract_gluon_raw_s(ex.w13_precision_config.b_mx_scale)
         rw2 = _extract_gluon_raw_w(ex.w2_weight_triton_tensor)
         rs2 = _extract_gluon_raw_s(ex.w2_precision_config.b_mx_scale)
-        shuffled = all(
-            bool(getattr(w, "is_shuffled_for_gluon_dot", False))
-            and int(getattr(w, "gluon_dot_block_k_pk", 0)) == 128
-            and int(getattr(w, "gluon_dot_block_n", 0)) == 128
-            for w in (rw13, rw2)
-        )
-        _check(shuffled, "routed experts not in the gdot128 layout", errors)
-        _check(
-            rw13.dtype == torch.uint8
-            and rw13.shape[0] == E
+        for w in (rw13, rw2):
+            _require(
+                w.is_shuffled_for_gluon_dot
+                and w.gluon_dot_block_k_pk == 128
+                and w.gluon_dot_block_n == 128,
+                "routed experts not in the gdot128 layout",
+            )
+        _require(
+            rw13.shape[0] == E
             and rw13.shape[2] == 2 * inter
             and rw2.shape[0] == E
             and rw2.shape[2] == H
             and rs13.stride(-2) == 1
             and rs2.stride(-2) == 1,
             "routed expert shapes",
-            errors,
         )
-        for tensor in (fn, scale, base, t["norm"], gate, bias, w13, s13, w2, s2):
-            _check(tensor.is_contiguous(), "a tensor is not contiguous", errors)
-        if errors:
-            raise ValueError("; ".join(sorted(set(errors))))
+        for tensor in (fn, scale, base, norm, gate, bias, w13, s13, w2, s2):
+            _require(tensor.is_contiguous(), "a weight is not contiguous")
         return _Weights(
-            dims=dims,
+            dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
-            norm_ops=(t["norm"],),
+            norm_ops=(norm,),
             router_ops=(gate, bias),
             shared_ops=(w13, s13, w2, s2),
             experts=(rw13, rs13, rw2, rs2),
@@ -172,6 +157,20 @@ if _dsv41_layer is not None:
             rs2.stride(-1),
         )
 
+    def _seam_ops(w: _Weights, attn_part, residual, post, comb, pre, outs) -> tuple:
+        fn, scale, base = w.hc
+        return (
+            attn_part.view(torch.int32),
+            residual,
+            post,
+            comb,
+            pre,
+            fn,
+            scale,
+            base,
+            *outs,
+        )
+
     @register_kernel(
         "monokernel",
         "deepseek_v41_ffn_prepare",
@@ -183,11 +182,10 @@ if _dsv41_layer is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_ffn_prepare_gfx950(
-        *, tensors: dict[str, Any], max_rows: int, world: int
+        tensors: dict[str, Any], max_rows: int, world: int
     ) -> tuple[_Weights, int]:
         weights = _pack(tensors, world)
-        # Every row count's plan lays the regions alike; the widest needs
-        # the most rows of them.
+        # Every row count lays the mailbox out alike; the widest needs the most.
         plan = _dsv41_layer.ffn_plan(weights.dims, max_rows, 1)
         return weights, plan.scratch_pairs
 
@@ -202,7 +200,6 @@ if _dsv41_layer is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_ffn_gfx950(
-        *,
         weights: _Weights,
         attn_part: torch.Tensor,
         residual: torch.Tensor,
@@ -221,22 +218,7 @@ if _dsv41_layer is not None:
         bases: torch.Tensor,
         rank: int,
     ) -> None:
-        rows = attn_part.shape[0]
-        H = weights.dims.hidden
-        if (
-            attn_part.shape != (rows, H)
-            or attn_part.dtype != torch.bfloat16
-            or residual.shape != (rows, 4, H)
-            or residual_out.shape != (rows, 4, H)
-            or out.shape != (rows, H)
-            or not all(
-                t.is_contiguous()
-                for t in (attn_part, residual, post, comb, pre, residual_out, out)
-            )
-        ):
-            raise ValueError("deepseek_v41_ffn_decode: operands of the wrong shape")
-        plan = _dsv41_layer.ffn_plan(weights.dims, rows, 1)
-        fn, scale, base = weights.hc
+        plan = _dsv41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1)
         _dsv41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
             plan,
             scratch=scratch,
@@ -245,19 +227,14 @@ if _dsv41_layer is not None:
             bases=bases,
             parity=parity,
             rank=rank,
-            seam_ops=(
-                attn_part.view(torch.int32),
+            seam_ops=_seam_ops(
+                weights,
+                attn_part,
                 residual,
                 post,
                 comb,
                 pre,
-                fn,
-                scale,
-                base,
-                residual_out,
-                pre_out,
-                post_out,
-                comb_out,
+                (residual_out, pre_out, post_out, comb_out),
             ),
             norm_ops=weights.norm_ops,
             router_ops=weights.router_ops,
@@ -277,37 +254,22 @@ if _dsv41_layer is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_ffn_compile_gfx950(
-        *, weights: _Weights, rows: int, device: torch.device, rank: int
+        weights: _Weights, rows: int, device: torch.device, rank: int
     ) -> None:
         H = weights.dims.hidden
-        f32 = dict(dtype=torch.float32, device=device)
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
         res = torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device)
-        mix = torch.empty(rows, 4, **f32)
-        comb = torch.empty(rows, 4, 4, **f32)
+        mix = torch.empty(rows, 4, dtype=torch.float32, device=device)
+        comb = torch.empty(rows, 4, 4, dtype=torch.float32, device=device)
         plan = _dsv41_layer.ffn_plan(weights.dims, rows, 1)
-        fn, scale, base = weights.hc
-        scratch = torch.empty(16, dtype=torch.int64, device=device)
-        compiled = _dsv41_layer.gluon_deepseek_v41_ffn_gfx950.warmup(
-            scratch,
+        compile_ahead(
+            _dsv41_layer.gluon_deepseek_v41_ffn_gfx950,
+            torch.empty(16, dtype=torch.int64, device=device),
             torch.zeros(1, dtype=torch.int32, device=device),
             0,
             torch.zeros(weights.dims.world, dtype=torch.int64, device=device),
             0,
-            (
-                part.view(torch.int32),
-                res,
-                mix,
-                comb,
-                mix,
-                fn,
-                scale,
-                base,
-                res,
-                mix,
-                mix,
-                comb,
-            ),
+            _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb)),
             weights.norm_ops,
             weights.router_ops,
             weights.shared_ops,
@@ -318,8 +280,5 @@ if _dsv41_layer is not None:
             _dsv41_layer.RMS_EPS,
             _dsv41_layer.HC_EPS,
             num_warps=_dsv41_layer.NUM_WARPS,
-            grid=(plan.grid,),
             **extern_compile_options(),
         )
-        if compiled is not None:
-            compiled._init_handles()
