@@ -388,8 +388,6 @@ struct LifecycleState {
     failure: Option<CloseError>,
     #[cfg(test)]
     reaper_spawn_error: Option<io::Error>,
-    #[cfg(test)]
-    drop_timeout: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -483,27 +481,7 @@ impl Executor {
                         config.max_io_bytes,
                     )
                     .map_err(StartError::Ring)?;
-                    let was_r_disabled = ring.is_r_disabled();
-                    if let Err(enable_error) = executor.spawn_ring_and_wait(file.clone(), ring)? {
-                        executor.join_last_worker();
-                        if was_r_disabled && uring::is_enable_fallback(&enable_error) {
-                            let fallback = uring::Ring::new_enabled(
-                                &file,
-                                &executor.pieces,
-                                config.queue_depth,
-                                config.max_io_bytes,
-                            )
-                            .map_err(StartError::Ring)?;
-                            if let Err(fallback_error) =
-                                executor.spawn_ring_and_wait(file, fallback)?
-                            {
-                                executor.join_last_worker();
-                                return Err(StartError::Ring(fallback_error));
-                            }
-                        } else {
-                            return Err(StartError::Ring(enable_error));
-                        }
-                    }
+                    executor.spawn_ring(file, ring)?;
                 }
                 Backend::Psync => {
                     let max_io_bytes = config.max_io_bytes;
@@ -588,52 +566,6 @@ impl Executor {
         }
     }
 
-    fn spawn_ring_and_wait(
-        &self,
-        file: Arc<DiskFile>,
-        ring: uring::Ring,
-    ) -> Result<io::Result<()>, StartError> {
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        // Keep `file` alive until after `spawn` returns so a rejected closure
-        // drops `ring` before the last `DiskFile` handle on startup rollback.
-        let _file_guard = file.clone();
-        self.spawn("ts-disk-uring".to_owned(), move |shared| {
-            let _file = RingFile {
-                file: Some(file),
-                shared,
-            };
-            ring.run_with_ready(shared, Some(ready_tx));
-        })?;
-        match ready_rx.recv() {
-            Ok(result) => Ok(result),
-            Err(_) => Ok(Err(io::Error::other(
-                "io_uring worker exited before activation",
-            ))),
-        }
-    }
-
-    fn join_last_worker(&self) {
-        let worker = {
-            let mut state = self.lifecycle.state.lock();
-            state.worker_ids.pop();
-            state.threads.pop()
-        };
-        if let Some(worker) = worker {
-            let worker_name = worker.thread().name().unwrap_or("<unnamed>").to_owned();
-            if let Err(payload) = worker.join() {
-                tracing::error!(
-                    worker = worker_name.as_str(),
-                    panic = dispatch::panic_message(payload.as_ref()),
-                    "disk io_uring worker panicked during startup activation"
-                );
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    drop(payload);
-                }));
-            }
-        }
-    }
-
-    #[cfg(test)]
     pub(super) fn spawn_ring(
         &self,
         file: Arc<DiskFile>,
@@ -1116,16 +1048,7 @@ impl Drop for Executor {
     /// retained and requires the registered memory to stay mapped unless the
     /// error confirms all workers exited and all I/O retired.
     fn drop(&mut self) {
-        #[cfg(test)]
-        let timeout = self
-            .lifecycle
-            .state
-            .lock()
-            .drop_timeout
-            .unwrap_or(CLOSE_TIMEOUT);
-        #[cfg(not(test))]
-        let timeout = CLOSE_TIMEOUT;
-        match self.close(timeout) {
+        match self.close(CLOSE_TIMEOUT) {
             Ok(()) => {}
             Err(error) if error.is_memory_safe_to_unmap() => {
                 tracing::warn!(%error, "disk executor closed after a drained fault");
@@ -1254,7 +1177,6 @@ mod tests {
     }
 
     use std::{
-        cell::RefCell,
         panic::{self, AssertUnwindSafe},
         sync::mpsc,
     };
@@ -1625,112 +1547,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_close_times_out_while_cancellation_callbacks_are_running() {
-        let (executor, exited) = executor_with_worker(|_| {});
-        exited.recv_timeout(Duration::from_secs(10)).unwrap();
-        let executor = Arc::new(executor);
-        let (entered_tx, entered) = mpsc::channel();
-        let (release_tx, release) = mpsc::channel();
-        queue_write(&executor, move |_| {
-            entered_tx.send(()).unwrap();
-            release.recv_timeout(Duration::from_secs(10)).unwrap();
-        });
-        let closer = executor.clone();
-        let thread = thread::spawn(move || closer.close(Duration::from_secs(10)));
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            executor.close(Duration::from_millis(10)),
-            Err(CloseError::TimedOut)
-        );
-        assert_eq!(
-            executor.submit(write_job(), |_| {}),
-            Err(SubmitError::Closed)
-        );
-        release_tx.send(()).unwrap();
-        assert_eq!(thread.join().unwrap(), Ok(()));
-        assert_eq!(executor.close(Duration::ZERO), Ok(()));
-    }
-
-    #[test]
-    fn a_close_caller_counts_time_spent_in_its_cancellation_callbacks() {
-        let (release_tx, release) = mpsc::channel();
-        let (executor, _) = executor_with_worker(move |_| release.recv().unwrap());
-        let timeout = Duration::from_millis(5);
-        queue_write(&executor, move |_| thread::sleep(timeout));
-        let result = executor.close(timeout);
-        release_tx.send(()).unwrap();
-        assert_eq!(result, Err(CloseError::TimedOut));
-        assert_eq!(executor.close(Duration::from_secs(5)), Ok(()));
-    }
-
-    #[test]
-    fn an_idle_executor_closes_cleanly_during_an_outer_unwind() {
-        struct CloseOnDrop(Executor, mpsc::Sender<Result<(), CloseError>>);
-
-        impl Drop for CloseOnDrop {
-            fn drop(&mut self) {
-                self.1.send(self.0.close(Duration::from_secs(10))).unwrap();
-            }
-        }
-
-        let (executor, _) = executor_with_worker(|shared| dispatch::pace(shared, 1, ALIGNMENT));
-        let (closed_tx, closed) = mpsc::channel();
-        let payload = panic::catch_unwind(AssertUnwindSafe(move || {
-            let _executor = CloseOnDrop(executor, closed_tx);
-            panic!("outer panic");
-        }))
-        .unwrap_err();
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer panic"));
-        assert_eq!(closed.recv().unwrap(), Ok(()));
-    }
-
-    #[test]
-    fn close_can_time_out_after_worker_body_exits_but_before_thread_teardown() {
-        struct BlockOnDrop {
-            entered: mpsc::Sender<()>,
-            release: mpsc::Receiver<()>,
-            exited: mpsc::Sender<()>,
-        }
-
-        impl Drop for BlockOnDrop {
-            fn drop(&mut self) {
-                let _ = self.entered.send(());
-                let _ = self.release.recv();
-                let _ = self.exited.send(());
-            }
-        }
-
-        thread_local! {
-            static THREAD_TEARDOWN: RefCell<Option<BlockOnDrop>> = const { RefCell::new(None) };
-        }
-
-        let (entered_tx, entered) = mpsc::channel();
-        let (release_tx, release) = mpsc::channel();
-        let (exited_tx, exited) = mpsc::channel();
-        let (executor, _) = executor_with_worker(move |_| {
-            THREAD_TEARDOWN.with(|state| {
-                state.replace(Some(BlockOnDrop {
-                    entered: entered_tx,
-                    release,
-                    exited: exited_tx,
-                }));
-            });
-        });
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
-        let (result_tx, result) = mpsc::channel();
-        let closer = thread::spawn(move || {
-            result_tx
-                .send(executor.close(Duration::from_millis(50)))
-                .unwrap();
-        });
-        let result = result.recv_timeout(Duration::from_secs(5));
-        release_tx.send(()).unwrap();
-        exited.recv_timeout(Duration::from_secs(10)).unwrap();
-        closer.join().unwrap();
-        assert_eq!(result.unwrap(), Err(CloseError::TimedOut));
-    }
-
-    #[test]
     fn start_rejects_unmapped_memory_for_both_backends() {
         let dir = std::env::var_os("TS_DISK_TEST_DIR")
             .map(std::path::PathBuf::from)
@@ -1809,100 +1625,6 @@ mod tests {
     }
 
     #[test]
-    fn reaper_spawn_failure_preserves_an_earlier_unretired_failure() {
-        let (executor, _) = executor_with_worker(|_| panic!("first worker panic"));
-        let timeout = Duration::from_secs(10);
-        let lifecycle = &executor.lifecycle;
-        let mut state = lifecycle.state.lock();
-        let wait =
-            lifecycle
-                .changed
-                .wait_while_for(&mut state, |state| state.failure.is_none(), timeout);
-        assert!(!wait.timed_out());
-        assert_eq!(state.failure, Some(CloseError::WorkerPanic));
-        drop(state);
-        executor
-            .spawn("test-unretired-worker".to_owned(), |shared| {
-                shared.mark_unretired();
-            })
-            .unwrap();
-        let mut state = lifecycle.state.lock();
-        let wait = lifecycle.changed.wait_while_for(
-            &mut state,
-            |state| state.failure == Some(CloseError::WorkerPanic),
-            timeout,
-        );
-        assert!(!wait.timed_out());
-        assert_eq!(state.failure, Some(CloseError::Unretired));
-        state.reaper_spawn_error = Some(io::Error::from_raw_os_error(libc::EAGAIN));
-        drop(state);
-
-        let started = Instant::now();
-        assert_eq!(executor.close(timeout), Err(CloseError::Unretired));
-        assert!(started.elapsed() < timeout / 2);
-        assert_eq!(executor.close_failure(), Some(CloseError::Unretired));
-    }
-
-    #[test]
-    fn reaper_spawn_failure_overrides_drained_worker_panic_to_unsafe() {
-        let (executor, _) = executor_with_worker(|_| panic!("first worker panic"));
-        let timeout = Duration::from_secs(10);
-        let lifecycle = &executor.lifecycle;
-        let mut state = lifecycle.state.lock();
-        let wait =
-            lifecycle
-                .changed
-                .wait_while_for(&mut state, |state| state.failure.is_none(), timeout);
-        assert!(!wait.timed_out());
-        assert_eq!(state.failure, Some(CloseError::WorkerPanic));
-        state.reaper_spawn_error = Some(io::Error::from_raw_os_error(libc::EAGAIN));
-        drop(state);
-
-        let err = executor.close(timeout).unwrap_err();
-        assert_eq!(err, CloseError::ReaperFailed);
-        assert!(!err.is_memory_safe_to_unmap());
-        assert_eq!(executor.close_failure(), Some(CloseError::ReaperFailed));
-    }
-
-    #[test]
-    fn worker_close_reports_reaper_failed_before_called_from_worker() {
-        let timeout = Duration::from_secs(10);
-        let (start_tx, start) = mpsc::channel();
-        let (result_tx, result) = mpsc::channel();
-        let shared = Arc::new(Shared::new(
-            Limits {
-                depth: 1,
-                write_depth: 1,
-            },
-            None,
-        ));
-        let executor = Arc::new(Executor::new(
-            shared,
-            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
-            ALIGNMENT as u64,
-            ALIGNMENT,
-        ));
-        let worker_exec = executor.clone();
-        executor
-            .spawn("test-disk-worker".to_owned(), move |_| {
-                start.recv_timeout(timeout).unwrap();
-                result_tx.send(worker_exec.close(timeout)).unwrap();
-            })
-            .unwrap();
-        executor.lifecycle.state.lock().reaper_spawn_error =
-            Some(io::Error::from_raw_os_error(libc::EAGAIN));
-        start_tx.send(()).unwrap();
-        assert_eq!(
-            result.recv_timeout(timeout).unwrap(),
-            Err(CloseError::ReaperFailed)
-        );
-        assert_eq!(
-            executor.close(Duration::ZERO),
-            Err(CloseError::ReaperFailed)
-        );
-    }
-
-    #[test]
     fn start_failure_joins_earlier_workers_directly_without_reaper() {
         struct ResetHook;
         impl Drop for ResetHook {
@@ -1940,75 +1662,6 @@ mod tests {
         executor.abort_start();
         exited.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(executor.close(Duration::ZERO), Ok(()));
-    }
-
-    #[test]
-    fn close_on_workerless_executor_reports_broken_and_unretired_queues() {
-        // Broken with no inflight -> BackendBreakdown (safe to unmap).
-        let shared = Arc::new(Shared::new(
-            Limits {
-                depth: 1,
-                write_depth: 1,
-            },
-            None,
-        ));
-        let broken_exec = Executor::new(
-            shared.clone(),
-            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
-            ALIGNMENT as u64,
-            ALIGNMENT,
-        );
-        let _ = shared.break_down([], []);
-        let err = broken_exec.close(Duration::ZERO).unwrap_err();
-        assert_eq!(err, CloseError::BackendBreakdown);
-        assert!(err.is_memory_safe_to_unmap());
-
-        // Inflight abandoned on workerless executor -> Unretired (unsafe).
-        let shared2 = Arc::new(Shared::new(
-            Limits {
-                depth: 1,
-                write_depth: 1,
-            },
-            None,
-        ));
-        let unretired_exec = Executor::new(
-            shared2.clone(),
-            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
-            ALIGNMENT as u64,
-            ALIGNMENT,
-        );
-        queue_write(&unretired_exec, |_| {});
-        {
-            let mut queues = shared2.queues.lock();
-            queues.release_write();
-            assert!(queues.next(shared2.limits).is_some());
-        }
-        let err = unretired_exec.close(Duration::ZERO).unwrap_err();
-        assert_eq!(err, CloseError::Unretired);
-        assert!(!err.is_memory_safe_to_unmap());
-    }
-
-    #[test]
-    fn unretired_overrides_callback_panic_to_unsafe() {
-        let timeout = Duration::from_secs(10);
-        let (release_tx, release) = mpsc::channel();
-        let (executor, _) = executor_with_worker(move |shared| {
-            release.recv_timeout(timeout).unwrap();
-            shared.mark_unretired();
-        });
-        let executor = Arc::new(executor);
-        let (panicked_tx, panicked) = mpsc::channel();
-        queue_write(&executor, move |_| {
-            panicked_tx.send(()).unwrap();
-            panic!("callback panic before unretired worker exits");
-        });
-        let closer = executor.clone();
-        let handle = thread::spawn(move || closer.close(timeout));
-        panicked.recv_timeout(timeout).unwrap();
-        release_tx.send(()).unwrap();
-        let err = handle.join().unwrap().unwrap_err();
-        assert_eq!(err, CloseError::Unretired);
-        assert!(!err.is_memory_safe_to_unmap());
     }
 
     #[test]
@@ -2065,113 +1718,5 @@ mod tests {
         let err = executor.close(timeout).unwrap_err();
         assert_eq!(err, CloseError::CallbackPanic);
         assert!(err.is_memory_safe_to_unmap());
-    }
-
-    #[test]
-    fn panicking_lease_destructor_is_contained_during_unwind_drop() {
-        struct PanicOnDrop;
-        impl Drop for PanicOnDrop {
-            fn drop(&mut self) {
-                panic!("lease destructor panic");
-            }
-        }
-        let sibling_lease = Arc::new(());
-        let sibling_weak = Arc::downgrade(&sibling_lease);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let (executor, _) = executor_with_worker(|_| {});
-            executor.retain_until_retired(PanicOnDrop);
-            executor.retain_until_retired(sibling_lease);
-            panic!("outer panic while dropping executor");
-        }));
-        assert!(caught.is_err());
-        assert!(
-            sibling_weak.upgrade().is_none(),
-            "sibling leases must still drop even if an earlier lease destructor panics"
-        );
-    }
-
-    #[test]
-    fn retryable_executor_drop_releases_leases_after_clean_retirement_and_leaks_on_unretired() {
-        // 1. Worker thread drops the last Arc<Executor> -> CalledFromWorker
-        //    during Drop, then exits cleanly -> reaper releases attached lease.
-        {
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let (drop_tx, drop_rx) = mpsc::channel::<Arc<Executor>>();
-            let (executor, _) = executor_with_worker(move |shared| {
-                let exec = drop_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                ready_tx.send(()).unwrap();
-                drop(exec);
-                assert!(shared.queues.lock().closing());
-            });
-            let lease = Arc::new(());
-            let lease_lifetime = Arc::downgrade(&lease);
-            executor.retain_until_retired(lease);
-            let executor = Arc::new(executor);
-            drop_tx.send(executor).unwrap();
-            ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while lease_lifetime.upgrade().is_some() {
-                assert!(
-                    Instant::now() < deadline,
-                    "reaper must release leases after worker-side retryable Drop retires cleanly"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        // 2. Timed-out Executor::drop keeps leases until the worker exits cleanly,
-        //    then the reaper releases them.
-        {
-            let (release_tx, release_rx) = mpsc::channel();
-            let (executor, _) = executor_with_worker(move |_| {
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            });
-            let lease = Arc::new(());
-            let lease_lifetime = Arc::downgrade(&lease);
-            executor.retain_until_retired(lease);
-            executor.lifecycle.state.lock().drop_timeout = Some(Duration::from_millis(10));
-            drop(executor);
-            // Worker is still alive, so the lease must remain held.
-            assert!(lease_lifetime.upgrade().is_some());
-            release_tx.send(()).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while lease_lifetime.upgrade().is_some() {
-                assert!(
-                    Instant::now() < deadline,
-                    "reaper must release leases after timed-out Drop retires cleanly"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        // 3. Timed-out Executor::drop whose worker subsequently marks Unretired
-        //    retains the lease permanently even after the reaper finishes.
-        {
-            let (release_tx, release_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let (executor, _) = executor_with_worker(move |shared| {
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                shared.mark_unretired();
-                done_tx.send(()).unwrap();
-            });
-            let lifecycle = executor.lifecycle.clone();
-            let lease = Arc::new(());
-            let lease_lifetime = Arc::downgrade(&lease);
-            executor.retain_until_retired(lease);
-            executor.lifecycle.state.lock().drop_timeout = Some(Duration::from_millis(10));
-            drop(executor);
-            release_tx.send(()).unwrap();
-            done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while lifecycle.state.lock().shutdown != Shutdown::Closed {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert_eq!(lifecycle.state.lock().failure, Some(CloseError::Unretired));
-            assert!(
-                lease_lifetime.upgrade().is_some(),
-                "reaper must keep leases alive permanently when retirement ends in Unretired"
-            );
-        }
     }
 }

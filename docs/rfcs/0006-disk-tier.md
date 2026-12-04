@@ -121,10 +121,8 @@ explicitly.
   direct pieces fixed), re-probes partially checked pieces on combined mapping
   errors, and falls back to the largest size-ordered prefix the kernel accepts
   (with remaining direct pieces using non-fixed `O_DIRECT`). Transient `EINTR`
-  on register/unregister is retried up to a bounded limit. `Executor::start`
-  waits for `R_DISABLED` ring activation and falls back to an already-enabled
-  ring on `EPERM`/`ENOSYS`/`EINVAL`. The ring uses an ordinary file descriptor
-  and a dedicated submission thread without SQPOLL.
+  on register/unregister is retried up to a bounded limit. The ring uses an
+  ordinary file descriptor and a dedicated submission thread without SQPOLL.
 - **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
   policy refuses io_uring, allocating a per-worker `memfd` bounce buffer on
   demand when needed.
@@ -160,26 +158,24 @@ which `is_memory_safe_to_unmap()` is true) and attached memory leases
 (`Executor::retain_until_retired`, such as the peer staging ring and Host pool
 reference) are released.
 
-On `io_uring`, breakdown or callback panic reclaims any unconsumed SQEs without
-submitting them, drains already-consumed in-flight data via completion-only
-waits (`to_submit = 0`), retires any armed wake `PollAdd` before
-`IORING_UNREGISTER_BUFFERS` (preventing Linux 5.10 stalls), and retries
-transient `EINTR` (treating `ENXIO` as already unregistered). Producer-side
-`eventfd` failure closes admission immediately and the worker's bounded wait
-observes the fault without stalling. If draining, wake-poll retirement, buffer
-unregistration, or reaper startup fails, the ring, bounce pool, file
-descriptor, and attached memory leases are retained for the life of the process
-and `close` returns `Unretired` or `ReaperFailed`. On retryable `Executor::drop`
-outcomes, attached leases remain held until retirement completes (or
-permanently on `Unretired`). If `Executor::start` fails after spawning earlier
-threads, it joins them directly without spawning a reaper. Active psync workers
-hold their bounce buffers until their transfers return. Callers pass buffer
-addresses as integers and keep the registered regions mapped until `close`
-returns `Ok(())` or an error with `is_memory_safe_to_unmap() == true`, or for
-the life of the process otherwise. From submission until the job's completion
-callback runs or shutdown confirms retirement, a disk read requires a writable
-buffer with exclusive access for the executor. A disk write requires readable
-memory whose contents stay unchanged and can be shared with other readers.
+On `io_uring`, teardown retires any armed wake `PollAdd` before
+`IORING_UNREGISTER_BUFFERS` (preventing Linux 5.10 stalls) and retries
+transient `EINTR` (treating `ENXIO` as already unregistered). If a ring breaks
+down or a callback panics while data SQEs remain in flight, or if wake-poll
+retirement, buffer unregistration, or reaper startup fails, the ring, bounce
+pool, file descriptor, and attached memory leases are retained for the life of
+the process and `close` returns `Unretired` or `ReaperFailed`. On retryable
+`Executor::drop` outcomes, attached leases remain held until retirement
+completes (or permanently on `Unretired`). If `Executor::start` fails after
+spawning earlier threads, it joins them directly without spawning a reaper.
+Active psync workers hold their bounce buffers until their transfers return.
+Callers pass buffer addresses as integers and keep the registered regions
+mapped until `close` returns `Ok(())` or an error with
+`is_memory_safe_to_unmap() == true`, or for the life of the process otherwise.
+From submission until the job's completion callback runs or shutdown confirms
+retirement, a disk read requires a writable buffer with exclusive access for
+the executor. A disk write requires readable memory whose contents stay
+unchanged and can be shared with other readers.
 
 ### Cleaning
 
