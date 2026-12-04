@@ -49,7 +49,7 @@ mod uring;
 
 pub use executor::{
     Backend, Direction, Executor, ExecutorConfig, Io, IoError, Job, JobId, JobReport, Pressure,
-    StartError, Stats, SubmitError,
+    RowOutcome, StartError, Stats, SubmitError, CLOSE_TIMEOUT,
 };
 pub use file::{DiskFile, FileError, ALIGNMENT};
 pub use memory::Memory;

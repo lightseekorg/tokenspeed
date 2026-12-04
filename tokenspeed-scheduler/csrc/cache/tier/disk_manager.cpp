@@ -34,8 +34,11 @@
 namespace tokenspeed {
 
 void DiskConfig::Validate() const {
-    if (max_operations <= 0 || max_blocks_per_operation <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 ||
-        max_queued_cleanings <= 0 || min_prefetch_tokens <= 0 || wait_timeout_us <= 0 || ready_timeout_us <= 0) {
+    if (max_blocks_per_operation <= 0 || max_blocks_per_operation > (1 << 20)) {
+        throw std::invalid_argument("Disk tier max_blocks_per_operation must be in [1, 1048576]");
+    }
+    if (max_operations <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 || max_queued_cleanings <= 0 ||
+        min_prefetch_tokens <= 0 || wait_timeout_us <= 0 || ready_timeout_us <= 0) {
         throw std::invalid_argument("Disk tier limits and deadlines must be positive");
     }
     if (max_write_host_blocks > max_host_blocks) {
@@ -60,7 +63,12 @@ std::uint64_t DiskTransferManager::nextId() {
 }
 
 bool DiskTransferManager::HasProgressPending() const {
-    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.completed; });
+    return std::ranges::any_of(operations_,
+                               [](const auto& entry) { return !entry.second.completed && !entry.second.quarantined; });
+}
+
+bool DiskTransferManager::HasCurrentPending() const {
+    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.quarantined; });
 }
 
 std::size_t DiskTransferManager::NumHeldHostBlocks() const {
@@ -76,7 +84,7 @@ std::size_t DiskTransferManager::numOperations(DiskOpKind kind) const {
 }
 
 bool DiskTransferManager::HasReadCredits() const {
-    return operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
+    return !disabled_ && operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
            NumHeldHostBlocks() < static_cast<std::size_t>(config_.max_host_blocks);
 }
 
@@ -97,6 +105,15 @@ std::vector<const CacheBlockRef*> DiskTransferManager::HeldHostBlockRefs() const
         for (const CacheBlockRef& block : ticket.host_blocks) {
             if (block) refs.push_back(&block);
         }
+    }
+    return refs;
+}
+
+std::vector<const CacheBlockRef*> DiskTransferManager::HeldDiskBlockRefs() const {
+    std::vector<const CacheBlockRef*> refs;
+    for (const auto& [id, ticket] : operations_) {
+        for (const auto& block : ticket.disk_blocks) refs.push_back(&block);
+        for (const auto& block : ticket.disk_dependencies) refs.push_back(&block);
     }
     return refs;
 }
@@ -124,6 +141,7 @@ DiskOperation DiskTransferManager::command(std::uint64_t id, const Ticket& ticke
 
 DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const PromptPrefix& prompt,
                                                                        std::int32_t local_tokens) {
+    if (disabled_) return {.retryable = false};
     const std::vector<CacheKey> hits = coordinator_.Disk().PrefixHits(prompt);
     if (hits.empty()) return {.retryable = false};
     // Only report `retryable = true` when Disk actually extends the resumable
@@ -169,7 +187,7 @@ StorageLease DiskTransferManager::StartRead(const PromptPrefix& prompt) {
 void DiskTransferManager::QueueCleaning(std::span<const CacheKey> keys) {
     // GDS discovers dirty entries from residency, including Disk removals;
     // ACK notifications neither schedule its writes nor consume queue capacity.
-    if (coordinator_.Store().UsesGds()) return;
+    if (disabled_ || coordinator_.Store().UsesGds()) return;
     for (const CacheKey& key : keys) {
         if (cleaning_.size() == static_cast<std::size_t>(config_.max_queued_cleanings)) {
             cleaning_.pop_front();
@@ -183,6 +201,18 @@ void DiskTransferManager::DropCleaning() {
     dropped_cleanings_ += cleaning_.size() + awaiting_reuse_.size();
     cleaning_.clear();
     awaiting_reuse_.clear();
+}
+
+void DiskTransferManager::Disable() {
+    if (disabled_) return;
+    disabled_ = true;
+    DropCleaning();
+    coordinator_.Disk().InvalidateAll();
+    // Still in the scheduler's outbox, so no executor can own these blocks.
+    for (const DiskOperation& command : commands_) {
+        Complete(cache::DiskDone{.op_id = command.op_id, .success = false});
+    }
+    commands_.clear();
 }
 
 void DiskTransferManager::requeueReused() {
@@ -210,6 +240,7 @@ void DiskTransferManager::requeueReused() {
 }
 
 void DiskTransferManager::StartCleaning() {
+    if (disabled_) return;
     CacheStore& store = coordinator_.Store();
     const auto max_ops = static_cast<std::size_t>(config_.max_operations);
     const std::size_t max_write_ops = std::max<std::size_t>(1, max_ops / 4);
@@ -441,17 +472,38 @@ void DiskTransferManager::StartCleaning() {
     operations_.emplace(id, std::move(ticket));
 }
 
+void DiskTransferManager::Quarantine(std::uint64_t op_id) {
+    const auto it = operations_.find(op_id);
+    if (!disabled_ || it == operations_.end() || it->second.completed || it->second.quarantined) {
+        throw std::invalid_argument("Disk quarantine requires a disabled tier and an issued operation");
+    }
+    // The operation will never receive a replica completion. Its buffer
+    // references stay owned by this ticket, even after the request detaches.
+    Ticket& ticket = it->second;
+    ticket.recovery_metadata = {};
+    ticket.disk_dependencies.clear();
+    ticket.metadata.clear();
+    ticket.quarantined = true;
+    has_quarantined_ = true;
+}
+
 void DiskTransferManager::Complete(const cache::DiskDone& event) {
     const auto it = operations_.find(event.op_id);
-    if (it == operations_.end() || it->second.completed) {
+    if (it == operations_.end() || it->second.completed || it->second.quarantined) {
         throw std::invalid_argument("a Disk completion names no pending operation");
     }
     Ticket& ticket = it->second;
+    if ((event.success && !event.failed_rows.empty()) ||
+        std::ranges::any_of(event.failed_rows, [&](std::size_t row) { return row >= ticket.keys.size(); })) {
+        throw std::invalid_argument("a Disk completion has invalid failed rows");
+    }
     ticket.completed = true;
     if (ticket.kind == DiskOpKind::kRead) {
         if (event.success) {
             read_blocks_ += ticket.keys.size();
-            if (!ticket.detached) {
+            // The Host boundary is atomic: every owner must move every row
+            // before publishing Full, SWA and State together with the tail.
+            if (!disabled_ && !ticket.detached) {
                 for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
                     coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
                                                        /*inherited_metadata=*/std::nullopt);
@@ -459,12 +511,14 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                 if (ticket.tail) {
                     coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
                 }
+            } else {
+                ticket.host_blocks.clear();
             }
         } else {
             ++failed_reads_;
-            spdlog::warn("[Disk] read op_id={} of {} blocks failed; dropping their Disk entries", event.op_id,
-                         ticket.keys.size());
-            for (std::size_t i = 0; i < ticket.keys.size(); ++i)
+            spdlog::warn("[Disk] read op_id={} of {} blocks failed, {} confirmed unreadable", event.op_id,
+                         ticket.keys.size(), event.failed_rows.size());
+            for (const std::size_t i : event.failed_rows)
                 coordinator_.Disk().DropUnreadableEntry(ticket.keys[i], ticket.disk_blocks[i]);
             ticket.host_blocks.clear();
         }
@@ -476,7 +530,8 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
     }
     if (event.success) {
         written_blocks_ += ticket.keys.size();
-        const bool valid = std::ranges::all_of(ticket.keys, [&](const CacheKey& key) { return mayClean(key); });
+        const bool valid =
+            !disabled_ && std::ranges::all_of(ticket.keys, [&](const CacheKey& key) { return mayClean(key); });
         if (valid) {
             for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
                 const auto& key = ticket.keys[i];

@@ -76,8 +76,9 @@ public:
     bool ContainsDiskCachedBlock(const CacheKey& key) const;
     // The Disk entry under key, held; empty without one.
     CacheBlockRef AcquireDiskCachedBlock(const CacheKey& key) const;
-    // Drops key's Disk entry (and, for a State checkpoint, its State siblings)
-    // after a read of it failed. False when it is held or gone.
+    // Revokes Disk entries while existing owners retain their block refs.
+    void InvalidateAll();
+    // Drops only the named Disk entry after a read of it failed.
     bool DropUnreadableEntry(const CacheKey& key);
     bool DropUnreadableEntry(const CacheKey& key, const CacheBlockRef& source);
     std::int32_t NumDiskCachedBlocks() const;

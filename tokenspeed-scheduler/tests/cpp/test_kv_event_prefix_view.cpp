@@ -157,6 +157,20 @@ TEST(KvEventPrefixView, AWriteBackMovesABoundaryFromOneStreamToTheOther) {
         << "a stored boundary names where it is resident";
 }
 
+TEST(KvEventPrefixView, SparseMutationsEmitOnlyFinalVisibilityChanges) {
+    KvEventPrefixView view;
+    const std::array initial{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnDevice)};
+    ASSERT_EQ(view.ApplyMutations(initial).Size(), 2u);
+    // The new leaf can be visited before the root's withdrawal reaches it
+    // through the unchanged middle page.
+    const std::array withdraw{Gone(1), Resident(3, 2, kOnHost), Resident(3, 2, kOnDisk)};
+    EXPECT_EQ(Feed(view.ApplyMutations(withdraw)),
+              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kD, 2}, {false, kD, 1}}));
+    const std::array restore{Resident(1, std::nullopt, kOnDevice)};
+    EXPECT_EQ(Feed(view.ApplyMutations(restore)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                      {true, kD, 1}, {true, kD, 2}, {true, kK, 3}}));
+}
+
 TEST(KvEventPrefixView, TheMediumSurvivesTheBatchColumns) {
     const std::vector<KvCacheEvent> events{
         KvBlockStoredEvent{

@@ -29,14 +29,14 @@ use std::{
 };
 
 use crate::{
-    dispatch::{Chunk, Shared},
+    dispatch::{self, Chunk, Shared},
     executor::{Direction, IoError},
-    file::{DiskFile, ALIGNMENT},
+    file::{short_io, DiskFile, ALIGNMENT},
     memory::Memory,
 };
 
-/// Upper bound on transient `EINTR`/`EAGAIN` retries per chunk so a broken
-/// device cannot livelock `Executor::close`.
+/// Upper bound on transient retries per chunk so a broken device cannot
+/// livelock `Executor::close`.
 const MAX_TRANSIENT_RETRIES: u8 = 16;
 
 static LOGGED_BOUNCE_FALLBACK: AtomicBool = AtomicBool::new(false);
@@ -60,6 +60,18 @@ enum PieceIoState {
 pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
     let mut bounce: Option<Memory> = None;
     let mut piece_states: Vec<PieceIoState> = Vec::new();
+    run_with_transfer(shared, |chunk| {
+        transfer(
+            file.raw_fd(),
+            chunk,
+            &mut bounce,
+            &mut piece_states,
+            max_io_bytes,
+        )
+    });
+}
+
+fn run_with_transfer(shared: &Shared, mut transfer: impl FnMut(Chunk) -> Result<(), IoError>) {
     loop {
         let chunk = {
             let mut queues = shared.queues.lock();
@@ -67,23 +79,51 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
                 if let Some(chunk) = queues.next(shared.limits) {
                     break chunk;
                 }
-                if queues.closing() && queues.drained() {
+                if queues.broken() || (queues.closing() && queues.drained()) {
                     return;
                 }
                 shared.work.wait(&mut queues);
             }
         };
-        let result = transfer(
-            file.raw_fd(),
-            chunk,
-            &mut bounce,
-            &mut piece_states,
-            max_io_bytes,
-        );
-        let finished = shared.queues.lock().finish(chunk, result);
-        shared.work.notify_all();
-        if let Some((done, report)) = finished {
-            done(report);
+        let inflight = InFlight {
+            shared,
+            chunk: Some(chunk),
+        };
+        inflight.finish(transfer(chunk));
+    }
+}
+
+struct InFlight<'a> {
+    shared: &'a Shared,
+    chunk: Option<Chunk>,
+}
+
+impl InFlight<'_> {
+    fn finish(mut self, result: Result<(), IoError>) {
+        let mut finished = Vec::new();
+        let chunk = self.chunk.take().expect("the worker owns this chunk");
+        self.shared
+            .queues
+            .lock()
+            .finish(chunk, result, &mut finished);
+        self.shared.work.notify_all();
+        dispatch::report(finished);
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(chunk) = self.chunk.take() {
+            // Rust can unwind only between blocking pread/pwrite calls. Any
+            // syscall on this thread has returned before this guard runs.
+            let finished = {
+                let mut queues = self.shared.queues.lock();
+                let mut finished = queues.break_down();
+                queues.finish(chunk, Err(IoError::Cancelled), &mut finished);
+                finished
+            };
+            self.shared.work.notify_all();
+            dispatch::report(finished);
         }
     }
 }
@@ -142,7 +182,7 @@ fn ensure_bounce(bounce: &mut Option<Memory>, min_bytes: usize) -> Result<&Memor
 }
 
 fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoError> {
-    debug_assert!(chunk.len <= bounce.size());
+    assert!(chunk.len <= bounce.size());
     if chunk.direction == Direction::Write {
         // SAFETY: `Executor::start` requires every registered piece to stay
         // CPU-readable until `Executor::close` returns; `bounce` is worker-owned.
@@ -158,53 +198,62 @@ fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoEr
         address: bounce.address(),
         ..chunk
     };
-    transfer_raw(fd, bounce_chunk)?;
+    let result = transfer_raw(fd, bounce_chunk);
     if chunk.direction == Direction::Read {
+        let moved = match &result {
+            Ok(()) => chunk.len,
+            Err(IoError::Short { done, .. }) => *done,
+            Err(_) => return result,
+        };
         // SAFETY: `bounce` holds the bytes read from disk; `Executor::start`
         // requires every registered piece to stay CPU-writable until `close`.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bounce.address() as *const u8,
                 chunk.address as *mut u8,
-                chunk.len,
+                moved,
             );
         }
     }
-    Ok(())
+    result
 }
 
 fn transfer_raw(fd: RawFd, chunk: Chunk) -> Result<(), IoError> {
+    transfer_with(fd, chunk, |address, remaining, offset| {
+        // SAFETY: the chunk lies in memory the executor's caller keeps mapped
+        // (`Executor::start`); the file stays open while this thread runs.
+        unsafe {
+            match chunk.direction {
+                Direction::Read => libc::pread(fd, address as *mut libc::c_void, remaining, offset),
+                Direction::Write => {
+                    libc::pwrite(fd, address as *const libc::c_void, remaining, offset)
+                }
+            }
+        }
+    })
+}
+
+fn transfer_with(
+    fd: RawFd,
+    chunk: Chunk,
+    mut transfer: impl FnMut(usize, usize, libc::off_t) -> isize,
+) -> Result<(), IoError> {
     let base_offset = libc::off_t::try_from(chunk.file_offset).expect("files are below 2^63 bytes");
     let mut moved = 0usize;
     let mut retries = 0u8;
     while moved < chunk.len {
         let remaining = chunk.len - moved;
         let offset = base_offset + moved as libc::off_t;
-        // SAFETY: the chunk lies in memory the executor's caller keeps mapped
-        // (`Executor::start`); the file stays open while this thread runs.
-        let done = unsafe {
-            match chunk.direction {
-                Direction::Read => libc::pread(
-                    fd,
-                    (chunk.address + moved) as *mut libc::c_void,
-                    remaining,
-                    offset,
-                ),
-                Direction::Write => libc::pwrite(
-                    fd,
-                    (chunk.address + moved) as *const libc::c_void,
-                    remaining,
-                    offset,
-                ),
-            }
-        };
+        let done = transfer(chunk.address + moved, remaining, offset);
         let Ok(done) = usize::try_from(done) else {
             let errno = io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(libc::EIO);
-            if (errno == libc::EINTR || errno == libc::EAGAIN) && retries < MAX_TRANSIENT_RETRIES {
+            if matches!(errno, libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                && retries < MAX_TRANSIENT_RETRIES
+            {
                 retries += 1;
-                if errno == libc::EAGAIN {
+                if matches!(errno, libc::EAGAIN | libc::EBUSY) {
                     thread::yield_now();
                 }
                 continue;
@@ -212,10 +261,7 @@ fn transfer_raw(fd: RawFd, chunk: Chunk) -> Result<(), IoError> {
             return Err(IoError::Os(errno));
         };
         if done == 0 {
-            return Err(IoError::Short {
-                expected: chunk.len,
-                done: moved,
-            });
+            return short_io(fd, chunk, moved);
         }
         if done > remaining {
             return Err(IoError::Os(libc::EIO));
@@ -225,10 +271,7 @@ fn transfer_raw(fd: RawFd, chunk: Chunk) -> Result<(), IoError> {
         // O_DIRECT cannot resume from an unaligned offset; report the real
         // short I/O rather than letting the next syscall fail with EINVAL.
         if moved < chunk.len && done % ALIGNMENT != 0 {
-            return Err(IoError::Short {
-                expected: chunk.len,
-                done: moved,
-            });
+            return short_io(fd, chunk, moved);
         }
     }
     Ok(())
@@ -236,9 +279,17 @@ fn transfer_raw(fd: RawFd, chunk: Chunk) -> Result<(), IoError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::{mpsc, Arc},
+        time::{Duration, Instant},
+    };
 
     use super::*;
+    use crate::{
+        dispatch::{Limits, Queues},
+        executor::{Executor, JobId, RowOutcome},
+    };
 
     struct ScratchFile(PathBuf);
     impl ScratchFile {
@@ -253,6 +304,395 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn short_read_propagates_stat_descriptor_error() {
+        let chunk = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Read,
+            file_offset: 0,
+            address: 0,
+            len: ALIGNMENT,
+            buffer: 0,
+        };
+        for done in [0, (ALIGNMENT / 2) as isize] {
+            assert_eq!(
+                transfer_with(-1, chunk, |_, _, _| done),
+                Err(IoError::Os(libc::EBADF))
+            );
+        }
+    }
+
+    #[test]
+    fn callback_panic_cancels_queued_work_and_leaves_sibling_io_to_retire() {
+        let timeout = Duration::from_secs(5);
+        let scratch = ScratchFile::new("sibling-retirement");
+        let file = Arc::new(DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap());
+        let memory = Memory::map(2 * ALIGNMENT).unwrap();
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 2,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let admit = |offset, done| {
+            shared.queues.lock().admit(
+                Direction::Read,
+                [Chunk {
+                    job: 0,
+                    io_index: 0,
+                    direction: Direction::Read,
+                    file_offset: offset as u64,
+                    address: memory.address() + offset,
+                    len: ALIGNMENT,
+                    buffer: 0,
+                }],
+                done,
+                Instant::now(),
+            )
+        };
+        let (sibling_tx, sibling_rx) = mpsc::channel();
+        let sibling = admit(0, Box::new(move |report| sibling_tx.send(report).unwrap()));
+        let (active_tx, active_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let sibling_file = file.clone();
+        let executor = Executor::with_worker_for_test(shared.clone(), move |shared| {
+            run_with_transfer(shared, |chunk| {
+                active_tx.send(chunk.job).unwrap();
+                resume_rx.recv_timeout(timeout).unwrap();
+                transfer_raw(sibling_file.raw_fd(), chunk)
+            });
+        });
+        assert_eq!(active_rx.recv_timeout(timeout).unwrap(), sibling);
+        let panicking = admit(
+            ALIGNMENT,
+            Box::new(|report| {
+                assert_eq!(report.outcome, Ok(()));
+                panic!("completion callback panic");
+            }),
+        );
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let queued = admit(
+            ALIGNMENT,
+            Box::new(move |report| queued_tx.send(report).unwrap()),
+        );
+        executor
+            .spawn("ts-disk-test-sibling".to_owned(), move |shared| {
+                run(shared, &file, ALIGNMENT)
+            })
+            .unwrap();
+
+        let report = queued_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(report.outcome, Err(IoError::Cancelled));
+        assert_eq!(report.rows, [RowOutcome::Skipped]);
+        assert!(executor.broken());
+        assert!(!executor.job_unretired(JobId(queued)));
+        assert!(!executor.job_unretired(JobId(panicking)));
+        assert!(!executor.job_unretired(JobId(sibling)));
+        assert_eq!(executor.pressure().inflight_bytes, ALIGNMENT as u64);
+        assert!(matches!(
+            sibling_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        resume_tx.send(()).unwrap();
+        let report = sibling_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(report.outcome, Ok(()));
+        assert_eq!(report.rows, [RowOutcome::Ok]);
+        assert_eq!(executor.pressure().inflight_bytes, 0);
+        assert!(executor.close(timeout).is_err());
+    }
+
+    #[test]
+    fn transfer_panic_retires_its_chunk_while_sibling_completes() {
+        let timeout = Duration::from_secs(5);
+        let scratch = ScratchFile::new("transfer-panic");
+        let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+        let memory = Memory::map(2 * ALIGNMENT).unwrap();
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 2,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let admit = |offset, done| {
+            shared.queues.lock().admit(
+                Direction::Read,
+                [Chunk {
+                    job: 0,
+                    io_index: 0,
+                    direction: Direction::Read,
+                    file_offset: offset as u64,
+                    address: memory.address() + offset,
+                    len: ALIGNMENT,
+                    buffer: 0,
+                }],
+                done,
+                Instant::now(),
+            )
+        };
+        let (first_done, first_report) = mpsc::channel();
+        let first = admit(0, Box::new(move |report| first_done.send(report).unwrap()));
+        let (first_entered, first_running) = mpsc::channel();
+        let (panic_now, wait_for_panic) = mpsc::channel();
+        let executor = Executor::with_worker_for_test(shared.clone(), move |shared| {
+            run_with_transfer(shared, |chunk| {
+                first_entered.send(chunk.job).unwrap();
+                wait_for_panic.recv_timeout(timeout).unwrap();
+                panic!("transfer panic");
+            });
+        });
+        assert_eq!(first_running.recv_timeout(timeout).unwrap(), first);
+
+        let (second_done, second_report) = mpsc::channel();
+        let second = admit(
+            ALIGNMENT,
+            Box::new(move |report| second_done.send(report).unwrap()),
+        );
+        let (second_entered, second_running) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        executor
+            .spawn("ts-disk-test-transfer".to_owned(), move |shared| {
+                run_with_transfer(shared, |chunk| {
+                    second_entered.send(chunk.job).unwrap();
+                    resume.recv_timeout(timeout).unwrap();
+                    transfer_raw(file.raw_fd(), chunk)
+                });
+            })
+            .unwrap();
+        assert_eq!(second_running.recv_timeout(timeout).unwrap(), second);
+
+        panic_now.send(()).unwrap();
+        assert_eq!(
+            first_report.recv_timeout(timeout).unwrap().outcome,
+            Err(IoError::Cancelled)
+        );
+        assert_eq!(executor.pressure().inflight_bytes, ALIGNMENT as u64);
+        release.send(()).unwrap();
+        assert_eq!(second_report.recv_timeout(timeout).unwrap().outcome, Ok(()));
+        assert_eq!(executor.pressure().inflight_bytes, 0);
+        assert!(!executor.job_unretired(JobId(first)));
+        assert!(!executor.job_unretired(JobId(second)));
+        assert!(executor.close(timeout).is_err());
+    }
+
+    #[test]
+    fn unwind_before_transfer_retires_the_reserved_chunk() {
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let (tx, rx) = mpsc::channel();
+        let id = shared.queues.lock().admit(
+            Direction::Read,
+            [Chunk {
+                job: 0,
+                io_index: 0,
+                direction: Direction::Read,
+                file_offset: 0,
+                address: 0,
+                len: ALIGNMENT,
+                buffer: 0,
+            }],
+            Box::new(move |report| tx.send(report).unwrap()),
+            Instant::now(),
+        );
+        let executor = Executor::with_worker_for_test(shared, |shared| {
+            run_with_transfer(shared, |_| panic!("transfer preparation panic"));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap().outcome,
+            Err(IoError::Cancelled)
+        );
+        assert_eq!(executor.pressure().inflight_bytes, 0);
+        assert!(!executor.job_unretired(JobId(id)));
+        assert!(executor.close(Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn short_reads_confirm_row_failure_only_at_eof() {
+        let scratch = ScratchFile::new("short-read");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let fd = file.raw_fd();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let chunk = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Read,
+            file_offset: 0,
+            address: memory.address(),
+            len: ALIGNMENT,
+            buffer: 0,
+        };
+        let short_len = ALIGNMENT / 2;
+        // SAFETY: `fd` is open for writing and the sizes fit off_t.
+        assert_eq!(unsafe { libc::ftruncate(fd, short_len as _) }, 0);
+        let eof = transfer_raw(fd, chunk).unwrap_err();
+        let non_eof = transfer_with(fd, chunk, |address, remaining, offset| {
+            // SAFETY: the read is inside `memory` and `fd` is open.
+            let done = unsafe { libc::pread(fd, address as *mut _, remaining, offset) };
+            assert_eq!(done, short_len as isize);
+            // Grow the file after the short read, before EOF confirmation.
+            assert_eq!(unsafe { libc::ftruncate(fd, ALIGNMENT as _) }, 0);
+            done
+        })
+        .unwrap_err();
+
+        for (error, eof, row) in [
+            (eof, true, RowOutcome::Failed),
+            (non_eof, false, RowOutcome::Skipped),
+        ] {
+            assert_eq!(
+                error,
+                IoError::Short {
+                    expected: ALIGNMENT,
+                    done: short_len,
+                    eof
+                }
+            );
+            assert_eq!(error.confirms_row_failure(Direction::Read), eof);
+            assert!(!error.is_device_fault());
+            let mut queues = Queues::default();
+            queues.admit(
+                Direction::Read,
+                [chunk],
+                Box::new(|_| {}),
+                std::time::Instant::now(),
+            );
+            let issued = queues
+                .next(Limits {
+                    depth: 1,
+                    write_depth: 1,
+                })
+                .unwrap();
+            let mut finished = Vec::new();
+            queues.finish(issued, Err(error), &mut finished);
+            assert_eq!(finished.pop().unwrap().1.rows, [row]);
+        }
+    }
+
+    #[test]
+    fn short_write_fails_its_row_and_skips_the_queued_row() {
+        let mut queues = Queues::default();
+        let chunk = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Write,
+            file_offset: 0,
+            address: 0,
+            len: ALIGNMENT,
+            buffer: 0,
+        };
+        queues.admit(
+            Direction::Write,
+            [
+                chunk,
+                Chunk {
+                    io_index: 1,
+                    file_offset: ALIGNMENT as u64,
+                    ..chunk
+                },
+            ],
+            Box::new(|_| {}),
+            Instant::now(),
+        );
+        queues.release_write();
+        queues.release_write();
+        let limits = Limits {
+            depth: 1,
+            write_depth: 1,
+        };
+        let issued = queues.next(limits).unwrap();
+        let moved = ALIGNMENT / 2;
+        let result = transfer_with(-1, issued, |_, _, _| moved as isize);
+        let short = IoError::Short {
+            expected: ALIGNMENT,
+            done: moved,
+            eof: false,
+        };
+        assert!(!short.is_device_fault());
+        let mut finished = Vec::new();
+        queues.finish(issued, result, &mut finished);
+        assert!(queues.next(limits).is_none());
+        let report = finished.pop().unwrap().1;
+        assert_eq!(report.outcome, Err(short));
+        assert_eq!(report.rows, [RowOutcome::Failed, RowOutcome::Skipped]);
+    }
+
+    #[test]
+    fn bounced_short_read_copies_only_the_bytes_read() {
+        let scratch = ScratchFile::new("bounce-short-read");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let pattern = vec![0x5a; ALIGNMENT];
+        let mut src = Memory::map(ALIGNMENT).unwrap();
+        src.write_at(0, &pattern);
+        let fd = file.raw_fd();
+        let write = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Write,
+            file_offset: 0,
+            address: src.address(),
+            len: ALIGNMENT,
+            buffer: 0,
+        };
+        transfer_raw(fd, write).unwrap();
+
+        let len = 2 * ALIGNMENT;
+        let mut dst = Memory::map(len).unwrap();
+        let untouched = vec![0xab; ALIGNMENT];
+        dst.write_at(ALIGNMENT, &untouched);
+        let bounce = Memory::map(len).unwrap();
+        let read = Chunk {
+            direction: Direction::Read,
+            address: dst.address(),
+            len,
+            ..write
+        };
+        assert_eq!(
+            transfer_bounced(fd, read, &bounce),
+            Err(IoError::Short {
+                expected: len,
+                done: ALIGNMENT,
+                eof: true,
+            })
+        );
+        let mut out = vec![0; len];
+        dst.read_at(0, &mut out);
+        assert_eq!(&out[..ALIGNMENT], pattern.as_slice());
+        assert_eq!(&out[ALIGNMENT..], untouched.as_slice());
+    }
+
+    #[test]
+    fn transfer_retries_ebusy() {
+        let chunk = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Read,
+            file_offset: 0,
+            address: 0,
+            len: ALIGNMENT,
+            buffer: 0,
+        };
+        let mut busy = true;
+        assert_eq!(
+            transfer_with(-1, chunk, |_, remaining, _| {
+                if std::mem::take(&mut busy) {
+                    // SAFETY: errno is writable thread-local storage.
+                    unsafe { *libc::__errno_location() = libc::EBUSY };
+                    -1
+                } else {
+                    remaining as isize
+                }
+            }),
+            Ok(())
+        );
     }
 
     #[test]
@@ -271,6 +711,7 @@ mod tests {
         let mut states = vec![PieceIoState::Bounce];
         let write_chunk = Chunk {
             job: 1,
+            io_index: 0,
             direction: Direction::Write,
             file_offset: 0,
             address: src.address(),
@@ -282,6 +723,7 @@ mod tests {
 
         let read_chunk = Chunk {
             job: 2,
+            io_index: 0,
             direction: Direction::Read,
             file_offset: 0,
             address: dst.address(),
@@ -307,6 +749,7 @@ mod tests {
         // First I/O on piece 0 succeeds and marks piece 0 Direct.
         let ok_chunk = Chunk {
             job: 1,
+            io_index: 0,
             direction: Direction::Write,
             file_offset: 0,
             address: valid.address(),
@@ -321,6 +764,7 @@ mod tests {
         // Os(EFAULT) cleanly without trying to copy into a bounce buffer.
         let bad_chunk = Chunk {
             job: 2,
+            io_index: 0,
             direction: Direction::Write,
             file_offset: 0,
             address: ALIGNMENT, // unmapped low address

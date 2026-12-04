@@ -32,6 +32,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::{
+    dispatch::Chunk,
+    executor::{Direction, IoError},
+};
+
 /// The alignment of every direct-I/O offset, address and length: the
 /// logical block size of 4Kn devices and a multiple of 512e devices'.
 pub const ALIGNMENT: usize = 4096;
@@ -122,5 +127,99 @@ impl DiskFile {
 
     pub(crate) fn raw_fd(&self) -> RawFd {
         self.file.as_raw_fd()
+    }
+}
+
+/// Confirm EOF after an unaligned short direct read, which cannot be retried.
+pub(crate) fn reached_eof(fd: RawFd, end: u64) -> Result<bool, IoError> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat accepts any descriptor and writes a stat on success.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(IoError::Os(
+            io::Error::last_os_error()
+                .raw_os_error()
+                .expect("fstat sets errno"),
+        ));
+    }
+    // SAFETY: fstat succeeded.
+    let stat = unsafe { stat.assume_init() };
+    // DiskFile is always a regular file.
+    let size = u64::try_from(stat.st_size).unwrap_or(0);
+    Ok(end >= size)
+}
+
+pub(crate) fn short_io(fd: RawFd, chunk: Chunk, done: usize) -> Result<(), IoError> {
+    short_io_with(chunk, done, |end| reached_eof(fd, end))
+}
+
+fn short_io_with(
+    chunk: Chunk,
+    done: usize,
+    probe: impl FnOnce(u64) -> Result<bool, IoError>,
+) -> Result<(), IoError> {
+    let eof = match chunk.direction {
+        Direction::Read => probe(chunk.file_offset + done as u64)?,
+        Direction::Write => false,
+    };
+    Err(IoError::Short {
+        expected: chunk.len,
+        done,
+        eof,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Instant};
+
+    use super::*;
+    use crate::{
+        dispatch::{self, Limits, Queues},
+        executor::RowOutcome,
+    };
+
+    #[test]
+    fn eof_probe_reports_bad_descriptor() {
+        assert_eq!(reached_eof(-1, 0), Err(IoError::Os(libc::EBADF)));
+    }
+
+    #[test]
+    fn short_read_stat_fault_confirms_row_failure_and_trips_read_breaker() {
+        let mut queues = Queues::default();
+        let limits = Limits {
+            depth: 1,
+            write_depth: 1,
+        };
+        let chunk = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Read,
+            file_offset: ALIGNMENT as u64,
+            address: 0,
+            len: ALIGNMENT,
+            buffer: 0,
+        };
+        let (tx, rx) = mpsc::channel();
+        for fault_count in 1..=4 {
+            let tx = tx.clone();
+            queues.admit(
+                Direction::Read,
+                [chunk],
+                Box::new(move |report| tx.send(report).unwrap()),
+                Instant::now(),
+            );
+            let issued = queues.next(limits).unwrap();
+            let result = short_io_with(issued, ALIGNMENT / 2, |end| {
+                assert_eq!(end, (ALIGNMENT + ALIGNMENT / 2) as u64);
+                Err(IoError::Os(libc::EIO))
+            });
+            let mut finished = Vec::new();
+            queues.finish(issued, result, &mut finished);
+            dispatch::report(finished);
+            let report = rx.try_recv().unwrap();
+            assert_eq!(report.outcome, Err(IoError::Os(libc::EIO)));
+            assert_eq!(report.rows, [RowOutcome::Failed]);
+            assert_eq!(queues.degraded(), fault_count == 4);
+        }
     }
 }

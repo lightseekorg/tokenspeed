@@ -948,8 +948,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             self.startup_cache_clear = true;
             loop {
-                if self.clear_cache()? == Some(true) {
-                    break;
+                match self.clear_cache()? {
+                    Some(true) => break,
+                    Some(false) if !self.converge(!self.scheduler.disk_has_quarantined())? => {
+                        self.startup_cache_clear = false;
+                        return Err(LoopError::Scheduler(
+                            "warm-up cache clear refused: unretired Disk I/O holds cache blocks"
+                                .into(),
+                        ));
+                    }
+                    Some(false) | None => {}
                 }
                 if self.round(stop.load(Ordering::Relaxed))? {
                     self.startup_cache_clear = false;
@@ -1143,7 +1151,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .l3
             .as_ref()
             .map(Tier::report)
-            .or_else(|| self.disk.as_ref().map(DiskTier::report));
+            .or_else(|| self.disk.as_mut().map(DiskTier::report));
         let peer_report = self.peer.as_mut().map(Peer::report);
         let replay_completed = self.poll_replay_retirements()?;
         let Relayed {
@@ -1206,7 +1214,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(shared_l2) = self.shared_l2.as_mut() {
             ready.extend(shared_l2.poll_writes()?);
         }
-        if storage.tick.is_some() || !ready.is_empty() {
+        if storage.tick.is_some() || storage.disk_degraded || !ready.is_empty() {
             if !ready.is_empty() {
                 tracing::debug!(
                     ?ready,
@@ -1234,7 +1242,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             if let Some(l3) = &self.l3 {
                 busy |= l3.submit(&plan)?;
             }
-            if let Some(disk) = &self.disk {
+            if let Some(disk) = &mut self.disk {
                 busy |= disk.submit(&plan)?;
             }
             if let Some(shared_l2) = self.shared_l2.as_mut() {
@@ -1416,7 +1424,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         // The storage operations start on the L3 executor at once, apart
         // from the device work.
-        let storage_work = match (&self.l3, &self.disk) {
+        let storage_work = match (&self.l3, &mut self.disk) {
             (Some(l3), _) => l3.submit(&plan)?,
             (None, Some(disk)) => disk.submit(&plan)?,
             (None, None) => false,
@@ -3059,8 +3067,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             ControlRequest::ReloadForward(_) => self.complete_reload(&op, flushed)?,
             _ if flush_refused => (
                 false,
-                "cache flush failed; retry the update after in-flight Host cache ops and State retirements drain \
-                 and no request is suspended with a retraction image (retracted or restoring)"
+                "weight update refused because the prefix caches could not be flushed. \
+                 Unretired or quarantined Disk or Host cache operations can hold cache blocks. \
+                 Pending State retirements and requests with retraction images can also prevent a flush"
                     .to_owned(),
             ),
             _ => {
@@ -3197,8 +3206,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if !flushed {
             return Ok((
                 false,
-                "the prefix caches could not be flushed, so the forward code was not reloaded; \
-                 retry once in-flight Host cache operations drain"
+                "forward reload refused because the prefix caches could not be flushed. \
+                 Unretired or quarantined Disk or Host cache operations can hold cache blocks"
                     .to_owned(),
             ));
         }

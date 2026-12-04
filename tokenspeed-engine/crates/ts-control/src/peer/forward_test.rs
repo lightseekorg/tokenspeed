@@ -534,9 +534,14 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             }
         }
         let old = old_offer.unwrap();
-        let (Some(Message::Expired(_, expired)), None) =
-            offers[0].pin(key, &old, &mut caches[0].lock(), &NoPush, now)
-        else {
+        let (Some(Message::Expired(_, expired)), None) = offers[0].pin(
+            key,
+            &old,
+            &mut caches[0].lock(),
+            &NoPush,
+            NoPush.can_serve_disk(),
+            now,
+        ) else {
             panic!("expected expired")
         };
         let renew = readers[0].expired(key, &expired, &dest, now).unwrap();
@@ -574,7 +579,14 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         }
         let mut votes = Vec::new();
         for (rank, (h, c)) in offers.iter_mut().zip(&caches).enumerate() {
-            let (_, v) = h.pin(key, new, &mut c.lock(), &NoPush, now);
+            let (_, v) = h.pin(
+                key,
+                new,
+                &mut c.lock(),
+                &NoPush,
+                NoPush.can_serve_disk(),
+                now,
+            );
             let v = v.unwrap();
             assert_eq!(v.value != 0, evict != Some(rank));
             votes.push(v);
@@ -642,10 +654,17 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             let (_, v) = h.close(key, new.id, disposition, &NoPush, now + 1);
             closed.push(v.unwrap());
             assert_eq!(
-                h.pin(key, &old, &mut c.lock(), &NoPush, now + 1)
-                    .1
-                    .unwrap()
-                    .value,
+                h.pin(
+                    key,
+                    &old,
+                    &mut c.lock(),
+                    &NoPush,
+                    NoPush.can_serve_disk(),
+                    now + 1
+                )
+                .1
+                .unwrap()
+                .value,
                 0
             );
         }

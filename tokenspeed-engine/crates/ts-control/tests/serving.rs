@@ -68,9 +68,10 @@ use ts_pd::{
     Received, RemotePrefill, TransferPeer, TransferPoll,
 };
 use ts_scheduler::{
-    profile, CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, Scheduler,
-    SharedL2AnswerView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2ProxyBlockView,
-    StorageKeyView,
+    profile, CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, ForwardEvent,
+    ForwardEventKind, RequestSpec, Scheduler, SharedL2AnswerView, SharedL2LookupView,
+    SharedL2OpKind, SharedL2OpView, SharedL2ProxyBlockView, StorageKeyView, StorageRound,
+    StorageTickView,
 };
 use ts_wire::{
     codec::{Dict, StrOrList},
@@ -132,6 +133,7 @@ enum Tiers {
     HostL2,
     /// A Host L2 tier that what the Device evicts is written back to.
     HostL2WriteBack,
+    DiskQuarantined,
     /// `HostL2WriteBack` beside `ForcedRetraction`'s snapshot pool and
     /// retractions, on 64 usable Full blocks, few enough that restores evict
     /// cache.
@@ -180,6 +182,16 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
+        }
+        Tiers::DiskQuarantined => {
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 65\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
+             cfg.num_disk_pages = 33\n\
+             cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
+                 max_host_blocks=32, max_write_host_blocks=16, max_queued_cleanings=64,\n\
+                 min_prefetch_tokens=1, wait_timeout_us=1000, ready_timeout_us=1000,\n\
+                 min_clean_tokens=0, require_reuse_for_cleaning=False)"
         }
         Tiers::HostL2WriteBackForcedRetraction => {
             "cfg.num_device_pages = 64 // cfg.cache_groups[0].shard_count + 1\n\
@@ -2172,6 +2184,87 @@ struct RankSpec {
 /// Connect `spec`'s rank to the others, build its loop over `device`,
 /// `store` and the frontend `frontend` makes, and run it until the ranks
 /// stop.
+// A real cleaning ticket whose backend broke after receiving the plan.
+fn seed_quarantined_disk_write(scheduler: &mut Scheduler) {
+    let tick = StorageRound {
+        tick: Some(StorageTickView {
+            now_us: 1,
+            allow_forward: true,
+            allow_storage: true,
+            queued_operations: 0,
+            queued_bytes: 0,
+            oldest_operation_us: 0,
+        }),
+        ..StorageRound::default()
+    };
+    scheduler.advance_head(&tick, &[]).unwrap();
+    for (id, tokens) in [
+        ("seed", (1..=48).collect()),
+        ("pressure", (101..101 + 95).collect()),
+    ] {
+        scheduler
+            .submit_requests(&[RequestSpec {
+                request_id: id.into(),
+                admission_id: 0,
+                tokens,
+                max_new_tokens: 1,
+                max_cached_prefix_tokens: i32::MAX,
+                session_id: String::new(),
+                cache_group_id: String::new(),
+                shared_prefix_tokens: Vec::new(),
+                peer_holder: String::new(),
+            }])
+            .unwrap();
+        let plan = scheduler.next_execution_plan(true, false);
+        assert!(plan
+            .forward_batches()
+            .iter()
+            .any(|batch| batch.request_ids == [id]));
+        for (kind, tokens) in [
+            (ForwardEventKind::ExtendResult, vec![999]),
+            (ForwardEventKind::Finish, Vec::new()),
+        ] {
+            scheduler
+                .advance(&[ForwardEvent {
+                    kind,
+                    tokens,
+                    request_id: id.into(),
+                    spec_candidate_ids: Vec::new(),
+                    reserve_num_tokens: 0,
+                    bootstrap_token: -1,
+                }])
+                .unwrap();
+        }
+        let acks: Vec<_> = plan
+            .cache_ops()
+            .iter()
+            .map(|op| {
+                assert_eq!(op.kind, CacheOpKind::WriteBack);
+                CacheEvent {
+                    kind: CacheEventKind::WriteBackDone,
+                    op_id: op.op_id,
+                }
+            })
+            .collect();
+        scheduler.advance_head(&tick, &acks).unwrap();
+    }
+    let plan = scheduler.next_execution_plan(true, false);
+    let ops = plan.disk_ops();
+    assert_eq!(ops.len(), 1);
+    scheduler
+        .advance_head(
+            &StorageRound {
+                disk_degraded: true,
+                disk_quarantined: vec![ops[0].op_id],
+                ..StorageRound::default()
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(scheduler.storage_pending());
+    assert!(!scheduler.storage_progress_pending());
+}
+
 fn run_rank<F: Frontend>(
     spec: RankSpec,
     device: FakeDevice,
@@ -2204,12 +2297,11 @@ fn run_rank<F: Frontend>(
     } else {
         tiers
     };
-    let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
-        tiers,
-        role,
-        kv_shard_count,
-        &setup,
-    )));
+    let mut scheduler = new_scheduler(tiers, role, kv_shard_count, &setup);
+    if matches!(tiers, Tiers::DiskQuarantined) {
+        seed_quarantined_disk_write(&mut scheduler);
+    }
+    let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let Setup {
         metrics_dir,
         pd,
@@ -2846,6 +2938,101 @@ fn assert_scripted_tokens(rank: &ScriptedRank, rid: &str, count: i32) {
     );
     assert_eq!(outputs.last().unwrap().finish_reason, Some("length"));
     assert_eq!(outputs.last().unwrap().completion_tokens, i64::from(count));
+}
+
+#[test]
+fn quarantined_disk_tickets_refuse_flush_and_settle_startup_without_draining() {
+    let setup = Setup {
+        device_pages: Some(9),
+        ..Setup::default()
+    };
+    let request =
+        EngineRequest::Control(Box::new(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })));
+    let started = Instant::now();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskQuarantined,
+        setup.clone(),
+        vec![vec![vec![request], Vec::new()]],
+        no_reaction,
+    );
+    assert_eq!(ranks[0].outcome, Ok(()));
+    assert_eq!(
+        outcome(ranks[0].replies.clone()),
+        [("FlushCacheReqOutput", false)]
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let started = Instant::now();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskQuarantined,
+        Setup {
+            startup: vec![startup::Phase {
+                batch: 1,
+                prompt_len: 16,
+            }],
+            ..setup
+        },
+        vec![Vec::new()],
+        no_reaction,
+    );
+    assert!(ranks[0]
+        .outcome
+        .as_ref()
+        .unwrap_err()
+        .contains("unretired Disk I/O"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn quarantined_disk_tickets_refuse_reload_and_weight_update_and_keep_serving() {
+    // The rank starts with the retirement state reported after an executor
+    // breakdown. Both control requests must finish within this script.
+    let mut script: Script = vec![Vec::new(); 12];
+    script[0] = vec![EngineRequest::Control(Box::new(waiting_reload(
+        "quarantined-disk",
+        None,
+    )))];
+    script[4] = vec![EngineRequest::Control(Box::new(disk_load()))];
+    script[8] = vec![add("after-refusals", 1, 32, 2)];
+    let started = Instant::now();
+    let rank = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskQuarantined,
+        Setup {
+            device_pages: Some(9),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    )
+    .remove(0);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(rank.outcome, Ok(()));
+    assert_eq!(
+        outcome(rank.replies.clone()),
+        [
+            ("ReloadForwardReqOutput", false),
+            ("UpdateWeightFromDiskReqOutput", false),
+        ]
+    );
+    for reply in &rank.replies {
+        let message = match reply {
+            ControlOutput::ReloadForward(reply) => &reply.message,
+            ControlOutput::UpdateWeightFromDisk(reply) => &reply.message,
+            other => panic!("unexpected {}", other.tag()),
+        };
+        assert!(message.contains("quarantined Disk or Host"), "{message}");
+    }
+    assert!(rank.device_ops.is_empty());
+    assert_scripted_tokens(&rank, "after-refusals", 2);
 }
 
 #[test]

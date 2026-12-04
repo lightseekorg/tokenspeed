@@ -140,17 +140,9 @@ private:
         std::int32_t depth{0};
         bool registered{false};
         std::array<bool, kNumKvEventMedia> visible{};
-        std::array<bool, kNumKvEventMedia> was_visible{};
-        std::uint64_t changed_round{0};
     };
-    void Reconcile(std::uint64_t hash);
     void Prune(std::uint64_t hash);
     std::unordered_map<std::uint64_t, Node> nodes_;
-    std::uint64_t round_{0};
-    // Reused work arrays replace a temporary hash-map entry/allocation for
-    // every visibility change and a fresh traversal vector per mutation.
-    std::vector<std::uint64_t> changed_;
-    std::vector<std::uint64_t> pending_;
 };
 
 std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash);
