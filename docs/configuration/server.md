@@ -1248,6 +1248,10 @@ such as long-input, short-output agent traffic: receiving and ready requests
 can overlap that batch. It does not guarantee a full batch when prefill
 supplies too little ready work.
 
+A decode engine registers max-num-seqs + E × attention DP size as its
+request window with the SMG gateway, so P/D admission keeps up to C
+requests on each rank.
+
 Extra slots increase residency, not KV memory. Receiving, ready and decoding
 requests share the same LCM KV pool; E has no separate KV partition. The
 execution batch, CUDA graph ladder and single-forward scratch remain sized
