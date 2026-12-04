@@ -20,6 +20,7 @@
 
 """Verify the K3 decode MoE tail fused into one CDNA5 launch."""
 
+import os
 import re
 import socket
 from datetime import timedelta
@@ -427,7 +428,7 @@ def _fused_tail_worker(rank: int, port: int) -> None:
     )
     try:
         group = dist.new_group(backend="nccl", timeout=timedelta(seconds=300))
-        dist.barrier(group=group, device_ids=[rank])
+        dist.barrier(group=group, device_ids=[device.index])
         _check_fused_tail(rank, device, group)
     finally:
         dist.destroy_process_group()
@@ -519,7 +520,7 @@ def _check_fused_tail(
     )
     assert not state.can_moe_fused_tail(outputs, prefix[:4], weight, None)
     torch.cuda.synchronize()
-    dist.barrier(group=group, device_ids=[rank])
+    dist.barrier(group=group, device_ids=[device.index])
 
     # Captured layers alternate reduce and fused tails, one rank late, without recompiling.
     layer_rows = (4, 3, 8, 1, 2, 8, 6, 5)
@@ -534,7 +535,7 @@ def _check_fused_tail(
         state.reduce_moe(publish(rows, 100 + layer))
         expected.append(fused(rows, 200 + layer, prefixes[layer]).clone())
     torch.cuda.synchronize()
-    dist.barrier(group=group, device_ids=[rank])
+    dist.barrier(group=group, device_ids=[device.index])
     snapshots = [torch.empty_like(oracle) for oracle in expected]
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream), assert_no_triton_compile(iris_k3moe_fused_tail):
@@ -546,13 +547,13 @@ def _check_fused_tail(
                 state.reduce_moe(publish(rows, 100 + layer))
                 snapshots[layer].copy_(fused(rows, 200 + layer, prefixes[layer]))
     torch.cuda.synchronize()
-    dist.barrier(group=group, device_ids=[rank])
+    dist.barrier(group=group, device_ids=[device.index])
     for _ in range(3):
         graph.replay()
         torch.cuda.synchronize()
         for snapshot, oracle in zip(snapshots, expected, strict=True):
             assert torch.equal(snapshot, oracle)
-    dist.barrier(group=group, device_ids=[rank])
+    dist.barrier(group=group, device_ids=[device.index])
 
 
 @pytest.mark.skipif(
@@ -564,3 +565,36 @@ def test_iris_moe_fused_tail() -> None:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     mp.spawn(_fused_tail_worker, args=(port,), nprocs=8, join=True)
+
+
+def _launched_across_hosts() -> bool:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    return world_size > int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
+
+
+@pytest.mark.skipif(
+    not _launched_across_hosts(), reason="needs a torchrun launch across hosts"
+)
+def test_iris_moe_fused_tail_across_hosts() -> None:
+    """The eight-GPU check with the ranks on two trays of one fabric domain.
+
+    Launch the same command on each four-GPU tray::
+
+        torchrun --nnodes 2 --nproc-per-node 4 --rdzv-backend c10d \\
+            --rdzv-endpoint <host>:<port> -m pytest \\
+            test_iris_moe_fused_tail_gfx1250.py::test_iris_moe_fused_tail_across_hosts
+    """
+    from tokenspeed_kernel.ops.communication.iris import discover_iris_world
+
+    rank = int(os.environ["RANK"])
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(backend="gloo", timeout=timedelta(seconds=300))
+    try:
+        assert dist.get_world_size() == 8
+        assert discover_iris_world(), "one Iris heap cannot map the trays"
+        group = dist.new_group(backend="nccl", timeout=timedelta(seconds=300))
+        dist.barrier(group=group, device_ids=[device.index])
+        _check_fused_tail(rank, device, group)
+    finally:
+        dist.destroy_process_group()
