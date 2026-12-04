@@ -30,7 +30,7 @@ from kda_retained_reference import (
     preconv_ring,
     prepare_history,
     replay_length,
-    replay_state,
+    retained_slot_state,
     snapshot,
 )
 from tokenspeed_kernel.ops.attention.kda import (
@@ -455,8 +455,8 @@ def _case(
             retained_correction=history.correction[:, None],
             retained_key=history.key[:, None],
             retained_decay=history.decay[:, None],
-            replay_state=replay_state(history),
-            replay_snapshot=snapshot(history, batch),
+            retained_slot_state=retained_slot_state(history),
+            prepared_round_state=snapshot(history, batch),
             request_slots=request_slots,
             request_stopped=request_stopped,
             draft_token_num=width,
@@ -521,21 +521,21 @@ def _case(
                 # The records through this round's acceptance fold into the
                 # live page, the ring's last three accepted inputs reach its
                 # convolution state, and both replay-state fields clear.
-                assert replay_state(history)[int(slots[r])].tolist() == [0, 0]
+                assert retained_slot_state(history)[int(slots[r])].tolist() == [0, 0]
                 torch.testing.assert_close(conv[dst], expected_conv[r], atol=0, rtol=0)
                 torch.testing.assert_close(
                     state[dst].float(), expected[r], atol=4e-6, rtol=4e-5
                 )
                 continue
             assert int(length[int(slots[r]), 0]) == old + take
-            assert int(replay_state(history)[int(slots[r]), 1]) == (
+            assert int(retained_slot_state(history)[int(slots[r]), 1]) == (
                 (heads_at_verify[r] + take) % ring_rows + 1
             )
             # Continuing request: the ring's three rows before the published
             # head hold the window, and the commit leaves the live page's
             # convolution state as it was.
             torch.testing.assert_close(conv[dst], conv_before[dst], atol=0, rtol=0)
-            published = int(replay_state(history)[int(slots[r]), 1]) - 1
+            published = int(retained_slot_state(history)[int(slots[r]), 1]) - 1
             last = [(published - 3 + i) % ring_rows for i in range(3)]
             torch.testing.assert_close(
                 preconv.rows[int(slots[r]), last].T, expected_conv[r], atol=0, rtol=0

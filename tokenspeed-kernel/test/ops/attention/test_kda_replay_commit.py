@@ -29,7 +29,7 @@ from kda_retained_reference import (
     make_case,
     materialize,
     reference,
-    replay_state,
+    retained_slot_state,
     ring_taps,
     verify,
 )
@@ -71,7 +71,11 @@ def test_ended_request_commit_leaves_a_dense_endpoint(width, cross_page):
     # Before a cross-page verify, the prepare copied row 1's dense base to its
     # new live page; its two accepted records stay valid on top of it.
     assert history.length[:, 0].tolist() == [0, 2 + 1, 0]
-    assert replay_state(history)[:, 1].tolist() == [0, (3 + 1) % (width + 3) + 1, 0]
+    assert retained_slot_state(history)[:, 1].tolist() == [
+        0,
+        (3 + 1) % (width + 3) + 1,
+        0,
+    ]
     # Each live page plus its slot's remaining records is the endpoint.
     check_prefix(case, accepted, expected, ended_slots=(0, 2))
 
@@ -98,7 +102,7 @@ def test_retraction_writes_the_rings_window_into_the_live_page(width, cross_page
         ring_taps(history, case["records"].preconv, row).clone() for row in range(4)
     ]
     materialize(case)
-    assert replay_state(history).tolist() == [[0, 0]] * 4
+    assert retained_slot_state(history).tolist() == [[0, 0]] * 4
     for row, page in enumerate(history.live_state_indices.tolist()):
         torch.testing.assert_close(case["conv"][page], taps[row], atol=0, rtol=0)
         torch.testing.assert_close(

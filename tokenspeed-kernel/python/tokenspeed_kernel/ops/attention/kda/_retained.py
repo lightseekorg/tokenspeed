@@ -58,31 +58,31 @@ def _check_descriptors(descriptors) -> int:
     return descriptors.shape[0]
 
 
-def _check_replay_state(replay_state, *, slots, device):
+def _check_retained_slot_state(retained_slot_state, *, slots, device):
     # Launches write each slot's row independently, so rows must not share
     # elements: a row pitch of at least the two columns (no expanded or
     # overlapping rows).
     if (
-        replay_state.shape != (slots, 2)
-        or replay_state.stride(1) != 1
-        or (slots > 1 and replay_state.stride(0) < 2)
-        or replay_state.dtype != torch.int32
-        or replay_state.device != device
+        retained_slot_state.shape != (slots, 2)
+        or retained_slot_state.stride(1) != 1
+        or (slots > 1 and retained_slot_state.stride(0) < 2)
+        or retained_slot_state.dtype != torch.int32
+        or retained_slot_state.device != device
     ):
         raise ValueError(
-            "replay_state must be INT32 [record slots, 2] (count, ring state) "
+            "retained_slot_state must be INT32 [record slots, 2] (count, ring state) "
             "with adjacent columns and disjoint rows"
         )
 
 
-def _check_records(records, replay_state, shape, device) -> None:
+def _check_records(records, retained_slot_state, shape, device) -> None:
     """Validate ``(correction, key, decay)`` shapes, strides, dtype, and device."""
     if any(x.shape != shape or x.dtype != torch.float32 for x in records):
         raise ValueError(
             "retained records must be FP32 [record slots, layers, heads, "
             "capacity, head_dim]"
         )
-    _check_replay_state(replay_state, slots=shape[0], device=device)
+    _check_retained_slot_state(retained_slot_state, slots=shape[0], device=device)
 
 
 def _byte_span(tensor):
@@ -94,28 +94,30 @@ def _byte_span(tensor):
     return first, first + (reach + 1) * tensor.element_size()
 
 
-def _check_separate_replay(replay_state, snapshot):
-    """Raise ``ValueError`` if ``replay_state`` and ``replay_snapshot`` share any element."""
-    if replay_state.numel() == 0 or snapshot.numel() == 0:
+def _check_separate_retained_state(retained_slot_state, snapshot):
+    """Raise ``ValueError`` if ``retained_slot_state`` and ``prepared_round_state`` share any element."""
+    if retained_slot_state.numel() == 0 or snapshot.numel() == 0:
         return
-    state_first, state_last = _byte_span(replay_state)
+    state_first, state_last = _byte_span(retained_slot_state)
     snapshot_first, snapshot_last = _byte_span(snapshot)
     if snapshot_last <= state_first or state_last <= snapshot_first:
         return
     # The spans meet. Row i holds [state_first + i * pitch, + row), and it
     # meets the snapshot exactly when first <= i <= last below.
-    rows = replay_state.shape[0]
-    row = replay_state.shape[1] * replay_state.element_size()
-    pitch = replay_state.stride(0) * replay_state.element_size()
+    rows = retained_slot_state.shape[0]
+    row = retained_slot_state.shape[1] * retained_slot_state.element_size()
+    pitch = retained_slot_state.stride(0) * retained_slot_state.element_size()
     if rows > 1 and pitch >= row:
         first = max(0, (snapshot_first - state_first - row + pitch) // pitch)
         last = min(rows - 1, (snapshot_last - state_first - 1) // pitch)
         if first > last:
             return
-    raise ValueError("replay_state and replay_snapshot must not share memory")
+    raise ValueError(
+        "retained_slot_state and prepared_round_state must not share memory"
+    )
 
 
-def _check_snapshot(snapshot, *, batch, device):
+def _check_prepared_round_state(snapshot, *, batch, device):
     if (
         snapshot.shape != (batch, 2)
         or not snapshot.is_contiguous()
@@ -123,7 +125,7 @@ def _check_snapshot(snapshot, *, batch, device):
         or snapshot.device != device
     ):
         raise ValueError(
-            "replay_snapshot must be contiguous INT32 [requests, 2] "
+            "prepared_round_state must be contiguous INT32 [requests, 2] "
             "(applied count, ring head)"
         )
 
@@ -218,7 +220,7 @@ def materialize(
     )
 
 
-def reset_length(replay_state, *, write_indices, record_slots, page_count):
+def reset_length(retained_slot_state, *, write_indices, record_slots, page_count):
     """Zero the count and ring state of each row whose destination page lies in the pool."""
     if (
         isinstance(page_count, bool)
@@ -226,15 +228,18 @@ def reset_length(replay_state, *, write_indices, record_slots, page_count):
         or page_count < 1
     ):
         raise ValueError("page_count must be a positive page-pool size")
-    _check_replay_state(
-        replay_state, slots=replay_state.shape[0], device=replay_state.device
+    _check_retained_slot_state(
+        retained_slot_state,
+        slots=retained_slot_state.shape[0],
+        device=retained_slot_state.device,
     )
     if (
         write_indices.ndim != 1
         or record_slots.ndim != 1
         or record_slots.numel() < write_indices.numel()
         or any(
-            x.dtype not in (torch.int32, torch.int64) or x.device != replay_state.device
+            x.dtype not in (torch.int32, torch.int64)
+            or x.device != retained_slot_state.device
             for x in (write_indices, record_slots)
         )
     ):
@@ -243,14 +248,14 @@ def reset_length(replay_state, *, write_indices, record_slots, page_count):
         return
     kernels, options = _kernels()
     kernels.retained_reset_length_kernel[(triton.cdiv(write_indices.numel(), 256),)](
-        replay_state,
+        retained_slot_state,
         write_indices,
         record_slots,
         record_slots.stride(0),
-        replay_state.shape[0],
+        retained_slot_state.shape[0],
         page_count,
         write_indices.numel(),
-        replay_state.stride(0),
+        retained_slot_state.stride(0),
         write_indices.stride(0),
         BLOCK=256,
         num_warps=4,
@@ -271,8 +276,8 @@ def batched_commit(
     retained_correction,
     retained_key,
     retained_decay,
-    replay_state,
-    replay_snapshot,
+    retained_slot_state,
+    prepared_round_state,
     request_slots,
     request_stopped,
     draft_token_num,
@@ -346,9 +351,11 @@ def batched_commit(
         )
     records = (retained_correction, retained_key, retained_decay)
     shape = (record_slot_count, layers, num_heads, history_capacity, head_dim)
-    _check_records(records, replay_state, shape, descriptors.device)
-    _check_snapshot(replay_snapshot, batch=batch, device=descriptors.device)
-    _check_separate_replay(replay_state, replay_snapshot)
+    _check_records(records, retained_slot_state, shape, descriptors.device)
+    _check_prepared_round_state(
+        prepared_round_state, batch=batch, device=descriptors.device
+    )
+    _check_separate_retained_state(retained_slot_state, prepared_round_state)
     if request_stopped.ndim != 1 or request_stopped.dtype != torch.bool:
         raise ValueError("request stop flags must be a bool vector")
     if any(
@@ -385,8 +392,8 @@ def batched_commit(
         record_slots,
         request_slots,
         request_stopped,
-        replay_snapshot,
-        replay_state,
+        prepared_round_state,
+        retained_slot_state,
         batch,
         layers,
         read_indices.shape[0],
@@ -397,7 +404,7 @@ def batched_commit(
         record_slots.stride(0),
         record_slot_count,
         request_slots.stride(0),
-        replay_state.stride(0),
+        retained_slot_state.stride(0),
         request_stopped.numel(),
         request_stopped.stride(0),
         *records,
@@ -430,8 +437,8 @@ def batched_prepare(
     retained_correction,
     retained_key,
     retained_decay,
-    replay_state,
-    replay_snapshot,
+    retained_slot_state,
+    prepared_round_state,
     history_capacity,
     draft_token_num,
     num_heads,
@@ -478,9 +485,11 @@ def batched_prepare(
         raise ValueError("retained routing must be integer tensors")
     records = (retained_correction, retained_key, retained_decay)
     shape = (record_slot_count, layers, num_heads, history_capacity, head_dim)
-    _check_records(records, replay_state, shape, descriptors.device)
-    _check_snapshot(replay_snapshot, batch=batch, device=descriptors.device)
-    _check_separate_replay(replay_state, replay_snapshot)
+    _check_records(records, retained_slot_state, shape, descriptors.device)
+    _check_prepared_round_state(
+        prepared_round_state, batch=batch, device=descriptors.device
+    )
+    _check_separate_retained_state(retained_slot_state, prepared_round_state)
     if any(x.device != descriptors.device for x in (*routing, record_slots, *records)):
         raise ValueError("retained preparation tensors must share a device")
     if not layers or not batch:
@@ -500,8 +509,8 @@ def batched_prepare(
         live_indices,
         query_start_loc,
         record_slots,
-        replay_state,
-        replay_snapshot,
+        retained_slot_state,
+        prepared_round_state,
         *records,
         source_indices.shape[0],
         *source_indices.stride(),
@@ -509,7 +518,7 @@ def batched_prepare(
         query_start_loc.stride(0),
         record_slots.stride(0),
         record_slot_count,
-        replay_state.stride(0),
+        retained_slot_state.stride(0),
         *(x.stride() for x in records),
         CAPACITY=history_capacity,
         WINDOW=draft_token_num,
@@ -537,7 +546,7 @@ def batched_materialize(
     retained_correction,
     retained_key,
     retained_decay,
-    replay_state,
+    retained_slot_state,
     draft_token_num,
     history_capacity,
     num_heads,
@@ -597,7 +606,7 @@ def batched_materialize(
         raise ValueError("retained materialization routing must be integer tensors")
     records = (retained_correction, retained_key, retained_decay)
     shape = (record_slot_count, layers, num_heads, history_capacity, head_dim)
-    _check_records(records, replay_state, shape, descriptors.device)
+    _check_records(records, retained_slot_state, shape, descriptors.device)
     if any(x.device != descriptors.device for x in (*routing, *records)):
         raise ValueError("retained materialization tensors must share a device")
     if not layers or max_group_rows == 0 or pages.numel() == 0:
@@ -623,14 +632,14 @@ def batched_materialize(
         group_starts,
         pages,
         record_slots,
-        replay_state,
+        retained_slot_state,
         *records,
         group_count,
         group_starts.stride(0),
         pages.stride(0),
         record_slots.stride(0),
         record_slot_count,
-        replay_state.stride(0),
+        retained_slot_state.stride(0),
         *(x.stride() for x in records),
         CAPACITY=history_capacity,
         WINDOW=draft_token_num,

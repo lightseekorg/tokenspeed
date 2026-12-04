@@ -387,7 +387,7 @@ from one first bound to that pool:
   `init_prefill_graph_state` and `preallocate_verify_workspace` again after
   a rebind, as after a first bind. A probe pool must still hold `max_bs`
   state rows for live dense checkpoints. KDA stores its FP32 records,
-  pre-convolution rings and replay state (one accepted count and one ring
+  pre-convolution rings and `retained_slot_state` (one accepted count and one ring
   state) per request slot in a separate allocation. The backend tree
   covers only itself: the executor's own pool references
   (`token_to_kv_pool`, its cache runtime contract, the drafter's

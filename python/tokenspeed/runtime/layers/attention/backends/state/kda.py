@@ -182,7 +182,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     # starts with count 0 and an unseeded ring.
     workspace_slot_state = (
         "_retained_records",
-        "_replay_state",
+        "_retained_slot_state",
         "_replay_length",
         "_preconv_ring",
     )
@@ -311,8 +311,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # retraction folds and slot resets clear both at once, after every
         # layer has read them. A verify round applies the count only within
         # [0, capacity - window]; past that its prepare folds the records.
-        self._replay_state: torch.Tensor | None = None
-        # Non-owning view into column 0 of _replay_state (_replay_state[:, :1],
+        self._retained_slot_state: torch.Tensor | None = None
+        # Non-owning view into column 0 of _retained_slot_state (_retained_slot_state[:, :1],
         # stride=(2, 1)), not a separate allocation. Sharing one [slots, 2]
         # buffer with ring_state (column 1) keeps both fields paired so commit,
         # fold, and slot reset update or clear them together; this alias exposes
@@ -321,7 +321,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # INT32 [max_bs, 2]: the prepare's per-row snapshot of the applied
         # count and the ring row of the first candidate, which the round's
         # verify and commit read.
-        self._replay_snapshot: torch.Tensor | None = None
+        self._prepared_round_state: torch.Tensor | None = None
         # INT64 [max_bs]: the verify round's decode execution slots, left-aligned
         # so a captured graph reads them at fixed addresses.
         self._decode_execution_slots: torch.Tensor | None = None
@@ -469,7 +469,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if ring is None:
             ring = KdaPreconvRing(
                 self._layer_preconv_ring(layer_id),
-                self._replay_snapshot[:batch_size, 1],
+                self._prepared_round_state[:batch_size, 1],
             )
             self._preconv_rings[key] = ring
         return ring
@@ -492,9 +492,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
     ) -> None:
         """Zero accepted counts and ring states for fresh execution slots."""
         super().reset_execution_workspace(execution_slots, stream=stream)
-        if self._replay_state is not None:
+        if self._retained_slot_state is not None:
             with stream_scope(stream):
-                self._replay_state.index_fill_(0, execution_slots, 0)
+                self._retained_slot_state.index_fill_(0, execution_slots, 0)
 
     @override
     def deferred_decode_state_groups(self) -> frozenset[str]:
@@ -551,7 +551,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 max_group_rows=max_group_rows,
             )
             kda_reset_retained_length(
-                self._replay_state,
+                self._retained_slot_state,
                 write_indices=pages,
                 record_slots=slots,
                 page_count=self._state_page_count(),
@@ -580,7 +580,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_state=self._replay_state,
+            retained_slot_state=self._retained_slot_state,
             history_capacity=capacity,
             draft_token_num=self.speculative_num_draft_tokens,
             num_heads=heads,
@@ -623,7 +623,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 recurrent_layout=self.kda_recurrent_layout,
                 conv_pool=conv_states,
                 preconv=self._layer_preconv_ring(layer_id),
-                ring_state=self._replay_state[:, 1:],
+                ring_state=self._retained_slot_state[:, 1:],
             )
             # The scan starts from the gathered logical state and stores a
             # dense one into the live page, so these rows' execution slots
@@ -633,7 +633,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # last layer's gather, in a launch ordered behind it.
             if layer_id == self._state_layer_ids()[-1]:
                 kda_reset_retained_length(
-                    self._replay_state,
+                    self._retained_slot_state,
                     write_indices=live_indices,
                     record_slots=slots,
                     page_count=recurrent_states.shape[0],
@@ -687,11 +687,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 dtype=torch.float32,
                 device=self.device,
             )
-            self._replay_state = torch.zeros(
+            self._retained_slot_state = torch.zeros(
                 (self._record_slot_count, 2), dtype=torch.int32, device=self.device
             )
-            self._replay_length = self._replay_state[:, :1]
-            self._replay_snapshot = torch.zeros(
+            self._replay_length = self._retained_slot_state[:, :1]
+            self._prepared_round_state = torch.zeros(
                 (self.max_bs, 2), dtype=torch.int32, device=self.device
             )
             self._decode_execution_slots = torch.zeros(
@@ -773,7 +773,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     max_group_rows=1,
                 )
                 kda_reset_retained_length(
-                    self._replay_state,
+                    self._retained_slot_state,
                     write_indices=pad_page,
                     record_slots=pad_slot,
                     page_count=self._state_page_count(),
@@ -863,8 +863,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_state=self._replay_state,
-            replay_snapshot=self._replay_snapshot[: record_slots.numel()],
+            retained_slot_state=self._retained_slot_state,
+            prepared_round_state=self._prepared_round_state[: record_slots.numel()],
             history_capacity=capacity,
             draft_token_num=self.speculative_num_draft_tokens,
             num_heads=heads,
@@ -883,7 +883,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         payload_bytes = (
             self._preconv_ring.nbytes
             + self._retained_records.nbytes
-            + self._replay_state.nbytes
+            + self._retained_slot_state.nbytes
         )
         metadata_bytes = sum(
             tensor.nbytes
@@ -891,7 +891,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 self._replay_descriptors,
                 self._replay_group_indices,
                 self._decode_execution_slots,
-                self._replay_snapshot,
+                self._prepared_round_state,
             )
             if tensor is not None
         )
@@ -1148,8 +1148,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_state=self._replay_state,
-            replay_snapshot=self._replay_snapshot[:bs],
+            retained_slot_state=self._retained_slot_state,
+            prepared_round_state=self._prepared_round_state[:bs],
             request_slots=self._decode_request_slots[:bs],
             request_stopped=self._request_stopped,
             draft_token_num=draft_token_num,

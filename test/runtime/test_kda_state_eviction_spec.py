@@ -102,7 +102,7 @@ def _logical_window(backend, layer, page, request_slot):
     if backend._preconv_ring is None:
         # No decode has allocated the request-slot workspace yet.
         return conv
-    ring_state = int(backend._replay_state[request_slot, 1].item())
+    ring_state = int(backend._retained_slot_state[request_slot, 1].item())
     if ring_state:
         ring = backend._preconv_ring[
             request_slot, backend._descriptor_row_by_layer[layer]

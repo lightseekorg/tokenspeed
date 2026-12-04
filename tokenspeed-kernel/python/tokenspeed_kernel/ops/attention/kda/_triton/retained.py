@@ -190,7 +190,7 @@ def retained_materialize_kernel(
     do_not_specialize_on_alignment=["indices", "record_slots"],
 )
 def retained_reset_length_kernel(
-    replay_state,
+    retained_slot_state,
     indices,
     record_slots,
     slot_stride,
@@ -213,8 +213,8 @@ def retained_reset_length_kernel(
     )
     # The count and the ring state clear together: an unseeded ring reseeds
     # from the page that now holds the dense state.
-    tl.store(replay_state + slot * length_stride, 0, mask=valid)
-    tl.store(replay_state + slot * length_stride + 1, 0, mask=valid)
+    tl.store(retained_slot_state + slot * length_stride, 0, mask=valid)
+    tl.store(retained_slot_state + slot * length_stride + 1, 0, mask=valid)
 
 
 @triton.jit
@@ -398,7 +398,7 @@ def retained_publish_rows(
     request_slots,
     request_stopped,
     snapshot,
-    replay_state,
+    retained_slot_state,
     block,
     batch,
     layers,
@@ -480,7 +480,7 @@ def retained_publish_rows(
     head = tl.where(
         head >= WINDOW + _RING_HISTORY, head - (WINDOW + _RING_HISTORY), head
     )
-    slot_state = replay_state + record_slot * state_stride
+    slot_state = retained_slot_state + record_slot * state_stride
     tl.store(slot_state, tl.where(stopped, 0, old + take).to(tl.int32), mask=carried)
     tl.store(slot_state + 1, tl.where(stopped, 0, head + 1).to(tl.int32), mask=carried)
 
@@ -657,7 +657,7 @@ def retained_batched_commit_kernel(
     request_slots,
     request_stopped,
     snapshot,
-    replay_state,
+    retained_slot_state,
     batch,
     layers,
     group_count,
@@ -705,7 +705,7 @@ def retained_batched_commit_kernel(
             request_slots,
             request_stopped,
             snapshot,
-            replay_state,
+            retained_slot_state,
             program,
             batch,
             layers,
@@ -797,7 +797,7 @@ def retained_batched_prepare_kernel(
     lives,
     starts,
     record_slots,
-    replay_state,
+    retained_slot_state,
     snapshot,
     correction,
     retained_key,
@@ -856,8 +856,10 @@ def retained_batched_prepare_kernel(
     )
     # The accepted count and the ring state belong to the record slot, not
     # to either page.
-    count = tl.load(replay_state + slot * state_stride, mask=resident, other=0)
-    ring_state = tl.load(replay_state + slot * state_stride + 1, mask=resident, other=0)
+    count = tl.load(retained_slot_state + slot * state_stride, mask=resident, other=0)
+    ring_state = tl.load(
+        retained_slot_state + slot * state_stride + 1, mask=resident, other=0
+    )
     overflow = (count < 0) | (count > CAPACITY - WINDOW)
     if (layer == 0) & (tl.program_id(2) == 0):
         tl.store(snapshot + row * 2, tl.where(overflow, 0, count))
@@ -978,7 +980,7 @@ def retained_batched_materialize_kernel(
     group_starts,
     pages,
     record_slots,
-    replay_state,
+    retained_slot_state,
     correction,
     retained_key,
     retained_decay,
@@ -1021,8 +1023,8 @@ def retained_batched_materialize_kernel(
     slot = tl.load(record_slots + idx * record_slot_stride).to(tl.int64)
     if not ((page > 0) & (page < pages_cap) & (slot >= 0) & (slot < record_slot_count)):
         return
-    count = tl.load(replay_state + slot * state_stride)
-    seeded = tl.load(replay_state + slot * state_stride + 1)
+    count = tl.load(retained_slot_state + slot * state_stride)
+    seeded = tl.load(retained_slot_state + slot * state_stride + 1)
     if seeded > 0:
         ring = tl.load(base + _RING).to(tl.pointer_type(CONV))
         conv = tl.load(base + _CONV).to(tl.pointer_type(CONV))

@@ -11,7 +11,7 @@ Materialization casts the result to the dense base dtype.
 
 Each slot also keeps a per-layer pre-convolution ring (`KdaPreconvRing`) of
 `R = T + 3` raw QKV rows in `conv_state.dtype` with disjoint row/slot strides,
-paired with an INT32 `[slots, 2]` replay state `(count, ring_state)` where
+paired with an INT32 `[slots, 2]` retained slot state `(count, ring_state)` where
 `ring_state == 0` means unseeded and `> 0` stores `head + 1`. Seeding fills
 rows `0..2` from the source page's taps (`head = 3`); verify reads `(head - 3 +
 i) mod R` and writes candidate `t` to `(head + t) mod R` without overlap.
@@ -46,7 +46,7 @@ public wrapper's in-place state updates and persistent GPU scratch.
 history, and packed request boundaries. For each batch row,
 `live_state_indices` selects the private physical page and `record_slots`
 selects the record storage, the ring rows and the count (`history.length`, the
-count column of the replay state). Record slot zero is
+count column of `retained_slot_state`). Record slot zero is
 valid. Shared source pages hold dense checkpoints; the slot of a request
 starting from one holds no accepted records. Each live destination may alias
 only its own source.
@@ -73,7 +73,7 @@ Rejected candidate suffixes need no clearing.
 Commit is a single launch over the refreshed `[groups, batch]` page bank and
 UINT64 `[layers, 13]` descriptors (ring/conv pointers, page count, ring/conv
 strides, v-major recurrent pointer/strides, ring slot stride). Reading `(eff,
-head)` from `replay_snapshot` (`[requests, 2]`): the first `cdiv(batch, 256)`
+head)` from `prepared_round_state` (`[requests, 2]`): the first `cdiv(batch, 256)`
 programs publish each carried slot's `(eff + take, next_head + 1)` (or `(0, 0)`
 when `request_stopped[request_slot]` is set); the remaining
 `layers x min(heads, 16)` programs visit only ended rows to fold records and
@@ -130,7 +130,7 @@ states. Once per verify round before forward,
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
 A request whose ring state is 0 gets ring rows 0..2 of every layer it takes
 part in seeded from its source page's three convolution taps (its verify starts
-at ring head 3), and the launch writes each row's snapshot `(eff, head)`.
+at ring head 3), and the launch writes each row's `prepared_round_state` `(eff, head)`.
 Records overflow and page moves leave the ring alone. Padding rows keep their
 pages and rings; heads are split across programs only when SM occupancy would
 otherwise be low.

@@ -777,7 +777,7 @@ slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 Each execution slot also keeps a per-layer pre-convolution ring of `R = T + 3`
 raw QKV rows (`T = draft_token_num`) in `conv_state.dtype`, paired with a shared
 INT32 ring state (`0` when unseeded, else `head + 1`) alongside the accepted
-count in the `[slots, 2]` replay state. Verify reads the 3 rows before `head`
+count in `[slots, 2]` `retained_slot_state`. Verify reads the 3 rows before `head`
 and writes candidate `t` to `(head + t) mod R` without overlap; no ongoing
 decode round writes a block's `conv_state`.
 
@@ -825,7 +825,7 @@ boundaries (all clearing `(count, ring_state)` to `(0, 0)` afterward):
 - **Prefill continuation**: each layer's gather writes seeded ring rows over copied taps before prefill convolution, and a single reset clears `(count, ring_state)` after the last KDA layer.
 
 Overflow folds, page moves, and `weights` memory-saver release/resume do not
-materialize or clear the ring (the ring and replay state live in the restorable
+materialize or clear the ring (the ring and `retained_slot_state` live in the restorable
 region). Published or imaged blocks are self-contained dense checkpoints.
 
 Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
@@ -838,9 +838,9 @@ landings, request-row rebinds, or restores.
 
 Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
 `3 * heads * head_dim` elements, independent of `--kda-history-capacity`), and
-replay state to `RequestSlotLayout(max_bs).capacity` rows via
+`retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
 `kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
-prepare snapshots are budgeted by verify batch size; prefill-only engines
+`prepared_round_state` is budgeted by verify batch size; prefill-only engines
 allocate no decode records. On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
 4,608 BF16 channels): 4.245 MiB ring + 19.41 MiB FP32 records + 8 B state =
 23.65 MiB/slot. Adding LCM pages grows dense checkpoint capacity without

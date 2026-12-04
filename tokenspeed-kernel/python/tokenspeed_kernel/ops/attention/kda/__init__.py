@@ -1252,19 +1252,19 @@ def kda_materialize_retained_state(
 
 
 def kda_reset_retained_length(
-    replay_state: torch.Tensor,
+    retained_slot_state: torch.Tensor,
     *,
     write_indices: torch.Tensor,
     record_slots: torch.Tensor,
     page_count: int,
 ) -> None:
-    """Clear INT32 ``[record_slots, 2]`` ``replay_state`` to ``(0, 0)`` for rows with
+    """Clear INT32 ``[record_slots, 2]`` ``retained_slot_state`` to ``(0, 0)`` for rows with
     valid ``write_indices`` in ``(0, page_count)``.
     """
     from tokenspeed_kernel.ops.attention.kda._retained import reset_length
 
     reset_length(
-        replay_state,
+        retained_slot_state,
         write_indices=write_indices,
         record_slots=record_slots,
         page_count=page_count,
@@ -1275,7 +1275,7 @@ def resolve_kda_batched_retained_commit(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
     """Resolve the single-launch cross-layer retained commit kernel: publishes
-    ``replay_state`` from ``replay_snapshot`` and materializes records + ring taps
+    ``retained_slot_state`` from ``prepared_round_state`` and materializes records + ring taps
     into live pages for ended requests.
     """
     return _resolve_batched_retained(
@@ -1291,7 +1291,7 @@ def resolve_kda_batched_retained_prepare(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
     """Resolve the cross-layer retained prepare kernel: folds overflowing counts, copies
-    moved dense bases, seeds unseeded rings from source pages, and writes ``replay_snapshot``.
+    moved dense bases, seeds unseeded rings from source pages, and writes ``prepared_round_state``.
     """
     return _resolve_batched_retained(
         "kda_retained_prepare",

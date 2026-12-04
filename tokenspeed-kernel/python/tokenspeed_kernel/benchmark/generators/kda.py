@@ -832,8 +832,8 @@ def prepare_kda_retained_commit(
     # Every layer shares a request's count and ring state; its verify read
     # the round's start, and the prepare's snapshot holds the applied count
     # and the ring head of a first round.
-    replay_state = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
-    verified = replay_state[:, :1].clone()
+    retained_slot_state = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
+    verified = retained_slot_state[:, :1].clone()
     snapshot = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
     snapshot[:, 1] = 3
     layer_inputs, descriptors = [], []
@@ -846,7 +846,7 @@ def prepare_kda_retained_commit(
             reads,
             live,
             slots,
-            replay_state,
+            retained_slot_state,
             verified,
             snapshot[:, 1],
         )
@@ -869,7 +869,7 @@ def prepare_kda_retained_commit(
         )
         layer_inputs.append(layer)
     descriptors = torch.tensor(descriptors, device="cuda", dtype=torch.uint64)
-    initial_state = replay_state.clone()
+    initial_state = retained_slot_state.clone()
     group_indices = torch.arange(layers, device="cuda", dtype=torch.int32) // (
         layers // groups
     )
@@ -890,7 +890,7 @@ def prepare_kda_retained_commit(
     def reset():
         # Only the counts and ring states change: the ring keeps the requests'
         # convolution inputs, so no page is written.
-        replay_state.copy_(initial_state)
+        retained_slot_state.copy_(initial_state)
 
     def invoke():
         # Keep the layers' tensors alive while descriptors contain their addresses.
@@ -907,8 +907,8 @@ def prepare_kda_retained_commit(
             retained_correction=records[0],
             retained_key=records[1],
             retained_decay=records[2],
-            replay_state=replay_state,
-            replay_snapshot=snapshot,
+            retained_slot_state=retained_slot_state,
+            prepared_round_state=snapshot,
             request_slots=request_slots,
             request_stopped=request_stopped,
             draft_token_num=window,

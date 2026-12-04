@@ -33,7 +33,7 @@ def replay_length(slots, *, pad=0, device="cuda"):
     return torch.zeros(slots, 2 + pad, device=device, dtype=torch.int32)[:, :1]
 
 
-def replay_state(history):
+def retained_slot_state(history):
     """Return the INT32 [slots, 2] (count, ring_state) buffer backing history.length."""
     length = history.length
     slots = length.shape[0]
@@ -75,7 +75,7 @@ def preconv_ring(history, rows, channels, *, width, dtype=torch.bfloat16):
 
 def ring_taps(history, preconv, slot):
     """Return a slot's 3 ring rows before its published head as [channels, 3]."""
-    state = int(replay_state(history)[slot, 1])
+    state = int(retained_slot_state(history)[slot, 1])
     if state == 0:
         return None
     rows = preconv.rows.shape[1]
@@ -234,8 +234,8 @@ def prepare_history(
         retained_correction=history.correction[:, None],
         retained_key=history.key[:, None],
         retained_decay=history.decay[:, None],
-        replay_state=replay_state(history),
-        replay_snapshot=snapshot(history, read_indices.numel()),
+        retained_slot_state=retained_slot_state(history),
+        prepared_round_state=snapshot(history, read_indices.numel()),
         history_capacity=history.correction.shape[2],
         draft_token_num=draft_token_num,
         num_heads=heads,
@@ -297,7 +297,7 @@ def check_fused_retained_append(
     reference_history.length.copy_(history.length)
     initial = [
         value.clone()
-        for value in (x["state_pool"], x["conv_states"], replay_state(history))
+        for value in (x["state_pool"], x["conv_states"], retained_slot_state(history))
     ]
     prefix_before = [
         field[:, :, :accepted].clone()
@@ -372,7 +372,7 @@ def check_fused_retained_append(
                 x["mixed_qkv"][begin : begin + width].to(records.preconv.rows.dtype),
             )
     for actual, before in zip(
-        (x["state_pool"], x["conv_states"], replay_state(history)), initial
+        (x["state_pool"], x["conv_states"], retained_slot_state(history)), initial
     ):
         torch.testing.assert_close(actual, before, atol=0, rtol=0)
     for field, before in zip(
@@ -395,7 +395,7 @@ def check_fused_retained_append(
     assert history.length[slots, 0].tolist() == [accepted + 1, accepted + width]
     # The first round seeded the ring and started at row 3; the commit moved
     # the published head past the window.
-    assert replay_state(history)[slots, 1].tolist() == [
+    assert retained_slot_state(history)[slots, 1].tolist() == [
         (3 + take) % (width + 3) + 1 for take in (1, width)
     ]
     torch.testing.assert_close(x["state_pool"], initial[0], atol=0, rtol=0)
@@ -557,8 +557,8 @@ def _run_commit(
         retained_correction=history.correction[:, None],
         retained_key=history.key[:, None],
         retained_decay=history.decay[:, None],
-        replay_state=replay_state(history),
-        replay_snapshot=snapshot(history, accepted.numel()),
+        retained_slot_state=retained_slot_state(history),
+        prepared_round_state=snapshot(history, accepted.numel()),
         request_slots=history.record_slots,
         request_stopped=request_stopped,
         draft_token_num=width,
@@ -715,7 +715,7 @@ def materialize(case):
         retained_correction=history.correction.unsqueeze(1),
         retained_key=history.key.unsqueeze(1),
         retained_decay=history.decay.unsqueeze(1),
-        replay_state=replay_state(history),
+        retained_slot_state=retained_slot_state(history),
         draft_token_num=records.preconv.window,
         history_capacity=capacity,
         num_heads=heads,
@@ -724,7 +724,7 @@ def materialize(case):
         recurrent_state_dtype=state.dtype,
     )
     kda.kda_reset_retained_length(
-        replay_state(history),
+        retained_slot_state(history),
         write_indices=pages,
         record_slots=history.record_slots,
         page_count=case["state"].shape[0],

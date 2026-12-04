@@ -154,7 +154,7 @@ def _disable_ring(harness, rpis, pages):
         max_group_rows = max(max_group_rows, len(ids))
         group_starts.append(len(page_list))
     if max_group_rows > 0:
-        ring_only = backend._replay_state.clone()
+        ring_only = backend._retained_slot_state.clone()
         ring_only[:, 0] = 0
         correction, key, decay = backend._retained_records.unbind(2)
         _, _, heads, capacity, dim = correction.shape
@@ -170,7 +170,7 @@ def _disable_ring(harness, rpis, pages):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_state=ring_only,
+            retained_slot_state=ring_only,
             draft_token_num=backend.speculative_num_draft_tokens,
             history_capacity=capacity,
             num_heads=heads,
@@ -178,7 +178,7 @@ def _disable_ring(harness, rpis, pages):
             conv_state_dtype=conv.dtype,
             recurrent_state_dtype=backend._retained_state_dtype,
         )
-    backend._replay_state[rpis, 1] = 0
+    backend._retained_slot_state[rpis, 1] = 0
 
 
 def _conv_pages(harness, pages):
@@ -350,7 +350,9 @@ def test_acceptance_patterns_wrap_the_ring_like_a_reset_every_round(
             for turn, head, take in zip(turns, heads, takes)
         ]
         heads = [(head + take) % rows for head, take in zip(heads, takes)]
-        assert steady.backend._replay_state[rpis, 1].tolist() == [h + 1 for h in heads]
+        assert steady.backend._retained_slot_state[rpis, 1].tolist() == [
+            h + 1 for h in heads
+        ]
         _assert_same_requests(steady, reset, pages, pages, (rpis, rpis))
         _check_reference(steady, first, pages, rpis, expected, raw_gate=raw_gate)
         if raw_gate:
@@ -408,7 +410,7 @@ def test_records_overflow_folds_while_the_ring_keeps_its_window(history_capacity
             for count, over, take in zip(counts, overflow, accepted)
         ]
         heads = [(head + take) % rows for head, take in zip(heads, accepted)]
-        assert steady.backend._replay_state[rpis].tolist() == [
+        assert steady.backend._retained_slot_state[rpis].tolist() == [
             [count, head + 1] for count, head in zip(counts, heads)
         ]
         _assert_same_requests(steady, reset, pages, pages, (rpis, rpis))
@@ -466,8 +468,8 @@ def test_page_moves_leave_the_ring_and_the_pages_convolution_alone():
             _decode_round(static, rpis, homes, seq_lens, inputs, accepted),
         )
         _assert_same_requests(moved, static, sets[live], homes, (rpis, rpis))
-        assert moved.backend._replay_state[rpis[1:], 1].tolist() == (
-            static.backend._replay_state[rpis[1:], 1].tolist()
+        assert moved.backend._retained_slot_state[rpis[1:], 1].tolist() == (
+            static.backend._retained_slot_state[rpis[1:], 1].tolist()
         )
         if move and round_index < 8:
             for layer in moved.backend._state_layer_ids():
@@ -476,7 +478,7 @@ def test_page_moves_leave_the_ring_and_the_pages_convolution_alone():
                 assert torch.all(conv[sets[live][group]] == 7.0)
         seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
     # The ended request's live page holds its window, as the static run's.
-    assert moved.backend._replay_state[rpis[0]].tolist() == [0, 0]
+    assert moved.backend._retained_slot_state[rpis[0]].tolist() == [0, 0]
     for layer in moved.backend._state_layer_ids():
         group = moved.pool.state_group_by_layer[layer]
         _assert_same_bits(
@@ -503,7 +505,7 @@ def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
         # A previous owner of the other slot decodes and leaves it seeded.
         for round_index in range(2):
             harness.round([other], previous, [9 + round_index], 3604 + round_index, [2])
-    assert restored.backend._replay_state[other].tolist()[1] > 0
+    assert restored.backend._retained_slot_state[other].tolist()[1] > 0
     tracked = {
         layer: (conv.clone(), recurrent.float().clone())
         for layer, (conv, recurrent) in values.items()
@@ -522,7 +524,10 @@ def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
         seq_lens = [seq_lens[0] + accepted[0]]
     # Six accepted updates are still records the fold must apply, and the
     # ring head (seeded at row 3) wrapped.
-    assert restored.backend._replay_state[victim].tolist() == [6, 9 % (width + 3) + 1]
+    assert restored.backend._retained_slot_state[victim].tolist() == [
+        6,
+        9 % (width + 3) + 1,
+    ]
     windows = {
         layer: _logical_conv(
             restored, layer, pages[restored.pool.state_group_by_layer[layer]], [victim]
@@ -535,7 +540,7 @@ def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
     }
     for harness in (restored, stayed):
         harness.backend.fold_deferred_state(folds, stream=torch.cuda.current_stream())
-        assert harness.backend._replay_state[victim].tolist() == [0, 0]
+        assert harness.backend._retained_slot_state[victim].tolist() == [0, 0]
         _assert_dense_pages_follow(harness, pages, tracked)
     for layer, window in windows.items():
         group = restored.pool.state_group_by_layer[layer]
@@ -547,7 +552,7 @@ def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
     restored.backend.reset_execution_workspace(
         torch.tensor([other], device=DEV), stream=torch.cuda.current_stream()
     )
-    assert restored.backend._replay_state[other].tolist() == [0, 0]
+    assert restored.backend._retained_slot_state[other].tolist() == [0, 0]
     _assert_dense_pages_follow(restored, image, tracked)
     for round_index in range(4):
         accepted = [width - round_index % 2]
@@ -586,7 +591,9 @@ def test_a_prefill_continuation_materializes_a_decoding_slots_ring(draft_tokens)
         _disable_ring(reset, rpis, pages)
         seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
     # Five full windows wrapped slot 1's ring head.
-    assert steady.backend._replay_state[1, 1].item() == (3 + 5 * width) % rows + 1
+    assert (
+        steady.backend._retained_slot_state[1, 1].item() == (3 + 5 * width) % rows + 1
+    )
 
     prompt, count = 5, max(1, width - 1)
     inputs = {
@@ -674,12 +681,12 @@ def test_a_prefill_continuation_materializes_a_decoding_slots_ring(draft_tokens)
         )
         return outputs
 
-    head = steady.backend._replay_state[2, 1].item() - 1
+    head = steady.backend._retained_slot_state[2, 1].item() - 1
     outputs = mixed_forward(steady)
     _assert_same_outputs(outputs, mixed_forward(reset))
     _disable_ring(reset, rpis[1:], {group: ids[1:] for group, ids in pages.items()})
-    assert steady.backend._replay_state[1].tolist() == [0, 0]
-    assert steady.backend._replay_state[2, 1].item() == (head + count) % rows + 1
+    assert steady.backend._retained_slot_state[1].tolist() == [0, 0]
+    assert steady.backend._retained_slot_state[2, 1].item() == (head + count) % rows + 1
     _assert_same_requests(steady, reset, pages, pages, (rpis, rpis))
     for layer, output, prefill, decode in zip(
         steady.layer_ids, outputs, prompt_outputs, decode_outputs, strict=True
@@ -716,7 +723,7 @@ def test_a_prefill_continuation_materializes_a_decoding_slots_ring(draft_tokens)
     )
     # The continued slot's ring was reseeded from its page: its head is
     # three rows past the seed plus the round's acceptance.
-    assert steady.backend._replay_state[1, 1].item() == (3 + width) % rows + 1
+    assert steady.backend._retained_slot_state[1, 1].item() == (3 + width) % rows + 1
     _check_reference(steady, first, pages, rpis, expected, raw_gate=True)
 
 
@@ -734,7 +741,7 @@ def test_reset_execution_workspace_reseeds_reused_slot_from_new_page():
         _write_pages(harness, old_pages, old_values)
         for round_index in range(3):
             harness.round([slot], old_pages, [9 + width * round_index], 3803, [width])
-    assert reused.backend._replay_state[slot].tolist() == [
+    assert reused.backend._retained_slot_state[slot].tolist() == [
         3 * width,
         (3 + 3 * width) % (width + 3) + 1,
     ]
@@ -745,7 +752,7 @@ def test_reset_execution_workspace_reseeds_reused_slot_from_new_page():
     reused.backend.reset_execution_workspace(
         torch.tensor([slot], device=DEV), stream=stream
     )
-    assert reused.backend._replay_state[slot].tolist() == [0, 0]
+    assert reused.backend._retained_slot_state[slot].tolist() == [0, 0]
     # A fold on an unseeded slot leaves the transferred page untouched.
     reused.backend.fold_deferred_state(
         {
@@ -882,8 +889,8 @@ def _check_ring_lifecycle_survives_release_on_cuda():
     with saver.named_region("runtime_states"):
         reused = torch.tensor([5], dtype=torch.int64, device=DEV)
     backend.reset_execution_workspace(reused, stream=torch.cuda.current_stream())
-    assert backend._replay_state[[1, 5]].tolist() == [[0, 0], [0, 0]]
-    assert backend._replay_state[3, 1].item() > 0
+    assert backend._retained_slot_state[[1, 5]].tolist() == [[0, 0], [0, 0]]
+    assert backend._retained_slot_state[3, 1].item() > 0
     # New owners of slots 1 and 5 decode on their own pages.
     successors = _pages(rpis, first=11)
     following = {
@@ -893,9 +900,9 @@ def _check_ring_lifecycle_survives_release_on_cuda():
     seq_lens = [seq_lens[0], 30, 30]
     persistent = {
         "ring": backend._preconv_ring,
-        "replay_state": backend._replay_state,
+        "retained_slot_state": backend._retained_slot_state,
         "records": backend._retained_records,
-        "snapshot": backend._replay_snapshot,
+        "snapshot": backend._prepared_round_state,
         "descriptors": backend._replay_descriptors.view(torch.int64),
     }
     pointers = {name: tensor.data_ptr() for name, tensor in persistent.items()}
@@ -912,7 +919,7 @@ def _check_ring_lifecycle_survives_release_on_cuda():
     snapshot = {name: tensor.cpu() for name, tensor in persistent.items()}
     page_snapshot = host_pages()
     expected = round_(following, seq_lens, 3980, [2, width, 1])
-    after = (backend._preconv_ring.cpu(), backend._replay_state.cpu())
+    after = (backend._preconv_ring.cpu(), backend._retained_slot_state.cpu())
     # Put back everything the round changed, so it can run again.
     for name, tensor in persistent.items():
         tensor.copy_(snapshot[name])
@@ -939,13 +946,13 @@ def _check_ring_lifecycle_survives_release_on_cuda():
             assert torch.equal(_bits(tensor.cpu()), _bits(snapshot[name]))
         for key, host in host_pages().items():
             assert torch.equal(_bits(host), _bits(page_snapshot[key]))
-        assert backend._replay_state[[1, 5]].tolist() == [[0, 0], [0, 0]]
+        assert backend._retained_slot_state[[1, 5]].tolist() == [[0, 0], [0, 0]]
     for got, want in zip(
         round_(following, seq_lens, 3980, [2, width, 1]), expected, strict=True
     ):
         assert torch.equal(_bits(got), _bits(want))
     assert torch.equal(_bits(backend._preconv_ring.cpu()), _bits(after[0]))
-    assert torch.equal(backend._replay_state.cpu(), after[1])
+    assert torch.equal(backend._retained_slot_state.cpu(), after[1])
 
 
 @pytest.mark.skipif(
@@ -996,8 +1003,8 @@ def test_far_record_slots_address_rings_and_records_past_int32():
             _decode_round(near, near_slots, pages, seq_lens, inputs, accepted),
         )
         assert (
-            far.backend._replay_state[far_slots].tolist()
-            == near.backend._replay_state[near_slots].tolist()
+            far.backend._retained_slot_state[far_slots].tolist()
+            == near.backend._retained_slot_state[near_slots].tolist()
         )
         _assert_same_bits(
             far.backend._preconv_ring[far_slots], near.backend._preconv_ring[near_slots]
@@ -1012,7 +1019,7 @@ def test_far_record_slots_address_rings_and_records_past_int32():
             },
             stream=torch.cuda.current_stream(),
         )
-    assert far.backend._replay_state[far_slots].tolist() == [[0, 0], [0, 0]]
+    assert far.backend._retained_slot_state[far_slots].tolist() == [[0, 0], [0, 0]]
     for layer in far.backend._state_layer_ids():
         ids = pages[far.pool.state_group_by_layer[layer]]
         for name in ("conv_state", "recurrent_state"):
@@ -1174,7 +1181,7 @@ def test_the_recipe_prices_the_ring_rows_the_backend_allocates(draft_tokens):
     assert slot_bytes == (
         harness.backend._retained_records[0].nbytes
         + ring[0].nbytes
-        + harness.backend._replay_state[0].nbytes
+        + harness.backend._retained_slot_state[0].nbytes
     )
     if draft_tokens == 4:
         assert ring[0].nbytes == 4_451_328
@@ -1370,7 +1377,11 @@ def test_the_backends_split_verify_validates_operands_before_producers(
             len(outputs) == len(gate_calls) == len(conv_calls) == len(harness.layer_ids)
         )
         return
-    watched = (backend._preconv_ring, backend._replay_state, backend._retained_records)
+    watched = (
+        backend._preconv_ring,
+        backend._retained_slot_state,
+        backend._retained_records,
+    )
     torch.cuda.synchronize()
     before = [v.clone() for v in watched]
     with pytest.raises(ValueError, match=match):

@@ -467,7 +467,7 @@ def retained_materialize_kernel(
     do_not_specialize_on_alignment=["indices", "record_slots"],
 )
 def retained_reset_length_kernel(
-    replay_state,
+    retained_slot_state,
     indices,
     record_slots,
     slot_stride,
@@ -491,8 +491,8 @@ def retained_reset_length_kernel(
     valid = (
         (row < rows) & (page > 0) & (page < pages) & (slot >= 0) & (slot < slot_count)
     )
-    gl.store(replay_state + slot * length_stride, 0, mask=valid)
-    gl.store(replay_state + slot * length_stride + 1, 0, mask=valid)
+    gl.store(retained_slot_state + slot * length_stride, 0, mask=valid)
+    gl.store(retained_slot_state + slot * length_stride + 1, 0, mask=valid)
 
 
 @gluon.jit
@@ -635,7 +635,7 @@ def retained_publish_rows(
     request_slots,
     request_stopped,
     snapshot,
-    replay_state,
+    retained_slot_state,
     block,
     batch,
     layers,
@@ -719,7 +719,7 @@ def retained_publish_rows(
     head = gl.where(
         head >= WINDOW + _RING_HISTORY, head - (WINDOW + _RING_HISTORY), head
     )
-    slot_state = replay_state + record_slot * state_stride
+    slot_state = retained_slot_state + record_slot * state_stride
     gl.store(slot_state, gl.where(stopped, 0, old + take).to(gl.int32), mask=carried)
     gl.store(slot_state + 1, gl.where(stopped, 0, head + 1).to(gl.int32), mask=carried)
 
@@ -894,7 +894,7 @@ def retained_batched_commit_kernel(
     request_slots,
     request_stopped,
     snapshot,
-    replay_state,
+    retained_slot_state,
     batch,
     layers,
     group_count,
@@ -943,7 +943,7 @@ def retained_batched_commit_kernel(
             request_slots,
             request_stopped,
             snapshot,
-            replay_state,
+            retained_slot_state,
             program,
             batch,
             layers,
@@ -1035,7 +1035,7 @@ def retained_batched_materialize_kernel(
     group_starts,
     pages,
     record_slots,
-    replay_state,
+    retained_slot_state,
     correction,
     retained_key,
     retained_decay,
@@ -1077,8 +1077,8 @@ def retained_batched_materialize_kernel(
     slot = gl.load(record_slots + idx * record_slot_stride).to(gl.int64)
     if not ((page > 0) & (page < pages_cap) & (slot >= 0) & (slot < record_slot_count)):
         return
-    count = gl.load(replay_state + slot * state_stride)
-    seeded = gl.load(replay_state + slot * state_stride + 1)
+    count = gl.load(retained_slot_state + slot * state_stride)
+    seeded = gl.load(retained_slot_state + slot * state_stride + 1)
     if seeded > 0:
         ring = gl.load(base + _RING).to(gl.pointer_type(CONV))
         conv = gl.load(base + _CONV).to(gl.pointer_type(CONV))

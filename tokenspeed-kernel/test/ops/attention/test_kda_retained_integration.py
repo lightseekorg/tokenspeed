@@ -28,7 +28,7 @@ import torch
 from kda_retained_reference import (
     preconv_ring,
     prepare_history,
-    replay_state,
+    retained_slot_state,
     snapshot,
 )
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
@@ -135,7 +135,7 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
     expected_conv = conv.clone()
     expected_conv[3] = taps(2, 2)
     expected_conv[5] = taps(1, 6)
-    replay_state(history)[:, 1] = torch.tensor([0, 6, 2], device="cuda")
+    retained_slot_state(history)[:, 1] = torch.tensor([0, 6, 2], device="cuda")
     before = [
         x.clone()
         for x in (
@@ -143,7 +143,7 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
             history.correction,
             history.key,
             history.decay,
-            replay_state(history),
+            retained_slot_state(history),
             ring,
         )
     ]
@@ -154,7 +154,7 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
         recurrent_layout=layout,
         conv_pool=conv,
         preconv=ring,
-        ring_state=replay_state(history)[:, 1:],
+        ring_state=retained_slot_state(history)[:, 1:],
     )
     torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
@@ -164,13 +164,13 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
             history.correction,
             history.key,
             history.decay,
-            replay_state(history),
+            retained_slot_state(history),
             ring,
         ),
         before,
     ):
         torch.testing.assert_close(value, original, atol=0, rtol=0)
-    state = replay_state(history)
+    state = retained_slot_state(history)
     state.copy_(torch.tensor([[5, 2], [6, 3], [7, 4]], device="cuda"))
     # Rows own slots 2, 0, 1 and -1. A nonpositive page keeps slot 0's count
     # and ring state, and a page past the pool keeps slot 1's, as
@@ -271,7 +271,7 @@ def _launch_fold(
         retained_correction=records[0],
         retained_key=records[1],
         retained_decay=records[2],
-        replay_state=state_rows,
+        retained_slot_state=state_rows,
         draft_token_num=draft_token_num,
         history_capacity=capacity,
         num_heads=heads,
@@ -299,7 +299,7 @@ def _fold_page_args(state, history, pages, *, ring=None, conv=None, draft_token_
         retained_correction=history.correction.unsqueeze(1),
         retained_key=history.key.unsqueeze(1),
         retained_decay=history.decay.unsqueeze(1),
-        replay_state=replay_state(history),
+        retained_slot_state=retained_slot_state(history),
         draft_token_num=draft_token_num,
         history_capacity=capacity,
         num_heads=heads,
@@ -334,7 +334,7 @@ def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
     expected_conv = conv.clone()
     expected_conv[3] = taps(2, 4)
     expected_conv[5] = taps(1, 2)
-    replay_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
+    retained_slot_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
     _resolve_fold()(
         **_fold_page_args(
             state, history, pages, ring=ring, conv=conv, draft_token_num=1
@@ -344,14 +344,14 @@ def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
     torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
     # Every layer folds from the counts and ring states its request shares,
     # so a fold keeps them; one reset after the last layer clears both.
-    assert replay_state(history).tolist() == [[1, 0], [0, 2], [3, 4]]
+    assert retained_slot_state(history).tolist() == [[1, 0], [0, 2], [3, 4]]
     kda.kda_reset_retained_length(
-        replay_state(history),
+        retained_slot_state(history),
         write_indices=pages,
         record_slots=history.record_slots,
         page_count=state.shape[0],
     )
-    assert replay_state(history).tolist() == [[0, 0], [0, 0], [0, 0]]
+    assert retained_slot_state(history).tolist() == [[0, 0], [0, 0], [0, 0]]
 
 
 def test_a_paged_fold_writes_the_listed_page_not_the_historys_live_page():
@@ -371,7 +371,7 @@ def test_a_paged_fold_writes_the_listed_page_not_the_historys_live_page():
     # Slot 2 has records and a seeded ring, slot 0 records only and slot 1 a
     # seeded ring only.
     history.length[:, 0] = torch.tensor([1, 0, 3], device="cuda")
-    replay_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
+    retained_slot_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
     state = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
     expected = state.clone()
     expected[5] = _endpoint(state[5], history, 2, 3)
@@ -393,7 +393,7 @@ def test_a_paged_fold_writes_the_listed_page_not_the_historys_live_page():
     for page in (1, 3, 4):
         assert torch.equal(conv[page], expected_conv[page])
         assert torch.equal(state[page], expected[page])
-    assert replay_state(history).tolist() == [[1, 0], [0, 2], [3, 4]]
+    assert retained_slot_state(history).tolist() == [[1, 0], [0, 2], [3, 4]]
 
 
 @pytest.mark.parametrize("layout", ["v_major", "k_major"])
@@ -415,7 +415,7 @@ def test_materialize_rectangular_rows_use_request_slots_and_keep_counts(layout):
     torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
     assert history.length[:, 0].tolist() == [1, 0, 3]
     kda.kda_reset_retained_length(
-        replay_state(history),
+        retained_slot_state(history),
         write_indices=sources,
         record_slots=history.record_slots,
         page_count=8,
@@ -579,8 +579,8 @@ def _commit_case(
         retained_correction=records[0],
         retained_key=records[1],
         retained_decay=records[2],
-        replay_state=replay,
-        replay_snapshot=snapshot_rows,
+        retained_slot_state=replay,
+        prepared_round_state=snapshot_rows,
         # Serving passes the rows' request-pool rows, a contiguous INT32 vector.
         request_slots=torch.tensor(
             request_slots, device="cuda", dtype=request_slot_dtype
@@ -618,7 +618,7 @@ def test_batched_retained_commit_packed_groups_and_padding(window, padded):
         args["query_start_loc"] = args["query_start_loc"][:4].contiguous()
         args["record_slots"] = args["record_slots"][:3].contiguous()
         args["request_slots"] = args["request_slots"][:3].contiguous()
-        args["replay_snapshot"] = args["replay_snapshot"][:3].contiguous()
+        args["prepared_round_state"] = args["prepared_round_state"][:3].contiguous()
     states_before = [state.clone() for state in actual[2]]
     convs_before = [conv.clone() for conv in actual[0]]
     _resolve_commit()(**args)
@@ -761,7 +761,7 @@ def test_a_commit_applies_no_record_of_an_overflowing_count(count):
         convs, replay, states = actual
         replay[3, 0] = count
         # The prepare's snapshot applies none of an overflowing count.
-        args["replay_snapshot"][1, 0] = 0
+        args["prepared_round_state"][1, 0] = 0
         before = [state.clone() for state in states]
         _resolve_commit()(**args)
         take = 3
@@ -958,7 +958,7 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         torch.testing.assert_close(
             preconv.rows[slot, 3 : 3 + end - begin], raw[begin:end], atol=0, rtol=0
         )
-    assert replay_state(history)[:, 1].tolist() == [0, 0, 0]
+    assert retained_slot_state(history)[:, 1].tolist() == [0, 0, 0]
     torch.testing.assert_close(state[1], saved, atol=0, rtol=0)
     torch.testing.assert_close(state[3], saved, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(state[4], saved, atol=2e-6, rtol=2e-6)
@@ -1000,7 +1000,7 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         recurrent_layout="v_major",
         conv_pool=conv,
         preconv=preconv.rows,
-        ring_state=replay_state(history)[:, 1:],
+        ring_state=retained_slot_state(history)[:, 1:],
     )
     torch.testing.assert_close(
         endpoint, torch.stack(expected_final), atol=2e-4, rtol=1e-2
@@ -1324,7 +1324,7 @@ def test_retained_commit_graph_refresh_and_layer_subset():
         for row in range(3):
             slot = int(args["record_slots"][row])
             target = int(args["write_indices"][group, row])
-            head = int(args["replay_snapshot"][row, 1]) + 1
+            head = int(args["prepared_round_state"][row, 1]) + 1
             expected_conv = (
                 ring[slot, [(head - 3 + i) % ring_rows for i in range(3)]].T
                 if row == 1
@@ -1397,7 +1397,7 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
         query_start_loc=args["query_start_loc"][:3],
         record_slots=args["record_slots"][:2],
         request_slots=args["request_slots"][:2],
-        replay_snapshot=args["replay_snapshot"][:2],
+        prepared_round_state=args["prepared_round_state"][:2],
     )
     with assert_no_triton_compile(kernels.retained_batched_commit_kernel):
         commit(**offset_slots)
@@ -1428,7 +1428,7 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
                     ),
                     record_slots=torch.zeros(batch, device="cuda", dtype=torch.int64),
                     request_slots=torch.zeros(batch, device="cuda", dtype=torch.int32),
-                    replay_snapshot=torch.zeros(
+                    prepared_round_state=torch.zeros(
                         batch, 2, device="cuda", dtype=torch.int32
                     ),
                 )
@@ -1505,8 +1505,8 @@ def _single_layer_commit(batch, ended_rows, *, window=4, ring_pitch=None):
         retained_correction=records[0],
         retained_key=records[1],
         retained_decay=records[2],
-        replay_state=torch.zeros(batch, 2, device="cuda", dtype=torch.int32),
-        replay_snapshot=snapshot_rows,
+        retained_slot_state=torch.zeros(batch, 2, device="cuda", dtype=torch.int32),
+        prepared_round_state=snapshot_rows,
         request_slots=slots.to(torch.int32),
         request_stopped=request_stopped,
         draft_token_num=window,
@@ -1534,7 +1534,7 @@ def _check_single_layer_commit(args, pages, windows, ended_rows, before):
     expected_replay = torch.zeros(batch, 2, dtype=torch.int32)
     for row in range(batch):
         slot, target = batch - 1 - row, int(args["write_indices"][0, row])
-        old, head = args["replay_snapshot"][row].tolist()
+        old, head = args["prepared_round_state"][row].tolist()
         take = int(args["accepted_length"][row])
         if row in ended_rows:
             expected_conv[target] = windows[row]
@@ -1548,7 +1548,7 @@ def _check_single_layer_commit(args, pages, windows, ended_rows, before):
     torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
     torch.testing.assert_close(state, expected_state, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(
-        args["replay_state"].cpu(), expected_replay, atol=0, rtol=0
+        args["retained_slot_state"].cpu(), expected_replay, atol=0, rtol=0
     )
 
 
@@ -1711,8 +1711,10 @@ def _prepare_case(window, *, state_dtype=torch.float32):
         retained_correction=records[0],
         retained_key=records[1],
         retained_decay=records[2],
-        replay_state=replay,
-        replay_snapshot=torch.full((rows, 2), -9, device="cuda", dtype=torch.int32),
+        retained_slot_state=replay,
+        prepared_round_state=torch.full(
+            (rows, 2), -9, device="cuda", dtype=torch.int32
+        ),
         history_capacity=capacity,
         draft_token_num=window,
         num_heads=heads,
@@ -1745,7 +1747,7 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     rings, expected_rings, expected_snapshot, _ = seeding
     fields = ("retained_correction", "retained_key", "retained_decay")
     records = [args[name].clone() for name in fields]
-    replay = args["replay_state"].clone()
+    replay = args["retained_slot_state"].clone()
     initial = [x.clone() for x in states]
     prepare = _resolve_prepare()
     prepare(**args)
@@ -1776,14 +1778,14 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
         # Row 8 did not move in group 1, so its layers leave its page.
         torch.testing.assert_close(states[layer][3], initial[layer][3], atol=0, rtol=0)
     # The commit writes the counts and ring states; a prepare only reads them.
-    torch.testing.assert_close(args["replay_state"], replay, atol=0, rtol=0)
+    torch.testing.assert_close(args["retained_slot_state"], replay, atol=0, rtol=0)
     for name, before in zip(fields, records):
         torch.testing.assert_close(args[name], before, atol=0, rtol=0)
     # Unseeded rings of carried rows hold their source taps; others are kept.
     for ring, expected_ring in zip(rings, expected_rings):
         torch.testing.assert_close(ring, expected_ring, atol=0, rtol=0)
     torch.testing.assert_close(
-        args["replay_snapshot"], expected_snapshot, atol=0, rtol=0
+        args["prepared_round_state"], expected_snapshot, atol=0, rtol=0
     )
 
 
@@ -1810,7 +1812,7 @@ def test_batched_retained_prepare_does_not_specialize_dynamic_metadata():
                         batch + 1, device="cuda", dtype=torch.int32
                     ),
                     record_slots=torch.zeros(batch, device="cuda", dtype=torch.int64),
-                    replay_snapshot=torch.zeros(
+                    prepared_round_state=torch.zeros(
                         batch, 2, device="cuda", dtype=torch.int32
                     ),
                 )
@@ -1824,12 +1826,12 @@ def test_a_count_outside_the_history_applies_no_record(count):
     page leaves it as it is, and a row that moves gets its source copied."""
     args, states, _, keepalive = _prepare_case(4)
     # Row 2 (slot 0) keeps its pages; row 0 (slot 2) moves in both groups.
-    args["replay_state"][[0, 2], 0] = count
+    args["retained_slot_state"][[0, 2], 0] = count
     before = [state.clone() for state in states]
     _resolve_prepare()(**args)
-    assert args["replay_state"][[0, 2], 0].tolist() == [count, count]
+    assert args["retained_slot_state"][[0, 2], 0].tolist() == [count, count]
     # Their verifies apply none of the count.
-    assert args["replay_snapshot"][[0, 2], 0].tolist() == [0, 0]
+    assert args["prepared_round_state"][[0, 2], 0].tolist() == [0, 0]
     for layer, state in enumerate(states):
         kept = 3 if layer == 1 else 7
         torch.testing.assert_close(state[kept], before[layer][kept], atol=0, rtol=0)
@@ -2036,10 +2038,12 @@ def _overlap_replay_case(launch):
 
 
 @pytest.mark.parametrize("launch", ["prepare", "commit"])
-def test_a_snapshot_between_strided_replay_rows_runs_like_separate_buffers(launch):
-    """A snapshot stored in padding between strided replay_state rows matches separate buffers."""
+def test_a_prepared_round_state_between_strided_slot_rows_runs_like_separate_buffers(
+    launch,
+):
+    """A snapshot stored in padding between strided retained_slot_state rows matches separate buffers."""
     args, run, live = _overlap_replay_case(launch)
-    state, snapshot = args["replay_state"], args["replay_snapshot"]
+    state, snapshot = args["retained_slot_state"], args["prepared_round_state"]
     slots, batch = state.shape[0], snapshot.shape[0]
     others = [
         *live,
@@ -2068,7 +2072,7 @@ def test_a_snapshot_between_strided_replay_rows_runs_like_separate_buffers(launc
     padding[2 : 2 + 2 * batch] = False
     for row in range(slots):
         padding[row * pitch : row * pitch + 2] = False
-    run(**dict(args, replay_state=strided, replay_snapshot=inside))
+    run(**dict(args, retained_slot_state=strided, prepared_round_state=inside))
     torch.cuda.synchronize()
     assert torch.equal(strided, expected[0])
     assert torch.equal(inside, expected[1])
@@ -2478,7 +2482,7 @@ def test_batched_materialize_multi_group_varied_victims_matches_reference(state_
 
 @pytest.mark.parametrize("bad_count", [-1, 17])
 def test_materialize_invalid_count_leaves_state_untouched(bad_count):
-    """Out-of-range replay_state count leaves dense state untouched without failing."""
+    """Out-of-range retained_slot_state count leaves dense state untouched without failing."""
     capacity = 16
     history = _history(capacity=capacity)
     history.length[:, 0] = torch.tensor(
@@ -2521,7 +2525,7 @@ def test_materialize_invalid_count_leaves_state_untouched(bad_count):
             [2],
             [1],
             records,
-            replay_state(history),
+            retained_slot_state(history),
         )
 
     fold()
@@ -2603,7 +2607,7 @@ def test_batched_materialize_reuses_compilation_across_group_sizes():
                 retained_correction=records[0],
                 retained_key=records[1],
                 retained_decay=records[2],
-                replay_state=replay,
+                retained_slot_state=replay,
                 draft_token_num=4,
                 history_capacity=capacity,
                 num_heads=heads,
@@ -2707,9 +2711,11 @@ def test_amd_verify_validation_and_dispatch(entry, case, match, monkeypatch):
         assert torch.equal(value, before[name]), name
 
 
-def test_replay_state_and_snapshot_overlap_validation():
+def test_retained_slot_state_and_prepared_round_state_overlap_validation():
     """Replay state/snapshot sharing and non-disjoint rows fail before launch; exact strided checks hold."""
-    from tokenspeed_kernel.ops.attention.kda._retained import _check_separate_replay
+    from tokenspeed_kernel.ops.attention.kda._retained import (
+        _check_separate_retained_state,
+    )
 
     # Exact element-overlap checks for strided replay rows vs contiguous snapshot.
     backing_cpu = torch.arange(32, dtype=torch.int32)
@@ -2727,19 +2733,22 @@ def test_replay_state_and_snapshot_overlap_validation():
         snap = backing_cpu[begin:end].view(-1, 2)
         if shared:
             with pytest.raises(ValueError, match="must not share memory"):
-                _check_separate_replay(rs, snap)
+                _check_separate_retained_state(rs, snap)
         else:
-            _check_separate_replay(rs, snap)
+            _check_separate_retained_state(rs, snap)
 
     # Launch-level rejection for shared snapshot rows (prepare, commit).
     for launch in ("prepare", "commit"):
         args, run, live = _overlap_replay_case(launch)
-        slots, batch = args["replay_state"].shape[0], args["replay_snapshot"].shape[0]
+        slots, batch = (
+            args["retained_slot_state"].shape[0],
+            args["prepared_round_state"].shape[0],
+        )
         backing = torch.zeros(slots + batch - 1, 2, device="cuda", dtype=torch.int32)
-        backing[:slots] = args["replay_state"]
+        backing[:slots] = args["retained_slot_state"]
         backing[slots:, 1] = 2
-        args["replay_state"] = backing[:slots]
-        args["replay_snapshot"] = backing[slots - 1 :]
+        args["retained_slot_state"] = backing[:slots]
+        args["prepared_round_state"] = backing[slots - 1 :]
         before = [v.clone() for v in (backing, *live)]
         with pytest.raises(ValueError, match="must not share memory"):
             run(**args)
@@ -2753,7 +2762,7 @@ def test_replay_state_and_snapshot_overlap_validation():
             args, run, live = _overlap_replay_case(
                 "commit" if launch == "reset" else launch
             )
-            slots = args["replay_state"].shape[0]
+            slots = args["retained_slot_state"].shape[0]
             backing = torch.arange(slots + 1, device="cuda", dtype=torch.int32)
             replay = backing.as_strided((slots, 2), (row_pitch, 1))
             before = [v.clone() for v in (backing, *live)]
@@ -2766,7 +2775,7 @@ def test_replay_state_and_snapshot_overlap_validation():
                         page_count=4,
                     )
                 else:
-                    run(**dict(args, replay_state=replay))
+                    run(**dict(args, retained_slot_state=replay))
             torch.cuda.synchronize()
             for v, orig in zip((backing, *live), before):
                 assert torch.equal(v, orig)

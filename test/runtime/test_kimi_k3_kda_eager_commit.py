@@ -775,7 +775,7 @@ def test_rebinding_the_pool_commits_like_a_fresh_bind():
             },
             stream=torch.cuda.current_stream(),
         )
-        assert harness.backend._replay_state[rpis].abs().sum().item() == 0
+        assert harness.backend._retained_slot_state[rpis].abs().sum().item() == 0
     _assert_committed_pages_equal(rebound, fresh, pages, rpis)
     layer_id = fresh.layer_ids[0]
     page = pages[fresh.pool.state_group_by_layer[layer_id]][0]
@@ -1187,8 +1187,8 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
             tensor
             for tensor in (
                 backend._preconv_ring,
-                backend._replay_state,
-                backend._replay_snapshot,
+                backend._retained_slot_state,
+                backend._prepared_round_state,
                 backend._retained_records,
                 backend._replay_descriptors,
                 backend._replay_group_indices,
@@ -1706,7 +1706,7 @@ def _logical_conv(harness, layer, pages, slots):
     ring = harness.backend._preconv_ring[
         :, harness.backend._descriptor_row_by_layer[layer]
     ]
-    states = harness.backend._replay_state[slots, 1].tolist()
+    states = harness.backend._retained_slot_state[slots, 1].tolist()
     for row, (slot, ring_state) in enumerate(zip(slots, states, strict=True)):
         if ring_state:
             head = ring_state - 1
@@ -1765,7 +1765,7 @@ def test_ending_round_commit_leaves_a_dense_live_page(width, mamba_ssm_dtype):
             if ending:
                 assert counts[0].item() == 0
                 # The ended request's live page alone holds its window too.
-                assert harness.backend._replay_state[rpis[0], 1].item() == 0
+                assert harness.backend._retained_slot_state[rpis[0], 1].item() == 0
                 torch.testing.assert_close(
                     harness.pool.get_component(layer, "conv_state")[ids[0]],
                     conv[0],
@@ -1992,7 +1992,7 @@ def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     rows, head = harness.width + 3, 1
     ring = harness.backend._preconv_ring
     ring[slot].copy_(torch.randint(1, 17, ring[slot].shape, device=DEV) * 0.125)
-    harness.backend._replay_state[slot, 1] = head + 1
+    harness.backend._retained_slot_state[slot, 1] = head + 1
     for each in harness.layer_ids:
         for page in {source, destination}:
             pool.get_component(each, "conv_state")[page].fill_(-1)
@@ -2043,7 +2043,10 @@ def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     writes = torch.tensor([destination], device=DEV, dtype=torch.int32)
     # Layers gather in model order; the count holds until the last one.
     for each in harness.layer_ids:
-        assert harness.backend._replay_state[slot].tolist() == [count, head + 1], each
+        assert harness.backend._retained_slot_state[slot].tolist() == [
+            count,
+            head + 1,
+        ], each
         conv, recurrent = harness.backend._state_components(each)
         gathered, _ = harness.backend._prepare_prefill_state_inputs(
             each, conv, recurrent, reads, writes, dtype=torch.float32
@@ -2064,7 +2067,7 @@ def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     torch.testing.assert_close(
         recurrent[destination], final[0].to(recurrent.dtype), atol=0, rtol=0
     )
-    assert harness.backend._replay_state[slot].tolist() == [0, 0]
+    assert harness.backend._retained_slot_state[slot].tolist() == [0, 0]
     assert counts[1].item() == 2
     if not same_page:
         for name, snapshot in snapshots.items():
@@ -2713,7 +2716,7 @@ def test_a_masked_overlap_row_keeps_its_count():
     pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
     harness.round([1], pages, [8 + T], 1706, [T])
     # The round left slot 1's window in its ring, past the head it seeded.
-    state_before = harness.backend._replay_state[1].tolist()
+    state_before = harness.backend._retained_slot_state[1].tolist()
     assert state_before == [T, (3 + T) % (harness.width + 3) + 1]
     harness.stopped[1] = True
     conv_before = {
@@ -2750,7 +2753,7 @@ def test_a_masked_overlap_row_keeps_its_count():
         torch.tensor([T], dtype=torch.int32, device=DEV), accepted_path=None
     )
     assert harness.backend._replay_length[1].item() == T
-    assert harness.backend._replay_state[1].tolist() == state_before
+    assert harness.backend._retained_slot_state[1].tolist() == state_before
     for layer, before in conv_before.items():
         torch.testing.assert_close(
             harness.pool.get_component(layer, "conv_state"), before, atol=0, rtol=0
@@ -2810,4 +2813,4 @@ def test_fold_deferred_state_handles_subset_groups_and_varied_victim_counts():
             torch.testing.assert_close(
                 dense[others], before[layer][others], atol=0, rtol=0
             )
-    assert harness.backend._replay_state[[2, 3]].tolist() == [[0, 0], [0, 0]]
+    assert harness.backend._retained_slot_state[[2, 3]].tolist() == [[0, 0], [0, 0]]

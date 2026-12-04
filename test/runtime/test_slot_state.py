@@ -759,7 +759,12 @@ def test_kda_backend_slot_state_is_complete():
     # The retained records and their accepted counts are execution-slot
     # workspace, folded before a retraction releases the slot: declared as
     # such, never imaged, and one row per execution slot, not per request row.
-    retained = ("_retained_records", "_replay_state", "_replay_length", "_preconv_ring")
+    retained = (
+        "_retained_records",
+        "_retained_slot_state",
+        "_replay_length",
+        "_preconv_ring",
+    )
     assert set(retained) <= set(backend.workspace_slot_state)
     execution_rows = RequestSlotLayout(MAX_BS).capacity
     assert execution_rows != POOL_ROWS
@@ -796,11 +801,11 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
     # One accepted count and ring state per execution slot, shared by every KDA layer.
-    replay_state = backend._replay_state
+    retained_slot_state = backend._retained_slot_state
     counts = backend._replay_length
-    assert replay_state.shape == (RequestSlotLayout(MAX_BS).capacity, 2)
+    assert retained_slot_state.shape == (RequestSlotLayout(MAX_BS).capacity, 2)
     assert counts.shape == (RequestSlotLayout(MAX_BS).capacity, 1)
-    replay_state.fill_(5)
+    retained_slot_state.fill_(5)
     # Request rows 2 and 4 start serving new admissions
     # (RuntimeStates.bind_stop_criteria), and a restore imports no KDA rows.
     backend.reset_request_workspace(torch.tensor([2, 4]), stream=None)
@@ -812,7 +817,7 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     backend.reset_execution_workspace(torch.tensor([1, 3]), stream=None)
     for slot in range(counts.shape[0]):
         expected = 0 if slot in (1, 3) else 5
-        assert replay_state[slot].tolist() == [expected, expected], slot
+        assert retained_slot_state[slot].tolist() == [expected, expected], slot
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)
