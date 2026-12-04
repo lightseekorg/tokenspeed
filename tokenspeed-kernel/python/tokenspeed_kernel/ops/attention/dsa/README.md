@@ -88,18 +88,22 @@ excludes the unused logits tail. Empty shards keep length zero
 for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
 length. Selectors are tried in this order:
 
+- On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
+  `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
+  with unit column stride, a 16-byte aligned base and rows padded to four
+  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
   variant of its survivor capacity before CUDA-graph capture; later batch
   shapes use those compiled variants.
-- Otherwise, including on Blackwell, the CUDA `persistent_topk` ragged
-  selector serves `topk` 512, 1024 or 2048 when the logits width is at
-  least `topk`. It needs the same aligned FP32 rows and reads them in place:
-  DeepGEMM's padded logits rows are widened rather than copied. The kernel
-  pads short rows with `-1`; gathering drops those and `-inf` candidates.
+- Otherwise the CUDA `persistent_topk` ragged selector serves `topk` 512,
+  1024 or 2048 when the logits width is at least `topk`. It needs the same
+  aligned FP32 rows and reads them in place: DeepGEMM's padded logits rows are
+  widened rather than copied. The kernel pads short rows with `-1`; gathering
+  drops those and `-inf` candidates.
 - Unsupported layouts or top-k sizes, tables narrower than `topk`, and
-  installations without either selector retain the existing `torch.topk`
+  installations without these selectors retain the existing `torch.topk`
   selection.
 
 Scoring and logits capacity follow the compact page table's width. Decode
@@ -218,6 +222,60 @@ retain their integer keys through tie selection so subnormal scores remain
 distinct under CUDA fast math. Cluster ranks reduce every refinement histogram
 together before collecting candidates. Equal reduced histograms and counts keep
 every rank's refinement rounds and cluster barriers in sync.
+
+## GVR top-k
+
+On SM 10.0, 10.3 and 10.7 the DeepGEMM decode leaves (`deep_gemm_dsa_decode_topk`
+and its mxfp4 twin) select each row with `gvr_decode_topk`, and the DeepGEMM
+prefill leaves select each logits tile with `gvr_prefill_topk`: TensorRT-LLM's
+self-sampling Guess-Verify-Refine top-k vendored under
+`thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). Both read FP32 or
+BF16 logits in place. Decode rows take the causal row lengths of the other
+length-aware selectors and get unordered local offsets that
+`local_topk_to_global_slots` maps to slots; prefill rows take their
+`[row_start, row_end)` candidate range and get offsets relative to its start,
+as `indexer_topk_prefill` gives. The DeepGEMM KVP candidate leaves
+(`deep_gemm_dsa_index_candidates` and its mxfp4 twin) select each row's owned
+`[0, length)` range with `gvr_prefill_topk` too, in decode and prefill: their
+widths change with every prefill forward, and the prefill plans cover any width
+(below). The KPool dense decode selects pools with `gvr_decode_topk` as well.
+The selected values are exact; equal scores at the threshold may select any of
+the tied keys, so batch-invariant selection keeps its own path. Elsewhere the
+leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
+candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
+prefill scorer, which never materializes logits, is unchanged.
+
+GVR samples each row to place a threshold bracket, counts the whole row into
+256 bins in one pass and refines only the bin that crosses rank K, so most rows
+take one or two reads. A launch plan compiles in about a second, and kernel
+warmup compiles every plan the server can later pick:
+
+- A decode plan is fixed by the row count, the row stride, K and the envelope
+  (`max_seq_len`, the block-table capacity, which stays fixed while the server
+  runs). A warmup decode forward at the largest batch therefore first runs
+  every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
+  decode (an aggregated server without a drafter) compile each batch size on
+  its first decode before serving, which CUDA graph capture's eager runs make
+  for the capture sizes. Serving never compiles: a batch without a decode plan
+  then (an eager batch above the largest CUDA graph, or a mixed batch) selects
+  each row's causal window through the prefill plans below, which the first
+  decode plan's compile also compiles; that costs a few microseconds per layer
+  over a decode plan. A server that runs no decode before serving (aggregated,
+  `--disable-cuda-graph` and no drafter) compiles the KPool decode's K = 512
+  prefill plans on its first decode; the DSA decode leaves use the plans the
+  prefill leaf's warmup compiled.
+- A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
+  148 on B200, up to two waves, more), K and a power-of-two bucket of the
+  longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
+  32-bit staging plan. The first prefill top-k under warmup compiles all of
+  them, whatever the context length.
+
+Rows of a multi-CTA plan publish partial counts in a 20 MB per-device workspace
+and restore its zeros afterwards. The workspace is allocated once, zero-filled,
+inside the zeroed state region of `tokenspeed_kernel.workspace` (the runtime
+registers its memory saver's `workspace` region there, which keeps the contents
+across a release), and stored as GVR's own per-device default so that its
+warmup launches share it.
 
 ## Index-K plane formats
 
