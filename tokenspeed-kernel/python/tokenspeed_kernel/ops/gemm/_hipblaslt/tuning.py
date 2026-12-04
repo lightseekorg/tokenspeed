@@ -156,7 +156,7 @@ def default_hipblaslt_tuned_file(arch_name: str) -> str:
     path = os.path.join(TUNED_CONFIG_DIR, f"gcn_arch={arch_name.split(':')[0]}.csv")
     if os.path.exists(path):
         raise ValueError(
-            f"{path} exists but is not stamped {arch_name}; pass another " "output path"
+            f"{path} exists but is not stamped {arch_name}; pass another path"
         )
     return path
 
