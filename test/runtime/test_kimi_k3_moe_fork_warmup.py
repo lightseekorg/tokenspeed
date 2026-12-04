@@ -141,6 +141,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         ),
         # None keeps this on the separate per-module projections, which is the
         # composition whose fork structure these tests pin.
+        _latent_input_routes=lambda *args, **kwargs: None,
         _latent_input_projections=lambda hs, shared_out=None, **kwargs: None,
         _routed_latent_inputs=lambda *args, **kwargs: None,
         packed_input_projection_weight=None,
@@ -1103,6 +1104,147 @@ def test_fused_routing_carries_the_shared_down_projection(monkeypatch, rows):
         rtol=2**-7,
         atol=1e-4,
     )
+
+
+def test_latent_input_routes_feed_the_experts():
+    """Rows the latent input launch routes reach the experts with its routes
+    and shared output; nothing projects or routes them again."""
+    rows = 8
+    moe = _make_moe(_SpyFork(), num_tokens=rows)
+    logits = torch.randn(rows, 896)
+    routed_in = torch.randn(rows, 4)
+    shared = torch.randn(rows, 7168)
+    weights = torch.rand(rows, 16)
+    ids = torch.randint(0, 896, (rows, 16), dtype=torch.int32)
+    shared_out = torch.empty(rows, 7168)
+    calls = []
+
+    def routes(hidden_states, out, precompute_topk):
+        calls.append((out, precompute_topk))
+        return logits, routed_in, shared, weights, ids
+
+    def routed_experts(experts_in, topk_output, *args, **kwargs):
+        assert experts_in is routed_in
+        assert topk_output.topk_weights is weights
+        assert topk_output.topk_ids is ids
+        assert topk_output.router_logits is logits
+        return experts_in
+
+    moe._latent_input_routes = routes
+    moe._latent_input_projections = mock.Mock(side_effect=AssertionError)
+    moe.topk = mock.Mock(side_effect=AssertionError)
+    moe._routed_experts = routed_experts
+    moe.experts._situ_input_fp8 = object()
+    moe.experts._situ_sorted_routes = object()
+    routed, shared_partial = KimiLinearMoE._replicated_moe_experts(
+        moe,
+        torch.zeros(rows, 4),
+        shared_out,
+        SimpleNamespace(is_standard=lambda: True),
+        rows,
+        rows,
+    )
+    assert calls == [(shared_out, True)]
+    assert routed is routed_in and shared_partial is shared
+    assert moe.experts._situ_input_fp8 is None
+    assert moe.experts._situ_sorted_routes is None
+
+
+def _routes_moe(**changes) -> SimpleNamespace:
+    """The modules ``_latent_input_routes`` reads, with ``changes`` applied
+    to the top-k config and the namespace itself."""
+    config = {
+        "uses_sigmoid_bias_topk": True,
+        "correction_bias": torch.randn(896, dtype=torch.bfloat16),
+        "top_k": 16,
+        "routed_scaling_factor": 2.827,
+        "renormalize": True,
+        "topk_weights_dtype": torch.float32,
+    }
+    config.update({k: v for k, v in changes.items() if k in config})
+    moe = SimpleNamespace(
+        topk=SimpleNamespace(
+            topk_config=SimpleNamespace(**config), simulate_routing=False
+        ),
+        packed_input_projection_weight=torch.empty(0),
+        routed_expert_down_proj=SimpleNamespace(weight=torch.empty(1), narrowed=False),
+        gate=SimpleNamespace(weight=torch.empty(2)),
+        shared_experts=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(weight=torch.empty(3)),
+            down_proj=SimpleNamespace(weight=torch.empty(4)),
+            act_fn=SimpleNamespace(beta=7.0, linear_beta=None),
+        ),
+    )
+    for name, value in changes.items():
+        if name == "simulate_routing":
+            moe.topk.simulate_routing = value
+        elif name == "narrowed":
+            moe.routed_expert_down_proj.narrowed = value
+        elif name not in config:
+            setattr(moe, name, value)
+    return moe
+
+
+@pytest.mark.parametrize(
+    ("changes", "precompute_topk"),
+    [
+        ({}, False),
+        ({"simulate_routing": True}, True),
+        ({"uses_sigmoid_bias_topk": False}, True),
+        ({"packed_input_projection_weight": None}, True),
+        ({"narrowed": True}, True),
+    ],
+    ids=["unrouted", "simulated", "other-topk", "unpacked", "narrowed"],
+)
+def test_latent_input_routes_leave_other_routing_alone(
+    monkeypatch, changes, precompute_topk
+):
+    """Rows the separate top-k would not route with the sigmoid-bias top-k,
+    or whose weights the launch cannot read, keep the separate path."""
+    from tokenspeed.runtime.models import kimi_k3 as mod
+
+    monkeypatch.setattr(
+        mod, "try_latent_moe_input_routes", mock.Mock(side_effect=AssertionError)
+    )
+    moe = _routes_moe(**changes)
+    assert (
+        KimiLinearMoE._latent_input_routes(
+            moe, torch.zeros(8, 4), None, precompute_topk
+        )
+        is None
+    )
+
+
+def test_latent_input_routes_pass_the_layer_weights_and_routing(monkeypatch):
+    from tokenspeed.runtime.models import kimi_k3 as mod
+
+    found = object()
+    launch = mock.Mock(return_value=found)
+    monkeypatch.setattr(mod, "try_latent_moe_input_routes", launch)
+    moe = _routes_moe()
+    hidden = torch.zeros(8, 4)
+    shared_out = torch.empty(8, 7168)
+    assert KimiLinearMoE._latent_input_routes(moe, hidden, shared_out, True) is found
+
+    config = moe.topk.topk_config
+    shared = moe.shared_experts
+    args, kwargs = launch.call_args
+    assert args[0] is hidden
+    assert args[1] is moe.gate.weight
+    assert args[2] is moe.routed_expert_down_proj.weight
+    assert args[3] is shared.gate_up_proj.weight
+    assert args[4].dtype == torch.float32
+    torch.testing.assert_close(args[4], config.correction_bias.float())
+    assert kwargs.pop("shared_down_weight") is shared.down_proj.weight
+    assert kwargs.pop("shared_out") is shared_out
+    assert kwargs == {
+        "gate_clamp": 7.0,
+        "up_clamp": None,
+        "top_k": 16,
+        "routed_scaling_factor": 2.827,
+        "renormalize": True,
+        "weights_dtype": torch.float32,
+    }
 
 
 if __name__ == "__main__":

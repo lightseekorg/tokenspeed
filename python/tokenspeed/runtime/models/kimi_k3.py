@@ -112,6 +112,7 @@ from tokenspeed_kernel.ops.moe import (
     latent_moe_decode_pipeline_available,
     latent_moe_input_projections,
     try_latent_moe_input_projections,
+    try_latent_moe_input_routes,
 )
 from tokenspeed_kernel.ops.moe._cute_dsl.latent_down import KimiK3LatentDownOp
 from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import multicast_backend_available
@@ -3092,6 +3093,49 @@ class KimiLinearMoE(nn.Module):
         )
         return router_logits, routed_input, shared_output
 
+    def _latent_input_routes(
+        self,
+        hidden_states: torch.Tensor,
+        shared_out: torch.Tensor | None,
+        precompute_topk: bool,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        | None
+    ):
+        """Project the latent-MoE inputs, route the rows and apply the shared
+        experts' down projection in one launch.
+
+        Returns the router logits, routed latent, shared experts' partial
+        output (written to ``shared_out`` when given) and the routes, which
+        are the ones ``self.topk`` selects from those logits, or ``None``
+        where no fused kernel serves the rows or ``self.topk`` would not
+        route them with the sigmoid-bias top-k.
+        """
+        topk_config = self.topk.topk_config
+        if (
+            not precompute_topk
+            or self.topk.simulate_routing
+            or not topk_config.uses_sigmoid_bias_topk
+            or self.packed_input_projection_weight is None
+            or self.routed_expert_down_proj.narrowed
+        ):
+            return None
+        return try_latent_moe_input_routes(
+            hidden_states,
+            self.gate.weight,
+            self.routed_expert_down_proj.weight,
+            self.shared_experts.gate_up_proj.weight,
+            topk_config.correction_bias.float(),
+            gate_clamp=self.shared_experts.act_fn.beta,
+            up_clamp=self.shared_experts.act_fn.linear_beta,
+            top_k=topk_config.top_k,
+            routed_scaling_factor=float(topk_config.routed_scaling_factor),
+            renormalize=topk_config.renormalize,
+            weights_dtype=topk_config.topk_weights_dtype,
+            shared_down_weight=self.shared_experts.down_proj.weight,
+            shared_out=shared_out,
+        )
+
     def _routed_latent_inputs(
         self,
         hidden_states: torch.Tensor,
@@ -3565,6 +3609,22 @@ class KimiLinearMoE(nn.Module):
             routed = self._routed_experts(
                 routed_in,
                 topk_output,
+                num_global_tokens,
+                max_num_tokens_per_gpu,
+                do_finalize=True,
+            )
+            return routed, shared_partial
+        routes = self._latent_input_routes(hidden_states, shared_out, precompute_topk)
+        if routes is not None:
+            # The shared experts hold reduce_results=False, so the launch's
+            # shared partial is reduced by the layer's shared or joint
+            # reducer, not here.
+            router_logits, routed_in, shared_partial, topk_weights, topk_ids = routes
+            self.experts._situ_input_fp8 = None
+            self.experts._situ_sorted_routes = None
+            routed = self._routed_experts(
+                routed_in,
+                StandardTopKOutput(topk_weights, topk_ids, router_logits),
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
