@@ -862,6 +862,8 @@ struct Running {
     after_read_completion: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
     reads_cancelled: Option<mpsc::Sender<()>>,
+    #[cfg(test)]
+    before_wave_submit: Option<Arc<dyn Fn() + Send + Sync>>,
     /// State machine preventing lost `Cancelled`/`Unknown` ACKs when Cancel races finish.
     ack: Mutex<CancelAck>,
 }
@@ -880,6 +882,8 @@ impl Running {
             after_read_completion: None,
             #[cfg(test)]
             reads_cancelled: None,
+            #[cfg(test)]
+            before_wave_submit: None,
             ack: Mutex::new(CancelAck::Pending(None)),
         }
     }
@@ -1780,8 +1784,21 @@ impl HolderState {
                             )
                         })
                         .collect();
-                    match self.source.executor.submit_batch(jobs) {
+                    #[cfg(test)]
+                    if let Some(before_wave_submit) = &job.before_wave_submit {
+                        before_wave_submit();
+                    }
+                    match self.source.executor.submit_batch_if(jobs, || !stopped(ok)) {
+                        Ok(ids) if ids.is_empty() => {
+                            // Stopped between wave preparation and queue lock:
+                            // no reads were admitted, so release slots now.
+                            for slot_guard in &wave {
+                                slot_guard.set_cutoff(None);
+                            }
+                            ok = false;
+                        }
                         Ok(ids) => {
+                            debug_assert_eq!(ids.len(), wave.len());
                             next_block += ids.len();
                             #[cfg(test)]
                             {
@@ -1835,6 +1852,8 @@ impl HolderState {
                             continue;
                         }
                         mpsc::RecvTimeoutError::Timeout => "disk executor broke down",
+                        // Defensive: `HolderState::run` keeps `done` alive until it returns,
+                        // so worker failure is detected via the Timeout + `broken()` arm above.
                         mpsc::RecvTimeoutError::Disconnected => "completion channel disconnected",
                     };
                     tracing::error!(
@@ -4777,10 +4796,12 @@ mod tests {
 
     #[test]
     fn build_write_spans_coalesce_toggle_disabled() {
+        const CHILD_ENV: &str = "TOKENSPEED_PEER_PUSH_COALESCE_CHILD";
         const CHILD_OK: &str = "COALESCE_TOGGLE_DISABLED_CHILD_OK";
         // OnceLock caches the toggle, so exercise each disabled value in a
-        // fresh process without changing the environment of concurrent tests.
-        if !coalescing_disabled() {
+        // fresh process without changing the environment of concurrent tests
+        // (even if the parent environment already sets `TOKENSPEED_PEER_PUSH_COALESCE`).
+        if std::env::var_os(CHILD_ENV).is_none() {
             let rel_mod = module_path!()
                 .split_once("::")
                 .map_or(module_path!(), |(_, rest)| rest);
@@ -4788,6 +4809,7 @@ mod tests {
             for value in ["0", "false", "FALSE"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", &exact, "--nocapture"])
+                    .env(CHILD_ENV, "1")
                     .env(COALESCE_ENV_VAR, value)
                     .output()
                     .unwrap();
@@ -4800,6 +4822,7 @@ mod tests {
             }
             return;
         }
+        assert!(coalescing_disabled());
         let (state, ring, _temp) = coalescing_state(8192, 2);
         let holder = Holder::with_bound(
             state.source,
@@ -5471,6 +5494,10 @@ mod tests {
         let items: Vec<_> = (1..=DISK_BLOCKS as i32).map(full_block_push_item).collect();
         let mut job = Running::new(None);
         let completions = hold_read_completions(&mut job);
+        let (published_tx, published) = mpsc::channel();
+        job.after_read_completion = Some(Arc::new(move |index| {
+            let _ = published_tx.send(index);
+        }));
         let (read_poll, polls) = mpsc::channel();
         job.read_poll = Some(read_poll);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -5485,7 +5512,8 @@ mod tests {
             batches.push(submitted);
             // Collect all 8 completions from wave 1, release block 0 so the
             // holder enters the first RDMA write, then release blocks 1..8 while
-            // write 0 is paused so all 7 sit ready in `completions`.
+            // write 0 is paused and wait via `after_read_completion` until all
+            // 8 have published into `completions`.
             let mut wave1: Vec<_> = (0..8)
                 .map(|_| completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap())
                 .collect();
@@ -5496,12 +5524,21 @@ mod tests {
             for held in wave1 {
                 held.release.send(()).unwrap();
             }
-            thread::sleep(Duration::from_millis(20));
+            for _ in 0..8 {
+                published.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            }
             release_writes_tx.send(()).unwrap();
 
             // Drain cap (4) must break out of `try_recv` after 4 writes and
             // submit a 4-block refill batch while 4 wave-1 completions remain.
-            let (written, submitted) = polls.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            // Skip any `(0, 0)` poll produced if wave-1 reads exceeded the
+            // 50ms `DISK_READ_POLL_INTERVAL`.
+            let (written, submitted) = loop {
+                let poll = polls.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+                if poll != (0, 0) {
+                    break poll;
+                }
+            };
             assert_eq!(written, 4);
             assert_eq!(submitted, 4);
             batches.push(submitted);
@@ -5561,7 +5598,7 @@ mod tests {
             })),
             calls: Mutex::new(Vec::new()),
         });
-        state.source.writer = writer;
+        state.source.writer = writer.clone();
         let state = Arc::new(state);
         assert!(state_ref.set(Arc::downgrade(&state)).is_ok());
 
@@ -5601,6 +5638,31 @@ mod tests {
             &Running::new(None),
         );
         assert_eq!(outcome, RunOutcome::RetiredFailed);
+        assert_eq!(writer.calls.lock().len(), 1);
+        // Slot 0 was returned cleanly; simulated new owner on slot 1 stayed untouched.
+        assert_eq!(state.slots.pool.lock().free.len(), 1);
+        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn deadline_crossing_before_wave_admission_releases_slots_without_submitting() {
+        let (state, _ring, _temp) = coalescing_state(4096, 4);
+        seed_disk(&state, 4096);
+        let items = [full_block_push_item(1)];
+        let mut job = Running::new(None);
+        // Set a short deadline that is still live when wave preparation and
+        // slot arming run, then wait past it right before `submit_batch_if`
+        // enters the queue lock so the admission recheck rejects the wave.
+        let deadline = Instant::now() + Duration::from_millis(20);
+        job.before_wave_submit = Some(Arc::new(move || {
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }));
+        let outcome = state.run("expired-before-wave", deadline, &items, &job);
+        assert_eq!(outcome, RunOutcome::RetiredFailed);
+        assert_eq!(state.source.executor.stats().read_bytes, 0);
+        assert_all_slots_reusable(&state.slots);
         state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
     }
 

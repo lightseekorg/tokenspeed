@@ -103,31 +103,35 @@ Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
 to emit uncoalesced spans. Coalescing is enabled by default, and changes take
 effect on process restart.
 
-The holder submits block reads through `ts-disk::Executor::submit_batch`.
-It refills the per-push window whenever slots are available so disk queue depth
-stays full. On each poll turn, it processes the first completion and drains
-other ready completions up to `drain_cap = max(1, max_per_job / 2)` while more
-blocks remain, ensuring synchronous RDMA WRITEs do not drain the read pipeline
-to zero and sustaining batched wakeups when completions arrive together. Each
-submission is bounded by the available staging slots. Each completed block uses
-the same RDMA WRITE coalescing within its destination registration.
+The holder submits block reads through `ts-disk::Executor::submit_batch_if`.
+It refills the per-push window whenever slots are available to keep the disk
+queue fed. On each poll turn, it caps the total completions processed before
+attempting a refill (including the first completion) at
+`drain_cap = max(1, max_per_job / 2)` while more blocks remain, and also stops
+draining early once the available refill quota (`max_per_job - inflight`)
+reaches `drain_cap`. This bounds synchronous RDMA WRITE batches between refills
+and forms batched read submissions whenever multiple completions arrive
+together. Each submission is bounded by the available staging slots. Each
+completed block uses the same RDMA WRITE coalescing within its destination
+registration.
 
-The holder checks cancellation and the job deadline before arming the
-acquired slots' reuse cutoffs and submitting the batch. The executor
-validates and splits the batch before taking the queue lock. Admission
-assigns contiguous job IDs and notifies the backend once. If the executor
-rejects the batch, the holder clears the cutoffs and releases the slots for
-immediate reuse. On completion it checks slot ownership before touching the
-bytes.
+The holder checks cancellation and the job deadline before arming the acquired
+slots' reuse cutoffs, and rechecks them under the executor's queue lock via
+`submit_batch_if` after validation and splitting so expired or cancelled waves
+are not admitted or woken. Admission assigns contiguous job IDs and notifies
+the backend once. If the executor rejects or aborts the batch, the holder
+clears the cutoffs and releases the slots for immediate reuse. On completion it
+checks slot ownership before touching the bytes.
 
 The holder checks the same job deadline before each RDMA WRITE. A failed read,
 cancellation, or deadline expiry stops new I/O. The holder cancels outstanding
-reads and drains their completions. If the disk executor fails or the
-completion channel disconnects with reads still in flight, the holder
-quarantines their staging slots. A final WRITE started before the deadline
-can finish after it and still land the push if all blocks land and the job
-is still live. A write with unknown retirement follows the same fencing rules
-whether it reads from the original slot, its tail, or a spare slot.
+reads and drains their completions. While draining, it polls every
+`DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
+executor breaks down with reads still in flight, the holder quarantines their
+staging slots. A final WRITE started before the deadline can finish after it
+and still land the push if all blocks land and the job is still live. A write
+with unknown retirement follows the same fencing rules whether it reads from
+the original slot, its tail, or a spare slot.
 
 After all reader members have retired their reads (or finished quarantining an
 unknown retirement), a missing RELEASE reply
