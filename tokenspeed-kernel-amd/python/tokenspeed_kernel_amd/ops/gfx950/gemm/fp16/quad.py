@@ -55,11 +55,15 @@ accumulates the same K order in the same MFMA chain whatever the tile.
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import (
+    check_alignment,
+    check_bf16_operands,
+    num_cus,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.direct import _direct_load_layout
 
 cdna4 = gl.amd.cdna4
@@ -414,11 +418,6 @@ def gluon_mm_a16w16_quad_gfx950(
     )
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _wide_config(M: int) -> _QuadConfig:
     block_m = _TILE_SIDES[0] if M <= _TILE_SIDES[0] else _TILE_SIDES[1]
     return _QuadConfig(block_m, 256, True)
@@ -496,7 +495,7 @@ def prefers_gluon_mm_a16w16_quad_gfx950(M: int, N: int, K: int) -> bool:
     """
     if not supports_gluon_mm_a16w16_quad_gfx950(M, N, K):
         return False
-    cus = _num_cus(torch.cuda.current_device())
+    cus = num_cus(torch.cuda.current_device())
     return _config(M, N, K, cus) is not None
 
 
@@ -514,7 +513,7 @@ def measured_rows_gluon_mm_a16w16_quad_gfx950(
         Row counts whose binaries cover every preferred row count; empty
         when the weight has none.
     """
-    cus = _num_cus(device_index)
+    cus = num_cus(device_index)
     rows = {}
     # The one-round rule stops at CUs x 128 rows (one row of tiles each).
     for m in range(1, cus * _TILE_SIDES[0] + 1):
@@ -525,29 +524,10 @@ def measured_rows_gluon_mm_a16w16_quad_gfx950(
 
 
 def _check_operands(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
-    if A.ndim != 2 or B.ndim != 2 or out.ndim != 2:
-        raise ValueError(
-            f"quadrant GEMM expects 2-D operands, got {tuple(A.shape)} "
-            f"{tuple(B.shape)} -> {tuple(out.shape)}"
-        )
+    check_bf16_operands("quadrant GEMM", A, B, out)
+    check_alignment("quadrant GEMM", _ALIGN, activation=A, weight=B, output=out)
     M, K = A.shape
     N = B.shape[0]
-    if B.shape[1] != K or out.shape != (M, N):
-        raise ValueError(
-            f"quadrant GEMM expects [M, K] x [N, K] -> [M, N], got "
-            f"{tuple(A.shape)} {tuple(B.shape)} -> {tuple(out.shape)}"
-        )
-    if not (A.dtype == B.dtype == out.dtype == torch.bfloat16):
-        raise TypeError(
-            f"quadrant GEMM expects BF16 tensors, got {A.dtype} {B.dtype} {out.dtype}"
-        )
-    if not (A.is_cuda and B.device == A.device and out.device == A.device):
-        raise ValueError("quadrant GEMM expects all tensors on one GPU")
-    if not (A.is_contiguous() and B.is_contiguous() and out.is_contiguous()):
-        raise ValueError("quadrant GEMM expects contiguous tensors")
-    for name, tensor in (("activation", A), ("weight", B), ("output", out)):
-        if tensor.data_ptr() % _ALIGN:
-            raise ValueError(f"quadrant GEMM needs a {_ALIGN}-byte aligned {name}")
     if not supports_gluon_mm_a16w16_quad_gfx950(M, N, K):
         raise ValueError(f"quadrant GEMM does not take M={M}, N={N}, K={K}")
 
@@ -555,7 +535,7 @@ def _check_operands(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None
 def _launch_config(M: int, N: int, K: int, device_index: int) -> _QuadConfig:
     """The rule's tile, or for a problem outside it (direct calls) the
     wide-weight tile up to 256 rows and the 128 x 256 tile above."""
-    config = _config(M, N, K, _num_cus(device_index))
+    config = _config(M, N, K, num_cus(device_index))
     if config is not None:
         return config
     if M <= _TILE_SIDES[-1]:

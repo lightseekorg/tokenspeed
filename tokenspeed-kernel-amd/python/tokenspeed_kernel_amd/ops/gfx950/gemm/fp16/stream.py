@@ -33,11 +33,15 @@ for the measurements behind each choice.
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import (
+    check_alignment,
+    check_bf16_operands,
+    num_cus,
+)
 
 cdna4 = gl.amd.cdna4
 
@@ -264,11 +268,6 @@ def _row_tile(M: int, N: int, K: int) -> int:
     return min(max(16, triton.next_power_of_2(M)), _max_row_tile(N, K))
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _config(M: int, N: int, K: int, cus: int) -> _StreamConfig:
     waves = _waves(N, K)
     block_m = _row_tile(M, N, K)
@@ -319,15 +318,10 @@ def supports_gluon_mm_a16w16_stream_gfx950(M: int, N: int, K: int) -> bool:
 # (torch.mm) and the other gemm.mv solutions in cold-cache graph replay on
 # MI350X at every row count timed inside the range.
 #
-# Audit (cold weights from a >= 2 GB rotation, no cache-clear
-# writes, graph replay, Proton device time, interleaved rounds, two placements;
-# the LM head in the state of a kernel that runs among lighter ones, 50% duty;
-# server A/B on two GPUs with roles swapped): the o_proj (0.62-0.65x), MTP fc
-# (0.68-0.73x) and shared-expert (0.66-0.82x) rows below hold, the LM head's
-# are 0.93-0.99x at 5-64 rows (a 2-7% win in 50 of 60 rows, a tie in 10), and
-# the in-server eager profiles put its 5-64 rows at 0.98-1.09x hipBLASLt
-# (two GPUs, 1.00-1.05x on average): a small win to a tie, not the 3-9% quoted
-# below. The indexer's 68-73 rows are 1.05x hipBLASLt (3 rows slower).
+# A later re-timing with cold weights (no cache-clear writes) confirmed the
+# o_proj, MTP fc and shared-expert rows; the LM head's 5-64 rows are a 2-7%
+# win to a tie rather than the 3-9% quoted below, and the indexer's 68-73
+# rows are 1.05x hipBLASLt.
 _STREAM_ROWS: dict[tuple[int, int], tuple[int, int]] = {
     # Qwen4-35B-A3B LM head (248320-entry vocabulary): 0.93-0.97x hipBLASLt
     # at 28-64 rows over four weight placements each; 0.91-0.96x at 5-27 rows
@@ -382,7 +376,7 @@ def measured_rows_gluon_mm_a16w16_stream_gfx950(
     rows = _STREAM_ROWS.get((N, K))
     if rows is None:
         return ()
-    cus = _num_cus(device_index)
+    cus = num_cus(device_index)
     binaries = {}
     for m in range(rows[0], rows[1] + 1):
         binaries.setdefault(_config(m, N, K, cus), m)
@@ -390,7 +384,7 @@ def measured_rows_gluon_mm_a16w16_stream_gfx950(
 
 
 def _options(M: int, N: int, K: int, device_index: int) -> dict[str, int]:
-    config = _config(M, N, K, _num_cus(device_index))
+    config = _config(M, N, K, num_cus(device_index))
     return dict(
         N=N,
         K=K,
@@ -403,24 +397,10 @@ def _options(M: int, N: int, K: int, device_index: int) -> dict[str, int]:
 
 
 def _check_operands(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
+    check_bf16_operands("stream GEMM", A, B, out)
+    check_alignment("stream GEMM", _ALIGN.value, activation=A, weight=B, output=out)
     M, K = A.shape
     N = B.shape[0]
-    if B.shape[1] != K or out.shape != (M, N):
-        raise ValueError(
-            f"stream GEMM expects [M, K] x [N, K] -> [M, N], got {tuple(A.shape)} "
-            f"{tuple(B.shape)} -> {tuple(out.shape)}"
-        )
-    if not (A.dtype == B.dtype == out.dtype == torch.bfloat16):
-        raise TypeError(
-            f"stream GEMM expects BF16 tensors, got {A.dtype} {B.dtype} {out.dtype}"
-        )
-    if not (A.is_cuda and B.device == A.device and out.device == A.device):
-        raise ValueError("stream GEMM expects all tensors on one GPU")
-    if not (A.is_contiguous() and B.is_contiguous() and out.is_contiguous()):
-        raise ValueError("stream GEMM expects contiguous tensors")
-    for name, tensor in (("activation", A), ("weight", B), ("output", out)):
-        if tensor.data_ptr() % _ALIGN.value:
-            raise ValueError(f"stream GEMM needs a {_ALIGN.value}-byte aligned {name}")
     if not supports_gluon_mm_a16w16_stream_gfx950(M, N, K):
         raise ValueError(f"stream GEMM does not take M={M}, N={N}, K={K}")
     # Output offsets are int32 from a row tile's base: row-tile rows x N.

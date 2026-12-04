@@ -25,12 +25,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-from qwen4_exp_reference import bf as _bf
-from qwen4_exp_reference import cos_sin as _cos_sin
-from qwen4_exp_reference import fp8_rows
-from qwen4_exp_reference import gemma as _gemma
-from qwen4_exp_reference import index_norm as _index_norm
-from qwen4_exp_reference import rotate
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -40,12 +34,18 @@ from monokernel_testing import (  # noqa: E402
     fill,
     payloads,
 )
+from qwen4_exp_reference import fp8_rows  # noqa: E402
+from qwen4_exp_reference import rotate  # noqa: E402
 from qwen4_exp_reference import (  # noqa: E402
     FLASH_NEXT,
     QWEN4_35B,
     QWEN4_35B_1M,
     a16w8,
 )
+from qwen4_exp_reference import bf as _bf  # noqa: E402
+from qwen4_exp_reference import cos_sin as _cos_sin  # noqa: E402
+from qwen4_exp_reference import gemma as _gemma  # noqa: E402
+from qwen4_exp_reference import index_norm as _index_norm  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
     mailbox,

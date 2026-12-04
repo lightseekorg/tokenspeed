@@ -42,11 +42,11 @@ Every output's sum runs in the order of ``gluon_gemv_a16w8_gfx950`` with a
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import num_cus
 
 cdna4 = gl.amd.cdna4
 async_copy = cdna4.async_copy
@@ -325,11 +325,6 @@ def _max_row_tile(K: int) -> int:
     return 1 << (rows.bit_length() - 1) if rows else 0
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _config(M: int, N: int, K: int, cus: int) -> _StreamA16W8Config:
     block_m = min(max(16, triton.next_power_of_2(M)), _max_row_tile(K))
     slabs = triton.cdiv(N, _BLOCK_N.value)
@@ -420,7 +415,7 @@ def measured_rows_gluon_mm_a16w8_stream_gfx950(
     rows = _STREAM_A16W8_ROWS.get((N, K))
     if rows is None:
         return ()
-    cus = _num_cus(device_index)
+    cus = num_cus(device_index)
     binaries = {}
     for m in range(rows[0], rows[1] + 1):
         binaries.setdefault(_config(m, N, K, cus), m)
@@ -428,7 +423,7 @@ def measured_rows_gluon_mm_a16w8_stream_gfx950(
 
 
 def _options(M: int, N: int, K: int, device_index: int) -> dict[str, int]:
-    config = _config(M, N, K, _num_cus(device_index))
+    config = _config(M, N, K, num_cus(device_index))
     return dict(
         N=N,
         K=K,
@@ -475,7 +470,7 @@ def _check_operands(
             )
     if not supports_gluon_mm_a16w8_stream_gfx950(M, N, K):
         raise ValueError(f"FP8-weight stream GEMM does not take M={M}, N={N}, K={K}")
-    config = _config(M, N, K, _num_cus(A.device.index))
+    config = _config(M, N, K, num_cus(A.device.index))
     # In-program offsets are int32 bytes: a program's weight slabs from its
     # descriptor base, a row tile's outputs from its row base.
     per_program = triton.cdiv(triton.cdiv(N, _BLOCK_N.value), config.num_programs)

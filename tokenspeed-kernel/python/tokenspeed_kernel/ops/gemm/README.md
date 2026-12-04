@@ -146,8 +146,7 @@ unexpectedly, which fails until the mark is removed. The hyper-connection mix's
 down projection past 256 rows is a direct `F.linear` in
 `residual/gluon.py` (not through `mm`), so its launches are profiled for
 Tensile kernels instead. `TOKENSPEED_KERNEL_OVERRIDE_GEMM_MM=<kernel>` forces a
-kernel but cannot forbid one; a serving-time warning or error for a GEMM that
-falls to `torch_mm` is proposed, not implemented.
+kernel but cannot forbid one.
 
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at

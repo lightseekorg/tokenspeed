@@ -263,26 +263,10 @@ def test_fp8_head_copy_keeps_the_source_and_its_geometry():
     assert head.weight.dtype == torch.bfloat16 and torch.equal(head.weight, source)
 
 
-def test_fp8_head_copy_takes_the_replicated_head_of_attention_dp():
-    torch.manual_seed(4)
-    linear = ReplicatedLinear(64, 320, bias=False, params_dtype=torch.bfloat16)
-    with torch.no_grad():
-        linear.weight.copy_(torch.randn_like(linear.weight) * 0.05)
-    source = linear.weight.detach().clone()
-    copy = Fp8WeightOnlyLMHead(linear)
-    assert copy.weight.dtype == torch.float8_e4m3fn
-    assert copy.weight.shape == linear.weight.shape
-    dequantized = copy.weight.float() * copy.weight_scale[:, None]
-    torch.testing.assert_close(dequantized, source.float(), rtol=2**-4, atol=1e-6)
-    assert linear.weight.dtype == torch.bfloat16 and torch.equal(linear.weight, source)
-
-
 def test_fp8_head_copy_refuses_a_head_it_cannot_copy():
-    biased = ReplicatedLinear(64, 320, bias=True, params_dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="bias-free replicated"):
-        Fp8WeightOnlyLMHead(biased)
+    linear = ReplicatedLinear(64, 320, bias=False, params_dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="vocabulary-parallel"):
-        Fp8WeightOnlyLMHead(torch.nn.Linear(64, 320))
+        Fp8WeightOnlyLMHead(linear)
     head = _target_head(320, 64, "cpu").float()
     with pytest.raises(ValueError, match="16-bit"):
         Fp8WeightOnlyLMHead(head)

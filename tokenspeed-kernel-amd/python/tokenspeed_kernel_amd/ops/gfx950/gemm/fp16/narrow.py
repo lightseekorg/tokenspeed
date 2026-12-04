@@ -44,11 +44,14 @@ row's bits depend only on that row and the weight.
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import (
+    check_alignment,
+    check_bf16_operands,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.direct import _direct_load_layout
 
 cdna4 = gl.amd.cdna4
@@ -386,11 +389,6 @@ _REDUCE_ROWS = 8
 _REDUCE_COLS = 256
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _split_n(N: int) -> tuple[int, int]:
     # The padded LDS layout of an MFMA operand needs tiles of 32 columns or
     # more, so a remainder of fewer runs as 32.
@@ -475,28 +473,10 @@ def measured_rows_gluon_mm_a16w16_narrow_gfx950(N: int, K: int) -> tuple[int, ..
 
 
 def _check_operands(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
-    if A.ndim != 2 or B.ndim != 2 or out.ndim != 2:
-        raise ValueError(
-            f"narrow GEMM expects 2-D operands, got {tuple(A.shape)} "
-            f"{tuple(B.shape)} -> {tuple(out.shape)}"
-        )
+    check_bf16_operands("narrow GEMM", A, B, out)
+    check_alignment("narrow GEMM", _ALIGN.value, activation=A)
     M, K = A.shape
     N = B.shape[0]
-    if B.shape[1] != K or out.shape != (M, N):
-        raise ValueError(
-            f"narrow GEMM expects [M, K] x [N, K] -> [M, N], got {tuple(A.shape)} "
-            f"{tuple(B.shape)} -> {tuple(out.shape)}"
-        )
-    if not (A.dtype == B.dtype == out.dtype == torch.bfloat16):
-        raise TypeError(
-            f"narrow GEMM expects BF16 tensors, got {A.dtype} {B.dtype} {out.dtype}"
-        )
-    if not (A.is_cuda and B.device == A.device and out.device == A.device):
-        raise ValueError("narrow GEMM expects all tensors on one GPU")
-    if not (A.is_contiguous() and B.is_contiguous() and out.is_contiguous()):
-        raise ValueError("narrow GEMM expects contiguous tensors")
-    if A.data_ptr() % _ALIGN.value:
-        raise ValueError(f"narrow GEMM needs a {_ALIGN.value}-byte aligned activation")
     if not supports_gluon_mm_a16w16_narrow_gfx950(M, N, K):
         raise ValueError(f"narrow GEMM does not take M={M}, N={N}, K={K}")
 

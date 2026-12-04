@@ -376,9 +376,8 @@ def _warm_argmax_variants(logits: torch.Tensor) -> None:
     """
     N = logits.shape[1]
     for rows in _SELECT_TIER_ROWS:
-        num_splits = triton.cdiv(N, _select_config(rows, N)[0])
-        fixed = _select_config(rows, N)[3]
-        splits = num_splits if fixed is None else fixed
+        config = _select_config(rows, N)
+        splits = triton.cdiv(N, config[0]) if config[3] is None else config[3]
         scratch = (
             torch.empty((rows, splits), dtype=torch.float32, device=logits.device),
             torch.empty((rows, splits), dtype=torch.int32, device=logits.device),

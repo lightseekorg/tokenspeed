@@ -171,11 +171,6 @@ class Dims:
         whole cells."""
         return -(-self.inter // 256)
 
-    @property
-    def logit_slots(self) -> int:
-        """The routing's logit words (two experts each) a row."""
-        return self.experts // 2
-
     # The PLE block (ple.py).
     @property
     def ple_rows(self) -> int:

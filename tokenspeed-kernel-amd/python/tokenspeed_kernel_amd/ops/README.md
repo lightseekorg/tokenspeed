@@ -89,43 +89,6 @@ direct-to-LDS copies and loads in an MFMA operand layout all stop near
 
 ## GEMM
 
-### gfx950 selection audit (Qwen4-35B-A3B TP1)
-
-The row ranges of the gfx950 BF16 GEMMs below were each chosen from a
-microbenchmark; the ratios they quote predate a later audit, which re-timed
-every Qwen4 shape and row count the server sends. Its harness is not the one
-the earlier ranges were measured with: it makes launches cold without writing
-(it rotates over >= 2 GB of weight copies instead of clearing with a 512 MB
-memset, whose dirty lines slow a 1 GB weight stream unevenly), replays CUDA
-graphs, sums Proton device time over every kernel of a call, interleaves the
-candidates round by round with a rotating start, uses two weight/activation
-placements and takes the CI of the paired per-round ratios. Heavy kernels (the
-LM head) are timed with a low-power spin kernel after each call, 50% duty: back
-to back, hipBLASLt's LM head at 160-192 rows runs 231 us, behind other kernels
-278 us (as in the server's eager profile, 278-292), and the Gluon kernel there
-326 against 298 us. For kernels of 50 us and more the harness matches the
-server's eager per-call time within a median 3.5%; below 15 us the eager
-profile adds about 0.7 us to every kernel, hipBLASLt's and the Gluon kernels'
-alike, so the ratios hold: the server A/B (two GPUs with roles swapped, two
-rounds) and the harness agree on the class (win below 0.97x, loss above 1.03x,
-else tie) for 106 of 124 rows with a median ratio difference of 0.05. Eager
-profiles omit the launch gaps of a multi-kernel call that a graph pays: judge
-the quantizer + skinny FP8 GEMM chain (13.9 us at 32 rows of the o_proj in
-graph replay, 10.8 us eager) against a one-kernel GEMV in graph replay and in
-the server together.
-
-Result, BF16 (44 Gluon-served row ranges, 1096 rows timed): 943 rows beat
-hipBLASLt, 71 tie it, 82 lose. Real losses, no registered kernel faster: the
-LM head at 145-192 rows (direct-to-LDS GEMM, 1.04-1.10x in the serving state;
-1.02x in one server A/B), the o_proj at 49-64 rows (register-staged GEMM,
-1.07-1.13x), PLE KV at 200-240 (1.09x), in_proj at 164-192 (1.05x), the
-indexer at 74-96 (1.17x; its stream GEMM is faster than the direct one there
-but still 1.05x) and 68-73 rows, QKV prefill at 1281, 2561-2688 and 4097
-(1.06-1.16x). The LM head at 5-64 rows wins 2-7% in the harness and ties in
-the server. The hyper-connection narrow GEMM at 6144-8192 rows wins 0.58-0.67x
-in the harness and 0.82x in the server (both rounds). The tables'
-comments carry the corrected numbers.
-
 ### gfx950 BF16 projections with FP32 output
 
 `gfx950/gemm/fp16/fp32_output.py` covers measured `[N,K]` pairs `[8,4608]`,
@@ -932,7 +895,7 @@ output's MFMA chain is fixed by the constexprs alone.
   the weight shapes and rows of `_A16W8_PREFERRED_MAX_M`, where it measured
   faster than the token quantizer plus the FP8 GEMM it stands in for (the
   Qwen4 input projection and QKV up to 20 rows, the output projection up to
-  16, the indexer up to 32; the audit measured the chain slower than the
+  16, the indexer up to 32; graph replay measured the chain slower than the
   GEMV in graph replay up to 32 / 64 rows of the last two, but not in the
   server's eager profile, so those stay). It has
   the `a16_activations` feature: `mm` hands it the rows unquantized, so the

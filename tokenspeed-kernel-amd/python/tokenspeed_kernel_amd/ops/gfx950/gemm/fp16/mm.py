@@ -32,6 +32,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import num_cus
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
     _dense16_mm_launch_metadata,
 )
@@ -2139,11 +2140,6 @@ _DERIVED_MAX_TILES_IN_FLIGHT = 8
 _LDS_BYTES = 160 * 1024
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _derived_decode_config(bucket: int, N: int, K: int, cus: int) -> _DecodeConfig:
     """Decode GEMM config for an M bucket, from the weight shape and CU count.
 
@@ -2215,7 +2211,7 @@ def _decode_configs(N: int, K: int) -> dict[int, _DecodeConfig]:
     buckets = _DERIVED_DECODE_BUCKETS.get((N, K))
     if buckets is None:
         return {}
-    return _derived_decode_configs(N, K, buckets, _num_cus(torch.cuda.current_device()))
+    return _derived_decode_configs(N, K, buckets, num_cus(torch.cuda.current_device()))
 
 
 def _choose_decode_bucket(M: int, N: int, K: int) -> int | None:

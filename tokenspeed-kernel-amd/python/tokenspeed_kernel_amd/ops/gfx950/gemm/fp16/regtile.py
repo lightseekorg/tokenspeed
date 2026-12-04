@@ -33,12 +33,16 @@ K tiles of both operands in flight. See the kernel's README entry.
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import (
+    check_alignment,
+    check_bf16_operands,
+    num_cus,
+)
 
 cdna4 = gl.amd.cdna4
 
@@ -301,11 +305,6 @@ def _config(M: int, N: int, K: int, cus: int) -> _RegtileConfig:
     )
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 # By (N, K): row ranges measured faster than hipBLASLt (torch.mm) and the
 # other gemm.mv solutions in cold-cache graph replay on MI350X, at every row
 # count timed inside the range (17, 20, 24, 28, 32, 33, 40, 48, 56, 64, 65,
@@ -314,16 +313,10 @@ def _num_cus(device_index: int) -> int:
 # heuristic changes solution at 33, 65, 129 and 208 rows), so some ranges
 # have holes. Qwen4-35B-A3B TP1; the ratios are to torch.mm.
 #
-# Audit (unbiased harness: cold weights from a >= 2 GB rotation,
-# graph replay, Proton device time, interleaved rounds, two placements): o_proj
-# 65-128 rows are 0.58-0.68x as quoted, MTP fc 33-128 0.53-0.92x, but o_proj
-# 49-64 rows are 1.07-1.13x hipBLASLt (all 16 timed rows lose, 0.8-1.2 us a
-# call; the server's eager profile ties at 64 rows, 0.998x) and 36-48 rows tie
-# it (0.73-1.04x). No other registered kernel takes those rows faster
-# (direct 11.1-12.1 us, stream 11.8-12.4 us, hipBLASLt 9.5-10.7 us).
+# A later re-timing with cold weights (no cache-clear writes) confirmed the
+# 65-128 row ratios; o_proj 49-64 rows are 1.07-1.13x hipBLASLt and 36-48 tie
+# it. They stay here: no other registered kernel takes them faster.
 _REGTILE_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
-    # GDN in_proj 176-256, attention QKV 193-248 and PLE KV 193-256 moved to
-    # the direct-to-LDS GEMM with K rotation (0.92-0.98x of this kernel).
     # GDN out_proj and attention o_proj: 0.64-0.89x at 33-128 (the stream
     # GEMM takes 17-32, the direct-to-LDS GEMM 129-256).
     (2048, 4096): ((33, 128),),
@@ -361,7 +354,7 @@ def measured_rows_gluon_mm_a16w16_regtile_gfx950(
         Row counts whose binaries cover every measured row count; empty when
         the weight has none.
     """
-    cus = _num_cus(device_index)
+    cus = num_cus(device_index)
     rows = {}
     for lo, hi in _REGTILE_ROWS.get((N, K), ()):
         for m in range(lo, hi + 1):
@@ -370,7 +363,7 @@ def measured_rows_gluon_mm_a16w16_regtile_gfx950(
 
 
 def _options(M: int, N: int, K: int, device_index: int) -> dict:
-    config = _config(M, N, K, _num_cus(device_index))
+    config = _config(M, N, K, num_cus(device_index))
     return dict(
         N=N,
         K=K,
@@ -388,27 +381,11 @@ def _options(M: int, N: int, K: int, device_index: int) -> dict:
 
 
 def _check_operands(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
-    M, K = A.shape
-    N = B.shape[0]
-    if B.shape[1] != K or out.shape != (M, N):
-        raise ValueError(
-            f"register-staged GEMM expects [M, K] x [N, K] -> [M, N], got "
-            f"{tuple(A.shape)} {tuple(B.shape)} -> {tuple(out.shape)}"
-        )
-    if not (A.dtype == B.dtype == out.dtype == torch.bfloat16):
-        raise TypeError(
-            f"register-staged GEMM expects BF16 tensors, got {A.dtype} {B.dtype} "
-            f"{out.dtype}"
-        )
-    if not (A.is_cuda and B.device == A.device and out.device == A.device):
-        raise ValueError("register-staged GEMM expects all tensors on one GPU")
-    if not (A.is_contiguous() and B.is_contiguous() and out.is_contiguous()):
-        raise ValueError("register-staged GEMM expects contiguous tensors")
-    for name, tensor in (("activation", A), ("weight", B), ("output", out)):
-        if tensor.data_ptr() % _ALIGN.value:
-            raise ValueError(
-                f"register-staged GEMM needs a {_ALIGN.value}-byte aligned {name}"
-            )
+    check_bf16_operands("register-staged GEMM", A, B, out)
+    check_alignment(
+        "register-staged GEMM", _ALIGN.value, activation=A, weight=B, output=out
+    )
+    N, K = B.shape
     # Whole K tiles (the tile configs take 64 or 128) and at least two, so that
     # the prefetch depth can stay below the tile count; N % 8 keeps every
     # output row 16-byte aligned.

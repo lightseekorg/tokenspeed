@@ -52,12 +52,16 @@ by its column and ``ROTATE_K`` alone, whatever the tile, so with a given
 
 from __future__ import annotations
 
-import functools
 from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import (
+    check_alignment,
+    check_bf16_operands,
+    num_cus,
+)
 
 cdna4 = gl.amd.cdna4
 async_copy = cdna4.async_copy
@@ -376,11 +380,6 @@ def _config(M: int, N: int, K: int, cus: int, rotate_k: bool) -> _DirectConfig:
     )
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 class _RowRange(NamedTuple):
     lo: int
     hi: int
@@ -397,24 +396,11 @@ class _RowRange(NamedTuple):
 # three runs). Qwen4-35B-A3B TP1; the ratios are to the solution the rows had
 # before (hipBLASLt or regtile).
 #
-# Audit (every row of 1-64 and 4-step rows to 256, the range
-# edges and prefill rows; weights rotated over >= 2 GB so every launch reads
-# cold weights, no cache-clear writes, graph replay, Proton device time,
-# interleaved rounds, two placements, ratio CI over the paired rounds; the
-# server's eager profiles, two GPUs with roles swapped, agree within a median
-# 5% on the ratio): the ratios quoted below were taken with the memset clear
-# and hold for most rows (medians 0.89-0.91 at in_proj / QKV / PLE KV 17-128,
-# 0.77-0.78 at 129-192 for QKV and PLE KV), but four narrow row bands are
-# slower than hipBLASLt (ratio, loss rows): in_proj 164-192 (1.05, all eight
-# timed), PLE KV 200-240 (1.09, all eleven), indexer 74-96 (1.17, all eight),
-# and the LM head 145-192 (1.04-1.08 in the serving state, all eighteen: the
-# back-to-back graph loop gives 1.40 because hipBLASLt runs 17% faster there,
-# 231 against 278 us, than behind other kernels). Their rows stay here: every
-# other registered launcher, tried on those rows with its table ignored, is
-# slower still except the stream GEMM at indexer 74-128 (6.2-6.6 us against
-# 6.8-7.0, 5-10% faster than this kernel but 1.05-1.10x hipBLASLt; not moved),
-# and hipBLASLt does not ship. Rows 164-192 of in_proj and 200-240 of PLE KV
-# lose 4-12%, 1-2 us a call.
+# A later re-timing with cold weights (no cache-clear writes) confirmed most
+# rows and found four bands slower than hipBLASLt: in_proj 164-192 (1.05x),
+# PLE KV 200-240 (1.09x), indexer 74-96 (1.17x) and the LM head 145-192
+# (1.04-1.08x). The first three stay here: no other registered kernel takes
+# them faster.
 #
 # K rotation pays where two row tiles of 128 x 128 (193+ rows, or in_proj's
 # 129+) read the activation: rotated, the 2 x 72..97 programs no longer read
@@ -461,9 +447,6 @@ _DIRECT_ROWS: dict[tuple[int, int], tuple[_RowRange, ...]] = {
     # rows (every 32nd row, three placements): 0.51-0.89x of hipBLASLt (the
     # rotated order ties it, 0.95-1.02x, from 1025).
     (256, 2048): (_RowRange(257, 1280, False),),
-    # The BF16 LM head (248320 x 2048) left this table: at 145-192 rows this
-    # GEMM was 1.04-1.08x hipBLASLt in the audit; the quadrant GEMM
-    # (quad.py) takes them at 0.98-1.00x.
 }
 
 
@@ -499,7 +482,7 @@ def measured_rows_gluon_mm_a16w16_direct_gfx950(
         Row counts whose binaries cover every measured row count; empty when
         the weight has none.
     """
-    cus = _num_cus(device_index)
+    cus = num_cus(device_index)
     rows = {}
     for lo, hi, rotate_k in _DIRECT_ROWS.get((N, K), ()):
         for m in range(lo, hi + 1):
@@ -511,7 +494,7 @@ def _options(M: int, N: int, K: int, device_index: int) -> dict:
     # Shapes without a measured range (direct calls) keep the plain K order.
     row_range = _row_range(M, N, K)
     rotate_k = row_range is not None and row_range.rotate_k
-    config = _config(M, N, K, _num_cus(device_index), rotate_k)
+    config = _config(M, N, K, num_cus(device_index), rotate_k)
     return dict(
         N=N,
         K=K,
@@ -530,27 +513,11 @@ def _options(M: int, N: int, K: int, device_index: int) -> dict:
 
 
 def _check_operands(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
-    M, K = A.shape
-    N = B.shape[0]
-    if B.shape[1] != K or out.shape != (M, N):
-        raise ValueError(
-            f"direct-to-LDS GEMM expects [M, K] x [N, K] -> [M, N], got "
-            f"{tuple(A.shape)} {tuple(B.shape)} -> {tuple(out.shape)}"
-        )
-    if not (A.dtype == B.dtype == out.dtype == torch.bfloat16):
-        raise TypeError(
-            f"direct-to-LDS GEMM expects BF16 tensors, got {A.dtype} {B.dtype} "
-            f"{out.dtype}"
-        )
-    if not (A.is_cuda and B.device == A.device and out.device == A.device):
-        raise ValueError("direct-to-LDS GEMM expects all tensors on one GPU")
-    if not (A.is_contiguous() and B.is_contiguous() and out.is_contiguous()):
-        raise ValueError("direct-to-LDS GEMM expects contiguous tensors")
-    for name, tensor in (("activation", A), ("weight", B), ("output", out)):
-        if tensor.data_ptr() % _ALIGN.value:
-            raise ValueError(
-                f"direct-to-LDS GEMM needs a {_ALIGN.value}-byte aligned {name}"
-            )
+    check_bf16_operands("direct-to-LDS GEMM", A, B, out)
+    check_alignment(
+        "direct-to-LDS GEMM", _ALIGN.value, activation=A, weight=B, output=out
+    )
+    N, K = B.shape
     # Whole K tiles (64 or 128) and more of them than LDS stages; N % 8 keeps
     # every output row 16-byte aligned.
     if K % 64 or K < 256 or N % 8:
