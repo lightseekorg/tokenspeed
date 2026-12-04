@@ -41,6 +41,7 @@ namespace tokenspeed {
 namespace {
 
 constexpr std::size_t kMaxPlacementAttempts = 4;
+constexpr std::size_t kMaxReserveDeclines = 32;
 
 // Maintain a Host clean reserve bounded by the configured write credits, in
 // whole LCM parents. `max_write_host_blocks` counts blocks in the densest
@@ -308,6 +309,7 @@ void DiskTransferManager::StartCleaning() {
     std::unordered_set<CacheKey, CacheKeyHash> pinned_disk_deps;
     std::unordered_set<CacheKey, CacheKeyHash> skipped_keys;
     std::size_t failed_attempts = 0;
+    std::size_t reserve_declines = 0;
     bool placed = false;
 
     enum class PlaceOutcome : std::uint8_t { kPlacedFull, kPlacedPartial, kNoNewRows, kDeclinedByReserve, kFailed };
@@ -523,8 +525,8 @@ void DiskTransferManager::StartCleaning() {
                 if (placed) {
                     return false;
                 }
-                ++failed_attempts;
-                return failed_attempts < kMaxPlacementAttempts;
+                ++reserve_declines;
+                return reserve_declines < kMaxReserveDeclines;
             case PlaceOutcome::kPlacedFull:
                 placed = true;
                 return ticket.keys.size() < credits;

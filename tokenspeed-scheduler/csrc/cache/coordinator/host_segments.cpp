@@ -1148,7 +1148,11 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
             return subtree_clean_cache.at(root);
         };
 
+        std::unordered_map<const BoundaryTree::Node*, bool> pinned_cache;
         const auto node_has_pinned_host_entry = [&](const BoundaryTree::Node& node) {
+            if (const auto it = pinned_cache.find(&node); it != pinned_cache.end()) {
+                return it->second;
+            }
             bool pinned = false;
             store_.ForEachBoundaryKey(CacheKey{.content_hash = node.hash}, node.tail_tokens,
                                       [&](std::size_t g, const CacheKey& bkey) {
@@ -1156,21 +1160,38 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                                           const auto entry = store_.Groups()[g].Index().Inspect(*host_pool, bkey);
                                           if (entry && entry->pinned) pinned = true;
                                       });
+            pinned_cache.emplace(&node, pinned);
             return pinned;
         };
+        std::unordered_map<const BoundaryTree::Node*, const BoundaryTree::Node*> climb_top_cache;
         const auto segment_clean = [&](const BoundaryTree::Node* node) {
             // Match planHostSegments' upward climb: with State groups, evicting
             // a segment also sweeps exclusive Host ancestors serving no other
-            // Host or Device checkpoint.
+            // Host or Device checkpoint. Memoize climb targets so long chains
+            // stay O(nodes) per tick.
             const BoundaryTree::Node* top = node;
             if (store_.NumStateGroups() > 0) {
-                while (top->parent != nullptr && top->parent->OnHost() && top->parent->PendingHostStores() == 0 &&
-                       top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] ==
-                           node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] &&
-                       top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] ==
-                           node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] &&
-                       !node_has_pinned_host_entry(*top->parent)) {
-                    top = top->parent;
+                if (const auto it = climb_top_cache.find(node); it != climb_top_cache.end()) {
+                    top = it->second;
+                } else {
+                    std::vector<const BoundaryTree::Node*> path;
+                    while (top->parent != nullptr && top->parent->OnHost() && top->parent->PendingHostStores() == 0 &&
+                           top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] ==
+                               top->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] &&
+                           top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] ==
+                               top->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] &&
+                           !node_has_pinned_host_entry(*top->parent)) {
+                        path.push_back(top);
+                        top = top->parent;
+                        if (const auto cached = climb_top_cache.find(top); cached != climb_top_cache.end()) {
+                            top = cached->second;
+                            break;
+                        }
+                    }
+                    path.push_back(top);
+                    for (const BoundaryTree::Node* visited : path) {
+                        climb_top_cache.emplace(visited, top);
+                    }
                 }
             }
             if (top->parent != nullptr && top->parent->PendingHostStores() > 0) return false;
