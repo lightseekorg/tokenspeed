@@ -41,7 +41,6 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaRetainedHistory,
     KdaRetainedRecords,
     build_kda_prefill_plan,
-    check_kda_split_verify_extents,
     kda_fused_paged_verify,
     kda_fused_paged_verify_uses_split_producers,
     kda_materialize_retained_state,
@@ -977,51 +976,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         split_producers = {}
         if split:
             verify_rows = mixed_qkv[:rows]
-            # The convolution producer writes candidate rows to the ring
-            # before the verify reads the checkpoint, records, gate and norm,
-            # and neither launch's own check sees the other's operands: check
-            # them all, every operand the verify and norm read, and the
-            # convolution bias, before either producer (the gate projection
-            # included) starts. Both launches below then skip their repeat
-            # of these checks (_validated).
-            check_kda_split_verify_extents(
-                verify_rows.shape[0],
-                heads,
-                head_v_dim,
-                g_raw=None if g_raw is None else g_raw[:rows],
-                f_a_out=None if f_a_out is None else f_a_out[:rows],
-                f_b_weight=f_b_weight,
-                beta_logits=beta_raw,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                state_pool=ssm_comp,
-                read_indices=read_indices,
-                history=history,
-                query_start_loc=query_start_loc,
-                draft_token_num=draft_token_num,
-                device=mixed_qkv.device,
-                conv_bias=bias,
-                output_norm=output_norm,
-                mixed_qkv=verify_rows,
-                conv_weights=conv_weights,
-                preconv=preconv,
-            )
-            preconv.check_verify_storage(
-                mixed_qkv,
-                conv_weights,
-                bias,
-                g_raw,
-                f_a_out,
-                f_b_weight,
-                beta_raw,
-                A_log,
-                dt_bias,
-                ssm_comp,
-                read_indices,
-                query_start_loc,
-                history=history,
-                output_norm=output_norm,
-            )
             if live_indices.shape[0] == batch_size:
                 # The history's own vectors are these rows already: its
                 # record slots are self._decode_execution_slots[:batch_size].
@@ -1051,7 +1005,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     recurrent_layout=self.kda_recurrent_layout,
                     bias=bias,
                     query_start_loc=query_start_loc,
-                    _validated=True,
                 )
             # Eager allocations on the producer stream stay live through
             # the consumer's verify. Graph capture owns its allocations.
@@ -1061,7 +1014,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             split_producers = {
                 "g_raw": g_raw,
                 "conv_qkv": conv_qkv,
-                "_validated": True,
             }
         else:
             if bias is not None:

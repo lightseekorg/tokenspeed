@@ -23,7 +23,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import cached_property
-from typing import NoReturn
 
 import torch
 from tokenspeed_kernel import selection as _selection
@@ -346,22 +345,6 @@ def _elements_are_disjoint(tensor: torch.Tensor) -> bool:
     return True
 
 
-def _overlaps_storage(bounds: tuple[int, int] | None, tensor: torch.Tensor) -> bool:
-    """Whether ``tensor``'s storage shares a byte with ``bounds`` ``[begin, end)``."""
-    if bounds is None:
-        return False
-    storage = tensor.untyped_storage()
-    first = storage.data_ptr()
-    return first < bounds[1] and bounds[0] < first + storage.nbytes()
-
-
-def _raise_shared_ring_storage() -> NoReturn:
-    raise ValueError(
-        "the pre-convolution ring must use storage separate from "
-        "the verify's inputs and outputs"
-    )
-
-
 @dataclass(frozen=True)
 class KdaPreconvRing:
     """Per-layer pre-convolution ring ``[record_slots, window + 3, channels]`` and INT32
@@ -393,84 +376,11 @@ class KdaPreconvRing:
             raise ValueError("pre-convolution ring heads must be an INT32 vector")
         if self.heads.device != self.rows.device:
             raise ValueError("pre-convolution ring fields must share a device")
-        # Storage metadata is fixed for the object's lifetime, so the ring's
-        # byte range, and whether its own heads fall in it, are taken once
-        # here; check_verify_storage reports an overlapping heads vector at
-        # each check, as for any other operand. An empty ring stores nothing.
-        bounds = None
-        if self.rows.numel():
-            ring = self.rows.untyped_storage()
-            begin = ring.data_ptr()
-            bounds = (begin, begin + ring.nbytes())
-        object.__setattr__(self, "_storage_bounds", bounds)
-        object.__setattr__(
-            self, "_heads_overlap", _overlaps_storage(bounds, self.heads)
-        )
-        # The history check_verify_storage last found separate (see there).
-        object.__setattr__(self, "_separate_history", None)
-
-    def __reduce__(self):
-        # Copies and unpickled rings are rebuilt through __post_init__, so
-        # the storage facts above always describe their own tensors.
-        return (type(self), (self.rows, self.heads))
-
-    def check_separate_storage(self, *tensors: torch.Tensor | None) -> None:
-        """Raise ``ValueError`` if ``self.rows`` shares backing storage with any given tensor."""
-        bounds = self._storage_bounds
-        if bounds is None:
-            return
-        begin, end = bounds
-        for tensor in tensors:
-            if tensor is None:
-                continue
-            storage = tensor.untyped_storage()
-            first = storage.data_ptr()
-            if first < end and begin < first + storage.nbytes():
-                _raise_shared_ring_storage()
-
-    def check_verify_storage(
-        self,
-        *tensors: torch.Tensor | None,
-        history: KdaRetainedHistory | None = None,
-        output_norm: KdaOutputNorm | None = None,
-    ) -> None:
-        """Validate that ``self.rows`` does not alias verify inputs, checkpoints, records, or output norm."""
-        if self._storage_bounds is None:
-            return
-        if self._heads_overlap:
-            _raise_shared_ring_storage()
-        self.check_separate_storage(*tensors)
-        if output_norm is not None:
-            self.check_separate_storage(output_norm.gate, output_norm.weight)
-        if history is not None and history is not self._separate_history:
-            self.check_separate_storage(
-                history.correction,
-                history.key,
-                history.decay,
-                history.length,
-                history.live_state_indices,
-                history.record_slots,
-            )
-            object.__setattr__(self, "_separate_history", history)
 
     @property
     def window(self) -> int:
         """The verify window the ring keeps candidates for."""
         return self.rows.shape[1] - 3
-
-
-_INDEX_DTYPES = (torch.int32, torch.int64)
-
-
-def _views_as_heads(
-    tensor: torch.Tensor, tokens: int, num_heads: int, head_dim: int
-) -> bool:
-    """Whether ``tensor`` views as ``[1, tokens, num_heads, head_dim]`` with dense heads."""
-    try:
-        view = tensor.view(1, tokens, num_heads, head_dim)
-    except RuntimeError:
-        return False
-    return view.stride()[2:] == (head_dim, 1)
 
 
 def _split_verify_beta(
@@ -494,157 +404,6 @@ def _split_verify_beta(
             "the split KDA verify's beta must hold num_heads logits for every token"
         )
     return view
-
-
-def check_kda_split_verify_extents(
-    tokens: int,
-    num_heads: int,
-    head_dim: int,
-    *,
-    g_raw: torch.Tensor | None,
-    f_a_out: torch.Tensor | None,
-    f_b_weight: torch.Tensor | None,
-    beta_logits: torch.Tensor | None,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    state_pool: torch.Tensor,
-    read_indices: torch.Tensor,
-    history: KdaRetainedHistory,
-    query_start_loc: torch.Tensor,
-    draft_token_num: int,
-    device: torch.device,
-    conv_bias: torch.Tensor | None = None,
-    output_norm: KdaOutputNorm | None = None,
-    mixed_qkv: torch.Tensor | None = None,
-    conv_weights: torch.Tensor | None = None,
-    preconv: KdaPreconvRing | None = None,
-) -> None:
-    """Validate split-verify producer and consumer operand shapes, devices, ring aliasing,
-    and optional ``output_norm`` before launching either producer.
-    """
-    width = num_heads * head_dim
-    if g_raw is not None:
-        gate = _views_as_heads(g_raw, tokens, num_heads, head_dim)
-    else:
-        gate = (
-            f_a_out is not None
-            and f_b_weight is not None
-            and f_a_out.ndim >= 2
-            and f_a_out.shape[:-1].numel() == tokens
-            and f_b_weight.shape == (width, f_a_out.shape[-1])
-        )
-    if not gate:
-        raise ValueError(
-            "the split KDA verify's gate must cover num_heads * head_dim "
-            "channels of every token"
-        )
-    # A [>= tokens, num_heads] buffer with unit head stride always has the
-    # view _split_verify_beta takes; only other layouts need building it.
-    if not (
-        beta_logits is not None
-        and beta_logits.ndim == 2
-        and beta_logits.shape[0] >= tokens
-        and beta_logits.shape[1] == num_heads > 1
-        and beta_logits.stride(1) == 1
-    ):
-        _split_verify_beta(beta_logits, tokens, num_heads)
-    if (
-        A_log.shape != (num_heads,)
-        or not A_log.is_contiguous()
-        or dt_bias.numel() != width
-        or not dt_bias.is_contiguous()
-    ):
-        raise ValueError(
-            "the split KDA verify's gate parameters need a dense [num_heads] "
-            "A_log and num_heads * head_dim dense dt_bias values"
-        )
-    if conv_bias is not None and (
-        conv_bias.shape != (3 * width,)
-        or conv_bias.stride(0) != 1
-        or not conv_bias.is_floating_point()
-    ):
-        raise ValueError(
-            "the split KDA verify's convolution bias must be a unit-stride "
-            "floating [3 * num_heads * head_dim] vector"
-        )
-    if output_norm is not None:
-        check_kda_output_norm(output_norm, tokens, num_heads, head_dim, device=device)
-    channels = 3 * width
-    if conv_weights is not None and (
-        conv_weights.shape != (channels, 4)
-        or not conv_weights.is_contiguous()
-        or (mixed_qkv is not None and conv_weights.dtype != mixed_qkv.dtype)
-    ):
-        raise ValueError(
-            "the split KDA verify's convolution weights must be dense "
-            "[3 * num_heads * head_dim, 4] taps in the input dtype"
-        )
-    if preconv is not None and (
-        preconv.rows.shape[1:] != (draft_token_num + 3, channels)
-        or (
-            mixed_qkv is not None
-            and preconv.rows.dtype not in (mixed_qkv.dtype, torch.bfloat16)
-        )
-        or preconv.heads.shape != read_indices.shape
-    ):
-        raise ValueError(
-            "the split KDA verify's pre-convolution ring must hold "
-            "draft_token_num + 3 rows of 3 * num_heads * head_dim channels "
-            "per slot and one head per request"
-        )
-    correction = history.correction
-    if (
-        state_pool.ndim != 4
-        or state_pool.shape[1] < num_heads
-        or state_pool.shape[2:] != (head_dim, head_dim)
-        or state_pool.dtype not in (torch.float32, torch.bfloat16)
-        or correction.shape[1] != num_heads
-        or correction.shape[3] != head_dim
-        or history.key.shape[3] != head_dim
-        or not 0 < draft_token_num <= correction.shape[2]
-    ):
-        raise ValueError(
-            "the split KDA verify's FP32/BF16 checkpoint and retained history "
-            "must hold num_heads heads of head_dim x head_dim and the window"
-        )
-    batch = read_indices.numel()
-    if (
-        read_indices.ndim != 1
-        or history.live_state_indices.shape != (batch,)
-        or query_start_loc.shape != (batch + 1,)
-        or read_indices.dtype not in _INDEX_DTYPES
-        or query_start_loc.dtype not in _INDEX_DTYPES
-        or tokens > batch * draft_token_num
-    ):
-        raise ValueError(
-            "the split KDA verify needs integer [batch] pages and [batch + 1] "
-            "boundaries covering at most draft_token_num tokens per request"
-        )
-    operands = (
-        mixed_qkv,
-        conv_weights,
-        g_raw,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        conv_bias,
-        state_pool,
-        read_indices,
-        query_start_loc,
-        correction,
-        history.key,
-        history.decay,
-        history.length,
-        history.live_state_indices,
-        history.record_slots,
-    )
-    if preconv is not None:
-        operands += (preconv.rows, preconv.heads)
-    for operand in operands:
-        if operand is not None and operand.device != device:
-            raise ValueError("the split KDA verify's operands must share one device")
 
 
 @dataclass(frozen=True)
@@ -857,18 +616,6 @@ def kda_paged_prefill_fuses_conv(
 _FUSES_PRODUCERS_OP = ("attention", "kda_fused_paged_verify")
 
 
-def _opt_in_validated(impl):
-    """Mark a split-verify kernel as accepting the internal ``_validated`` flag."""
-    impl._accepts_validated = impl
-    return impl
-
-
-def _takes_validated(kernel: SelectedKernel) -> bool:
-    # A selection is a SelectedKernel; anything else is judged as the callable.
-    impl = getattr(kernel, "impl", kernel)
-    return getattr(impl, "_accepts_validated", None) is impl
-
-
 def kda_fused_paged_verify(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
@@ -891,7 +638,6 @@ def kda_fused_paged_verify(
     solution: str | None,
     g_raw: torch.Tensor | None = None,
     conv_qkv: torch.Tensor | None = None,
-    _validated: bool = False,
 ) -> torch.Tensor:
     """Fused KDA speculative verify over paged state (and optional retained history/ring).
     When ``retained_records`` is given, reads history from ``preconv`` ring and writes
@@ -954,8 +700,6 @@ def kda_fused_paged_verify(
     producers = {}
     if conv_qkv is not None:
         producers["conv_qkv"] = conv_qkv
-        if _validated and _takes_validated(kernel):
-            producers["_validated"] = True
     if g_raw is not None:
         producers["g_raw"] = g_raw
     return kernel(
@@ -1178,7 +922,6 @@ def kda_verify_conv_update(
     query_start_loc: torch.Tensor,
     bias: torch.Tensor | None = None,
     recurrent_layout: str,
-    _validated: bool = False,
 ) -> torch.Tensor:
     """Split verify convolution producer: reads 3 taps from ``preconv`` ring, computes
     causal depthwise conv1d + SiLU, and writes raw candidate rows back to the ring.
@@ -1211,7 +954,6 @@ def kda_verify_conv_update(
         draft_token_num=draft_token_num,
         query_start_loc=query_start_loc,
         bias=bias,
-        **({"_validated": True} if _validated and _takes_validated(kernel) else {}),
     )
 
 
@@ -1420,7 +1162,6 @@ __all__ = [
     "KdaPreconvRing",
     "KdaRetainedRecords",
     "check_kda_output_norm",
-    "check_kda_split_verify_extents",
     "KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS",
     "kda_materialize_retained_state",
     "kda_reset_retained_length",

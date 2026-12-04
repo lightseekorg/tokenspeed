@@ -36,7 +36,6 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaPrefillResult,
     KdaRetainedHistory,
     KdaRetainedRecords,
-    check_kda_split_verify_extents,
     kda_verify_conv_update,
 )
 from tokenspeed_kernel.ops.attention.kda.triton import (
@@ -198,43 +197,6 @@ def _split_producer_verify(
     output_norm: KdaOutputNorm | None,
 ) -> torch.Tensor:
     """Run split conv/gate producers then CuTe DSL retained verify."""
-    records = retained_records
-    check_kda_split_verify_extents(
-        mixed_qkv.shape[0],
-        num_heads,
-        head_dim,
-        g_raw=g_raw,
-        f_a_out=f_a_out,
-        f_b_weight=f_b_weight,
-        beta_logits=beta_logits,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        state_pool=state_pool,
-        read_indices=read_indices,
-        history=records.history,
-        query_start_loc=records.query_start_loc,
-        draft_token_num=draft_token_num,
-        device=mixed_qkv.device,
-        output_norm=output_norm,
-        mixed_qkv=mixed_qkv,
-        conv_weights=conv_weights,
-        preconv=records.preconv,
-    )
-    retained_records.preconv.check_verify_storage(
-        mixed_qkv,
-        conv_weights,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        g_raw,
-        state_pool,
-        read_indices,
-        retained_records.query_start_loc,
-        history=retained_records.history,
-        output_norm=output_norm,
-    )
     if g_raw is None:
         g_raw = torch.nn.functional.linear(f_a_out, f_b_weight)
     conv_qkv = kda_verify_conv_update(
@@ -250,8 +212,6 @@ def _split_producer_verify(
         draft_token_num=draft_token_num,
         recurrent_layout="v_major",
         query_start_loc=retained_records.query_start_loc,
-        # Both checks above covered the producer's operands.
-        _validated=True,
     )
     return triton_nvidia_kda_fused_paged_verify_split(
         mixed_qkv,
@@ -271,8 +231,6 @@ def _split_producer_verify(
         output_norm=output_norm,
         g_raw=g_raw,
         conv_qkv=conv_qkv,
-        # Its operands are the ones checked above, the gate from them.
-        _validated=True,
     )
 
 

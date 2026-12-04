@@ -26,7 +26,7 @@ from dataclasses import replace
 
 import pytest
 import torch
-from kda_retained_reference import make_case, prepare_history, reference, verify
+from kda_retained_reference import make_case, reference, verify
 from tokenspeed_kernel.ops.attention import kda
 
 if not torch.cuda.is_available():
@@ -54,41 +54,6 @@ def test_retained_capture_matches_original_rows(batch, width, strided):
         )
     torch.testing.assert_close(case["raw"], original, atol=0, rtol=0)
     torch.testing.assert_close(output[0].float(), expected[0], atol=2e-4, rtol=1e-2)
-
-
-def test_retained_capture_rejects_overlapping_projection_storage():
-    case = make_case(2, 4)
-    ring = case["records"].preconv.rows
-    # A ring that shares the projection rows' storage.
-    storage = torch.zeros(
-        case["raw"].shape[0] + ring.numel() // ring.shape[-1],
-        ring.shape[-1],
-        device="cuda",
-        dtype=ring.dtype,
-    )
-    case["raw"] = storage[: case["raw"].shape[0]].copy_(case["raw"])
-    overlapping = storage[2 : 2 + ring.numel() // ring.shape[-1]].view_as(ring)
-    case["records"] = replace(
-        case["records"],
-        preconv=kda.KdaPreconvRing(overlapping, case["records"].preconv.heads),
-    )
-    # The round's prepare seeds the (overlapping) ring rows before any verify;
-    # running it again writes the same seeds. The verify itself must refuse
-    # before it writes a row.
-    records = case["records"]
-    prepare_history(
-        case["state"],
-        records.history,
-        case["reads"],
-        records.query_start_loc,
-        draft_token_num=case["width"],
-        conv=case["conv"],
-        preconv=records.preconv,
-    )
-    before = case["raw"].clone()
-    with pytest.raises(ValueError, match="overlap|separate"):
-        verify(case)
-    torch.testing.assert_close(case["raw"], before, atol=0, rtol=0)
 
 
 def test_retained_verify_requires_the_ring_to_convolve():

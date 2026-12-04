@@ -1338,23 +1338,6 @@ def fused_verify_step(
         )
     _check_output(out, mixed_qkv.shape[0], num_heads * head_dim, mixed_qkv.device)
     _check_output_norm(output_norm, out, head_dim)
-    # The kernel stores candidate rows into the ring while it reads every
-    # other operand and writes out.
-    preconv.check_verify_storage(
-        mixed_qkv,
-        conv_weights,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        checkpoint_state,
-        query_start_loc,
-        state_indices,
-        out,
-        history=retained_history,
-        output_norm=output_norm,
-    )
     bounded = lower_bound is not None
     kernel = _compile(
         num_heads,

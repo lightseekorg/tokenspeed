@@ -19,10 +19,8 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaPreconvRing,
     KdaPrefillResult,
     KdaRetainedRecords,
-    _opt_in_validated,
     _split_verify_beta,
     apply_kda_output_norm,
-    check_kda_split_verify_extents,
 )
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -47,7 +45,6 @@ _DENSE_HALF_SIGNATURES = format_signatures(
         "split_producers": frozenset({True}),
     },
 )
-@_opt_in_validated
 def triton_kda_verify_conv_update(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
@@ -62,7 +59,6 @@ def triton_kda_verify_conv_update(
     draft_token_num: int,
     query_start_loc: torch.Tensor,
     bias: torch.Tensor | None = None,
-    _validated: bool = False,
 ) -> torch.Tensor:
     """Triton split verify convolution producer over ``KdaPreconvRing``."""
     from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
@@ -82,7 +78,6 @@ def triton_kda_verify_conv_update(
         draft_token_num=draft_token_num,
         query_start_loc=query_start_loc,
         bias=bias,
-        _validated=_validated,
     )
 
 
@@ -102,7 +97,6 @@ def triton_kda_verify_conv_update(
         "retained_history": frozenset({True}),
     },
 )
-@_opt_in_validated
 def triton_nvidia_kda_fused_paged_verify_split(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
@@ -122,7 +116,6 @@ def triton_nvidia_kda_fused_paged_verify_split(
     output_norm: KdaOutputNorm | None,
     g_raw: torch.Tensor | None = None,
     conv_qkv: torch.Tensor | None = None,
-    _validated: bool = False,
 ) -> torch.Tensor:
     """Triton split verify entry: validates operands, runs conv/gate producers if needed, then verifies."""
     records = retained_records
@@ -135,47 +128,6 @@ def triton_nvidia_kda_fused_paged_verify_split(
             "runs the convolution producer"
         )
     tokens = mixed_qkv.shape[0] if conv_qkv is None else conv_qkv.shape[0]
-    if not _validated:
-        check_kda_split_verify_extents(
-            tokens,
-            num_heads,
-            head_dim,
-            g_raw=g_raw,
-            f_a_out=f_a_out,
-            f_b_weight=f_b_weight,
-            beta_logits=beta_logits,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            state_pool=state_pool,
-            read_indices=read_indices,
-            history=records.history,
-            query_start_loc=records.query_start_loc,
-            draft_token_num=draft_token_num,
-            device=(mixed_qkv if conv_qkv is None else conv_qkv).device,
-            output_norm=output_norm,
-            # The convolution producer's operands, when it runs here.
-            mixed_qkv=mixed_qkv if conv_qkv is None else None,
-            conv_weights=conv_weights if conv_qkv is None else None,
-            preconv=records.preconv,
-        )
-        if conv_qkv is None:
-            # The producer writes the ring before this verify reads the
-            # checkpoint and records, which its own check cannot see.
-            records.preconv.check_verify_storage(
-                mixed_qkv,
-                conv_weights,
-                f_a_out,
-                f_b_weight,
-                beta_logits,
-                A_log,
-                dt_bias,
-                g_raw,
-                state_pool,
-                read_indices,
-                records.query_start_loc,
-                history=records.history,
-                output_norm=output_norm,
-            )
     if g_raw is None:
         g_raw = torch.nn.functional.linear(f_a_out, f_b_weight)
     if conv_qkv is None:
@@ -192,8 +144,6 @@ def triton_nvidia_kda_fused_paged_verify_split(
             draft_token_num=draft_token_num,
             query_start_loc=records.query_start_loc,
             bias=None,
-            # Checked above (or by the caller) with the producer's operands.
-            _validated=True,
         )
     q, k, v = (
         part.view(1, -1, num_heads, head_dim) for part in conv_qkv.chunk(3, dim=-1)

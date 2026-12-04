@@ -149,7 +149,7 @@ def validate_kda_retained_verify(
     dim,
     window,
 ):
-    """Validate AMD retained verify ring, records, strides, devices, and non-aliasing before launch."""
+    """Validate AMD retained verify ring, records, strides, and devices before launch."""
     import torch
 
     batch, tokens = reads.numel(), mixed.shape[0]
@@ -237,8 +237,6 @@ def validate_kda_retained_verify(
     # [record slots, 1].
     if length.shape != (correction.shape[0], 1) or length.dtype != torch.int32:
         raise ValueError("retained KDA length must be INT32 [record slots, 1]")
-    # Every operand but the ring argument itself, by position: another
-    # argument bound to the ring object overlaps it like any other view.
     operands = (
         mixed,
         weights,
@@ -257,17 +255,6 @@ def validate_kda_retained_verify(
         live,
         record_slots,
     )
-    # The verify stores candidate rows into the ring while it reads every
-    # other operand, so none may share the ring's storage, whatever its
-    # shape; an empty view of it included. An empty ring stores nothing.
-    destination = ring.untyped_storage()
-    begin, end = destination.data_ptr(), destination.data_ptr() + destination.nbytes()
-    for operand in operands if ring.numel() else ():
-        storage = operand.untyped_storage()
-        if begin < storage.data_ptr() + storage.nbytes() and storage.data_ptr() < end:
-            raise ValueError(
-                "the pre-convolution ring must not overlap another verify operand"
-            )
     # The kernels store a head of key and decay values per candidate at the
     # correction's slot, head and position: both need its whole geometry.
     if any(

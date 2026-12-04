@@ -2626,7 +2626,7 @@ rows in `conv_state.dtype`, paired with INT32 `[slots, 2]` `retained_slot_state`
 `0..2` (`head = 3`); ongoing decode commits never write page `conv_state`. The
 last 3 ring rows materialize into the live page only on request end, retraction
 fold, or prefill continuation (overflow folds and page moves keep the ring).
-Launchers reject overlapping ring strides or rings aliasing verify operands.
+Launchers reject overlapping ring strides.
 
 Standard target decode is a one-token verify window. Verify retains the Gluon
 fused convolution and LDS vectors. On gfx950, windows of four to eight tokens

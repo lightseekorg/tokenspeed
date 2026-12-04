@@ -244,7 +244,6 @@ def gluon_kda_retained_verify_gfx950(
             head_dim,
             device=mixed_qkv.device,
         )
-        preconv.check_separate_storage(output_norm.gate, output_norm.weight)
     fuse_norm = output_norm is not None and _verify_fuses_norm_gfx950(
         read_indices.numel(), mixed_qkv.shape[0], draft_token_num, raw_g is not None
     )
@@ -380,9 +379,6 @@ def _gluon_kda_fused_paged_verify(
             num_heads,
             head_dim,
             device=mixed_qkv.device,
-        )
-        retained_records.preconv.check_separate_storage(
-            output_norm.gate, output_norm.weight
         )
     extra = {"output_norm": output_norm} if fuses_norm else {}
     result = verify(
