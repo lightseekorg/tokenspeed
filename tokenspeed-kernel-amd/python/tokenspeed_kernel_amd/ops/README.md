@@ -3305,7 +3305,14 @@ block and a stage-2 tile one W2 column slice of it. On the N16 bank:
 `gluon_mxfp4_a4w4_moe_apply_gfx950` runs the experts of MXFP4 checkpoints that
 quantize activations to MXFP4 at runtime (`internal_activation_dtype="mxfp4"`,
 for example Quark MXFP4), with precomputed top-k and SiLU or SwiGLU (optionally
-clamped). It replaces the portable Triton path on gfx950.
+clamped). It replaces the portable Triton path on gfx950. The deferred-finalize
+EP kernel that also serves EP1 at 512 intermediate values a rank
+(`gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply`) is selected only by
+callers that defer the finalize (Muse Spark), so callers that finalize, such as
+GLM-5.3 at TP4, take this kernel, which runs their MoE block faster. That
+kernel is several times further from the checkpoint semantics below (relative
+RMS error 3.1% vs 0.17% on random TP4-shaped experts), so the switch changes
+TP4 outputs.
 
 #### Contract
 
