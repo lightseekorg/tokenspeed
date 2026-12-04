@@ -22,7 +22,6 @@
 
 import dataclasses
 import math
-import os
 from collections.abc import Callable
 
 import torch
@@ -551,130 +550,6 @@ class ProducerLamport:
         )
 
 
-class ProducerLamportTwoShot:
-    """Own the BF16 Lamport two-shot mailboxes beside a CDNA5 TP8 one-shot.
-
-    The one-shot pushes every peer the whole payload. The two-shot pushes each
-    peer its eighth, reduces this rank's eighth and pushes the result to every
-    peer: a quarter of the one-shot's fabric bytes for a second hop. At TP8
-    both sum in rank order and round once, so a payload reduces to the same
-    bits whichever protocol serves it.
-    """
-
-    WORLD_SIZE = 8
-    # iris_lamport_twoshot_bf16_allreduce reduces one 128-element tile of
-    # every shard per program.
-    ALIGN = WORLD_SIZE * 128
-    # Kimi K3.1's MoE payload (7168 + 3584 BF16 per row) at AgentX c48's
-    # 288-row decode batches, past the one-shot's window. The mailboxes hold
-    # NUM_STAGES * 2 copies of the largest payload: 36 MiB per rank.
-    ALL_REDUCE_MAX_NUMEL = 288 * 10752
-    NUM_STAGES = 3
-    TRANSACTION_BYTES = 16
-    # Payloads of at least this many bytes take the two-shot; unset or 0
-    # keeps the one-shot.
-    MIN_BYTES_ENV = "TOKENSPEED_IRIS_LAMPORT_TWO_SHOT_MIN_BYTES"
-
-    @staticmethod
-    def min_numel(world_size: int, dtype: torch.dtype) -> int:
-        """Return the smallest payload the two-shot serves, or 0 for none."""
-        if not (
-            current_platform().is_cdna5
-            and world_size == ProducerLamportTwoShot.WORLD_SIZE
-            and dtype == torch.bfloat16
-        ):
-            return 0
-        min_bytes = int(os.environ.get(ProducerLamportTwoShot.MIN_BYTES_ENV) or 0)
-        return -(-min_bytes // dtype.itemsize) if min_bytes > 0 else 0
-
-    @staticmethod
-    def all_reduce_numel(
-        staged_max_numel: int,
-        producer_max_numel: int,
-        world_size: int,
-        dtype: torch.dtype,
-    ) -> int:
-        """Return the mailbox capacity, or 0 for none.
-
-        The larger requested capacity, clamped to ``ALL_REDUCE_MAX_NUMEL`` and
-        rounded down to whole two-shot tiles. Payloads past the one-shot's
-        window that fit it are served here rather than by the pull.
-        """
-        min_numel = ProducerLamportTwoShot.min_numel(world_size, dtype)
-        align = ProducerLamportTwoShot.ALIGN
-        numel = min(
-            max(staged_max_numel, producer_max_numel),
-            ProducerLamportTwoShot.ALL_REDUCE_MAX_NUMEL,
-        )
-        numel = numel // align * align
-        return numel if min_numel and numel >= min_numel else 0
-
-    @staticmethod
-    def heap_bytes(max_numel: int, world_size: int) -> int:
-        return allocation_bytes(
-            (
-                ProducerLamportTwoShot.NUM_STAGES,
-                2,
-                world_size,
-                max_numel // world_size,
-            ),
-            torch.bfloat16,
-        )
-
-    def __init__(self, peers: IrisGroup, *, max_numel: int, min_numel: int):
-        assert peers.world_size == self.WORLD_SIZE
-        assert 0 < min_numel <= max_numel and max_numel % self.ALIGN == 0
-        self._arch = iris_arch_policy()
-        self.peers = peers
-        self.max_numel = max_numel
-        self.min_numel = min_numel
-        # [stage][reduce-scatter, all-gather][source rank][shard]
-        self.region = peers.ctx.empty(
-            (self.NUM_STAGES, 2, self.WORLD_SIZE, max_numel // self.WORLD_SIZE),
-            dtype=torch.bfloat16,
-        )
-        # Reserve negative zero as the mailbox sentinel.
-        self.region.view(torch.int32).fill_(-2147483648)
-        self.epochs = torch.zeros(
-            (max_numel // self.ALIGN,), dtype=torch.int32, device=peers.device
-        )
-        offset = self.region.data_ptr() - peers.addresses[peers.rank]
-        self.peer_regions = tuple(
-            base + offset for base in peers.addresses[: self.WORLD_SIZE]
-        )
-        assert all(
-            address % self.TRANSACTION_BYTES == 0 for address in self.peer_regions
-        )
-
-    def can_run(self, numel: int) -> bool:
-        # Depends on the payload size alone, so every rank picks the same protocol.
-        return self.min_numel <= numel <= self.max_numel and numel % self.ALIGN == 0
-
-    def run(self, inputs: torch.Tensor, out: torch.Tensor) -> None:
-        """Reduce the first ``out.numel()`` elements of ``inputs`` into ``out``.
-
-        ``inputs`` is read only locally and may be ``out`` itself. Both must be
-        contiguous and 16-byte aligned.
-        """
-        assert self.can_run(out.numel())
-        assert inputs.data_ptr() % self.TRANSACTION_BYTES == 0
-        assert out.data_ptr() % self.TRANSACTION_BYTES == 0
-        iris_lamport_twoshot_bf16_allreduce[(out.numel() // self.ALIGN,)](
-            inputs,
-            self.region,
-            out,
-            self.epochs,
-            self.peer_regions,
-            RANK=self.peers.rank,
-            WORLD_SIZE=self.WORLD_SIZE,
-            total_elements=out.numel(),
-            MAX_SHARD_ELEMENTS=self.max_numel // self.WORLD_SIZE,
-            NUM_STAGES=self.NUM_STAGES,
-            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
-            num_warps=1,
-        )
-
-
 def staged_tuning(
     max_numel: int, world_size: int, dtype: torch.dtype
 ) -> tuple[int, int, int] | None:
@@ -715,11 +590,6 @@ def all_reduce_heap_bytes(
     )
     if lamport_numel:
         size += ProducerLamport.heap_bytes(lamport_numel, world_size)
-    two_shot_numel = ProducerLamportTwoShot.all_reduce_numel(
-        staged_max_numel, producer_max_numel, world_size, dtype
-    )
-    if two_shot_numel:
-        size += ProducerLamportTwoShot.heap_bytes(two_shot_numel, world_size)
     return size
 
 
