@@ -98,6 +98,82 @@ def _block(fusions, alt_stream) -> MoEBlock:
     return MoEBlock(gate, topk, experts, shared, alt_stream, fusions)
 
 
+def _sigmoid_routed_block(fusions) -> MoEBlock:
+    """A block whose biased sigmoid router a fused router kernel can serve."""
+    experts_count, top_k = 128, 8
+    generator = torch.Generator().manual_seed(1)
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        gate = nn.Linear(_HIDDEN, experts_count, bias=False)
+        experts = MoELayer(
+            top_k=top_k,
+            num_experts=experts_count,
+            hidden_size=_HIDDEN,
+            intermediate_size=_INTERMEDIATE,
+            quant_config=None,
+            layer_index=0,
+            prefix="model.layers.0.mlp",
+        )
+    gate.weight.data.copy_(
+        (torch.randn(experts_count, _HIDDEN, generator=generator) * 0.05).to(
+            "cuda", torch.bfloat16
+        )
+    )
+    bias = (torch.randn(experts_count, generator=generator) * 0.01).cuda()
+    topk = TopK(
+        top_k=top_k,
+        renormalize=True,
+        use_grouped_topk=True,
+        num_expert_group=1,
+        topk_group=1,
+        correction_bias=bias,
+        routed_scaling_factor=2.5,
+        output_format=experts.topk_output_format,
+    )
+    experts.process_weights_after_loading(experts)
+    return MoEBlock(gate, topk, experts, None, None, fusions)
+
+
+@torch.no_grad()
+def test_fused_router_topk_selects_like_router_and_topk() -> None:
+    block = _sigmoid_routed_block((MoEBlockFusion.ROUTER_TOPK,))
+    if block.experts.support_routing:
+        # These experts route the logits themselves (BF16 experts on NVIDIA),
+        # so the block keeps the router and leaves top-k to them.
+        assert not block.router_topk_fused
+        pytest.skip("this GPU's experts route tokens themselves")
+    assert block.router_topk_fused
+    x = _input(4)
+    fused = block.fused_router_topk_output(x, None)
+    if fused is None:
+        pytest.skip("no fused router top-k kernel serves this GPU")
+    separate = block.topk(x, block.gate(x))
+
+    # The fused kernel rounds the logits to BF16 like the separate GEMM; only
+    # its FP32 accumulation order differs, which can flip a near tie.
+    order, ref_order = fused.topk_ids.argsort(-1), separate.topk_ids.argsort(-1)
+    ids = fused.topk_ids.gather(1, order)
+    ref_ids = separate.topk_ids.gather(1, ref_order)
+    same = (ids == ref_ids).all(dim=-1)
+    assert same.float().mean().item() >= 0.75
+    torch.testing.assert_close(
+        fused.topk_weights.gather(1, order)[same],
+        separate.topk_weights.gather(1, ref_order)[same].float(),
+        atol=2.0**-7,
+        rtol=2.0**-7,
+    )
+
+
+def test_fusions_off_keep_router_and_shared_expert() -> None:
+    block = _block(
+        (MoEBlockFusion.ROUTER_TOPK, MoEBlockFusion.SHARED_EXPERT_IN_ROUTED), None
+    )
+    # Softmax routing has no fused router kernel, and BF16 routed experts
+    # cannot take the shared expert into their launch.
+    assert not block.router_topk_fused
+    block.process_weights_after_loading(block)
+    assert not block.shared_expert_fused
+
+
 def _input(rows: int, seed: int = 0) -> torch.Tensor:
     x = torch.randn(rows, _HIDDEN, generator=torch.Generator().manual_seed(seed))
     return x.to("cuda", torch.bfloat16)
