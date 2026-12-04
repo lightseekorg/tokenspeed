@@ -1106,6 +1106,8 @@ protected:
         cfg.max_kv_page_num = kv_pages_;
         cfg.prefill_chunk_yield_tokens = yield_;
         cfg.prefill_chunk_yield_max_rounds = max_rounds_;
+        cfg.state_checkpoint_at_junction = junction_checkpoint_;
+        cfg.state_checkpoint_offset_granularity = checkpoint_offset_granularity_;
         cfg.cache_groups.push_back(CacheGroupConfig{
             .group_id = "full_attention",
             .block_granularity = kPage,
@@ -1120,6 +1122,16 @@ protected:
                 .total_pages = cfg.device_allocator.total_pages,
                 .attn_kind = AttnKind::kState,
                 .transfer_policy = CacheTransferPolicy::LatestSnapshot,
+            });
+        }
+        if (window_tokens_ > 0) {
+            cfg.cache_groups.push_back(CacheGroupConfig{
+                .group_id = "window",
+                .block_granularity = kPage,
+                .total_pages = cfg.device_allocator.total_pages,
+                .attn_kind = AttnKind::kSlidingWindow,
+                .sliding_window_tokens = window_tokens_,
+                .transfer_policy = CacheTransferPolicy::FullSuffix,
             });
         }
         SetTestSnapshotPool(cfg);
@@ -1224,6 +1236,9 @@ protected:
     std::int32_t pages_{257};
     std::int32_t kv_pages_{0};
     bool hybrid_{false};
+    bool junction_checkpoint_{false};
+    std::optional<std::int32_t> checkpoint_offset_granularity_;
+    std::int32_t window_tokens_{0};
 };
 
 // Off, a long prompt's chunk takes the whole budget and holds the head of
@@ -1461,6 +1476,86 @@ TEST_F(PrefillChunkYieldSuite, APromptCutAtAJunctionIsNotCarried) {
     EXPECT_EQ(Round(), (PrefillRows{{"long", 64, 96, 100}}));
     EXPECT_EQ(Round(), (PrefillRows{{"long", 96, 100, 100}, {"junction", 0, 8, 10}}))
         << "its first chunk ends at the junction";
+}
+
+TEST_F(PrefillChunkYieldSuite, AJunctionCheckpointLetsAShortPromptCompleteBesideTheHolder) {
+    for (const std::int32_t window_tokens : {0, 3, 7}) {
+        SCOPED_TRACE(window_tokens);
+        window_tokens_ = window_tokens;
+        hybrid_ = true;
+        junction_checkpoint_ = true;
+        Restart(16);
+        const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
+        Publish("earlier", Extending(shared, {5100, 5101, 5102}));
+        SubmitPrompt("long", MakeTokens(100, 1000));
+        EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+        const auto prompt = Extending(shared, {6100, 6101});
+        SubmitPrompt("junction", prompt);
+        ExecutionPlan plan;
+        EXPECT_EQ(Round(true, &plan), (PrefillRows{{"junction", 0, 10, 10}, {"long", 32, 52, 100}}));
+        const ForwardBatch* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->extend_state_checkpoint_lens.size(), 2u);
+        EXPECT_EQ(batch->extend_state_checkpoint_lens[0], 8);
+        EXPECT_EQ(batch->extend_state_checkpoint_lens[1], 0);
+        const auto tables = batch->BlockTables();
+        for (std::int32_t group = 0; group < 3; ++group) {
+            const auto& row = tables.at("linear_attention_" + std::to_string(group))[0];
+            ASSERT_EQ(row.size(), 3u);
+            EXPECT_GT(row[2], 0);
+            EXPECT_NE(row[2], row[1]);
+        }
+        EXPECT_EQ(Round(), (PrefillRows{{"long", 52, 84, 100}}));
+        SubmitPrompt("branch", Extending(shared, {6200, 6201}));
+        SubmitPrompt("continuation", Extending(prompt, {6300}));
+        EXPECT_EQ(Round(), (PrefillRows{{"long", 84, 100, 100}, {"branch", 8, 10, 10}, {"continuation", 10, 11, 11}}));
+    }
+}
+
+TEST_F(PrefillChunkYieldSuite, AJunctionStillCutsAPromptThatDoesNotFitWhole) {
+    hybrid_ = true;
+    junction_checkpoint_ = true;
+    Restart(16);
+    const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
+    Publish("earlier", Extending(shared, {5100, 5101, 5102}));
+    SubmitPrompt("junction", Extending(shared, MakeTokens(30, 6000)));
+    ExecutionPlan plan;
+    EXPECT_EQ(Round(true, &plan), (PrefillRows{{"junction", 0, 8, 38}}));
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->extend_state_checkpoint_lens, (std::vector<std::int32_t>{0}));
+    EXPECT_EQ(Round(), (PrefillRows{{"junction", 8, 38, 38}}));
+}
+
+TEST_F(PrefillChunkYieldSuite, AProducerWithTokenOffsetsCarriesAPromptResumingInsideAPage) {
+    for (const bool token_offsets : {false, true}) {
+        SCOPED_TRACE(token_offsets);
+        hybrid_ = true;
+        window_tokens_ = 3;
+        junction_checkpoint_ = true;
+        checkpoint_offset_granularity_ = token_offsets ? std::optional<std::int32_t>{1} : std::nullopt;
+        Restart(16);
+        const std::vector<std::int32_t> shared = MakeTokens(12, 5000);
+        Publish("prefix", {shared.begin(), shared.begin() + 5});
+        Publish("earlier", Extending(shared, {5100, 5101, 5102}));
+        SubmitPrompt("long", MakeTokens(100, 1000));
+        EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+        const auto prompt = Extending(shared, {6100, 6101});
+        SubmitPrompt("junction", prompt);
+        ExecutionPlan plan;
+        if (!token_offsets) {
+            EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}}));
+            continue;
+        }
+        EXPECT_EQ(Round(true, &plan), (PrefillRows{{"junction", 5, 14, 14}, {"long", 32, 52, 100}}));
+        const ForwardBatch* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->extend_state_checkpoint_lens, (std::vector<std::int32_t>{7, 0}));
+        EXPECT_EQ(Round(), (PrefillRows{{"long", 52, 84, 100}}));
+        SubmitPrompt("branch", Extending(shared, {6200, 6201}));
+        SubmitPrompt("continuation", Extending(prompt, {6300}));
+        EXPECT_EQ(Round(), (PrefillRows{{"long", 84, 100, 100}, {"branch", 12, 14, 14}, {"continuation", 14, 15, 15}}));
+    }
 }
 
 // A new prompt's first chunk cut at its junction leaves even more of the

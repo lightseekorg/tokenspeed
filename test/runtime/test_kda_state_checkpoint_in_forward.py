@@ -138,6 +138,7 @@ class _Server:
         in_forward: bool,
         eviction_policy: str,
         recurrent_dtype: torch.dtype = torch.float32,
+        at_junction: bool = False,
     ):
         self.params = params
         self.contract = _stub_contract(prefix_granularity=PAGE, usable_pages=32)
@@ -176,6 +177,10 @@ class _Server:
         config.disable_l2_cache = True
         config.cache_groups = pool_to_cache_groups(self.pool)
         config.state_checkpoint_in_forward = in_forward
+        config.state_checkpoint_at_junction = at_junction
+        config.state_checkpoint_offset_granularity = (
+            self.backend.state_checkpoint_offset_granularity(PAGE)
+        )
         config.prefix_cache_evict_policy = eviction_policy
         if eviction_policy == "gds":
             config.prefix_cache_gds_prefill_cost = (1.0, 0.0)
@@ -306,6 +311,143 @@ def _prompt(server, request_id, tokens, streams, *, bucket=None):
     while forwards[-1][1] < len(tokens):
         forwards.append(server.prefill(streams, bucket=bucket))
     return forwards
+
+
+@requires_cuda
+@pytest.mark.parametrize("recurrent_dtype", [torch.float32, torch.bfloat16])
+def test_a_junction_one_token_after_a_cached_tail_keeps_compact_correct_outputs(
+    recurrent_dtype,
+):
+    params = _layer_params(91)
+    streams = _token_streams(92, 256)
+    tokens = list(range(256))
+    branch = tokens[:128] + list(range(1000, 1032))
+    server = _Server(
+        params,
+        in_forward=False,
+        at_junction=True,
+        eviction_policy="lru",
+        recurrent_dtype=recurrent_dtype,
+    )
+    _prompt(server, "prefix", tokens[:127], streams)
+    server.finish("prefix")
+    _prompt(server, "earlier", tokens[:200], streams)
+    server.finish("earlier")
+    (result,) = _prompt(server, "branch", branch, streams)
+    assert result[:3] == (127, 160, [1])
+    assert server.backend.forward_metadata.scan_state_checkpoints.states.shape[0] == 1
+
+    reference = _Server(
+        params, in_forward=False, eviction_policy="lru", recurrent_dtype=recurrent_dtype
+    )
+    _prompt(reference, "prefix", tokens[:127], streams)
+    reference.finish("prefix")
+    (endpoint,) = _prompt(reference, "endpoint", tokens[:128], streams)
+    expected = reference.states(endpoint[3], STATE_LIVE_SLOT)
+    for key, state in server.states(result[3], STATE_CHECKPOINT_SLOT).items():
+        assert torch.equal(state, expected[key]), key
+
+    plain = _Server(
+        params, in_forward=False, eviction_policy="lru", recurrent_dtype=recurrent_dtype
+    )
+    _prompt(plain, "prefix", tokens[:127], streams)
+    plain.finish("prefix")
+    (unchanged,) = _prompt(plain, "branch", branch, streams)
+    assert unchanged[:3] == (127, 160, [0])
+    for layer in LAYERS:
+        assert torch.equal(result[4][layer], unchanged[4][layer])
+    live = plain.states(unchanged[3], STATE_LIVE_SLOT)
+    for key, state in server.states(result[3], STATE_LIVE_SLOT).items():
+        assert torch.equal(state, live[key]), key
+
+
+def _check_compact_checkpoint_release_and_growth():
+    import gc
+    from functools import partial
+
+    from tokenspeed_kernel.ops.kvcache.triton import store_state_rows
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+        in_forward_state_checkpoints,
+    )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    with saver.named_region("executor_inputs"):
+        server = _Server(_layer_params(93), in_forward=False, eviction_policy="lru")
+    for count in (1, 2):
+        with saver.named_region("attention_state"):
+            tables = {
+                group: torch.tensor(
+                    [[0, 10 + i, 20 + i] for i in range(count)],
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+                for group in KIMI_STATE_GROUPS
+            }
+            lengths = torch.full((count,), 17, dtype=torch.int32)
+            checkpoints = in_forward_state_checkpoints(
+                torch.arange(1, count + 1, dtype=torch.int32),
+                lengths,
+                count,
+                tables,
+                KIMI_STATE_GROUPS,
+            )
+            outputs, indices = server.backend._scan_state_checkpoints(
+                checkpoints, lengths
+            )
+            assert outputs.states.shape[0] == count
+            assert indices is None
+            outputs.states.fill_(count + 3)
+        pointer = outputs.states.data_ptr()
+        expected = outputs.states.cpu()
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        saver.pause()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary == 0, ordinary
+        saver.resume()
+        assert outputs.states.data_ptr() == pointer
+        assert torch.equal(outputs.states.cpu(), expected)
+        slab = server.pool.get_component(LAYERS[0], "recurrent_state")
+        blocks = checkpoints.blocks_by_group[KIMI_STATE_GROUPS[0]]
+        store_state_rows(outputs.states, slab, blocks)
+        torch.testing.assert_close(slab[blocks].cpu(), expected, rtol=0, atol=0)
+
+
+@requires_cuda
+def test_compact_checkpoints_release_resume_and_grow():
+    import subprocess
+    from pathlib import Path
+
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from test.runtime.test_kda_state_checkpoint_in_forward "
+                    "import _check_compact_checkpoint_release_and_growth; "
+                    "_check_compact_checkpoint_release_and_growth()"
+                ),
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=180,
+        )
 
 
 @pytest.fixture(params=["lru", "gds"])

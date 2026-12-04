@@ -303,6 +303,24 @@ full-history KV there, which is cached already, so the owner keeps writing its
 partial block and needs no copy-in (`cache-concepts.md`, copy-in). Every other chunk end publishes only
 its completed full pages.
 
+With `--enable-state-checkpoint-at-junction`, a first prefill that fits the
+remaining token budget may instead write the junction's State checkpoint
+inside that forward. It completes in one round, so the ordinary whole-prompt
+carry can place it beside a partial holder. The existing checkpoint plan
+reserves a third State output and publishes its window with it. Prompt-end
+publication and retention are unchanged. A forward exports at most one
+interior checkpoint; a distinct pre-tail checkpoint keeps the natural cut.
+When the extra block does not fit, a carried prompt waits, while ordinary
+admission may fall back to ending at the junction.
+
+Producer offset alignment is a separate device capability from cache-page
+geometry. The selected backend reports it through `DeviceSpecs`; composite
+backends take the LCM over their State consumers. The exact-prefix KDA scan
+accepts any token offset, while the generic checkpoint producer requires
+prefix-page spacing from the scan's start. The checkpoint itself remains an
+absolute prefix-page boundary. This lets a request resuming from a prompt
+end inside a page still emit a later junction without an extra model round.
+
 The trade-off: a junction publishes one checkpoint, and reaching past a
 missing window moves it from the producer's chunk end below the coverage
 (the last boundary with a window, where the cut used to land) up to the

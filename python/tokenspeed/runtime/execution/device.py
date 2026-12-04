@@ -322,6 +322,8 @@ class DeviceSpecs:
         cache_geometry: Page/token capacity and prefix granularity the C++
             scheduler is configured from.
         cache_groups: Per-group cache descriptors for the scheduler.
+        state_checkpoint_offset_granularity: Token spacing of state outputs
+            supported by the selected prefill checkpoint producer.
         cache_storage: Allocated-bytes report, republished in engine info.
         multimodal_encoder_dtype: The vision tower's dtype, or None.
         spec_num_steps: Draft steps per verify, 0 without speculation.
@@ -366,6 +368,7 @@ class DeviceSpecs:
 
     cache_geometry: Any
     cache_groups: Any
+    state_checkpoint_offset_granularity: int
     cache_storage: Any
     multimodal_encoder_dtype: Any
     spec_num_steps: int
@@ -1708,8 +1711,7 @@ def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
     device_module.empty_cache()
     after = device_module.memory_reserved() - device_module.memory_allocated()
     logger.info(
-        f"post-capture allocator cache: {before / 2**30:.2f} -> "
-        f"{after / 2**30:.2f} GiB"
+        f"post-capture allocator cache: {before / 2**30:.2f} -> {after / 2**30:.2f} GiB"
     )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
@@ -2627,6 +2629,13 @@ def build_device_side(
         cache_observation_capacity=cache_observation_capacity,
         cache_geometry=views.cache_geometry,
         cache_groups=views.cache_groups,
+        state_checkpoint_offset_granularity=(
+            executor.attn_backend.state_checkpoint_offset_granularity(
+                views.cache_geometry.prefix_granularity
+            )
+            if server_args.writes_state_checkpoints_in_forward
+            else views.cache_geometry.prefix_granularity
+        ),
         cache_storage=attention.cache_storage,
         multimodal_encoder_dtype=target.multimodal_encoder_dtype,
         spec_num_steps=spec_num_steps,

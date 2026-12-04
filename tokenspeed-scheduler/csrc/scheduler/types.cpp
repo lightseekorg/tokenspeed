@@ -60,10 +60,11 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
 }  // namespace
 
 CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
-    const bool produces = state_checkpoint_in_forward && role != Role::kD && !disable_prefix_cache;
+    const bool produces =
+        (state_checkpoint_in_forward || state_checkpoint_at_junction) && role != Role::kD && !disable_prefix_cache;
     return {
-        .production = {.in_forward = produces},
-        .publication = {.filter_covered_endpoints = produces,
+        .production = {.in_forward = produces, .offset_granularity = state_checkpoint_offset_granularity},
+        .publication = {.filter_covered_endpoints = produces && state_checkpoint_in_forward,
                         .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
         .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&
                                            prefix_cache_evict_policy == "lru"},
@@ -144,6 +145,12 @@ void SchedulerConfig::Validate() const {
     }
     if (state_checkpoint_in_forward && disable_prefix_cache && role != Role::kD) {
         throw std::invalid_argument("Scheduler: state_checkpoint_in_forward requires prefix caching");
+    }
+    if (state_checkpoint_at_junction && disable_prefix_cache && role != Role::kD) {
+        throw std::invalid_argument("Scheduler: state_checkpoint_at_junction requires prefix caching");
+    }
+    if (state_checkpoint_offset_granularity && *state_checkpoint_offset_granularity <= 0) {
+        throw std::invalid_argument("Scheduler: state_checkpoint_offset_granularity must be positive");
     }
     if (drop_short_prompt_end_checkpoints && role != Role::kP) {
         throw std::invalid_argument("Scheduler: drop_short_prompt_end_checkpoints applies to the P role only");

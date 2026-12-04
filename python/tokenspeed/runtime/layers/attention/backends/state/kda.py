@@ -29,7 +29,6 @@ from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
 from tokenspeed_kernel.ops.attention.kda import (
     KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     KdaOutputNorm,
@@ -64,6 +63,11 @@ from typing_extensions import override
 
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.slot_state import stream_scope
+from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+    ExactStateCheckpointOutputs,
+    InForwardStateCheckpoints,
+    StateCheckpointOutputs,
+)
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     _reject_skip_term,
     logger,
@@ -200,6 +204,23 @@ class KdaAttnBackend(CapacityPrefillBackend):
     _stores_in_forward_state_checkpoints = True
     # Eager forwards keep the same metadata contract as replay.
     _capacity_layout_when_uncaptured = True
+
+    def state_checkpoint_offset_granularity(self, prefix_granularity: int) -> int:
+        return 1
+
+    def _scan_state_checkpoints(
+        self,
+        checkpoints: InForwardStateCheckpoints,
+        scan_seq_lens_cpu: torch.Tensor,
+    ) -> tuple[StateCheckpointOutputs, torch.Tensor | None]:
+        """Exact-prefix scans store one state per requested checkpoint."""
+        state = self._state_components(self._state_layer_ids()[0])[1]
+        states = torch.empty(
+            (checkpoints.rows.numel(), *state.shape[1:]),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        return ExactStateCheckpointOutputs(states=states), None
 
     def __init__(
         self,
@@ -1071,7 +1092,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         lower_bound: float | None,
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
-        state_checkpoints: GdnStateCheckpoints | None = None,
+        state_checkpoints: StateCheckpointOutputs | None = None,
         conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run an exact-length or fixed-capacity KDA scan with live boundaries.
@@ -1123,9 +1144,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if query_start_loc.dtype != torch.int64:
             raise RuntimeError("KDA prefill requires metadata-built int64 boundaries")
         if state_checkpoints is not None:
-            state_checkpoints.states.index_copy_(
-                0,
-                self.forward_metadata.scan_checkpoint_rows,
+            state_checkpoints.states.copy_(
                 self._checkpoint_prefix_states(
                     (query, key, value, g_kda, beta_kda),
                     recurrent_state,

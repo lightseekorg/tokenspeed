@@ -41,6 +41,10 @@ namespace tokenspeed {
 // input adapters; production, publication and retention consume these contracts.
 struct CheckpointProductionConfig {
     bool in_forward;
+    std::optional<std::int32_t> offset_granularity;
+    std::int32_t OffsetGranularity(std::int32_t prefix_granularity) const {
+        return offset_granularity.value_or(prefix_granularity);
+    }
 };
 struct CheckpointPublicationRules {
     bool filter_covered_endpoints;
@@ -237,6 +241,11 @@ struct SchedulerConfig {
     // unaffected. Requires prefix caching, except on the D role, which never
     // computes a prompt and publishes as ever.
     bool state_checkpoint_in_forward{false};
+    // Materialize a cache junction during a complete prefill without changing
+    // prompt-end publication or retention.
+    bool state_checkpoint_at_junction{false};
+    // Unset preserves the generic producer's prefix-page offset alignment.
+    std::optional<std::int32_t> state_checkpoint_offset_granularity;
     // P role, with state_checkpoint_in_forward: the finish of a prompt too
     // short for the in-forward checkpoint (PrefillStateCheckpointTokens is 0:
     // by default a prompt within one chunk budget) whose end lies inside a

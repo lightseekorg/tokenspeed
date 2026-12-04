@@ -74,6 +74,7 @@ def _specs(*, num_host_pages: int, num_snapshot_pages: int, max_retracted: int):
     return SimpleNamespace(
         cache_geometry=SimpleNamespace(num_device_pages=64, prefix_granularity=16),
         cache_groups=[],
+        state_checkpoint_offset_granularity=16,
         cache_storage={},
         host_group_packing=(),
         num_host_pages=num_host_pages,
@@ -654,6 +655,33 @@ def test_the_in_forward_state_checkpoint_is_off_unless_the_flag_is_given(
     assert cfg.state_checkpoint_in_forward is enabled
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_junction_checkpoint_production_keeps_prompt_end_retention(enabled):
+    flags = ["--enable-state-checkpoint-at-junction"] if enabled else []
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-transfer-backend",
+            "mooncake",
+            *flags,
+        ]
+    )
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
+    )
+    assert args.writes_state_checkpoints_in_forward is enabled
+    assert cfg.state_checkpoint_at_junction is enabled
+    assert cfg.state_checkpoint_offset_granularity == (16 if enabled else None)
+    assert not cfg.state_checkpoint_in_forward
+    assert not cfg.drop_short_prompt_end_checkpoints
+    assert not cfg.demote_superseded_state_checkpoints
+
+
 @pytest.mark.parametrize(
     "flags, requests",
     [
@@ -741,7 +769,11 @@ def test_decode_and_encode_servers_drop_no_short_prompt_end(role, pool):
     assert not cfg.drop_short_prompt_end_checkpoints
 
 
-def test_the_in_forward_state_checkpoint_is_refused_without_prefix_caching():
+@pytest.mark.parametrize(
+    "flag",
+    ["enable_state_checkpoint_in_forward", "enable_state_checkpoint_at_junction"],
+)
+def test_the_in_forward_state_checkpoint_is_refused_without_prefix_caching(flag):
     # Its checkpoint is only reachable through a prefix hit.
     with pytest.raises(ValueError, match="requires prefix caching"):
         ServerArgs(
@@ -749,7 +781,7 @@ def test_the_in_forward_state_checkpoint_is_refused_without_prefix_caching():
             max_num_seqs=8,
             disable_kvstore=True,
             enable_prefix_caching=False,
-            enable_state_checkpoint_in_forward=True,
+            **{flag: True},
         )
 
 

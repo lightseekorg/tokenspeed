@@ -46,15 +46,18 @@ class CheckpointConfig:
     retention: CheckpointRetentionHints
 
     @classmethod
-    def resolve(cls, *, in_forward: bool, role: str, eviction_policy: str):
-        produces = in_forward and role != "decode"
+    def resolve(
+        cls, *, in_forward: bool, at_junction: bool, role: str, eviction_policy: str
+    ):
+        applies_tail_policy = in_forward and role != "decode"
+        produces = (in_forward or at_junction) and role != "decode"
         return cls(
             CheckpointProductionConfig(in_forward=produces),
             CheckpointPublicationRules(
-                filter_covered_endpoints=produces,
-                drop_short_prompt_end=produces and role == "prefill",
+                filter_covered_endpoints=applies_tail_policy,
+                drop_short_prompt_end=applies_tail_policy and role == "prefill",
             ),
             CheckpointRetentionHints(
-                demote_superseded=produces and eviction_policy == "lru",
+                demote_superseded=applies_tail_policy and eviction_policy == "lru",
             ),
         )

@@ -98,7 +98,55 @@ __all__ = [
     "inkling_ring_commit",
     "inkling_ring_sconv",
     "seq_idx_from_cu_seqlens",
+    "store_causal_conv_checkpoints",
 ]
+
+
+def store_causal_conv_checkpoints(
+    x: torch.Tensor,
+    states: torch.Tensor,
+    starts: torch.Tensor,
+    rows: torch.Tensor,
+    ends: torch.Tensor,
+    sources: torch.Tensor,
+    destinations: torch.Tensor,
+) -> None:
+    """Store prefill checkpoint windows from chunk inputs and prior history.
+
+    Args:
+        x: Strided ``[tokens, channels]`` packed raw convolution input.
+        states: Strided ``[blocks, channels, window]`` cache, updated in place.
+        starts: Packed token start of each request, including the final bound.
+        rows: Request row per live checkpoint.
+        ends: Exclusive packed token position per checkpoint, capacity padded.
+        sources: Prior-window cache block per request, zero for no history.
+        destinations: Cache block per checkpoint; nonpositive ids skip padding.
+
+    All index tensors are unit-stride int32/int64 vectors. Source windows must remain
+    unchanged until this call completes; destinations are separate blocks.
+    """
+    if destinations.numel() == 0:
+        return
+    if x.ndim != 2 or states.ndim != 3 or x.shape[1] != states.shape[1]:
+        raise ValueError("convolution inputs and state channels must agree")
+    if states.shape[2] == 0:
+        return
+    if any(
+        t.dtype not in (torch.int32, torch.int64)
+        for t in (starts, rows, ends, sources, destinations)
+    ):
+        raise TypeError("convolution checkpoint indices must be int32 or int64")
+    if any(
+        t.ndim != 1 or t.stride(0) != 1
+        for t in (starts, rows, ends, sources, destinations)
+    ):
+        raise ValueError("convolution checkpoint indices must be unit-stride vectors")
+    kernel = select_kernel(
+        "conv",
+        "store_checkpoints",
+        format_signature(x=dense_tensor_format(x.dtype)),
+    )
+    kernel(x, states, starts, rows, ends, sources, destinations)
 
 
 def seq_idx_from_cu_seqlens(

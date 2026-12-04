@@ -89,11 +89,27 @@ void fillBlockTables(Operation& operation, Request& request, const CacheCoordina
 // computes no prompt, and without prefix caching nothing could reuse it.
 std::int32_t inForwardStateCheckpoint(const CheckpointProductionConfig& production, const SchedulerConfig& config,
                                       const CacheCoordinator& coordinator, std::int32_t prompt_tokens) {
-    if (!production.in_forward) {
+    if (!production.in_forward || !config.state_checkpoint_in_forward) {
         return 0;
     }
     return PrefillStateCheckpointTokens(coordinator, prompt_tokens, config.max_scheduled_tokens,
                                         config.prefix_replay_tokens);
+}
+
+std::int32_t completePromptJunctionCheckpoint(const SchedulerConfig& config, const CacheCoordinator& coordinator,
+                                              std::int32_t hit_tokens, std::int32_t junction_tokens,
+                                              std::int32_t prompt_tokens, std::int32_t canonical_checkpoint) {
+    if (!config.state_checkpoint_at_junction || config.role == Role::kD || config.disable_prefix_cache ||
+        coordinator.NumStateGroups() == 0 || junction_tokens <= hit_tokens || junction_tokens >= prompt_tokens ||
+        junction_tokens % coordinator.PrefixGranularity() != 0 ||
+        (junction_tokens - hit_tokens) %
+                config.state_checkpoint_offset_granularity.value_or(coordinator.PrefixGranularity()) !=
+            0 ||
+        junction_tokens % coordinator.CheckpointGranularity() != 0 ||
+        (canonical_checkpoint != 0 && canonical_checkpoint != junction_tokens)) {
+        return 0;
+    }
+    return junction_tokens;
 }
 
 // Adds the copy-in blocks an admission reserved (AdmissionResult::
@@ -525,13 +541,21 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             "a junction lies inside the unmatched prompt");
 
     const std::int32_t unscheduled = request->PrefillSize() - hit_tokens;
+    const std::int32_t canonical_checkpoint =
+        source == fsm::PrefillSource::kLocal
+            ? inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize())
+            : 0;
+    const std::int32_t junction_checkpoint = completePromptJunctionCheckpoint(
+        config_, coordinator_, hit_tokens, junction_tokens, request->PrefillSize(), canonical_checkpoint);
     // A first chunk that cannot finish its prompt gives way to the whole
     // prompts carried behind it (prefill_chunk_yield_tokens); unchanged
     // without them.
     const auto local_chunk = [&](std::int32_t budget) {
         budget = static_cast<std::int32_t>(
             std::min<std::int64_t>(budget, std::max<std::int64_t>(0, kv_token_limit - hit_tokens)));
-        return PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true, unscheduled, budget, junction_tokens);
+        const bool completes = std::int64_t{unscheduled} + coordinator_.ReplayTokens(hit_tokens) <= budget;
+        return PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true, unscheduled, budget,
+                                  junction_checkpoint > 0 && completes ? 0 : junction_tokens);
     };
     const std::int32_t unyielded_budget = remaining;
     if (source == fsm::PrefillSource::kLocal) {
@@ -542,10 +566,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         std::min<std::int64_t>(remaining, std::max<std::int64_t>(0, kv_token_limit - hit_tokens)));
     // A landing fills its span in one transfer; no junction cut can shorten
     // it.
-    std::int32_t tokens_this_round = source != fsm::PrefillSource::kLocal
-                                         ? landing_end - hit_tokens
-                                         : PrefillChunkTokens(coordinator_, hit_tokens, /*resumes_hit=*/true,
-                                                              unscheduled, remaining, junction_tokens);
+    std::int32_t tokens_this_round =
+        source != fsm::PrefillSource::kLocal ? landing_end - hit_tokens : local_chunk(remaining);
     // The chunk gave way only if it ends before the one the whole budget
     // allowed: a junction or the KV limit may end both at the same place.
     if (source == fsm::PrefillSource::kLocal && remaining < unyielded_budget) {
@@ -569,9 +591,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     const bool others_hold_pages = OthersHoldPages(requests_, *request);
     // The in-forward State checkpoint, when this chunk spans its boundary.
     const std::int32_t state_checkpoint =
-        source == fsm::PrefillSource::kLocal
-            ? inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize())
-            : 0;
+        source == fsm::PrefillSource::kLocal && junction_checkpoint > 0 && tokens_this_round == unscheduled
+            ? junction_checkpoint
+            : canonical_checkpoint;
     auto checkpoint_plan = PlanCheckpointMaterialization(
         state_checkpoint, hit_tokens, tokens_this_round, junction_tokens, config_.max_scheduled_tokens,
         coordinator_.PrefixGranularity(), checkpoints_.production, config_.cache_groups);
@@ -1953,7 +1975,10 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
     const std::int32_t hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
     // KV coverage past the hit is a junction, where the first chunk is cut.
     const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
-    if (kv_tokens > hit_tokens) {
+    const std::int32_t checkpoint =
+        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request.PrefillSize());
+    if (kv_tokens > hit_tokens && completePromptJunctionCheckpoint(config_, coordinator_, hit_tokens, kv_tokens,
+                                                                   request.PrefillSize(), checkpoint) == 0) {
         return std::nullopt;
     }
     // A resident holder's admission first publishes the pages its last chunk
@@ -1971,11 +1996,9 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
             return std::nullopt;
         }
     }
-    // A chunk spanning the in-forward checkpoint from inside a page ends at
-    // it (PlanCheckpointMaterialization).
-    const std::int32_t checkpoint =
-        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request.PrefillSize());
-    if (checkpoint > hit_tokens && (checkpoint - hit_tokens) % coordinator_.PrefixGranularity() != 0) {
+    // An offset the producer cannot emit still needs a natural chunk end.
+    if (checkpoint > hit_tokens &&
+        (checkpoint - hit_tokens) % checkpoints_.production.OffsetGranularity(coordinator_.PrefixGranularity()) != 0) {
         return std::nullopt;
     }
     return request.PrefillSize() - hit_tokens + coordinator_.ReplayTokens(hit_tokens);
