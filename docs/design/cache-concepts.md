@@ -95,9 +95,11 @@ contiguous remote addresses inside the same reader registered memory region
 The holder first merges spans adjacent in both source and destination into
 one RDMA WRITE. These merges survive even when packing space is exhausted.
 Only fragmented runs are packed when using the slot's unused tail or a spare
-slot. In-place compaction moves all runs in a single batch when the source
-spans are ordered and non-overlapping. Multiple batches for a block share
-the original read contents. Reader planning partitions push items by
+slot. When a block fits in a single batch (`batches.len() == 1`), in-place
+compaction moves all runs directly inside the slot if the source spans are
+ordered and non-overlapping; when a block spans multiple batches, each batch
+preserves the original read contents instead of compacting in place. Reader
+planning partitions push items by
 destination memory region so a coalesced WRITE stays inside one registration.
 Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
 to emit uncoalesced spans. Coalescing is enabled by default, and changes take
@@ -124,8 +126,10 @@ the cutoffs and releases the slots for immediate reuse. On completion it checks
 slot ownership before touching the bytes.
 
 The holder checks the same job deadline before each RDMA WRITE. A failed read,
-cancellation, or deadline expiry stops new I/O: the holder cancels outstanding
-reads and drains their completions. While draining, it polls every
+cancellation, or deadline expiry stops admitting new I/O: the holder cancels
+outstanding reads and drains their completions (reads already queued on the
+disk executor may still start until `executor.cancel()` runs). While draining,
+it polls every
 `DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
 executor breaks down with reads still in flight, the holder quarantines their
 staging slots. A final WRITE started before the deadline can finish after it and
