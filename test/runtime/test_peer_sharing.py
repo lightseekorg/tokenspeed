@@ -153,6 +153,7 @@ def _setup():
         layout,
         register_chunk_bytes=0,
         register_serialize=False,
+        numa_node=None,
         group_specs=(_spec("full", "full_history"), _spec("swa", "full_history")),
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
