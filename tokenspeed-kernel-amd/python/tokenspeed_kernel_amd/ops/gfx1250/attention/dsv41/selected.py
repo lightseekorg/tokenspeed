@@ -1404,6 +1404,7 @@ def launch_gluon_dsv41_selected_attention_gfx1250(
             attn_sink=attn_sink.contiguous(),
             softmax_scale=softmax_scale,
             out=out,
+            lse=None,
             override=None,
             solution=None,
         )

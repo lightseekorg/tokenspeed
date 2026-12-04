@@ -75,11 +75,29 @@ def test_gluon_dsv41_dense_prefill_matches_reference(heads: int, width: int) -> 
     scale = 512**-0.5
     expected = _reference(q, kv, indices, lens, sink, scale)
     actual = dsv41.dense_prefill(
-        q, kv, indices, lens, sink, scale, override=None, solution=None
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
     torch.testing.assert_close(actual, expected, atol=8e-3, rtol=8e-3)
     triton = dsv41.dense_prefill(
-        q, kv, indices, lens, sink, scale, override=None, solution="triton"
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution="triton",
     )
     torch.testing.assert_close(actual, triton, atol=8e-3, rtol=8e-3)
     assert torch.count_nonzero(actual[2]).item() == 0
@@ -139,7 +157,16 @@ def test_gluon_dsv41_dense_prefill_serving_layout(
     q, kv, indices, lens, sink = _serving_case(tokens, start, ratio, 16, seed=3)
     scale = 512**-0.5
     actual = dsv41.dense_prefill(
-        q, kv, indices, lens, sink, scale, override=None, solution=None
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
     expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
@@ -165,7 +192,16 @@ def test_gluon_dsv41_dense_prefill_registered_widths(width: int) -> None:
     sink[::2] = 0.5
     scale = 512**-0.5
     actual = dsv41.dense_prefill(
-        q, kv, indices, lens, sink, scale, override=None, solution=None
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
     expected = _reference(q, kv, indices, lens, sink, scale).nan_to_num(0.0)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
@@ -201,7 +237,16 @@ def test_gluon_dsv41_dense_prefill_dspark_window(requests: int) -> None:
     sink[:real_heads] = torch.linspace(-3, 3, real_heads, device=device)
     scale = 512**-0.5
     actual = dsv41.dense_prefill(
-        q, kv, indices, lens, sink, scale, override=None, solution=None
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
     expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
@@ -225,12 +270,26 @@ def test_gluon_dsv41_dense_prefill_does_not_recompile() -> None:
     scale = 512**-0.5
     # Token counts, kv rows, and lengths vary per batch; none may specialize.
     dsv41.dense_prefill(
-        *_serving_case(17, 33, 2, 16, seed=0), scale, override=None, solution=None
+        *_serving_case(17, 33, 2, 16, seed=0),
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
     with assert_no_triton_compile(kernel):
         for tokens, start in ((1, 0), (16, 64), (32, 160), (129, 7000), (641, 3)):
             q, kv, indices, lens, sink = _serving_case(tokens, start, 2, 16, seed=1)
             lens[::3] = 17
             dsv41.dense_prefill(
-                q, kv, indices, lens, sink, scale, override=None, solution=None
+                q,
+                kv,
+                indices,
+                lens,
+                sink,
+                scale,
+                out=None,
+                lse=None,
+                override=None,
+                solution=None,
             )

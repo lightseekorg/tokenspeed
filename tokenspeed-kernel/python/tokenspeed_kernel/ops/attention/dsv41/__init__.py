@@ -540,10 +540,10 @@ def dense_prefill(
     lens: torch.Tensor,
     attn_sink: torch.Tensor | None,
     softmax_scale: float,
+    out: torch.Tensor | None,
+    lse: torch.Tensor | None,
     override: str | None,
     solution: str | None,
-    out: torch.Tensor | None = None,
-    lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run DeepSeek V4.1 selected attention over a dense K/V workspace.
 
@@ -556,11 +556,11 @@ def dense_prefill(
         lens: Valid selected width for each query token.
         attn_sink: One sink logit per head, or None for a no-sink partial.
         softmax_scale: Scale applied to query-key dot products.
-        override: Exact registered kernel name, or None to select one.
-        solution: Registered solution name, or None to select one.
         out: Optional output shaped like ``q``.
         lse: Optional FP32 [tokens, heads] output for natural-log LSE.
             Partial output requires attn_sink=None; the sink is applied at merge.
+        override: Exact registered kernel name, or None to select one.
+        solution: Registered solution name, or None to select one.
 
     Returns:
         BF16 attention output shaped like ``q``.

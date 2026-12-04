@@ -434,6 +434,7 @@ def prepare_dsv41_dense_prefill(
             attn_sink=attn_sink,
             softmax_scale=config.softmax_scale,
             out=out,
+            lse=None,
             override=spec.name,
             solution=None,
         )

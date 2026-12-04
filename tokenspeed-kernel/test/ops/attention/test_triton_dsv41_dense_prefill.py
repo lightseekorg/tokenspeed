@@ -59,6 +59,7 @@ def test_selected_attention_and_graph_replay(heads: int) -> None:
             sink,
             512**-0.5,
             out=output,
+            lse=None,
             override=None,
             solution="triton",
         )
@@ -112,6 +113,7 @@ def test_selected_attention_token_offsets_past_int32(wide_tensor: str) -> None:
         sink,
         dim**-0.5,
         out=output,
+        lse=None,
         override=None,
         solution="triton",
     )
