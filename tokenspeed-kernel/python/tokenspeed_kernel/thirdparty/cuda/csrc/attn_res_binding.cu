@@ -256,11 +256,7 @@ int64_t attn_res_fwd_plan(int64_t tokens, int64_t num_blocks, bool has_delta,
                                     has_out_norm, dev, attn_res_fwd_grid_size(dev));
 }
 
-// TP8 all-reduce of ``partial`` [T, H] (FlashInfer BT's owner sum) feeding attn_res_fwd_out_norm
-// in one launch. ``recv`` [8, R, H] and ``gather`` [>= T, H] are this rank's Lamport mailboxes,
-// ``recv_peers`` int64 [8] every rank's ``recv`` address and ``gather_multicast`` the
-// multicast address of every ``gather``. With ``has_delta`` the reduced rows are added
-// into ``layer_residual`` [T, H] in place, else they are written to it.
+// attn_res_fwd_out_norm of ``partial``'s TP8 BT sum in one launch; mailboxes as AttnResJunction holds them.
 void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peers,
                        TensorView gather, int64_t gather_multicast, int64_t rank,
                        TensorView layer_residual, bool has_delta, TensorView block_residual,

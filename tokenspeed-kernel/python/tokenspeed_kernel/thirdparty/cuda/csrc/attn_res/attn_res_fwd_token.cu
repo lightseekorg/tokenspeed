@@ -771,10 +771,7 @@ static void with_variant(int N, int cluster, bool has_delta, bool has_output_nor
   }
 }
 
-// ===----------------------------------------------------------------------=== //
-// Junction: the TP all-reduce that produces the layer residual, then this
-// token kernel's mix, in one launch (Kimi-K3 decode rows past the chain).
-// ===----------------------------------------------------------------------=== //
+// Junction: the TP all-reduce producing the layer residual, then the token kernel's mix, in one launch.
 
 constexpr int JUNCTION_RANKS = 8;
 constexpr int JUNCTION_THREADS = WARPS * 32;  // one token per CTA, as CLUSTER = 1
@@ -853,11 +850,7 @@ __device__ __forceinline__ Row poll_row(bf16_t* row, const int (&column)[SLICES]
   return value;
 }
 
-// FlashInfer BT's all-reduce (each row's owner is token % 8; it sums the -0.0-cleared
-// partials from zero in rank order in FP32, rounds once and multicasts), then the mix
-// of the CLUSTER = 1 token kernel per row. With HAS_DELTA the reduced rows update
-// layer_res as the token kernel's delta; without, they are the new layer_res rows.
-// The grid must be resident: CTAs poll rows that other ranks' CTAs publish.
+// BT's owner-reduce all-reduce, then the CLUSTER = 1 token kernel's mix per row; the grid must be resident.
 template <int N, bool HAS_DELTA>
 __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
     const bf16_t* __restrict__ partial, bf16_t* recv, const long long* __restrict__ recv_peers,

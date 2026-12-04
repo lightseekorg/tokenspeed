@@ -52,9 +52,16 @@ H = 7168
 CAPACITY = 512
 EPS = 1e-6
 THRESHOLD_ROWS = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * H))
-# The threshold, a row count past one CTA per SM, the resident grid of nine sources on
-# 212 SMs on both sides, and capacity.
-ROWS = [THRESHOLD_ROWS, 129, 212, 213, 425, CAPACITY]
+SMS = (
+    torch.cuda.get_device_properties(0).multi_processor_count
+    if torch.cuda.is_available()
+    else 148
+)
+# The threshold, both sides of the resident grids (one and two CTAs per SM), and capacity.
+ROWS = sorted(
+    {THRESHOLD_ROWS, SMS, SMS + 1, 2 * SMS, 2 * SMS + 1, CAPACITY}
+    & set(range(CAPACITY + 1))
+)
 
 pytestmark = pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != 8, reason="requires eight ranks"
@@ -169,7 +176,9 @@ def test_junction_keeps_the_bits_of_bt_and_attn_res(
         _agree(_same_bits(out, mixed), f"mix at {what}")
 
 
-@pytest.mark.parametrize("rows, sources", [(THRESHOLD_ROWS, 2), (128, 9), (CAPACITY, 9)])
+@pytest.mark.parametrize(
+    "rows, sources", [(THRESHOLD_ROWS, 2), (128, 9), (CAPACITY, 9)]
+)
 def test_captured_junctions_replay(workspace, junction, rows, sources):
     blocks, prefix, weights, partial = _inputs(rows, sources, rows + sources)
     deltas = (True, False, True, False)

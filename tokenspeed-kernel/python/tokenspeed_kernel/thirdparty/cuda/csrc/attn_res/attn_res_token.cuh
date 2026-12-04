@@ -41,8 +41,7 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
                                    float rms_eps, int cluster, int dev,
                                    cudaStream_t stream, bool enable_pdl);
 
-// One junction launch: this rank's ``partial`` [T, H] rows are all-reduced over 8 ranks
-// through symmetric mailboxes, then mixed as attn_res_fwd with the output norm.
+// One junction launch: ``partial`` [T, H] summed over 8 ranks through mailboxes, then mixed with the norm.
 struct JunctionArgs {
   const bf16_t* partial;
   bf16_t* recv;                 // this rank's receive slots [8, recv_rows, H]
@@ -66,7 +65,6 @@ struct JunctionArgs {
 // CTAs of the junction kernel device ``dev`` keeps resident at once, into ``ctas``.
 cudaError_t attn_res_junction_resident_ctas(int N, bool has_delta, int dev, int* ctas);
 
-// Launches on ``dev``, which must be the current device; the reduced rows are a delta
-// for ``layer_residual`` with ``has_delta``, else its new rows.
+// Launches on the current device ``dev``; the sum is a delta for ``layer_residual`` with ``has_delta``.
 cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
                                   cudaStream_t stream, bool enable_pdl);
