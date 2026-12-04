@@ -8,6 +8,12 @@ The DSA operators separate sparse-history selection from attention:
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
 
+The DeepGEMM prefill fallback sizes query chunks from the longest visible
+history, rather than the concatenated KV workspace. Its logits budget
+is per scoring tile; DeepGEMM additionally pads its row and column dimensions.
+The fused scoring/top-k selector uses that same query-tile capacity when
+comparing the two implementations.
+
 AMD CDNA4/gfx950 and CDNA5/gfx1250 provide Gluon implementations for full
 selected attention. The gfx1250 implementation supports BF16, E4M3, and E5M2
 queries; dense or packed KV rows; page size 64; latent ranks 128 and 512; and

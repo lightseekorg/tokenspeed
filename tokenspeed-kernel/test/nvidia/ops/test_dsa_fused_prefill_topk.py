@@ -101,6 +101,62 @@ def _exact_scores(q, k, scale_words, weights, starts, ends, row: int) -> torch.T
     )[0, :count].float()
 
 
+def test_prefill_topk_multi_request_logits_budget() -> None:
+    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
+        quantize_index_query_weights,
+    )
+
+    torch.manual_seed(21)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = 8 * (3 * sms + max(1, sms // 4))
+    requests, context, budget = 4, 65536, 2 << 30
+    per_request = rows // requests
+    keys = requests * context
+    q = torch.randn(rows, _HEADS, _DIM, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(rows, _HEADS, device="cuda") + 0.1
+    k = torch.randn(keys, _DIM, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.full((keys, 1), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
+    starts = (
+        torch.arange(requests, dtype=torch.int32, device="cuda")
+        .repeat_interleave(per_request)
+        .mul_(context)
+    )
+    lengths = torch.arange(
+        context - per_request + 1, context + 1, dtype=torch.int64
+    ).repeat(requests)
+    ends = starts + lengths.to(device="cuda", dtype=torch.int32)
+    selected, counts = dsa_prefill_topk(
+        q,
+        weights,
+        torch.arange(keys, dtype=torch.int64, device="cuda"),
+        starts,
+        ends,
+        topk=_TOPK,
+        softmax_scale=1.0,
+        batch_invariant=False,
+        index_k_fp8=k,
+        index_k_scale=scales,
+        max_logits_bytes=budget,
+        candidate_lens_cpu=lengths,
+        initial_tokens=0,
+        local_tokens=0,
+        slot_order="selection",
+        solution="deep_gemm",
+        logits_dtype=torch.float32,
+    )
+    assert counts.eq(_TOPK).all()
+    q_fp8, scaled_weights = quantize_index_query_weights(q, weights, 1.0)
+    for row in [0, per_request - 1, per_request, 2 * per_request, rows - 1]:
+        local = selected[row].long() - starts[row]
+        assert local.min() >= 0 and local.max() < lengths[row]
+        assert local.unique().numel() == _TOPK
+        scores = _exact_scores(
+            q_fp8, k, scales.squeeze(-1), scaled_weights, starts, ends, row
+        )
+        kth = scores.topk(_TOPK).values[-1]
+        assert scores[local].min() >= kth - _TIE * kth.abs()
+
+
 @pytest.mark.parametrize("rows", [2048, fused_mqa_topk.MAX_ROWS + 1200])
 def test_fused_topk_selects_the_exact_topk_up_to_ties(rows: int) -> None:
     q, k, scale_words, weights, starts, ends = _inputs(rows)

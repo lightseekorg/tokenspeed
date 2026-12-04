@@ -1153,12 +1153,21 @@ if _HAS_DEEP_GEMM:
         if tokens == 0:
             return out, lens_out
 
-        seq_len_sum = max(int(keys[0].shape[0]), 1)
+        max_row_keys = _resolve_prefill_tile_max_seqlen_k(
+            candidate_lens,
+            candidate_lens_cpu,
+            start=0,
+            end=tokens,
+            max_seqlen_k=max_seqlen_k,
+        )
         if max_logits_bytes is None:
             max_query_rows = tokens
         else:
+            # Each logits row holds its own history, not the whole KV workspace.
             max_query_rows = max(
-                1, int(max_logits_bytes) // (seq_len_sum * weights.element_size())
+                1,
+                int(max_logits_bytes)
+                // (max(max_row_keys, 1) * weights.element_size()),
             )
         local_starts_i32 = torch.zeros_like(row_starts)
         fused = _fused_scoring_topk(
@@ -1169,13 +1178,7 @@ if _HAS_DEEP_GEMM:
             row_ends,
             out,
             dense_rows=max_query_rows,
-            max_row_keys=_resolve_prefill_tile_max_seqlen_k(
-                candidate_lens,
-                candidate_lens_cpu,
-                start=0,
-                end=tokens,
-                max_seqlen_k=max_seqlen_k,
-            ),
+            max_row_keys=max_row_keys,
             ranks_every_candidate=(
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
