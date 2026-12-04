@@ -734,6 +734,8 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     window = _CORRECTOR["context_window"]
     drafter = DFlash2Domino.__new__(DFlash2Domino)
     drafter.corrector = corrector
+    drafter.model = SimpleNamespace(embed_proj=embed_proj)
+    drafter.num_slots, drafter.device = num_slots, device
     drafter.rollout_plan = corrector.plan(num_slots, embed_proj)
     drafter.draft_vocab_size = _VOCAB
     drafter.pool_size = 8
@@ -757,6 +759,33 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     drafter.block_positions_buf = torch.tensor([[9], [6]], device=device)
     drafter.draft_sampler = None
     return drafter
+
+
+def test_a_weight_update_rebuilds_the_rollout_in_place() -> None:
+    drafter = _block_drafter(torch.device("cpu"))
+    embedding = torch.randn(_VOCAB, _HIDDEN)
+    drafter.embed_tokens = lambda ids, reduce_results: embedding[ids]
+    drafter.token_table = drafter._build_token_table()
+    plan_ptrs = [t.data_ptr() for t in drafter.rollout_plan.tensors()]
+    table_ptr = drafter.token_table.data_ptr()
+    with torch.no_grad():
+        for param in (
+            *drafter.corrector.parameters(),
+            *drafter.model.embed_proj.parameters(),
+        ):
+            param.add_(torch.randn_like(param))
+        embedding.mul_(2)
+
+    drafter.on_target_weights_updated()
+
+    fresh = drafter.corrector.plan(drafter.num_slots, drafter.model.embed_proj)
+    kept = drafter.rollout_plan.tensors()
+    assert [t.data_ptr() for t in kept] == plan_ptrs
+    for tensor, expected in zip(kept, fresh.tensors(), strict=True):
+        assert torch.equal(tensor, expected)
+    assert drafter.token_table.data_ptr() == table_ptr
+    expected_table = F.linear(embedding, drafter.corrector.input_token.weight)
+    assert torch.equal(drafter.token_table, expected_table)
 
 
 def test_the_corrector_replicates_a_head_shared_over_attention_dp(

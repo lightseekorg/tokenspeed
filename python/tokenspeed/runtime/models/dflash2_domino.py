@@ -34,7 +34,7 @@ best corrected candidate, or a sampling request's draw from them.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 import torch
@@ -153,6 +153,26 @@ class DominoRolloutPlan:
     @property
     def head_dim(self) -> int:
         return self.width // self.heads
+
+    def tensors(self) -> list[torch.Tensor]:
+        """Every tensor of the plan, in field order."""
+        found = []
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if isinstance(value, torch.Tensor):
+                found.append(value)
+            elif field.name == "blocks":
+                for block in value:
+                    found.extend(getattr(block, f.name) for f in fields(block))
+        return found
+
+    @torch.no_grad()
+    def copy_(self, other: DominoRolloutPlan) -> None:
+        """Copy ``other``'s weights into this plan's tensors in place, where
+        captured graphs read them."""
+        for mine, theirs in zip(self.tensors(), other.tensors(), strict=True):
+            if mine.data_ptr() != theirs.data_ptr():
+                mine.copy_(theirs)
 
 
 class DominoCorrector(nn.Module):

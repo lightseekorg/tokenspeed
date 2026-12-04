@@ -219,19 +219,24 @@ class DFlash2Domino(DFlash):
 
     @override
     def on_target_weights_updated(self) -> None:
+        """Rebuild the plan and the token table from the updated weights, in
+        place: captured graphs read them where they were first built."""
         super().on_target_weights_updated()
-        self.token_table = self._build_token_table()
+        self.rollout_plan.copy_(
+            self.corrector.plan(self.num_slots, self.model.embed_proj)
+        )
+        self.token_table = self._build_token_table(out=self.token_table)
 
     @torch.no_grad()
-    def _build_token_table(self) -> torch.Tensor:
+    def _build_token_table(self, out: torch.Tensor | None = None) -> torch.Tensor:
         """``[vocab, width]``: what each token id adds to a slot's streams.
 
         The target's whole embedding rows go through ``input_token`` in
-        chunks; every rank builds the whole table.
+        chunks; every rank builds the whole table, into ``out`` if given.
         """
         weight = self.corrector.input_token.weight
         vocab = self.draft_vocab_size
-        table = weight.new_empty((vocab, weight.shape[0]))
+        table = weight.new_empty((vocab, weight.shape[0])) if out is None else out
         for start in range(0, vocab, _TOKEN_TABLE_CHUNK):
             ids = torch.arange(
                 start, min(start + _TOKEN_TABLE_CHUNK, vocab), device=self.device
