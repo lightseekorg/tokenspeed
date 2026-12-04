@@ -492,7 +492,8 @@ def test_workspace_region_wraps_plan_metadata_and_first_eager_run(
     monkeypatch.setattr(
         dsa_prims, "_make_wrapper", lambda: _TrackingWrapper(planned, runs)
     )
-    monkeypatch.setattr(dsa_prims, "retain_for_capture", lambda _plan: None)
+    retained_plans: list[object] = []
+    monkeypatch.setattr(dsa_prims, "retain_for_capture", retained_plans.append)
     register_workspace_region(region)
 
     # 1. Warmup ladder creates 3 buckets (1, 2, 4); every init, plan, offset
