@@ -173,10 +173,12 @@ impl BounceMemory {
         // Check RLIMIT_FSIZE before ftruncate so an oversized bounce mapping
         // returns EFBIG instead of raising default-fatal SIGXFSZ.
         // SAFETY: `fsize_limit` is a valid out-pointer for `RLIMIT_FSIZE`.
-        if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut fsize_limit) } == 0
-            && fsize_limit.rlim_cur != libc::RLIM_INFINITY
-            && (size as u64) > fsize_limit.rlim_cur
-        {
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut fsize_limit) },
+            0,
+            "getrlimit(RLIMIT_FSIZE)"
+        );
+        if fsize_limit.rlim_cur != libc::RLIM_INFINITY && (size as u64) > fsize_limit.rlim_cur {
             return Err(io::Error::from_raw_os_error(libc::EFBIG));
         }
         // SAFETY: static NUL-terminated name with MFD_CLOEXEC.

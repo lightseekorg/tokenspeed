@@ -1027,21 +1027,16 @@ impl Ring {
                     self.wake_poll_armed = true;
                     self.has_submitted = true;
                 }
-                for ((&inflight, &(address, remaining)), &slot) in to_issue
-                    .iter()
-                    .zip(staged_addresses.iter())
-                    .zip(free.iter().rev())
-                {
+                for (address, remaining) in staged_addresses {
+                    let inflight = to_issue.remove(0);
+                    let slot = free.pop().expect("free slot reserved for to_issue");
+                    slots[slot] = Some(inflight);
                     let req = request(self.fd, inflight, address, remaining).user_data(slot as u64);
                     // SAFETY: the chunk (or bounce slot) stays mapped; its slot
-                    // keeps it until it completes.
+                    // is already recorded as in flight before entering the SQ.
                     unsafe { submission.push(&req) }.expect("the ring has an entry for every slot");
                     self.has_submitted = true;
                 }
-            }
-            for inflight in to_issue.drain(..) {
-                let slot = free.pop().expect("free slot reserved for to_issue");
-                slots[slot] = Some(inflight);
             }
             if !self.wake_poll_armed && free.len() == self.depth {
                 continue;
