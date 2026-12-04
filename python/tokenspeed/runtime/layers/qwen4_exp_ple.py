@@ -1212,6 +1212,7 @@ class Qwen4ExpPLELayer(nn.Module):
             windows_out=conv_scratch,
             windows_block_rows=scratch_stride,
         )
+        prefill_index = plan.backend.prefill_index()
 
         if verify and not flat_ids.is_cuda:
             # The fallback has no fused producers, so it fills the same rollback
@@ -1225,7 +1226,22 @@ class Qwen4ExpPLELayer(nn.Module):
             self._write_pages(context_field, output_pages, final_context)
             self._write_pages(conv_field, output_pages, final_conv)
             checkpoints = plan.metadata.state_checkpoints
-            if checkpoints is not None:
+            if prefill_index is not None:
+                # A prefill graph's shape: one checkpoint per request slot,
+                # read from the fixed index, so the graph records the writes
+                # and a replay stores whichever checkpoints its forward
+                # carries (a slot without one has no block).
+                self._store_checkpoints(
+                    prefill_index.checkpoint_offsets,
+                    starts,
+                    initial_context,
+                    prefill_index.checkpoint_blocks,
+                    flat_ids,
+                    normalized,
+                    context_field,
+                    conv_field,
+                )
+            elif checkpoints is not None:
                 self._write_checkpoints(
                     checkpoints,
                     flat_ids,
@@ -1235,7 +1251,6 @@ class Qwen4ExpPLELayer(nn.Module):
                     context_field,
                     conv_field,
                 )
-        prefill_index = plan.backend.prefill_index()
         if prefill_index is not None:
             # Padding rows leave the layer zero, as a break's scrubbed handoff
             # would: later layers then see the rows the ordinary route gives.
@@ -1252,28 +1267,62 @@ class Qwen4ExpPLELayer(nn.Module):
         context_field: torch.Tensor,
         conv_field: torch.Tensor,
     ) -> None:
-        """Store the PLE state at each in-forward State checkpoint.
+        """Store the PLE state at each of this forward's in-forward State
+        checkpoints, over its live layout."""
+        rows = checkpoints.device_rows
+        self._store_checkpoints(
+            checkpoints.device_offsets,
+            starts[rows],
+            initial_context[rows],
+            checkpoints.blocks_by_group[QWEN4_EXP_PLE_CACHE_GROUP],
+            flat_ids,
+            conv_inputs,
+            context_field,
+            conv_field,
+        )
+
+    def _store_checkpoints(
+        self,
+        offsets: torch.Tensor,
+        row_starts: torch.Tensor,
+        initial_context: torch.Tensor,
+        blocks: torch.Tensor,
+        flat_ids: torch.Tensor,
+        conv_inputs: torch.Tensor,
+        context_field: torch.Tensor,
+        conv_field: torch.Tensor,
+    ) -> None:
+        """Store the PLE state ``offsets[i]`` tokens into entry ``i``'s chunk
+        to ``blocks[i]``.
 
         A checkpoint ``offset`` tokens into its row's chunk holds what the
         prefix up to it leaves: the trailing ``context_len`` token ids before
         it and the short conv's window of the ``conv_state_len`` inputs
-        before it. Offsets are whole prefix pages, longer than either.
+        before it. Offsets are whole prefix pages, longer than either. An
+        entry without a checkpoint (a prefill graph's request slot: offset 0,
+        block ``-1``) reads in-bounds rows and the page writer skips it.
+
+        Args:
+            offsets: Device int64 ``[n]`` tokens of each entry's chunk before
+                its checkpoint.
+            row_starts: Device int64 ``[n]`` packed index of each entry's
+                first token.
+            initial_context: ``[n, context_len]`` context each entry carried
+                in.
+            blocks: Device int32 ``[n]`` receiving block of each entry.
         """
-        device = flat_ids.device
-        rows = checkpoints.device_rows
-        offsets = checkpoints.device_offsets
-        row_starts = starts[rows]
-        blocks = checkpoints.blocks_by_group[QWEN4_EXP_PLE_CACHE_GROUP]
-        context = self._final_context(
-            flat_ids, initial_context[rows], offsets, row_starts
-        )
+        context = self._final_context(flat_ids, initial_context, offsets, row_starts)
         self._write_pages(context_field, blocks, context)
         if self.conv_state_len:
+            # The inputs before the checkpoint; an entry without one starts
+            # where no input precedes it, and reads the leading rows instead.
             window = (row_starts + offsets).unsqueeze(1) + torch.arange(
-                -self.conv_state_len, 0, device=device
+                -self.conv_state_len, 0, device=flat_ids.device
             )
             self._write_pages(
-                conv_field, blocks, conv_inputs[window].transpose(1, 2).contiguous()
+                conv_field,
+                blocks,
+                conv_inputs[window.clamp_min(0)].transpose(1, 2).contiguous(),
             )
 
 

@@ -2365,8 +2365,11 @@ request's final state. Unused request slots have no tokens and block `-1`, so
 they read no state page and write none. The n-gram, conv and page kernels
 read all of it on device, so the layer and its prefetch record inline (no
 `run_eager` break) and the forward's live rows match the unpadded call bit for
-bit. A forward that stores in-forward State checkpoints keeps the break, as
-the capture stores none.
+bit. The capture also records the in-forward State checkpoint writes, one per
+request slot: the index holds each slot's checkpoint offset and block, offset
+0 and block `-1` for a slot without one, which writes nothing. A replay
+cannot return a recorded layer to its break, so every forward on a retained
+shape refreshes the index, checkpoints included.
 
 For retained shapes, the hybrid wrapper can omit the KDA attention break and
 capture neighboring projections, KDA kernels, and post-attention compute together.

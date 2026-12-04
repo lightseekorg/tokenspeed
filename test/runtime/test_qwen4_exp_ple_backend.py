@@ -518,16 +518,31 @@ def test_ple_prefill_index_refreshes_in_place_for_captured_shapes(backend):
     assert index.live_rows.tolist() == [7]
     assert index.input_blocks.tolist() == live.input_blocks.tolist() + [-1] * 3
     assert index.output_blocks.tolist() == live.output_blocks.tolist() + [-1] * 3
-    # A forward storing in-forward checkpoints keeps its break.
+    assert index.checkpoint_offsets.tolist() == [0] * 4
+    assert index.checkpoint_blocks.tolist() == [-1] * 4
+    # A forward storing in-forward checkpoints replays the same graph, which
+    # recorded the layer over the index: it gets its own rows, and each
+    # checkpoint goes to its request's slot.
     _extend(
         backend,
-        [0],
-        [256],
-        [[3, 4, 7]],
-        checkpoint_lens=torch.tensor([128], dtype=torch.int32),
+        [0, 0],
+        [2, 10],
+        [[1, 2, -1], [3, 4, 7]],
+        checkpoint_lens=torch.tensor([0, 4], dtype=torch.int32),
     )
     assert backend.forward_metadata.state_checkpoints is not None
-    assert not backend.prepare_prefill_metadata(
-        12, 4, ForwardMode.EXTEND, capture=False
-    )
-    assert backend.prefill_index() is None
+    assert backend.prepare_prefill_metadata(12, 4, ForwardMode.EXTEND, capture=False)
+    index = backend.prefill_index()
+    assert [
+        t.data_ptr() for t in (index.req, index.lengths, index.input_blocks)
+    ] == addresses
+    assert index.lengths.tolist() == [2, 10, 0, 0]
+    assert index.starts.tolist() == [0, 2, 12, 12]
+    assert index.checkpoint_offsets.tolist() == [0, 4, 0, 0]
+    assert index.checkpoint_blocks.tolist() == [-1, 7, -1, -1]
+    # The next forward without one clears the slot.
+    _extend(backend, [0], [7], [[3, 4]])
+    assert backend.prepare_prefill_metadata(12, 4, ForwardMode.EXTEND, capture=False)
+    index = backend.prefill_index()
+    assert index.checkpoint_offsets.tolist() == [0] * 4
+    assert index.checkpoint_blocks.tolist() == [-1] * 4
