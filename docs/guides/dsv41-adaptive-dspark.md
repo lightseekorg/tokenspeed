@@ -91,11 +91,12 @@ Attention, dense, MoE and LM-head TP must all be 1, without head TP, PP, KVP,
 DCP, QCP or DP sampling. CUDA graphs must be enabled. Use the flag on an
 aggregated or decode worker; prefill-only and encode workers reject it.
 
-Fixed-width greedy verification can use the flag without adaptive
-verification. Sampled adaptive verification uses the existing requirements
-above, including recorded proposals and the per-request sampling stream.
-The flag does not enable adaptive verification by itself. Validate correctness
-and performance on the intended workload and hardware.
+Fixed-width greedy verification and fixed-width Sonic sampled verification
+(`--sampling-backend sonic --enable-speculative-sampling`) can use the flag
+without adaptive verification. Sampled adaptive verification uses the existing
+requirements above, including recorded proposals and the per-request sampling
+stream. The flag does not enable adaptive verification by itself. Validate
+correctness and performance on the intended workload and hardware.
 
 ## Startup costs and cache
 
