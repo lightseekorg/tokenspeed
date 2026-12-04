@@ -1274,8 +1274,10 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
 - The prefill kernels accept contiguous BF16 queries shaped
   `(tokens, heads, 512)`, a dense BF16 KV workspace, contiguous int32 selected
   indices and lengths, and a contiguous BF16 or FP32 sink. Registered selected
-  widths are 128, 384, 512, 640, 768, 1024, and 1152; gfx1250 also registers
-  133, the DSpark draft window of 128 rows plus the 5-row block. On gfx950,
+  widths are 128, 133, 384, 512, 640, 768, 1024, and 1152; 133 is the DSpark
+  draft window of 128 rows plus the 5-row block. gfx950 runs a ragged width
+  in its generic kernel, whose final 32-slot tile reads out-of-range slots as
+  holes. On gfx950,
   `q` and the workspace must each be smaller than 2 GiB (32-bit buffer
   offsets).
 - Negative indices are holes. Invalid indices, empty selections, partial
