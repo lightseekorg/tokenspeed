@@ -74,6 +74,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         router_ops: tuple
         shared_ops: tuple
         experts: tuple  # raw gdot128 (w13, s13, w2, s2)
+        # The next layer's attention boundary (fn, scale, base, norm), or None.
+        tail: tuple | None
 
     def _require(cond: bool, what: str) -> None:
         if not cond:
@@ -129,6 +131,17 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         )
         for tensor in (fn, scale, base, norm, gate, bias, w13, s13, w2, s2):
             _require(tensor.is_contiguous(), "a weight is not contiguous")
+        tail = t.get("tail")
+        if tail is not None:
+            _require(tail["rms_eps"] == _dsv41_layer.RMS_EPS, "next norm's rms_eps")
+            tail = (tail["hc_fn"], tail["hc_scale"], tail["hc_base"], tail["norm"])
+            for tensor, like in zip(tail, (fn, scale, base, norm)):
+                _require(
+                    tensor.dtype == like.dtype
+                    and tensor.shape == like.shape
+                    and tensor.is_contiguous(),
+                    "the next layer's attention boundary",
+                )
         return _Weights(
             dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
@@ -136,6 +149,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             router_ops=(gate, bias),
             shared_ops=(w13, s13, w2, s2),
             experts=(rw13, rs13, rw2, rs2),
+            tail=tail,
         )
 
     def _expert_ops(w: _Weights, out: torch.Tensor) -> tuple:
@@ -169,6 +183,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             base,
             *outs,
         )
+
+    def _tail_ops(w: _Weights, residual_out, outs) -> tuple:
+        """The join's operands: it reads back ``residual_out`` (res'); outs
+        are res'', the next attention mixes and input."""
+        return (residual_out, *w.tail, *outs)
 
     @register_kernel(
         "monokernel",
@@ -230,15 +249,19 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         parity: int,
         bases: torch.Tensor,
         rank: int,
+        tail_outputs: tuple | None = None,
     ) -> None:
         """Launch the FFN half of one layer for one decode step on this rank.
 
         The arguments are those of deepseek_v41_ffn_decode, with the packed
         weights in place of the layer. The launch writes residual_out,
-        pre_out, post_out, comb_out and out, and it exchanges partials with
-        the other ranks through scratch.
+        pre_out, post_out, comb_out and out (or, with tail_outputs, the next
+        layer's attention boundary), and it exchanges partials with the other
+        ranks through scratch.
         """
-        plan = _dsv41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1)
+        tail = tail_outputs is not None
+        _require(not tail or weights.tail is not None, "no next layer's boundary")
+        plan = _dsv41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1, tail)
         _dsv41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
             plan,
             scratch=scratch,
@@ -261,6 +284,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             shared_ops=weights.shared_ops,
             expert_ops=_expert_ops(weights, out),
             trace_buf=None,
+            tail_ops=(_tail_ops(weights, residual_out, tail_outputs) if tail else None),
         )
 
     @register_kernel(
@@ -274,7 +298,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_ffn_compile_gfx950(
-        weights: _Weights, rows: int, device: torch.device, rank: int
+        weights: _Weights, rows: int, device: torch.device, rank: int, tail: bool
     ) -> None:
         """Compile the launch for rows token rows on rank without running it.
 
@@ -286,13 +310,26 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             rows: The launch's token rows.
             device: The device to compile for.
             rank: This rank in the tensor-parallel group.
+            tail: Whether the launch ends with the next layer's attention
+                boundary.
         """
         H = weights.dims.hidden
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
         res = torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device)
         mix = torch.empty(rows, 4, dtype=torch.float32, device=device)
         comb = torch.empty(rows, 4, 4, dtype=torch.float32, device=device)
-        plan = _dsv41_layer.ffn_plan(weights.dims, rows, 1)
+        plan = _dsv41_layer.ffn_plan(weights.dims, rows, 1, tail)
+        seam_ops = _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb))
+        if tail:
+            fn, scale, base = weights.hc
+            tail_ops = (
+                *(res, fn, scale, base, weights.norm_ops[0], res, mix, mix, comb),
+                part,
+                torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device),
+                torch.empty(rows, H // 32, dtype=torch.uint8, device=device),
+            )
+        else:
+            tail_ops = _dsv41_layer.unread_tail_ops(seam_ops, weights.norm_ops)
         compile_ahead(
             _dsv41_layer.gluon_deepseek_v41_ffn_gfx950,
             torch.empty(16, dtype=torch.int64, device=device),
@@ -300,11 +337,12 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             0,
             torch.zeros(weights.dims.world, dtype=torch.int64, device=device),
             0,
-            _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb)),
+            seam_ops,
             weights.norm_ops,
             weights.router_ops,
             weights.shared_ops,
             _expert_ops(weights, part),
+            tail_ops,
             None,
             plan.key,
             rank,

@@ -29,6 +29,11 @@ output. The launch returns the regular layer boundary (the residual after the
 attention post, the FFN mixes and the MoE output as the next layer's pending
 post), so launched and regular layers interleave. Whether a forward launches
 depends only on the forward, so every rank decides the same.
+
+A launch whose next layer takes its input fused (no Engram write or stage
+end between them) also computes that layer's attention boundary: the HC
+post of its own MoE output, the next attention mixes and the next attention
+input, so the next layer starts at its attention projections.
 """
 
 from __future__ import annotations
@@ -100,6 +105,8 @@ class DeepseekV41Monokernel:
                 f"{tokens_per_request} tokens a step exceed it"
             )
         self.layers: list[FusedFfnLayer] = []
+        # The layers packed with the next layer's attention boundary.
+        self._joining: set[int] = set()
         self.launches = 0
         # Set by prepare().
         self.state: MonokernelState | None = None
@@ -110,7 +117,11 @@ class DeepseekV41Monokernel:
         """Pack every layer from the loaded weights."""
         config = self.model.config
         self.layers = []
-        for layer in self.model.layers:
+        layers = self.model.layers
+        self._joining = {
+            i for i in range(len(layers) - 1) if layers[i + 1].engram is None
+        }
+        for i, layer in enumerate(layers):
             ffn = layer.ffn
             shared = ffn.shared_experts
             experts = ffn.experts
@@ -142,9 +153,23 @@ class DeepseekV41Monokernel:
                     "hash_routing": ffn.gate.tid2eid is not None,
                 },
             }
+            if i in self._joining:
+                following = self.model.layers[i + 1]
+                tensors["tail"] = {
+                    "hc_fn": following.hc_attn_fn,
+                    "hc_scale": following.hc_attn_scale,
+                    "hc_base": following.hc_attn_base,
+                    "norm": following.attn_norm.weight,
+                    "rms_eps": following.attn_norm.variance_epsilon,
+                }
             self.layers.append(
                 prepare_deepseek_v41_ffn(max(self.rows), tensors, self.world)
             )
+
+    def joins(self, layer_id: int) -> bool:
+        """Whether layer ``layer_id``'s launch can end with the next layer's
+        attention boundary (it was packed with it)."""
+        return layer_id in self._joining
 
     def prepare(self, device: torch.device) -> None:
         """Allocate the mailbox on the attention TP group's Iris heap and the
@@ -167,21 +192,35 @@ class DeepseekV41Monokernel:
             and global_server_args_dict["enable_memory_saver"],
             device=device.type,
         )
+
+        def boundary():
+            # The residual, the pre, post and comb mixes, the input or output.
+            return (
+                torch.zeros(rows, 4, hidden, dtype=torch.bfloat16, device=device),
+                torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, 4, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
+            )
+
+        def codes():
+            # The attention input's group-32 E4M3 codes and UE8M0 scales.
+            return (
+                torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
+                torch.zeros(rows, hidden // 32, dtype=torch.uint8, device=device),
+            )
+
         with saver.named_region("runtime_states"):
+            # A layer packed with the next boundary also holds that boundary's.
             self.outputs = [
-                (
-                    torch.zeros(rows, 4, hidden, dtype=torch.bfloat16, device=device),
-                    torch.zeros(rows, 4, dtype=torch.float32, device=device),
-                    torch.zeros(rows, 4, dtype=torch.float32, device=device),
-                    torch.zeros(rows, 4, 4, dtype=torch.float32, device=device),
-                    torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
-                )
-                for _ in self.layers
+                boundary() + (boundary() + codes() if i in self._joining else ())
+                for i in range(len(self.layers))
             ]
         # A launch waits on its peers and a cold compile can outlast the
         # poll bound: every rank compiles every binary, then the ranks meet.
         for r in self.rows:
-            deepseek_v41_ffn_compile(self.layers[0], r, device, self.rank)
+            for join in (False, True) if self._joining else (False,):
+                deepseek_v41_ffn_compile(self.layers[0], r, device, self.rank, join)
         dist.barrier(
             group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
         )
@@ -214,13 +253,18 @@ class DeepseekV41Monokernel:
         post: torch.Tensor,
         comb: torch.Tensor,
         pre: torch.Tensor,
+        join: bool,
     ) -> tuple[torch.Tensor, ...]:
         """Launch layer ``layer_id``'s FFN half. Returns the residual after
         the attention post, the FFN pre, post and comb mixes, and the
-        all-reduced MoE output."""
+        all-reduced MoE output; with ``join`` (a layer that :meth:`joins`)
+        the MoE output is not written and the next layer's attention
+        boundary follows: the residual after the FFN post, the attention
+        pre, post and comb mixes, the attention input and its E4M3 codes
+        and scales."""
         rows = attn_part.shape[0]
         outputs = tuple(t[:rows] for t in self.outputs[layer_id])
-        residual_out, pre_out, post_out, comb_out, out = outputs
+        residual_out, pre_out, post_out, comb_out, out = outputs[:5]
         deepseek_v41_ffn_decode(
             self.layers[layer_id],
             attn_part=attn_part,
@@ -241,7 +285,8 @@ class DeepseekV41Monokernel:
             parity=self.launches % 2,
             bases=self.bases,
             rank=self.rank,
+            tail_outputs=outputs[5:] if join else None,
         )
         self.launches += 1
         self.state.launched = True
-        return outputs
+        return outputs if join else outputs[:5]

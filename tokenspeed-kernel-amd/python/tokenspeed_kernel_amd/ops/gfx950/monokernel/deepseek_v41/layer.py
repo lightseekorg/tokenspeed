@@ -32,6 +32,12 @@ Stages in plan order (each module's docstring gives the math):
 * ``experts.py``: up, down, red: the routed experts, the MoE output and its
   all-reduce (the launch's output).
 
+A launch with the next layer's boundary (``tail``) replaces red with the
+join (``seam.py``: the MoE all-reduce, the FFN sublayer's post and the next
+attention input's collapse), xa (``moe_input.py``: the next attention input)
+and amix (``seam.py``: the next layer's attention mixes).
+Its outputs are the next layer's attention inputs; the MoE output is not.
+
 The peer regions' copy of a launch is ``parity``, which alternates from one
 launch to the next on every rank.
 """
@@ -82,6 +88,26 @@ ORDER = (
     "mix",
 )
 
+# A launch with the next layer's boundary: mix runs while the CTAs wait on
+# the routes (the join reads its outputs), and the tail replaces red.
+ORDER_TAIL = (
+    "aput",
+    "seam",
+    "nrm",
+    "xq",
+    "router",
+    "shu",
+    "topk",
+    "mix",
+    "sha",
+    "up",
+    "shd",
+    "down",
+    "join",
+    "xa",
+    "amix",
+)
+
 BASES = {
     "aput": 0,
     "seam": 96,
@@ -98,13 +124,18 @@ BASES = {
     "down": 0,
     "red": 96,
     "mix": 200,
+    # A join task on its seam task's CTA (it reads back that task's res').
+    "join": 96,
+    "xa": 40,
+    "amix": 80,
 }
 
 
 @functools.cache
-def ffn_plan(dims: Dims, rows: int, chain: int) -> Plan:
+def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool = False) -> Plan:
     """The FFN launch's plan for ``rows`` token rows of requests of
-    ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``)."""
+    ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``), with
+    the next layer's boundary when ``tail``."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -129,9 +160,11 @@ def ffn_plan(dims: Dims, rows: int, chain: int) -> Plan:
             + router.stages(bases("router", "topk"), rows, H)
             + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
             + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
+            + seam.tail_stages(bases("join", "amix"), rows, H)
+            + moe_input.tail_stages(bases("xa"), rows, H)
         )
     }
-    stages = tuple(by_name[name] for name in ORDER)
+    stages = tuple(by_name[name] for name in (ORDER_TAIL if tail else ORDER))
     return Plan(
         grid=GRID,
         stages=stages,
@@ -159,6 +192,7 @@ def gluon_deepseek_v41_ffn_gfx950(
     router_ops,
     shared_ops,
     expert_ops,
+    tail_ops,
     trace_buf,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
@@ -201,6 +235,7 @@ def gluon_deepseek_v41_ffn_gfx950(
     rops = router.RouterOps(*router_ops)
     sops = shared.SharedOps(*shared_ops)
     eops = experts.ExpertOps(*expert_ops)
+    tops = seam.TailOps(*tail_ops)
     G: gl.constexpr = schedule.grid(PLAN)
     # A scheduling barrier between stages keeps each stage's loads and
     # registers in its own region: without them the scheduler interleaved
@@ -241,6 +276,15 @@ def gluon_deepseek_v41_ffn_gfx950(
         if active:
             router.topk_stage(mb.row(task), rops, H, "topk")
     gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "join"):
+        # A tail plan runs mix here (ORDER_TAIL), publishing for the join.
+        if schedule.has_stage(PLAN, "mix"):
+            task, active = schedule.stage_task(PLAN, "mix")
+            if active:
+                seam.mix_stage(
+                    mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix", "sp", True
+                )
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "sha"):
         task, active = schedule.stage_task(PLAN, "sha")
         if active:
@@ -266,11 +310,31 @@ def gluon_deepseek_v41_ffn_gfx950(
         if active:
             experts.red_stage(mb, task, eops, H, "red")
     gl.amd.hint.sched_barrier()
-    if schedule.has_stage(PLAN, "mix"):
+    if schedule.has_stage(PLAN, "join"):
+        task, active = schedule.stage_task(PLAN, "join")
+        if active:
+            seam.seam_stage(mb, task, tops, H, "join", True)
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "xa")
+        if active:
+            moe_input.xa_stage(mb, task, tops, H, RMS_EPS_C, "xa")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "amix")
+        if active:
+            seam.mix_stage(
+                mb.row(task), task, tops, H, RMS_EPS_C, HC_EPS_C, "amix", "sp2"
+            )
+    elif schedule.has_stage(PLAN, "mix"):
         task, active = schedule.stage_task(PLAN, "mix")
         if active:
             seam.mix_stage(mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix")
     trace.flush(table, trace_buf)
+
+
+def unread_tail_ops(seam_ops: tuple, norm_ops: tuple) -> tuple:
+    """``tail_ops`` for a plan without the next layer's boundary (unread)."""
+    res, fn, scale, base = seam_ops[1], seam_ops[5], seam_ops[6], seam_ops[7]
+    return (res, fn, scale, base, norm_ops[0], res, *seam_ops[9:], res, res, res)
 
 
 def launch_gluon_deepseek_v41_ffn_gfx950(
@@ -287,6 +351,7 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
     shared_ops: tuple,
     expert_ops: tuple,
     trace_buf: torch.Tensor | None,
+    tail_ops: tuple | None = None,
 ) -> None:
     """Run one FFN launch of ``plan`` on this rank.
 
@@ -306,7 +371,11 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         shared_ops: ``shared.SharedOps``'s fields in order.
         expert_ops: ``experts.ExpertOps``'s fields in order.
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
+        tail_ops: ``seam.TailOps``'s fields in order, for a plan with the
+            next layer's boundary; None for another plan.
     """
+    if tail_ops is None:
+        tail_ops = unread_tail_ops(seam_ops, norm_ops)
     gluon_deepseek_v41_ffn_gfx950[(plan.grid,)](
         scratch,
         step,
@@ -318,6 +387,7 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         router_ops,
         shared_ops,
         expert_ops,
+        tail_ops,
         trace_buf,
         plan.key,
         rank,

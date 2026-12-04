@@ -31,6 +31,11 @@ and its three encodings.
   ``gluon_quantize_fp8_group32_ue8m0_gfx950``'s rounding, the V4.1
   reference quantizer).
 
+A launch with the next layer's boundary (``tail``) also runs xa, 40 tasks
+of 128 columns: the next layer's attention input ``bf16(y2 rs2 w)``
+(``mhc_apply_pre`` with the attention norm) and its group-32 E4M3 encoding
+to global memory, with each task's own nrm of the join's partials (``sp2``).
+
 Word layout of ``xw`` a row (``Layout``): BF16 ``x`` (H / 2 words), the
 MXFP4 bytes (H / 8 words) and their exponents (H / 128 words), the E4M3
 bytes (H / 4 words) and their exponents (H / 128 words).
@@ -77,6 +82,12 @@ def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
             writes=("xw", "xflag"),
         ),
     )
+
+
+def tail_stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
+    """The xa stage of a launch with the next layer's boundary."""
+    (xa,) = placement(bases, ("xa",))
+    return (Stage("xa", xq_tasks(hidden), xa, reads=("sp2", "yw2", "yflag2")),)
 
 
 @gluon.constexpr_function
@@ -128,6 +139,65 @@ def nrm_stage(mb, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.constexpr):
     rs = gl.rsqrt(gl.sum(got, axis=0) / H + EPS)
     one = gl.arange(0, 1, lanes)
     mb.put("rs", one, gl.full([1], 0.0, gl.float32, lanes) + rs)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def xa_stage(mb, task, tops, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.constexpr):
+    """Task ``task`` of xa: columns ``128 task ..`` of every row's next
+    attention input, ``bf16(y2 rs2 w)``, to ``tops.x_out`` and its E4M3
+    codes and exponents to ``tops.x8_out`` and ``tops.x8s_out``; ``rs2`` is
+    nrm's sum of the join's partials (in the same order)."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    G: gl.constexpr = RP * 4
+    gl_: gl.constexpr = _group_layout(gl.num_warps())
+    g = gl.arange(0, G, gl.SliceLayout(1, gl_))
+    j = gl.arange(0, 32, gl.SliceLayout(0, gl_))
+    gr = g // 4
+    col = task * COLUMNS + (g % 4)[:, None] * 32 + j[None, :]
+    w = gl.load(tops.norm_w + col).to(gl.float32)
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    q = gl.arange(0, 4, lanes)
+    mb.poll_flags("yflag2", task * 4 + q)
+    # The rows' partials of y2^2, a task a lane as nrm's.
+    T: gl.constexpr = H // seam.COLUMNS
+    TP: gl.constexpr = triton.next_power_of_2(T)
+    nl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [1, gl.num_warps()], [1, 0])
+    nr = gl.arange(0, RP, gl.SliceLayout(1, nl))
+    nt = gl.arange(0, TP, gl.SliceLayout(0, nl))[None, :]
+    got = mb.poll(
+        "sp2",
+        mb.row_offset(gl.minimum(nr, R - 1))[:, None] + gl.minimum(nt, T - 1) * seam.SP,
+    ).to(gl.float32, bitcast=True)
+    rs = gl.rsqrt(gl.sum(gl.where(nt < T, got, 0.0), axis=1) / H + EPS)
+    rs = gl.reshape(
+        gl.broadcast(rs[:, None], gl.zeros([RP, 4], gl.float32, nl))[0], [G]
+    )
+    rs = gl.convert_layout(rs, gl.SliceLayout(1, gl_))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    wl: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [gl.num_warps(), 1], [1, 0])
+    wg = gl.arange(0, G, gl.SliceLayout(1, wl))
+    wj = gl.arange(0, 16, gl.SliceLayout(0, wl))
+    yw = mb.load_words(
+        "yw2",
+        (2 * mb.row_offset(wg // 4) + task * 64 + (wg % 4) * 16)[:, None] + wj[None, :],
+    )
+    lo = (yw << 16).to(gl.float32, bitcast=True)
+    hi = (yw & -65536).to(gl.float32, bitcast=True)
+    y = gl.convert_layout(gl.reshape(gl.join(lo, hi), [G, 32]), gl_)
+    x = ((y * rs[:, None]) * w).to(gl.bfloat16)
+    live = (gr < R)[:, None]
+    cdna4.buffer_store(x, tops.x_out, (gr * H)[:, None] + col, mask=live)
+    codes, exponent = _quantize_e4m3(x.to(gl.float32))
+    cdna4.buffer_store(codes, tops.x8_out, (gr * H)[:, None] + col, mask=live)
+    gl.store(
+        tops.x8s_out + gr * (H // 32) + task * 4 + g % 4,
+        exponent.to(gl.uint8),
+        mask=gr < R,
+    )
     mb.stamp(STAGE, trace.END)
 
 

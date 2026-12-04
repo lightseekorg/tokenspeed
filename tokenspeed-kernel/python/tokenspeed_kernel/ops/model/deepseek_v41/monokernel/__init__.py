@@ -93,7 +93,12 @@ def prepare_deepseek_v41_ffn(
             * ``experts``: the routed experts' MoE layer (its gfx950 Gluon
               MXFP4 weights, read in place);
             * ``constants``: the model constants the kernel bakes in, checked
-              against them.
+              against them;
+            * ``tail`` (optional): the next layer's attention boundary, for
+              launches that end with it (:func:`deepseek_v41_ffn_decode`'s
+              ``tail_outputs``): its mHC ``hc_fn``, ``hc_scale``, ``hc_base``
+              (as above), its attention norm's BF16 weight ``norm`` and
+              ``rms_eps``.
         world: Ranks of the tensor-parallel group.
 
     Returns:
@@ -136,6 +141,7 @@ def deepseek_v41_ffn_decode(
     parity: int,
     bases: torch.Tensor,
     rank: int,
+    tail_outputs: tuple[torch.Tensor, ...] | None = None,
 ) -> None:
     """One decode step of a packed layer's FFN half (every rank of the TP
     group runs it at once).
@@ -161,6 +167,14 @@ def deepseek_v41_ffn_decode(
             next on every rank.
         bases: int64 ``[world]`` symmetric heap bases of the group.
         rank: This rank in the group.
+        tail_outputs: None, or (for a layer packed with ``tail``) the next
+            layer's attention boundary, which the launch then ends with
+            instead of ``out`` (left unwritten): BF16 ``[rows, 4, H]`` the
+            streams after the FFN sublayer's post, FP32 ``[rows, 4]``,
+            ``[rows, 4]``, ``[rows, 4, 4]`` the next layer's attention pre,
+            post and comb mixes, BF16 ``[rows, H]`` its attention input
+            (normed), and that input's group-32 E4M3 codes ``[rows, H]``
+            and uint8 UE8M0 scales ``[rows, H / 32]``.
     """
     layer.decode(
         weights=layer.weights,
@@ -180,11 +194,12 @@ def deepseek_v41_ffn_decode(
         parity=parity,
         bases=bases,
         rank=rank,
+        tail_outputs=tail_outputs,
     )
 
 
 def deepseek_v41_ffn_compile(
-    layer: FusedFfnLayer, rows: int, device: torch.device, rank: int
+    layer: FusedFfnLayer, rows: int, device: torch.device, rank: int, tail: bool
 ) -> None:
     """Compile a launch without running it, so every rank holds its binary
     before the first launch that waits on the others.
@@ -196,8 +211,10 @@ def deepseek_v41_ffn_compile(
         device: The device to compile for.
         rank: This rank in the tensor-parallel group (the rank is part of the
             binary).
+        tail: Whether the launch ends with the next layer's attention
+            boundary.
     """
-    layer.compile(weights=layer.weights, rows=rows, device=device, rank=rank)
+    layer.compile(weights=layer.weights, rows=rows, device=device, rank=rank, tail=tail)
 
 
 # Register the backends (side-effect imports).

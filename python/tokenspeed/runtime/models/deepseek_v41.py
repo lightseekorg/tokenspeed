@@ -2389,6 +2389,25 @@ class V41HCPost:
         return v41_hc_post(self.x, residual, self.post, self.comb)
 
 
+@dataclass(frozen=True)
+class V41HCJoined:
+    """The next attention sublayer's boundary, computed by the producer
+    (a decode monokernel launch that ended with it): the residual it travels
+    with is complete, ``x`` is the attention input (normed), ``codes`` and
+    ``scales`` its group-32 E4M3 codes and UE8M0 scales, and ``pre``,
+    ``post``, ``comb`` are the attention sublayer's mixes."""
+
+    x: torch.Tensor
+    codes: torch.Tensor
+    scales: torch.Tensor
+    pre: torch.Tensor
+    post: torch.Tensor
+    comb: torch.Tensor
+
+    def finish(self, residual: torch.Tensor) -> torch.Tensor:
+        return residual
+
+
 _MHC_ATTN_MAX_ROWS = 16
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
@@ -2418,6 +2437,8 @@ def _v41_hc_post_pre(
     """
     if pending is None:
         return residual, None, None, None
+    if isinstance(pending, V41HCJoined):
+        return residual, pending.x, (pending.pre, pending.post, pending.comb), None
     if pending.reduce_group is not None:
         residual, x = all_reduce_mhc_norm(
             pending.x,
@@ -2654,6 +2675,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 rows,
                 pending_post,
                 capture_input,
+                # The next layer consumes its boundary fused (no Engram write
+                # or stage end before it): the launch ends with it.
+                allow_ffn_reduce_fusion,
             )
         decode_hc = ctx.forward_mode.is_decode()
         can_overlap = (
@@ -2765,11 +2789,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         positions,
         ctx,
         rows: V41RowPlan,
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         capture_input: bool,
+        join_next: bool,
     ):
         """The attention sublayer, then the FFN half as one monokernel launch
-        from the attention's unreduced output."""
+        from the attention's unreduced output. With ``join_next`` and a
+        launch packed with the next layer's boundary, the launch also
+        computes that boundary (``V41HCJoined``)."""
         residual, partial, (attn_pre, post, comb), _, captured = (
             self._attention_sublayer(
                 hidden_states,
@@ -2783,9 +2810,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 partial_output=True,
             )
         )
-        residual, ffn_pre, ffn_post, ffn_comb, out = self.monokernel.run(
-            self.layer_id, residual, partial, post, comb, attn_pre
+        join = join_next and self.monokernel.joins(self.layer_id)
+        residual, ffn_pre, ffn_post, ffn_comb, out, *joined = self.monokernel.run(
+            self.layer_id, residual, partial, post, comb, attn_pre, join
         )
+        if join:
+            residual2, pre2, post2, comb2, x2, codes, scales = joined
+            joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2)
+            return residual2, ffn_pre, joined, captured
         return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
 
     def _attention_sublayer(
@@ -2859,6 +2891,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                         self.hc_sinkhorn_iters,
                     )
             codes, scales = attn_quantized or (None, None)
+            if isinstance(pending_post, V41HCJoined) and isinstance(
+                attn_method, _ReferenceFp8LinearMethod
+            ):
+                # As _v41_hc_input_fp8 below: the launch quantized the input.
+                codes, scales = pending_post.codes, pending_post.scales
             if x is None:
                 if isinstance(
                     self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod

@@ -27,6 +27,12 @@ launch contract and the rules for writing a stage.
   sublayer's post, the FFN sublayer's mixes and the MoE output, all-reduced.
   The next layer's regular seam consumes them as its residual, input pre-mix
   and pending post.
+- A launch with the next layer's boundary (`ffn_plan(..., tail=True)`, when
+  no Engram write or stage end comes between the layers) writes that
+  boundary instead of the MoE output: the streams after the FFN sublayer's
+  post, the next layer's attention mixes, its attention input (normed, BF16)
+  and that input's group-32 E4M3 codes and UE8M0 scales. The next layer
+  starts at its attention projections.
 - The launch keeps no per-request state, so a verify block is rows like
   any other: every plan has `chain` 1, and a graph's padding rows are
   harmless.
@@ -66,6 +72,15 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order:
 | `red` | `experts.py` | 80 | The ranks' MoE partials folded in rank order: the launch's output. |
 | `mix` | `seam.py` | 1 a row | The FFN sublayer's mixes (sigmoid, softmax, 20 Sinkhorn steps). Last: only an output. |
 
+A launch with the next layer's boundary runs `mix` after `topk` (it also
+publishes the mixes) and replaces `red` with:
+
+| Stage | Module | Tasks | Work |
+|---|---|---|---|
+| `join` | `seam.py` | 160 | `seam` on the MoE partials: the fold, the FFN sublayer's post on its seam task's `res'`, the next attention input's collapse and its partial sums with the next layer's mixes. |
+| `xa` | `moe_input.py` | 40 | Its own norm scale from the join's partials; the next attention input as BF16 and group-32 E4M3. |
+| `amix` | `seam.py` | 1 a row | `mix` on the join's partials: the next layer's attention mixes. |
+
 ## Placement
 
 The plan order and the bases follow the stage timeline (`layer.BASES`):
@@ -79,7 +94,9 @@ The plan order and the bases follow the stage timeline (`layer.BASES`):
   rows in LDS with one round trip past the caches (each byte loaded once),
   and streams its weights a fixed depth ahead of its MFMA chains
   (`UP_DEPTH`, `DOWN_DEPTH`).
-- The mixes (an output only) run last.
+- The mixes (an output only) run last; with the next layer's boundary they
+  run while the CTAs wait on the routes, and a `join` task runs on its
+  `seam` task's CTA, which wrote the `res'` it reads.
 
 ## Numerics
 
