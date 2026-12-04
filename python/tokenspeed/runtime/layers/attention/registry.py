@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -298,9 +299,7 @@ _HYBRID_GDN_ARCHITECTURES = {
     "Qwen3_5ForConditionalGenerationNextN",
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForCausalLMNextN",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForCausalLMNextN",
+    *QWEN4_ARCHITECTURES,
 }
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
@@ -408,7 +407,7 @@ def _resolve_attn_side(
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
-            is_dspark=False,
+            is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -434,6 +433,11 @@ def _resolve_attn_side(
         is_dspark=is_dspark,
         model_profile=None,
     )
+
+
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
 
 
 def _check_pd_support(

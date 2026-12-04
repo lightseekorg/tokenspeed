@@ -1227,24 +1227,33 @@ def test_ascend_disk_refresh_draft_guard_applies_only_to_discard(
         torch.testing.assert_close(parameter, previous)
 
 
-def test_non_npu_dwdp_still_rejects_online_weight_updates(tmp_path):
-    path = _write_checkpoint(tmp_path / "step-1", scale=7.0)
+def test_non_peer_model_is_not_gated_by_weight_sharing_size(tmp_path, monkeypatch):
+    # `_TinyModel` has no peer controller, so `moe_weight_sharing_size` alone
+    # must not block the runner. A real peer owner is covered by
+    # test_peer_owner_without_owned_updates_is_refused_at_admission; startup
+    # rejects this non-owner configuration, so this only pins the runner path.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args, **_kwargs: None)
+    path = tmp_path / "step-1"
+    expected = _write_checkpoint(path, scale=7.0)
     model = _TinyModel()
     runner = _runner(model, path)
     runner.device = "cuda"
+    runner.model_update = None
     runner.mapping.moe_weight_sharing_size = 8
 
     ok_disk, msg_disk = runner.update_weights_from_disk(
         UpdateWeightFromDiskReqInput(model_path=str(path))
     )
-    assert not ok_disk
-    assert "immutable" in msg_disk
+    assert ok_disk, msg_disk
+    torch.testing.assert_close(model.w, expected["w"])
+    torch.testing.assert_close(model.b, expected["b"])
 
     ok_mc, msg_mc = runner.update_weights_from_mooncake(
         "v1", models=[model], require_complete=False
     )
     assert not ok_mc
-    assert "immutable" in msg_mc
+    assert "immutable" not in msg_mc
+    assert "--model-update-config" in msg_mc
 
 
 if __name__ == "__main__":

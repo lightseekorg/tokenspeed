@@ -20,7 +20,7 @@
 
 """CuTe DSL MLA value projection for NVIDIA Blackwell.
 
-Registers the vendored Kimi-K3.1 decode value projection (``MlaValue``) for
+Registers the headwise BF16 value projection for
 ``mla_project_value``: one launch projects the absorbed latent through ``w_vc``
 and, when gated, multiplies by the sigmoid gate, instead of a batched GEMM and
 ``sigmoid_mul``. It takes the latent-contiguous ``w_vc`` the absorbed decode
@@ -111,7 +111,8 @@ def cute_dsl_mla_project_value(
     """Project each head's values and apply the optional sigmoid gate.
 
     Computes ``out = bf16(attention @ weight)`` per head, times
-    ``sigmoid(gate)`` when a gate is given.
+    ``sigmoid(gate)`` when a gate is given. Dispatches between warp MMA and
+    persistent GEMM using the row count, local head count and device SM count.
 
     Args:
         attention: ``[batch, heads, 512]`` BF16 absorbed values with unit inner

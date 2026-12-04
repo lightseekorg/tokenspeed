@@ -894,6 +894,8 @@ class BeamMoE(DeepseekV3MoE):
         # select the CUDA routing shortcut before the custom callback.
         self.topk.topk_config.correction_bias = None
         self.topk.topk_config.routed_scaling_factor = None
+        # The fused router would skip the callback installed above.
+        self.router_topk_fused = False
 
     def _init_moe(
         self, config: Any, mapping: Any, layer_id: int, prefix: str, quant_config: Any
@@ -1248,7 +1250,7 @@ class BeamCommManager(CommManager):
         # the generic helper would add it before those coefficients apply.
         return norm.forward_unfused(hidden_states, residual)
 
-    def use_all_reduce_norm_fusion(self) -> bool:
+    def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
         # The output norm must run after the TP reduction and before the scaled
         # add; the standard fused reduce/add/norm changes that order.
         return False

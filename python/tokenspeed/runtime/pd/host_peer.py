@@ -142,6 +142,8 @@ class DecodeSettings:
             and a failed receive still unfenced after another such wait revokes the
             transfer engine.
         heartbeat_interval_s: How often the Prefill nodes' health is checked.
+        retirement_timeout_s: Optional cancellation drain deadline; expiry fails
+            the engine without releasing unfenced KV pages.
         heartbeat_max_failures: Failed checks after which a node is lost.
     """
 
@@ -150,6 +152,7 @@ class DecodeSettings:
     tp_size: int
     tp_rank: int
     waiting_timeout_s: float
+    retirement_timeout_s: float | None
     heartbeat_interval_s: float
     heartbeat_max_failures: int
 
@@ -336,6 +339,7 @@ def build_host_peer(
                 waiting_timeout_s=float(
                     envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()
                 ),
+                retirement_timeout_s=server_args.disaggregation_retirement_timeout,
                 heartbeat_interval_s=max(
                     envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
                 ),
@@ -386,6 +390,7 @@ def _prefill_settings(
         "cache_layout": wire_layout.decode("ascii"),
         # What a Decode rank must do before it allocates a request's
         # destination, and how this rank's peer admits requests.
+        "epd_admission": server_args.epd_admission_max_waiting is not None,
         "decode_allocation_policy": server_args.disaggregation_decode_allocation_policy,
     }
     # Stage-major, so Decode counts pp*tp distinct completions with PP.

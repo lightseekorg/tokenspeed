@@ -44,6 +44,8 @@ DIST_INIT_DEFAULT_PORT = 23456
 
 _BRACKET_RE = re.compile(r"\[([^\]]*)\]")
 _EPHEMERAL_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+# How long the allocator probe's child interpreter may take to import torch.
+_ALLOCATOR_PROBE_TIMEOUT_S = 60
 
 
 def _supports_allocator_setting(setting: str) -> bool:
@@ -64,7 +66,7 @@ def _supports_allocator_setting(setting: str) -> bool:
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=_ALLOCATOR_PROBE_TIMEOUT_S,
     )
     if result.returncode == 0:
         return True
@@ -86,15 +88,39 @@ _HOST_REGISTRATION_OPTIONS = (
     "pinned_use_hip_host_register",
     "pinned_num_register_threads",
 )
-# hipHostMalloc page-locks a large buffer serially. malloc plus parallel
-# hipHostRegister was about 3x faster on bare metal with the GPUs in IOMMU
-# passthrough, and orders of magnitude faster on cloud VMs behind a virtualizing
-# IOMMU, where serial allocation of a large Host L2 held startup for tens of
-# minutes.
+# hipHostMalloc page-locks a large buffer serially; malloc plus parallel
+# hipHostRegister is faster, most of all on cloud VMs behind a virtualizing
+# IOMMU, where serial allocation of a large Host L2 can hold startup for a long
+# time.
 ROCM_HOST_REGISTRATION_DEFAULT = (
     "pinned_use_hip_host_register:True",
     "pinned_num_register_threads:64",
 )
+# Kernel NUMA balancing migrates private anonymous pages between NUMA nodes.
+# Registered pinned buffers (malloc plus hipHostRegister) are such pages, and
+# each migration makes the GPU driver suspend all of the process's queues while
+# it revalidates the registered range, stalling the forward pass. hipHostMalloc
+# memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
+# balancing is on.
+NUMA_BALANCING_SYSCTL = "/proc/sys/kernel/numa_balancing"
+
+
+def numa_balancing_enabled(sysctl_path: str) -> bool:
+    """Return whether kernel NUMA balancing is on.
+
+    Args:
+        sysctl_path: The ``kernel.numa_balancing`` sysctl file. Any nonzero
+            mode (1 balances, 2 tiers memory) migrates pages. A kernel built
+            without NUMA balancing has no such file.
+
+    Returns:
+        True when the sysctl holds a nonzero mode.
+    """
+    try:
+        with open(sysctl_path) as sysctl:
+            return sysctl.read().strip() != "0"
+    except FileNotFoundError:
+        return False
 
 
 def set_pinned_allocator_default() -> None:
@@ -106,7 +132,8 @@ def set_pinned_allocator_default() -> None:
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
     On ROCm, buffers are also page-locked by parallel registration
     (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
-    set. Each setting applies only where the native allocator parses it.
+    set or kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
+    setting applies only where the native allocator parses it.
     """
     import torch
 
@@ -137,6 +164,7 @@ def set_pinned_allocator_default() -> None:
     if (
         torch.version.hip
         and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
         and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
     ):
         config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))

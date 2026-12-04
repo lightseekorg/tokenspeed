@@ -27,10 +27,13 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from utils import assert_no_cute_compile
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -110,6 +113,39 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
         torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
     for name, original in before.items():
         torch.testing.assert_close(args[name], original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
+    previous = pdl_enabled()
+    request.addfinalizer(lambda: pdl_enabled(previous))
+    pdl_enabled(enable_pdl)
+    args = _inputs(16, 5120, 20)
+    packed = prepare_mhc_decode_weight(args.pop("weight"), 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    with assert_no_cute_compile():
+        args["pre"] = args["pre"].t().contiguous().t()
+        assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+        for rows in (0, 1, 15, 126, 224, 230, 336, 337):
+            args = _inputs(rows, 5120, 20)
+            weight = args.pop("weight")
+            if rows in (0, 337):
+                assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+                continue
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs = try_mhc_decode_boundary(**args, packed_weight=packed)
+            assert outputs is not None
+            for _ in range(2):
+                args["residual"].normal_()
+                weight.neg_()
+                assert prepare_mhc_decode_weight(weight, 20, out=packed) is packed
+                graph.replay()
+                expected = _reference(dict(args, weight=weight))
+                for got, ref in zip(outputs, expected, strict=True):
+                    torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
 
 
 @pytest.mark.parametrize(

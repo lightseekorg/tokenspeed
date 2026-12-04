@@ -71,9 +71,12 @@ void Scheduler::handleEvent(const pd::FailedEvent& event) {
 }
 
 void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
-    Request* request = findRequest(event.request_id);
+    retireStoppedTransfer(findRequest(event.request_id), fsm::PdTransferring::Owner::Pd);
+}
+
+void Scheduler::retireStoppedTransfer(Request* request, fsm::PdTransferring::Owner owner) {
     fsm::PdTransferring* transferring = request == nullptr ? nullptr : request->GetIf<fsm::PdTransferring>();
-    if (transferring == nullptr) {
+    if (transferring == nullptr || transferring->owner != owner) {
         return;
     }
     // Transport retirement does not fence this engine's queued forwards.
@@ -217,8 +220,11 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     }
     coordinator_.Host().QueueCachedBlocksForStore(store_hashes);
     if (shared_l2_proxy_) {
-        // A shared L2 pool takes them with the next plan's writes; queued,
-        // they pin nothing.
+        // The request's pages are released right after this: the pool writes
+        // start here to pin them, and the next plan carries them.
+        for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
+            finish_shared_l2_writes_.push_back(std::move(write));
+        }
         return std::nullopt;
     }
     // The request's pages are released right after this (ReleaseEvent); the

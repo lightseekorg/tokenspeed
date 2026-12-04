@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.attention.prologue.checks import (
 from tokenspeed_kernel.ops.attention.prologue.types import (
     ConvBatch,
     ConvStream,
+    FP4BlockScales,
     FP8TensorScales,
     GQAPrologueOutput,
     HeadKVCache,
@@ -68,6 +69,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
+    packed_mxfp8_row_bytes,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -172,7 +174,8 @@ def gqa_prologue(
             f"not {query_dtype}"
         )
     num_tokens = q.shape[0]
-    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    num_kv_heads = cache.k_cache.shape[-2]
+    head_dim = cache.head_dim
     num_q_heads = q.shape[1:].numel() // head_dim
 
     traits = {
@@ -464,6 +467,7 @@ def latent_store(
 __all__ = [
     "ConvBatch",
     "ConvStream",
+    "FP4BlockScales",
     "FP8TensorScales",
     "GQAPrologueOutput",
     "HeadKVCache",
@@ -476,6 +480,7 @@ __all__ = [
     "MRope",
     "MXFP8Scales",
     "PackedMXFP8Rows",
+    "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
     "RelativeHeadNorm",
     "RopeStyle",

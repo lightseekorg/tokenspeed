@@ -97,6 +97,9 @@ def _op(states, rids, slots, lengths, prefixes, replays, overrides):
     return SimpleNamespace(
         request_ids=rids,
         request_pool_indices=slots,
+        # A fused node's execution slot is the request row.
+        execution_slots=slots,
+        execution_slot_fresh=[i < len(prefixes) for i in range(len(rids))],
         input_lengths=lengths,
         prefill_lengths=[
             len(states[r].prompt_input_ids) + len(states[r].output_ids) for r in rids
@@ -1012,6 +1015,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         disable_autotune=False,
         model_is_mrope=False,
         device=ib.device,
+        disable_prefill_graph=False,
+        prefill_graph_max_tokens=7,
+        prefill_graph_capture_sizes=None,
     )
     executor.input_buffers = ib
     executor.runtime_states = runtime

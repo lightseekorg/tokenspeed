@@ -196,9 +196,6 @@ class MoELayer(torch.nn.Module):
             ep_rank, ep_size = 0, 1
         self.ep_rank, self.ep_size = ep_rank, ep_size
 
-        if tp_size > 1 and ep_size > 1:
-            raise ValueError("Mixed TP and EP is not supported yet.")
-
         if num_experts % self.ep_size:
             raise ValueError(
                 f"num_experts ({num_experts}) must be divisible by ep_size "
@@ -609,6 +606,17 @@ class MoELayer(torch.nn.Module):
             self.plan["supports_deferred_finalize"] = False
             self.plan["precision_policy"] = precision_policy
             self.plan["output_scale"] = output_scale
+        if (
+            self.tp_size > 1
+            and self.ep_size > 1
+            and not self.plan["supports_mixed_tp_ep"]
+        ):
+            raise ValueError(
+                f"MoE kernel {self.plan['apply_kernel_name']!r} does not declare "
+                f"supports_mixed_tp_ep, so it cannot run MoE TP {self.tp_size} with "
+                f"EP {self.ep_size}; choose a --moe-backend whose kernel declares it, "
+                "or set --moe-tp-size 1 or --ep-size 1"
+            )
 
         self._storage_spec = self._spec
         if peer_weights is not None:
@@ -790,6 +798,16 @@ class MoELayer(torch.nn.Module):
         return self.plan["supports_deferred_out"]
 
     @property
+    def supports_out(self) -> bool:
+        """Whether ``forward`` takes a destination for the finalized rows."""
+        return self.plan["supports_out"]
+
+    @property
+    def supports_defer_topk_reduce(self) -> bool:
+        """Whether ``forward`` can leave the top-k slot rows to the caller."""
+        return self.plan["supports_defer_topk_reduce"]
+
+    @property
     def supports_deferred_cuda_finalize(self) -> bool:
         """Whether callers can defer to ``moe_finalize_fuse_shared``.
 
@@ -829,6 +847,19 @@ class MoELayer(torch.nn.Module):
             return kernel_moe_apply(
                 self.plan, hidden_states, self, router_logits, **kwargs
             )
+
+    def prepare_routing(self, num_tokens: int) -> object | None:
+        """Routing buffers a fused router can fill for this call's kernel.
+
+        Passed to the router (``moe_topk(prepared_routing=...)``) and then to
+        this layer's forward as ``routing_prepared``, so the kernel skips its
+        own routing launch. None when the kernel has no such buffers or the
+        batch is too large for them.
+        """
+        hook = self.plan.get("prepare_routing")
+        if hook is None:
+            return None
+        return hook(self.plan, self, num_tokens, self.top_k)
 
     def fuse_shared_expert(
         self,
@@ -873,6 +904,8 @@ class MoELayer(torch.nn.Module):
         routing_prepared: object | None = None,
         deferred_out: torch.Tensor | None = None,
         valid_token_mask: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        defer_topk_reduce: bool = False,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -896,20 +929,29 @@ class MoELayer(torch.nn.Module):
                 activation format (for NVFP4: packed E2M1 rows and linear E4M3
                 block scales); the kernel then skips its own quantize.
                 Only kernels advertising the format accept it.
-            routing_prepared: Routing metadata already populated from the
-                precomputed top-k, so the kernel skips its routing launch.
-                Only kernels advertising prepared routing accept it.
+            routing_prepared: Routing metadata for the selected apply kernel,
+                such as MegaMoE's EPLB tables and live-row mask.
             deferred_out: Optional caller-owned route destination for
                 ``do_finalize=False``; requires ``supports_deferred_out``.
             valid_token_mask: Optional live-row mask for a kernel that declares
                 ``valid_token_mask`` support. It is never silently discarded.
+            out: Optional caller-owned destination for the finalized rows;
+                requires ``supports_out``. The kernel returns its own tensor
+                when the destination's shape or layout does not fit.
+            defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
+                slot rows for the caller to reduce; requires
+                ``supports_defer_topk_reduce``.
 
         Returns:
-            Finalized ``[tokens, hidden]`` hidden states, or with
-            ``do_finalize=False`` ``(route_outputs, route_weights,
+            Finalized ``[tokens, hidden]`` hidden states, the
+            ``[tokens * top_k, hidden]`` slot rows with ``defer_topk_reduce``,
+            or with ``do_finalize=False`` ``(route_outputs, route_weights,
             expanded_idx)`` for the caller's finalize. Precomputed routes
             always come with their weights. ``expanded_idx`` is None when the
-            routes are in token order and every row is defined.
+            routes are in token order and every row is defined. A shared
+            expert run in the routed launch (``fuse_shared_expert``) adds one
+            row per token after the ``tokens * top_k`` routed rows, which the
+            finalize adds to the rounded routed sum.
         """
         if not do_finalize and not self.supports_deferred_finalize:
             raise AssertionError("MoELayer does not support do_finalize=False")
@@ -954,6 +996,8 @@ class MoELayer(torch.nn.Module):
                 routing_prepared=routing_prepared,
                 deferred_out=deferred_out,
                 valid_token_mask=valid_token_mask,
+                out=out,
+                defer_topk_reduce=defer_topk_reduce,
             )
             output_scale = topk_output.output_scale
             if isinstance(output_scale, torch.Tensor):
@@ -980,6 +1024,8 @@ class MoELayer(torch.nn.Module):
             routing_prepared=routing_prepared,
             deferred_out=deferred_out,
             valid_token_mask=valid_token_mask,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
         )
         if not do_finalize and output[1] is None:
             # Some precomputed-route kernels (Triton MXFP4) return no route

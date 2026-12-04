@@ -24,7 +24,7 @@
 use super::*;
 use crate::{
     bootstrap::{BootstrapServer, Registry},
-    control::{EmbeddingItem, EmbeddingReceiver},
+    control::{EmbeddingItem, EmbeddingReceiver, LandedItem},
     epd::receiver::{PoolRegion, Receiver, ReceiverConfig},
     tests_support::NativeLibrary,
 };
@@ -140,20 +140,36 @@ fn publish(receiver: &mut Receiver, sender: &Sender, room: u64) -> TransferInfo 
         .clone()
 }
 
+/// Poll until the codes read `want`, returning every item handed since the
+/// call began.
+fn poll_until(receiver: &mut Receiver, want: &[i64]) -> Vec<LandedItem> {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut landed = Vec::new();
+    loop {
+        let received = receiver.poll();
+        landed.extend(received.landed.into_iter().flat_map(|batch| batch.items));
+        if received.codes == want {
+            return landed;
+        }
+        assert!(Instant::now() < until, "EPD operation did not progress");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn land(receiver: &mut Receiver) {
-    wait(|| receiver.poll() == vec![2]);
-    let landed = receiver.settle(&[2]);
+    let landed = poll_until(receiver, &[2]);
+    receiver.settle(&[2]);
     assert_eq!(landed.len(), 1);
-    assert_eq!(landed[0].items[0].slot, Some(0));
+    assert_eq!(landed[0].slot, Some(0));
 }
 
 fn fail_receive(receiver: &mut Receiver) {
-    wait(|| receiver.poll() == vec![0]);
-    assert!(receiver.settle(&[0]).is_empty());
+    poll_until(receiver, &[0]);
+    receiver.settle(&[0]);
 }
 
 #[test]
-fn queued_write_cannot_overwrite_a_slot_after_the_old_quarantine() {
+fn a_queued_write_cannot_overwrite_a_slot_before_its_retirement() {
     let library = NativeLibrary::new();
     let source = [vec![0x41; BYTES], vec![0x42; BYTES]].concat();
     let (server, mut sender) = sender(&library, &source);
@@ -174,13 +190,15 @@ fn queued_write_cannot_overwrite_a_slot_after_the_old_quarantine() {
     sender.send(chunk(&source, 2));
     fail_receive(&mut prefill);
     wait(|| sender.shared.state().rooms[&2].cancelled);
-    // The worker is still held on room 1; A is queued behind it.
+    // The worker is still held on room 1; A is queued behind it. Elapsed
+    // time never releases a slot, however long the wait: only the writer's
+    // retirement does.
     thread::sleep(Duration::from_secs(11));
     assert!(prefill.awaiting_release());
     prefill.stage("B", &[item(&server, 3)]);
     assert!(sender.begin(3));
     sender.send(chunk(&source[BYTES..], 3));
-    assert_eq!(prefill.poll(), vec![1]);
+    assert_eq!(prefill.poll().codes, vec![1]);
     assert!(pool.iter().all(|&byte| byte == 0x5a));
     assert!(!sender.shared.state().rooms[&3].complete());
 
@@ -296,6 +314,72 @@ fn a_native_write_error_does_not_acknowledge_retirement() {
     assert!(pool.iter().all(|&byte| byte == 0x5a));
 }
 
+#[test]
+fn sender_unsafe_retirement_timeout_reclaims_both_sides_after_write_error() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    sender.shared.state().unsafe_retirement_timeout = Some(Duration::from_millis(150));
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    prefill.stage("uncertain-sender-timeout", &[item(&server, 110)]);
+    assert!(sender.begin(110));
+    publish(&mut prefill, &sender, 110);
+    sender.send(EmbeddingChunk {
+        source: 0,
+        ..chunk(&source, 110)
+    });
+    fail_receive(&mut prefill);
+    wait(|| {
+        prefill.release(&[]);
+        !prefill.awaiting_release()
+    });
+    assert_eq!(sender.concluded(), vec![110]);
+    // Both E's send slot and P's single receive slot are reusable for a fresh request.
+    prefill.stage("fresh-after-sender-timeout", &[item(&server, 111)]);
+    assert!(sender.begin(111));
+    publish(&mut prefill, &sender, 111);
+    sender.send(chunk(&source, 111));
+    land(&mut prefill);
+    assert_eq!(pool, source);
+    prefill.release(&[0]);
+    assert!(!prefill.awaiting_release());
+}
+
+#[test]
+fn receiver_unsafe_retirement_timeout_reclaims_stalled_slot_without_sender_ack() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    let pool = vec![0x5a; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    prefill.set_unsafe_retirement_timeout(Some(Duration::from_millis(150)));
+    prefill.stage("uncertain-receiver-timeout", &[item(&server, 112)]);
+    assert!(sender.begin(112));
+    publish(&mut prefill, &sender, 112);
+    sender.send(EmbeddingChunk {
+        source: 0,
+        ..chunk(&source, 112)
+    });
+    fail_receive(&mut prefill);
+    wait(|| {
+        prefill.release(&[]);
+        !prefill.awaiting_release()
+    });
+    // Sender never opted in, so E still keeps room 112 unconcluded while P reclaimed its slot
+    // and keeps a slotless Retiring lease so Cancel retries continue until E acknowledges.
+    assert!(sender.concluded().is_empty());
+    assert!(prefill.has_slotless_retiring(112));
+    prefill.stage("fresh-after-receiver-timeout", &[item(&server, 113)]);
+    assert!(sender.begin(113));
+    publish(&mut prefill, &sender, 113);
+    sender.send(chunk(&source, 113));
+    land(&mut prefill);
+    assert_eq!(pool, source);
+    prefill.release(&[0]);
+    assert!(!prefill.awaiting_release());
+}
+
 enum FanoutFailure {
     NativeError,
     JobUnwind,
@@ -373,7 +457,7 @@ fn partial_fanout_failure(shard: bool, cancel_during_write: bool, failure: Fanou
     };
     if cancel_during_write {
         for receiver in &mut receivers {
-            assert!(receiver.settle(&[0]).is_empty());
+            receiver.settle(&[0]);
         }
         wait(|| sender.shared.state().rooms[&40].cancellation_replies.len() == 2);
     }
@@ -423,10 +507,10 @@ fn partial_fanout_failure(shard: bool, cancel_during_write: bool, failure: Fanou
         }
         receivers[1].release(&[]);
         assert!(receivers[1].awaiting_release());
-        assert_eq!(receivers[0].poll(), vec![1]);
+        assert_eq!(receivers[0].poll().codes, vec![1]);
         assert!(sender.concluded().is_empty());
     }
-    assert!(receivers[0].settle(&[0]).is_empty());
+    receivers[0].settle(&[0]);
     wait(|| {
         receivers[0].release(&[]);
         !receivers[0].awaiting_release()
@@ -459,8 +543,8 @@ fn duplicate_rooms_do_not_replace_the_original_receive_or_admission() {
     prefill.stage("first-pd-request", std::slice::from_ref(&original));
     prefill.stage("second-pd-request", std::slice::from_ref(&original));
     prefill.stage("two-items", &[item(&server, 12), item(&server, 12)]);
-    assert_eq!(prefill.poll(), vec![1, 0, 0]);
-    assert!(prefill.settle(&[1, 0, 0]).is_empty());
+    assert_eq!(prefill.poll().codes, vec![1, 0, 0]);
+    prefill.settle(&[1, 0, 0]);
     assert!(sender.begin(11));
     assert!(!sender.begin(11));
     publish(&mut prefill, &sender, 11);
@@ -515,11 +599,34 @@ fn delayed_destinations_and_cancellations_cannot_revive_a_retired_lease() {
         Reply::new(&new, 99, Some(TransferPoll::Success)).to_frames(),
     );
     thread::sleep(Duration::from_millis(100));
-    assert_eq!(prefill.poll(), vec![1]);
+    assert_eq!(prefill.poll().codes, vec![1]);
     sender.send(chunk(&source, 13));
     land(&mut prefill);
     assert_eq!(pool, source);
     prefill.release(&[0]);
+}
+
+/// A cancellation for a lease whose write already retired acknowledges only
+/// that lease: every session was told success, so a delayed cancel must not
+/// fail a sibling's valid rows.
+#[test]
+fn a_cancel_after_a_successful_write_does_not_fail_the_other_receivers() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    let pool = vec![0; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    prefill.stage("a", &[item(&server, 16)]);
+    assert!(sender.begin(16));
+    let info = publish(&mut prefill, &sender, 16);
+    sender.send(chunk(&source, 16));
+    land(&mut prefill);
+    wait(|| sender.shared.state().rooms[&16].concluded);
+    sender.shared.handle(&info.cancel_frames(), &sender.queues);
+    assert!(
+        !sender.shared.state().rooms[&16].cancelled,
+        "a delayed cancellation failed an already-written room"
+    );
 }
 
 #[test]
@@ -647,8 +754,8 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
         receiver.stage("original", &[make_item(20)]);
         receiver.stage("duplicate", &[make_item(20)]);
         receiver.stage("duplicate-items", &[make_item(21), make_item(21)]);
-        assert_eq!(receiver.poll(), vec![1, 0, 0]);
-        assert!(receiver.settle(&[1, 0, 0]).is_empty());
+        assert_eq!(receiver.poll().codes, vec![1, 0, 0]);
+        receiver.settle(&[1, 0, 0]);
     }
     wait(|| {
         for receiver in &mut receivers {
@@ -670,19 +777,19 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
     // A successful writer may finish before another E rank's blocked write.
     wait(|| {
         receivers.iter_mut().enumerate().all(|(rank, receiver)| {
-            let code = receiver.poll()[0];
+            let code = receiver.poll().codes[0];
             rank < fanout || code == 2
         })
     });
     wait(|| {
         receivers
             .iter_mut()
-            .map(|receiver| receiver.poll()[0])
+            .map(|receiver| receiver.poll().codes[0])
             .min()
             == Some(0)
     });
     for receiver in &mut receivers {
-        assert!(receiver.settle(&[0]).is_empty());
+        receiver.settle(&[0]);
     }
     // Even an otherwise matching retirement from another E rank is no fence.
     for info in &blocked_infos {
@@ -700,8 +807,15 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
     // Missing ACKs outlive a cancel retry; no staged request drives this wait.
     thread::sleep(Duration::from_millis(1200));
     for (rank, receiver) in receivers.iter_mut().enumerate() {
-        receiver.release(&[]);
+        // The data plane copied out what this rank handed over.
+        receiver.release_awaiting();
         assert_eq!(receiver.awaiting_release(), rank < fanout);
+        // A rank whose write retired before the replica failed released its
+        // slot; a blocked rank's lease still holds it.
+        assert_eq!(
+            receiver.pool_counts(),
+            if rank < fanout { (0, 1) } else { (1, 0) }
+        );
         receiver.stage("fresh", &[make_item(22)]);
     }
     for (rank, sender) in senders.iter_mut().enumerate() {
@@ -709,29 +823,31 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
         sender.send(make_chunk(&sources[rank][BYTES..], 22));
     }
     for receiver in &mut receivers[..fanout] {
-        assert_eq!(receiver.poll(), vec![1]);
+        assert_eq!(receiver.poll().codes, vec![1]);
     }
     assert!(senders[0].concluded().is_empty());
     libraries[0].release_writes();
+    let mut landed: Vec<Vec<LandedItem>> = receivers.iter().map(|_| Vec::new()).collect();
     wait(|| {
-        receivers
-            .iter_mut()
-            .map(|receiver| receiver.poll()[0])
-            .min()
-            == Some(2)
+        // Poll every rank each round: a rank that has not landed yet must
+        // still ask, or the sender never completes the room's fanout.
+        let mut done = true;
+        for (receiver, sink) in receivers.iter_mut().zip(landed.iter_mut()) {
+            let received = receiver.poll();
+            sink.extend(received.landed.into_iter().flat_map(|batch| batch.items));
+            done &= received.codes[0] == 2;
+        }
+        done
     });
     for (rank, receiver) in receivers.iter_mut().enumerate() {
-        let landed = receiver.settle(&[2]);
-        let part = &landed[0].items[0];
+        receiver.settle(&[2]);
+        let part = &landed[rank][0];
         let (start, count) = if shard {
             crate::epd::shard_rows(rows, rank as i64, prefill_tp as i64)
         } else {
             (0, rows)
         };
-        assert_eq!(
-            (part.row_start, part.row_count, part.sharded),
-            (start, count, shard)
-        );
+        assert_eq!((part.row_start, part.row_count), (start, count));
         assert_eq!(part.slot, (count > 0).then_some(0));
         assert!(pools[rank][..count as usize]
             .iter()
@@ -739,7 +855,7 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
         assert!(pools[rank][count as usize..]
             .iter()
             .all(|&byte| byte == 0x5a));
-        receiver.release(&part.slot.into_iter().collect::<Vec<_>>());
+        receiver.release_awaiting();
         assert!(!receiver.awaiting_release());
     }
     for sender in &mut senders {
@@ -798,18 +914,18 @@ fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
         published.is_some()
     });
     let info = published.unwrap();
-    assert!(prefill.settle(&[0]).is_empty());
+    prefill.settle(&[0]);
     // The request has left the staged list; background retries must continue.
     for _ in 0..3 {
         let frames = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(TransferInfo::is_cancel(&frames));
         assert_eq!(TransferInfo::from_frames(&frames[1..]).unwrap(), info);
         prefill.release(&[]);
-        assert_eq!(prefill.poll(), Vec::<i64>::new());
+        assert_eq!(prefill.poll().codes, Vec::<i64>::new());
         assert!(prefill.awaiting_release());
     }
     prefill.stage("fresh", &[item(&server, 31)]);
-    assert_eq!(prefill.poll(), vec![1]);
+    assert_eq!(prefill.poll().codes, vec![1]);
     let acknowledge = |info: &TransferInfo| {
         remote
             .send(
@@ -835,7 +951,7 @@ fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
     assert_eq!(fresh.embedding_ptr, info.embedding_ptr);
     assert!(fresh.generation > info.generation);
     assert!(pool.iter().all(|&byte| byte == 0x5a));
-    assert!(prefill.settle(&[0]).is_empty());
+    prefill.settle(&[0]);
     acknowledge(&fresh);
     wait(|| {
         prefill.release(&[]);
@@ -906,19 +1022,24 @@ fn empty_shard_without_ack_must_not_hold_memory_drain() {
         nbytes: 1,
         ..chunk(&source, 60)
     });
-    wait(|| rank0.poll() == vec![2]);
+    wait(|| rank0.poll().codes == vec![2]);
     assert_eq!(pool0[0], source[0]);
     // Replica cancellation/failure settles both ranks even though rank 0's
     // native copy finished. Neither rank has a local embedding copy pending.
-    assert!(rank0.settle(&[0]).is_empty());
-    assert!(rank1.settle(&[0]).is_empty());
+    rank0.settle(&[0]);
+    rank1.settle(&[0]);
+    // Rank 0's copy was handed over and copied out before the failure.
+    rank0.release_awaiting();
     assert!(!rank0.awaiting_release());
+    assert_eq!(rank0.pool_counts(), (1, 0));
+    // Rank 1's empty shard never leased a slot.
+    assert_eq!(rank1.pool_counts(), (1, 0));
     for _ in 0..2 {
         let frames = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(TransferInfo::is_cancel(&frames));
         assert_eq!(TransferInfo::from_frames(&frames[1..]).unwrap(), empty);
         rank1.release(&[]);
-        assert!(rank1.poll().is_empty());
+        assert!(rank1.poll().codes.is_empty());
     }
     assert!(pool1.iter().all(|&byte| byte == 0x5a));
     assert!(
@@ -960,9 +1081,9 @@ fn replayed_empty_shards_cannot_fail_the_next_room_generation() {
     let old = publish(&mut prefill, &encoder, 61);
     assert_eq!(old.rows, 0);
     encoder.send(payload());
-    wait(|| prefill.poll() == vec![2]);
-    let landed = prefill.settle(&[2]);
-    assert_eq!(landed[0].items[0].slot, None);
+    let landed = poll_until(&mut prefill, &[2]);
+    prefill.settle(&[2]);
+    assert_eq!(landed[0].slot, None);
     wait(|| encoder.shared.state().rooms[&61].concluded);
     assert_eq!(encoder.concluded(), vec![61]);
     assert!(!prefill.awaiting_release());
@@ -972,15 +1093,19 @@ fn replayed_empty_shards_cannot_fail_the_next_room_generation() {
     assert!(encoder.begin(61));
     encoder.send(payload());
     let mut observed = 1;
+    let mut landed = Vec::new();
     wait(|| {
-        observed = prefill.poll()[0];
+        let received = prefill.poll();
+        observed = received.codes[0];
+        landed.extend(received.landed.into_iter().flat_map(|batch| batch.items));
         observed != 1
     });
     assert_eq!(
         observed, 2,
         "old empty destination poisoned the new room generation"
     );
-    assert_eq!(prefill.settle(&[2])[0].items[0].slot, None);
+    prefill.settle(&[2]);
+    assert_eq!(landed[0].slot, None);
     wait(|| encoder.concluded() == vec![61]);
     assert!(!prefill.awaiting_release());
 }
@@ -1030,8 +1155,9 @@ fn empty_shard_retirement_does_not_fence_other_rooms_or_physical_slots() {
         nbytes: 1,
         ..chunk(&source, 64)
     });
-    wait(|| prefill.poll() == vec![1, 1, 2]);
-    assert_eq!(prefill.settle(&[1, 1, 2])[0].items[0].slot, None);
+    let landed = poll_until(&mut prefill, &[1, 1, 2]);
+    prefill.settle(&[1, 1, 2]);
+    assert_eq!(landed[0].slot, None);
     wait(|| encoder.concluded() == vec![64]);
 
     // A newer empty generation must not invalidate either older pending
@@ -1046,18 +1172,29 @@ fn empty_shard_retirement_does_not_fence_other_rooms_or_physical_slots() {
             ..chunk(&source, room)
         });
     }
+    let mut landed = Vec::new();
     wait(|| {
-        let codes = prefill.poll();
+        let received = prefill.poll();
         assert!(
-            !codes.contains(&0),
-            "unrelated retirement failed a pending lease: {codes:?}"
+            !received.codes.contains(&0),
+            "unrelated retirement failed a pending lease: {:?}",
+            received.codes
         );
-        codes == vec![2, 2]
+        landed.extend(received.landed);
+        received.codes == vec![2, 2]
     });
-    let landed = prefill.settle(&[2, 2]);
-    assert_eq!(landed[0].items[0].slot, Some(0));
-    assert_eq!(landed[1].items[0].slot, None);
+    prefill.settle(&[2, 2]);
+    let slot_of = |rid: &str| {
+        landed
+            .iter()
+            .find(|batch| batch.rid == rid)
+            .and_then(|batch| batch.items.first())
+            .map(|item| item.slot)
+            .expect("the request landed")
+    };
+    assert_eq!(slot_of("nonempty"), Some(0));
+    assert_eq!(slot_of("pending-empty"), None);
     assert_eq!(pool[0], source[1]);
-    prefill.release(&[0]);
+    prefill.release_awaiting();
     assert!(!prefill.awaiting_release());
 }

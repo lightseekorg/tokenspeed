@@ -6,7 +6,7 @@ concepts are *logical* (token-based, storage-agnostic) and which are *physical*
 reference for naming, code placement, and layering decisions in both the C++
 scheduler (`tokenspeed-scheduler`) and the Python runtime.
 
-## Cross-layout peer prefix reads
+## Registered peer prefix reads
 
 A coordinated peer reader matches a digest of the serving model namespace,
 immutable weight generation, and the active recipe's state encoding. An explicit
@@ -15,15 +15,25 @@ Compute precision, fusion and parallelism are local choices. The transfer planne
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+The registered descriptor declares whether the replica reads as well as holds.
+A single-member reader uses the same offer, grant and close as a sharded one.
+Reader and holder count their own members. A one-member vote is local.
+Equal-layout whole-page routes resolve individual fields against each tier's
+registered addresses, just like a sliced route. The original same-layout
+namespace scopes replicas without a cross-layout recipe identity. All members
+must register a common contract before enabling peer sharing. An older peer
+that cannot answer revision 5 discovery yields a local prefill after the lookup
+deadline. Disk workers accept only offer-bound push frames.
+
 All source members must pin the proposed checkpoint before the holder grants a
-read. All reader members must report retirement before sending RELEASE.
+read. A matching Complete requires a successful DONE from every reader member.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
 Unknown retirement freezes the landing. A restarted holder or a conflicting
 close ends the business attempt with zero reused tokens.
 
-Wire revision 3 extends cross-layout peer reads to holder Disk-tier pages while
+Wire revision 5 retains cross-layout peer reads to holder Disk-tier pages while
 preserving revision 2's bounded submission window. When every member of a holder
-replica serves Disk pushes, its versioned descriptor (format version 2) advertises
+replica serves Disk pushes, its versioned descriptor (format version 3) advertises
 per-group exclusive Disk virtual block bounds alongside each member's push
 endpoint. A holder that cannot push Disk—or whose push endpoint has been
 quarantined on any replica member (propagated via the replica collective and
@@ -44,54 +54,40 @@ capability, new lookups can still use its hot prefix. A duplicate lookup for
 an outstanding Disk offer receives a miss. A refreshed offer must bind the
 same prefix and page manifest before the reader can retry its PIN.
 
-Specifically, offer-bound (`P`) Disk pushes are only accepted within 35 seconds
-of offer activation (covering the reader's 30-second submission window plus
-transit slack), and every accepted job's execution deadline is clamped to at
-most 45 seconds past offer activation (`< 60`-second reader cancel retry budget
-plus `quarantine_us`), so a `Push` stalled inside a kernel TCP socket across a
-network partition cannot deliver late after heal and write into unfrozen reader
-device pages even while the holder's offer pin is still active. When a Disk push
-is cancelled and the holder does not confirm within a short grace window, the
-reader coordinates an early `FetchFrozen` fallback while retrying `Cancel` in
-the background on its push dispatcher for a bounded retry budget (60 seconds);
-a late `Cancelled`/`Done` reply cleanly unfreezes the landing via
-`TargetRetired` and sends `RELEASE(Abort)`, whereas retry-budget expiry, an
-RDMA write error, or a push worker panic reports `Unknown` retirement. On
-`Unknown` retirement, all reader members hold the landing frozen for the agreed
-quarantine interval (`quarantine_us`, shared with legacy peer landings;
-`frozen_targets`, `frozen_blocks`, and `frozen_landings` metrics expose active
-frozen landings) and then emit `TargetRetired` and `RELEASE(Abort)` in lockstep
-so neither a write fault nor a dead/restarted holder permanently leaks device KV
-memory or holder pins. Closing or expiring an offer on the holder revokes its
-push authorization, cancels in-flight pushes, and waits for them to drain before
-releasing Disk block pins. Every reader's local 30-second monotonic submission
-window starts before it votes
-READY; workers check the same deadline at each READ batch and clamp Disk push
-budgets to the remaining window. The holder starts its own 30-second interval at
-GRANT, after all READY votes. A delayed GRANT cannot restart the reader clock.
-Wire revision 3 and descriptor version 2 are incompatible with revision 2 /
-version 1; during a rolling upgrade, mixed-version pairs fall back to local
-prefill until both sides match.
+Offer-bound Disk pushes have a 35-second acceptance window and a job deadline
+of at most 45 seconds past activation. Each reader opens a local 30-second
+submission window before voting READY. A delayed GRANT cannot extend it.
+Revision 5 readers and holders require matching wire versions.
 
-A deployment with a guaranteed upper bound on the time from the reader's
-final submission check through the last possible source-memory access can
-set `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS` on the holder. Include host
-scheduling pauses after the check, native queues, reconnects, retries, DMA
-drain after process failure, timer drift/margin, and—when Disk-tier peer pushes
-are enabled—in-flight NVMe/RDMA execution within the holder's 45-second
-post-activation push deadline (35-second acceptance window plus bounded
-execution cap). When Disk-tier v1 peer pushes are enabled and this variable is unset,
-the holder defaults to a 90,000 ms bound past the 30-second submission window
-(120 seconds total) so orphaned Device/Host/Disk pins from a crashed reader are
-reclaimed automatically while leaving headroom above the ~65-second
-cancel-and-quarantine window. All ranks follow their holder leader's configured
-value. After the submission interval plus this bound, the holder initiates an
-ABORT, cancels any pushes tagged with the offer, and releases its own source
-references even if the reader disappeared. This never releases a reader's frozen
-target. For non-Disk v1 holders with no verified bound, leaving the setting
-unset preserves `0` (granted sources remain pinned pending explicit closure).
-A timeout for polling one Mooncake batch alone does not establish the bound. No
-heartbeats extend it.
+On a collective FREEZE the reader seals work, publishes fallback once and may
+send Release(Abort) immediately. The holder can reuse source KV slots in its
+still-registered arena. Bytes read after reuse may reach the old landing;
+that lease can no longer publish a hit. The reader retains its own target
+references independently of the holder's ACK.
+
+Each member checks its local monotonic clock. For an uncertain outcome or a
+native call that never returns, the last possible batch claim is bounded by
+the earlier of the submit-window cutoff and sealing the submission gate.
+Only after that point plus the retirement bound may the member vote DONE=2.
+A late completion from a detached job is ignored. After all DONE votes, an
+uncertain landing also waits the configured target quarantine before
+TargetRetired. A confirmed clean completion can close earlier. Loss of the
+replica's control collective requires external recovery.
+
+The host uses TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS for this bound, for
+orphaned holder grants after the 30-second window, and for Disk staging.
+The default is 300000 ms; explicit values must be positive. A deployment must
+bound the time from its final submission check through any last physical
+access, including descheduling, retries, reconnects, accepted remote pushes
+and device queues. A socket timeout alone supplies no such guarantee.
+When revoking a Disk offer the holder cancels queued and active work; after
+the bound it may return the file pin even if a native caller has not returned.
+A staging slot has an owner serial and remains exclusive during CPU packing.
+I/O arms a reuse deadline; a failed call fences the slot. After expiry the
+allocator can hand it to a new owner, and stale callbacks or destructors cannot
+release that owner's slot. Underlying registrations and backing allocations
+must remain valid until the last access. Process death and address reuse
+across runtime instances require a device/registration isolation guarantee.
 
 For Disk-tier peer pushes, the holder coalesces consecutive strided slices
 targeting contiguous remote addresses inside the same reader registered memory
@@ -289,9 +285,10 @@ By default, Host allocations follow PyTorch's existing allocator configuration, 
 never overrides an explicit registration method or thread count. Without one,
 NVIDIA keeps the original serial allocation policy, and ROCm defaults to
 parallel registration because it page-locks a large Host L2 faster than serial
-`hipHostMalloc`, modestly on bare metal and by orders of magnitude on hosts
-behind a virtualizing IOMMU (see the server configuration's
-"Scheduler and memory" section).
+`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. With kernel
+NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
+registered pages, and every migration suspends the process's GPU queues (see
+the server configuration's "Scheduler and memory" section).
 
 An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
 direct I/O alignment, or on NVIDIA CUDA with the native allocator and
@@ -636,7 +633,7 @@ prompt-end state onto another request's canonical checkpoint before the
 rotation; slot 0 then pins that equivalent checkpoint through the finish.
 
 KDA keeps its FP32 decode records and their accepted count, one for all its
-layers, in the active request slot, outside the LCM arena. The live State
+layers, in the request's execution slot, outside the LCM arena. The live State
 block holds only the dense base and the convolution state, exactly as without
 retained history; the scheduler and the cache see nothing else. Prefill writes complete
 checkpoints. The decode commit of the forward that ends a request (the
@@ -649,28 +646,24 @@ while the request ignores EOS, a client abort -- leaves the records
 unfolded. With a group deferring its decode state
 (`Scheduler::DefersDecodeState`), the control plane publishes on the device's
 word alone: every forward reports per row whether the device ended the
-request (`request_ends`, written by the sampling epilogue's stop conditions
-and raised by the commit when a layer rejected the row's commit). A request
-the device did not end gets `forward::Abort` rather than `forward::Finish`, so
-it publishes nothing, as for a numerically corrupted forward, and the slot's
-next admission clears the count (`reset_request_workspace`). A request the
-device ended but could not complete -- records left outside the live block --
-is an engine error (`CommitError::IncompleteDecodeState`): the engine stops
-rather than publish an incomplete state. An ending request whose commit a
-KDA layer that carried it rejected reports `REQUEST_ENDED_INCOMPLETE`; a row
-no KDA layer carries (graph padding, a masked overlap row) reports nothing.
+request (`request_ends`, written by the sampling epilogue's stop conditions).
+A request the device did not end gets `forward::Abort` rather than
+`forward::Finish`, so it publishes nothing, as for a numerically corrupted
+forward, and the slot's next admission clears the count
+(`reset_request_workspace`). KDA's commit reads the stop flags, folds ending
+requests in the same launch, and ignores rows no KDA layer carries (graph
+padding or masked overlap rows).
 
 A retraction publishes and images the victim's computed frontier. The
 backend declares its State groups as deferring their decode state
 (`deferred_decode_state_groups`, set on the scheduler's `CacheGroupConfig`),
 and the scheduler lists a decoded victim's live block in each of them, the
-one its decode steps write in place, in the plan's `state_folds`, by request
+one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
-folds each listed slot's records into its block, layer by layer, then clears
-the slot's count once (`DeviceHandle.execute`, `fold_deferred_state`). The
-list does not depend on the image: a retraction whose image the split refuses
-after the publication aborts the victim, but its publication stands, and the
-fold completes it before any reader. A
+folds all listed slots across all layers in one asynchronous launch, then clears
+their counts once (`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on the image: a retraction
+whose image the split refuses after the publication aborts the victim, but its
+publication stands, and the fold completes it before any reader. A
 block the publication swapped for another request's equal entry is not
 listed; that entry already holds the complete state. The FP32 records stay in
 the GPU workspace. Restore copies the complete dense and convolution states
@@ -739,19 +732,19 @@ requiring full server initialization. Decode treats in-forward production as
 a no-op; GDS retains the publication filters but does not use LRU demotion hints.
 
 Capacity prefill graphs (`backends/state/prefill_capacity.py`) keep this
-contract at a captured request count: an unused request slot scans one
-padding row past the live tokens, its state-block index is negative so the
-masked state writer (`store_state_rows`) drops its result, and the padded
-output rows are zeroed by a device-side bound the capture cannot freeze. The
-live tokens keep the packing of the unpadded forward, so a capture of any
-request count matches eager bit for bit; nothing about padding reaches the
-cache or the scheduler. On a server that writes in-forward State checkpoints
+contract at a captured request capacity. An indexed GDN scan skips unused
+request slots with zero tokens. Scans that require positive lengths process
+one padding row per unused slot. Negative state-write indices suppress
+cache stores for padding, and a device-side bound zeroes padded output rows.
+Live tokens keep the packing of the unpadded forward, so each capture
+matches eager bit for bit. On a server that writes in-forward State checkpoints
 (`ServerArgs.writes_state_checkpoints_in_forward`, which `GdnAttnBackend`
 takes at construction), the GDN layers of a forward that writes one stay
 captured too. Their capacity metadata keeps one fixed checkpoint slot per
 request slot, and the captured scan stores a state at every multiple of the
 bound pool's prefix granularity, which divides every checkpoint offset, into
-a float32 scratch that all captured shapes share (`CapacityCheckpointLayout`).
+a scratch buffer in the scan's state dtype that all captured shapes share
+(`CapacityCheckpointLayout`).
 Before each use the refresh rewrites in place each sequence's state count and
 each live checkpoint's scratch row, token index and block; an unused slot
 keeps an in-range token index and block `-1`, which the masked writers of the
@@ -790,65 +783,76 @@ axis in each layout, preserving its separate Q/K/V channel segments.
 
 KDA uses retained history for ordinary decode and speculative verification.
 Each KDA State page holds the convolution window and a dense recurrent base,
-and nothing else. Each resident request has a stable slot outside the LCM
-arena. For each KDA layer, the slot holds FP32 corrections (U), normalized
-keys (K) and per-token decays; one INT32 count, which every layer shares,
-counts the updates accepted since the dense base of the request's input page.
-Batch reordering changes the mapping from batch rows to request slots.
+and nothing else. Each executing request has a stable execution slot outside
+the LCM arena (`ForwardBatch.execution_slots`; see
+[Scheduler: execution slots](scheduler.md#execution-slots)). For each KDA
+layer, the slot holds FP32 corrections (U), normalized keys (K) and per-token
+decays; one INT32 count shared across layers tracks updates accepted since the
+dense base. Batch reordering changes the mapping from batch rows to execution
+slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
 Verify replays the accepted updates in order to reconstruct the current
-state. It appends candidates after that accepted prefix. Commit updates the
-convolution windows, then sets the slot's count to the records the verify
-read plus the accepted count; it is the count's only writer in a decode round
-and writes it once, in a second launch after every layer has read it. For
+state. It appends candidates after that accepted prefix. Commit writes the
+accepted convolution windows into the live blocks, then sets the slot's count
+to the records the verify read plus the accepted count (or clears it for a
+request that ends in that forward, below); it is the count's only writer in a
+decode round and writes it once, in a second launch after every layer has
+read it. For
 example, after four candidates and two acceptances, the next verify starts
-writing at index two. Generation stamps identify candidates from the current
-round. Eager execution and CUDA graphs use the same page and request-slot
-routing.
+writing at index two. Eager execution and CUDA graphs reuse the refreshed page
+bank and execution-slot routing (`bind_execution_slots`): row 0 is the null
+slot and rows past the batch read the padding slot `max_bs + 1`, both with zero
+count.
 
 Each layer has room for `--kda-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
 than 16 requires setting it. A verify reads at most the capacity minus its
-width in accepted records. A smaller capacity shrinks the request-slot
-workspace but folds more often. Every
-resident slot holds them, a decode role's extra slots included. When a whole
+width in accepted records. A smaller capacity shrinks the execution-slot
+workspace but folds more often. Only execution slots hold them: a decode
+role's extra resident slots wait for KV or for a decode permit without one
+and keep no records. When a whole
 candidate window will no longer fit, the accepted updates are folded into the
 dense base before the slot is reused, even for a request whose own window is
 shorter. A change of live page likewise starts from a copy of the dense base.
 Both run before the verify forward, in one launch for every layer, once the
 metadata refresh has resolved the round's pages
 (`KdaAttnBackend._prepare_retained_history`), and the launch only reads the
-count H. With a verify window T and the capacity C, H overflows when it lies
-outside `[0, C - T]`: every layer then folds the records into its live block
-(in place when its pages did not move), and verify and commit apply none of
-them (`eff = 0`, else `eff = H`). A request that fits but moves to a new live
-block in a State group gets the source's dense base copied there in that
-group's layers, with no record applied: the records still count from that
-base. Verify itself reads only live blocks and writes neither a block nor a
+count H. With verify window T and capacity C, every layer acts alike: when H
+fits (`0 <= H <= C - T`), `eff = H` and a distinct live block gets a copy of
+the source dense base; when H overflows (`C - T < H <= C`), every layer folds
+records `[0, H)` into its live block and uses `eff = 0`; an invalid H (`< 0` or
+`> C`) writes the source dense base with no record applied (`eff = 0`).
+
+Verify reads convolution history from the source block and recurrent state from
+the prepared live block, and writes neither a block nor a
 count, and the commit derives the new count from `eff`. The base uses
 `--mamba-ssm-dtype` (FP32 or BF16). Replay accumulates in FP32 and rounds
 when it writes the dense base.
 
-Prefill starts from the logical state of its input page, then writes dense
-live and interior checkpoints. Every layer's gather reads the rows' counts,
-which clear once, after the last KDA layer's gather, in a launch ordered
-behind it. A decode commit only advances the count, except in the forward
-that ends the request, which folds the records into the live block; a
-retraction folds them before its image is stored (above). A published or imaged block is therefore a
+Prefill gathers each layer's source state (unchecked, avoiding host sync) and
+clears the shared counts once after the last KDA layer's gather. A decode
+commit updates the live convolution window and advances the shared count to
+`eff + acceptance` (or folds the accepted records and clears the count when the
+request ends). Retraction folds all layers' victims in one checked cross-layer
+launch before storing its image: an out-of-range count leaves the block
+unchanged and raises `RuntimeError` on the host. A published or imaged block is
+therefore a
 self-contained dense checkpoint, and prefill to decode transfer carries it
-unchanged. A recycled slot may still count records of an owner whose end the
-device did not see, so the runtime clears the count whenever a slot gets a
-new owner (`reset_request_workspace`): at its first forward
-(`RuntimeStates.bind_stop_criteria`) and, on a PD decode node, already at the
-landing of a prompt computed elsewhere, which a retraction may fold before
-any forward (`ModelExecutor.reset_remote_prefill_cache_lengths`). A restore
-starts the slot at zero itself (`import_slot_state`).
+unchanged.
 
-The cache recipes reserve the record and count storage by resident request
-capacity, including the reserved slots in `RequestSlotLayout`. They budget
-original QKV, routing and generation stamps separately by verify batch size.
-Adding LCM pages increases the space for dense checkpoints while the record
-budget stays fixed. Prefill-only engines allocate no decode records.
+Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
+the executor clears fresh slots' counts before forward
+(`reset_execution_workspace`), retraction folds and clears each victim's
+execution slot ahead of fresh resets (`fold_deferred_state`; every listed fold
+carries a valid slot), and an in-forward finish folds and clears in commit.
+Records never enter a retraction image and are untouched by PD landings,
+request-row rebinds, or restores.
+
+Cache recipes size record and count storage to `RequestSlotLayout(max_bs).capacity`
+rows (including null and padding), independent of `max_resident_requests`, so
+extra decode slots add no retained bytes. Original QKV and execution-slot
+routing are budgeted separately by verify batch size; prefill-only engines
+allocate no decode records.
 
 ### Python runtime: maps logical to physical, perceives as little as possible
 
@@ -915,14 +919,14 @@ race the load, and in an eager break it would no longer run after the whole
 load. So a replay relies on the noted waits only on a pool whose class declares
 `layer_accesses_wait_for_load` (a subclass does not inherit it), set after
 auditing its accessors and the code that reaches them in a replay (the Kimi-K3
-pool). A replay on any other pool, or of a graph captured against another
-tracker than the pool's current one, or none, waits for the pool's whole Host
-load (its tracker's last layer) before the first segment instead, and skips the
-noted waits. A replay that relies on the noted waits has, like an eager forward,
-waited only for the layers it touched, not for a draft view's, which the
-whole-load wait covers on the Triton copy path (one kernel copies both): what
-touches a draft layer after the forward waits on the draft's tracker, as the
-context writes do.
+and DeepSeek V4.1 pools). A replay on any other pool, or of a graph captured
+against another tracker than the pool's current one, or none, waits for the
+pool's whole Host load (its tracker's last layer) before the first segment
+instead, and skips the noted waits. A replay that relies on the noted waits
+has, like an eager forward, waited only for the layers it touched, not for a
+draft view's, which the whole-load wait covers on the Triton copy path (one
+kernel copies both): what touches a draft layer after the forward waits on the
+draft's tracker, as the context writes do.
 
 A batched post-verification commit is the one side-cache writer that issues no
 fence of its own. It moves every bound layer's fields in a single launch, so it
@@ -2507,7 +2511,7 @@ every plane its layers' fields touch, so a field on a plane that no other layer
 of its stage uses costs that stage the whole plane.
 
 By default, Qwen4-Exp cache fields share one FlatKV plane per pipeline stage
-(uniform per-view K/V heads, no MXFP8). The complete cache plan gives each
+(uniform per-view K/V heads, no MXFP8 KV). The complete cache plan gives each
 stage a plane containing only its fields, including independent draft fields
 on the last stage. All stages use the same group packing, block IDs, and
 agreed parent count. The packer computes field offsets, page strides, and
@@ -2518,6 +2522,13 @@ fields together.
 Qwen3.8-Flash-Next has five groups: full attention, GDN state, PLE, compressed
 QSA and recent QSA. `--no-qwen4-exp-flat-kv` selects the ordinary layout,
 which retains its plane-based GDN grouping.
+Each FP4 FlatKV head row packs its E2M1 payload followed by its E4M3 scales.
+The row has a single atom-page ID for the payload and scales. The plane-based
+layout uses token-major K scales and a `v_scale_interleaved` field with four
+consecutive V scale rows per group. The physical field layout determines the
+Host and L3 cache identity. The K/V byte totals include the FP4 scales in
+either layout, and the arena accounts for GDN state storage.
+
 The recipe derives packing from the fields on each plane. On each stage
 with K/V, the largest local block rounded to a whole aligned K/V block
 bounds the K/V count. These stages use the smallest of those counts.
@@ -2761,12 +2772,12 @@ The separate max_resident_requests sizes its request pool. A D role adds
 disaggregation-decode-extra-slots per attention DP rank to that pool so
 requests can receive KV while the model executes a full batch. Concurrent
 group sizing prices resident states, tails and protected windows against
-the resident capacity; execution scratch and checkpoint retention keep the
-execution bound. Neither value reserves enough history cache for that many
-maximum-length requests. Aggregate prompt and decode growth must
-still fit the recipe's reported token capacity. When that dynamic pool is
-overcommitted, admission can fail even though the batch still has a free
-sequence slot.
+the resident capacity; execution scratch, checkpoint retention and KDA
+retained history keep the execution bound. Neither value reserves enough
+history cache for that many maximum-length requests. Aggregate prompt and
+decode growth must still fit the recipe's reported token capacity. When that
+dynamic pool is overcommitted, admission can fail even though the batch still
+has a free sequence slot.
 
 When admission fails for capacity and no prefill can progress, the scheduler
 retracts a resident victim and grants the freed pages to the blocked request
@@ -3427,7 +3438,11 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
 * One kernel layout has one definition. The interleaved mxfp8 KV-scale planes
   come from `plan.mxfp8_kv_scale_fields`, which also owns the page-span and
   head-dim constraints that layout imposes, so no recipe restates the shape or
-  re-checks the constraint. ✓
+  re-checks the constraint. Target and draft attention layers in the Qwen GDN
+  recipe use the same field builder with their own cache formats and head
+  shapes. The FP4 format packs two E2M1 channels per uint8 payload byte and
+  stores one E4M3 scale byte per 16 channels, inline in FlatKV and in separate
+  scale fields in the plane-based layout. ✓
 
 Verified end to end for this round: DeepSeek V3.2, R1, and V4-Flash, each
 × {CUDA graph, eager} × {spec, no spec}, against pre-refactor baselines

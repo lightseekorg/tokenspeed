@@ -35,7 +35,30 @@ from slurm_submit import (
     render_script,
     write_report,
 )
-from ut_gpu_routing import route_unit_tests
+from ut_gpu_routing import route_pack_dispatchers, route_unit_tests
+
+
+def test_only_spare_dispatcher_candidates_visit_gb300():
+    packs = [{"name": f"pack-{i}"} for i in range(8)]
+    routed = route_pack_dispatchers(packs, 0, 1, False)
+    assert [p["name"] for p in routed if p["try_gb300"]] == ["pack-0"]
+    assert not any(p["try_gb200"] for p in routed)
+    # Idle dispatchers may probe independently; Slurm admission enforces the
+    # global two-node limit instead of excluding later packs up front.
+    routed = route_pack_dispatchers(packs, 18, 9, False)
+    assert all(p["try_gb300"] for p in routed)
+    assert all(p["try_gb200"] for p in routed)
+    assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0, False))
+
+
+def test_b200_fallback_keeps_every_task_eligible_without_slurm_dispatchers():
+    packs = [{"name": f"pack-{i}"} for i in range(10)]
+    routed = route_pack_dispatchers(packs, 0, 0, True)
+    assert [p["name"] for p in routed if p["try_b200"]] == [p["name"] for p in packs]
+    assert not any(p["try_gb200"] or p["try_gb300"] for p in routed)
+    assert not any(p["try_b200"] for p in route_pack_dispatchers(packs, 0, 9, False))
+    small = route_pack_dispatchers(packs[:3], 18, 9, True)
+    assert all(p["try_gb200"] and p["try_gb300"] and p["try_b200"] for p in small)
 
 
 def test_switch_preserves_selection_and_packs_four_with_remainder():
@@ -67,6 +90,12 @@ def test_switch_preserves_selection_and_packs_four_with_remainder():
     assert [task for group in packs["include"] for task in group["tasks"]] == [
         {**entry, "runner": "b200-1gpu"} for entry in entries
     ]
+    assert [t for p in packs["include"] for t in p["b200_matrix"]["include"]] == entries
+    assert all(
+        sum(int(t["runner"].split("-")[-1][0]) for t in p["b200_matrix"]["include"])
+        <= 4
+        for p in packs["include"]
+    )
     assert original["include"] == entries + other
     with pytest.raises(ValueError, match="backend"):
         route_unit_tests(original, "gb200-typo", "b200", "b200v2")
@@ -98,11 +127,18 @@ def test_two_gpu_switch_is_independent_and_packs_pairs_with_remainder():
     assert [task for group in packs["include"] for task in group["tasks"]] == [
         {**entry, "runner": "b200-2gpu"} for entry in entries
     ]
+    assert [t for p in packs["include"] for t in p["b200_matrix"]["include"]] == entries
+    assert all(
+        sum(int(t["runner"].split("-")[-1][0]) for t in p["b200_matrix"]["include"])
+        <= 4
+        for p in packs["include"]
+    )
     local, both = route_unit_tests(original, "gb200", "gb200", "b200v2")
     assert local["include"] == other
     assert both["include"][0] == {
         "name": "ut-1gpu-pack-1",
         "tasks": [{**single, "runner": "b200-1gpu"}],
+        "b200_matrix": {"include": [single]},
     }
     assert both["include"][1:] == packs["include"]
     with pytest.raises(ValueError, match="2-GPU UT backend"):
@@ -174,7 +210,10 @@ def test_finish_requires_the_selected_unit_branch(tmp_path):
     )
 
 
-def test_slurm_executes_declared_runner_with_inherited_arc_alias(tmp_path):
+@pytest.mark.parametrize("effective_runner", ["b200-1gpu", "gb300-1gpu"])
+def test_slurm_executes_declared_runner_with_inherited_arc_alias(
+    tmp_path, effective_runner
+):
     """Exercise pipeline validation through the generated Slurm shell."""
     commands = tmp_path / "bin"
     commands.mkdir()
@@ -194,10 +233,16 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
         "test/ci/ut/ut-tokenspeed-kernel-part-ii.yaml",
         "ut-tokenspeed-kernel-part-ii",
         "ut",
-        "b200-1gpu",
+        effective_runner,
         1,
+        declared_runner="b200-1gpu" if effective_runner == "gb300-1gpu" else None,
     )
     script = render_script(task, source, tmp_path / "runs", tmp_path / "cache", "image")
+    # Replace GPU device nodes at the same boundary as the fake srun above.
+    devices = tmp_path / "devices"
+    devices.mkdir()
+    (devices / "nvidia0").touch()
+    script = script.replace("/dev/nvidia", str(devices / "nvidia"))
     result = subprocess.run(
         ["bash", "-c", script],
         cwd=Path(__file__).resolve().parents[2],
@@ -208,11 +253,12 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
             "PATH": f"{commands}:{os.environ['PATH']}",
             "TOKENSPEED_B200_RUNNER_LABEL": "b200v2",
             "SLURM_JOB_ID": "123",
+            "SLURM_JOB_GPUS": "0",
             "SLURM_TMPDIR": str(tmp_path),
         },
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["runner"] == "b200-1gpu"
+    assert json.loads(result.stdout)["runner"] == effective_runner
 
 
 @pytest.mark.parametrize("failure", ["exit", "missing", "optional"])
@@ -233,6 +279,8 @@ assert os.environ["TOKENSPEED_CI_CHANGED_PATHS"] == f"test-{slot}.py"
 container_env = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--container-env="))
 assert "FLASHINFER_WORKSPACE_BASE" in container_env.split(",")
 assert os.environ["FLASHINFER_WORKSPACE_BASE"] == "/home/runner"
+assert "TRITON_CACHE_DIR" in container_env.split(",")
+assert os.environ["TRITON_CACHE_DIR"] == "/home/runner/.cache/triton"
 gpus = int(os.environ["PACK_GPU_COUNT"])
 assert f"--gres=gpu:{gpus}" in sys.argv
 assert f"--cpus-per-task={2 * gpus}" in sys.argv

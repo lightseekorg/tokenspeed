@@ -1260,7 +1260,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             # allreduce+residual+norm will handle it
             if self.embed_tokens.tp_size > 1 and self.layers[
                 0
-            ].comm_manager.should_fuse(input_ids.shape[0]):
+            ].comm_manager.should_fuse_input(input_ids.shape[0]):
                 hidden_states = self.embed_tokens(input_ids, reduce_results=False)
                 residual = torch.zeros_like(hidden_states)
             else:

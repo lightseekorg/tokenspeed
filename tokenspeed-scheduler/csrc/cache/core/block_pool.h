@@ -327,7 +327,7 @@ public:
         _assert(parent.bound_group == group_id && location.slot_index >= 0 && location.slot_index < parent.slots &&
                     !parent.SlotOccupied(static_cast<std::size_t>(location.slot_index)),
                 "a placed block takes a free slot of a parent bound to its group");
-        return createBlockRef(group_id, placement(group_id).packing, location);
+        return createBlockRef(group_id, placement(group_id).packing, location, /*batch=*/nullptr);
     }
 
     std::vector<CacheBlockRef> AcquireUpToBlocks(std::uint32_t group_id, std::int32_t max_num) {
@@ -676,19 +676,75 @@ private:
         return placement(group_id);
     }
 
-    CacheBlockLocation nextLocation(const GroupAvailability& group, std::span<const std::int64_t> loads) const {
+    // Keeps one partially modified parent out of parents_by_bucket across
+    // consecutive placements in a batch, flushing via RAII on completion or
+    // exception so bucket indices always remain consistent.
+    class AvailabilityBatch {
+    public:
+        AvailabilityBatch(BlockPool& pool, GroupAvailability& group) noexcept : pool_{pool}, group_{group} {}
+        AvailabilityBatch(const AvailabilityBatch&) = delete;
+        AvailabilityBatch& operator=(const AvailabilityBatch&) = delete;
+        ~AvailabilityBatch() noexcept { flush(); }
+
+        std::int32_t Pending() const noexcept { return pending_parent_id_; }
+
+        void PrepareForOccupy(std::int32_t lcm_block_id) noexcept {
+            if (lcm_block_id == pending_parent_id_) {
+                return;
+            }
+            flush();
+            LcmBlock& parent = pool_.lcm_blocks_[static_cast<std::size_t>(lcm_block_id - 1)];
+            if (parent.occupied_count > 0) {
+                pool_.removeAvailability(group_, parent, lcm_block_id);
+            }
+            pending_parent_id_ = lcm_block_id;
+        }
+
+    private:
+        void flush() noexcept {
+            if (pending_parent_id_ != 0) {
+                pool_.addAvailability(group_, pool_.lcm_blocks_[static_cast<std::size_t>(pending_parent_id_ - 1)],
+                                      pending_parent_id_);
+                pending_parent_id_ = 0;
+            }
+        }
+
+        BlockPool& pool_;
+        GroupAvailability& group_;
+        std::int32_t pending_parent_id_{0};
+    };
+
+    const LcmBlock* partialPending(std::int32_t pending_parent_id) const noexcept {
+        if (pending_parent_id == 0) {
+            return nullptr;
+        }
+        const LcmBlock& pending = lcmBlock(pending_parent_id);
+        return pending.occupied_count < static_cast<std::uint32_t>(pending.slots) ? &pending : nullptr;
+    }
+
+    CacheBlockLocation nextLocation(const GroupAvailability& group, std::span<const std::int64_t> loads,
+                                    std::int32_t pending_parent_id) const {
         // Ordinary allocation orders by parent occupancy (most occupied first),
         // bucket list head, then slot. Balanced allocation puts request load
         // and bucket ID before that order.
         using Priority = std::tuple<std::int64_t, std::size_t, std::int32_t, std::int32_t, std::int32_t>;
         std::optional<Priority> best;
         CacheBlockLocation location;
+        const LcmBlock* pending = partialPending(pending_parent_id);
         for (std::size_t bucket = 0; bucket < group.parents_by_bucket.size(); ++bucket) {
-            const std::int32_t occ = group.parents_by_bucket[bucket].MaxOccupied();
+            std::int32_t occ = group.parents_by_bucket[bucket].MaxOccupied();
+            std::int32_t id = occ > 0 ? group.parents_by_bucket[bucket].Head(occ) : 0;
+            // The pending parent was touched most recently, so under LIFO it
+            // supersedes the bucket's current head whenever its occupancy is at
+            // least as high and it still has a free slot in this bucket.
+            if (pending != nullptr && pending->first_free_slots[bucket] < group.packing &&
+                static_cast<std::int32_t>(pending->occupied_count) >= occ) {
+                occ = static_cast<std::int32_t>(pending->occupied_count);
+                id = pending_parent_id;
+            }
             if (occ == 0) {
                 continue;
             }
-            const std::int32_t id = group.parents_by_bucket[bucket].Head(occ);
             const auto slot = lcmBlock(id).first_free_slots[bucket];
             const Priority priority{loads.empty() ? 0 : loads[bucket], loads.empty() ? 0 : bucket, -occ, id, slot};
             if (!best || priority < *best) {
@@ -708,11 +764,18 @@ private:
 
     // Placement confined to one bucket: the bucket's own partial-parent
     // index head, else the FIFO's next empty parent at the bucket's slot.
-    CacheBlockLocation nextLocationInBucket(const GroupAvailability& group, std::size_t bucket) const {
+    CacheBlockLocation nextLocationInBucket(const GroupAvailability& group, std::size_t bucket,
+                                            std::int32_t pending_parent_id) const {
         const OccupancyBuckets& parents = group.parents_by_bucket[bucket];
-        const std::int32_t occ = parents.MaxOccupied();
+        std::int32_t occ = parents.MaxOccupied();
+        std::int32_t id = occ > 0 ? parents.Head(occ) : 0;
+        if (const LcmBlock* pending = partialPending(pending_parent_id);
+            pending != nullptr && pending->first_free_slots[bucket] < group.packing &&
+            static_cast<std::int32_t>(pending->occupied_count) >= occ) {
+            occ = static_cast<std::int32_t>(pending->occupied_count);
+            id = pending_parent_id;
+        }
         if (occ > 0) {
-            const std::int32_t id = parents.Head(occ);
             return CacheBlockLocation{id, lcmBlock(id).first_free_slots[bucket]};
         }
         FatalCheck(!free_parent_ids_.empty(), "prechecked bucket capacity was exhausted");
@@ -768,7 +831,7 @@ private:
             return {};
         }
         std::optional<std::int32_t> preferred_parent = affinity ? affinity->preferred_parent : std::nullopt;
-        const auto pick_in_bucket = [&](std::size_t bucket) -> CacheBlockLocation {
+        const auto pick_in_bucket = [&](std::size_t bucket, std::int32_t pending_parent_id) -> CacheBlockLocation {
             if (affinity) {
                 if (preferred_parent) {
                     _assert(*preferred_parent > 0 && *preferred_parent <= NumLcmBlocks(),
@@ -783,12 +846,22 @@ private:
                     return CacheBlockLocation{*preferred_parent, static_cast<std::int32_t>(bucket)};
                 }
             }
-            return nextLocationInBucket(group, bucket);
+            return nextLocationInBucket(group, bucket, pending_parent_id);
         };
         std::vector<CacheBlockRef> out;
         out.reserve(buckets.size());
+        if (buckets.size() == 1 || packing == 1) {
+            for (const std::int32_t bucket : buckets) {
+                out.push_back(createBlockRef(group_id, packing,
+                                             pick_in_bucket(static_cast<std::size_t>(bucket), /*pending_parent_id=*/0),
+                                             /*batch=*/nullptr));
+            }
+            return out;
+        }
+        AvailabilityBatch batch{*this, group};
         for (const std::int32_t bucket : buckets) {
-            out.push_back(createBlockRef(group_id, packing, pick_in_bucket(static_cast<std::size_t>(bucket))));
+            out.push_back(createBlockRef(group_id, packing,
+                                         pick_in_bucket(static_cast<std::size_t>(bucket), batch.Pending()), &batch));
         }
         return out;
     }
@@ -806,7 +879,8 @@ private:
             // affinity; pull directly from the empty-parent FIFO.
             for (std::int32_t i = 0; i < count; ++i) {
                 FatalCheck(!free_parent_ids_.empty(), "prechecked block capacity was exhausted");
-                out.push_back(createBlockRef(group_id, 1, CacheBlockLocation{free_parent_ids_.front(), 0}));
+                out.push_back(createBlockRef(group_id, 1, CacheBlockLocation{free_parent_ids_.front(), 0},
+                                             /*batch=*/nullptr));
             }
             return out;
         }
@@ -826,7 +900,7 @@ private:
             }
         }
         std::optional<std::int32_t> preferred_parent = affinity ? affinity->preferred_parent : std::nullopt;
-        const auto pick_location = [&]() -> CacheBlockLocation {
+        const auto pick_location = [&](std::int32_t pending_parent_id) -> CacheBlockLocation {
             if (affinity) {
                 const auto min_it = balanced ? std::ranges::min_element(loads) : loads.end();
                 if (preferred_parent) {
@@ -855,11 +929,16 @@ private:
                     return CacheBlockLocation{*preferred_parent, slot};
                 }
             }
-            return nextLocation(group, loads);
+            return nextLocation(group, loads, pending_parent_id);
         };
+        if (count == 1) {
+            out.push_back(createBlockRef(group_id, packing, pick_location(/*pending_parent_id=*/0), /*batch=*/nullptr));
+            return out;
+        }
+        AvailabilityBatch batch{*this, group};
         for (std::int32_t i = 0; i < count; ++i) {
-            const CacheBlockLocation location = pick_location();
-            out.push_back(createBlockRef(group_id, packing, location));
+            const CacheBlockLocation location = pick_location(batch.Pending());
+            out.push_back(createBlockRef(group_id, packing, location, &batch));
             if (balanced) {
                 ++loads[static_cast<std::size_t>(location.slot_index) % loads.size()];
             }
@@ -878,7 +957,8 @@ private:
         return lcm_blocks_[static_cast<std::size_t>(lcm_block_id - 1)];
     }
 
-    CacheBlockRef createBlockRef(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location) {
+    CacheBlockRef createBlockRef(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
+                                 AvailabilityBatch* batch) {
         using Control = internal_cache_block_ref::CacheBlockControl;
         if (slots_per_parent > kInlineOccupancySlots) [[unlikely]] {
             LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
@@ -892,7 +972,10 @@ private:
         // mutating the pool, then commit the location before publishing its
         // RAII owner: CacheBlock destruction releases this location and
         // therefore requires it to be occupied.
-        occupy(group_id, slots_per_parent, location);
+        if (batch != nullptr) {
+            batch->PrepareForOccupy(location.lcm_block_id);
+        }
+        occupy(group_id, slots_per_parent, location, /*update_index=*/batch == nullptr);
         return CacheBlockRef{*control};
     }
 
@@ -901,7 +984,8 @@ private:
         parent.wide_occupancy = std::make_unique<std::uint64_t[]>(words);
     }
 
-    void occupy(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location) noexcept {
+    void occupy(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
+                bool update_index) noexcept {
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
         if (slots_per_parent == 1) {
             FatalCheck(parent.occupied_count == 0, "LCM child slot already occupied");
@@ -940,7 +1024,7 @@ private:
             for (std::int64_t& holes : group.free_slots_by_bucket) {
                 holes += per_bucket;
             }
-        } else {
+        } else if (update_index) {
             removeAvailability(group, parent, location.lcm_block_id);
         }
         FatalCheck(parent.bound_group == group_id && parent.slots == slots_per_parent,
@@ -966,7 +1050,9 @@ private:
                 }
             }
         }
-        addAvailability(group, parent, location.lcm_block_id);
+        if (update_index) {
+            addAvailability(group, parent, location.lcm_block_id);
+        }
     }
 
     friend class internal_cache_block_ref::CacheBlockControl;
