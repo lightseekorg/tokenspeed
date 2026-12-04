@@ -2435,7 +2435,7 @@ def select_verify_budget(
     min_batch_size: int,
     min_gain: float,
 ) -> None:
-    """Select the optimal verify query budget directly on device without host transfers.
+    """Select the optimal verify query budget directly on device.
 
     Reads slot-indexed FP32 confidence logits ``latest_scores`` [slots, D] and
     live context lengths ``seq_lens`` [bs] for active requests ``request_slots``

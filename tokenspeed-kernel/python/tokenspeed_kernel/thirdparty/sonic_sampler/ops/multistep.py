@@ -197,7 +197,7 @@ def cumulative_unpack_kernel(
 
         if whole_row(indicator, whole, False):
 
-            # Whole-vocabulary Gumbel-max, and the draft's probability over the whole vocabulary.
+            # Whole-vocabulary Gumbel-max and full-vocab draft probability.
 
             if cand_ptr is not None:
 
@@ -334,7 +334,7 @@ def cumulative_unpack_kernel(
 
             if exact and cand_ptr is None:
 
-                # Re-read the candidates' exact values: bf16 keys only chose them.
+                # Re-read exact candidate values (bf16 keys only chose them).
 
                 values, indices = exact_candidates(
                     x_ptr,

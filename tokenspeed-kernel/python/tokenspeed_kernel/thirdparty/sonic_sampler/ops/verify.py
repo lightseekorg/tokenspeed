@@ -426,7 +426,7 @@ def chain_speculative_verification_kernel(
 
             if m_ptr is not None:
 
-                # Each candidate's draft probability, carried from the rank that holds its column.
+                # Each candidate's draft probability from its owning rank.
                 offsets = ((margin + span) * max_k)[:, None] + cols[None, :]
                 proposals = tl.load(m_ptr + offsets, mask=steps_mask[:, None], other=0)
 
@@ -456,7 +456,7 @@ def chain_speculative_verification_kernel(
                 reject_threshold,
             )
 
-            # Rejection-sample the next token and conditionally update selected token(s) and score(s).
+            # Rejection-sample the next token and update selected tokens/scores.
 
             token, targets, selections = rejection_sample(
                 d_ptr,
@@ -493,7 +493,7 @@ def chain_speculative_verification_kernel(
 
                 if (indicator & 0x400) > 0:
 
-                    # Extract top-k token indices and compute their corresponding log-probabilities.
+                    # Extract top-k indices and compute their log-probabilities.
 
                     logprobs_ids = tl.arange(0, block_z)[None, :].broadcast_to(
                         (block_g, block_z)
@@ -531,7 +531,7 @@ def chain_speculative_verification_kernel(
 
         if update_counts:
 
-            # Increment the decode count(s) for the accepted and selected token(s).
+            # Increment decode counts for accepted and selected tokens.
 
             decode_update(c_ptr, batch_id, span, selections, accepted, stride_c)
 

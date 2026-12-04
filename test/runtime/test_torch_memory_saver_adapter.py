@@ -2445,7 +2445,7 @@ def test_sonic_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes()
 
 
 def _check_dspark_adaptive_budget_buffers_on_cuda():
-    """Keep DeepseekV41DSpark's persistent and lazy calibration buffers out of (0, 0)."""
+    """Keep DSpark persistent and lazy calibration buffers out of (0, 0)."""
     import gc
 
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -2597,6 +2597,31 @@ def _check_dspark_adaptive_budget_buffers_on_cuda():
     assert (
         drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=4) == 12
     )
+    post_resume_snapshots = [
+        (t, t.data_ptr(), t.cpu())
+        for t in (
+            buffers.device_cal.ranges,
+            buffers.device_cal.native_ms,
+            buffers.device_cal.capacities,
+            buffers.device_cal.step_ms,
+        )
+    ]
+    torch.cuda.synchronize()
+    saver.pause(tag="weights")
+    torch.cuda.synchronize()
+    gc.collect()
+    torch.cuda.empty_cache()
+    ordinary_bytes = sum(
+        segment["total_size"]
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == torch.cuda.current_device()
+        and tuple(segment["segment_pool_id"]) == (0, 0)
+    )
+    assert ordinary_bytes == 0, ordinary_bytes
+    saver.resume(tag="weights")
+    for tensor, pointer, reference in post_resume_snapshots:
+        assert tensor.data_ptr() == pointer
+        torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
     drafter._verify_budget_graphs.clear()
     drafter.release_round_graphs()
 

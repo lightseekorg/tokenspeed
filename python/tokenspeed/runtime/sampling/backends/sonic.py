@@ -752,11 +752,13 @@ class SonicSamplingBackend(SamplingBackend):
         query_start_loc: torch.Tensor | None = None,
         logits_rows: int | None = None,
     ) -> None:
-        """Scatter xgrammar's row-indexed ``[bs*n, W]`` (or packed ``[Q, W]``) bitmask
-        (row ``i*n+j`` = request ``i``, position ``j``) into the slot-indexed ``grammar``
-        buffer ``[pool_rows, n_max, W]``, both int32 with the same bit semantics (SET =
-        allowed; token ``t`` -> word ``t//32``, bit ``t%32``), so it's a plain
-        copy. Captured/graph-safe (same pattern as the draft-probs scatter).
+        """Scatter xgrammar bitmask rows into slot-indexed grammar storage.
+
+        Copies row-indexed ``[bs*n, W]`` (or packed ``[Q, W]``) bitmasks
+        (row ``i*n+j`` = request ``i``, position ``j``) into the slot-indexed
+        ``grammar`` buffer ``[pool_rows, n_max, W]``, both int32 with identical
+        bit semantics (SET = allowed; token ``t`` -> word ``t//32``, bit
+        ``t%32``). Captured/graph-safe (same pattern as draft-probs scatter).
 
         Mixed prefill+decode spec rounds slice the row-indexed mask per request,
         so both halves arrive misaligned (the runtime's mask slicing is the fix).
@@ -971,7 +973,7 @@ class SonicSamplingBackend(SamplingBackend):
         draft_probs: torch.Tensor | None = None,
         query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One ``verify`` launch over ``[rows, V]`` logits; returns ``(drafted, accepted)``.
+        """Launch ``verify`` over ``[rows, V]`` logits and return outputs.
 
         ``drafted[:, :γ]`` holds the γ proposals and is the output too: the
         kernel stores only the corrected token at the
@@ -1071,7 +1073,7 @@ class SonicSamplingBackend(SamplingBackend):
         bs: int,
         query_start_loc: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Single-token packed verification for ``N == 1`` with optional empty intervals."""
+        """Verify single-token packed ``N == 1`` rows with empty intervals."""
         shard = logits_output.vocab_shard
         logits = logits_output.next_token_logits if shard is None else shard.logits
         if query_start_loc.shape != (bs + 1,):
@@ -1114,6 +1116,7 @@ class SonicSamplingBackend(SamplingBackend):
             slot_mapping,
             self._prepare_sampling_offsets(sampling_info),
             shard=shard,
+            batch_row_offset=sampling_info.batch_row_offset,
         ).view(-1)
         if shard is None:
             self.maybe_broadcast(sampled)

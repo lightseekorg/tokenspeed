@@ -486,11 +486,12 @@ def _reference_select_verify_budget(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_select_verify_budget_matches_policy_and_edge_cases():
+    """Verify GPU verify-budget selection matches policy and edge cases."""
     draft = 5
     slots_total = 32
     torch.manual_seed(7)
     latest = torch.randn(slots_total, draft, dtype=torch.float32, device="cuda")
-    # Distinct score rows so selection tests both packing and context boundaries.
+    # Distinct score rows test both packing and context-bucket boundaries.
     latest[:4] = 8.0
     latest[4:8] = -8.0
 
@@ -518,7 +519,7 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
     out = torch.empty(3, dtype=torch.int32, device="cuda")
 
     def check(slot_list, ctx_list, *, padded_bs=8, adv=12, min_bs=2, min_gain=0.02):
-        # Trailing padded slots hold non-finite poison that must be ignored past bs.
+        # Trailing padded slots hold non-finite poison ignored past bs.
         all_slots = torch.tensor(
             slot_list + [slots_total - 1] * (padded_bs - len(slot_list)),
             dtype=torch.int32,
@@ -553,7 +554,7 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
         )
         assert tuple(out.tolist()) == expected
 
-    # Poison tail row not referenced by active slice; ensures padded_bs > bs skips tail.
+    # Poison unused tail row to verify padded_bs > bs skips tail slots.
     latest[slots_total - 1] = float("nan")
     check(list(range(8)), [4000] * 8)
     check([0, 1, 4, 5, 6], [100, 200, 300, 8180, 128])
@@ -614,6 +615,7 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_select_verify_budget_runtime_shapes_do_not_compile():
+    """Verify runtime batch and table sizes trigger no Triton recompiles."""
     from tokenspeed_kernel.ops.attention.dsv41.triton import (
         _select_verify_budget_kernel,
     )
@@ -671,4 +673,58 @@ def test_select_verify_budget_runtime_shapes_do_not_compile():
                         min_batch_size=2,
                         min_gain=0.05,
                     )
+        assert out[0].item() > 0
+
+    # Large bucket (graph_bs=416, spec_num_tokens=6) has 130 candidates
+    # (>128 floor), so warming with the bucket's candidate count avoids JIT.
+    large_bs = 416
+    large_caps = torch.arange(
+        large_bs * (draft + 1) - 16,
+        large_bs - 1,
+        -16,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    assert large_caps.numel() == 130
+    large_latest = torch.randn(large_bs, draft, dtype=torch.float32, device="cuda")
+    large_slots = torch.arange(large_bs, dtype=torch.int32, device="cuda")
+    large_lens = torch.full((large_bs,), 1024, dtype=torch.int32, device="cuda")
+    large_steps = torch.ones(
+        (ranges_full.shape[0], large_caps.numel()),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    select_verify_budget(
+        large_latest,
+        request_slots=large_slots[:1],
+        seq_lens=large_lens[:1],
+        profile_ranges=ranges_full[:1],
+        profile_native_ms=native_full[:1],
+        profile_capacities=torch.full(
+            (large_caps.numel(),), large_bs, dtype=torch.int32, device="cuda"
+        ),
+        profile_step_ms=torch.ones(
+            (1, large_caps.numel()), dtype=torch.float32, device="cuda"
+        ),
+        selected_out=out,
+        padded_bs=large_bs,
+        context_advance=12,
+        min_batch_size=2,
+        min_gain=0.02,
+    )
+    with assert_no_triton_compile(_select_verify_budget_kernel):
+        select_verify_budget(
+            large_latest,
+            request_slots=large_slots,
+            seq_lens=large_lens,
+            profile_ranges=ranges_full,
+            profile_native_ms=native_full,
+            profile_capacities=large_caps,
+            profile_step_ms=large_steps,
+            selected_out=out,
+            padded_bs=large_bs,
+            context_advance=12,
+            min_batch_size=2,
+            min_gain=0.02,
+        )
         assert out[0].item() > 0

@@ -2978,8 +2978,9 @@ prefill; cumulative output probabilities remain rejected at startup. With
 `enable_dsv41_adaptive_dspark`, `--sampling-backend sonic` enables packed
 verify (`query_start_loc`) for chain sampling (`candidates`, `predicts`,
 `vocab_mask`, `output_logprobs`) while sampled speculative DSpark
-(`--enable-speculative-sampling`) remains restricted to FlashInfer; `--enable-dp-local-cuda-graph`
-supports both `greedy` and `sonic` without requiring adaptive DSpark. Chain
+(`--enable-speculative-sampling`) remains restricted to FlashInfer;
+`--enable-dp-local-cuda-graph` supports both `greedy` and `sonic` without
+requiring adaptive DSpark. Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted

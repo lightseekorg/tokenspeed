@@ -597,6 +597,7 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
 )
 @torch.inference_mode()
 def test_local_graph_device_budget_runs_independently_per_rank():
+    """Verify DP-local ranks select independent GPU budgets without Gloo."""
     world = int(os.environ["WORLD_SIZE"])
     rank = int(os.environ["RANK"])
     local_rank = int(os.environ["LOCAL_RANK"])
