@@ -171,9 +171,15 @@ def gluon_mm_a16w16_pipelined_gfx950(
     a_offs = rows[:, None] * K + offs_ak[None, :]
     b_offs = cols[None, :] * K + offs_bk[:, None]
 
+    # The weight copies are non-temporal (`.cg` sets `nt`): each weight byte
+    # is read by one program or by a few row tiles at about the same time,
+    # and without the hint its stream evicts the activation that every column
+    # tile re-reads (9-16% slower on MI350X for both registered shapes).
     for s in gl.static_range(NUM_STAGES - 1):
         async_copy.buffer_load_to_shared(smem_a.index(s), a_base, a_offs + s * BLOCK_K)
-        async_copy.buffer_load_to_shared(smem_b.index(s), b_base, b_offs + s * BLOCK_K)
+        async_copy.buffer_load_to_shared(
+            smem_b.index(s), b_base, b_offs + s * BLOCK_K, cache_modifier=".cg"
+        )
         async_copy.commit_group()
 
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
@@ -187,7 +193,9 @@ def gluon_mm_a16w16_pipelined_gfx950(
         k_next = gl.minimum(t + NUM_STAGES - 1, K_TILES - 1) * BLOCK_K
         refill = (t + NUM_STAGES - 1) % NUM_STAGES
         async_copy.buffer_load_to_shared(smem_a.index(refill), a_base, a_offs + k_next)
-        async_copy.buffer_load_to_shared(smem_b.index(refill), b_base, b_offs + k_next)
+        async_copy.buffer_load_to_shared(
+            smem_b.index(refill), b_base, b_offs + k_next, cache_modifier=".cg"
+        )
         async_copy.commit_group()
         a = async_copy.load_shared_relaxed(smem_a.index(t % NUM_STAGES), dot_a)
         b = async_copy.load_shared_relaxed(smem_b.index(t % NUM_STAGES), dot_b)

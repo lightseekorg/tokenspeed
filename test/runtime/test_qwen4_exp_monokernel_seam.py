@@ -53,6 +53,9 @@ from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
     UnquantizedLinearMethod,
 )
 from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod  # noqa: E402
+from tokenspeed.runtime.layers.moe.deferred_output import (  # noqa: E402
+    DeferredSharedGateMoEOutput,
+)
 from tokenspeed.runtime.layers.quantization.w8a8_fp8 import (  # noqa: E402
     W8A8Fp8Config,
 )
@@ -85,6 +88,7 @@ from tokenspeed.runtime.models.qwen4_exp_nextn import (  # noqa: E402
 from tokenspeed.runtime.utils.server_args import (  # noqa: E402
     DECODE_MONOKERNEL_ARCHITECTURES,
     decode_monokernel_refusal,
+    draft_takes_decode_monokernel,
 )
 
 
@@ -310,6 +314,48 @@ def test_a_monokernel_layer_runs_other_forwards_with_its_regular_code() -> None:
     assert out[0] is rows and layer.forwards == 1
 
 
+def _pending_moe_output(rows: int) -> DeferredSharedGateMoEOutput:
+    """The MoE output that a regular layer hands the next one pending."""
+    return DeferredSharedGateMoEOutput(
+        route_outputs=torch.zeros(rows * 2, 2),
+        route_rows=None,
+        route_weights=torch.zeros(rows, 2),
+        moe_input=torch.zeros(rows, 2),
+        shared_gate_weight=torch.zeros(2),
+        shared_output=torch.zeros(rows, 2),
+    )
+
+
+def test_a_pending_moe_output_takes_the_regular_code_or_fails_a_launch() -> None:
+    """A regular layer may hand its MoE output to the next layer pending.
+    The forward's rows are its MoE input's: past the kernels' plans the
+    layer runs its regular code with it; a launch refuses it (every layer of
+    a forward launches or none)."""
+    layer = _MonokernelLayer()
+    layer.monokernel_state = Qwen4ExpMonokernelState(
+        torch.device("cpu"), scratch_pairs=1, layers=1
+    )
+    pending = _pending_moe_output(9)
+    out = layer(
+        positions=None,
+        hidden_states=pending,
+        residual=(pending.moe_input,) * 3,
+        ctx=_decode_ctx(9, 9, None),
+        input_ids=None,
+    )
+    assert out[0] is pending and layer.forwards == 1
+    pending = _pending_moe_output(1)
+    with pytest.raises(RuntimeError, match="pending residual"):
+        layer(
+            positions=None,
+            hidden_states=pending,
+            residual=(pending.moe_input,) * 3,
+            ctx=_decode_ctx(1, 1, None),
+            input_ids=None,
+        )
+    assert layer.forwards == 1
+
+
 def test_a_launch_refuses_a_pending_residual() -> None:
     """Every layer of a forward launches or none does, so a launch never
     gets a pending residual. If one does, it fails instead of combining it."""
@@ -334,6 +380,19 @@ def test_the_switch_refuses_a_model_without_monokernels() -> None:
         assert decode_monokernel_refusal([architecture]) is None
     refusal = decode_monokernel_refusal(["Qwen3ForCausalLM"])
     assert refusal is not None and "Qwen3ForCausalLM" in refusal
+
+
+@pytest.mark.parametrize(
+    "architecture", ["Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"]
+)
+def test_a_qwen4_moe_target_and_its_draft_take_the_switch(architecture) -> None:
+    """A Qwen4 MoE checkpoint (the Qwen4-Exp layers at its own dimensions)
+    has monokernels, and so does its MTP draft (renamed to the Qwen4-Exp
+    draft architecture)."""
+    assert decode_monokernel_refusal([architecture]) is None
+    draft = ["Qwen4ExpForCausalLMNextN"]
+    assert draft_takes_decode_monokernel(True, [architecture], draft)
+    assert not draft_takes_decode_monokernel(False, [architecture], draft)
 
 
 @pytest.mark.parametrize("switch", [False, True])

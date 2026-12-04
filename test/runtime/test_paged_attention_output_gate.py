@@ -59,6 +59,9 @@ class _Backend:
     def gates_decode_output(self, layer: PagedAttention) -> bool:
         return self.gates
 
+    def attention_is_capture_ready(self, layer, forward_mode) -> bool:
+        return False
+
     def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx, **kwargs):
         gate = kwargs.pop("rmsnorm_output_gate", None)
         assert not kwargs
@@ -99,6 +102,12 @@ def test_attend_gates_once_where_the_backend_cannot(mode, gates):
 
 class _QueryBackend:
     """An extend backend whose attention output is its query rows."""
+
+    def __init__(self, capture_ready: bool = False) -> None:
+        self.capture_ready = capture_ready
+
+    def attention_is_capture_ready(self, layer, forward_mode) -> bool:
+        return self.capture_ready
 
     def forward(self, q, k, v, layer, pool, mode, bs, *, save_kv_cache, ctx):
         return q.reshape(q.shape[0], -1)
@@ -178,3 +187,35 @@ def test_captured_extend_gates_without_pinning_the_gate():
             inputs[:rows].normal_(generator=generator)
             capture.replay()
             torch.testing.assert_close(outputs[:rows], reference(inputs[:rows]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("capture_ready", [False, True], ids=["break", "inline"])
+def test_attend_breaks_unless_the_backend_metadata_is_capture_ready(capture_ready):
+    """A backend whose metadata for the layer sits at fixed addresses lets the
+    capture record attend inline; otherwise attend is an eager break. Both
+    replay the attention of new inputs."""
+    heads, head_dim, rows = 2, 64, 8
+    layer = PagedAttention(heads, head_dim, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_backend=_QueryBackend(capture_ready),
+        token_to_kv_pool=None,
+        bs=1,
+    )
+    inputs = torch.zeros(rows, heads * head_dim, device="cuda")
+
+    def forward():
+        q = (inputs * 2).view(rows, heads, head_dim)
+        return layer.attend(q, None, None, ctx) + 1
+
+    with active_forward(ctx):
+        forward()
+        torch.cuda.synchronize()
+        capture = BreakableCapture()
+        with capture:
+            output = forward()
+        assert capture.num_segments == (1 if capture_ready else 3)
+        inputs.normal_()
+        capture.replay()
+    torch.testing.assert_close(output, inputs * 2 + 1)

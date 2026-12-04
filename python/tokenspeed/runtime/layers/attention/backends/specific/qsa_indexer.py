@@ -26,6 +26,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention.qsa import qsa_prefill_capturable
+from tokenspeed_kernel.ops.attention.qsa.triton import (
+    QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
+    QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE,
+    qwen4_exp_qsa_prepare_metadata,
+)
+from tokenspeed_kernel.platform import pdl_enabled
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -45,12 +52,14 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
+    QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
 )
 from tokenspeed.runtime.layers.attention.qsa.verify_state import QSAVerifyState
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -70,6 +79,33 @@ class QSAIndexerMetadata:
     queries_per_request: int | None
     qsa_block_table: torch.Tensor
     recent_block_table: torch.Tensor
+
+
+@dataclass(frozen=True)
+class QSAPrefillRows:
+    """A prefill graph's QSA row metadata at fixed addresses, one entry per row.
+
+    The rows of a token bucket: the live requests' rows first, then padding
+    rows (position -1, request 0, no write location, no complete block). The
+    refresh before each use rewrites them in place; the captured indexer and
+    attention kernels read every bound from them on device.
+    """
+
+    logical_positions: torch.Tensor
+    request_indices: torch.Tensor
+    qsa_locs: torch.Tensor
+    recent_locs: torch.Tensor
+    complete_blocks: torch.Tensor
+
+    def leading(self, rows: int) -> QSAPrefillRows:
+        """The first ``rows`` entries of each field, at the same addresses."""
+        return QSAPrefillRows(
+            logical_positions=self.logical_positions[:rows],
+            request_indices=self.request_indices[:rows],
+            qsa_locs=self.qsa_locs[:rows],
+            recent_locs=self.recent_locs[:rows],
+            complete_blocks=self.complete_blocks[:rows],
+        )
 
 
 def qsa_indexer_table_specs(
@@ -125,6 +161,17 @@ class QSAIndexerBackend(AttentionBackend):
         self.forward_decode_metadata: QSAIndexerMetadata | None = None
         self._active_metadata: QSAIndexerMetadata | None = None
         self._verify_state: QSAVerifyState | None = None
+        # Prefill graphs: one row buffer as wide as the widest captured bucket
+        # (every captured shape uses its leading rows; replays run serially),
+        # the (tokens, requests) shapes whose inline captures read it, and the
+        # rows prepared for the current forward when it has such a shape.
+        self._prefill_row_storage: QSAPrefillRows | None = None
+        self._prefill_shapes: set[tuple[int, int]] = set()
+        self._prefill_rows: QSAPrefillRows | None = None
+        self._prefill_kernels_capturable: bool | None = None
+        # (compressed page tokens, recent page tokens, compress ratio) of the
+        # bound pool's QSA groups: the geometry the row metadata maps to.
+        self._row_geometry: tuple[int, int, int] | None = None
 
     def _table_specs_for(self, cache_pool: CachePool) -> tuple[GroupTableSpec, ...]:
         """Validate this view's indexer groups without publishing any state."""
@@ -142,6 +189,17 @@ class QSAIndexerBackend(AttentionBackend):
         self._table_specs = self._table_specs_for(cache_pool)
         if not self.is_draft and self.spec_num_tokens > 1:
             self._verify_state = QSAVerifyState(self._config, cache_pool)
+        # Captured graphs read the old pool's fields: graphs are released
+        # and recaptured with a new pool (init_prefill_graph_state).
+        specs = {spec.group_id: spec for spec in cache_pool.arena.cache_group_specs}
+        compressed = specs[QWEN4_EXP_QSA_CACHE_GROUP]
+        self._row_geometry = (
+            compressed.block_granularity,
+            specs[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].block_granularity,
+            compressed.entry_stride_tokens,
+        )
+        self._prefill_shapes.clear()
+        self._prefill_rows = None
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate target staging for this capacity and return its byte count."""
@@ -297,6 +355,7 @@ class QSAIndexerBackend(AttentionBackend):
             bs, seq_lens[:bs].clone(), lengths, max_seq_len, queries_per_request
         )
         self._active_metadata = None
+        self._prefill_rows = None
 
     def refresh_decode_metadata(
         self,
@@ -330,6 +389,202 @@ class QSAIndexerBackend(AttentionBackend):
             self._decode_views[bs] = metadata
         self.forward_decode_metadata = metadata
         self._active_metadata = None
+        self._prefill_rows = None
+
+    # ---- Prefill graphs (docs/design/unified_path.md, "QSA in the prefill graph")
+
+    def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
+        # Called before (re)capture, under the memory saver's attention-state
+        # region: the row buffer every captured shape reads.
+        del max_bs
+        device = self.device
+        self._prefill_row_storage = QSAPrefillRows(
+            logical_positions=torch.empty(
+                max_num_tokens, dtype=torch.int64, device=device
+            ),
+            request_indices=torch.empty(
+                max_num_tokens, dtype=torch.int32, device=device
+            ),
+            qsa_locs=torch.empty(
+                max_num_tokens,
+                dtype=QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
+                device=device,
+            ),
+            recent_locs=torch.empty(
+                max_num_tokens, dtype=QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE, device=device
+            ),
+            complete_blocks=torch.empty(
+                max_num_tokens, dtype=torch.int32, device=device
+            ),
+        )
+        self._prefill_shapes.clear()
+        self._prefill_rows = None
+
+    def _prefill_attention_capturable(self) -> bool:
+        """Whether the QSA kernels and the attention leaf read their bounds on device."""
+        from tokenspeed.runtime.layers.attention.backends.paged.qsa import (
+            QSAAttnBackend,
+        )
+
+        if self._prefill_kernels_capturable is None:
+            self._prefill_kernels_capturable = qsa_prefill_capturable(
+                self.dtype,
+                self._config.kv_cache_dtype,
+                self.dtype,
+                num_q_heads=self.num_qo_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                value_head_dim=self.head_dim,
+            )
+        leaves = [
+            leaf
+            for leaf in self.full_attn_backend.leaves.values()
+            if isinstance(leaf, QSAAttnBackend)
+        ]
+        return (
+            self._prefill_kernels_capturable
+            and len(leaves) == 1
+            and not leaves[0].prefill_reads_host_lengths
+        )
+
+    def admits_prefill_graph(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+    ) -> bool:
+        """Whether a prefill graph can capture the QSA indexer and attention.
+
+        A target pure extend whose kernels read every row bound on device
+        (``qsa_prefill_capturable``) and whose attention leaf sizes nothing
+        from host lengths (no BF16 prefill scratch). Draft views keep their
+        own graphs; a layerwise PD transfer keeps the breaks.
+        """
+        del bs
+        return (
+            not self.is_draft
+            and self.step_counter is None
+            and forward_mode.is_extend()
+            and self._tables is not None
+            and self._full_width_scores_fit(token_capacity)
+            and self._prefill_attention_capturable()
+        )
+
+    def scores_budget_bytes(self) -> int:
+        """FP32 block-score bytes one single-pass selection may materialize.
+
+        At least ``TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB`` and never less
+        than a decode step's worst case: every decode row of the widest batch
+        (``max_bs`` requests x ``spec_num_tokens`` rows) scored over the full
+        table width. A captured decode graph fixes that width, and the
+        scores kernel writes only each row's complete blocks, so the live
+        context does not change what a step needs. A smaller budget would
+        split the decode selection into several chunks that follow the
+        configured maximum length, not the batch.
+        """
+        if self._tables is None:
+            raise RuntimeError("QSA metadata must be allocated before forward")
+        decode_rows = self._tables.max_bs * self.spec_num_tokens
+        decode_bytes = (
+            decode_rows
+            * self.capacity_block_table(1).shape[1]
+            * QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE
+            * 4
+        )
+        return max(
+            envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20, decode_bytes
+        )
+
+    def _full_width_scores_fit(self, token_capacity: int) -> bool:
+        """Whether a bucket's block scores at the full table width fit the
+        single-pass logits budget the indexer selects with.
+
+        Wider buckets would select in streamed row chunks over the full width,
+        slower than the live-width selection their eager break runs, while
+        their GPU time already hides the break's host cost.
+        """
+        blocks = (
+            self.capacity_block_table(1).shape[1]
+            * QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE
+        )
+        return token_capacity * blocks * 4 <= self.scores_budget_bytes()
+
+    def prepare_prefill_metadata(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+    ) -> bool:
+        """Lay this forward's QSA rows out over ``token_capacity`` fixed rows.
+
+        Only a shape an inline capture retained (or is capturing) gets the
+        fixed rows; any other admitted forward keeps the per-forward layout
+        of ``qsa_forward_layout`` and the indexer and attention breaks.
+        """
+        if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
+            return False
+        key = (token_capacity, bs)
+        if key not in self._prefill_shapes and not capture:
+            return True
+        storage = self._prefill_row_storage
+        if storage is None or storage.logical_positions.shape[0] < token_capacity:
+            raise RuntimeError(
+                "QSA prefill rows exceed the capacity init_prefill_graph_state sized"
+            )
+        metadata = self.metadata_for(forward_mode)
+        actual_bs = metadata.seq_lens.shape[0]
+        if actual_bs > bs:
+            raise ValueError(
+                "QSA prefill rows: the forward exceeds the captured requests"
+            )
+        rows = storage.leading(token_capacity)
+        qsa_page_tokens, recent_page_tokens, compress_ratio = self._row_geometry
+        qwen4_exp_qsa_prepare_metadata(
+            metadata.seq_lens,
+            metadata.extend_seq_lens[:actual_bs],
+            token_capacity,
+            metadata.qsa_block_table,
+            qsa_page_tokens,
+            metadata.recent_block_table,
+            recent_page_tokens,
+            compress_ratio,
+            enable_pdl=pdl_enabled(),
+            out=(
+                rows.logical_positions,
+                rows.request_indices,
+                rows.qsa_locs,
+                rows.recent_locs,
+                rows.complete_blocks,
+            ),
+        )
+        if capture:
+            self._prefill_shapes.add(key)
+        self._prefill_rows = rows
+        return True
+
+    @property
+    def prefill_metadata_is_capture_ready(self) -> bool:
+        """Whether this forward's QSA rows are a captured shape's fixed rows."""
+        return self._prefill_rows is not None
+
+    def rows_are_capture_ready(self, forward_mode: ForwardMode) -> bool:
+        """Whether a breakable graph can record this forward's QSA layers inline.
+
+        A prefill graph's captured shape reads the fixed rows. A decode
+        forward (a drafter's decode steps) reads the per-batch-size decode
+        views, which every step refreshes in place as for the decode graphs:
+        the row layout is rebuilt from them inside the graph.
+        """
+        if forward_mode.is_decode():
+            return True
+        return self.prefill_metadata_is_capture_ready
+
+    def prefill_rows(self) -> QSAPrefillRows | None:
+        """This forward's fixed QSA rows, or None for a per-forward layout."""
+        return self._prefill_rows
+
+    def capacity_block_table(self, bs: int) -> torch.Tensor:
+        """The compressed-cache table at its full width, ``bs`` requests.
+
+        A captured block selection reads this view: its width, not the
+        forward's longest request, sizes the score grid, and each row's
+        complete-block count bounds its work on device.
+        """
+        return self._tables.table(QWEN4_EXP_QSA_CACHE_GROUP, bs)
 
     def metadata_for(self, forward_mode: ForwardMode) -> QSAIndexerMetadata:
         metadata = (

@@ -496,6 +496,26 @@ def test_qsa_raw_tables_refresh_in_place_and_clear_padding() -> None:
     assert snapshot_graph_metadata(indexer) == snapshot
 
 
+def test_qsa_scores_budget_covers_the_widest_decode_step(monkeypatch) -> None:
+    """One decode step's scores at the table width fit the single-pass budget
+    whatever the env floor says, so the selection never splits into chunks
+    that depend on the configured maximum length."""
+    root, indexer = _root_with_indexer(
+        _qsa_config(max_bs=4, is_draft=False, device="cpu"),
+        _qsa_pool(device="cpu", layer_offset=0),
+    )
+    root.init_cuda_graph_state(4)
+    width = indexer.capacity_block_table(1).shape[1] * 64
+    decode_bytes = 4 * 4 * width * 4  # max_bs x verify rows x blocks x FP32
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", "0")
+    assert indexer.scores_budget_bytes() == decode_bytes
+    assert indexer._full_width_scores_fit(16)
+    assert not indexer._full_width_scores_fit(17)
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", "256")
+    assert indexer.scores_budget_bytes() == 256 << 20
+    assert indexer._full_width_scores_fit(17)
+
+
 def test_qsa_indexer_requires_both_live_tables() -> None:
     root, indexer = _root_with_indexer(
         _qsa_config(max_bs=4, is_draft=False, device="cpu"),
@@ -774,6 +794,163 @@ def test_qsa_split_key_writes_in_padded_tiles_match_one_write() -> None:
     raw, compressed, _ = whole
     assert compressed[1, 0].any() and compressed[2, 0].any()
     assert raw[1].any() and raw[2].any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_qsa_indexer_replays_inline_over_prepared_rows(monkeypatch) -> None:
+    """One inline-recorded indexer capture replays live batches of one to four
+    requests, matching the eager forward's selected slots and index caches."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+    from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer
+    from tokenspeed.runtime.layers.rotary_embedding import get_rope
+
+    device, bucket, slots = "cuda", 32, 4
+    spec = MHAConfig(
+        backend_name="mha",
+        num_attention_heads=2,
+        num_kv_heads=1,
+        head_dim=128,
+        attn_tp_size=1,
+        cache_layer_types=(),
+        sliding_window_tokens=None,
+    )
+    config = replace(
+        _qsa_config(max_bs=slots, is_draft=False, device=device), components=(spec,)
+    )
+    pool = make_qsa_pool_for_layers(
+        device=device,
+        layer_ids=(1,),
+        field_layer_offset=0,
+        num_layers=2,
+        num_lcm_blocks=8,
+        kv_head_dim=128,
+        enable_memory_saver=False,
+    )
+    root, indexer = _root_with_indexer(config, pool)
+    root.init_cuda_graph_state(slots)
+    root.init_prefill_graph_state(bucket, slots)
+    if not indexer.admits_prefill_graph(bucket, slots, ForwardMode.EXTEND):
+        pytest.skip("the selected QSA kernels do not read their bounds on device")
+    # The router's full-attention table: one stable stack, as its group view.
+    full_table = torch.zeros((slots, 4), dtype=torch.int32, device=device)
+    monkeypatch.setattr(
+        indexer.full_attn_backend,
+        "group_view",
+        lambda group_id, bs: SimpleNamespace(
+            page_table=full_table[:bs], kernel_page_size=256
+        ),
+    )
+    torch.manual_seed(0)
+    model_config = PretrainedConfig(
+        hidden_size=16,
+        rms_norm_eps=1e-6,
+        indexer_n_heads=1,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+    )
+    rotary = get_rope(8, rotary_dim=8, max_position=1024, base=10000)
+    layer = QSAIndexer(
+        model_config, layer_id=1, quant_config=None, prefix="indexer", rotary_emb=rotary
+    ).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        layer.index_qk_proj.weight.normal_()
+
+    def begin(batch):
+        """Scheduler metadata of ``(prefix, new tokens)`` requests, page 1 + r."""
+        bs = len(batch)
+        prefixes = torch.tensor([p for p, _ in batch], dtype=torch.int32)
+        lengths = torch.tensor([n for _, n in batch], dtype=torch.int32)
+        pages = torch.arange(1, bs + 1, dtype=torch.int32).unsqueeze(1)
+        full_table.zero_()
+        full_table[:bs, 0] = pages[:, 0]
+        root.sparse_topk.clear()
+        indexer.init_forward_metadata(
+            bs,
+            bs,
+            torch.arange(bs, device=device),
+            (prefixes + lengths).to(device),
+            ForwardMode.EXTEND,
+            block_tables={
+                gid: pages.to(device)
+                for gid in (QWEN4_EXP_QSA_CACHE_GROUP, QWEN4_EXP_QSA_RECENT_CACHE_GROUP)
+            },
+            extend_seq_lens=lengths.to(device),
+            extend_seq_lens_cpu=lengths,
+            extend_prefix_lens=prefixes.to(device),
+            extend_prefix_lens_cpu=prefixes,
+            extend_replay_lens_cpu=torch.zeros_like(prefixes),
+            extend_prompt_lens_cpu=prefixes + lengths,
+            extend_with_prefix=bool(prefixes.any()),
+            query_shard=None,
+        )
+        positions = torch.cat([torch.arange(p, p + n) for p, n in batch])
+        return (
+            SimpleNamespace(
+                attn_backend=root,
+                token_to_kv_pool=pool,
+                bs=bs,
+                num_extends=bs,
+                forward_mode=ForwardMode.EXTEND,
+                draft_narrowing=None,
+            ),
+            positions.to(device),
+        )
+
+    def caches():
+        return [cache.clone() for cache in layer.cache_fields(pool)]
+
+    def reset():
+        for cache in layer.cache_fields(pool):
+            cache.zero_()
+
+    static_hidden = torch.zeros((bucket, 16), device=device, dtype=torch.bfloat16)
+    static_positions = torch.zeros(bucket, dtype=torch.int64, device=device)
+    dummy, _ = begin([(0, bucket // slots)] * slots)
+    with torch.inference_mode():
+        assert indexer.prepare_prefill_metadata(
+            bucket, slots, ForwardMode.EXTEND, capture=True
+        )
+        layer(static_hidden, static_positions, dummy)
+        torch.cuda.synchronize()
+        graph = BreakableCapture()
+        with active_forward(dummy), graph:
+            selected = layer(static_hidden, static_positions, dummy)
+    assert graph.num_segments == 1  # no break: the indexer is recorded inline
+
+    for batch in ([(0, 30)], [(5, 1), (700, 13), (0, 3), (64, 9)]):
+        live = sum(n for _, n in batch)
+        hidden = torch.randn((live, 16), device=device, dtype=torch.bfloat16)
+        ctx, positions = begin(batch)
+        reset()
+        with torch.inference_mode():
+            expected = layer(hidden, positions, ctx).clone()
+        expected_caches = caches()
+        ctx, positions = begin(batch)
+        assert indexer.prepare_prefill_metadata(
+            bucket, slots, ForwardMode.EXTEND, capture=False
+        )
+        static_hidden[:live].copy_(hidden)
+        static_positions[:live].copy_(positions)
+        reset()
+        with active_forward(ctx):
+            graph.replay()
+        torch.cuda.synchronize()
+        # A selection is a set of slots per row.
+        assert torch.equal(
+            selected[:live].sort(dim=1).values, expected.sort(dim=1).values
+        )
+        assert bool((selected[live:] <= 0).all())
+        for name, actual, reference in zip(
+            ("raw", "compressed", "rope"), caches(), expected_caches, strict=True
+        ):
+            assert torch.equal(actual, reference), name
 
 
 if __name__ == "__main__":

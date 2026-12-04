@@ -62,6 +62,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
     cache_field_plane,
 )
+from tokenspeed.runtime.utils.tensor import upload_packed
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.configs.base import (
@@ -82,6 +83,50 @@ class PLEForwardMetadata:
     # The in-forward State checkpoints this extend forward writes (the PLE
     # context and short-conv windows at each), or None.
     state_checkpoints: InForwardStateCheckpoints | None = None
+
+
+@dataclass(frozen=True)
+class PLEPrefillIndex:
+    """A prefill graph's PLE row index at fixed addresses.
+
+    ``req``/``col`` give each of a token bucket's rows its request and its
+    position in it; rows past the live tokens (``live_rows``) continue the
+    last live request past its length, so they read in-bounds rows and never
+    reach a request's final state, and the layer zeroes their output. ``lengths``/``starts``/blocks hold one entry per request
+    slot; an unused slot has no tokens and block ``-1`` (no state read or
+    write). ``checkpoint_offsets``/``checkpoint_blocks`` hold each slot's
+    in-forward State checkpoint: the tokens of its chunk before it and the
+    block that stores it, or offset 0 and block ``-1`` for a slot that
+    writes none, which the page writer skips. The refresh before each use
+    rewrites them in place.
+    """
+
+    req: torch.Tensor
+    col: torch.Tensor
+    lengths: torch.Tensor
+    starts: torch.Tensor
+    input_blocks: torch.Tensor
+    output_blocks: torch.Tensor
+    checkpoint_offsets: torch.Tensor
+    checkpoint_blocks: torch.Tensor
+    positions: torch.Tensor
+    # ``[1]``: the live token count; the layer zeroes its output rows past it.
+    live_rows: torch.Tensor
+
+    def leading(self, rows: int, bs: int) -> PLEPrefillIndex:
+        """The first ``rows`` token rows and ``bs`` request slots, in place."""
+        return PLEPrefillIndex(
+            req=self.req[:rows],
+            col=self.col[:rows],
+            lengths=self.lengths[:bs],
+            starts=self.starts[:bs],
+            input_blocks=self.input_blocks[:bs],
+            output_blocks=self.output_blocks[:bs],
+            checkpoint_offsets=self.checkpoint_offsets[:bs],
+            checkpoint_blocks=self.checkpoint_blocks[:bs],
+            positions=self.positions[:rows],
+            live_rows=self.live_rows,
+        )
 
 
 class Qwen4ExpPLEBackend(AttentionBackend):
@@ -107,6 +152,13 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         self._decode_input_blocks: torch.Tensor | None = None
         self._decode_output_blocks: torch.Tensor | None = None
         self._decode_views_by_bs: dict[int, PLEForwardMetadata] = {}
+        # Prefill graphs: one index as wide as the widest captured bucket and
+        # the most requests (every captured shape uses its leading entries;
+        # replays run serially), the (tokens, requests) shapes whose inline
+        # captures read it, and the index prepared for the current forward.
+        self._prefill_index_storage: PLEPrefillIndex | None = None
+        self._prefill_shapes: set[tuple[int, int]] = set()
+        self._prefill_index: PLEPrefillIndex | None = None
 
     def _cache_fields(
         self, cache_pool: CachePool
@@ -166,6 +218,10 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         self._ple_verify_tables = None
         self._ple_commit_rows = None
         self._verify_commit_ctx = None
+        # Captured graphs read the old pool's fields: graphs are released
+        # and recaptured with a new pool (init_prefill_graph_state).
+        self._prefill_shapes.clear()
+        self._prefill_index = None
 
     def _block_rows(self, block_tables: Mapping[str, torch.Tensor]) -> torch.Tensor:
         rows = block_tables.get(QWEN4_EXP_PLE_CACHE_GROUP)
@@ -235,6 +291,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         )
         self._verify_commit_ctx = None
         self.forward_metadata = None
+        self._prefill_index = None
         if not (forward_mode.is_extend_or_mixed() or forward_mode.is_idle()):
             raise RuntimeError(
                 "PLE decode metadata goes through refresh_decode_metadata"
@@ -290,6 +347,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         del req_pool_indices, kwargs
         self._verify_commit_ctx = None
         self.forward_metadata = None
+        self._prefill_index = None
         if not forward_mode.is_decode_or_idle():
             raise ValueError("PLE decode refresh requires decode or idle mode")
         if not 0 <= actual_bs <= bs:
@@ -319,6 +377,139 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 metadata.input_blocks[:actual_bs].copy_(input_blocks)
                 metadata.output_blocks[:actual_bs].copy_(output_blocks)
         self.forward_metadata = metadata
+
+    # ---- Prefill graphs (docs/design/unified_path.md, "PLE in the prefill graph")
+
+    def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
+        # Called before (re)capture, under the memory saver's attention-state
+        # region: the index every captured shape reads.
+        if not self._conv_field_ids:
+            return
+        device = self.device
+
+        def rows(count: int, dtype: torch.dtype) -> torch.Tensor:
+            return torch.zeros(count, dtype=dtype, device=device)
+
+        self._prefill_index_storage = PLEPrefillIndex(
+            req=rows(max_num_tokens, torch.long),
+            col=rows(max_num_tokens, torch.long),
+            lengths=rows(max_bs, torch.long),
+            starts=rows(max_bs, torch.long),
+            input_blocks=rows(max_bs, torch.int32),
+            output_blocks=rows(max_bs, torch.int32),
+            checkpoint_offsets=rows(max_bs, torch.long),
+            checkpoint_blocks=rows(max_bs, torch.int32),
+            positions=torch.arange(max_num_tokens, dtype=torch.long, device=device),
+            live_rows=rows(1, torch.long),
+        )
+        self._prefill_shapes.clear()
+        self._prefill_index = None
+
+    def admits_prefill_graph(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+    ) -> bool:
+        """Whether a prefill graph can capture the PLE layer for this shape.
+
+        A target pure extend: the layer's kernels take each row's request
+        and position and each request's length, start and blocks from device
+        tensors. A layerwise PD transfer keeps the break.
+        """
+        del token_capacity, bs
+        return (
+            bool(self._conv_field_ids)
+            and self.step_counter is None
+            and forward_mode.is_extend()
+        )
+
+    def prepare_prefill_metadata(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+    ) -> bool:
+        """Lay this forward's PLE rows out over ``token_capacity`` fixed rows.
+
+        Only a shape an inline capture retained (or is capturing) gets the
+        fixed index; any other forward keeps the live layout and the PLE
+        break. A retained shape's graph recorded the layer over the index,
+        so every forward that replays it is laid out here, its in-forward
+        State checkpoints included: each goes to its request's slot.
+        """
+        if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
+            return False
+        key = (token_capacity, bs)
+        if key not in self._prefill_shapes and not capture:
+            return True
+        metadata = self.forward_metadata
+        if metadata is None:
+            raise RuntimeError("Qwen4-Exp PLE metadata was not prepared")
+        storage = self._prefill_index_storage
+        if (
+            storage is None
+            or storage.req.shape[0] < token_capacity
+            or storage.lengths.shape[0] < bs
+        ):
+            raise RuntimeError(
+                "PLE prefill rows exceed the capacity init_prefill_graph_state sized"
+            )
+        lengths = metadata.query_lengths
+        live_bs, live_tokens = len(lengths), sum(lengths)
+        if not 0 < live_bs <= bs or live_tokens > token_capacity:
+            raise ValueError("PLE prefill rows: the forward exceeds the captured shape")
+        index = storage.leading(token_capacity, bs)
+        # Unused slots: no tokens, starting at the live total.
+        slot_lengths = [*lengths, *([0] * (bs - live_bs))]
+        slot_starts = [sum(slot_lengths[:slot]) for slot in range(bs)]
+        # A slot without an in-forward checkpoint: offset 0 and no block.
+        slot_checkpoint_offsets = [0] * bs
+        checkpoints = metadata.state_checkpoints
+        if checkpoints is not None:
+            for row, offset in zip(
+                checkpoints.rows.tolist(), checkpoints.offsets.tolist(), strict=True
+            ):
+                slot_checkpoint_offsets[row] = offset
+        # One pinned, stream-ordered upload: no host wait on queued work.
+        slot_values, live_rows = upload_packed(
+            (
+                torch.tensor(
+                    [slot_lengths, slot_starts, slot_checkpoint_offsets],
+                    dtype=torch.long,
+                ),
+                torch.tensor([live_tokens], dtype=torch.long),
+            ),
+            self.device,
+        )
+        index.lengths.copy_(slot_values[0])
+        index.starts.copy_(slot_values[1])
+        index.checkpoint_offsets.copy_(slot_values[2])
+        index.live_rows.copy_(live_rows)
+        # Rows past the live tokens continue the last live request.
+        torch.searchsorted(
+            index.starts[1:live_bs] if live_bs > 1 else index.starts[:0],
+            index.positions,
+            right=True,
+            out=index.req,
+        )
+        torch.sub(index.positions, index.starts[index.req], out=index.col)
+        index.input_blocks.fill_(-1)
+        index.output_blocks.fill_(-1)
+        index.input_blocks[:live_bs].copy_(metadata.input_blocks[:live_bs])
+        index.output_blocks[:live_bs].copy_(metadata.output_blocks[:live_bs])
+        index.checkpoint_blocks.fill_(-1)
+        if checkpoints is not None:
+            index.checkpoint_blocks[checkpoints.device_rows] = (
+                checkpoints.blocks_by_group[QWEN4_EXP_PLE_CACHE_GROUP]
+            )
+        if capture:
+            self._prefill_shapes.add(key)
+        self._prefill_index = index
+        return True
+
+    @property
+    def prefill_metadata_is_capture_ready(self) -> bool:
+        """Whether this forward's PLE rows are a captured shape's fixed index."""
+        return self._prefill_index is not None
+
+    def prefill_index(self) -> PLEPrefillIndex | None:
+        """This forward's fixed PLE index, or None for the live layout."""
+        return self._prefill_index
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate rollback rows once and return the recipe-budgeted bytes."""

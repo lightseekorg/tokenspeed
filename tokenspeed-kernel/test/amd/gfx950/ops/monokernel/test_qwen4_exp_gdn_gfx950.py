@@ -18,13 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3.8-Flash-Next Gated DeltaNet stages of the decode monokernel."""
+"""Qwen4-Exp Gated DeltaNet stages of the decode monokernel, at the
+Qwen3.8-Flash-Next and Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from qwen4_exp_reference import a16w8, fp8_rows
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -34,6 +34,11 @@ from monokernel_testing import (  # noqa: E402
     fill,
     payloads,
     softplus,
+)
+from qwen4_exp_reference import (  # noqa: E402
+    GEOMETRIES,
+    a16w8,
+    fp8_rows,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
@@ -52,10 +57,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
     bf16_tiles,
 )
 
-HIDDEN, QKV, VALUE, HEAD = 2560, 10240, 6144, 128
+HEAD = 128
 STEP = 9
 TAG = launch_tag(STEP, 0)
-PLAN = delta_plan(False, 1, 1, "mxfp4").only(("b1", "b3"))
 
 
 @gluon.jit
@@ -83,21 +87,25 @@ def _gdn_kernel(
 # "fp8": a weight-only FP8 in_proj_qkvzba (E4M3 rows, FP32 row scales), whose
 # projections match TokenSpeed's FP8-weight decode GEMV.
 @pytest.mark.parametrize("weights_format", ["bf16", "fp8"])
-def test_gated_deltanet_matches_tokenspeed_math(weights_format):
+@pytest.mark.parametrize("geo", GEOMETRIES)
+def test_gated_deltanet_matches_tokenspeed_math(geo, weights_format):
+    HIDDEN, QKV, VALUE, VH = geo.hidden, geo.qkv, geo.value, geo.value_heads
+    KEY = geo.key_heads * HEAD
+    PLAN = delta_plan(geo.delta_dims(), False, 1, 1, "mxfp4").only(("b1", "b3"))
     torch.manual_seed(0)
     dev = "cuda"
     mixed = torch.randn(HIDDEN, device=dev).bfloat16()
     # in_proj_qkvzba: q | k | v, z, then b | a.
-    in_proj = (torch.randn(QKV + VALUE + 96, HIDDEN, device=dev) * 0.02).bfloat16()
+    in_proj = (torch.randn(QKV + VALUE + 2 * VH, HIDDEN, device=dev) * 0.02).bfloat16()
     in_scale = None
     if weights_format == "fp8":
         in_proj, in_scale = fp8_rows(in_proj)
     conv_w = (torch.randn(QKV, 4, device=dev) * 0.5).bfloat16()
     conv_state = torch.randn(3, QKV, 3, device=dev).bfloat16()
-    a_log = torch.randn(48, device=dev) * 0.5
-    dt_bias = torch.randn(48, device=dev) * 0.5
+    a_log = torch.randn(VH, device=dev) * 0.5
+    dt_bias = torch.randn(VH, device=dev) * 0.5
     norm_w = (1 + 0.1 * torch.randn(HEAD, device=dev)).bfloat16()
-    ssm = torch.randn(3, 48, HEAD, HEAD, device=dev) * 0.1
+    ssm = torch.randn(3, VH, HEAD, HEAD, device=dev) * 0.1
     slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
     conv_before, ssm_before = conv_state.clone(), ssm.clone()
 
@@ -150,7 +158,7 @@ def test_gated_deltanet_matches_tokenspeed_math(weights_format):
     conv = window * conv_w.float()
     conv = conv[:, 0] + conv[:, 1] + conv[:, 2] + conv[:, 3]
     qkv = (conv * torch.sigmoid(conv)).bfloat16()
-    got = payloads(scratch, PLAN, "qkvz", 8192, TAG).view(torch.bfloat16)
+    got = payloads(scratch, PLAN, "qkvz", (QKV + VALUE) // 2, TAG).view(torch.bfloat16)
     torch.testing.assert_close(got[:QKV].float(), qkv.float(), rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(
         got[QKV:].float(), proj[QKV : QKV + VALUE].float(), rtol=1e-2, atol=1e-2
@@ -168,17 +176,17 @@ def test_gated_deltanet_matches_tokenspeed_math(weights_format):
     assert torch.equal(conv_state[1], conv_before[1])
 
     ba = proj[QKV + VALUE :].float()
-    got_ba = payloads(scratch, PLAN, "ba", 96, TAG).view(torch.float32)
+    got_ba = payloads(scratch, PLAN, "ba", 2 * VH, TAG).view(torch.float32)
     torch.testing.assert_close(got_ba, ba, rtol=1e-2, atol=1e-3)
 
     # Recurrence and gated norm on the kernel's own projections.
-    q, k, v = got[:QKV].float().split([2048, 2048, VALUE])
+    q, k, v = got[:QKV].float().split([KEY, KEY, VALUE])
     z = got[QKV:].float()
-    b, a = got_ba.split(48)
+    b, a = got_ba.split(VH)
     ref_state = ssm_before[1].clone()
     outputs = []
-    for vh in range(48):
-        kh = vh // 3
+    for vh in range(VH):
+        kh = vh // (VH // geo.key_heads)
         qn = q[kh * HEAD : (kh + 1) * HEAD]
         kn = k[kh * HEAD : (kh + 1) * HEAD]
         qn = qn / torch.sqrt((qn * qn).sum() + 1e-6)
@@ -195,5 +203,5 @@ def test_gated_deltanet_matches_tokenspeed_math(weights_format):
     torch.testing.assert_close(ssm[2], ref_state, rtol=1e-4, atol=1e-5)
     assert torch.equal(ssm[1], ssm_before[1])
     y = torch.cat(outputs)
-    obf = payloads(scratch, PLAN, "obf", 3072, TAG).view(torch.bfloat16)
+    obf = payloads(scratch, PLAN, "obf", VALUE // 2, TAG).view(torch.bfloat16)
     torch.testing.assert_close(obf.float(), y, rtol=1e-2, atol=1e-2)

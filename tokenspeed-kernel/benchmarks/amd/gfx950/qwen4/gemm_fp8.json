@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "qwen4.gemm.mm/tp1-gdn_in_proj-n12352-k2048-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8,
+            16,
+            32,
+            48,
+            64,
+            96,
+            128,
+            256
+          ],
+          "N": 12352,
+          "K": 2048,
+          "quant": "fp8",
+          "out_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5900
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "qwen4.gemm.mm/tp1-attn_qkv-n9216-k2048-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8,
+            16,
+            32,
+            48,
+            64,
+            96,
+            128,
+            256
+          ],
+          "N": 9216,
+          "K": 2048,
+          "quant": "fp8",
+          "out_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5901
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "qwen4.gemm.mm/tp1-o_proj-n2048-k4096-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8,
+            16,
+            32,
+            48,
+            64,
+            96,
+            128,
+            256
+          ],
+          "N": 2048,
+          "K": 4096,
+          "quant": "fp8",
+          "out_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5902
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "qwen4.gemm.mm/tp1-qsa_indexer-n640-k2048-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8,
+            16,
+            32,
+            48,
+            64,
+            96,
+            128,
+            256
+          ],
+          "N": 640,
+          "K": 2048,
+          "quant": "fp8",
+          "out_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5903
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

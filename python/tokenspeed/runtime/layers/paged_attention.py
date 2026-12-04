@@ -282,7 +282,6 @@ class PagedAttention(nn.Module):
             q, k, v = out.q, out.k, out.v
         return self.attend(q, k, v, ctx, **kwargs)
 
-    @break_point
     def attend(
         self,
         q: torch.Tensor,
@@ -292,16 +291,47 @@ class PagedAttention(nn.Module):
         rmsnorm_output_gate: RMSNormOutputGate | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Core attention over prepared inputs, the eager break: the prologue's
-        query and, for a forward that is not a decode, its returned key and
-        value rows. A model that runs :meth:`prologue` inside its own stream
-        scope calls this afterwards.
+        """Core attention over prepared inputs: the prologue's query and, for
+        a forward that is not a decode, its returned key and value rows. A
+        model that runs :meth:`prologue` inside its own stream scope calls
+        this afterwards.
+
+        It is an eager break of a breakable graph unless the backend reports
+        this forward's metadata for the layer at fixed addresses
+        (``AttentionBackend.attention_is_capture_ready``); the graph then
+        records it inline.
 
         ``rmsnorm_output_gate`` returns the gated output instead. A decode
         whose backend ``gates_decode_output`` applies it where the kernel
         stores the output, with the same bits; every other forward runs the
         separate ``weightless_rmsnorm_gated_sigmoid`` after.
         """
+        if ctx.attn_backend.attention_is_capture_ready(self, ctx.forward_mode):
+            return self._attend(q, k, v, ctx, rmsnorm_output_gate, **kwargs)
+        return self._attend_break(q, k, v, ctx, rmsnorm_output_gate, **kwargs)
+
+    @break_point
+    def _attend_break(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        ctx: ForwardContext,
+        rmsnorm_output_gate: RMSNormOutputGate | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """:meth:`attend` as an eager break over the live metadata."""
+        return self._attend(q, k, v, ctx, rmsnorm_output_gate, **kwargs)
+
+    def _attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        ctx: ForwardContext,
+        rmsnorm_output_gate: RMSNormOutputGate | None,
+        **kwargs,
+    ) -> torch.Tensor:
         if k is not None:
             k = k.view(-1, self.tp_k_head_num, self.qk_head_dim)
             v = v.view(-1, self.tp_v_head_num, self.v_head_dim)

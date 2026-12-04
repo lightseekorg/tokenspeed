@@ -1,3 +1,14 @@
+## Row index and padded extents
+
+`ple_ngram_ids` and `ple_conv_sequences` take each row's request and position
+(`req`, `col`) and each request's length and first row (`lengths`, `starts`)
+from device tensors, and size their launches from the row and request counts
+alone. A prefill graph's fixed index over a token bucket may hold rows past
+the live tokens that continue the last request past its length (they read
+in-bounds rows) and request slots with no tokens; final states come from
+`lengths`/`starts` only, so the live rows and states equal the unpadded call.
+The page gather and scatter skip non-positive block ids.
+
 ## Host embedding cache
 
 The CUDA host lookup can cache BF16 or scalar-scaled FP8 embedding rows in HBM

@@ -56,7 +56,8 @@ QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE = torch.int64
 LOG2E = math.log2(math.e)
 
 
-@triton.jit
+# The request and row counts vary per forward: one compiled variant serves all.
+@triton.jit(do_not_specialize=["num_requests", "num_rows"])
 def _qwen4_exp_qsa_prepare_metadata_kernel(
     seq_lens,
     query_lengths,
@@ -68,6 +69,8 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
     recent_locs,
     complete_blocks,
     draft_logical_positions,
+    num_requests,
+    num_rows,
     uniform_len,
     qsa_page_size,
     recent_page_size,
@@ -88,6 +91,25 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
     request = tl.program_id(0)
+    if request == num_requests:
+        # The last program marks the rows past the requests' rows as padding:
+        # no position (-1), request 0, no write location and no complete
+        # block, so they write nothing and select no slot.
+        if HAS_UNIFORM:
+            live_rows = num_requests.to(tl.int64) * uniform_len
+        else:
+            live_rows = tl.zeros((), dtype=tl.int64)
+            for other in range(0, num_requests):
+                live_rows += tl.load(query_lengths + other * stride_len_b).to(tl.int64)
+        for offset in range(live_rows, num_rows, BLOCK):
+            rows = offset + tl.arange(0, BLOCK)
+            mask = rows < num_rows
+            tl.store(positions + rows, tl.full((BLOCK,), -1, tl.int64), mask=mask)
+            tl.store(requests + rows, tl.zeros((BLOCK,), tl.int32), mask=mask)
+            tl.store(qsa_locs + rows, tl.zeros((BLOCK,), tl.int64), mask=mask)
+            tl.store(recent_locs + rows, tl.zeros((BLOCK,), tl.int64), mask=mask)
+            tl.store(complete_blocks + rows, tl.zeros((BLOCK,), tl.int32), mask=mask)
+        return
     if HAS_UNIFORM:
         length = tl.full((), uniform_len, tl.int64)
         start = request.to(tl.int64) * uniform_len
@@ -164,6 +186,7 @@ def qwen4_exp_qsa_prepare_metadata(
     *,
     enable_pdl: bool,
     draft_logical_positions: torch.Tensor | None = None,
+    out: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -176,11 +199,14 @@ def qwen4_exp_qsa_prepare_metadata(
     The kernel expands request lengths, maps both QSA cache groups, derives
     complete compressed-block counts, and optionally invalidates draft scratch
     tags in the same request CTA so the first MTP step needs no separate fill.
+    Rows past the requests' rows (a padded extent, such as a prefill graph's
+    token bucket) are padding: position -1, request 0, write locations 0 and
+    no complete block, so the QSA writers skip them and they select no slot.
 
     Args:
         seq_lens: Sequence length per request.
         query_lengths: Per-request row counts or one uniform Python integer.
-        total_tokens: Total flattened query rows.
+        total_tokens: Total flattened query rows, at least the requests' rows.
         qsa_page_table: Raw compressed-cache block ids, with holes and padding
             normalized to zero; one entry per logical page.
         qsa_page_size: Logical tokens covered by a compressed page.
@@ -189,6 +215,9 @@ def qwen4_exp_qsa_prepare_metadata(
         compress_ratio: Raw tokens represented by one compressed key.
         enable_pdl: Enable NVIDIA programmatic dependent launch.
         draft_logical_positions: Optional request-local draft tags to reset.
+        out: Optional destinations for the five results, each contiguous with
+            the result's dtype and ``total_tokens`` entries (a caller keeping
+            them at fixed addresses, such as a captured graph's metadata).
 
     Returns:
         Int64 logical positions, int32 request ids, int64 compressed-cache
@@ -199,19 +228,26 @@ def qwen4_exp_qsa_prepare_metadata(
 
     batch = seq_lens.shape[0]
     device = seq_lens.device
-    outputs = (
-        torch.empty((total_tokens,), dtype=torch.int64, device=device),
-        torch.empty((total_tokens,), dtype=torch.int32, device=device),
-        torch.empty(
-            (total_tokens,),
-            dtype=QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
-            device=device,
-        ),
-        torch.empty(
-            (total_tokens,), dtype=QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE, device=device
-        ),
-        torch.empty((total_tokens,), dtype=torch.int32, device=device),
+    dtypes = (
+        torch.int64,
+        torch.int32,
+        QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
+        QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE,
+        torch.int32,
     )
+    if out is None:
+        outputs = tuple(
+            torch.empty((total_tokens,), dtype=dtype, device=device) for dtype in dtypes
+        )
+    else:
+        if len(out) != len(dtypes) or any(
+            tensor.shape != (total_tokens,)
+            or tensor.dtype != dtype
+            or not tensor.is_contiguous()
+            for tensor, dtype in zip(out, dtypes, strict=False)
+        ):
+            raise ValueError("QSA metadata outputs have invalid shapes or dtypes")
+        outputs = tuple(out)
     if not total_tokens or not batch:
         return outputs
     if isinstance(query_lengths, int):
@@ -219,8 +255,8 @@ def qwen4_exp_qsa_prepare_metadata(
         lengths_arg = seq_lens
         stride_len_b = 0
         has_uniform = True
-        if uniform_len * batch != total_tokens:
-            raise ValueError("uniform QSA query length does not match total tokens")
+        if uniform_len * batch > total_tokens:
+            raise ValueError("uniform QSA query rows exceed the total tokens")
     else:
         if query_lengths.shape[0] < batch:
             raise ValueError("QSA query lengths need one entry per request")
@@ -237,13 +273,16 @@ def qwen4_exp_qsa_prepare_metadata(
         draft_arg = draft_logical_positions
         stride_dlp_r = draft_logical_positions.stride(0)
         stride_dlp_s = draft_logical_positions.stride(1)
-    kernel_launcher(_qwen4_exp_qsa_prepare_metadata_kernel, (batch,))(
+    # One program per request, then the program that marks padding rows.
+    kernel_launcher(_qwen4_exp_qsa_prepare_metadata_kernel, (batch + 1,))(
         seq_lens,
         lengths_arg,
         qsa_page_table,
         recent_page_table,
         *outputs,
         draft_arg,
+        batch,
+        total_tokens,
         uniform_len,
         qsa_page_size,
         recent_page_size,

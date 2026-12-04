@@ -353,3 +353,48 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     stream.synchronize()
     assert _scratch_cache_keys_for(x, stream)
     torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
+def test_warmup_covers_every_row_tier_and_output_dtype():
+    """Startup warms one launch; the sampler then launches any row count with
+    its int32 buffer or the default int64 output, each its own binary."""
+    from utils import assert_warmup_covers
+
+    vocab = MODEL_VOCABS["dsv4"]
+    logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
+    kernels = (
+        argmax_impl.gluon_argmax_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_block_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_count_gfx950,
+    )
+
+    def run(rows: int) -> None:
+        for out in (None, torch.empty(rows, dtype=torch.int32, device="cuda")):
+            result = argmax_impl.launch_gluon_argmax_gfx950(logits[:rows], out=out)
+            torch.testing.assert_close(
+                result.long(), torch.argmax(logits[:rows], dim=-1), atol=0, rtol=0
+            )
+
+    assert_warmup_covers(
+        kernels,
+        lambda: argmax_impl.launch_gluon_argmax_gfx950(
+            logits[:4],
+            out=torch.empty(4, dtype=torch.int64, device="cuda"),
+            warm_variants=True,
+        ),
+        run,
+        (1, 2, 3, 4, 5, 8, 17, 32, 33, 48, 64, 65, 100, 128, 129, 256),
+    )
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
+def test_warmup_row_tiers_cover_every_config():
+    """``_SELECT_TIER_ROWS`` must hit every outcome of ``_select_config``."""
+    for vocab in MODEL_VOCABS.values():
+        warmed = {
+            argmax_impl._select_config(rows, vocab)
+            for rows in argmax_impl._SELECT_TIER_ROWS
+        }
+        reachable = {argmax_impl._select_config(rows, vocab) for rows in range(1, 1025)}
+        assert reachable == warmed

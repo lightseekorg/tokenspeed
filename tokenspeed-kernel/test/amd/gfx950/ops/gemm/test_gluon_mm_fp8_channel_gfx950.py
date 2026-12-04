@@ -162,6 +162,42 @@ def test_mm_selects_it_from_its_measured_rows(n, k):
         assert name == expected, (m, name)
 
 
+@pytest.mark.parametrize(
+    "n,k,rows,expected",
+    [
+        # Qwen4-35B-A3B TP1 (selection audit): the input projection from 2048
+        # rows and the output projection from 4097 take the per-channel GEMM;
+        # QKV stays on the Triton row-wise GEMM at every row count.
+        (12352, 2048, (2047, 2048, 8192), (False, True, True)),
+        (
+            2048,
+            4096,
+            (4096, 4097, 8192, 8193, 10240),
+            (False, True, True, False, False),
+        ),
+        (9216, 2048, (4096, 8192, 16384), (False, False, False)),
+    ],
+)
+def test_qwen4_fp8_projections_take_it_only_where_the_audit_measured_it_faster(
+    n, k, rows, expected
+):
+    weight, weight_scales = prepare_fp8_channel_weight(
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+    )
+    for m, takes_it in zip(rows, expected):
+        x = torch.randn(m, k, device="cuda").bfloat16()
+        name = _mm_selected_kernel_name(
+            x,
+            weight.t(),
+            A_scales=None,
+            B_scales=weight_scales,
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+            features=None,
+        )
+        assert (name == _NAME) == takes_it, (m, name)
+
+
 def test_mm_online_quantized_call_matches_the_direct_launch():
     n, k, m = 16480, 2560, 512
     torch.manual_seed(3)

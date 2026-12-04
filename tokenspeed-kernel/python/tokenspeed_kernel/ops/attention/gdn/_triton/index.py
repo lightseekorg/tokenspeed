@@ -58,11 +58,18 @@ def _hinted_total_chunks(cu_seqlens: torch.Tensor, chunk_size: int) -> int | Non
 
 def set_total_chunks_hint(seq_lens_cpu, cu_seqlens: torch.Tensor) -> None:
     """Bind the host lengths of the sequences ``cu_seqlens`` delimits to it,
-    so chunk indices for any chunk size are planned without a device read."""
-    lens = np.array(seq_lens_cpu, dtype=np.int64)
-    _bind_chunks_hint(
-        cu_seqlens, lambda chunk_size: int(np.sum(-(-lens // chunk_size)))
-    )
+    so chunk indices for any chunk size are planned without a device read.
+
+    Runtimes bind the hint before every layer's scan, and scans that plan on
+    device never read it, so the lengths are counted only when asked for;
+    they must then still describe ``cu_seqlens``.
+    """
+
+    def total_chunks(chunk_size: int) -> int:
+        lens = np.asarray(seq_lens_cpu, dtype=np.int64)
+        return int(np.sum(-(-lens // chunk_size)))
+
+    _bind_chunks_hint(cu_seqlens, total_chunks)
 
 
 def set_total_chunks_hint_uniform(

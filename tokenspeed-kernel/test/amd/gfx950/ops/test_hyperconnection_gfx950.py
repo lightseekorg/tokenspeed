@@ -20,6 +20,8 @@
 
 """GFX950 Gluon Qwen4 hyper-connection kernels."""
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
@@ -36,28 +38,57 @@ from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection  # noqa: E402
 
 HC_COUNT = 4
-HIDDEN_SIZE = 2560
-LOWRANK = 320
-WIDE = HC_COUNT * HIDDEN_SIZE
+# (hidden_size, lowrank) of Qwen4-style models: the first covers the rank with
+# a 256 + 64 head and tail and splits K into ten slices, the second has a
+# single 256 rank head and eight K slices.
+H2560_R320 = (2560, 320)
+H2048_R256 = (2048, 256)
+SHAPES = [
+    pytest.param(H2560_R320, id="h2560-r320"),
+    pytest.param(H2048_R256, id="h2048-r256"),
+]
+# The registration enumerates hidden sizes and ranks independently, so their
+# cross products are selected too.
+REGISTERED_SHAPES = [
+    *SHAPES,
+    pytest.param((2048, 320), id="h2048-r320"),
+    pytest.param((2560, 256), id="h2560-r256"),
+]
 
 
-def _inputs(rows, projection_rows, dtype, seed):
+def _inputs(shape, rows, projection_rows, dtype, seed):
+    hidden_size, lowrank = shape
+    wide = HC_COUNT * hidden_size
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
-    def randn(*shape, scale=1.0):
-        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(
+    def randn(*dims, scale=1.0):
+        return (torch.randn(*dims, device="cuda", generator=generator) * scale).to(
             dtype
         )
 
     return (
-        randn(rows, WIDE),
-        randn(projection_rows, WIDE, scale=0.01),
-        randn(WIDE, LOWRANK, scale=0.01),
+        randn(rows, wide),
+        randn(projection_rows, wide, scale=0.01),
+        randn(wide, lowrank, scale=0.01),
+    )
+
+
+def _largest_split_k_rows(shape):
+    """Largest row count the split-K pair serves at this shape."""
+    hidden_size, lowrank = shape
+    return max(
+        rows
+        for rows in range(1, hyperconnection.MAX_ROWS + 1)
+        if hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
+            rows, HC_COUNT, hidden_size, lowrank
+        )
     )
 
 
 def _mix(inputs, override, projection_scale=1.0, *, padded=True):
     normalized, projection, up = inputs
+    lowrank = up.shape[1]
+    hidden_size = up.shape[0] // HC_COUNT
     projection_rows = projection.shape[0]
     if padded:
         # Model loading stores the projection padded to eight rows.
@@ -69,8 +100,8 @@ def _mix(inputs, override, projection_scale=1.0, *, padded=True):
         projection,
         up,
         HC_COUNT,
-        HIDDEN_SIZE,
-        LOWRANK,
+        hidden_size,
+        lowrank,
         projection_rows=projection_rows,
         weights_independent=True,
         projection_scale=projection_scale,
@@ -84,50 +115,59 @@ def _fp64_reference(normalized, projection, up, projection_scale):
         projection,
         up,
         HC_COUNT,
-        HIDDEN_SIZE,
-        LOWRANK,
+        up.shape[0] // HC_COUNT,
+        up.shape[1],
         projection.shape[0],
         projection_scale,
         True,
     )
 
 
-# Up to MAX_ROWS (192) rows run the split-K pair; larger batches run the GEMM
+# Up to MAX_ROWS (256) rows run the split-K pair; larger batches run the GEMM
 # down projection and the pipelined up projection, including partial tiles.
 def _epilogue_cases():
-    """Both sides of each split-K row bucket's bound (<= 16, <= 32, up to
-    MAX_ROWS), then one partial, two whole and a multi-tile partial 128-row
-    tile past it, with and without the inject rows, padded or not; the
+    """Both sides of every down and up tiling's row bound (<= 16, 32, 48, 64,
+    96, 128, 192, up to MAX_ROWS), then one partial,
+    two whole and a multi-tile partial 128-row tile past it, with and without the inject rows, padded or not; the
     projection scale, a runtime multiplier, once per weight layout."""
     cases = []
     # Serving stores the projection padded to eight rows (324 -> 328).
     for padded in (True, False):
-        for projection_rows in (LOWRANK + HC_COUNT, LOWRANK):
+        for inject in (True, False):
             for scale, rows_list in (
-                (1.0, (1, 16, 17, 32, 33, 192, 193, 256, 1000)),
+                (
+                    1.0,
+                    (1, 16, 17, 32, 33, 48, 49, 64, 65, 96, 97, 128, 129)
+                    + (192, 193, 256, 257, 1000)
+                    # The padded H2048 projection's rows the narrow split-K
+                    # GEMM takes.
+                    + (6144,),
+                ),
                 (0.25, (33,)),
             ):
                 for rows in rows_list:
+                    # Unpadded weights only differ in the epilogue's row stride.
+                    if not padded and rows not in (1, 33, 129, 257, 6144):
+                        continue
                     cases.append(
                         pytest.param(
                             rows,
-                            projection_rows,
+                            inject,
                             scale,
                             padded,
-                            id=f"{padded}-{scale}-{projection_rows}-{rows}",
+                            id=f"{padded}-{scale}-{inject}-{rows}",
                         )
                     )
     return cases
 
 
-@pytest.mark.parametrize(
-    "rows,projection_rows,projection_scale,padded", _epilogue_cases()
-)
-def test_mix_matches_gemm_epilogue_path(
-    rows, projection_rows, projection_scale, padded
-):
-    inputs = _inputs(rows, projection_rows, torch.bfloat16, seed=rows)
-    mixed, inject = _mix(
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("rows,inject,projection_scale,padded", _epilogue_cases())
+def test_mix_matches_gemm_epilogue_path(shape, rows, inject, projection_scale, padded):
+    lowrank = shape[1]
+    projection_rows = lowrank + (HC_COUNT if inject else 0)
+    inputs = _inputs(shape, rows, projection_rows, torch.bfloat16, seed=rows)
+    mixed, inject_logits = _mix(
         inputs, "gluon_hyperconnection_mix_gfx950", projection_scale, padded=padded
     )
     ref_mixed, ref_inject = _mix(
@@ -137,37 +177,45 @@ def test_mix_matches_gemm_epilogue_path(
     # accumulation order differs, which moves an output by at most one BF16
     # ulp.
     torch.testing.assert_close(mixed, ref_mixed, rtol=8e-3, atol=4e-3)
-    if projection_rows == LOWRANK:
-        assert inject is None and ref_inject is None
+    if not inject:
+        assert inject_logits is None and ref_inject is None
     else:
-        torch.testing.assert_close(inject, ref_inject, rtol=8e-3, atol=1e-3)
+        torch.testing.assert_close(inject_logits, ref_inject, rtol=8e-3, atol=1e-3)
     exact_mixed, _ = _fp64_reference(*inputs, projection_scale)
     torch.testing.assert_close(mixed.double(), exact_mixed, rtol=3e-2, atol=3e-2)
 
 
-def test_mix_dispatch_and_float16():
+@pytest.mark.parametrize("shape", REGISTERED_SHAPES)
+def test_mix_dispatch_and_float16(shape):
+    projection_rows = shape[1] + HC_COUNT
     capture = ShapeCapture.get()
     previous = capture.enabled
     capture.enabled = True
     capture.clear()
     try:
-        for rows in (1, 64, 192, 193, 4096):
-            _mix(_inputs(rows, LOWRANK + HC_COUNT, torch.float16, seed=5), None)
-        names = [record.kernel_name for record in capture._records]
+        for rows in (1, 64, 192, 193, 256, 257, 4096):
+            _mix(_inputs(shape, rows, projection_rows, torch.float16, seed=5), None)
+        # The prefill projection records its own GEMM selection as well.
+        names = [
+            record.kernel_name
+            for record in capture._records
+            if record.mode == "hyperconnection_mix"
+        ]
     finally:
         capture.enabled = previous
         capture.clear()
     # Decode and prefill batches select the same kernel.
-    assert names == ["gluon_hyperconnection_mix_gfx950"] * 5
-    for rows in (48, 300):
-        inputs = _inputs(rows, LOWRANK + HC_COUNT, torch.float16, seed=6)
+    assert names == ["gluon_hyperconnection_mix_gfx950"] * 7
+    for rows in (48, 224, 300):
+        inputs = _inputs(shape, rows, projection_rows, torch.float16, seed=6)
         mixed, _ = _mix(inputs, "gluon_hyperconnection_mix_gfx950")
         exact_mixed, _ = _fp64_reference(*inputs, 1.0)
         torch.testing.assert_close(mixed.double(), exact_mixed, rtol=8e-3, atol=8e-3)
 
 
-def test_mix_graph_replay_reuses_workspace():
-    inputs = _inputs(64, LOWRANK + HC_COUNT, torch.bfloat16, seed=9)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_mix_graph_replay_reuses_workspace(shape):
+    inputs = _inputs(shape, 64, shape[1] + HC_COUNT, torch.bfloat16, seed=9)
     expected = _mix(inputs, "gluon_hyperconnection_mix_gfx950")
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -189,7 +237,7 @@ def test_mix_workspace_is_not_first_created_under_capture(monkeypatch):
     # A capture-time allocation would zero the counters only when that graph
     # replays, while other launches of the tiling would share them.
     monkeypatch.setattr(hyperconnection, "_workspaces", {})
-    inputs = _inputs(64, LOWRANK + HC_COUNT, torch.bfloat16, seed=10)
+    inputs = _inputs(H2560_R320, 64, H2560_R320[1] + HC_COUNT, torch.bfloat16, seed=10)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
@@ -199,26 +247,55 @@ def test_mix_workspace_is_not_first_created_under_capture(monkeypatch):
     assert hyperconnection._workspaces == {}
 
 
-# The largest rejected tail, the smallest accepted one and a full extra step.
-@pytest.mark.parametrize("tail", [16, 32, 256])
-def test_mix_supports_rank_tails_that_fill_an_mfma_step(tail):
-    lowrank = 256 + tail
-    supported = tail >= 32
+@pytest.mark.parametrize("shape", SHAPES)
+def test_mix_workspace_from_small_batch_serves_largest_bucket(monkeypatch, shape):
+    # The first launch of a tiling sizes its workspace for the bucket's largest
+    # row count, so a later full-size batch does not run past it.
+    monkeypatch.setattr(hyperconnection, "_workspaces", {})
+    lowrank = shape[1]
+    largest = _largest_split_k_rows(shape)
+    inputs = _inputs(shape, largest, lowrank + HC_COUNT, torch.bfloat16, seed=14)
+    for rows in (65, largest):
+        batch = (inputs[0][:rows], inputs[1], inputs[2])
+        mixed, inject = _mix(batch, "gluon_hyperconnection_mix_gfx950")
+        ref_mixed, ref_inject = _mix(batch, "triton_hyperconnection_mix")
+        torch.testing.assert_close(mixed, ref_mixed, rtol=8e-3, atol=4e-3)
+        torch.testing.assert_close(inject, ref_inject, rtol=8e-3, atol=1e-3)
+
+
+# The rank is a power-of-two head (at most 256) plus an optional power-of-two
+# tail; each must fill at least one 32-deep MFMA K step. Cases: tails of 16
+# (largest rejected), 32 (smallest accepted) and a full extra 256 step; a
+# single head below 256 with and without a tail; a rank below one K step.
+@pytest.mark.parametrize(
+    "lowrank,supported",
+    [(272, False), (288, True), (512, True), (128, True), (160, True), (16, False)],
+)
+def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
+    hidden_size = H2048_R256[0]
     assert (
         hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
-            16, HC_COUNT, HIDDEN_SIZE, lowrank
+            16, HC_COUNT, hidden_size, lowrank
         )
         is supported
     )
-    wide = HC_COUNT * HIDDEN_SIZE
+    wide = HC_COUNT * hidden_size
     normalized = torch.randn(16, wide, device="cuda", dtype=torch.bfloat16)
     projection = torch.randn(lowrank, wide, device="cuda", dtype=torch.bfloat16)
     up = torch.randn(wide, lowrank, device="cuda", dtype=torch.bfloat16)
     if not supported:
-        # Smaller tails cannot form an MFMA K step: reject, never miscompute.
+        # Smaller slices cannot form an MFMA K step: reject, never miscompute.
         with pytest.raises(ValueError, match="at least 32"):
             hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
-                normalized, projection, up, HC_COUNT, HIDDEN_SIZE, lowrank, lowrank, 1.0
+                normalized,
+                projection,
+                up,
+                HC_COUNT,
+                hidden_size,
+                lowrank,
+                lowrank,
+                1.0,
+                nullcontext,
             )
         return
     mixed, _ = hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
@@ -226,17 +303,18 @@ def test_mix_supports_rank_tails_that_fill_an_mfma_step(tail):
         projection * 0.02,
         up * 0.02,
         HC_COUNT,
-        HIDDEN_SIZE,
+        hidden_size,
         lowrank,
         lowrank,
         1.0,
+        nullcontext,
     )
     expected, _ = gated_residual_mix(
         normalized,
         projection * 0.02,
         up * 0.02,
         HC_COUNT,
-        HIDDEN_SIZE,
+        hidden_size,
         lowrank,
         projection_rows=lowrank,
         weights_independent=True,
@@ -245,8 +323,61 @@ def test_mix_supports_rank_tails_that_fill_an_mfma_step(tail):
     torch.testing.assert_close(mixed, expected, rtol=1e-2, atol=1e-2)
 
 
-def test_mix_row_count_does_not_recompile():
-    inputs = _inputs(256, LOWRANK + HC_COUNT, torch.bfloat16, seed=11)
+@pytest.mark.parametrize(
+    "shape,largest",
+    [(H2048_R256, 256), (H2560_R320, 192)],
+    ids=["h2048-r256", "h2560-r320"],
+)
+def test_split_k_row_bound_follows_down_launch_size(shape, largest):
+    # The split-K pair serves a batch while its down launch stays under the
+    # workgroup bound: 64 requests x 4 rows at Qwen4, 192 rows at Flash-Next.
+    assert _largest_split_k_rows(shape) == largest
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_mix_leaves_tile_counters_zero(shape):
+    # The last split of every tile resets its counter, which sits a cache line
+    # from its neighbours, so each launch leaves the workspace ready for the
+    # next, whatever tiling served it.
+    hidden_size, lowrank = shape
+    inputs = _inputs(shape, 256, lowrank + HC_COUNT, torch.bfloat16, seed=12)
+    normalized, projection, up = inputs
+    for rows in (8, 33, 100, 150, _largest_split_k_rows(shape)):
+        hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
+            normalized[:rows],
+            projection,
+            up,
+            HC_COUNT,
+            hidden_size,
+            lowrank,
+            lowrank + HC_COUNT,
+            1.0,
+            nullcontext,
+        )
+    torch.cuda.synchronize()
+    assert hyperconnection._workspaces
+    for _, counters in hyperconnection._workspaces.values():
+        assert not counters.any()
+
+
+def test_mix_tilings_follow_width_and_rank():
+    # Qwen4's 8192-wide mix splits K 512-deep up to 128 rows; the 10240-wide
+    # Flash-Next mix keeps 1024-deep splits (20 splits lose beyond 48 rows).
+    assert hyperconnection._down_config(100, 8192)[3] == 512
+    assert hyperconnection._down_config(150, 8192)[3] == 1024
+    assert all(
+        hyperconnection._down_config(rows, 10240)[3] == 1024 for rows in (1, 64, 192)
+    )
+    # A rank of one 256 head and a rank with a tail tile the up projection
+    # differently.
+    assert hyperconnection._up_config(40, 256) != hyperconnection._up_config(40, 320)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_mix_row_count_does_not_recompile(shape):
+    hidden_size, lowrank = shape
+    largest = _largest_split_k_rows(shape)
+    inputs = _inputs(shape, largest, lowrank + HC_COUNT, torch.bfloat16, seed=11)
 
     def run(rows):
         normalized, projection, up = inputs
@@ -255,32 +386,39 @@ def test_mix_row_count_does_not_recompile():
             projection,
             up,
             HC_COUNT,
-            HIDDEN_SIZE,
-            LOWRANK,
-            LOWRANK + HC_COUNT,
+            hidden_size,
+            lowrank,
+            lowrank + HC_COUNT,
             1.0,
+            nullcontext,
         )
 
-    # Row buckets (<= 16, <= 32, larger) select the tile shape.
-    for rows in (16, 32, 64):
-        run(rows)
+    # Row buckets select the tile shape: one warm-up row per bucket of either
+    # kernel at either shape.
+    for rows in (16, 32, 48, 64, 96, 128, 150, 192, 256):
+        if rows <= largest:
+            run(rows)
     with assert_no_triton_compile(
         hyperconnection.gluon_hyperconnection_mix_gfx950,
         hyperconnection.gluon_hyperconnection_mix_up_gfx950,
     ):
-        for rows in (1, 3, 15, 17, 31, 33, 63, 65, 150, 192):
+        for rows in (1, 3, 15, 17, 31, 33, 47, 49, 63, 65, 95, 97, 127, 129, 150, 191):
+            run(rows)
+        for rows in (192, largest):
             run(rows)
 
 
-def _prefill_up_inputs(rows, seed):
+def _prefill_up_inputs(shape, rows, seed):
+    hidden_size, lowrank = shape
+    wide = HC_COUNT * hidden_size
     generator = torch.Generator(device="cuda").manual_seed(seed)
     activated = (
-        torch.randn(rows, LOWRANK, device="cuda", generator=generator) * 0.5
+        torch.randn(rows, lowrank, device="cuda", generator=generator) * 0.5
     ).to(torch.bfloat16)
-    up = (torch.randn(WIDE, LOWRANK, device="cuda", generator=generator) * 0.05).to(
+    up = (torch.randn(wide, lowrank, device="cuda", generator=generator) * 0.05).to(
         torch.bfloat16
     )
-    normalized = torch.randn(rows, WIDE, device="cuda", generator=generator).to(
+    normalized = torch.randn(rows, wide, device="cuda", generator=generator).to(
         torch.bfloat16
     )
     return activated, up, normalized
@@ -290,29 +428,35 @@ def _prefill_up_reference(activated, up, normalized):
     # The GEMM-plus-epilogue path: BF16 gate logits, FP32 gated sum.
     gate = torch.nn.functional.linear(activated, up).float()
     gated = torch.sigmoid(gate) * normalized.float()
-    return gated.view(-1, HC_COUNT, HIDDEN_SIZE).sum(1) / HC_COUNT
+    return gated.view(-1, HC_COUNT, up.shape[0] // HC_COUNT).sum(1) / HC_COUNT
 
 
+@pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("rows", [1, 127, 128, 129, 777])
-def test_prefill_up_projection_matches_gemm_epilogue(rows):
-    activated, up, normalized = _prefill_up_inputs(rows, seed=rows)
+def test_prefill_up_projection_matches_gemm_epilogue(shape, rows):
+    hidden_size, lowrank = shape
+    activated, up, normalized = _prefill_up_inputs(shape, rows, seed=rows)
     # Padded row strides check that the strides, not the widths, index rows.
-    activated = torch.nn.functional.pad(activated, (0, 64))[:, :LOWRANK]
-    normalized = torch.nn.functional.pad(normalized, (0, 128))[:, :WIDE]
+    activated = torch.nn.functional.pad(activated, (0, 64))[:, :lowrank]
+    normalized = torch.nn.functional.pad(normalized, (0, 128))[
+        :, : HC_COUNT * hidden_size
+    ]
     mixed = hyperconnection.launch_gluon_hyperconnection_mix_up_prefill_gfx950(
-        activated, up, normalized, HC_COUNT, HIDDEN_SIZE, LOWRANK
+        activated, up, normalized, HC_COUNT, hidden_size, lowrank
     )
     expected = _prefill_up_reference(activated, up, normalized)
     # FP32 accumulation and branch-sum order differ by at most one BF16 ulp.
     torch.testing.assert_close(mixed.float(), expected, rtol=8e-3, atol=4e-3)
 
 
-def test_prefill_up_projection_row_count_does_not_recompile():
-    activated, up, normalized = _prefill_up_inputs(1000, seed=12)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_prefill_up_projection_row_count_does_not_recompile(shape):
+    hidden_size, lowrank = shape
+    activated, up, normalized = _prefill_up_inputs(shape, 1000, seed=12)
 
     def run(rows):
         hyperconnection.launch_gluon_hyperconnection_mix_up_prefill_gfx950(
-            activated[:rows], up, normalized[:rows], HC_COUNT, HIDDEN_SIZE, LOWRANK
+            activated[:rows], up, normalized[:rows], HC_COUNT, hidden_size, lowrank
         )
 
     run(193)
@@ -326,15 +470,19 @@ def test_prefill_up_projection_row_count_does_not_recompile():
 def test_prefill_up_projection_offsets_past_int32():
     # The last row tile starts past 2**31 normalized elements; only that tile
     # is initialized and checked.
-    rows = (1 << 31) // WIDE + 200
+    hidden_size, lowrank = H2560_R320
+    wide = HC_COUNT * hidden_size
+    rows = (1 << 31) // wide + 200
     checked = 200
-    activated = torch.empty(rows, LOWRANK, device="cuda", dtype=torch.bfloat16)
-    normalized = torch.empty(rows, WIDE, device="cuda", dtype=torch.bfloat16)
-    tail_activated, up, tail_normalized = _prefill_up_inputs(checked, seed=13)
+    activated = torch.empty(rows, lowrank, device="cuda", dtype=torch.bfloat16)
+    normalized = torch.empty(rows, wide, device="cuda", dtype=torch.bfloat16)
+    tail_activated, up, tail_normalized = _prefill_up_inputs(
+        H2560_R320, checked, seed=13
+    )
     activated[-checked:] = tail_activated
     normalized[-checked:] = tail_normalized
     mixed = hyperconnection.launch_gluon_hyperconnection_mix_up_prefill_gfx950(
-        activated, up, normalized, HC_COUNT, HIDDEN_SIZE, LOWRANK
+        activated, up, normalized, HC_COUNT, hidden_size, lowrank
     )
     expected = _prefill_up_reference(tail_activated, up, tail_normalized)
     torch.testing.assert_close(mixed[-checked:].float(), expected, rtol=8e-3, atol=4e-3)

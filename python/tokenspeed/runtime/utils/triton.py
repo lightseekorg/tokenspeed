@@ -19,6 +19,6 @@
 # SOFTWARE.
 
 # Share the kernel package's CUDA/ROCm/Ascend selection for runtime kernels.
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import libdevice, tl, triton
 
-__all__ = ["tl", "triton"]
+__all__ = ["libdevice", "tl", "triton"]

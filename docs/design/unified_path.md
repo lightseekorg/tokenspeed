@@ -376,7 +376,8 @@ from one first bound to that pool:
   Qwen4-Exp's PLE and QSA indexer children validate their local fields during
   this same pass. Publishing the same pool again preserves their verify
   buffers; a different pool drops them (PLE's commit pointer tables, QSA's
-  verify state); the router's geometry check covers the indexer's tables.
+  verify state and the shapes its prefill captures retained); the router's
+  geometry check covers the indexer's tables.
 * For nodes accepting pool replacement, binding drops every pool-derived latch:
   pointer tables, scratch and views,
   per-forward metadata, the paged leaves' graph buffers, Inkling's ShortConv
@@ -673,7 +674,9 @@ independently of the inference-mode context that first warms a layout. With the
 memory saver enabled, the executor registers the CPU-backed workspace region
 before warmup. Activation, partials, and epoch buffers for every layout,
 including layouts first reached in eager execution, survive `weights` release
-and resume.
+and resume. The gfx950 split-K mix allocates its per-row-bucket partials and
+arrival counters in the same registered region, a bucket first reached after
+a resume included.
 
 Down and Up reuse one shared-memory operand arena after Down's MMA completion.
 Up uses separate weight and activation rings when their stage counts differ;
@@ -1017,12 +1020,15 @@ graph of its own (`captures_prefill_graph`, the `prefill:drafter` ladder) is a
 separate hook with its own contract.
 
 The decode steps run one row per request. The sequence mixers stay at their
-breaks (the QSA indexer, `PagedAttention.attend`), and so do the drafter
-steps that publish backend state a later break reads: per decode step the
-top-k reset, the seq_lens advance and the write window (`run_eager`).
-Recorded into a segment they would pin per-forward host state to the
-capture's batch (the indexer backend's active metadata, the router's
-published window). A replay stages its inputs into static buffers (step 0's
+breaks (`PagedAttention.attend`, an indexer), and so do the drafter steps
+that publish backend state a later break reads: per decode step the top-k
+reset, the seq_lens advance and the write window (`run_eager`). Recorded into
+a segment they would pin per-forward host state to the capture's batch (the
+indexer backend's active metadata, the router's published window). A QSA
+draft (Qwen4-Exp's MTP head) is the exception for its mixers: its decode
+steps read the per-batch-size decode views, which every step refreshes in
+place as the decode graphs rely on, so its indexer and attention record
+inline and only the publishing steps stay eager. A replay stages its inputs into static buffers (step 0's
 proposals and hidden rows, the frontier), and the verify window lands in a
 static buffer too. These captures run each segment as soon as it is captured
 (`run_segments_while_capturing`): their breaks index with values a segment
@@ -1652,6 +1658,14 @@ CUDA selection owns its launch details and scratch. Automatic
 selection uses query rows, table capacity, and supported layouts, never the
 prefill/decode mode. The caller's logits budget forces streaming when the score
 matrix would exceed it. Explicit paths bypass that automatic budget.
+The QSA indexer's budget (`QSAIndexerBackend.scores_budget_bytes`) is at least
+`TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB` and at least one decode step's scores:
+`max_bs x spec_num_tokens` rows over the full table width. A decode graph
+fixes that width and the scores kernel writes only each row's complete
+blocks, so the live contexts never change what a step needs; a budget below it
+would turn the captured selection into several chunked launches that follow the
+configured maximum length (`--max-model-len` plus the speculative pad), not the
+batch.
 
 Blackwell CuTe streaming supports four BF16 index heads of width 128,
 64-block pages, block top-k 512, and up to 2048 page-table columns. Within
@@ -2265,11 +2279,15 @@ live tokens keep the packing of the unpadded forward and a capture of any
 request count matches eager bit for bit.
 
 GDN admits capacity prefills only when the selected chunk-prefill kernel sizes
-its launch from the sequence count and reads the bounds on device
-(`gdn_chunk_prefill_capturable`); otherwise its layers keep their breaks. Like
+its launches from the token extent and the sequence count and reads the
+bounds on device (`gdn_chunk_prefill_capturable`): FlashInfer's on NVIDIA and
+the Gluon kernel on gfx950. Otherwise its layers keep their breaks. Like
 Mamba2, uncaptured shapes keep the scheduler metadata. The scan chunks each
-sequence from its own start, so captures of any request count match eager bit
-for bit.
+sequence from its own start, and the gfx950 kernel decides its per-sequence
+time-group split on device from the live lengths, so captures of any request
+count match eager bit for bit. The capacity layout is the kernel's ordinary
+input: the extra request slots and the padding rows are bounds it reads like
+any others, with no capture-only kernel path.
 
 When the selected GDN scan supports indexed state, eager and captured prefills
 pass the layer's State pool and its read and write block vectors. Fresh
@@ -2297,8 +2315,65 @@ kernels store no interior state, scans each checkpointed row's tokens before
 its checkpoint a second time and stores that scan's final state.
 
 Qwen4-Exp's composite passes these seams to its attention child, so its GDN
-layers run inline; PLE and the QSA indexer keep their breaks over their own
-live metadata.
+layers run inline. On the same shapes the QSA indexer with the full-attention
+layers it selects for, and the PLE layer, run inline too (below).
+
+### QSA in the prefill graph
+
+The QSA indexer's per-forward layout (each row's logical position, request,
+compressed and recent write slots and complete-block count) is built once per
+forward from device lengths and tables. On a shape an inline capture retains,
+`QSAIndexerBackend.prepare_prefill_metadata` builds it before the forward over
+the token bucket into one fixed row buffer, sized at `init_prefill_graph_state`
+for the widest bucket and shared by every shape (replays run serially). Rows
+past the live tokens are padding: position -1, request 0, write slots 0 and no
+complete block, so the QSA writers skip them, they select no slot and their
+attention output is zero. The prepare kernel writes the padding itself, in the
+same launch. The captured block selection reads the compressed-cache table at
+its full width (`max_context_len` worth of pages), not the forward's longest
+request: the width sizes the score grid and buffer, each row's complete-block
+count bounds its work. The layout and the attention read no host lengths, so
+the indexer and `PagedAttention.attend` record inline
+(`QSAIndexerBackend.rows_are_capture_ready`,
+`AttentionBackend.attention_is_capture_ready`).
+
+The indexer admits this only for a target pure extend without a layerwise PD
+step counter, when every kernel selected for QSA prefill sizes its launches
+from shapes alone and reads its row bounds on device
+(`qsa_prefill_capturable`: the Gluon kernels on gfx950), the attention leaf
+plans nothing from host lengths (no BF16 prefill scratch), and the bucket's
+scores at the full width fit the single-pass logits budget
+(`TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB`; up to 4096 rows at a 64K context).
+A wider bucket would select in streamed row chunks over the full width, slower
+than the live-width selection of its break, whose host cost its GPU time
+already hides. Other forwards,
+platforms and the ordinary captures keep the indexer and attention breaks over
+the per-forward layout. Selections equal the live layout's; the attention's
+split count follows the bucket's rows, so its output can differ from the
+unpadded call by rounding, as other padded kernels do.
+
+Every paged layer's attention break belongs to the model-facing
+`PagedAttention.attend`: the hybrid wrapper breaks only its linear-attention
+layers, and the router's `forward` has no break of its own.
+
+### PLE in the prefill graph
+
+The PLE layer and its lookup prefetch read a per-request layout: each row's
+request and position in it, each request's length, first row and state
+blocks. On a shape an inline capture retains,
+`Qwen4ExpPLEBackend.prepare_prefill_metadata` writes it before the forward
+into one fixed index sized at `init_prefill_graph_state` and shared by every
+shape. Rows past the live tokens continue the last live request past its
+length: they hash, gather and convolve in-bounds rows and never reach a
+request's final state. Unused request slots have no tokens and block `-1`, so
+they read no state page and write none. The n-gram, conv and page kernels
+read all of it on device, so the layer and its prefetch record inline (no
+`run_eager` break) and the forward's live rows match the unpadded call bit for
+bit. The capture also records the in-forward State checkpoint writes, one per
+request slot: the index holds each slot's checkpoint offset and block, offset
+0 and block `-1` for a slot without one, which writes nothing. A replay
+cannot return a recorded layer to its break, so every forward on a retained
+shape refreshes the index, checkpoints included.
 
 For retained shapes, the hybrid wrapper can omit the KDA attention break and
 capture neighboring projections, KDA kernels, and post-attention compute together.
@@ -2372,8 +2447,10 @@ and eager execution may still allocate temporary buffers.
 The outer owner holds all captures and outputs in one table keyed by token
 capacity and request capacity; `None` in the request-count position selects
 the ordinary attention-break capture. The backend retains startup metadata for
-the exact shapes that need stable addresses, not graphs or request state. Serving
-forwards never grow this retained table. The outer owner's serial shared-pool
+the exact shapes that need stable addresses, not graphs or request state, in
+the attention-state memory-saver region, as it does the checkpoint scan
+scratch it grows lazily, so `weights` release and resume keep their addresses
+and contents. Serving forwards never grow this retained table. The outer owner's serial shared-pool
 discipline applies to all variants; there is no separate KDA graph pool.
 Before recapture, it releases the old captures and resets retained prefill
 metadata through `init_prefill_graph_state`. Publishing a cache pool also

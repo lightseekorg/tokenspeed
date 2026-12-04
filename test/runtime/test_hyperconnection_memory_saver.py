@@ -24,34 +24,16 @@ import subprocess
 import sys
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
+from test.runtime.memory_saver_gpu import (
+    ordinary_bytes,
+    run_in_saver_child,
+    segment_pools,
+)
 
 import pytest
 import torch
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
-
-def _ordinary_bytes() -> int:
-    """Bytes held by ordinary Torch CUDA allocator segments on this device."""
-    return sum(
-        segment["total_size"]
-        for segment in torch.cuda.memory_snapshot()
-        if segment["device"] == torch.cuda.current_device()
-        and tuple(segment["segment_pool_id"]) == (0, 0)
-    )
-
-
-def _segment_pools(pointers: list[int]) -> set[tuple[int, int]]:
-    """Allocator pool ids of the segments holding ``pointers`` on this device."""
-    pools = set()
-    for segment in torch.cuda.memory_snapshot():
-        if segment["device"] != torch.cuda.current_device():
-            continue
-        first = segment["address"]
-        last = first + segment["total_size"]
-        if any(first <= pointer < last for pointer in pointers):
-            pools.add(tuple(segment["segment_pool_id"]))
-    return pools
 
 
 def _check_mix_workspaces_survive_release(
@@ -111,7 +93,7 @@ def _check_mix_workspaces_survive_release(
     with saver.named_region("workspace"):
         probe = torch.empty(1, device="cuda")
     # The pool that named workspace allocations land in.
-    workspace_pools = _segment_pools([probe.data_ptr()])
+    workspace_pools = segment_pools([probe.data_ptr()])
 
     @torch.inference_mode()
     def forward(rows: int, warm: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -140,7 +122,7 @@ def _check_mix_workspaces_survive_release(
             for workspace in cute_fused._WORKSPACES.values()
             for tensor in workspace
         }
-        assert _segment_pools(list(tensors)) == workspace_pools
+        assert segment_pools(list(tensors)) == workspace_pools
         if lowrank > 6 * 64:
             assert any(
                 partials.dtype == torch.float32
@@ -157,8 +139,8 @@ def _check_mix_workspaces_survive_release(
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             assert torch.cuda.mem_get_info()[0] - free_before >= workspace_bytes
-            ordinary_bytes = _ordinary_bytes()
-            assert ordinary_bytes == 0, ordinary_bytes
+            ordinary = ordinary_bytes()
+            assert ordinary == 0, ordinary
             saver.resume()
             for tensor, pointer, reference in retained:
                 assert tensor.data_ptr() == pointer
@@ -203,3 +185,128 @@ def test_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
             check=True,
             timeout=600,
         )
+
+
+def _check_gfx950_mix_workspaces_survive_release(
+    hidden_size: int, lowrank: int, phases: tuple[tuple[int, bool], ...]
+) -> None:
+    """Release and resume the gfx950 split-K mix workspaces, including later growth."""
+    from tokenspeed_kernel.selection import kernel_override
+    from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection
+
+    from tokenspeed.runtime.layers.hyperconnection import (
+        GatedResidualSimple,
+        HyperConnectionConfig,
+        register_workspace_region,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    global_server_args_dict["enable_memory_saver"] = True
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # The executor registers the process's workspace region through the same call.
+    register_workspace_region(saver)
+    hc_count = 4
+    config = HyperConnectionConfig(
+        hc_count=hc_count, hidden_size=hidden_size, hc_lowrank=lowrank
+    )
+    wide = hc_count * hidden_size
+    projection_rows = lowrank + hc_count
+    with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
+        mixer = GatedResidualSimple(config).to(torch.bfloat16)
+        generator = torch.Generator(device="cuda").manual_seed(83)
+        projection = (
+            torch.randn(
+                projection_rows, wide, dtype=torch.bfloat16, generator=generator
+            )
+            * 0.01
+        )
+        up = (
+            torch.randn(wide, lowrank, dtype=torch.bfloat16, generator=generator) * 0.01
+        )
+        param = mixer.mix_inject_proj.weight
+        param.weight_loader(param, projection[:lowrank], "mix")
+        param.weight_loader(param, projection[lowrank:], "inject")
+        up_param = mixer.input_mix_weight_up.weight
+        up_param.weight_loader(up_param, up)
+        del projection, up
+    with saver.named_region("executor_inputs"):
+        hyper_input = torch.randn(
+            hyperconnection.MAX_ROWS,
+            wide,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=generator,
+        )
+    with saver.named_region("workspace"):
+        probe = torch.empty(1, device="cuda")
+    workspace_pools = segment_pools([probe.data_ptr()])
+
+    @torch.inference_mode()
+    def forward(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        with kernel_override(
+            "residual", "hyperconnection_mix", "gluon_hyperconnection_mix_gfx950"
+        ):
+            mixed, residuals = mixer.mix(hyper_input[:rows], normalized=None)
+        return mixed.cpu(), residuals[2].cpu()
+
+    expected: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    # Phases: (rows, whether a workspace for a new row bucket is created).
+    for rows, grows in phases:
+        layouts = len(hyperconnection._workspaces)
+        expected[rows] = forward(rows)
+        assert (len(hyperconnection._workspaces) > layouts) == grows
+        tensors = {
+            tensor.data_ptr(): tensor
+            for workspace in hyperconnection._workspaces.values()
+            for tensor in workspace
+        }
+        # Every workspace, the ones grown after a resume included, sits in the
+        # named workspace pool, so none of them pins an ordinary segment.
+        assert segment_pools(list(tensors)) == workspace_pools
+        workspace_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
+        for _ in range(3):
+            torch.cuda.synchronize()
+            # Raw bytes: the split partials start uninitialized, NaN patterns included.
+            retained = [
+                (t, t.data_ptr(), t.cpu().view(torch.uint8)) for t in tensors.values()
+            ]
+            torch.cuda.empty_cache()
+            free_before = torch.cuda.mem_get_info()[0]
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            assert torch.cuda.mem_get_info()[0] - free_before >= workspace_bytes
+            assert ordinary_bytes() == 0, ordinary_bytes()
+            saver.resume()
+            for tensor, pointer, reference in retained:
+                assert tensor.data_ptr() == pointer
+                assert torch.equal(tensor.cpu().view(torch.uint8), reference)
+            for count, outputs in expected.items():
+                torch.testing.assert_close(forward(count), outputs, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is None,
+    reason="requires gfx950 hyper-connection kernels",
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        # Rows 1 build the 32-row bucket's workspace; rows 40 reach the 256-row
+        # bucket's only after the first release and resume.
+        "2048, 256, ((1, True), (40, True), (1, False))",
+    ],
+    ids=["h2048-r256"],
+)
+def test_gfx950_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("requires a gfx950 device")
+    run_in_saver_child(
+        "test.runtime.test_hyperconnection_memory_saver:"
+        f"_check_gfx950_mix_workspaces_survive_release({case})"
+    )

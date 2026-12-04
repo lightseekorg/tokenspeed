@@ -38,6 +38,8 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (  # noqa: E402
+    _commit_state_pages_kernel,
+    _verify_state_blocks_kernel,
     _verify_state_groups_kernel,
     commit_state_pages,
     verify_state_blocks,
@@ -393,3 +395,53 @@ def test_cpu_callers_get_the_portable_path_with_the_kernel_result():
     assert torch.equal(cpu_stack, gpu_stack.cpu())
     assert torch.equal(cpu_steps, gpu_steps.cpu())
     assert (cpu_stack[0] == -9).all()
+
+
+def _shifted(values: torch.Tensor, elements: int) -> torch.Tensor:
+    """``values`` copied to a view whose data pointer sits ``elements`` into its pool."""
+    pool = torch.zeros(values.numel() + 16, dtype=values.dtype, device=values.device)
+    view = pool[elements : elements + values.numel()].view(values.shape)
+    view.copy_(values)
+    return view
+
+
+def test_state_page_resolves_do_not_specialize_on_input_alignment():
+    """A table or accepted row slice sits at any 4-byte offset in serving (a row
+    of a larger table, a request-count-dependent view); that alignment class
+    must not key a binary, or the first batch landing on a new one compiles."""
+    g = torch.Generator(device="cuda").manual_seed(7)
+
+    def resolve(elements, bs=5):
+        table = _shifted(
+            _two_slot_table(bs, generator=g, null_input_rows=slice(0, bs, 2)), elements
+        )
+        accepted = _shifted(
+            torch.randint(0, 5, (bs,), device="cuda", dtype=torch.int32, generator=g),
+            elements,
+        )
+        pages = torch.empty(bs, dtype=torch.int32, device="cuda")
+        verify_state_blocks(table, batch_size=bs, pages_out=pages)
+        assert torch.equal(pages, torch_verify_state_blocks(table, batch_size=bs))
+        write = torch.empty((1, bs), dtype=torch.int32, device="cuda")
+        steps = torch.empty(bs, dtype=torch.int32, device="cuda")
+        commit_state_pages(
+            accepted,
+            table,
+            batch_size=bs,
+            draft_tokens=4,
+            pages_out=write,
+            out_row=0,
+            steps_out=steps,
+        )
+        want_pages, want_steps = torch_commit_state_pages(
+            accepted, table, bs=bs, draft_tokens=4
+        )
+        assert torch.equal(write[0], want_pages)
+        assert torch.equal(steps, want_steps)
+
+    resolve(0)
+    with assert_no_triton_compile(
+        _verify_state_blocks_kernel, _commit_state_pages_kernel
+    ):
+        for elements in (1, 2, 3, 4, 6, 8):
+            resolve(elements)

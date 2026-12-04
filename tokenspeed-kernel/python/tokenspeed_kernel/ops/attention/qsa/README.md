@@ -5,6 +5,35 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
+## Row metadata and graph capture
+
+`qwen4_exp_qsa_prepare_metadata` expands request lengths into per-row
+positions, requests, write slots and complete-block counts in one launch: one
+program per request and a last program that marks the rows past the requests'
+rows as padding (position -1, request 0, write slots 0, no complete block).
+With `out=` it fills caller-owned buffers, so a prefill graph can keep the
+rows of a token bucket at fixed addresses and refresh them before each replay.
+The writers skip padding rows, they select no block and attend to no slot.
+
+`qsa_prefill_capturable` says whether the kernels selected for QSA prefill
+(block scores and selection on both paths, and the sparse attention) size
+their launches from shapes alone and read every row bound on device, so one
+graph captured at a fixed row count and page-table width replays any live
+rows. The gfx950 Gluon kernels do; host-planned kernels (request offsets from
+the host) do not.
+
+On gfx950, `qsa_sparse_attention` selects `gluon_qsa_sparse_attention_prefill_gfx950`
+for prefill calls (`max_seqlen_q` None) of at least 512 rows that carry
+`sparse_metadata` for the Qwen4 geometry (256-wide heads, 8 query heads per KV
+head, blocks of 4): a workgroup gathers the union of 8 consecutive rows' blocks
+once. Uniform decode calls of 2, 4 or 8 rows a request (the MTP verify step)
+from 16 requests on, with the same metadata and geometry, select
+`gluon_qsa_sparse_attention_decode_gfx950`: the union of each request's rows'
+blocks is gathered once. One-row drafts, smaller batches, smaller prefills
+and calls without metadata keep `gluon_qsa_sparse_attention_gfx950` (see the
+gfx950 QSA sparse attention sections of
+`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`).
+
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native

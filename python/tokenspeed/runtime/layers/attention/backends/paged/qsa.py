@@ -206,6 +206,16 @@ class QSAAttnBackend(MHAAttnBackend):
             else None
         )
 
+    @property
+    def prefill_reads_host_lengths(self) -> bool:
+        """Whether prefill attention sizes work from host request lengths.
+
+        The BF16 prefill scratch copies each call's pages by the host lengths,
+        which a captured graph would freeze; without it the sparse kernels
+        read every row bound on device.
+        """
+        return self._bf16_scratch is not None
+
     def tree_support(self) -> TreeSupport:
         # The sparse layers do not read the tree mask; keep the base blockers
         # instead of the MHA tree cascade.

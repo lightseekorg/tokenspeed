@@ -51,44 +51,62 @@ def _softmax_topk_launch_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit(
-    launch_metadata=_softmax_topk_launch_metadata,
-    do_not_specialize=("num_tokens",),
-)
-def gluon_softmax_topk_gfx950(
+@gluon.jit
+def _load_logits_tile(
     logits_ptr,
-    weights_ptr,
-    ids_ptr,
-    num_tokens,
+    rows,
+    row_ok,
     stride_lm,
-    stride_wm,
-    stride_im,
+    E: gl.constexpr,
+    EP: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """Load the logits rows ``rows`` of a ``[rows, EP]`` ``layout`` tile; the
+    padding experts and the rows not ``row_ok`` read as zero."""
+    cols = gl.arange(0, EP, layout=gl.SliceLayout(0, layout))
+    mask = gl.expand_dims(row_ok, 1) & gl.expand_dims(cols < E, 0)
+    offsets = gl.expand_dims(rows * stride_lm, 1) + gl.expand_dims(cols, 0)
+    return cdna4.buffer_load(logits_ptr, offsets, mask=mask, other=0.0)
+
+
+@gluon.jit
+def _softmax_topk_tile(
+    logits,
+    row_ok,
     routed_scaling_factor,
     E: gl.constexpr,
     EP: gl.constexpr,
     TOPK: gl.constexpr,
     TKP: gl.constexpr,
     RENORMALIZE: gl.constexpr,
-    ROWS: gl.constexpr,
+    layout: gl.constexpr,
+    weight_layout: gl.constexpr,
 ):
-    # Softmax is monotonic, so experts are selected on the logits. Each value
-    # is packed with its inverted expert id into one integer key; the key
-    # maximum is the largest logit with the lowest expert id on ties, and
-    # keys are unique, so a selected key is removed by equality.
-    gl.static_assert(EP % 64 == 0, "EP must cover whole wave64 lanes")
-    VEC: gl.constexpr = EP // 64
-    layout: gl.constexpr = gl.BlockedLayout([1, VEC], [1, 64], [ROWS, 1], [1, 0])
+    """Select the top-k experts of a tile of logits rows loaded by
+    ``_load_logits_tile``.
+
+    Softmax is monotonic, so experts are selected on the logits. Each value
+    is packed with its inverted expert id into one integer key; the key
+    maximum is the largest logit with the lowest expert id on ties, and
+    keys are unique, so a selected key is removed by equality.
+
+    ``layout`` is a ``[rows, EP]`` blocked layout; the selection is the same
+    for every layout that keeps a row's experts in one wave. The weights are
+    computed in ``weight_layout`` (``[rows, TKP]``), which fixes the order of
+    the denominator's sum, and returned in it.
+
+    Returns:
+        ``(weights, chosen, slot)``: FP32 weights and INT32 expert ids
+        ``[rows, TKP]`` (slot ``rank`` holds the rank-th largest; slots past
+        ``TOPK`` are padding) and the slot index row ``[1, TKP]``.
+    """
     row_layout: gl.constexpr = gl.SliceLayout(1, layout)
     col_layout: gl.constexpr = gl.SliceLayout(0, layout)
-    DTYPE: gl.constexpr = logits_ptr.dtype.element_ty
+    DTYPE: gl.constexpr = logits.dtype
     WIDE_KEY: gl.constexpr = DTYPE == gl.float32
 
-    rows = gl.program_id(0) * ROWS + gl.arange(0, ROWS, layout=row_layout)
     cols = gl.arange(0, EP, layout=col_layout)
-    row_ok = rows < num_tokens
     mask = gl.expand_dims(row_ok, 1) & gl.expand_dims(cols < E, 0)
-    offsets = gl.expand_dims(rows * stride_lm, 1) + gl.expand_dims(cols, 0)
-    logits = cdna4.buffer_load(logits_ptr, offsets, mask=mask, other=0.0)
     # Fold -0.0 into +0.0 so both order as one value.
     logits = gl.where(logits == 0.0, gl.zeros_like(logits), logits)
 
@@ -113,8 +131,8 @@ def gluon_softmax_topk_gfx950(
         key = gl.where(mask, key, gl.zeros_like(key))
 
     slot = gl.expand_dims(gl.arange(0, TKP, layout=col_layout), 0)
-    selected = gl.full([ROWS, TKP], float("-inf"), gl.float32, layout)
-    chosen = gl.full([ROWS, TKP], 0, gl.int32, layout)
+    selected = gl.full([row_ok.shape[0], TKP], float("-inf"), gl.float32, layout)
+    chosen = gl.full([row_ok.shape[0], TKP], 0, gl.int32, layout)
     for rank in gl.static_range(TOPK):
         best = gl.max(key, axis=1)
         key = gl.where(key == gl.expand_dims(best, 1), gl.zeros_like(key), key)
@@ -139,6 +157,8 @@ def gluon_softmax_topk_gfx950(
         chosen = gl.where(slot == rank, gl.expand_dims(expert, 1), chosen)
         selected = gl.where(slot == rank, gl.expand_dims(value, 1), selected)
 
+    selected = gl.convert_layout(selected, weight_layout)
+    chosen = gl.convert_layout(chosen, weight_layout)
     # The first selection is the row maximum.
     row_max = gl.max(selected, axis=1, keep_dims=True)
     numerators = gl.exp(selected - row_max)
@@ -147,9 +167,57 @@ def gluon_softmax_topk_gfx950(
         # selected logits; the full-row denominator cancels.
         denominator = gl.sum(numerators, axis=1, keep_dims=True)
     else:
-        full = gl.where(mask, gl.exp(logits.to(gl.float32) - row_max), 0.0)
-        denominator = gl.sum(full, axis=1, keep_dims=True)
+        row_max_full = gl.convert_layout(row_max, layout)
+        full = gl.where(mask, gl.exp(logits.to(gl.float32) - row_max_full), 0.0)
+        denominator = gl.convert_layout(
+            gl.sum(full, axis=1, keep_dims=True), weight_layout
+        )
     weights = numerators / denominator * routed_scaling_factor
+    slot = gl.expand_dims(gl.arange(0, TKP, layout=gl.SliceLayout(0, weight_layout)), 0)
+    return weights, chosen, slot
+
+
+@gluon.jit(
+    launch_metadata=_softmax_topk_launch_metadata,
+    do_not_specialize=("num_tokens",),
+)
+def gluon_softmax_topk_gfx950(
+    logits_ptr,
+    weights_ptr,
+    ids_ptr,
+    num_tokens,
+    stride_lm,
+    stride_wm,
+    stride_im,
+    routed_scaling_factor,
+    E: gl.constexpr,
+    EP: gl.constexpr,
+    TOPK: gl.constexpr,
+    TKP: gl.constexpr,
+    RENORMALIZE: gl.constexpr,
+    ROWS: gl.constexpr,
+):
+    # One wave owns one token row (64 lanes, EP // 64 experts each).
+    gl.static_assert(EP % 64 == 0, "EP must cover whole wave64 lanes")
+    VEC: gl.constexpr = EP // 64
+    layout: gl.constexpr = gl.BlockedLayout([1, VEC], [1, 64], [ROWS, 1], [1, 0])
+    row_layout: gl.constexpr = gl.SliceLayout(1, layout)
+
+    rows = gl.program_id(0) * ROWS + gl.arange(0, ROWS, layout=row_layout)
+    row_ok = rows < num_tokens
+    logits = _load_logits_tile(logits_ptr, rows, row_ok, stride_lm, E, EP, layout)
+    weights, chosen, slot = _softmax_topk_tile(
+        logits,
+        row_ok,
+        routed_scaling_factor,
+        E,
+        EP,
+        TOPK,
+        TKP,
+        RENORMALIZE,
+        layout,
+        layout,
+    )
     # The ids collect in registers like the weights, so each output leaves
     # with one buffer store instead of one store per selection round.
     slot_mask = gl.expand_dims(row_ok, 1) & (slot < TOPK)
