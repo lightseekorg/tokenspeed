@@ -2091,6 +2091,21 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     (13312, 2560): {
         256: (128, 128, 64, 4, 2, 3, 1, 8),
     },
+    # Qwen4-35B-A3B TP1 at speculative verify of 5-16 requests (17-64 rows):
+    # 12-32% faster than hipBLASLt in HIP-graph replay with cold weights on
+    # MI350X. Fewer rows take the GEMV; the wider projections keep hipBLASLt.
+    # QSA indexer query/key projection. The MoE router gate (256 x 2048)
+    # takes derived configs (_DERIVED_DECODE_BUCKETS): 3.9-4.3 us at 17-64
+    # rows against 5.1-5.4 us for this indexer config.
+    (640, 2048): {
+        32: (16, 16, 512, 1, 4, 3, 1, 1),
+        64: (16, 16, 512, 1, 4, 3, 1, 1),
+    },
+    # Gated DeltaNet out_proj and attention o_proj.
+    (2048, 4096): {
+        32: (32, 32, 256, 2, 2, 3, 4, 1),
+        64: (64, 32, 256, 2, 2, 3, 4, 1),
+    },
     # QSA indexer query/key projection.
     (640, 2560): {
         4: (16, 64, 128, 1, 4, 4, 5, 8),
@@ -2119,14 +2134,10 @@ _DECODE_NT_ROW_TILE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
 # the shape beat torch.mm (hipBLASLt) at every row count of the bucket that
 # was timed (17, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 256), in
 # cold-cache HIP-graph replays on MI350X (median of three alternating rounds
-# of 30). Shapes here have no _DECODE_CONFIGS entry. Qwen4-35B-A3B TP1 (its
-# o_proj and MTP fc are faster in the stream and register-staged GEMMs at
-# every row count this one beat hipBLASLt):
+# of 30). Shapes here have no _DECODE_CONFIGS entry. Qwen4-35B-A3B TP1:
 _DERIVED_DECODE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
-    # The QSA indexer query/key projection (640 x 2048) was 12-25% faster than
-    # hipBLASLt here at 17-64 rows; the weight-streaming GEMM is 9-21% faster
-    # still, so it has no bucket.
-    # MoE router gate: 14-31% faster at 17-256 rows.
+    # MoE router gate: 14-31% faster at 17-256 rows, and 22-25% faster at
+    # 17-64 rows than the measured (16, 16, 512) config of the QSA indexer.
     (256, 2048): frozenset({32, 64, 128, 256}),
 }
 _DecodeConfig = tuple[int, ...]

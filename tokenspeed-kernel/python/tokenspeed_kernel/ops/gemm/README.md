@@ -108,7 +108,7 @@ count, `warm_gluon_mm_a16w16_regtile`) and the direct-to-LDS GEMM
 schedule of the tuned hipBLASLt kernels, disjoint measured rows,
 `warm_gluon_mm_a16w16_direct`) rank with the pipelined GEMM; the
 weight-streaming GEMM (`gluon_mm_a16w16_stream_gfx950`, the measured rows of
-the LM head, o_proj, MTP fc, QSA indexer and MTP shared expert,
+the LM head, MTP fc, QSA indexer and MTP shared expert,
 `warm_gluon_mm_a16w16_stream`) ranks ahead of the GEMVs, since its rows of
 the weight are where it beat them. The 4-wave quadrant GEMM
 (`gluon_mm_a16w16_quad_gfx950`: the measured LM head in one row tile more

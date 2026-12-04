@@ -591,7 +591,7 @@ _SELECTED = {
     "stream": (
         stream.prefers_gluon_mm_a16w16_stream_gfx950,
         256,
-        [_LM_HEAD, _O_PROJ, _INDEXER, _SHARED_GATE_UP],
+        [_LM_HEAD, _MTP_FC, _INDEXER, _SHARED_GATE_UP],
     ),
 }
 
@@ -670,7 +670,7 @@ def test_quad_preferred_rows_follow_the_rule():
 _WARMED = {
     "direct": (warm_gluon_mm_a16w16_direct, [_QKV]),
     "regtile": (warm_gluon_mm_a16w16_regtile, [_O_PROJ]),
-    "stream": (warm_gluon_mm_a16w16_stream, [_LM_HEAD, _O_PROJ]),
+    "stream": (warm_gluon_mm_a16w16_stream, [_LM_HEAD, _MTP_FC]),
 }
 
 

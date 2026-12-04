@@ -535,13 +535,17 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(193, 13312, 2560)
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 13312, 2560)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 13312, 2560)
-    # Qwen4 out_proj / o_proj and MTP fc moved to the stream and register-staged
-    # GEMMs, which beat this one at every row count it beat hipBLASLt at.
-    for shape in ((2048, 4096), (2048, 2048)):
-        assert not any(
-            supports_gluon_mm_a16w16_decode_gfx950(rows, *shape)
-            for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
-        )
+    # Qwen4 out_proj / o_proj: the measured 17-64 rows only. The MTP fc keeps
+    # hipBLASLt.
+    assert [
+        rows
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+        if supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 4096)
+    ] == [17, 32, 33, 64]
+    assert not any(
+        supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 2048)
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+    )
     # Its large projections keep hipBLASLt at every row count.
     for n in (12352, 9216, 10240, 248320):
         assert not any(
@@ -764,11 +768,11 @@ def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
 # (N, K, rows, kernel mm selects): the Qwen4-35B-A3B TP1 dense projections
 # at single, draft (one a request) and verify (four a request) rows. The
 # row-CTA GEMV takes single rows, the decode GEMV 2-16 rows, the decode GEMM
-# the router's derived buckets, the direct-to-LDS GEMM the projections' row
-# ranges in _DIRECT_ROWS, the register-staged GEMM those in _REGTILE_ROWS, the
-# weight-streaming GEMM the LM head's 5-64 rows, the o_proj's and MTP fc's 17-32
-# rows, the indexer's 17-73 rows and the MTP shared expert's 17-64; hipBLASLt
-# keeps the rest.
+# the router's derived buckets and the o_proj's measured 17-64 rows, the
+# direct-to-LDS GEMM the projections' row ranges in _DIRECT_ROWS, the
+# register-staged GEMM those in _REGTILE_ROWS, the weight-streaming GEMM the LM
+# head's 5-64 rows, the MTP fc's 17-32 rows, the indexer's 17-73 rows and the
+# MTP shared expert's 17-64; hipBLASLt keeps the rest.
 _QWEN4_SELECTION = [
     (12352, 2048, 1, "gluon_rowcta_bf16_gemv_gfx950"),
     (12352, 2048, 16, "gluon_gemv_a16w16_gfx950"),
@@ -782,9 +786,10 @@ _QWEN4_SELECTION = [
     (10240, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
     (10240, 2048, 200, "gluon_mm_a16w16_direct_gfx950"),
     (2048, 4096, 8, "gluon_gemv_a16w16_gfx950"),
-    (2048, 4096, 17, "gluon_mm_a16w16_stream_gfx950"),
-    (2048, 4096, 32, "gluon_mm_a16w16_stream_gfx950"),
-    (2048, 4096, 33, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 4096, 17, "gluon_mm_a16w16_decode_gfx950"),
+    (2048, 4096, 33, "gluon_mm_a16w16_decode_gfx950"),
+    (2048, 4096, 64, "gluon_mm_a16w16_decode_gfx950"),
+    (2048, 4096, 65, "gluon_mm_a16w16_regtile_gfx950"),
     (2048, 4096, 128, "gluon_mm_a16w16_regtile_gfx950"),
     (2048, 4096, 208, "gluon_mm_a16w16_direct_gfx950"),
     (2048, 2048, 24, "gluon_mm_a16w16_stream_gfx950"),
@@ -908,9 +913,17 @@ _QWEN38_DECODE_CASES = [
     pytest.param((21, 2560, 2560), id="mtp-fc-all-tiles-in-flight"),
 ]
 
+# Qwen4-35B-A3B TP1 verify rows of 5-16 requests.
+_QWEN4_DECODE_CASES = [
+    pytest.param((20, 256, 2048), id="qwen4-router"),
+    pytest.param((64, 640, 2048), id="qwen4-indexer"),
+    pytest.param((28, 2048, 4096), id="qwen4-out-proj"),
+    pytest.param((52, 2048, 4096), id="qwen4-out-proj-64-row-tile"),
+]
 
-@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES)
-def test_qwen38_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
+
+@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES + _QWEN4_DECODE_CASES)
+def test_qwen_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
     torch.manual_seed(0)
     m, n, k = shape
     assert supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
