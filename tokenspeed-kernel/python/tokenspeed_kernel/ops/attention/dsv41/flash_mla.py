@@ -620,6 +620,24 @@ if (
         softmax_scale: float,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run FlashMLA sparse attention over a dense BF16 K/V workspace.
+
+        Args:
+            q: BF16 queries shaped [tokens, heads, 512], with 64 or 128 heads.
+            kv: BF16 workspace that reshapes to [rows, 512]. Each row is both
+                the key and the value.
+            indices: Int32 [tokens, width] row numbers into kv. Token t reads
+                rows indices[t, :lens[t]]; negative entries are skipped.
+            lens: Int32 [tokens] number of valid entries in each indices row.
+            attn_sink: FP32 [heads] sink logits. They join the softmax
+                denominator only.
+            softmax_scale: Scale applied to query-key dot products.
+            out: Optional BF16 output shaped like q.
+
+        Returns:
+            The BF16 attention output shaped like q. If out is given, the result
+            is copied into out and out is returned.
+        """
         result, _, _ = flash_mla_sparse_fwd(
             q=q,
             kv=kv.reshape(-1, 1, q.shape[-1]),
