@@ -55,6 +55,13 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
+    # gfx950 rotates and packs 32-head IndexQueryInput rows in one launch and
+    # scores PreparedIndexQuery planes as-is (_gluon.indexer._prepared_index_q).
+    _GFX950_INDEX_TRAITS = {
+        **_INDEX_TRAITS,
+        "supports_index_query_input": frozenset({True}),
+        "supports_prepared_index_query": frozenset({True}),
+    }
 
     @register_kernel(
         "attention",
@@ -129,7 +136,7 @@ if current_platform().is_amd:
             vendors=frozenset({"amd"}),
         ),
         signatures=_SIGNATURES,
-        traits=_INDEX_TRAITS,
+        traits=_GFX950_INDEX_TRAITS,
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_index_topk_gfx950(*args, **kwargs):

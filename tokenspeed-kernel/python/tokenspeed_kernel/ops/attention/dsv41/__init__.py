@@ -2165,10 +2165,11 @@ def prepare_index_query(
             rows when this count is supplied.
 
     Returns:
-        (PreparedIndexQuery, scaled_weights) if the selected native MXFP4 scorer
-        accepts packed queries. A candidate consumer with supported sparse
-        page geometry gets BF16 weights. Full scoring uses the dtype selected
-        by TOKENSPEED_DSV41_MQA_REDUCE_DTYPE (FP32 by default). The fallback
+        (PreparedIndexQuery, scaled_weights) if the selected MXFP4 scorer
+        accepts packed queries. For the native scorer, a candidate consumer
+        with supported sparse page geometry gets BF16 weights and Full scoring
+        uses the dtype selected by TOKENSPEED_DSV41_MQA_REDUCE_DTYPE (FP32 by
+        default); other scorers (AMD Gluon) get FP32 weights. The fallback
         rotates query.values in place and returns (rotated_query, scaled_weights)
         with BF16 weights.
     """
@@ -2182,7 +2183,7 @@ def prepare_index_query(
     traits = _index_topk_traits(
         query.values.shape[1], index_cache.is_cuda, index_cache, None
     )
-    if traits["native_indexer"] and traits["index_k_format"] == "mxfp4":
+    if traits["index_k_format"] == "mxfp4":
         kernel = select_kernel(
             "attention",
             "dsv41_index_topk",
@@ -2197,15 +2198,18 @@ def prepare_index_query(
         if spec is not None and True in spec.traits.get(
             "supports_prepared_index_query", ()
         ):
-            from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
-                mqa_weights_dtype,
-                sparse_candidate_pages_supported,
-            )
+            # Portable-path scorers (AMD Gluon) fold FP32 head weights.
+            dtype = torch.float32
+            if traits["native_indexer"]:
+                from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
+                    mqa_weights_dtype,
+                    sparse_candidate_pages_supported,
+                )
 
-            dtype = mqa_weights_dtype(
-                sparse=candidate_consumer
-                and sparse_candidate_pages_supported(index_cache)
-            )
+                dtype = mqa_weights_dtype(
+                    sparse=candidate_consumer
+                    and sparse_candidate_pages_supported(index_cache)
+                )
             (data, scales), scaled = index_query_rope_quant(*args, dtype, num_live_rows)
             return PreparedIndexQuery(data, scales), scaled
     return index_query_rope_weights(*args)
