@@ -120,8 +120,9 @@ Qwen3.8-Flash-Next decode batches.
   (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
   so a few rows past a power of two do not take the next bucket's tiles. Each
   entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts its
-  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
-  Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions.
+  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8,
+  Qwen3.8-Flash-Next TP1/TP2 and Qwen4-35B-A3B TP1 shapes; table comments
+  note the exceptions.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets

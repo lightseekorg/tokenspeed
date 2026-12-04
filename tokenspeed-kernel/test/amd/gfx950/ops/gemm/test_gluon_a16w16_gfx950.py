@@ -691,6 +691,11 @@ _QWEN38_DECODE_CASES = [
     pytest.param((27, 640, 2560), id="indexer-all-tiles-in-flight"),
     pytest.param((16, 2560, 2560), id="mtp-fc"),
     pytest.param((21, 2560, 2560), id="mtp-fc-all-tiles-in-flight"),
+    # Qwen4-35B-A3B TP1 verify rows of 5-16 requests.
+    pytest.param((20, 256, 2048), id="qwen4-router"),
+    pytest.param((64, 640, 2048), id="qwen4-indexer"),
+    pytest.param((28, 2048, 4096), id="qwen4-out-proj"),
+    pytest.param((52, 2048, 4096), id="qwen4-out-proj-64-row-tile"),
 ]
 
 
