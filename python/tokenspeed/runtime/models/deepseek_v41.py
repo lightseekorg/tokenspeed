@@ -2520,14 +2520,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             add_prefix("ffn", prefix),
             aux_stream=aux_stream,
         )
-        # The FFN seam may hand the shared expert its FP8 input on CDNA4;
-        # MegaMoE and Petit quantize inside their own launches. See _ffn_input.
-        self.ffn_seam_fp8 = (
-            envs.TOKENSPEED_DEEPSEEK_V41_FFN_SEAM_FP8.get()
-            and current_platform().is_cdna4
-            and self.ffn.shared_experts is not None
-            and not self.ffn.owns_ep_communication
-        )
         self.comm_manager = CommManager(
             mapping=mapping,
             layer_id=layer_id,
@@ -2537,6 +2529,20 @@ class DeepseekV41DecoderLayer(nn.Module):
             input_layernorm=None,
             post_attn_layernorm=None,
             query_sharded=mapping.attn.has_qcp,
+        )
+        # The FFN seam may hand the shared expert its FP8 input on CDNA4;
+        # MegaMoE and Petit quantize inside their own launches. See _ffn_input.
+        # The codes cover only local rows, so skip them when pre_mlp_comm
+        # gathers rows across the MoE TPxEP group (attention DP layouts).
+        self.ffn_seam_fp8 = (
+            envs.TOKENSPEED_DEEPSEEK_V41_FFN_SEAM_FP8.get()
+            and current_platform().is_cdna4
+            and self.ffn.shared_experts is not None
+            and not self.ffn.owns_ep_communication
+            and (
+                not mapping.moe.has_tp_ep
+                or self.comm_manager.use_all_reduce(is_moe=True)
+            )
         )
         self.attn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
