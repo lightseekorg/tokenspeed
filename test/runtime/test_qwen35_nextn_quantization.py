@@ -22,6 +22,7 @@ from tokenspeed.runtime.layers.logits_processor import (
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import ModelOptMixedConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
+from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 from tokenspeed.runtime.models.qwen3_5_nextn import (
     Qwen3_5ForConditionalGenerationNextN,
@@ -112,7 +113,15 @@ class _EmbeddingOnlyDraft(nn.Module):
 
     def __init__(self, config, mapping, quant_config, prefix):
         super().__init__()
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        # The backbones' embedding, vocab-sharded over attention TP.
+        self.embed_tokens = VocabParallelEmbedding(
+            config.vocab_size,
+            config.hidden_size,
+            params_dtype=torch.float32,
+            tp_rank=mapping.attn.tp_rank,
+            tp_size=mapping.attn.tp_size,
+            tp_group=mapping.attn.tp_group,
+        )
 
 
 class _HeadOnlyTarget(BaseCausalLM):
@@ -128,7 +137,7 @@ def test_attention_dp_mtp_shares_target_head_layout(monkeypatch, rank, attn_tp, 
     )
     config = PretrainedConfig(
         hidden_size=4,
-        vocab_size=8,
+        vocab_size=128,
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=tied,
@@ -139,14 +148,12 @@ def test_attention_dp_mtp_shares_target_head_layout(monkeypatch, rank, attn_tp, 
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     target = _HeadOnlyTarget(config, mapping)
+    full_weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4) / 100
+    # A tied head is the target's embedding shard; an untied one is replicated.
+    width = target.lm_head.weight.shape[0]
+    start = mapping.attn.tp_rank * width if tied else 0
     with torch.no_grad():
-        target.lm_head.weight.copy_(
-            torch.arange(target.lm_head.weight.numel()).reshape_as(
-                target.lm_head.weight
-            )
-            / 100
-            - 0.16
-        )
+        target.lm_head.weight.copy_(full_weight[start : start + width] - 0.16)
     draft = Qwen3_5ForConditionalGenerationNextN(config, mapping)
     _check_shared_head_layout(target, draft)
     draft.set_embed_and_head_module(target.model.embed_tokens.weight, target.lm_head)
@@ -154,12 +161,31 @@ def test_attention_dp_mtp_shares_target_head_layout(monkeypatch, rank, attn_tp, 
     hidden = (
         torch.arange(3 * config.hidden_size, dtype=torch.float32).reshape(3, -1) / 7
     )
+
+    # Only the attention-TP peers' vocabulary shards are simulated on CPU.
+    def gather_shards(output, local, group):
+        assert group == mapping.attn.tp_group
+        torch.testing.assert_close(
+            local, torch.nn.functional.linear(hidden, draft.lm_head.weight)
+        )
+        output.copy_(
+            torch.cat(
+                [
+                    torch.nn.functional.linear(
+                        hidden, full_weight[i * width : (i + 1) * width] - 0.16
+                    )
+                    for i in range(len(group))
+                ]
+            )
+        )
+
+    monkeypatch.setattr(logits_module, "all_gather_single", gather_shards)
     metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
     actual = draft.logits_processor._get_logits(
-        hidden, draft.lm_head, metadata, require_full_vocab=False
+        hidden, draft.lm_head, metadata, require_full_vocab=True
     )
-    expected = torch.nn.functional.linear(hidden, target.lm_head.weight)
-    torch.testing.assert_close(actual, expected)
+    expected = torch.nn.functional.linear(hidden, full_weight - 0.16)
+    torch.testing.assert_close(actual[:, : config.vocab_size], expected)
 
 
 @pytest.mark.parametrize("model_kind", ["qwen35", "deepseek"])
