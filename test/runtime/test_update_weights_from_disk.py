@@ -226,7 +226,15 @@ def _saver_handle(model, startup, policy, monkeypatch, *, device):
     if device == "cuda":
         monkeypatch.setattr(torch.cuda, "synchronize", lambda _: None)
     handle_type = AscendMemorySaverDeviceHandle if device == "npu" else DeviceHandle
-    return handle_type(executor, weight_memory=state), runner, state
+    return (
+        handle_type(
+            executor,
+            weight_memory=state,
+            fence_l2_transfers_before_forward=False,
+        ),
+        runner,
+        state,
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])

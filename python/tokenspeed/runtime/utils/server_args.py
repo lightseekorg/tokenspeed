@@ -88,8 +88,10 @@ logger = get_colorful_logger(__name__)
 SPECULATIVE_SAMPLING_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
 # The one backend whose verify reads the DFlash2 candidate selector's sparse
 # draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
-# draft records the dense q and takes SPECULATIVE_SAMPLING_BACKENDS; DFlash.
-# bind_sampling_backend checks the pairing once the draft is loaded.
+# draft or a v2 Domino corrector records the dense q and takes
+# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
+# records the dense q, on either. DFlash.bind_sampling_backend checks the
+# pairing once the draft is loaded.
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -144,7 +146,10 @@ STEP_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4", "MTP")
 EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Drafters whose topk=1 chain can record sampled proposals for block
 # verification (flashinfer or triton) or synthetic rejection (flashinfer).
-BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3")
+# Block verification reads a dense q, which every DFLASH draft records under
+# it: a base draft's rows, a v2 Domino corrector's candidate pool and a DFlash2
+# walk's candidates.
+BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
 # Draft sampling, named as vLLM's draft_sample_method; "probabilistic" is
@@ -245,10 +250,13 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
-# quantization and --speculative-draft-moe-quantization.
+# quantization and --speculative-draft-moe-quantization. Qwen4 MoE targets
+# run the Qwen4-Exp runtime and share its MTP draft.
 DRAFT_QUANTIZATION_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
 )
 # Draft architectures with decode monokernels, and the target architectures
 # whose drafts they serve. Under --decode-monokernel such a draft of such a
@@ -606,7 +614,6 @@ class ServerArgs:
     log_level: str = "info"
     enable_async_logging: bool = False
     enable_log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     enable_metrics: bool = False
     decode_log_interval: int = 40
     metrics_reporters: list[str] | None = None
@@ -1038,6 +1045,7 @@ class ServerArgs:
     dense_tp_size: int | None = None
     moe_tp_size: int | None = None
     moe_weight_sharing_size: int | None = None
+    dense_weight_sharing_size: int | None = None
     mapping: Mapping | None = None
     emulate_rank_zero: bool = False
 
@@ -1807,6 +1815,7 @@ class ServerArgs:
             moe_ep_size=moe_ep_size,
             moe_dp_size=moe_dp_size,
             moe_weight_sharing_size=self.moe_weight_sharing_size,
+            dense_weight_sharing_size=self.dense_weight_sharing_size,
             vision_tp_size=vision_tp_size,
             vision_dp_size=vision_dp_size,
             pp_size=pp_size,
@@ -1817,6 +1826,13 @@ class ServerArgs:
             gpu_id_step=self.gpu_id_step,
         )
 
+        if self.dense_weight_sharing_size is not None:
+            if self.device != "cuda":
+                raise ValueError("Dense weight sharing requires CUDA peer storage")
+            if not self.enforce_eager or not self.disable_prefill_graph:
+                raise ValueError(
+                    "Dense weight sharing currently requires eager prefill"
+                )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
@@ -2449,7 +2465,7 @@ class ServerArgs:
                 raise ValueError(
                     f"--speculative-rejection-sample-method "
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
-                    "requires a DSPARK or EAGLE3 chain "
+                    "requires a DSPARK, EAGLE3 or DFLASH chain "
                     "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
                     "the flashinfer sampling backend (or triton for block), and "
                     "aggregate TP without attention DP, DP sampling, pipeline "
@@ -2546,13 +2562,14 @@ class ServerArgs:
         ``greedy`` verifies by exact match, so a dense q never enters it, and
         ``triton`` by a target-sampled exact match unless it runs block
         verification, which reads the dense q. DFLASH is admitted with either
-        ``triton`` (a DFlash2 draft's sparse q) or a draft-prob backend (a base
-        draft's dense q); only the loaded checkpoint says which, so the drafter
-        refuses the wrong pairing when it binds the verifier. The prefill role of a
-        disaggregated deployment never verifies a chain of its own and its
-        drafted candidates ship to the decode node without q, so there the
-        flag would only allocate the per-slot distribution buffer; it is
-        refused. The sentinel threshold is validated here once for every
+        ``triton`` (a DFlash2 draft's sparse q, or under block verification
+        the dense q every DFLASH draft then records) or a draft-prob backend
+        (a dense q); only the loaded checkpoint says which, so the drafter
+        refuses the wrong pairing when it binds the verifier. The
+        prefill role of a disaggregated deployment never verifies a chain of
+        its own and its drafted candidates ship to the decode node without q,
+        so there the flag would only allocate the per-slot distribution
+        buffer; it is refused. The sentinel threshold is validated here once for every
         layer below: at least 1.0 so no real probability reads as the
         sentinel, and at most 2**20 so the fp32 sentinel ``threshold + 1.0``
         stays distinguishable from it.
@@ -3847,13 +3864,6 @@ class ServerArgs:
         self.validate_prefix_cache_eviction()
         self.validate_engram_group()
         self.validate_decode_extra_slots()
-        if (
-            type(self.ttft_trace_sampling_percentage) is not int
-            or not 0 <= self.ttft_trace_sampling_percentage <= 100
-        ):
-            raise ValueError(
-                "--ttft-trace-sampling-percentage must be an integer in [0, 100]"
-            )
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
@@ -4911,12 +4921,6 @@ class ServerArgs:
             help="The logging level of all loggers.",
         )
         parser.add_argument(
-            "--ttft-trace-sampling-percentage",
-            type=int,
-            default=ServerArgs.ttft_trace_sampling_percentage,
-            help="Log engine TTFT phases for this percentage of PD bootstrap rooms (0 disables).",
-        )
-        parser.add_argument(
             "--enable-log-request-stats",
             "--enable-request-time-stats-logging",
             action=argparse.BooleanOptionalAction,
@@ -5723,21 +5727,21 @@ class ServerArgs:
             type=str,
             default=ServerArgs.speculative_draft_lm_head_quantization,
             choices=["none", "fp8_weight_only"],
-            help="Qwen3.8 MTP: the draft steps project through a copy of the "
-            "target's LM head with E4M3 rows and one FP32 scale per vocabulary "
-            "row (fp8_weight_only), made at startup; the target's verify keeps "
-            "its BF16 head. A draft numerics change. none shares the target's "
-            "head.",
+            help="Qwen3.8 and Qwen4 MoE MTP: the draft steps project through a "
+            "copy of the target's LM head with E4M3 rows and one FP32 scale per "
+            "vocabulary row (fp8_weight_only), made at startup; the target's "
+            "verify keeps its BF16 head. A draft numerics change. none shares "
+            "the target's head.",
         )
         parser.add_argument(
             "--speculative-draft-moe-quantization",
             type=str,
             default=ServerArgs.speculative_draft_moe_quantization,
             choices=["none", "mxfp4"],
-            help="Qwen3.8 MTP: quantize the draft layer's BF16 routed experts "
-            "to MXFP4 at load, with the Quark scheme of the target's experts "
-            "(mxfp4), so the draft runs the target's MXFP4 MoE kernels. A "
-            "draft numerics change. none keeps them BF16.",
+            help="Qwen3.8 and Qwen4 MoE MTP: quantize the draft layer's BF16 "
+            "routed experts to MXFP4 at load, with the Quark scheme of the "
+            "target's experts (mxfp4), so the draft runs the target's MXFP4 MoE "
+            "kernels. A draft numerics change. none keeps them BF16.",
         )
         parser.add_argument(
             "--speculative-num-steps",
@@ -6336,6 +6340,14 @@ class ServerArgs:
             help="Share immutable expert weights across this many workers while executing "
             "each batch locally (DWDP). Omission keeps resident weights. Requires "
             "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+        )
+        parser.add_argument(
+            "--dense-weight-sharing-size",
+            type=int,
+            default=ServerArgs.dense_weight_sharing_size,
+            help="Share processed dense weights across the expert DWDP group. "
+            "Requires the same --moe-weight-sharing-size and eager prefill; "
+            "omission keeps dense weights resident.",
         )
         parser.add_argument(
             "--moe-tp-size",

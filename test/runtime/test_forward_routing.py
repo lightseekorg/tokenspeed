@@ -89,6 +89,7 @@ def _handle(trace, kv_transfer=None):
             reset_remote_prefill_cache_lengths=lambda op: trace.append("seed-lengths"),
         ),
         kv_transfer=kv_transfer,
+        fence_l2_transfers_before_forward=False,
     )
 
 

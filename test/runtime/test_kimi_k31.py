@@ -1590,7 +1590,9 @@ def test_decode_topk_selects_every_visible_key_below_topk(
     page_table[:, : kernel_pages.shape[1]] = kernel_pages
     metadata = SimpleNamespace(
         _dsa_seq_lens_2d=seq_lens_2d,
-        _dsa_plan=dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64),
+        _dsa_plan=dsa_plan(
+            seq_lens_2d=seq_lens_2d.view(-1, q_len_per_req), page_size=64
+        ),
     )
     # Only the leaf surface the selection reads; a real leaf needs the serving stack.
     ctx = SimpleNamespace(
@@ -1729,7 +1731,9 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     seq_lens_2d = seq_lens.repeat_interleave(q_len_per_req).unsqueeze(1).contiguous()
     metadata = SimpleNamespace(
         _dsa_seq_lens_2d=seq_lens_2d,
-        _dsa_plan=dsa.dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64),
+        _dsa_plan=dsa.dsa_plan(
+            seq_lens_2d=seq_lens_2d.view(-1, q_len_per_req), page_size=64
+        ),
     )
     ctx = SimpleNamespace(
         attn_backend=SimpleNamespace(
@@ -2748,7 +2752,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
     if fused_query:
         attention.fuse_query_projections()
         assert attention.q_b_wq_b_weight is not None
-    prompt = 40
+    prompt = 256
     hidden = torch.randn(
         prompt + 2 * spec_width, 256, device="cuda", dtype=torch.bfloat16
     )
@@ -2761,7 +2765,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
         hidden,
         prompt=prompt,
         spec_width=spec_width,
-        blocks=[5],
+        blocks=[5, 6, 7],
     )
     _assert_close_to_reference(prefill, reference[:prompt], fraction)
     _assert_close_to_reference(eager, reference[prompt : prompt + spec_width], fraction)
@@ -3592,7 +3596,10 @@ def _recording_dsa_core(calls: list, *, write_rows: int, gather: bool):
         record("q_b_proj", q_norm)
         return q_norm @ weight, None
 
-    def sparse_prefill(positions, q, latent, ctx, locs, output, *, prefill_topk):
+    def sparse_prefill(
+        positions, q, latent, ctx, locs, output, *, prefill_topk, output_gate=None
+    ):
+        assert output_gate is None
         assert prefill_topk is selection
         record("sparse_prefill", positions, q, latent, ctx.input_num_tokens, locs)
         output.copy_(q + latent[:, :8])

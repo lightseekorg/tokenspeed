@@ -15,6 +15,8 @@
 #   calls alternates parities, graph replays included.
 # - NaN LSEs are sent canonical, so no sent LSE is the sentinel.
 # - Every poll is bounded by a timeout: a peer that never sends traps the kernel.
+# - Without projection (dcp_merge) a call stores the merged BF16 latent: the bits of
+#   the all-to-all and that combine.
 
 """The DCP tail of a sparse MLA decode: partials to their head owners, merged and projected.
 
@@ -28,7 +30,7 @@ Head ``gh`` belongs to rank ``gh // H``. One launch per rank:
   merge  CTA (h, tile) polls the D sources of 16 rows of local head h, re-arms what
          it read, merges them in FP32 as combine_dcp_attention_partials does, rounds
          to BF16, and projects them through W_UV with the optional sigmoid gate as
-         MlaValue does
+         MlaValue does (or, unprojected, stores the BF16 latent ``[B, H, 512]``)
 
 The mailbox's data marks its own arrival, so no rank waits on a barrier. A rank
 publishes into parity ``p`` again only after the use between, which every peer
@@ -152,10 +154,12 @@ class DcpValue:
     ``t0 + r`` over the D sources; warp ``w`` then owns outputs ``32 (w // 4) + 8
     (w % 4) .. + 7`` of the head, as CTA ``w // 4``'s warp ``w % 4`` of MlaValue.
     The grid holds at most one CTA per SM, so every CTA's pushes land while the
-    merging CTAs poll."""
+    merging CTAs poll. Unprojected, ``w_uv`` and ``gate`` are never read and the
+    merged rows go straight to ``output``."""
 
-    def __init__(self, heads: int, size: int, cap: int, gated: bool):
+    def __init__(self, heads: int, size: int, cap: int, gated: bool, projected: bool):
         self.heads, self.size, self.cap, self.gated = heads, size, cap, gated
+        self.projected = projected
 
     @cute.jit
     def __call__(self, rows, lse, box, lbox, peers, lpeers, w_uv, gate, output, ctrl: Int64, batch: Int32, rank: Int32, tiles: Int32, pushers: Int32, timeout: Int64, stream):  # fmt: skip
@@ -177,7 +181,7 @@ class DcpValue:
         # B fragments: 8 latent values per 32-wide chunk; A uses the same permutation.
         # Only merging CTAs project.
         wb = []
-        for c in cutlass.range_constexpr(16):
+        for c in cutlass.range_constexpr(16 if self.projected else 0):
             words = (Uint32(0),) * 4
             if pusher == 0:
                 words = load_words(at(w_uv, head, 32 * c + 8 * quarter, v), count=4)
@@ -294,32 +298,36 @@ class DcpValue:
                 pack_pair(merged[2 * e], merged[2 * e + 1], policy=None)
                 for e in range(4)
             )
-            store_words(latent.iterator + r * (LATENT + 32) + 8 * chunk, pairs, shared=True)  # fmt: skip
+            if cutlass.const_expr(self.projected):
+                store_words(latent.iterator + r * (LATENT + 32) + 8 * chunk, pairs, shared=True)  # fmt: skip
+            elif t0 + r < batch:
+                store_words(at(output, t0 + r, head, 8 * chunk), pairs)
         cute.arch.sync_threads()
-        parts = zeros((2, 4), Float32)  # two accumulation chains
-        for c in cutlass.range_constexpr(16):
-            x, y = (
-                load_words(
-                    latent.iterator + r * (LATENT + 32) + 32 * c + 8 * quarter,
-                    count=4,
-                    shared=True,
+        if cutlass.const_expr(self.projected):
+            parts = zeros((2, 4), Float32)  # two accumulation chains
+            for c in cutlass.range_constexpr(16):
+                x, y = (
+                    load_words(
+                        latent.iterator + r * (LATENT + 32) + 32 * c + 8 * quarter,
+                        count=4,
+                        shared=True,
+                    )
+                    for r in (group, group + 8)
                 )
-                for r in (group, group + 8)
-            )
-            for s in cutlass.range_constexpr(2):
-                a = (x[2 * s], y[2 * s], x[2 * s + 1], y[2 * s + 1])
-                b = (wb[c][2 * s], wb[c][2 * s + 1])
-                mma_into(parts[s, None], a, b, bf16=True)
-        acc = [parts[0, k] + parts[1, k] for k in range(4)]
-        for r in cutlass.range_constexpr(2):
-            row = t0 + group + 8 * r
-            if row < batch:
-                lo, hi = (Float32(BFloat16(acc[2 * r + e])) for e in range(2))
-                if cutlass.const_expr(self.gated):
-                    lo = lo * triton_sigmoid(gates[r][0])
-                    hi = hi * triton_sigmoid(gates[r][1])
-                store_words(at(output, row, col), (bf16x2(lo, hi),))
-        cute.arch.sync_threads()  # the next tile rewrites the latent and weights
+                for s in cutlass.range_constexpr(2):
+                    a = (x[2 * s], y[2 * s], x[2 * s + 1], y[2 * s + 1])
+                    b = (wb[c][2 * s], wb[c][2 * s + 1])
+                    mma_into(parts[s, None], a, b, bf16=True)
+            acc = [parts[0, k] + parts[1, k] for k in range(4)]
+            for r in cutlass.range_constexpr(2):
+                row = t0 + group + 8 * r
+                if row < batch:
+                    lo, hi = (Float32(BFloat16(acc[2 * r + e])) for e in range(2))
+                    if cutlass.const_expr(self.gated):
+                        lo = lo * triton_sigmoid(gates[r][0])
+                        hi = hi * triton_sigmoid(gates[r][1])
+                    store_words(at(output, row, col), (bf16x2(lo, hi),))
+            cute.arch.sync_threads()  # the next tile rewrites the latent and weights
 
     @cute.jit
     def add_source(self, source, words, weight, merged, deadline):
@@ -381,7 +389,9 @@ class DcpValueMailbox:
 
 
 @cache
-def compile_dcp_value(heads: int, size: int, cap: int, gated: bool, arch: str):
+def compile_dcp_value(
+    heads: int, size: int, cap: int, gated: bool, projected: bool, arch: str
+):
     """DcpValue over runtime row counts and row strides."""
 
     def rows(rank, align):
@@ -394,15 +404,21 @@ def compile_dcp_value(heads: int, size: int, cap: int, gated: bool, arch: str):
         shape = (cute.sym_int(), cute.sym_int())
         return fake(shape, (cute.sym_int(), 1), torch.float32, 4)
 
-    w_uv = fake((heads, LATENT, VALUE), (LATENT * VALUE, 1, LATENT))
     box = fake((2, size, cap, heads, LATENT))
     lbox = fake((2, size, cap, heads), None, torch.float32, 4)
     peers = fake((size,), None, torch.int64, 8)
-    args = (rows(3, 16), lses(), box, lbox, peers, peers, w_uv, rows(2, 4), rows(2, 4))
+    # Unprojected, the latent output also fills the W_UV and gate slots.
+    outputs = (rows(3, 16),) * 3
+    if projected:
+        w_uv = fake((heads, LATENT, VALUE), (LATENT * VALUE, 1, LATENT))
+        outputs = (w_uv, rows(2, 4), rows(2, 4))
+    args = (rows(3, 16), lses(), box, lbox, peers, peers, *outputs)
     args += (Int64(0), Int32(0), Int32(0), Int32(1), Int32(1), Int64(0))
     args += (make_fake_stream(),)
     return cute.compile(
-        DcpValue(heads, size, cap, gated), *args, options=f"--gpu-arch={arch}"
+        DcpValue(heads, size, cap, gated, projected),
+        *args,
+        options=f"--gpu-arch={arch}",
     )
 
 
@@ -423,6 +439,7 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
         mailbox.size,
         mailbox.cap,
         gate is not None,
+        True,
         architecture(rows.device),
     )
     # An ungated launch passes the output for the gate, which it never reads.
@@ -436,6 +453,43 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
         to_cute(w_uv),
         dynamic_view(output if gate is None else gate, 4),
         dynamic_view(output, 4),
+        Int64(mailbox.ctrl.data_ptr()),
+        Int32(batch),
+        Int32(mailbox.rank),
+        Int32(tiles),
+        Int32(pushers),
+        Int64(mailbox.timeout_ns),
+        stream,
+    )
+
+
+def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output, stream):
+    """Merge every rank's ``rows`` / ``lse`` partials of this rank's heads into
+    ``output``, the BF16 latent ``[batch, H, 512]`` with unit inner stride and
+    16-byte aligned rows; ``rows`` and ``lse`` are as :func:`dcp_value` takes them.
+    Every rank of the group makes the same calls; merges and :func:`dcp_value`
+    calls share the mailbox and its call count."""
+    batch = rows.shape[0]
+    tiles, pushers = mailbox.grid(batch)
+    code = compile_dcp_value(
+        mailbox.heads,
+        mailbox.size,
+        mailbox.cap,
+        False,
+        False,
+        architecture(rows.device),
+    )
+    latent = dynamic_view(output)
+    code(
+        dynamic_view(rows),
+        dynamic_view(lse, 4),
+        to_cute(mailbox.partial),
+        to_cute(mailbox.lse, 4),
+        to_cute(mailbox.peers, 8),
+        to_cute(mailbox.lse_peers, 8),
+        latent,
+        latent,
+        latent,
         Int64(mailbox.ctrl.data_ptr()),
         Int32(batch),
         Int32(mailbox.rank),

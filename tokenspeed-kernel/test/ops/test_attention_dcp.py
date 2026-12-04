@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek V4 decode context parallelism kernels.
+"""Decode context parallelism kernels.
 
 Virtual block translation, the LSE merge of per-shard attention partials, and
 the sink applied once after merging.
@@ -28,16 +28,16 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.attention.dsv4 import (
-    torch_dsv4_merge_partials,
+from tokenspeed_kernel.numerics.torch.attention.mla import (
+    torch_mla_dcp_merge_partials,
 )
 from tokenspeed_kernel.numerics.torch.kvcache import (
     torch_virtual_slots_to_local,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton import candidate_exchange as exchange
 from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates as candidates
-from tokenspeed_kernel.ops.attention.dsv4._triton import dcp
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla._triton import dcp
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     dcp_apply_sink,
     dcp_weight_for_reduce_scatter,
     normalize_dcp_partials,
@@ -431,7 +431,7 @@ def test_weight_and_sink_match_the_reference_merge_with_empty_shards(degree, dty
     lses[0][2] = torch.inf
     sink = torch.randn(heads, device="cuda")
 
-    expected, expected_lse = torch_dsv4_merge_partials(partials, lses, sink)
+    expected, expected_lse = torch_mla_dcp_merge_partials(partials, lses, sink)
     all_lse = torch.stack(lses, dim=0)
     summed = None
     global_lses = []

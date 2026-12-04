@@ -1301,7 +1301,7 @@ class DSABackend(PagedAttentionBackend):
                 seq_lens[:bs], self.spec_num_tokens
             ).contiguous()
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=metadata._dsa_seq_lens_2d,
+                seq_lens_2d=metadata._dsa_seq_lens_2d.view(bs, self.spec_num_tokens),
                 page_size=self.kernel_page_size,
             )
             self._publish_kv_seq_lens(metadata, bs)
@@ -1341,7 +1341,7 @@ class DSABackend(PagedAttentionBackend):
             causal_out=causal_kv_seq_lens,
         )
         dsa_plan(
-            seq_lens_2d=rows,
+            seq_lens_2d=rows.view(bs, k),
             page_size=self.kernel_page_size,
             out=metadata._dsa_plan,
         )
@@ -1476,9 +1476,6 @@ class DSABackend(PagedAttentionBackend):
         # after this init (the unified draft contract).
         if forward_mode.is_mixed() and not self.is_draft:
             metadata = self.forward_decode_metadata
-            # Per-token context lengths: the paged-MQA-logits kernel only supports
-            # next_n == 1, so each verify token is its own row (bs * spec_num_tokens
-            # rows).
             metadata._dsa_seq_lens_2d = _k_row_context_lengths(
                 seq_lens, self.spec_num_tokens
             ).contiguous()
@@ -1493,7 +1490,8 @@ class DSABackend(PagedAttentionBackend):
                 # generate dsa_plan as a placeholder
                 seq_lens_2d = metadata._dsa_seq_lens_2d
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=seq_lens_2d, page_size=self.kernel_page_size
+                seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
+                page_size=self.kernel_page_size,
             )
 
         self._prefill_page_table = None

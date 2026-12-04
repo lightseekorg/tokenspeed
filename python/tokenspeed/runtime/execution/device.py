@@ -445,7 +445,25 @@ class DeviceHandle:
         rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
+        fence_l2_transfers_before_forward: bool,
     ) -> None:
+        """Bind the device-side executors behind the control-plane handle.
+
+        Args:
+            executor: The model executor owning streams, pools, and forwards.
+            host_cache_executor: Optional Host L2 / snapshot or Shared L2
+                cache executor.
+            kv_transfer: Optional PD transfer peer execution handle.
+            weight_memory: Optional memory-saver weight state tracker.
+            rebuild_peer_geometry: Optional callback rebuilding peer KV
+                geometry after an online weight update.
+            forward_reloader: Optional dev forward-path reloader.
+            peer_outbox: Optional peer prefix-sharing outbox.
+            fence_l2_transfers_before_forward: Whether to order the default
+                stream behind unretired kernel-IO L2 transfers right before
+                launching a forward (needed for cooperative all-SM kernels
+                such as MegaMoE and Gluon Petit).
+        """
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
@@ -478,6 +496,9 @@ class DeviceHandle:
         # With peer prefix sharing, where the host learns that a plan's
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
+        self._fence_l2_transfers_before_forward: bool = (
+            fence_l2_transfers_before_forward
+        )
 
     def bind_forward_thread(self) -> None:
         """Make the calling thread the forward thread: give it the rank's
@@ -726,8 +747,10 @@ class DeviceHandle:
             if l2 is not None and cache_ops:
                 fence_streams.append(l2.load_stream)
             # Keep the Host-load fence separate: putting its wait on the
-            # default stream would stall this plan's forward behind the
-            # entire load instead of its ordinary layerwise waits.
+            # default stream would stall ordinary (and DMA-backed cooperative)
+            # forwards behind the entire load instead of layerwise waits.
+            # Cooperative all-SM forwards still fence pending kernel-IO loads
+            # right before launch via ``_fence_l2_before_forward``.
             for stream in fence_streams:
                 fence = executor.device_module.Event()
                 fence.record(stream)
@@ -749,6 +772,9 @@ class DeviceHandle:
             # pages this plan admitted (and may be zeroing). The slots are
             # prepared here; the pull follows the round's forward below.
             self._prepare_remote_prefill_slots(remote_prefill)
+
+        if planned is not None:
+            self._fence_l2_before_forward()
 
         if planned is None:
             result = None
@@ -895,6 +921,11 @@ class DeviceHandle:
         if self._l2 is not None:
             self._l2.shutdown()
 
+    def _fence_l2_before_forward(self) -> None:
+        """Order cooperative forwards behind in-flight kernel-IO L2 work."""
+        if self._l2 is not None and self._fence_l2_transfers_before_forward:
+            self._l2.fence_pending_transfers(self._executor.default_stream)
+
     def run_idle_forward(self, dp_metadata: DpForwardMetadata) -> None:
         """Run a zero-token forward so this DP rank joins the round's collectives.
 
@@ -904,6 +935,7 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.require_usable()
         self.settle()
+        self._fence_l2_before_forward()
         self._executor.execute_idle_forward(dp_metadata)
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
@@ -1596,10 +1628,8 @@ def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -
             )
 
 
-def _capture_serving_graphs(
-    executor, server_args: ServerArgs, replays_prefill_graphs: bool
-) -> None:
-    """Capture every serving graph and reset the generator."""
+def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
+    """Capture serving graphs, release unused startup cache, and reset the generator."""
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
     from tokenspeed.runtime.utils import set_random_seed
 
@@ -1607,16 +1637,15 @@ def _capture_serving_graphs(
     if executor.drafter is not None:
         with startup_phase("drafter.profile"):
             executor.drafter.profile_startup(executor)
-    if replays_prefill_graphs and not executor.prefill_graph.disable:
-        # Release capture-stream cache no forward reuses; graph pools are not freed.
-        device_module = torch.get_device_module(server_args.device)
-        before = device_module.memory_reserved() - device_module.memory_allocated()
-        device_module.empty_cache()
-        after = device_module.memory_reserved() - device_module.memory_allocated()
-        logger.info(
-            f"post-capture allocator cache: {before / 2**30:.2f} -> "
-            f"{after / 2**30:.2f} GiB"
-        )
+    # Release unused startup blocks; live graph pools retain their addresses.
+    device_module = torch.get_device_module(server_args.device)
+    before = device_module.memory_reserved() - device_module.memory_allocated()
+    device_module.empty_cache()
+    after = device_module.memory_reserved() - device_module.memory_allocated()
+    logger.info(
+        f"post-capture allocator cache: {before / 2**30:.2f} -> "
+        f"{after / 2**30:.2f} GiB"
+    )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
 
@@ -1629,11 +1658,7 @@ def recapture_graphs(executor, server_args: ServerArgs) -> None:
     _warm_rebound_draft(
         executor, server_args, has_draft=executor.draft_model_runner is not None
     )
-    _capture_serving_graphs(
-        executor,
-        server_args,
-        _replays_prefill_graphs(server_args, executor.model_runner.model_config),
-    )
+    _capture_serving_graphs(executor, server_args)
 
 
 def _cudagraph_probe_refusal(server_args: ServerArgs) -> str | None:
@@ -1849,6 +1874,29 @@ def _retraction_pool_request(
         ratio=server_args.retraction_snapshot_ratio,
         max_retracted_requests=server_args.retraction_snapshot_max_requests,
         tail_lcm_blocks_per_request=tail_lcm_blocks,
+    )
+
+
+def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
+    """Check whether target or draft MoE runs cooperative all-SM kernels.
+
+    Covers CUDA MegaMoE and AMD Gluon Petit MegaMoE, whose persistent all-SM
+    kernels synchronize across the whole grid and cannot share compute units
+    with concurrent L2 transfer streams.
+
+    Args:
+        server_args: Parsed server arguments selecting the MoE backends.
+
+    Returns:
+        True when target or draft MoE uses a cooperative MegaMoE backend.
+    """
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
+    backends = [MoeBackend(server_args.moe_backend)]
+    if server_args.draft_moe_backend is not None:
+        backends.append(MoeBackend(server_args.draft_moe_backend))
+    return any(
+        backend.is_mega_moe() or backend.is_gluon_petit() for backend in backends
     )
 
 
@@ -2345,7 +2393,7 @@ def build_device_side(
         )
 
     with startup_phase("graph.capture"):
-        _capture_serving_graphs(executor, server_args, replays_prefill_graphs)
+        _capture_serving_graphs(executor, server_args)
         start_expert_load_window(executor)
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).
@@ -2611,6 +2659,7 @@ def build_device_side(
                 else None
             ),
             peer_outbox=peer_outbox,
+            fence_l2_transfers_before_forward=_uses_cooperative_mega_moe(server_args),
         ),
     )
 

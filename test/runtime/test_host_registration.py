@@ -52,7 +52,8 @@ requires_cuda = pytest.mark.skipif(
 )
 @pytest.mark.parametrize("serialize", [False, True])
 @requires_cuda
-def test_chunked_copy_and_view_lifetime(chunk_bytes, serialize):
+def test_chunked_copy_and_view_lifetime(chunk_bytes, serialize, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     size = 3 * chunk_bytes + 17
     buffer = allocate_host_buffer(
         size,

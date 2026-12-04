@@ -2351,19 +2351,30 @@ def test_dsa_native_fp8_split_schedule(
 
 
 @pytest.mark.parametrize(
-    ("tokens", "heads", "expected_splits"),
-    # About 512 CTAs below 128 rows, 1024 from 128, at least a 64-key tile each.
-    ((32, 16, 16), (64, 8, 8), (128, 16, 8), (256, 8, 4), (512, 16, 2), (8, 64, 16)),
+    ("tokens", "heads", "topk", "min_splits", "expected"),
+    # The most power-of-two splits whose programs fit one a CU (at most a
+    # 128-key tile each, at least min_splits), two KV stages while they do.
+    (
+        (32, 16, 2048, 1, (8, 2)),
+        (48, 8, 2048, 1, (4, 2)),
+        (64, 16, 2048, 1, (4, 2)),
+        (96, 16, 2048, 1, (2, 2)),
+        (128, 8, 2048, 1, (2, 2)),
+        (256, 16, 2048, 1, (1, 2)),
+        (256, 16, 2048, 2, (2, 1)),
+        (512, 16, 2048, 1, (1, 1)),
+        (32, 64, 2048, 1, (4, 2)),
+        (32, 16, 512, 1, (4, 2)),
+        (40, 16, 2051, 1, (4, 2)),
+    ),
 )
-def test_dsa_wide_tile_decode_split_schedule(
-    tokens: int, heads: int, expected_splits: int
+def test_dsa_decode_core_schedule(
+    tokens: int, heads: int, topk: int, min_splits: int, expected: tuple[int, int]
 ) -> None:
-    assert (
-        gfx950_dsa_backend._wide_tile_decode_splits(
-            num_tokens=tokens, num_heads=heads, topk_width=2048
-        )
-        == expected_splits
+    plan = gfx950_dsa_backend._decode_core_plan(
+        tokens=tokens, heads=heads, topk=topk, min_splits=min_splits
     )
+    assert plan == ("decode_fp8", *expected)
 
 
 @pytest.mark.parametrize(
@@ -2691,7 +2702,7 @@ def _twelve_head_fp8_split_runs():
 
     # Off the tuned 16-head schedule, each batch size here gets a different
     # split count within each core.
-    for batch_sizes in (_TILE32_DECODE_ROWS, _TILE64_DECODE_ROWS):
+    for batch_sizes in (_TILE32_DECODE_ROWS, _TILE128_DECODE_ROWS):
         split_counts = {
             tokens: gfx950_dsa_backend._decode_plan(
                 num_tokens=tokens,
@@ -2703,7 +2714,7 @@ def _twelve_head_fp8_split_runs():
                 native_fp8=True,
                 qk_rope_head_dim=qk_rope_head_dim,
                 is_prefill=False,
-            )[0]
+            ).splits
             for tokens in batch_sizes
         }
         assert len(set(split_counts.values())) == len(split_counts)
@@ -2712,10 +2723,10 @@ def _twelve_head_fp8_split_runs():
     return run
 
 
-# Decode rows the 32-key-tile core takes (below 32) and the 64-key-tile core
-# takes (from 32).
+# Decode rows the 32-key-tile core takes (below 32) and the 128-key-tile
+# decode core takes (from 32, here all with two KV stages).
 _TILE32_DECODE_ROWS = (17, 20, 24, 31, 1)
-_TILE64_DECODE_ROWS = (32, 48, 96, 160)
+_TILE128_DECODE_ROWS = (32, 48, 96)
 
 
 @pytest.mark.skipif(
@@ -2729,9 +2740,9 @@ def test_dsa_dense_split_count_changes_reuse_one_kv_binary() -> None:
     # The reduce kernel compiles once per power-of-two split bucket instead.
     with assert_no_triton_compile(
         gfx950_dsa_backend._dsa_dense_mfma_kv_kernel,
-        gfx950_dsa_backend._dsa_sparse_prefill_fp8_kernel,
+        gfx950_dsa_backend._dsa_sparse_decode_fp8_kernel,
     ):
-        for tokens in _TILE32_DECODE_ROWS + _TILE64_DECODE_ROWS:
+        for tokens in _TILE32_DECODE_ROWS + _TILE128_DECODE_ROWS:
             out, ref = run(tokens)
             torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
 
@@ -2742,13 +2753,13 @@ def test_dsa_dense_split_count_changes_reuse_one_kv_binary() -> None:
 )
 def test_dsa_dense_split_variants_compile_during_warmup() -> None:
     run = _twelve_head_fp8_split_runs()
-    run(max(_TILE64_DECODE_ROWS), warm_split_variants=True)
+    run(max(_TILE128_DECODE_ROWS), warm_split_variants=True)
     with assert_no_triton_compile(
         gfx950_dsa_backend._dsa_dense_mfma_kv_kernel,
-        gfx950_dsa_backend._dsa_sparse_prefill_fp8_kernel,
+        gfx950_dsa_backend._dsa_sparse_decode_fp8_kernel,
         gfx950_dsa_backend._dsa_dense_mfma_reduce_kernel,
     ):
-        for tokens in _TILE32_DECODE_ROWS + _TILE64_DECODE_ROWS:
+        for tokens in _TILE32_DECODE_ROWS + _TILE128_DECODE_ROWS:
             out, ref = run(tokens)
             torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
 

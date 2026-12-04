@@ -89,16 +89,53 @@ release that owner's slot. Underlying registrations and backing allocations
 must remain valid until the last access. Process death and address reuse
 across runtime instances require a device/registration isolation guarantee.
 
-For Disk-tier peer pushes, the holder coalesces consecutive strided slices
-targeting contiguous remote addresses inside the same reader registered memory
-region (for example, head-sharded sliding-window draft slices pushed from TP1
-to TP8) into its own already-registered staging memory before issuing the RDMA
-WRITE, without changing the wire protocol. Reader planning partitions push
-items by destination memory region so a coalesced WRITE never crosses adjacent
-reader registrations. `TOKENSPEED_PEER_PUSH_COALESCE` controls this kill switch
-on the holder (enabled by default; set to `0` or `false` to emit uncoalesced
-spans). It is read once per process via `OnceLock`, so toggling it requires a
-process restart.
+For Disk-tier peer pushes, the holder coalesces consecutive slices targeting
+contiguous remote addresses inside the same reader registered memory region
+(for example, head-sharded sliding-window draft slices pushed from TP1 to TP8).
+The holder first merges spans adjacent in both source and destination into
+one RDMA WRITE. These merges survive even when packing space is exhausted.
+Only fragmented runs are packed when using the slot's unused tail or a spare
+slot. When a block fits in a single batch (`batches.len() == 1`), in-place
+compaction moves all runs directly inside the slot if the source spans are
+ordered and non-overlapping; when a block spans multiple batches, each batch
+preserves the original read contents instead of compacting in place. Reader
+planning partitions push items by
+destination memory region so a coalesced WRITE stays inside one registration.
+Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
+to emit uncoalesced spans. Coalescing is enabled by default, and changes take
+effect on process restart.
+
+The holder submits block reads through `ts_disk::Executor::submit_batch`.
+It refills the per-push window whenever slots are available to keep the disk
+queue fed. On each poll turn, it caps the completed blocks processed before
+attempting a refill (including the first completed block) at
+`drain_cap = max(1, max_per_job / 2)` while more blocks remain, and also stops
+draining early once the available refill quota (`max_per_job - inflight`)
+reaches `drain_cap`. Each completed block may issue one synchronous RDMA WRITE
+batch per destination registration (using the same RDMA WRITE coalescing within
+each registration), so bounding completed blocks processed per turn keeps refills
+interleaved with writes while still forming batched read submissions whenever
+multiple completions arrive together. Each submission is bounded by the
+available staging slots.
+
+The holder checks cancellation and the job deadline before arming the acquired
+slots' reuse cutoffs and submitting the batch. The executor validates and splits
+the batch before taking the queue lock. Admission assigns contiguous job IDs and
+notifies the backend once. If the executor rejects the batch, the holder clears
+the cutoffs and releases the slots for immediate reuse. On completion it checks
+slot ownership before touching the bytes.
+
+The holder checks the same job deadline before each RDMA WRITE. A failed read,
+cancellation, or deadline expiry stops admitting new I/O: the holder cancels
+outstanding reads and drains their completions (reads already queued on the
+disk executor may still start until `executor.cancel()` runs). While draining,
+it polls every
+`DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
+executor breaks down with reads still in flight, the holder quarantines their
+staging slots. A final WRITE started before the deadline can finish after it and
+still land the push if all blocks land and the job is still live. A write with
+unknown retirement follows the same fencing rules whether it reads from the
+original slot, its tail, or a spare slot.
 
 After all reader members have retired their reads (or finished quarantining an
 unknown retirement), a missing RELEASE reply
@@ -943,8 +980,9 @@ likewise orders itself behind that stream inside `zero_cache_pages`; there is
 no caller-side fence to remember.)
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
-and unevictable until the ACK, so its copy overlaps whatever the round does
-next and nobody waits on it. An unpinned op's sources (a retraction image's
+and unevictable until the ACK, so its copy overlaps page zeroing and ordinary
+forwards without fencing them (cooperative all-SM forwards fence pending
+kernel-IO writes before launch below). An unpinned op's sources (a retraction image's
 pages, or what an admission or a restore evicted under the write-back policy)
 may be re-granted in the same plan, so it is launched first and the fence
 stream the caller names --
@@ -959,8 +997,19 @@ stream is current. Load-back destinations are never zeroed, and an abort
 frees its request's blocks while that request's forward may still be in
 flight, so the device handle orders the default stream behind the
 execution stream before every plan's loads and restores: the zeroing and
-the block copies, which wait there too, are absent from many plans. Every stream the Host
-cache executor orders against is an argument, never ambient thread state.
+the block copies, which wait there too, are absent from many plans. Every
+stream the Host cache executor orders against is an argument, never ambient
+thread state. When cooperative all-SM kernels (such as MegaMoE or Gluon
+Petit) cannot share compute units with concurrent SM-occupying transfer
+kernels, `DeviceHandle` fences any unretired kernel-IO write, load, or
+restore events onto the default stream via
+`HostCacheExecutor.fence_pending_transfers` right before forward launch
+(including idle DP forwards). Under kernel IO this serializes that round's
+pending pinned writes and full L2 load ahead of the forward, forfeiting
+layerwise load overlap; pure DMA transfers (`--kvstore-io-backend direct` or
+automatic DMA fallback) use copy engines rather than SMs and stay unfenced
+(except snapshot restores carrying slot-state imports), as do Shared L2 RDMA
+reads.
 Each submission kind uses its own staging lane (`cache/transfer/lanes.py`:
 the stream-ordered and pinned write-backs, the snapshot store, and the
 restore's two tiers): a lane uploads block metadata asynchronously and
@@ -2711,7 +2760,11 @@ K and V pages ride in two of the target's MLA planes, and the group packs as
 many pages as fit one such plane at a 16-byte-aligned stride, so a parent is
 the draft-less target's. KVP leaves that group unsharded, since PD cannot
 transfer K/V head rows out of a page-sharded group, and the draft's MHA config
-is built without KVP.
+is built without KVP. An MLA block draft whose every layer slides, such as
+Kimi-K3.1's DFlash2 drafts, owns the same group, with each layer's latent
+pages riding in one of the target's MLA planes. KVP leaves it unsharded too,
+since MLA DCP decode reads no sliding window, and the draft's MLA config is
+built without KVP.
 
 Capacity has three shapes, all on the base class. The default is the flat
 product (`parents × tightest packing × P`). A probe arena is the third and

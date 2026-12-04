@@ -190,7 +190,12 @@ pool* entry of `event-loop.md`.
   admissions; a request's finish starts them too, before its pages are
   released, so that the next plan's admissions cannot evict the pages those
   writes read, and the next plan carries those writes, even one that runs no
-  forward. A write carries each State
+  forward. Because the rank's Host tier is only a short-lived proxy of active
+  lookups, finish skips leading prefix pages confirmed in the pool at
+  admission or freshly queued by contiguous streaming publications
+  (`CacheProgress::shared_l2_covered_prefix_pages`) and queues only the
+  remaining full pages, any published tail, and any newly published
+  page-aligned State checkpoint on an already-covered boundary. A write carries each State
   checkpoint among its blocks (its tokens, page hashes and tail), which the
   owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
   touch) to its pool client and none blocks it.

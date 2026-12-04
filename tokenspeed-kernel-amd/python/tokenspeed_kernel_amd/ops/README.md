@@ -120,8 +120,9 @@ Qwen3.8-Flash-Next decode batches.
   (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
   so a few rows past a power of two do not take the next bucket's tiles. Each
   entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts its
-  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
-  Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions.
+  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8,
+  Qwen3.8-Flash-Next TP1/TP2 and Qwen4-35B-A3B TP1 shapes; table comments
+  note the exceptions.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -1207,10 +1208,67 @@ softmax, and split reduction are shared across these inputs. Ordinary
 shared-memory stores and loads use compiler-inferred synchronization, including
 the selected-index and single-buffer KV handoffs.
 
-### DeepSeek V4 selected prefill
+### gfx950 128-key-tile sparse MLA decode
+
+`_dsa_sparse_decode_fp8_kernel` (`dsa/attention.py`) is the core the gfx950
+`dsa_decode` and `dsa_decode_projected_value` leaves run for native-FP8
+decodes with 64 RoPE dims: GLM-5.3's MTP verify batches. The plain decode
+takes it from 32 rows (`_DECODE_CORE_MIN_ROWS`), where it replaced the
+64-key-tile core; below that it keeps the 32-key-tile dense core, whose
+split schedule Kimi-K3.1's projected decode repeats bit for bit. The
+projected decode of any other value shape takes it from 8 rows
+(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Decodes that return an LSE (KVP
+partials, whose bits the DCP records repeat) keep the dense core.
+
+#### Contract
+
+- The leaves' decode contract: `q` `[tokens, heads, 576]`, a dense
+  `[slots, 576]` cache of the same FP8 dtype, int32 `topk_slots`
+  `[tokens, topk]` with -1 holes and `topk_lens`. Each split writes its
+  normalized partial and natural-log LSE (zeros and -inf where it has no
+  live key) for the plain or the projected reduction; one split writes the
+  row.
+- A program walks one row's selection in the order the top-k leaf emitted
+  it, over a contiguous range of 128-key tiles, so the core keeps the
+  leaves' traits (`slot_order` `selection` and `sorted`, no
+  `batch_invariant`: the split count follows the batch). A row's bits do not
+  depend on the other rows at a given split count; equal inputs give equal
+  bits.
+- Numerics are the union-tile core's: FP8 MFMAs, probabilities scaled by
+  2^8 before FP8. Against FP32 the error is the 32- and 64-key cores' (max
+  2.3-2.7e-3, mean 2.3e-4 on outputs of mean magnitude 1e-2).
+- Rows, splits and pool size are runtime values; two KV stage counts are
+  compile-time variants, both warmed with the split variants. Pool offsets
+  follow the union core (unsigned 32-bit buffer copies under 2^32 bytes,
+  64-bit global copies above); query, selection and partial offsets are
+  32-bit under the launcher's 2 GiB checks.
+
+#### Algorithm
+
+A program holds 32 query-head rows of one row (heads padded to 32; more
+heads take 32-head groups) and runs `tile128._attend_tile` on each staged
+tile: full-rate 32x32x64 FP8 MFMAs over 128 keys with four barriers, against
+the 64-key core's half-rate 16x16x32 MFMAs over 64 keys with about ten. A
+decode has only a few tiles a program, so the schedule
+(`_decode_core_plan`) takes the most power-of-two splits whose programs fit
+one a CU and gives each program two KV stages (about 150 KB of LDS): the
+next tile's gather runs under the current tile's products. Past one program
+a CU it takes one stage and two programs a CU. The projected decode keeps at
+least two splits.
+
+The union-tile core does not serve decode. A request's verify rows share
+most of their keys, but at 32-64 rows the decode is bound by each program's
+few dependent tile steps and the split partials, not by key bytes: L2 already
+serves the shared keys, so identical, drifting and unrelated rows of a request
+take the same time. Even with a free, prebuilt union of each request's four
+rows (two 8-head groups, two KV stages), the union core only matches this
+core, and building the unions, with the prefill build or with a hash build
+inside the core, costs more than either core.
+
+### DeepSeek V4.1 dense prefill
 
 The gfx950 and gfx1250 packages provide dense-workspace selected prefill
-(`dsv4_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
+(`dsv41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
 
 #### Contract
 
@@ -1707,7 +1765,7 @@ sort is needed.
 `gluon_dsv41_selected_attention_gfx950` reads the page-planar SWA
 (E4M3 values, E8M0 per 32) and global (E2M1 values, E4M3 per 16) caches
 directly and runs one online softmax over both segments with a single sink.
-Dense-workspace prefill calls are forwarded to `dsv4_prefill`.
+Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
 
 #### Contract
 
@@ -3857,7 +3915,8 @@ whole row once.
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for the
-HC4 / H2560 / R320 stream at every row count. Decode batches (1 to 192 rows)
+HC4 / H2560 / R320 (Qwen3.8-Flash-Next) and HC4 / H2048 / R256
+(Qwen4-35B-A3B) streams at every row count. Decode batches (1 to 192 rows)
 run as two Gluon launches: a split-K down projection and an up projection
 whose epilogue applies the gate. Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
@@ -3867,10 +3926,10 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 10240
-  and `R` equal to 256 plus a power of two of at least 32. Returns the mixed
-  `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the input
-  dtype.
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 1024
+  and `R` equal to 256, or 256 plus a power of two of at least 32. Returns
+  the mixed `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the
+  input dtype.
 - Numerics follow the GEMM-plus-epilogue path: both projections accumulate in
   FP32 and are rounded to the input dtype before the scale/SiLU and the
   sigmoid gate, so only the accumulation order differs (at most one ulp).
@@ -3883,8 +3942,9 @@ never reaches memory.
 #### Algorithm
 
 The down projection splits `K = 4 * H` into 1024-deep slices, one per
-workgroup, with 16-wide weight tiles: about 200 workgroups each stream 32 KB
-of weight, which keeps every CU busy and the last split's reduction small.
+workgroup, with 16-wide weight tiles: each workgroup streams 32 KB of weight
+(about 200 workgroups at H2560/R320, about 140 at H2048/R256), which keeps
+every CU busy and the last split's reduction small.
 Operands are loaded with 16-byte coalesced loads, all issued before the
 first MFMA; the conversion to the MFMA operand layout broadcasts a shared
 operand through LDS rather than re-reading it per wave. Each split writes an
@@ -3893,13 +3953,14 @@ sums the partials, applies scale and SiLU, and writes the activation (and
 inject logits).
 
 The up projection gives each workgroup 16 hidden columns of all four
-branches as one MFMA tile, one branch per wave, with the 320-deep reduction
-loaded as a 256 + 64 pair so every load is in flight at once. The epilogue
+branches as one MFMA tile, one branch per wave, with the rank reduction
+loaded as a 256-deep head plus the optional tail (64 at R320, none at R256)
+so every load is in flight at once. The epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 
 The prefill up projection tiles 128 rows by 32 hidden columns of all four
-branches, streaming the 320-deep rank in 32-deep slices through three LDS
+branches, streaming the rank (320 or 256) in 32-deep slices through three LDS
 stages while the normalized branches load into registers in a layout that
 holds every branch of eight columns in one lane, so the branch sum needs no
 cross-lane traffic. Three four-wave programs share a CU, so one program's

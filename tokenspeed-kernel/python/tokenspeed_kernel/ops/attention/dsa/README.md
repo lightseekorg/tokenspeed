@@ -8,6 +8,12 @@ The DSA operators separate sparse-history selection from attention:
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
 
+The DeepGEMM prefill fallback sizes query chunks from the longest visible
+history, rather than the concatenated KV workspace. Its logits budget
+is per scoring tile; DeepGEMM additionally pads its row and column dimensions.
+The fused scoring/top-k selector uses that same query-tile capacity when
+comparing the two implementations.
+
 AMD CDNA4/gfx950 and CDNA5/gfx1250 provide Gluon implementations for full
 selected attention. The gfx1250 implementation supports BF16, E4M3, and E5M2
 queries; dense or packed KV rows; page size 64; latent ranks 128 and 512; and
@@ -375,6 +381,11 @@ initial or local tokens) and breaks ties at the k-th score in launch order, so
 `batch_invariant` selections and forced selections stay on the separate
 scoring and top-k. The selection is exact up to ties at the k-th score to the
 24 bits of score the kernel ranks.
+
+DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
+On SM100 it flattens these lengths for the vendor API but repeats each
+request ID across its query rows in both planning and scoring, allowing KV
+reuse across a speculative window. Top-k still applies each row's causal bound.
 
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
@@ -825,7 +836,7 @@ The head-sharded KVP prefill gathers every rank's query heads, attends the
 rank's pages with all of them, and sends each head's output and LSE to the
 rank owning the head. Through `dsa_prefill` that takes a relayout of the
 gathered heads to `[tokens, ranks * heads]` and a repack of the partials by
-`dispatch_dcp_attention_partials` (`dsv4/_triton/dcp.py`).
+`dispatch_dcp_attention_partials` (`mla/_triton/dcp.py`).
 `dsa_prefill_dcp_records` skips both. It reads the query rank-major,
 `[ranks, tokens, heads, dim]`, as an all-gather lands it, and returns the
 int32 records `[ranks, tokens, heads, kv_lora_rank / 2 + 1]` that the

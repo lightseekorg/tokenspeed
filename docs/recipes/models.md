@@ -1319,6 +1319,34 @@ ts serve \
 In both commands, replace `/path/to/Qwen4-35B-A3B...` with the local
 directory containing the corresponding FP8 or BF16 checkpoint.
 
+#### AMD
+
+On AMD MI350X/MI355X (gfx950), quantize the routed and shared experts to
+MXFP4 with AMD Quark, as the
+[Qwen3.8 Flash Next AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4)
+does; the rest, including the MTP layer, stays BF16. Serve one replica per
+GPU at TP1:
+
+```bash
+ts serve \
+    --model /path/to/Qwen4-35B-A3B-Quark-MXFP4 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization mxfp4 \
+    --max-num-seqs 16 \
+    --max-cudagraph-capture-size 16 \
+    --mamba-ssm-dtype bfloat16 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+    --speculative-draft-lm-head-quantization fp8_weight_only \
+    --speculative-draft-moe-quantization mxfp4
+```
+
+The draft quantization flags change only the draft steps (the FP8 LM head
+copy and MXFP4 draft experts); the target's verify is unchanged.
+
 ## Qwen3.8 Flash Next
 
 Qwen3.8-Flash-Next is a multimodal MoE model and an early preview of the

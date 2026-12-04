@@ -312,6 +312,21 @@ def _reduce_norm(
     return norm(all_reduce(hidden_states, tp.tp_group), residual)
 
 
+class _DFlash2CommManager(CommManager):
+    """DFlash2 layers reduce over ``attn`` and never reduce-scatter between layers.
+
+    With ``attn.dp_size > 1``, the draft maps dense weights with
+    ``mapping.replicated_for_draft()`` (``dense.tp_size == 1`` while
+    ``attn.tp_size`` can exceed 1). Unlike an RSAG layer, ``DFlash2DecoderLayer``
+    reduces attention via ``_reduce_norm(..., self.mapping.attn, ...)`` and runs
+    its MLP replicated, leaving full rows on every rank at each layer boundary.
+    """
+
+    def use_all_reduce(self, is_moe: bool) -> bool:
+        del is_moe
+        return True
+
+
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     """DFlash layer with dynamic convolutions around attention and the MLP."""
 
@@ -334,7 +349,7 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         )
         self.comm_manager = None
         if self._uses_mla:
-            self.comm_manager = CommManager(
+            self.comm_manager = _DFlash2CommManager(
                 mapping=mapping,
                 layer_id=layer_id,
                 is_moe=False,
@@ -385,7 +400,8 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             reduce_attn_results=False,
         )
         # The draft's window is its compute visibility; storage is the
-        # cache plan's (bound at startup, the target's full-history group).
+        # cache plan's (bound at startup: the target's full-history group, or
+        # a window group of the draft's own when every layer slides).
         sliding_window = _get_dflash_layer_sliding_window(config, self.layer_id)
         for paged in (attention.attn_mqa, attention.attn_mha):
             paged.sliding_window_size = sliding_window
@@ -493,7 +509,19 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.final_logit_softcapping = float(
             nested.get("final_logit_softcapping") or 0.0
         )
-        self.candidate_selector = CandidateSelector(
+        self.candidate_selector = self._build_candidate_selector(dtype, prefix)
+        # The state that the monokernel layers share (--decode-monokernel),
+        # set when enable_draft_monokernels packs them after loading. None
+        # runs every forward on the regular code.
+        self.monokernel_state: DFlash2MonokernelState | None = None
+
+    def _build_candidate_selector(
+        self, dtype: torch.dtype, prefix: str
+    ) -> CandidateSelector | None:
+        """The head that scores each step's candidates; None for a draft
+        whose drafter proposes its block another way."""
+        config = self.config
+        return CandidateSelector(
             hidden_size=int(config.hidden_size),
             vocab_size=int(config.vocab_size),
             rank=int(_dflash2_config_value(config, "selector_rank")),
@@ -501,10 +529,28 @@ class DFlash2DraftModel(DFlashDraftModel):
             params_dtype=dtype,
             prefix=add_prefix("candidate_selector", prefix),
         )
-        # The state that the monokernel layers share (--decode-monokernel),
-        # set when enable_draft_monokernels packs them after loading. None
-        # runs every forward on the regular code.
-        self.monokernel_state: DFlash2MonokernelState | None = None
+
+    def set_block_size(self, block_size: int) -> None:
+        """Lay the convolutions out for the launch's verify width.
+
+        They are built at the checkpoint's block_size, but each one mixes the
+        rows of one request's block, and a launch may draft a shorter or a
+        wider block than the checkpoint's (``validate_block_widths``).
+        """
+        block_size = int(block_size)
+        convs = [
+            conv
+            for layer in self.layers
+            for conv in (layer.attention_conv, layer.mlp_conv)
+        ]
+        taps = max(conv.taps for conv in convs)
+        if taps > block_size:
+            raise ValueError(
+                f"conv_kernel_size={taps} must be in [1, block_size={block_size}]."
+            )
+        for conv in convs:
+            conv.block_size = block_size
+        self.block_size = block_size
 
     def run_decoder(
         self,

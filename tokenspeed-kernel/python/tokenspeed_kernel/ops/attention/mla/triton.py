@@ -27,7 +27,10 @@ from tokenspeed_kernel.ops.attention.mla._triton.page_table import *  # noqa: F4
 from tokenspeed_kernel.ops.attention.mla._triton.prefill import (
     _triton_mla_prefill_impl,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.ops.attention.mla._triton.window_decode import (
+    _triton_mla_window_decode_with_kvcache_impl,
+)
+from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -121,6 +124,64 @@ def triton_mla_decode_with_kvcache(
     noncausal_block_size: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     return _triton_mla_decode_with_kvcache_impl(
+        q=q,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=max_seqlen_k,
+        qk_nope_head_dim=qk_nope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        softmax_scale=softmax_scale,
+        logit_cap=logit_cap,
+        return_lse=return_lse,
+        out=out,
+        window_left=window_left,
+        noncausal_block_size=noncausal_block_size,
+    )
+
+
+# The Gluon MLA decode kernels take no window, so on CDNA4 a windowed decode
+# (a DFlash draft's attention) falls to here rather than the portable kernel.
+@register_kernel(
+    "attention",
+    "mla_decode_with_kvcache",
+    name="triton_mla_window_decode_with_kvcache",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures(("q", "kv_cache"), "dense", _PORTABLE_DTYPES),
+    priority=Priority.PERFORMANT,
+    traits={
+        "q_len": frozenset({1}),
+        "kv_lora_rank": frozenset({512}),
+        "qk_rope_head_dim": frozenset({64}),
+        "logit_cap": frozenset({False}),
+        "return_lse": frozenset({False, True}),
+        "sliding_window": frozenset({True}),
+    },
+)
+def triton_mla_window_decode_with_kvcache(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_k: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    *,
+    logit_cap: float = 0.0,
+    return_lse: bool = False,
+    out: torch.Tensor | None = None,
+    window_left: int = -1,
+    noncausal_block_size: int = 1,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return _triton_mla_window_decode_with_kvcache_impl(
         q=q,
         kv_cache=kv_cache,
         page_table=page_table,
