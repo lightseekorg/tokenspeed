@@ -1230,13 +1230,12 @@ def kda_materialize_retained_state(
     history: KdaRetainedHistory,
     source_indices: torch.Tensor,
     recurrent_layout: str,
-    conv_pool: torch.Tensor | None = None,
-    preconv: torch.Tensor | None = None,
-    ring_state: torch.Tensor | None = None,
+    conv_pool: torch.Tensor,
+    preconv: torch.Tensor,
+    ring_state: torch.Tensor,
 ) -> None:
-    """Apply accepted retained records to gathered ``recurrent`` state in place and,
-    when ``conv_pool``/``preconv``/``ring_state`` are provided, copy seeded ring taps
-    into live ``conv_pool`` pages. Leaves replay state unchanged.
+    """Apply accepted retained records to gathered ``recurrent`` state in place and
+    copy seeded ring taps into live ``conv_pool`` pages. Leaves ``retained_slot_state`` unchanged.
     """
     from tokenspeed_kernel.ops.attention.kda._retained import materialize
 

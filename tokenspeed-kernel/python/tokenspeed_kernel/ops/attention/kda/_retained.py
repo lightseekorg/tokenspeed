@@ -136,11 +136,11 @@ def materialize(
     history,
     source_indices,
     recurrent_layout,
-    conv_pool=None,
-    preconv=None,
-    ring_state=None,
+    conv_pool,
+    preconv,
+    ring_state,
 ):
-    """Materialize accepted retained records (and optional seeded ring taps) into gathered state."""
+    """Materialize accepted retained records and seeded ring taps into gathered state."""
     slots, heads, capacity, values = history.correction.shape
     keys = history.key.shape[-1]
     expected = (values, keys) if recurrent_layout == "v_major" else (keys, values)
@@ -159,11 +159,8 @@ def materialize(
         raise ValueError(
             "gathered recurrent state and source indices must match retained history"
         )
-    conv_args = (conv_pool, preconv, ring_state)
-    with_conv = any(x is not None for x in conv_args)
-    if with_conv and (
-        any(x is None for x in conv_args)
-        or preconv.ndim != 3
+    if (
+        preconv.ndim != 3
         or preconv.shape[0] != slots
         or preconv.shape[1] <= 3
         or preconv.stride(2) != 1
@@ -172,7 +169,7 @@ def materialize(
         or conv_pool.dtype != preconv.dtype
         or ring_state.shape != (slots, 1)
         or ring_state.dtype != torch.int32
-        or any(x.device != recurrent.device for x in conv_args)
+        or any(x.device != recurrent.device for x in (conv_pool, preconv, ring_state))
     ):
         raise ValueError(
             "convolution pool [pages, channels, 3], pre-convolution ring "
@@ -198,22 +195,22 @@ def materialize(
         source_indices.stride(0),
         history.record_slots.stride(0),
         slots,
-        conv_pool if with_conv else recurrent,
-        preconv if with_conv else recurrent,
-        ring_state if with_conv else history.length,
+        conv_pool,
+        preconv,
+        ring_state,
         history.live_state_indices,
         history.live_state_indices.stride(0),
-        conv_pool.shape[0] if with_conv else 0,
-        conv_pool.stride() if with_conv else (0, 0, 0),
-        preconv.stride(0) if with_conv else 0,
-        preconv.stride(1) if with_conv else 0,
-        ring_state.stride(0) if with_conv else 0,
+        conv_pool.shape[0],
+        conv_pool.stride(),
+        preconv.stride(0),
+        preconv.stride(1),
+        ring_state.stride(0),
         K=keys,
         V=values,
         CAPACITY=capacity,
         V_MAJOR=recurrent_layout == "v_major",
-        CHANNELS=preconv.shape[2] if with_conv else 0,
-        WINDOW=(preconv.shape[1] - 3) if with_conv else 1,
+        CHANNELS=preconv.shape[2],
+        WINDOW=preconv.shape[1] - 3,
         BLOCK=256,
         num_warps=4,
         **options,

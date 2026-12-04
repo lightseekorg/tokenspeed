@@ -104,24 +104,23 @@ def retained_materialize_kernel(
     # A seeded ring holds the slot's last three accepted inputs, which the
     # live page's convolution state may lack: the row's programs copy them,
     # BLOCK channels at a time.
-    if CHANNELS > 0:
-        live = tl.load(lives + row * live_stride, mask=valid, other=0).to(tl.int64)
-        seeded = tl.load(ring_state + slot * ring_state_stride, mask=valid, other=0)
-        if valid & (seeded > 0) & (live > 0) & (live < conv_pages):
-            blocks = tl.num_programs(2)
-            retained_materialize_conv(
-                ring + slot * ring_slot_stride,
-                ring_row_stride,
-                conv + live * conv_strides[0],
-                conv_strides[1],
-                conv_strides[2],
-                seeded - 1,
-                (head * blocks + tl.program_id(2)).to(tl.int32) * BLOCK,
-                (tl.num_programs(1) * blocks).to(tl.int32) * BLOCK,
-                CHANNELS,
-                WINDOW,
-                BLOCK,
-            )
+    live = tl.load(lives + row * live_stride, mask=valid, other=0).to(tl.int64)
+    seeded = tl.load(ring_state + slot * ring_state_stride, mask=valid, other=0)
+    if valid & (seeded > 0) & (live > 0) & (live < conv_pages):
+        blocks = tl.num_programs(2)
+        retained_materialize_conv(
+            ring + slot * ring_slot_stride,
+            ring_row_stride,
+            conv + live * conv_strides[0],
+            conv_strides[1],
+            conv_strides[2],
+            seeded - 1,
+            (head * blocks + tl.program_id(2)).to(tl.int32) * BLOCK,
+            (tl.num_programs(1) * blocks).to(tl.int32) * BLOCK,
+            CHANNELS,
+            WINDOW,
+            BLOCK,
+        )
     if count <= 0 or count > CAPACITY:
         return
     offsets = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)

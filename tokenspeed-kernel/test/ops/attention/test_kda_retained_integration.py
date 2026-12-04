@@ -409,8 +409,17 @@ def test_materialize_rectangular_rows_use_request_slots_and_keep_counts(layout):
     if layout == "k_major":
         gathered = gathered.transpose(-1, -2).contiguous()
         expected = expected.transpose(-1, -2)
+    channels = 2 * (19 + 19 + 37)
+    conv_pool = torch.zeros(8, channels, 3, device="cuda", dtype=torch.bfloat16)
+    preconv = torch.zeros(3, 4, channels, device="cuda", dtype=torch.bfloat16)
     kda.kda_materialize_retained_state(
-        gathered, history=history, source_indices=sources, recurrent_layout=layout
+        gathered,
+        history=history,
+        source_indices=sources,
+        recurrent_layout=layout,
+        conv_pool=conv_pool,
+        preconv=preconv,
+        ring_state=retained_slot_state(history)[:, 1:],
     )
     torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
     assert history.length[:, 0].tolist() == [1, 0, 3]
@@ -2501,11 +2510,16 @@ def test_materialize_invalid_count_leaves_state_untouched(bad_count):
     )
     gathered = torch.randn(2, 2, 128, 128, device="cuda", dtype=torch.float32)
     before = gathered.clone()
+    conv_pool = torch.zeros(6, 768, 3, device="cuda", dtype=torch.bfloat16)
+    preconv = torch.zeros(3, 4, 768, device="cuda", dtype=torch.bfloat16)
     kda.kda_materialize_retained_state(
         gathered,
         history=history_sub,
         source_indices=reads,
         recurrent_layout="v_major",
+        conv_pool=conv_pool,
+        preconv=preconv,
+        ring_state=retained_slot_state(history_sub)[:, 1:],
     )
     torch.testing.assert_close(gathered[0], before[0], atol=0, rtol=0)
 
