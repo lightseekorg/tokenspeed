@@ -2679,13 +2679,9 @@ output).
   state is FP32 K-last, as the Triton op returns it. `output_h` is not
   supported; optional state checkpoints (`GdnStateCheckpoints`) are stored
   from inside the walk.
-- `cu_seqlens` is read on device only. Every launch is sized from the packed
-  token extent `T` and the sequence count `N` (the tensor shapes), never from
-  the live lengths, so a CUDA graph captured at one `(T, N)` replays any
-  bounds of that shape. Rows past the last bound are neither read nor
-  written (their output rows are left unset).
-- Token, sequence, chunk, time-group counts and the checkpoint interval are
-  runtime values; row blocks, warp counts and the CU count are compile-time.
+- The chunk plan is the Triton op's `prepare_chunk_indices`, which reads the
+  runtime's host chunk-count hint instead of synchronizing. Token, sequence,
+  chunk, time-group counts and the checkpoint interval are runtime values.
 
 #### Algorithm
 
@@ -2698,40 +2694,6 @@ and writes the output in the same pass, so per-chunk states and new values
 never reach memory. Q/K stay per key head: the decays are applied to the new
 values (`e^(gc_last - gc)`) and to the output rows (`e^gc`), not to Q/K. Few
 long sequences use the KDA time-group split (summary, chain, walk).
-
-#### Planning from the shape, deciding on device
-
-The prepare grid covers `ceil(T / 64) + N - 1` chunks, which bounds the
-chunks of any lengths summing to at most `T`. Each program finds its
-`(sequence, local chunk)` by scanning the bounds in blocks of 64 sequences
-(two vector loads for serving batches); every wave holds a copy of the
-block, so the scan's prefix sum and reductions stay inside a wave (spread
-over the waves they exchange through LDS: 15 us of a 4 x 1024-token prefill
-of 48 value heads). Programs past the live chunks exit. Chunks are counted
-from each sequence's own start, as before, so padding never moves a chunk
-boundary.
-
-Whether a sequence splits into time groups, and into how many, is decided
-per sequence on device: a sequence of at least 24 chunks gets
-`min(CUs // (long * HV), chunks // 4, 32)` groups, `long` being the number of
-such sequences, when that is at least 4 (and, if the unsplit walk of the
-long sequences already fills three quarters of the CUs, only from 48
-chunks). It depends on the long sequences' lengths alone, so a sequence gets
-the same split, and the same bits, in any token extent or sequence count
-that holds it: an unpadded eager forward, a bucket-padded one and a graph
-replay agree bit for bit. The host only bounds the split from `(T, N)` to
-size the grids and the group storage (`_split_bounds`); the storage is
-indexed by the rank among long sequences, so it holds at most
-`CUs // 4 // HV` of them. Programs past a sequence's groups exit. The row
-block of the walk still follows `(T, N)`; it changes which programs compute
-a value row, not its arithmetic. A walk that may split takes half-height
-row blocks only while the half blocks of every plane (sequence, value
-head) fit the CUs: each plane walks at least one group, so past that the
-extra programs queue instead of filling idle CUs. A shape that can hold a
-split costs a 4 x 1024-token prefill whose sequences do not split about
-10 us over one that cannot (Qwen3.8-Flash-Next TP1, 48 value heads, 246
-against 235 us on MI350X): the grids of groups that exit and the empty
-summary and chain launches.
 
 ### KDA chunked prefill (gfx950 / gfx1250)
 

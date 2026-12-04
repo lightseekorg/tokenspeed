@@ -105,19 +105,8 @@ def test_registry_selects_gluon_prefill() -> None:
         [2048],
         [4096, 3000, 1100],
         [16] * 40 + [700],
-        # More sequences than one 64-sequence block of the bounds scan: chunks
-        # located, and a split sequence ranked, past the first block.
-        [16] * 70 + [700] + [40] * 60,
-        [8] * 100 + [8000, 5],
     ],
-    ids=[
-        "chunk_edges",
-        "single",
-        "varlen",
-        "many_short",
-        "many_sequences",
-        "split_after_many",
-    ],
+    ids=["chunk_edges", "single", "varlen", "many_short"],
 )
 @pytest.mark.parametrize("qk_l2norm", [True, False])
 def test_gluon_prefill_matches_triton(lengths: list[int], qk_l2norm: bool) -> None:
@@ -143,17 +132,17 @@ def test_gluon_prefill_matches_triton(lengths: list[int], qk_l2norm: bool) -> No
 def test_gluon_prefill_time_split_matches_triton(monkeypatch) -> None:
     lengths = [8192]
     planned = []
-    split_bounds = _prefill._split_bounds
+    scan_groups = _prefill._scan_groups
 
     def record(*args):
-        planned.append(split_bounds(*args))
+        planned.append(scan_groups(*args))
         return planned[-1]
 
-    monkeypatch.setattr(_prefill, "_split_bounds", record)
+    monkeypatch.setattr(_prefill, "_scan_groups", record)
     inputs = _inputs(lengths, seed=1, slow_decay=True)
     expected = _run("triton", inputs)
     actual = _run("gluon", inputs)
-    assert planned and planned[-1][0] > 1, planned
+    assert planned and planned[-1] > 1, planned
     torch.testing.assert_close(actual.out, expected.out, atol=1e-3, rtol=1e-2)
     # The chain hands the state between groups through bf16 transfer matrices.
     torch.testing.assert_close(
@@ -185,149 +174,13 @@ def test_gluon_prefill_state_checkpoints_match_triton(lengths: list[int]) -> Non
     torch.testing.assert_close(actual_states, expected_states, **tol)
 
 
-def _capacity_inputs(lengths: list[int], extent: int, slots: int, seed: int = 0):
-    """``_inputs(lengths)`` at token extent ``extent`` with ``slots`` sequences.
-
-    The rows past the live tokens hold NaN, which reaches the result only if
-    a kernel reads them; the extra sequences are empty at the live end and
-    carry their own initial states.
-    """
-    q, k, v, g, beta, state, cu_seqlens = _inputs(lengths, seed)
-    live = sum(lengths)
-
-    def pad(x):
-        padded = torch.full(
-            (1, extent, *x.shape[2:]), float("nan"), device=DEVICE, dtype=x.dtype
-        )
-        padded[:, :live] = x
-        return padded
-
-    extra = slots - len(lengths)
-    spare = 0.1 * torch.randn(extra, *state.shape[1:], device=DEVICE).bfloat16()
-    bounds = torch.cat((cu_seqlens, cu_seqlens[-1:].repeat(extra)))
-    return (
-        *(pad(x) for x in (q, k, v, g, beta)),
-        torch.cat((state, spare)),
-        bounds,
-    )
-
-
-def _launch(inputs):
-    q, k, v, g, beta, state, cu_seqlens = inputs
-    return _prefill.launch_gluon_gdn_chunk_prefill_gfx950(
-        q, k, v, g, beta, scale=D**-0.5, initial_state=state, cu_seqlens=cu_seqlens
-    )
-
-
-# (live lengths, token extent, sequence slots): ragged and empty sequences,
-# bucket-padded extents and unused request slots, split and unsplit walks.
-_CAPACITY_SHAPES = [
-    ([300, 0, 837, 64, 1], 1300, 5),
-    ([300, 837, 64, 1], 2048, 8),
-    ([1, 1, 1], 16, 4),
-    ([2000], 2048, 4),
-    ([8000], 8192, 4),
-    ([3000, 100, 3000], 8192, 6),
-    ([1700, 0, 40], 4096, 3),
-]
-
-
-@pytest.mark.parametrize("lengths, extent, slots", _CAPACITY_SHAPES)
-def test_gluon_prefill_capacity_shape_matches_unpadded(
-    lengths: list[int], extent: int, slots: int
-) -> None:
-    """A launch planned from a larger token extent and more sequences gives
-    every live sequence the bits of the exact-shape launch.
-
-    The time-group split is decided per sequence from the device lengths, and
-    the extent-dependent row blocks are bit-neutral; empty slots keep their
-    initial state, and no program reads a row past the live tokens.
-    """
-    live = sum(lengths)
-    exact_out, exact_state = _launch(_inputs(lengths))
-    inputs = _capacity_inputs(lengths, extent, slots)
-    out, state = _launch(inputs)
-    assert torch.equal(out[:, :live], exact_out)
-    assert torch.equal(state[: len(lengths)], exact_state)
-    empty = [i for i, n in enumerate(lengths) if n == 0] + list(
-        range(len(lengths), slots)
-    )
-    assert torch.equal(state[empty], inputs[5][empty].float())
-
-
-def test_gluon_prefill_graph_replays_new_bounds() -> None:
-    """One CUDA graph captured at (4096 tokens, 4 sequences) replays any
-    bounds of that shape like an eager launch of the same shape, bit for bit,
-    including bounds that split a long sequence and bounds that empty a slot."""
-    extent, slots = 4096, 4
-    static = _capacity_inputs([1024] * slots, extent, slots)
-    _launch(static)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured_out, captured_state = _launch(static)
-    for seed, lengths in enumerate(
-        [[100, 7, 0, 3000], [4096, 0, 0, 0], [1, 1, 1, 1], [0, 0, 0, 0], [64] * 4]
-    ):
-        fresh = _capacity_inputs(lengths, extent, slots, seed=seed + 1)
-        for target, value in zip(static, fresh, strict=True):
-            target.copy_(value)
-        graph.replay()
-        eager_out, eager_state = _launch(fresh)
-        live = sum(lengths)
-        assert torch.equal(captured_out[:, :live], eager_out[:, :live])
-        assert torch.equal(captured_state, eager_state)
-
-
-def test_gluon_prefill_no_recompile_across_shapes() -> None:
-    """The startup warmup prepares every variant serving reaches: token
-    extents, sequence counts, padded capacity shapes, split walks."""
-    from tokenspeed_kernel.ops.tuning import kernel_warmup
-
+def test_gluon_prefill_no_recompile_across_batches() -> None:
     kernels = (
         _prefill.gluon_gdn_chunk_prefill_prepare_gfx950,
         _prefill.gluon_gdn_chunk_prefill_gfx950,
-        _prefill.gluon_gdn_chunk_prefill_summary_gfx950,
-        _prefill.gluon_gdn_chunk_prefill_chain_gfx950,
     )
-    with kernel_warmup(enabled=True):
-        _run("gluon", _inputs([100, 37]))
+    for lengths in ([100, 37], [64, 64, 64]):
+        _run("gluon", _inputs(lengths))
     with assert_no_triton_compile(*kernels):
-        for lengths in ([1, 200, 33], [77], [5, 6, 7, 8, 9], [129, 300], [64] * 3):
+        for lengths in ([1, 200, 33], [77], [5, 6, 7, 8, 9], [129, 300]):
             _run("gluon", _inputs(lengths))
-        for lengths, extent, slots in _CAPACITY_SHAPES:
-            _run("gluon", _capacity_inputs(lengths, extent, slots))
-
-
-def test_gluon_prefill_far_token_offsets() -> None:
-    """Rows past 2^31 elements: a sequence (long enough to split) at the far
-    end of a large packed batch matches the same sequence packed alone.
-
-    Only the far rows are written or read; the leading tokens lie before the
-    first bound and stay untouched (``torch.empty``).
-    """
-    heads, length = 1, 1600
-    start = 2**31 // D + 1
-    extent = start + length
-    gen = torch.Generator(device=DEVICE).manual_seed(5)
-    compact = (
-        torch.randn(1, length, heads, D, device=DEVICE, generator=gen).bfloat16(),
-        torch.randn(1, length, heads, D, device=DEVICE, generator=gen).bfloat16(),
-        torch.randn(1, length, heads, D, device=DEVICE, generator=gen).bfloat16(),
-        F.logsigmoid(torch.randn(1, length, heads, device=DEVICE, generator=gen) + 6),
-        torch.rand(1, length, heads, device=DEVICE, generator=gen).bfloat16(),
-    )
-    state = 0.1 * torch.randn(1, heads, D, D, device=DEVICE, generator=gen)
-    far = []
-    for x in compact:
-        big = torch.empty(1, extent, *x.shape[2:], device=DEVICE, dtype=x.dtype)
-        big[:, start:] = x
-        far.append(big)
-    expected_out, expected_state = _launch(
-        (*compact, state, torch.tensor([0, length], device=DEVICE, dtype=torch.int32))
-    )
-    out, final = _launch(
-        (*far, state, torch.tensor([start, extent], device=DEVICE, dtype=torch.int32))
-    )
-    assert torch.equal(out[:, start:], expected_out)
-    assert torch.equal(final, expected_state)
