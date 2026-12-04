@@ -67,7 +67,10 @@ def _routes(rows, top_k, num_experts, seed):
 
 
 def _repeated_routes(rows, top_k, num_experts, expert, seed):
-    """Routes that repeat ``expert`` in the last 64 rows and half of row 0; row 1 is unrouted."""
+    """Routes repeat ``expert`` in the last 64 rows and half of row 0.
+
+    Row 1 is unrouted.
+    """
     ids, weights = _routes(rows, top_k, num_experts, seed)
     ids[-64:] = expert
     ids[0, : top_k // 2] = expert
