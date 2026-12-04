@@ -1058,15 +1058,19 @@ impl Ring {
             let completions = self.reap_completions();
             #[cfg(test)]
             completions.extend(self.injected_completion.take());
+            let mut wake_error = None;
             for (user_data, result) in completions {
                 if user_data == WAKE_UP {
                     self.wake_poll_armed = false;
                     if result < 0 {
-                        return Err(io::Error::from_raw_os_error(-result));
+                        wake_error.get_or_insert_with(|| io::Error::from_raw_os_error(-result));
+                        continue;
                     }
                     // Drain before checking the queues again. Producers update
                     // the queues before they signal the fd.
-                    drain_eventfd(eventfd)?;
+                    if let Err(error) = drain_eventfd(eventfd) {
+                        wake_error.get_or_insert(error);
+                    }
                     continue;
                 }
                 let slot = usize::try_from(user_data).expect("a slot index");
@@ -1131,6 +1135,9 @@ impl Ring {
             shared.work.notify_all();
             if let Some(payload) = dispatch::report_catching(finished) {
                 return Ok(Some(payload));
+            }
+            if let Some(error) = wake_error {
+                return Err(error);
             }
         }
     }
