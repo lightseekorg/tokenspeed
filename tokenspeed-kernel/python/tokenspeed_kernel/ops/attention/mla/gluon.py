@@ -147,6 +147,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh16bn64(*args, **kwargs):
@@ -177,6 +178,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh16_multiblock(*args, **kwargs):
@@ -207,6 +209,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh64_small(*args, **kwargs):
@@ -241,6 +244,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xfp8_gfx950_bh16bn128(*args, **kwargs):
@@ -273,6 +277,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_fp8xfp8_gfx950_bh16bn128(*args, **kwargs):
@@ -594,6 +599,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh64(*args, **kwargs):
@@ -628,6 +634,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_gfx1250(*args, **kwargs):

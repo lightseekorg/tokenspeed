@@ -3057,7 +3057,9 @@ class KimiLinearMoE(nn.Module):
         same width, so one ``[experts + latent + 2 * shared, hidden]`` weight
         lets a single GEMM replace three. Each module keeps a contiguous row
         view of that tensor, so the rebinding adds no steady-state memory and
-        leaves the separate composition working unchanged.
+        leaves the separate composition working unchanged. A live weight
+        update re-runs this; the packed tensor is written in place so captured
+        CUDA graphs keep its address.
         """
         if self.mapping.attn.dp_size > 1 and self.mapping.attn.tp_size > 1:
             return
@@ -3070,8 +3072,9 @@ class KimiLinearMoE(nn.Module):
         # buffer, which would duplicate every projection in the state dict.
         # Any layout a packed GEMM cannot read is caught downstream by
         # ``packed_projection_weight_view``, leaving the composition in place.
-        self.packed_input_projection_weight = torch.cat(
-            [module.weight for module in modules], dim=0
+        self.packed_input_projection_weight = bind_or_copy(
+            self.packed_input_projection_weight,
+            torch.cat([module.weight for module in modules], dim=0),
         )
         offset = 0
         for module in modules:
@@ -4435,9 +4438,9 @@ class KimiLinearDecoderLayer(nn.Module):
         # Whether the next layer's mlp-side partial rides our sweep too.
         self._hoist_next_mlp = False
         self._mlp_slot = _attnres_mlp_slot(layer_id)
-        # Precomputed rms_w * res_w products (filled in post_load_weights).
-        self._attn_wp = None
-        self._mlp_wp = None
+        # Precomputed rms_w * res_w products (fold_attn_res_weights).
+        self._attn_wp: torch.Tensor | None = None
+        self._mlp_wp: torch.Tensor | None = None
         # True when the PREVIOUS layer precomputes our attn-side block partial.
         self._attn_split = False
         # True when the PREVIOUS layer precomputes our mlp-side block partial.
@@ -4454,6 +4457,27 @@ class KimiLinearDecoderLayer(nn.Module):
             input_layernorm=self.input_layernorm,
             post_attn_layernorm=self.post_attention_layernorm,
             query_sharded=False,
+        )
+
+    def fold_attn_res_weights(self) -> None:
+        """Fold the AttnRes ``rms_w * res_w`` products the split kernels take.
+
+        A live weight update re-runs this; the products are written in place
+        so captured CUDA graphs keep their addresses.
+        """
+        self._attn_wp = bind_or_copy(
+            self._attn_wp,
+            (
+                self.self_attention_res_norm.weight.float()
+                * self.self_attention_res_proj.weight.reshape(-1).float()
+            ).to(torch.bfloat16),
+        )
+        self._mlp_wp = bind_or_copy(
+            self._mlp_wp,
+            (
+                self.mlp_res_norm.weight.float()
+                * self.mlp_res_proj.weight.reshape(-1).float()
+            ).to(torch.bfloat16),
         )
 
     def dense_mlp(self, h: torch.Tensor) -> torch.Tensor:
@@ -6732,18 +6756,10 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 elif getattr(merged, "fp8_block_quant", False):
                     merged.verify_fp8_load_complete()
 
-        # Fold the AttnRes rms_w * res_w products once; the split kernels take a single wp pointer.
         for layer in self.model.layers:
             if not hasattr(layer, "self_attention_res_norm"):
                 continue  # PPMissingLayer
-            layer._attn_wp = (
-                layer.self_attention_res_norm.weight.float()
-                * layer.self_attention_res_proj.weight.reshape(-1).float()
-            ).to(torch.bfloat16)
-            layer._mlp_wp = (
-                layer.mlp_res_norm.weight.float()
-                * layer.mlp_res_proj.weight.reshape(-1).float()
-            ).to(torch.bfloat16)
+            layer.fold_attn_res_weights()
 
         for layer in self.model.layers:
             if getattr(layer, "is_moe_layer", False):

@@ -1343,8 +1343,9 @@ def _validate_unsharded_draft_storage(
 ) -> None:
     """A draft configured without KVP must not land in a page-sharded group.
 
-    Its K/V head rows cannot be transferred out of one by PD (ts-pd
-    layout/route.rs), and its attention reads every page as local.
+    Its attention reads every page as local. PD cannot transfer a GQA draft's
+    K/V head rows out of one (ts-pd layout/route.rs), and MLA DCP decode reads
+    no sliding window.
     """
     shard_counts = {
         group.group_id: group.shard_count for group in spec.cache_group_specs
@@ -1355,11 +1356,11 @@ def _validate_unsharded_draft_storage(
         if shard_counts[field.group_id] > 1:
             raise ValueError(
                 "--kv-parallel-size > 1 page-shards cache group "
-                f"{field.group_id!r}, which holds this draft's K/V head rows; "
-                "PD cannot transfer those from a page-sharded group. Launch "
-                "with --kv-parallel-size 1, or use a draft its recipe hosts "
-                "in an unsharded group (Kimi-K3: a GQA block draft whose every "
-                "layer slides)"
+                f"{field.group_id!r}, which holds the cache of a draft "
+                "configured without KVP (K/V head rows, or a sliding-window "
+                "MLA latent). Launch with --kv-parallel-size 1, or use a draft "
+                "its recipe hosts in an unsharded group (Kimi-K3: a block "
+                "draft whose every layer slides)"
             )
 
 
