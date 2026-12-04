@@ -30,10 +30,12 @@ into the verifier's slot pool while sampling the step token with
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling._dspark_markov import (
+    DsparkMarkovSampleWorkspace,
+    dspark_markov_sample_workspace,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -52,69 +54,12 @@ _LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 _BLOCK_M: int = 16
 _BLOCK_K: int = 32
 _SUB_V: int = 64
-_BLOCK_V: int = 1024
 _COPY_K: int = 128
 
 _PHILOX_M0: tl.constexpr = tl.constexpr(0xD2511F53)
 _PHILOX_M1: tl.constexpr = tl.constexpr(0xCD9E8D57)
 _PHILOX_W0: tl.constexpr = tl.constexpr(0x9E3779B9)
 _PHILOX_W1: tl.constexpr = tl.constexpr(0xBB67AE85)
-
-
-@dataclass(frozen=True)
-class DsparkMarkovSampleWorkspace:
-    """Static batch-sized buffers for sampled DSpark Markov generation."""
-
-    markov_embed: torch.Tensor
-    probs: torch.Tensor
-    partial_max: torch.Tensor
-    partial_sum: torch.Tensor
-    partial_idx: torch.Tensor
-    temperatures: torch.Tensor
-    top_ks: torch.Tensor
-    top_ps: torch.Tensor
-    seeds: torch.Tensor
-    vocab_size: int
-    rank: int
-    block_size_v: int
-    block_p: int
-
-
-def dspark_markov_sample_workspace(
-    *,
-    max_rows: int,
-    vocab_size: int,
-    rank: int,
-    embed_dtype: torch.dtype,
-    device: torch.device | str,
-) -> DsparkMarkovSampleWorkspace:
-    """Allocate persistent CUDA-graph-safe workspace for sampled DSpark."""
-    if max_rows < 0 or vocab_size <= 0 or rank <= 0:
-        raise ValueError(
-            "dspark_markov_sample_workspace requires max_rows >= 0, vocab_size > 0, "
-            f"rank > 0; got {max_rows=} {vocab_size=} {rank=}"
-        )
-    num_blocks = triton.cdiv(vocab_size, _BLOCK_V)
-    block_p = triton.next_power_of_2(num_blocks)
-    return DsparkMarkovSampleWorkspace(
-        markov_embed=torch.empty((max_rows, rank), dtype=embed_dtype, device=device),
-        probs=torch.empty((max_rows, vocab_size), dtype=torch.float32, device=device),
-        partial_max=torch.empty(
-            (max_rows, block_p), dtype=torch.float32, device=device
-        ),
-        partial_sum=torch.empty(
-            (max_rows, block_p), dtype=torch.float32, device=device
-        ),
-        partial_idx=torch.empty((max_rows, block_p), dtype=torch.int32, device=device),
-        temperatures=torch.empty((max_rows,), dtype=torch.float32, device=device),
-        top_ks=torch.empty((max_rows,), dtype=torch.int32, device=device),
-        top_ps=torch.empty((max_rows,), dtype=torch.float32, device=device),
-        seeds=torch.empty((max_rows,), dtype=torch.int64, device=device),
-        vocab_size=vocab_size,
-        rank=rank,
-        block_size_v=_BLOCK_V,
-        block_p=block_p,
-    )
 
 
 @triton.jit
@@ -229,7 +174,6 @@ def _dspark_markov_stage1_kernel(
     embed_ptr,
     proj_ptr,
     temps_ptr,
-    top_ks_ptr,
     probs_ptr,
     partial_max_ptr,
     partial_sum_ptr,
@@ -685,7 +629,6 @@ def triton_dspark_markov_softmax(
         workspace.markov_embed,
         projection,
         workspace.temperatures,
-        workspace.top_ks,
         workspace.probs,
         workspace.partial_max,
         workspace.partial_sum,

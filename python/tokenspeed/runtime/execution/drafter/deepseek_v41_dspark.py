@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import metadata
@@ -202,7 +202,6 @@ class DeepseekV41DSpark(BaseDrafter):
         self._confidence_admission_ids: list[int | None] = []
         self._verify_candidates: torch.Tensor | None = None
         self._graph_query_tokens: int | None = None
-        self._sample_proposals: Callable | None = None
         self._sampled_workspace: DsparkSampledWorkspace | None = None
         self._verify_layout_counts: tuple[int, ...] | None = None
         self._verify_rows: torch.Tensor | None = None
@@ -276,7 +275,6 @@ class DeepseekV41DSpark(BaseDrafter):
                 "sampled V4.1 DSpark requires adaptive flashinfer verification "
                 "and attention TP1"
             )
-        self._sample_proposals = sampling_backend.sample_dspark_proposals
         vocab_size = int(self.vocab_size)
         self._sampled_workspace = dspark_sampled_workspace(
             max_rows=int(self.input_buffers.max_bs),
@@ -1216,7 +1214,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 "DSpark base logits do not span the Markov projection's local "
                 f"vocabulary: {local_logits.shape[-1]} != {markov_vocab}"
             )
-        if self._sample_proposals is None:
+        if self._sampled_workspace is None:
             sample_dspark_block_greedy(
                 local_logits,
                 bonus,
@@ -1229,7 +1227,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.partials,
                 next_tokens[num_extends:, 1:],
             )
-        elif self._sampled_workspace is not None:
+        else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
             write_slots = self.input_buffers.state_write_req_pool_indices_buf[
                 num_extends : base_ctx.bs
@@ -1250,38 +1248,6 @@ class DeepseekV41DSpark(BaseDrafter):
                 int(self.vocab_size),
                 next_tokens[num_extends:, 1:],
             )
-        else:
-            from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
-
-            slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
-            write_slots = self.input_buffers.state_write_req_pool_indices_buf[
-                num_extends : base_ctx.bs
-            ]
-            previous = bonus.clamp(0, self.vocab_size - 1)
-            for step in range(self.block_size):
-                markov = self.model.markov_embedding(previous)
-                bias = torch.mm(
-                    markov,
-                    self.model.markov_projection.weight.T,
-                    out_dtype=torch.float32,
-                )
-                logits = (local_logits[:, step] + bias)[
-                    :, : self.vocab_size
-                ].contiguous()
-                sampled = torch.empty(
-                    num_decodes, dtype=torch.int32, device=self.device
-                )
-                probabilities = self._sample_proposals(
-                    logits,
-                    slots,
-                    start_pos.to(torch.int64) + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
-                    sampled,
-                )
-                self.runtime_states.draft_probs[:, step].index_copy_(
-                    0, write_slots, probabilities
-                )
-                next_tokens[num_extends:, step + 1].copy_(sampled)
-                previous = sampled
         if capture is not None:
             scores = self.model.confidence_logits(
                 capture, next_tokens[num_extends:, :-1]

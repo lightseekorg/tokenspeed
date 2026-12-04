@@ -33,14 +33,14 @@ from tokenspeed_kernel.ops.sampling._constants import (
     VOCAB_SHARD_DRAFT_BLOCK,
     VOCAB_SHARD_DRAFT_FIELDS,
 )
+from tokenspeed_kernel.ops.sampling._dspark_markov import (
+    DsparkMarkovSampleWorkspace,
+    dspark_markov_sample_workspace,
+)
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
 from tokenspeed_kernel.ops.sampling.synthetic import write_synthetic_verify_outputs
-from tokenspeed_kernel.ops.sampling.triton.dspark_markov import (
-    DsparkMarkovSampleWorkspace,
-    dspark_markov_sample_workspace,
-)
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -853,6 +853,7 @@ def dspark_probs_scatter_and_sample(
         vocab_size,
         gather_next_embed=gather_next_embed,
     )
+
 
 # Backend registration (side-effect imports).
 import tokenspeed_kernel.ops.sampling.ascend_vocab_mask  # noqa: E402,F401
