@@ -510,7 +510,7 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
     bounded = None
     if markers is not None:
-        closer = reasoning_block_markers(reasoning_parser)[1]
+        closer = reasoning_block_markers(reasoning_parser, tokenizer)[1]
         bounded = _bound_reasoning_block(tags[0], closer, markers[1])
         for slot in (schema_slot, str(_BUDGET_SLOT)):
             if bounded.count(slot) != 1:

@@ -279,6 +279,16 @@ def test_hy4_reasoning_parser_detects_suffixed_think_markers():
     grammar = reasoning_grammar("hy_v4", tok)
     assert grammar is not None
     assert grammar.markers == (10, 11)
+    assert grammar.bounded is not None
+    bounded_payload = json.loads(
+        grammar.bounded.replace(grammar.budget_slot, "16", 1).replace(
+            grammar.schema_slot, json.dumps(_SCHEMA), 1
+        )
+    )
+    assert bounded_payload["format"]["elements"][0]["end"] == {
+        "type": "token",
+        "token": 11,
+    }
 
     # Prompt ended inside <think:opensource> -> continues thinking then JSON.
     cont_tag = _host_tag(grammar, [12, 10])
@@ -481,6 +491,9 @@ class _BlockTokenizer:
     def __init__(self, opener: str, closer: str):
         self._ids = {opener: 1, closer: 2}
 
+    def get_vocab(self):
+        return dict(self._ids)
+
     def convert_tokens_to_ids(self, token):
         return self._ids.get(token)
 
@@ -515,6 +528,8 @@ _VOCAB = [
 _OPEN, _CLOSE, _GAP, _EOS = 1, 2, 12, len(_VOCAB) - 1
 _THINKING_PARSERS = [
     ("longcat_xml", "<longcat_think>", "</longcat_think>"),
+    ("hy_v4", "<think>", "</think>"),
+    ("hy_v4", "<think:opensource>", "</think:opensource>"),
     ("deepseek_r1", "<think>", "</think>"),
     ("deepseek_v31", "<think>", "</think>"),
     ("deepseek_v41", "<think>", "</think>"),
