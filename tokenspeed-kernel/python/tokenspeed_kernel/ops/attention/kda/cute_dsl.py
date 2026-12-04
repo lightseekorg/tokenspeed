@@ -452,11 +452,8 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         # Below the one-token kernel, above the split producers.
         priority=Priority.SPECIALIZED + 2,
         traits={
-            # Past 16 requests the split producers' GEMM outruns the per-head
-            # CUDA-core projection (GB300 W=8: 0.86x at 16, 1.05x at 32).
             "head_dim": frozenset({128}),
             "head_dim": frozenset({128}),
-            "batch_size_max": frozenset({16}),
             "spec_query_len_max": frozenset({16}),
             "paged_state": frozenset({True}),
             "recurrent_layout": frozenset({"v_major"}),
