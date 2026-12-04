@@ -1142,7 +1142,39 @@ def fused_verify_step_supported(
     head_dim: int,
     lower_bound: float | None,
 ) -> bool:
-    """Return whether the CuTe DSL fused 1-token verify kernel supports the given operands."""
+    """Whether this kernel can address these inputs.
+
+    Args:
+        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
+            before the convolution.
+        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
+        qkv_ring: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring and each request's ring head; the caller
+            checks the window.
+        f_a_out: ``[tokens, rank]`` BF16 gate projection input.
+        f_b_weight: ``[num_heads * head_dim, rank]`` BF16 gate projection.
+        beta_logits: ``[tokens, num_heads]`` beta logits.
+        A_log: ``[num_heads]`` gate decay logarithms.
+        dt_bias: ``[num_heads * head_dim]`` gate bias.
+        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
+            checkpoint in value-major layout.
+        retained_history: Accepted records and per-request live pages.
+        query_start_loc: Packed request token boundaries.
+        state_indices: Per-request source pages. Pages at or below 0, or past
+            the checkpoint pool, are padding: zero history and no records.
+        num_heads: Per-rank head count.
+        head_dim: Head width.
+        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
+
+    Returns:
+        True when the shapes, dtypes, strides and base alignments fit the
+        kernel: head width and gate rank 128, BF16 activations, 16-byte aligned
+        projection rows, dense request vectors and unit-stride correction
+        channels, with a gate input and beta logit row for every token, the
+        ``[num_heads]`` A_log and ``num_heads * head_dim`` dt_bias values the
+        gate loads, a boundary at ``request`` and ``request + 1`` for every
+        request, and every operand on the projection's device.
+    """
     width = num_heads * head_dim
     tokens = mixed_qkv.shape[0]
     rank = f_a_out.shape[-1]
@@ -1299,8 +1331,47 @@ def fused_verify_step(
     *,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Run the CuTe DSL fused 1-token KDA verify kernel over retained records and
-    pre-convolution ring, writing output into ``out`` and appending candidate records/ring rows.
+    """Run one-token record verify with the gate and convolution producers fused.
+
+    Args:
+        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
+            before the convolution, one token per request.
+        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
+        qkv_ring: ``[slots, 4, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring of the layer and each request's ring head
+            (the prepare's snapshot). A request's 3 previous inputs are rows
+            ``(head - 3 + i) mod 4``; its incoming row is written to row
+            ``head`` for commit.
+        f_a_out: ``[tokens, 128]`` BF16 gate projection input.
+        f_b_weight: ``[num_heads * head_dim, 128]`` BF16 gate projection.
+        beta_logits: ``[tokens, num_heads]`` beta logits.
+        A_log: ``[num_heads]`` gate decay logarithms.
+        dt_bias: ``[num_heads * head_dim]`` gate bias.
+        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
+        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
+            committed checkpoint in value-major layout; read only.
+        retained_history: Request-slot FP32 U/normalized-K/decay and accepted
+            lengths. Candidates append after each slot's accepted prefix.
+        query_start_loc: ``[batch + 1]`` token offset of each request.
+        state_indices: ``[batch]`` source checkpoint page of each request.
+            Pages at or below 0, or past the checkpoint pool, are padding:
+            zero outputs, no records and no ring row.
+        num_heads: Per-rank head count.
+        head_dim: Head width; 128.
+        out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
+            ``output_norm`` its gated RMSNorm; written.
+        output_norm: The layer's gated output RMSNorm to apply before the
+            store, or None to store the verify output.
+        _validated: Internal. Set by the registered wrapper after
+            ``fused_verify_step_supported`` passes so the predicate is not
+            evaluated twice; direct callers leave it False.
+
+    Returns:
+        ``out``.
+
+    Raises:
+        ValueError: If ``fused_verify_step_supported`` rejects the inputs or
+            the output norm's gate or weight are laid out otherwise.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:

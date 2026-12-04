@@ -1334,7 +1334,34 @@ def fused_verify_window_supported(
     window: int,
     lower_bound: float | None,
 ) -> bool:
-    """Return whether the CuTe DSL fused verify window kernel supports the given operands."""
+    """Whether this kernel can address these inputs.
+
+    Args:
+        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
+            before the convolution.
+        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
+        qkv_ring: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring and each request's ring head.
+        f_a_out: ``[tokens, rank]`` BF16 gate projection input.
+        f_b_weight: ``[num_heads * head_dim, rank]`` BF16 gate projection.
+        beta_logits: ``[tokens, num_heads]`` beta logits.
+        A_log: ``[num_heads]`` gate decay logarithms.
+        dt_bias: ``[num_heads * head_dim]`` gate bias.
+        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
+            checkpoint in value-major layout.
+        retained_history: Accepted records and per-request live pages.
+        query_start_loc: ``[batch + 1]`` token offset of each request.
+        state_indices: ``[batch]`` source checkpoint page of each request.
+        num_heads: Per-rank head count.
+        head_dim: Head width.
+        window: Tokens per request window.
+        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
+
+    Returns:
+        True when the one-token kernel's layout conditions hold, the window
+        has 2 to 16 tokens and fits the record capacity, the ring keeps
+        window + 3 rows and its rows take 16-byte copies.
+    """
     rows = qkv_ring.rows
     return (
         2 <= window <= MAX_WINDOW
@@ -1386,8 +1413,49 @@ def fused_verify_window(
     *,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Run the CuTe DSL fused multi-token KDA verify kernel over retained records and
-    pre-convolution ring, writing output into ``out`` and appending candidate records/ring rows.
+    """Run multi-token record verify with the gate and convolution producers fused.
+
+    Args:
+        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
+            before the convolution, request after request.
+        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
+        qkv_ring: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring of the layer and each request's ring head
+            (the prepare's snapshot). A request's 3 previous inputs are rows
+            ``(head - 3 + i) mod (window + 3)``; its token t is written to row
+            ``(head + t) mod (window + 3)`` for commit.
+        f_a_out: ``[tokens, 128]`` BF16 gate projection input.
+        f_b_weight: ``[num_heads * head_dim, 128]`` BF16 gate projection.
+        beta_logits: ``[tokens, num_heads]`` beta logits.
+        A_log: ``[num_heads]`` gate decay logarithms.
+        dt_bias: ``[num_heads * head_dim]`` gate bias.
+        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
+        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
+            committed checkpoint in value-major layout; read only.
+        retained_history: Request-slot FP32 U/normalized-K/decay and accepted
+            lengths. Candidates append after each slot's accepted prefix.
+        query_start_loc: ``[batch + 1]`` token offset of each request; a
+            request has at most ``window`` tokens.
+        state_indices: ``[batch]`` source checkpoint page of each request.
+            Pages at or below 0, or past the checkpoint pool, are padding:
+            zero outputs, no records and no ring rows.
+        num_heads: Per-rank head count.
+        head_dim: Head width; 128.
+        window: Tokens per request window, 2 to 16.
+        out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
+            ``output_norm`` its gated RMSNorm; written.
+        output_norm: The layer's gated output RMSNorm to apply before the
+            store, or None to store the verify output.
+        _validated: Internal. Set by the registered wrapper after
+            ``fused_verify_window_supported`` passes so the predicate is not
+            evaluated twice; direct callers leave it False.
+
+    Returns:
+        ``out``.
+
+    Raises:
+        ValueError: If ``fused_verify_window_supported`` rejects the inputs or
+            the output norm's gate or weight are laid out otherwise.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:
