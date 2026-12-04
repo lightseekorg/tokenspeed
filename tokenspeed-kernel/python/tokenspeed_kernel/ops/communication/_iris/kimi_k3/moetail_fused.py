@@ -85,43 +85,77 @@ def _tile_offsets(tile, LAYOUT: gl.constexpr):
 
 
 @gluon.jit
+def _load_weights(b_desc, b_smem, K: gl.constexpr, BLOCK_K: gl.constexpr):
+    for t in gl.static_range(K // BLOCK_K):
+        gl.amd.cdna5.tdm.async_load(b_desc, [0, t * BLOCK_K], b_smem.index(t))
+
+
+@gluon.jit
+def _load_peer_words(
+    words_ptr,
+    word_offsets,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    MAX_ELEMENTS: gl.constexpr,
+):
+    loaded = ()
+    for delta in gl.static_range(1, WORLD_SIZE):
+        peer = (RANK + delta) % WORLD_SIZE
+        loaded += (
+            gl.amd.cdna4.buffer_load(
+                words_ptr + peer * (MAX_ELEMENTS // 2), word_offsets, cache=".cv"
+            ),
+        )
+    return loaded
+
+
+@gluon.jit
+def _any_missing(loaded):
+    row_layout: gl.constexpr = gl.SliceLayout(1, loaded[0].type.layout)
+    missing = gl.zeros([loaded[0].shape[0]], gl.int32, row_layout)
+    for delta in gl.static_range(0, len(loaded)):
+        missing |= gl.max(((loaded[delta] >> 16) == 0x8000).to(gl.int32), 1)
+    return _iris_subgroup_any(missing)
+
+
+@gluon.jit
 def _wait_peer_tiles(
     slots,
     offsets,
     failures,
+    b_desc,
+    b_smem,
     RANK: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
     MAX_ELEMENTS: gl.constexpr,
+    K: gl.constexpr,
+    BLOCK_K: gl.constexpr,
     TIMEOUT: gl.constexpr,
 ):
-    """_iris_wait_lamport_slots for a whole tile; gives up after TIMEOUT ticks
-    when TIMEOUT is nonzero."""
+    """_iris_wait_lamport_slots for a whole tile: the peers' values, and
+    whether the first look found one missing.
+
+    Only then do the weight copies start here, to stream during the wait.
+    Gives up after TIMEOUT ticks when TIMEOUT is nonzero.
+    """
     LAYOUT: gl.constexpr = offsets.type.layout
     ROWS: gl.constexpr = offsets.shape[0]
     WORDS: gl.constexpr = offsets.shape[1] // 2
     words_ptr = gl.multiple_of(slots.to(gl.pointer_type(gl.uint32), bitcast=True), 16)
     first, _ = gl.split(gl.reshape(offsets, [ROWS, WORDS, 2]))
     word_offsets = gl.max_contiguous(gl.multiple_of(first // 2, [1, WORDS]), [1, WORDS])
-    row_layout: gl.constexpr = gl.SliceLayout(1, word_offsets.type.layout)
-    loaded = ()
-    for _ in gl.static_range(1, WORLD_SIZE):
-        loaded += (gl.zeros_like(word_offsets).to(gl.uint32),)
-    waiting = _iris_subgroup_any(gl.full([ROWS], 1, gl.int32, row_layout))
+    loaded = _load_peer_words(words_ptr, word_offsets, RANK, WORLD_SIZE, MAX_ELEMENTS)
+    waiting = _any_missing(loaded)
+    late = waiting.to(gl.int32)
+    if late != 0:
+        _load_weights(b_desc, b_smem, K, BLOCK_K)
     start = _now()
     tries = 0
     while waiting:
-        loaded = ()
-        for delta in gl.static_range(1, WORLD_SIZE):
-            peer = (RANK + delta) % WORLD_SIZE
-            loaded += (
-                gl.amd.cdna4.buffer_load(
-                    words_ptr + peer * (MAX_ELEMENTS // 2), word_offsets, cache=".cv"
-                ),
-            )
-        missing = gl.zeros([ROWS], gl.int32, row_layout)
-        for delta in gl.static_range(0, WORLD_SIZE - 1):
-            missing |= gl.max(((loaded[delta] >> 16) == 0x8000).to(gl.int32), 1)
-        waiting = _iris_subgroup_any(missing)
+        loaded = _load_peer_words(
+            words_ptr, word_offsets, RANK, WORLD_SIZE, MAX_ELEMENTS
+        )
+        waiting = _any_missing(loaded)
         if TIMEOUT > 0:
             tries += 1
             if waiting & (tries >= 64):
@@ -138,7 +172,7 @@ def _wait_peer_tiles(
                 gl.reshape(gl.join(low, high), [ROWS, 2 * WORDS]), LAYOUT
             ),
         )
-    return values
+    return values, late
 
 
 @gluon.jit
@@ -220,8 +254,6 @@ def _k3moe_fused_reduce_tile(
             WORLD_SIZE,
             PEER_SIGNAL_STORE_CACHE,
         )
-    for t in gl.static_range(K // BLOCK_K):
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, t * BLOCK_K], b_smem.index(t))
     routed = tile < M * ROUTED
     row = gl.where(routed, tile // ROUTED, (tile - M * ROUTED) // (N // 512))
     block = gl.where(routed, tile % ROUTED, (tile - M * ROUTED) % (N // 512))
@@ -230,15 +262,22 @@ def _k3moe_fused_reduce_tile(
         norm_weight + block * 512 + element, mask=(element >= 0) & routed, other=0.0
     ).to(gl.float32)
 
+    # Issuing the weight copies blocks the issuing waves for microseconds:
+    # they go into the wait if there is one, else behind the flag.
     peers = ()
+    late = 0
     if WORLD_SIZE > 1:
-        peers = _wait_peer_tiles(
+        peers, late = _wait_peer_tiles(
             mailbox + generation * stride,
             offsets,
             failures,
+            b_desc,
+            b_smem,
             RANK,
             WORLD_SIZE,
             MAX_ELEMENTS,
+            K,
+            BLOCK_K,
             TIMEOUT,
         )
     # All ranks use the same FP32 addition order, then round once to BF16.
@@ -279,6 +318,8 @@ def _k3moe_fused_reduce_tile(
         mask=lanes == 0,
         cache_modifier=".cg",
     )
+    if late == 0:
+        _load_weights(b_desc, b_smem, K, BLOCK_K)
 
     # Retire the tile after its flag: the consumers do not wait for this.
     sentinel = (
@@ -411,8 +452,7 @@ def iris_k3moe_fused_tail(
             TIMEOUT,
         )
     else:
-        for t in gl.static_range(NKT):
-            gl.amd.cdna5.tdm.async_load(b_desc, [0, t * BLOCK_K], b_smem.index(t))
+        _load_weights(b_desc, b_smem, K, BLOCK_K)
 
     out8: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [1, gl.num_warps()], [1, 0])
     tile_m = gl.arange(0, 8, gl.SliceLayout(1, out8))
