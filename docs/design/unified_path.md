@@ -742,7 +742,7 @@ QSA top-k uses separate CUDA, Triton, and Gluon solutions selected through
 
 On NVIDIA, QSA scoring and both CUDA and Triton top-k follow the captured PDL
 setting and wait before producer-owned reads when enabled. gfx950 Gluon has
-no dependency wait. DSA and DSv4 persistent decode selection also follow that
+no dependency wait. DSA persistent decode selection also follows that
 setting, including cluster launches. Small non-cluster PDL grids use a one-block
 register budget when their row count fits the SM count; larger grids retain the
 two-block budget. These precompiled launch-bounds variants use the same algorithm and

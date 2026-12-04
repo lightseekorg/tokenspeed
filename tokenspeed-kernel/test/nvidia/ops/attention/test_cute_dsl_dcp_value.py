@@ -73,7 +73,7 @@ def _partials(batch, degree, rank, device, seed):
 
 def _merged(rows, lse, degree):
     """The records all-to-all and combine: this rank's ``[batch, HEADS, 512]``."""
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         combine_dcp_attention_partials,
         dispatch_dcp_attention_partials,
     )
