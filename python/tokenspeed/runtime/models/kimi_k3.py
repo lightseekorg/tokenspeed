@@ -4190,7 +4190,9 @@ class KimiLinearMoE(nn.Module):
             return self.comm.up_proj_ag(routed_latent, shared_shard, prefix_sum)
         else:
             bank = (
-                attention_mix if isinstance(attention_mix, _AttentionBankPremix) else None
+                attention_mix
+                if isinstance(attention_mix, _AttentionBankPremix)
+                else None
             )
             return self.comm.up_proj_inject_ar(
                 routed_latent, shared_partial, prefix_sum, attention_mix=bank

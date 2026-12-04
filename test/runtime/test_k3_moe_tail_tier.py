@@ -223,9 +223,7 @@ def test_routed_implementations_use_same_second_stage(monkeypatch, enabled, defe
     )
     values = (local_routed, object(), object())
     routed_latent = comm.routed_ar_fusion(values if deferred else local_routed, m)
-    result = comm.up_proj_inject_ar(
-        routed_latent, shared, residual, attention_mix=None
-    )
+    result = comm.up_proj_inject_ar(routed_latent, shared, residual, attention_mix=None)
     if enabled:
         fused_reduce.assert_called_once_with(
             local_routed,

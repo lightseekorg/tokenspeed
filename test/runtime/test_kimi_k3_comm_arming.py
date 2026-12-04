@@ -874,11 +874,6 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
         assert vars(owner)[name] is value, f"{owner.__name__}.{name}"
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
-
 @pytest.mark.parametrize(
     "rows, served", [(73, False), (74, True), (512, True), (513, False)]
 )
@@ -917,3 +912,7 @@ def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served)
         args = junction.calls[0]
         assert args[2] is prefix and args[3] is True and args[5] == 2
         assert args[4].shape == (2, rows, 7168)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
