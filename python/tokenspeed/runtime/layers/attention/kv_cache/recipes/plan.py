@@ -128,6 +128,10 @@ def cache_dtype_bytes(dtype_name: str) -> int:
 # kernels, so the shape they imply is built here once.
 MXFP8_KV_SCALE_TILE_TOKENS = 128
 MXFP8_SCALE_BLOCK_SIZE = 32
+# Number of channels covered by one E4M3 scale byte in an FP4 KV row.
+FP4_KV_SCALE_BLOCK_SIZE = 16
+# The field name distinguishes these persisted bytes from token-major V scales.
+FP4_VALUE_SCALE_PLANE = "v_scale_interleaved"
 
 
 def _split_cache_field_id(field_id: str) -> tuple[int, str]:

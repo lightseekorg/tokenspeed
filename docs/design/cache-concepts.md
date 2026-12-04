@@ -2486,7 +2486,7 @@ every plane its layers' fields touch, so a field on a plane that no other layer
 of its stage uses costs that stage the whole plane.
 
 By default, Qwen4-Exp cache fields share one FlatKV plane per pipeline stage
-(uniform per-view K/V heads, no MXFP8). The complete cache plan gives each
+(uniform per-view K/V heads, no MXFP8 KV). The complete cache plan gives each
 stage a plane containing only its fields, including independent draft fields
 on the last stage. All stages use the same group packing, block IDs, and
 agreed parent count. The packer computes field offsets, page strides, and
@@ -2497,6 +2497,13 @@ fields together.
 Qwen3.8-Flash-Next has five groups: full attention, GDN state, PLE, compressed
 QSA and recent QSA. `--no-qwen4-exp-flat-kv` selects the ordinary layout,
 which retains its plane-based GDN grouping.
+Each FP4 FlatKV head row packs its E2M1 payload followed by its E4M3 scales.
+The row has a single atom-page ID for the payload and scales. The plane-based
+layout uses token-major K scales and a `v_scale_interleaved` field with four
+consecutive V scale rows per group. The physical field layout determines the
+Host and L3 cache identity. The K/V byte totals include the FP4 scales in
+either layout, and the arena accounts for GDN state storage.
+
 The recipe derives packing from the fields on each plane. On each stage
 with K/V, the largest local block rounded to a whole aligned K/V block
 bounds the K/V count. These stages use the smallest of those counts.
@@ -3406,7 +3413,11 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
 * One kernel layout has one definition. The interleaved mxfp8 KV-scale planes
   come from `plan.mxfp8_kv_scale_fields`, which also owns the page-span and
   head-dim constraints that layout imposes, so no recipe restates the shape or
-  re-checks the constraint. ✓
+  re-checks the constraint. Target and draft attention layers in the Qwen GDN
+  recipe use the same field builder with their own cache formats and head
+  shapes. The FP4 format packs two E2M1 channels per uint8 payload byte and
+  stores one E4M3 scale byte per 16 channels, inline in FlatKV and in separate
+  scale fields in the plane-based layout. ✓
 
 Verified end to end for this round: DeepSeek V3.2, R1, and V4-Flash, each
 × {CUDA graph, eager} × {spec, no spec}, against pre-refactor baselines
