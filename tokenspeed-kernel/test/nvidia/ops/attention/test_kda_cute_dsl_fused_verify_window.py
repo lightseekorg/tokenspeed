@@ -70,8 +70,6 @@ from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (  # noqa: E40
 
 HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
-# q|k|v|g, f_a, beta and padding, as in the Kimi-K3 TP8 projection row.
-PROJECTION = 4 * WIDTH + RANK + HEADS + 4
 CORRECTION_FILL, KEY_GATE_FILL, ORIGINAL_FILL = 13.0, 5.0, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
