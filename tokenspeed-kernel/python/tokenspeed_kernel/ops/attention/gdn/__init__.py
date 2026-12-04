@@ -1501,7 +1501,8 @@ def gdn_replay_commit(
     physically disjoint: ``state_addresses`` and ``state_row_strides`` expose
     them as a layer-indexed table to the kernel. Each program decodes its
     layer, request, and value-head coordinates and writes only the final
-    accepted state.
+    accepted state. Selection matches the head dims, the state dtype and
+    ``draft_token_num`` against each solution's declared traits.
 
     Args:
         payload: Contiguous packed K/V/a/b storage shaped
@@ -1580,7 +1581,13 @@ def gdn_replay_commit(
         "attention",
         "gdn_replay_commit",
         signature,
-        traits={"flat_state": True},
+        traits={
+            "flat_state": True,
+            "head_dim": head_k_dim,
+            "value_head_dim": head_v_dim,
+            "state_dtype": state_dtype,
+            "verify_tokens": draft_token_num,
+        },
         solution=solution,
         override=override,
     )

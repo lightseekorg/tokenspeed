@@ -68,6 +68,7 @@ from tokenspeed_kernel._triton import tl as _tl
 from tokenspeed_kernel._triton import triton as _triton_lang
 from tokenspeed_kernel.ops.attention.gdn.triton import CausalConv1dPrefillMetadata
 from tokenspeed_kernel.ops.conv import cute_dsl as _cute_dsl_solutions  # noqa: F401
+from tokenspeed_kernel.ops.conv import gluon as _gluon_solutions  # noqa: F401
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 from tokenspeed_kernel.ops.conv.triton import (
     PAD_SLOT_ID,
@@ -668,6 +669,71 @@ def _state_layout(state: torch.Tensor, weight: torch.Tensor) -> str:
     return "channel_major"
 
 
+def _window_update_traits(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    cache_seqlens: torch.Tensor | None,
+    conv_state_indices: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    intermediate_conv_window: torch.Tensor | None,
+    output_state_indices: torch.Tensor | None,
+    parent_indices: torch.Tensor | None,
+    out: torch.Tensor | None,
+    replay_payload,
+) -> dict[str, object]:
+    """Traits of a chain update that writes per-token windows to pool rows.
+
+    ``window_states`` is the update's semantics (state rows indexed in and
+    out, no circular buffer, tree or accepted-token window); ``dense_rows``
+    is the layout a vectorized kernel relies on: a dense ``[rows, dim, W - 1]``
+    pool, unit channel strides on ``x`` and ``out``, a multiple of 8 channels
+    and even strides.
+    """
+    window_states = (
+        conv_state_indices is not None
+        and output_state_indices is not None
+        and parent_indices is None
+        and cache_seqlens is None
+        and num_accepted_tokens is None
+        and intermediate_conv_window is None
+    )
+    x3 = x.unsqueeze(-1) if x.dim() == 2 else x
+    dst = x3 if out is None else (out.unsqueeze(-1) if out.dim() == 2 else out)
+    width = weight.shape[1]
+    payload = (
+        replay_payload.payload
+        if isinstance(replay_payload, BankedConvReplayPayload)
+        else None if replay_payload is None else replay_payload[0]
+    )
+    strides = [x3.stride(0), dst.stride(0), conv_state.stride(0), weight.stride(0)]
+    if x3.shape[2] > 1:
+        strides += [x3.stride(2), dst.stride(2)]
+    if payload is not None:
+        strides.append(payload.stride(0))
+    dense_rows = (
+        x3.dim() == 3
+        and dst.dim() == 3
+        and x3.stride(1) == 1
+        and dst.stride(1) == 1
+        and conv_state.ndim == 3
+        and conv_state.shape[2] == width - 1
+        and conv_state.stride(1) == width - 1
+        and conv_state.stride(2) == 1
+        and weight.stride() == (width, 1)
+        and x3.shape[1] % 8 == 0
+        and all(stride % 2 == 0 for stride in strides)
+    )
+    return {
+        "window_states": window_states,
+        "dense_rows": dense_rows,
+        "weight_dtype": weight.dtype,
+        "bias_dtype": bias.dtype if bias is not None else None,
+        "state_dtype": conv_state.dtype,
+    }
+
+
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -877,6 +943,21 @@ def causal_conv1d_update(
             "width": weight.shape[1],
             "tree": parent_indices is not None,
             "state_layout": _state_layout(conv_state, weight),
+            "validate_data": validate_data,
+            **_window_update_traits(
+                x,
+                conv_state,
+                weight,
+                bias,
+                cache_seqlens,
+                conv_state_indices,
+                num_accepted_tokens,
+                intermediate_conv_window,
+                output_state_indices,
+                parent_indices,
+                out,
+                replay_payload,
+            ),
         },
     )
     return kernel(

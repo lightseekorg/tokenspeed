@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "qwen4_tp1"
+  },
+  "cases": [
+    {
+      "id": "qwen4.attention.gdn_decode_mtp/tp1-verify-output_only-bfloat16_state",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "gdn_decode_mtp",
+        "parameters": {
+          "batch": [
+            1,
+            8,
+            16,
+            32,
+            64
+          ],
+          "tokens": 4,
+          "state_writes": "none",
+          "dtype": "bfloat16",
+          "state_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5860
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "qwen4.attention.gdn_decode_step/tp1-draft-bfloat16_state",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "gdn_decode_step",
+        "parameters": {
+          "batch": [
+            1,
+            8,
+            16,
+            32,
+            64
+          ],
+          "dtype": "bfloat16",
+          "state_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5861
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "qwen4.attention.gdn_decode_mtp/tp1-verify-output_only-float32_state",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "gdn_decode_mtp",
+        "parameters": {
+          "batch": [
+            1,
+            8,
+            16,
+            32,
+            64
+          ],
+          "tokens": 4,
+          "state_writes": "none",
+          "dtype": "bfloat16",
+          "state_dtype": "float32"
+        },
+        "cold_cache": true,
+        "seed": 5862
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "qwen4.attention.gdn_decode_step/tp1-draft-float32_state",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "gdn_decode_step",
+        "parameters": {
+          "batch": [
+            1,
+            8,
+            16,
+            32,
+            64
+          ],
+          "dtype": "bfloat16",
+          "state_dtype": "float32"
+        },
+        "cold_cache": true,
+        "seed": 5863
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "qwen4.attention.gdn_chunk_prefill/tp1-prefill-4x1k-bfloat16_state",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "gdn_chunk_prefill",
+        "parameters": {
+          "sequences": 4,
+          "tokens_per_sequence": 1024,
+          "dtype": "bfloat16",
+          "state_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5864
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
+    }
+  ]
+}
