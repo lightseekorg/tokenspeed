@@ -350,15 +350,18 @@ def test_warmup_extend_draft_covers_single_and_multi_request_batches(
     drafter = _drafter(max_bs=40)
     prepared: list[tuple[int, int]] = []
     seen_slots: list[tuple[int, list[int]]] = []
+    seen_ctxs: list[object] = []
 
-    def prepare_batch(tokens: int, bs: int) -> None:
+    def prepare_batch(tokens: int, bs: int) -> object:
         prepared.append((tokens, bs))
         drafter.input_buffers.req_pool_indices_buf[:bs].copy_(torch.arange(bs))
         drafter.draft_seq_lens_buf[:bs].fill_(1)
+        return ("ctx", tokens, bs)
 
-    def record_draft(self, current_tokens, prepared=False):
+    def record_draft(self, current_tokens, prepared=False, *, base_ctx=None):
         bs = current_tokens.shape[0]
         seen_slots.append((bs, self.input_buffers.req_pool_indices_buf[:bs].tolist()))
+        seen_ctxs.append(base_ctx)
         return self.next_tokens_buf[:bs]
 
     monkeypatch.setattr(DSpark, "_draft_native", record_draft)
@@ -368,6 +371,7 @@ def test_warmup_extend_draft_covers_single_and_multi_request_batches(
     expected_batches = [*range(1, 18), 32, 33, 40]
     assert prepared == [(bs, bs) for bs in expected_batches]
     assert seen_slots == [(bs, [0] * bs) for bs in expected_batches]
+    assert seen_ctxs == [("ctx", bs, bs) for bs in expected_batches]
     assert torch.equal(drafter.draft_seq_lens_buf, torch.zeros(40, dtype=torch.int32))
     assert torch.equal(
         drafter.input_buffers.req_pool_indices_buf, torch.zeros(40, dtype=torch.int64)
@@ -396,7 +400,7 @@ def test_warmup_extend_draft_prepares_sampler_rounds(monkeypatch) -> None:
     monkeypatch.setattr(
         DSpark,
         "_draft_native",
-        lambda self, current_tokens, prepared=False: (
+        lambda self, current_tokens, prepared=False, *, base_ctx=None: (
             events.append(("draft", int(current_tokens.shape[0]), []))
             or self.next_tokens_buf[: current_tokens.shape[0]]
         ),

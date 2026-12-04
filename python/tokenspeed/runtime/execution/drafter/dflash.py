@@ -1117,7 +1117,7 @@ class DFlash(BaseDrafter):
     def warmup_extend_draft(
         self,
         *,
-        prepare_batch: Callable[[int, int], None],
+        prepare_batch: Callable[[int, int], ForwardContext | None],
         max_bs: int,
     ) -> None:
         """Warm the block draft across extend batch sizes inside kernel_warmup.
@@ -1137,14 +1137,14 @@ class DFlash(BaseDrafter):
             return
         try:
             for bs in _block_warmup_batch_sizes(most):
-                prepare_batch(bs, bs)
+                ctx = prepare_batch(bs, bs)
                 self.input_buffers.req_pool_indices_buf[:bs].zero_()
                 if self.draft_sampler is not None:
                     self.draft_sampler.prepare_round(
                         self.draft_seq_lens_buf.new_zeros(bs),
                         num_extends=bs,
                     )
-                self._draft_native(self.block_ids_buf[:bs, 0])
+                self._draft_native(self.block_ids_buf[:bs, 0], base_ctx=ctx)
         finally:
             self.draft_seq_lens_buf[:most].zero_()
             self.input_buffers.req_pool_indices_buf[:most].zero_()

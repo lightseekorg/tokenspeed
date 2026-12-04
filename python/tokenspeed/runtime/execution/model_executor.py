@@ -1315,10 +1315,12 @@ class ModelExecutor:
             for series, graphs in self._drafter_extend_plan().items()
         }
 
-    def _prepare_drafter_capture_batch(self, num_tokens: int, bs: int) -> None:
+    def _prepare_drafter_capture_batch(
+        self, num_tokens: int, bs: int
+    ) -> ForwardContext:
         """A dummy pure extend for the drafter's capture, its target and draft
         metadata prepared as for a live extend."""
-        self.prefill_graph.make_dummy_draft_batch(
+        return self.prefill_graph.make_dummy_draft_batch(
             num_tokens, bs, self.draft_attn_backend
         )
 

@@ -183,7 +183,7 @@ class BaseDrafter:
     def warmup_extend_draft(
         self,
         *,
-        prepare_batch: Callable[[int, int], None],
+        prepare_batch: Callable[[int, int], ForwardContext | None],
         max_bs: int,
     ) -> None:
         """Compile the drafter's per-extend draft forward inside kernel_warmup.
