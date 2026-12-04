@@ -49,10 +49,11 @@ own keys, and each head's owner merges the ranks' partials before projecting
 them: records dispatch, an all-to-all, `combine_dcp_attention_partials` and
 `mla_project_value`, four launches with the exchange between them.
 
-`create_dcp_value_tail` (NVIDIA SM100 to SM103, KVP groups of 2, 4 or 8)
-builds a group's Lamport mailboxes in symmetric memory, and a
-`DcpValueTail` call does all four in one launch
-(the vendored `DcpValue` of `thirdparty/cute_dsl/k3_decode/mla/dcp.py`):
+`create_dcp_value_tail` (NVIDIA SM100, SM103 and SM107, KVP groups of 2, 4 or 8)
+builds a group's Lamport mailboxes in symmetric memory. On SM100 and SM103 a
+`DcpValueTail` call does all four in one launch (the vendored `DcpValue` of
+`thirdparty/cute_dsl/k3_decode/mla/dcp.py`); on SM107 it does only the first
+three, the merge, as described below:
 
 - Every CTA first stores its share of the LSEs, then of the BF16 partial rows,
   into slot `[parity][rank]` of the owners' mailboxes with peer stores. An
@@ -63,7 +64,10 @@ builds a group's Lamport mailboxes in symmetric memory, and a
   `+inf` as `-inf`, the eight-lane max and sum of the Triton reduction,
   `ex2.approx` and `div.full` weights, and the sources added in rank order with
   unfused products. The BF16 merge then goes through the projection and gate
-  of `cute_dsl_mla_project_value`, so a call is the bits of the four launches.
+  in the warp-MMA order of `cute_dsl_mla_project_value`, so a call is the bits
+  of the four launches while `mla_project_value` keeps that kernel
+  (`ceil(rows / 16) * heads <= SM count`); past that, its persistent GEMM sums
+  in another order.
 - Successive calls alternate the two parities by a call count in device
   memory, so a rank stores into a parity only after every peer finished
   reading the call before. The grid holds at most one CTA per SM, so every
@@ -72,6 +76,18 @@ builds a group's Lamport mailboxes in symmetric memory, and a
   call traps the kernel, as a hung NCCL kernel would end the group. Groups
   whose mailbox would hold 2^31 or more elements get no tail, since the merge
   addresses it with int32 offsets.
+
+On SM107 the tail only merges (`DcpValueTail.serves` refuses every
+projection): a fused projection would use `cute_dsl_mla_project_value`, which
+SM107's `mla_project_value` does not select, so it would change the projected
+bits there.
+
+`DcpValueTail.merge` stops at the merged BF16 latent, the bits of the records
+all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
+`combine_attention_partials` takes it for BF16 partials without a sink where
+the group prepared a tail, so a decode whose model projects after the merge
+still exchanges and merges in one launch. Merges and projecting calls share
+the mailbox and its call count.
 
 On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
 back-to-back calls, microseconds per call:
