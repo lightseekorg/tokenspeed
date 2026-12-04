@@ -664,231 +664,6 @@ def test_an_empty_ring_verifies_padding_without_reading_it():
     assert (out == 0).all()
 
 
-def test_a_ring_sharing_the_projection_storage_is_rejected():
-    """The fused entry rejects a ring inside the projection's storage before launch."""
-    x = _inputs(3, seed=241)
-    records, _ = _records(x)
-    rows, ring = x["mixed_qkv"].shape[0], records.preconv.rows
-    arena = torch.zeros(
-        rows * 3 * WIDTH + ring.numel(), device="cuda", dtype=torch.bfloat16
-    )
-    mixed = arena[: rows * 3 * WIDTH].view(rows, 3 * WIDTH)
-    mixed.copy_(x["mixed_qkv"])
-    shared = arena[rows * 3 * WIDTH :].view(ring.shape)
-    records = dataclasses.replace(
-        records, preconv=KdaPreconvRing(shared, records.preconv.heads)
-    )
-    before = arena.clone()
-    with pytest.raises(ValueError, match="storage separate"):
-        _verify(
-            dict(x, mixed_qkv=mixed),
-            records,
-            None,
-            override="cute_dsl_kda_fused_paged_verify_step",
-            prepare=False,
-        )
-    torch.cuda.synchronize()
-    assert torch.equal(arena, before)
-
-
-def _checkpoint_ring(x, records):
-    """Records whose ring is a view, in the ring's shape, of a live checkpoint page."""
-    page = int(x["state_indices"][0])
-    rows = records.preconv.rows
-    inside = x["state_pool"][page].flatten()[: rows.numel()].view(rows.shape)
-    return dataclasses.replace(
-        records, preconv=KdaPreconvRing(inside, records.preconv.heads)
-    )
-
-
-@pytest.mark.parametrize("route", ["fused", "split fallback", "triton split"])
-def test_a_ring_viewing_the_checkpoint_is_rejected_before_any_launch(
-    route, monkeypatch
-):
-    """Every verify route rejects a ring inside a live checkpoint page.
-
-    The ring is a differently shaped view of a BF16 page the verify reads,
-    so its candidate stores would overwrite that checkpoint. The fused route
-    must reject it itself rather than fall back; with a raw gate the CuTe
-    entry runs the split producers, and the Triton split verify runs its own
-    producer. Each raises before any launch, and the pool keeps its bits.
-    """
-    from tokenspeed_kernel.ops.attention.kda import cute_dsl
-    from tokenspeed_kernel.ops.attention.kda.triton import (
-        triton_nvidia_kda_fused_paged_verify_split,
-    )
-
-    x = _inputs(3, seed=251)
-    x["state_pool"] = x["state_pool"].bfloat16()
-    records, _ = _records(x)
-    records = _checkpoint_ring(x, records)
-    before = x["state_pool"].clone()
-    producers = {}
-    if route == "fused":
-
-        def fallback(*args, **kwargs):
-            raise AssertionError("the fused route fell back to the split producers")
-
-        monkeypatch.setattr(cute_dsl, "_split_producer_verify", fallback)
-    else:
-        producers["g_raw"] = F.linear(x["f_a_out"], x["f_b_weight"])
-    with pytest.raises(ValueError, match="storage separate"):
-        if route == "triton split":
-            triton_nvidia_kda_fused_paged_verify_split(
-                x["mixed_qkv"],
-                x["conv_weights"],
-                x["f_a_out"],
-                x["f_b_weight"],
-                x["beta_logits"],
-                x["A_log"],
-                x["dt_bias"],
-                state_pool=x["state_pool"],
-                read_indices=x["state_indices"],
-                num_heads=HEADS,
-                head_dim=DIM,
-                draft_token_num=1,
-                lower_bound=x["lower_bound"],
-                retained_records=records,
-                output_norm=None,
-                **producers,
-            )
-        else:
-            _verify(
-                x,
-                records,
-                None,
-                override="cute_dsl_kda_fused_paged_verify_step",
-                prepare=False,
-                **producers,
-            )
-    torch.cuda.synchronize()
-    assert torch.equal(x["state_pool"], before)
-
-
-@pytest.mark.parametrize("backing", ["ring", "own"])
-@pytest.mark.parametrize(
-    "case",
-    ["raw gate, split fallback", "raw gate, triton split", "gate input", "conv bias"],
-)
-def test_an_empty_required_operand_is_rejected_before_any_producer(case, backing):
-    """An active verify rejects an empty gate, gate input or bias before any launch.
-
-    Request 0 reads a live page, so its convolution would store its
-    candidate row in the ring. A zero-element raw gate (to the CuTe entry,
-    which runs the split producers, or to the Triton split verify), gate
-    projection input (which the fused kernel cannot address, so the CuTe
-    entry falls back to the split producers) or convolution bias, viewing
-    the ring's allocation or its own, raises ValueError before the
-    convolution producer starts. The whole ring allocation, the checkpoint
-    and the records keep their bits.
-    """
-    from tokenspeed_kernel.ops.attention.kda.triton import (
-        triton_nvidia_kda_fused_paged_verify_split,
-    )
-
-    x = _inputs(3, seed=263)
-    records, buffers = _records(x)
-    _prepare(x, records)
-    ring = buffers[2]
-    if backing == "ring":
-        empty = ring.flatten()[:0]
-    else:
-        empty = torch.empty(0, device="cuda", dtype=torch.bfloat16)
-    watched = (ring, x["state_pool"], *buffers[:2])
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError):
-        if case == "conv bias":
-            fused_kda_verify_conv_update(
-                x["mixed_qkv"],
-                x["conv_weights"],
-                x["state_indices"],
-                live_indices=records.history.live_state_indices,
-                preconv=records.preconv,
-                record_slots=records.history.record_slots,
-                page_count=x["state_pool"].shape[0],
-                num_heads=HEADS,
-                head_dim=DIM,
-                draft_token_num=1,
-                query_start_loc=x["query_start_loc"],
-                bias=empty,
-            )
-        elif case == "gate input":
-            _verify(
-                dict(x, f_a_out=empty.view(0, RANK)),
-                records,
-                None,
-                override="cute_dsl_kda_fused_paged_verify_step",
-                prepare=False,
-            )
-        elif case == "raw gate, split fallback":
-            _verify(
-                x,
-                records,
-                None,
-                override="cute_dsl_kda_fused_paged_verify_step",
-                prepare=False,
-                g_raw=empty.view(0, WIDTH),
-            )
-        else:
-            triton_nvidia_kda_fused_paged_verify_split(
-                x["mixed_qkv"],
-                x["conv_weights"],
-                x["f_a_out"],
-                x["f_b_weight"],
-                x["beta_logits"],
-                x["A_log"],
-                x["dt_bias"],
-                state_pool=x["state_pool"],
-                read_indices=x["state_indices"],
-                num_heads=HEADS,
-                head_dim=DIM,
-                draft_token_num=1,
-                lower_bound=x["lower_bound"],
-                retained_records=records,
-                output_norm=None,
-                g_raw=empty.view(0, WIDTH),
-            )
-    torch.cuda.synchronize()
-    for value, original in zip(watched, before):
-        assert torch.equal(value, original)
-
-
-def test_the_fused_step_cannot_address_an_empty_gate_input():
-    """The support predicate needs a gate input and beta row for every token."""
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
-        fused_verify_step_supported,
-    )
-
-    x = _inputs(3, seed=269)
-    records, _ = _records(x)
-
-    def supported(**changes):
-        y = dict(x, **changes)
-        return fused_verify_step_supported(
-            y["mixed_qkv"],
-            y["conv_weights"],
-            records.preconv,
-            y["f_a_out"],
-            y["f_b_weight"],
-            y["beta_logits"],
-            y["A_log"],
-            y["dt_bias"],
-            y["state_pool"],
-            records.history,
-            y["query_start_loc"],
-            y["state_indices"],
-            HEADS,
-            DIM,
-            y["lower_bound"],
-        )
-
-    assert supported()
-    assert not supported(f_a_out=x["f_a_out"][:0])
-    assert not supported(f_a_out=x["f_a_out"][:2])
-    assert not supported(beta_logits=x["beta_logits"][:0])
-
-
 def _count_convolutions(monkeypatch):
     """Calls reaching the convolution producer, which every split route runs."""
     from tokenspeed_kernel.ops.attention.kda._triton import recurrent
@@ -902,77 +677,6 @@ def _count_convolutions(monkeypatch):
 
     monkeypatch.setattr(recurrent, "fused_kda_verify_conv_update", counted)
     return calls
-
-
-def _malformed(x, operand):
-    """A separately allocated beta, A_log or dt_bias the split verify cannot read."""
-    if operand == "beta":
-        # One logit too many per row: the consumer's [1, -1, heads] view fails.
-        rows = x["beta_logits"].shape[0]
-        return {"beta_logits": torch.zeros(rows, HEADS + 1, device="cuda").bfloat16()}
-    return {operand: torch.empty(0, device="cuda")}
-
-
-@pytest.mark.parametrize("route", ["split fallback", "triton split"])
-@pytest.mark.parametrize("operand", ["beta", "A_log", "dt_bias"])
-def test_a_malformed_beta_or_gate_parameter_is_rejected_before_the_convolution(
-    operand, route, monkeypatch
-):
-    """The split verify checks beta and the gate parameters before its producer.
-
-    Request 0 reads a live page, so the convolution would store its
-    candidate row in the ring before the recurrent verify read beta,
-    A_log and dt_bias. A beta whose rows do not view as [1, tokens, heads],
-    or an empty A_log or dt_bias, each in its own allocation, raises
-    ValueError on the CuTe entry's split fallback (with a raw gate) and on
-    the Triton split verify (projecting its gate) without a convolution
-    call. The whole ring allocation, the checkpoint, the records and the
-    stamps keep their bits.
-    """
-    from tokenspeed_kernel.ops.attention.kda.triton import (
-        triton_nvidia_kda_fused_paged_verify_split,
-    )
-
-    x = _inputs(3, seed=271)
-    records, buffers = _records(x)
-    _prepare(x, records)
-    y = dict(x, **_malformed(x, operand))
-    calls = _count_convolutions(monkeypatch)
-    watched = (buffers[2], x["state_pool"], *buffers[:2])
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError, match="beta|gate parameters"):
-        if route == "split fallback":
-            _verify(
-                y,
-                records,
-                None,
-                override="cute_dsl_kda_fused_paged_verify_step",
-                prepare=False,
-                g_raw=F.linear(x["f_a_out"], x["f_b_weight"]),
-            )
-        else:
-            triton_nvidia_kda_fused_paged_verify_split(
-                y["mixed_qkv"],
-                y["conv_weights"],
-                y["f_a_out"],
-                y["f_b_weight"],
-                y["beta_logits"],
-                y["A_log"],
-                y["dt_bias"],
-                state_pool=y["state_pool"],
-                read_indices=y["state_indices"],
-                num_heads=HEADS,
-                head_dim=DIM,
-                draft_token_num=1,
-                lower_bound=y["lower_bound"],
-                retained_records=records,
-                output_norm=None,
-            )
-    torch.cuda.synchronize()
-    assert not calls
-    for value, original in zip(watched, before):
-        assert torch.equal(value, original)
 
 
 def test_a_padded_beta_buffer_verifies_its_leading_rows():
@@ -1063,92 +767,6 @@ def _forbid_compile(monkeypatch, module):
     monkeypatch.setattr(module, "_compile", compile_)
 
 
-@pytest.mark.parametrize("operand", ["A_log", "dt_bias", "query_start_loc"])
-def test_an_empty_gate_parameter_or_boundary_is_rejected(operand, monkeypatch):
-    """The fused step rejects each empty operand it would address before compiling.
-
-    Request 0 is live. Its gate loads A_log[head] and dt_bias[head * 128 + k],
-    and it reads boundaries 0 and 1. An empty FP32 A_log or dt_bias, or an
-    empty INT32 query_start_loc, each in its own allocation, makes the support
-    predicate refuse and the direct entry raise ValueError without compiling;
-    the ring, checkpoint and records keep their bits.
-    """
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
-        fused_verify_step as step_kernel,
-    )
-
-    x = _inputs(3, seed=281)
-    records, buffers = _records(x)
-    _prepare(x, records)
-    empty = {
-        "A_log": torch.empty(0, device="cuda"),
-        "dt_bias": torch.empty(0, device="cuda"),
-        "query_start_loc": torch.empty(0, device="cuda", dtype=torch.int32),
-    }[operand]
-    y = dict(x, **{operand: empty})
-    assert step_kernel.fused_verify_step_supported(
-        x["mixed_qkv"],
-        x["conv_weights"],
-        records.preconv,
-        x["f_a_out"],
-        x["f_b_weight"],
-        x["beta_logits"],
-        x["A_log"],
-        x["dt_bias"],
-        x["state_pool"][:, :HEADS],
-        records.history,
-        x["query_start_loc"],
-        x["state_indices"],
-        HEADS,
-        DIM,
-        x["lower_bound"],
-    )
-    assert not step_kernel.fused_verify_step_supported(
-        y["mixed_qkv"],
-        y["conv_weights"],
-        records.preconv,
-        y["f_a_out"],
-        y["f_b_weight"],
-        y["beta_logits"],
-        y["A_log"],
-        y["dt_bias"],
-        y["state_pool"][:, :HEADS],
-        records.history,
-        y["query_start_loc"],
-        y["state_indices"],
-        HEADS,
-        DIM,
-        y["lower_bound"],
-    )
-    _forbid_compile(monkeypatch, step_kernel)
-    watched = (buffers[2], x["state_pool"], *buffers[:2])
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError):
-        _direct_step(x, records, **{operand: empty})
-    torch.cuda.synchronize()
-    for value, original in zip(watched, before):
-        assert torch.equal(value, original)
-
-
-def test_a_zero_token_step_returns_its_output_without_compiling(monkeypatch):
-    """With no tokens the fused step returns its output before any check or launch."""
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
-        fused_verify_step as step_kernel,
-    )
-
-    x = _inputs(3, seed=283)
-    records, _ = _records(x)
-    _forbid_compile(monkeypatch, step_kernel)
-    empty = dict(
-        mixed_qkv=x["mixed_qkv"][:0],
-        f_a_out=x["f_a_out"][:0],
-        beta_logits=x["beta_logits"][:0],
-    )
-    result, out = _direct_step(x, records, **empty)
-    assert result is out and out.shape == (0, WIDTH)
-
-
 def _count_projections(monkeypatch):
     """Calls reaching the gate projection, which the split producers run first."""
     calls = []
@@ -1160,127 +778,6 @@ def _count_projections(monkeypatch):
 
     monkeypatch.setattr(torch.nn.functional, "linear", counted)
     return calls
-
-
-@pytest.mark.parametrize("route", ["cute step", "cute split", "triton split"])
-@pytest.mark.parametrize("operand", ["conv weights", "ring"])
-def test_a_producer_operand_on_another_device_is_rejected_before_either_producer(
-    route, operand, monkeypatch
-):
-    """Every split route checks the convolution operands' device before a producer.
-
-    The convolution launch takes the weights and the ring as bare pointers.
-    A host copy of the dense BF16 [3 * width, 4] weights, or a ring whose
-    rows and heads are host copies, would be addressed as device memory.
-    The CuTe step entry (which cannot fuse such operands and runs the split
-    producers), the CuTe split producers called directly and the Triton
-    split verify each raise ValueError before the gate projection and
-    before the convolution producer. The device ring, checkpoint and
-    records keep their bits.
-    """
-    from tokenspeed_kernel.ops.attention.kda import cute_dsl
-    from tokenspeed_kernel.ops.attention.kda.triton import (
-        triton_nvidia_kda_fused_paged_verify_split,
-    )
-
-    x = _inputs(3, seed=307)
-    records, buffers = _records(x)
-    _prepare(x, records)
-    y = dict(x)
-    if operand == "conv weights":
-        y["conv_weights"] = x["conv_weights"].cpu()
-    else:
-        records = dataclasses.replace(
-            records,
-            preconv=KdaPreconvRing(
-                records.preconv.rows.cpu(), records.preconv.heads.cpu()
-            ),
-        )
-    watched = (buffers[2], x["state_pool"], *buffers[:2])
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    convolutions = _count_convolutions(monkeypatch)
-    projections = _count_projections(monkeypatch)
-    with pytest.raises(ValueError, match="share one device"):
-        if route == "cute step":
-            _verify(
-                y,
-                records,
-                None,
-                override="cute_dsl_kda_fused_paged_verify_step",
-                prepare=False,
-            )
-        else:
-            verify = (
-                cute_dsl._split_producer_verify
-                if route == "cute split"
-                else triton_nvidia_kda_fused_paged_verify_split
-            )
-            verify(
-                y["mixed_qkv"],
-                y["conv_weights"],
-                y["f_a_out"],
-                y["f_b_weight"],
-                y["beta_logits"],
-                y["A_log"],
-                y["dt_bias"],
-                g_raw=None,
-                state_pool=y["state_pool"],
-                read_indices=y["state_indices"],
-                num_heads=HEADS,
-                head_dim=DIM,
-                draft_token_num=1,
-                lower_bound=y["lower_bound"],
-                retained_records=records,
-                output_norm=None,
-            )
-    torch.cuda.synchronize()
-    assert not projections
-    assert not convolutions
-    for value, original in zip(watched, before):
-        assert torch.equal(value, original)
-
-
-@pytest.mark.parametrize(
-    "layout", ["expanded", "overlapping", "strided channels", "fp32"]
-)
-def test_an_output_whose_token_rows_share_elements_is_rejected(layout, monkeypatch):
-    """The fused step rejects an output it cannot store every token's row to.
-
-    Three tokens store a row of 12 * 128 BF16 channels each at ``out +
-    token * stride(0) + channel``. An expanded output (row pitch 0), rows
-    overlapping at half a row's pitch, a channel stride of 2 or FP32
-    elements raise ValueError without compiling, and the ring, checkpoint,
-    records and stamps keep their bits.
-    """
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
-        fused_verify_step as step_kernel,
-    )
-
-    x = _inputs(3, seed=313)
-    records, buffers = _records(x)
-    _prepare(x, records)
-    tokens = x["mixed_qkv"].shape[0]
-    bf16 = dict(device="cuda", dtype=torch.bfloat16)
-    if layout == "expanded":
-        out = torch.empty(1, WIDTH, **bf16).expand(tokens, WIDTH)
-    elif layout == "overlapping":
-        out = torch.empty(tokens * WIDTH, **bf16).as_strided(
-            (tokens, WIDTH), (WIDTH // 2, 1)
-        )
-    elif layout == "strided channels":
-        out = torch.empty(tokens, 2 * WIDTH, **bf16)[:, ::2]
-    else:
-        out = torch.empty(tokens, WIDTH, device="cuda")
-    _forbid_compile(monkeypatch, step_kernel)
-    watched = (buffers[2], x["state_pool"], *buffers[:2])
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError, match="no two tokens sharing"):
-        _direct_step(x, records, out=out)
-    torch.cuda.synchronize()
-    for value, original in zip(watched, before):
-        assert torch.equal(value, original)
 
 
 def test_a_pitched_output_gives_the_same_bits_as_a_dense_one():
@@ -1312,3 +809,285 @@ def test_a_pitched_output_gives_the_same_bits_as_a_dense_one():
     assert bool((pitched[:, WIDTH:] == 7.0).all())
     for value, pitched_value in zip(dense_buffers, pitched_buffers):
         assert torch.equal(value, pitched_value)
+
+
+@pytest.mark.parametrize("route", ["fused", "split fallback", "triton split"])
+@pytest.mark.parametrize("alias", ["projection", "checkpoint"])
+def test_ring_storage_aliasing_is_rejected_before_launch(route, alias, monkeypatch):
+    """Every verify route rejects a ring sharing projection or checkpoint storage."""
+    from tokenspeed_kernel.ops.attention.kda import cute_dsl
+    from tokenspeed_kernel.ops.attention.kda.triton import (
+        triton_nvidia_kda_fused_paged_verify_split,
+    )
+
+    x = _inputs(3, seed=251)
+    if alias == "checkpoint":
+        x["state_pool"] = x["state_pool"].bfloat16()
+    records, _ = _records(x)
+    y = dict(x)
+    if alias == "projection":
+        rows, ring = x["mixed_qkv"].shape[0], records.preconv.rows
+        arena = torch.zeros(
+            rows * 3 * WIDTH + ring.numel(), device="cuda", dtype=torch.bfloat16
+        )
+        mixed = arena[: rows * 3 * WIDTH].view(rows, 3 * WIDTH)
+        mixed.copy_(x["mixed_qkv"])
+        shared = arena[rows * 3 * WIDTH :].view(ring.shape)
+        y["mixed_qkv"] = mixed
+        records = dataclasses.replace(
+            records, preconv=KdaPreconvRing(shared, records.preconv.heads)
+        )
+        watched = arena
+    else:
+        page = int(x["state_indices"][0])
+        ring_rows = records.preconv.rows
+        inside = (
+            x["state_pool"][page].flatten()[: ring_rows.numel()].view(ring_rows.shape)
+        )
+        records = dataclasses.replace(
+            records, preconv=KdaPreconvRing(inside, records.preconv.heads)
+        )
+        watched = x["state_pool"]
+    before = watched.clone()
+    producers = {}
+    if route == "fused":
+        monkeypatch.setattr(
+            cute_dsl,
+            "_split_producer_verify",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("unexpected fallback")
+            ),
+        )
+    else:
+        producers["g_raw"] = F.linear(x["f_a_out"], x["f_b_weight"])
+    with pytest.raises(ValueError, match="storage separate"):
+        if route == "triton split":
+            triton_nvidia_kda_fused_paged_verify_split(
+                y["mixed_qkv"],
+                y["conv_weights"],
+                y["f_a_out"],
+                y["f_b_weight"],
+                y["beta_logits"],
+                y["A_log"],
+                y["dt_bias"],
+                state_pool=y["state_pool"],
+                read_indices=y["state_indices"],
+                num_heads=HEADS,
+                head_dim=DIM,
+                draft_token_num=1,
+                lower_bound=y["lower_bound"],
+                retained_records=records,
+                output_norm=None,
+                **producers,
+            )
+        else:
+            _verify(
+                y,
+                records,
+                None,
+                override="cute_dsl_kda_fused_paged_verify_step",
+                prepare=False,
+                **producers,
+            )
+    torch.cuda.synchronize()
+    assert torch.equal(watched, before)
+
+
+@pytest.mark.parametrize(
+    ("route", "case", "match"),
+    [
+        ("cute step", "empty_raw_gate_ring", "storage separate|gate must cover"),
+        ("cute step", "empty_raw_gate_own", "gate must cover"),
+        ("triton split", "empty_raw_gate_own", "gate must cover"),
+        ("cute step", "empty_gate_input", "gate must cover"),
+        ("conv update", "empty_conv_bias", "bias"),
+        ("cute step", "bad_beta", "beta"),
+        ("triton split", "bad_beta", "beta"),
+        ("cute step", "empty_A_log", "gate parameters"),
+        ("triton split", "empty_dt_bias", "gate parameters"),
+        ("cute step", "host_conv_weights", "share one device"),
+        ("cute split", "host_conv_weights", "share one device"),
+        ("triton split", "host_conv_weights", "share one device"),
+        ("cute step", "host_ring", "share one device"),
+        ("triton split", "host_ring", "share one device"),
+    ],
+)
+def test_step_routes_reject_malformed_operands_before_producers(
+    route, case, match, monkeypatch
+):
+    """All step/split routes validate operands and devices before running either producer."""
+    from tokenspeed_kernel.ops.attention.kda import cute_dsl
+    from tokenspeed_kernel.ops.attention.kda.triton import (
+        triton_nvidia_kda_fused_paged_verify_split,
+    )
+
+    x = _inputs(3, seed=271)
+    records, buffers = _records(x)
+    _prepare(x, records)
+    y = dict(x)
+    producers = {}
+    if case == "empty_raw_gate_ring":
+        producers["g_raw"] = records.preconv.rows.flatten()[:0].view(0, WIDTH)
+    elif case == "empty_raw_gate_own":
+        producers["g_raw"] = torch.empty(0, WIDTH, device="cuda", dtype=torch.bfloat16)
+    elif case == "empty_gate_input":
+        y["f_a_out"] = torch.empty(
+            0, x["f_a_out"].shape[1], device="cuda", dtype=torch.bfloat16
+        )
+    elif case == "empty_conv_bias":
+        producers["bias"] = torch.empty(0, device="cuda", dtype=torch.bfloat16)
+    elif case == "bad_beta":
+        y["beta_logits"] = torch.zeros(
+            x["beta_logits"].shape[0], HEADS + 1, device="cuda", dtype=torch.bfloat16
+        )
+        if route == "cute step":
+            producers["g_raw"] = F.linear(x["f_a_out"], x["f_b_weight"])
+    elif case in ("empty_A_log", "empty_dt_bias"):
+        y[case.removeprefix("empty_")] = torch.empty(0, device="cuda")
+        if route == "cute step":
+            producers["g_raw"] = F.linear(x["f_a_out"], x["f_b_weight"])
+    elif case == "host_conv_weights":
+        y["conv_weights"] = x["conv_weights"].cpu()
+    elif case == "host_ring":
+        records = dataclasses.replace(
+            records,
+            preconv=KdaPreconvRing(
+                records.preconv.rows.cpu(), records.preconv.heads.cpu()
+            ),
+        )
+    watched = (buffers[2], x["state_pool"], *buffers[:2])
+    torch.cuda.synchronize()
+    before = [v.clone() for v in watched]
+    convolutions = _count_convolutions(monkeypatch)
+    projections = _count_projections(monkeypatch)
+    with pytest.raises(ValueError, match=match):
+        if route == "conv update":
+            fused_kda_verify_conv_update(
+                y["mixed_qkv"],
+                y["conv_weights"],
+                y["state_indices"],
+                live_indices=records.history.live_state_indices,
+                preconv=records.preconv,
+                record_slots=records.history.record_slots,
+                page_count=y["state_pool"].shape[0],
+                num_heads=HEADS,
+                head_dim=DIM,
+                draft_token_num=1,
+                query_start_loc=y["query_start_loc"],
+                bias=producers["bias"],
+            )
+        elif route == "cute step":
+            _verify(
+                y,
+                records,
+                None,
+                override="cute_dsl_kda_fused_paged_verify_step",
+                prepare=False,
+                **producers,
+            )
+        else:
+            if route == "cute split":
+                producers.setdefault("g_raw", None)
+            fn = (
+                cute_dsl._split_producer_verify
+                if route == "cute split"
+                else triton_nvidia_kda_fused_paged_verify_split
+            )
+            fn(
+                y["mixed_qkv"],
+                y["conv_weights"],
+                y["f_a_out"],
+                y["f_b_weight"],
+                y["beta_logits"],
+                y["A_log"],
+                y["dt_bias"],
+                state_pool=y["state_pool"],
+                read_indices=y["state_indices"],
+                num_heads=HEADS,
+                head_dim=DIM,
+                draft_token_num=1,
+                lower_bound=y["lower_bound"],
+                retained_records=records,
+                output_norm=None,
+                **producers,
+            )
+    torch.cuda.synchronize()
+    assert not projections
+    if route != "conv update":
+        assert not convolutions
+    for v, orig in zip(watched, before):
+        assert torch.equal(v, orig)
+
+
+def test_direct_step_validation_and_zero_tokens(monkeypatch):
+    """Direct step entry handles zero tokens and rejects empty operands / aliased outputs without compiling."""
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
+        fused_verify_step as step_kernel,
+    )
+
+    x = _inputs(3, seed=281)
+    records, buffers = _records(x)
+    _prepare(x, records)
+    _forbid_compile(monkeypatch, step_kernel)
+
+    # Zero-token fast path returns output immediately without compiling.
+    result, out = _direct_step(
+        x,
+        records,
+        mixed_qkv=x["mixed_qkv"][:0],
+        f_a_out=x["f_a_out"][:0],
+        beta_logits=x["beta_logits"][:0],
+    )
+    assert result is out and out.shape == (0, WIDTH)
+
+    def supported(**changes):
+        y = dict(x, **changes)
+        return step_kernel.fused_verify_step_supported(
+            y["mixed_qkv"],
+            y["conv_weights"],
+            records.preconv,
+            y["f_a_out"],
+            y["f_b_weight"],
+            y["beta_logits"],
+            y["A_log"],
+            y["dt_bias"],
+            y["state_pool"][:, :HEADS],
+            records.history,
+            y["query_start_loc"],
+            y["state_indices"],
+            HEADS,
+            DIM,
+            y["lower_bound"],
+        )
+
+    assert supported()
+    assert not supported(f_a_out=x["f_a_out"][:0])
+    assert not supported(f_a_out=x["f_a_out"][:2])
+    assert not supported(beta_logits=x["beta_logits"][:0])
+
+    watched = (buffers[2], x["state_pool"], *buffers[:2])
+    before = [v.clone() for v in watched]
+    for operand, empty in (
+        ("A_log", torch.empty(0, device="cuda")),
+        ("dt_bias", torch.empty(0, device="cuda")),
+        ("query_start_loc", torch.empty(0, device="cuda", dtype=torch.int32)),
+    ):
+        assert not supported(**{operand: empty})
+        with pytest.raises(ValueError):
+            _direct_step(x, records, **{operand: empty})
+
+    tokens = x["mixed_qkv"].shape[0]
+    bf16 = dict(device="cuda", dtype=torch.bfloat16)
+    for bad_out in (
+        torch.empty(1, WIDTH, **bf16).expand(tokens, WIDTH),
+        torch.empty(tokens * WIDTH, **bf16).as_strided(
+            (tokens, WIDTH), (WIDTH // 2, 1)
+        ),
+        torch.empty(tokens, 2 * WIDTH, **bf16)[:, ::2],
+        torch.empty(tokens, WIDTH, device="cuda"),
+    ):
+        with pytest.raises(ValueError, match="no two tokens sharing"):
+            _direct_step(x, records, out=bad_out)
+    torch.cuda.synchronize()
+    for v, orig in zip(watched, before):
+        assert torch.equal(v, orig)

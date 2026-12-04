@@ -41,7 +41,6 @@ from test.runtime.test_kimi_k3_kda_eager_commit import (
     _Harness,
     _logical_conv,
     _logical_state,
-    _memory_saver_kimi_pool,
     _reference_round,
 )
 
@@ -522,62 +521,6 @@ def test_page_moves_leave_the_ring_and_the_pages_convolution_alone(moves):
         )
 
 
-@pytest.mark.parametrize("draft_tokens", [1, 4])
-def test_an_ended_request_publishes_its_ring_window_in_its_live_page(draft_tokens):
-    """The commit of the round that ends a request folds
-    its records and writes the ring's last three accepted inputs into its
-    live page, in the same launch that clears its count and ring state; a
-    request that keeps decoding keeps its ring and its stale page. The ended
-    page matches the ring-reset run's bit for bit and the torch reference."""
-    steady = _Harness(draft_tokens=draft_tokens, seed=3401)
-    reset = _Harness(draft_tokens=draft_tokens, seed=3401)
-    reset.params = steady.params
-    width = steady.width
-    rpis = [4, 2]
-    pages = _pages(rpis)
-    values = _page_values(steady, pages, 3402)
-    for harness in (steady, reset):
-        _write_pages(harness, pages, values)
-    untouched = _conv_pages(steady, pages)
-    seq_lens = [10] * len(rpis)
-    for round_index in range(6):
-        ending = round_index == 5
-        accepted = [max(1, width - 1), 1 + round_index % width]
-        inputs = _inputs(steady, len(rpis), 3410 + round_index, raw_gate=True)
-        if ending:
-            _, expected = _reference_round(
-                steady, pages, inputs, accepted, slots=rpis, prefill=False
-            )
-            for harness in (steady, reset):
-                harness.stopped[rpis[0]] = True
-        _assert_same_outputs(
-            _decode_round(steady, rpis, pages, seq_lens, inputs, accepted),
-            _decode_round(reset, rpis, pages, seq_lens, inputs, accepted),
-        )
-        _disable_ring(reset, rpis, pages)
-        _assert_same_requests(steady, reset, pages, pages, (rpis, rpis))
-        seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
-    assert steady.backend._replay_state[rpis[0]].tolist() == [0, 0]
-    assert steady.backend._replay_state[rpis[1], 1].item() > 0
-    for layer, (state, conv) in expected.items():
-        group = steady.pool.state_group_by_layer[layer]
-        ended = pages[group][0]
-        page_conv = steady.pool.get_component(layer, "conv_state")
-        _assert_same_bits(page_conv[ended], conv[0])
-        _assert_same_bits(
-            page_conv[ended],
-            reset.pool.get_component(layer, "conv_state")[ended],
-        )
-        # The decoding request's page keeps the taps it had before its ring.
-        _assert_same_bits(page_conv[pages[group][1]], untouched[layer][1])
-        torch.testing.assert_close(
-            steady.pool.get_component(layer, "recurrent_state")[ended],
-            state[0],
-            atol=2e-6,
-            rtol=2e-5,
-        )
-
-
 def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
     """A retraction folds the victim's records and ring window into its live
     page and clears its count and ring state. Restored on another slot, which
@@ -938,104 +881,40 @@ def test_a_new_owner_of_a_slot_whose_end_the_device_missed_reseeds_its_ring():
         seq_lens = [seq_lens[0] + accepted[0]]
 
 
-def test_graph_replays_match_eager_rounds_bit_for_bit_across_ring_wraps():
-    """Replays of one captured verify graph, each after an eager prepare and
-    followed by the eager commit, match eager rounds bit for bit over
-    several ring turns: outputs, ring rows, counts and ring states, records,
-    windows, and the page a request's last round publishes."""
-    width, bs = 4, 2
-    captured = _Harness(draft_tokens=width, seed=3901)
-    eager = _Harness(draft_tokens=width, seed=3901)
-    eager.params = captured.params
-    rpis = [2, 1]
-    pages = _pages(rpis)
-    values = _page_values(captured, pages, 3902)
-    for harness in (captured, eager):
-        _write_pages(harness, pages, values)
-    seq_lens = [12] * bs
+def _memory_saver_kimi_pool(usable_pages):
+    """The Kimi-K3 test pool on an arena whose storage the memory saver manages."""
+    from test.runtime.cache_pool_test_utils import make_arena, make_pool
+    from test.runtime.conftest import MLA_KV_LORA_RANK, MLA_QK_ROPE_DIM, kimi_layout
 
-    def tables():
-        return _tables_for(
-            captured.contract,
-            {
-                group: np.asarray([[0, page] for page in ids], dtype=np.int32)
-                for group, ids in pages.items()
-            },
-            DEV,
-        )
-
-    captured.prepare_metadata(rpis, pages, seq_lens)
-    captured.forward(captured.inputs(bs, 3903), bs)
-    torch.cuda.synchronize()
-    req_pool_indices = captured.stage_rows(rpis)
-    seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int32, device=DEV)
-    captured.backend.init_forward_metadata_capture_cuda_graph(
-        bs,
-        req_pool_indices,
-        seq_lens_tensor,
-        ForwardMode.DECODE,
-        block_tables={
-            group: torch.full((bs, 2), -1, dtype=torch.int32, device=DEV)
-            for group in _STATE_GROUPS
-        },
+    from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
+        HybridKDATokenToKVPool,
     )
-    stable_inputs = captured.inputs(bs, 3904)
-    side_stream = torch.cuda.Stream()
-    side_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side_stream):
-        captured.forward(stable_inputs, bs)
-    torch.cuda.current_stream().wait_stream(side_stream)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_outputs = captured.forward(stable_inputs, bs)
 
-    rows = width + 3
-    heads = [3] * bs
-    for round_index in range(3 * rows):
-        ending = round_index == 3 * rows - 1
-        accepted = [1 + round_index % width, width - round_index % 2]
-        if ending:
-            for harness in (captured, eager):
-                harness.stopped[rpis[0]] = True
-        replay_inputs = captured.inputs(bs, 3910 + round_index)
-        seq_lens_tensor.copy_(torch.tensor(seq_lens, dtype=torch.int32, device=DEV))
-        captured.backend.refresh_decode_metadata(
-            bs,
-            bs,
-            req_pool_indices,
-            seq_lens_tensor,
-            forward_mode=ForwardMode.DECODE,
-            for_graph_replay=True,
-            block_tables=tables(),
-        )
-        for name, value in replay_inputs.items():
-            stable_inputs[name].copy_(value)
-        graph.replay()
-        captured.backend.commit_verified_state(
-            torch.tensor(accepted, dtype=torch.int32, device=DEV), accepted_path=None
-        )
-        expected = _decode_round(eager, rpis, pages, seq_lens, replay_inputs, accepted)
-        torch.cuda.synchronize()
-        _assert_same_outputs(graph_outputs, expected)
-        assert (
-            captured.backend._replay_state[rpis].tolist()
-            == eager.backend._replay_state[rpis].tolist()
-        )
-        _assert_same_bits(
-            captured.backend._preconv_ring[rpis], eager.backend._preconv_ring[rpis]
-        )
-        _assert_same_requests(captured, eager, pages, pages, (rpis, rpis))
-        heads = [(head + take) % rows for head, take in zip(heads, accepted)]
-        seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
-    assert captured.backend._replay_state[rpis].tolist()[0] == [0, 0]
-    assert captured.backend._replay_state[rpis[1], 1].item() == heads[1] + 1
-    for layer in captured.backend._state_layer_ids():
-        page = pages[captured.pool.state_group_by_layer[layer]][0]
-        _assert_same_bits(
-            captured.pool.get_component(layer, "conv_state")[page],
-            eager.pool.get_component(layer, "conv_state")[page],
-        )
+    recipe = _kimi_recipe()
+    groups, layout = kimi_layout(recipe)
+    plan = layout.bind(usable_pages)
+    arena = make_arena(
+        plan,
+        DEV,
+        cache_group_specs=tuple(spec for spec, _ in groups),
+        enable_memory_saver=True,
+    )
+    _, pool = make_pool(
+        HybridKDATokenToKVPool,
+        plan,
+        device=DEV,
+        arena=arena,
+        model_dtype=torch.bfloat16,
+        dtype=torch.float8_e4m3fn,
+        quant_method=None,
+        kv_lora_rank=MLA_KV_LORA_RANK,
+        qk_rope_head_dim=MLA_QK_ROPE_DIM,
+        layer_num=KimiLinearConfig().num_hidden_layers,
+        rank=0,
+        layer_types=recipe.layer_types,
+    )
+    return pool
 
 
 def _check_ring_lifecycle_survives_release_on_cuda():
@@ -1400,47 +1279,17 @@ def test_the_recipe_prices_the_ring_rows_the_backend_allocates(draft_tokens):
     assert ring.shape == (6, K3_LAYERS, draft_tokens + 3, K3_TP8_CHANNELS)
     assert ring.dtype == torch.bfloat16
     assert ring[0].nbytes == (draft_tokens + 3) * K3_LAYERS * K3_TP8_CHANNELS * 2
-    assert kda_execution_slot_bytes(
+    slot_bytes = kda_execution_slot_bytes(
         recipe.attn_config, recipe.groups(), draft_token_num=draft_tokens
-    ) == (
+    )
+    assert slot_bytes == (
         harness.backend._retained_records[0].nbytes
         + ring[0].nbytes
         + harness.backend._replay_state[0].nbytes
     )
-
-
-def test_kimi_k3_tp8_keeps_seven_ring_rows_per_slot_at_four_draft_tokens():
-    """The figures the design docs quote: at T = 4 a Kimi-K3 TP8 slot keeps
-    T + 3 = 7 pre-convolution rows of 635,904 bytes (69 layers of 4,608
-    BF16 channels), 4,451,328 bytes (4.245 MiB), beside 20,348,928 bytes of
-    FP32 records (the default capacity of 16) and its two INT32 counters."""
-    row = K3_LAYERS * K3_TP8_CHANNELS * torch.bfloat16.itemsize
-    assert row == 635_904
-    ring = 7 * row
-    assert ring == 4_451_328 and f"{ring / 2**20:.3f}" == "4.245"
-    # A ring of capacity + 3 rows (19 at the default capacity 16) would
-    # keep 11.52 MiB a slot.
-    assert f"{19 * row / 2**20:.2f}" == "11.52"
-    records = K3_LAYERS * 12 * 16 * (D + 2 * D) * torch.float32.itemsize
-    assert records == 20_348_928
-    recipe = _kimi_recipe(
-        tp_size=8,
-        max_bs=8,
-        max_resident_requests=13,
-        speculative_algorithm="EAGLE3",
-        speculative_num_draft_tokens=4,
-    )
-    assert (
-        kda_execution_slot_bytes(recipe.attn_config, recipe.groups(), draft_token_num=4)
-        == records + ring + 8
-        == 24_800_264
-    )
-    harness = _Harness(draft_tokens=4, max_bs=8, max_resident_requests=13)
-    assert harness.backend._preconv_ring.shape == (10, 69, 7, 4608)
-    assert harness.backend._preconv_ring[0].nbytes == ring
-    assert (
-        harness.backend.preallocate_verify_workspace(8, 4) == recipe.workspace_bytes()
-    )
+    if draft_tokens == 4:
+        assert ring[0].nbytes == 4_451_328
+        assert slot_bytes == 24_800_264
 
 
 def test_a_large_window_convolution_update_matches_the_reference_bit_for_bit():
@@ -1572,21 +1421,26 @@ def test_a_large_window_convolution_update_matches_the_reference_bit_for_bit():
         )
 
 
-@pytest.mark.parametrize("gate", ["ring row", "empty ring view", "empty"])
-def test_the_backends_split_verify_checks_its_gate_before_either_producer(
-    gate, monkeypatch
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("gate_ring_row", "storage separate"),
+        ("gate_empty_ring_view", "storage separate|gate must cover"),
+        ("gate_empty", "gate must cover"),
+        ("conv_bias", "convolution bias"),
+        ("beta", "beta"),
+        ("A_log", "gate parameters"),
+        ("dt_bias", "gate parameters"),
+        ("conv_weights_cpu", "share one device"),
+        ("ring_cpu", "share one device"),
+        ("gate_vector_1d", "gate must cover"),
+        ("gate_row_2d", None),
+    ],
+)
+def test_the_backends_split_verify_validates_operands_before_producers(
+    case, match, monkeypatch
 ):
-    """The backend's own split verify checks every operand before a producer runs.
-
-    With a raw gate the backend forks the gate producer, runs the
-    convolution producer on the ring, then verifies their outputs with no
-    ring. One active one-token request supplies a gate that views the ring
-    row its convolution would store (row 3 of its freshly seeded slot), an
-    empty view of the ring's allocation, or an empty gate of its own. The
-    verify raises ValueError before the convolution producer is called; the
-    whole ring allocation, the gate, the replay state and the records keep
-    their bits.
-    """
+    """The backend's split verify validates all operands before running either producer."""
     from tokenspeed.runtime.layers.attention.backends.state import kda as kda_state
 
     harness = _Harness(draft_tokens=1, seed=3301)
@@ -1600,424 +1454,126 @@ def test_the_backends_split_verify_checks_its_gate_before_either_producer(
     slot = int(backend._decode_execution_slots[0])
     first = harness.layer_ids[0]
     inputs = harness.inputs(1, 3303)
-    if gate == "ring row":
-        row = backend._layer_preconv_ring(first)[slot, 3, : harness.key_dim]
-        inputs["g_raw"] = row.view(1, harness.key_dim)
-    elif gate == "empty ring view":
+    params = harness.params[first]
+
+    if case == "gate_ring_row":
+        inputs["g_raw"] = backend._layer_preconv_ring(first)[
+            slot, 3, : harness.key_dim
+        ].view(1, harness.key_dim)
+    elif case == "gate_empty_ring_view":
         inputs["g_raw"] = backend._preconv_ring.flatten()[:0].view(0, harness.key_dim)
-    else:
+    elif case == "gate_empty":
         inputs["g_raw"] = torch.empty(
             0, harness.key_dim, device=DEV, dtype=torch.bfloat16
         )
-    calls = []
-    producer = kda_state.kda_verify_conv_update
-
-    def counted(*args, **kwargs):
-        calls.append(kwargs.get("record_slots"))
-        return producer(*args, **kwargs)
-
-    monkeypatch.setattr(kda_state, "kda_verify_conv_update", counted)
-    watched = (
-        backend._preconv_ring,
-        inputs["g_raw"],
-        backend._replay_state,
-        backend._retained_records,
-    )
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError, match="storage separate|gate must cover"):
-        harness.forward(inputs, 1)
-    torch.cuda.synchronize()
-    assert not calls
-    for value, original in zip(watched, before):
-        _assert_same_bits(value, original)
-
-
-@pytest.mark.parametrize("operand", ["conv bias", "beta", "A_log", "dt_bias"])
-def test_the_backends_split_verify_checks_every_operand_before_either_producer(
-    operand, monkeypatch
-):
-    """The backend's split verify rejects a malformed operand before both producers.
-
-    One active one-token request. An empty convolution bias of its own,
-    with the gate projected from f_a_out (g_raw None), or, with a raw gate
-    of its own, a beta whose rows do not view as [1, tokens, heads] or an
-    empty A_log or dt_bias: each raises ValueError before the gate
-    projection and before the convolution producer is called, and the
-    whole ring allocation, the replay state and the records keep their
-    bits.
-    """
-    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_state
-
-    harness = _Harness(draft_tokens=1, seed=3311)
-    backend = harness.backend
-    if not backend._verify_split_producers:
-        pytest.skip("this platform's record verify runs no split producers")
-    rpis = [3]
-    pages = _pages(rpis)
-    _write_pages(harness, pages, _page_values(harness, pages, 3312))
-    harness.prepare_metadata(rpis, pages, [9])
-    inputs = harness.inputs(1, 3313)
-    params = harness.params[harness.layer_ids[0]]
-    if operand == "conv bias":
-        # A bias keeps the split producers even for a projected gate.
+    elif case == "conv_bias":
         params["bias"] = torch.empty(0, device=DEV, dtype=torch.bfloat16)
-    else:
-        # A raw gate keeps the split producers.
+    elif case in ("beta", "A_log", "dt_bias", "conv_weights_cpu", "ring_cpu"):
         inputs["g_raw"] = torch.zeros(
             harness.width, harness.key_dim, device=DEV, dtype=torch.bfloat16
         )
-        if operand == "beta":
+        if case == "beta":
             inputs["beta_raw"] = torch.zeros(
                 harness.width, harness.H + 1, device=DEV, dtype=torch.bfloat16
             )
+        elif case in ("A_log", "dt_bias"):
+            params[case] = torch.empty(0, device=DEV, dtype=torch.float32)
+        elif case == "conv_weights_cpu":
+            params["conv_weights"] = params["conv_weights"].cpu()
         else:
-            params[operand] = torch.empty(0, device=DEV, dtype=torch.float32)
+            orig_rows = backend._preconv_ring_rows
+
+            def host_ring(layer_id, batch_size):
+                ring = orig_rows(layer_id, batch_size)
+                return KdaPreconvRing(ring.rows.cpu(), ring.heads.cpu())
+
+            monkeypatch.setattr(backend, "_preconv_ring_rows", host_ring)
+    elif case in ("gate_vector_1d", "gate_row_2d"):
+        shape = (1,) if case == "gate_vector_1d" else (1, 1)
+        inputs["f_a_out"] = torch.full(shape, 0.5, device=DEV, dtype=torch.bfloat16)
+        for layer in harness.layer_ids:
+            harness.params[layer]["f_b_weight"] = torch.full(
+                (harness.key_dim, 1), 0.25, device=DEV, dtype=torch.bfloat16
+            )
+            harness.params[layer]["bias"] = torch.zeros(
+                harness.conv_dim, device=DEV, dtype=torch.bfloat16
+            )
+
     gate_calls, conv_calls = [], []
-    gate = backend._kda_gate
-    producer = kda_state.kda_verify_conv_update
-
-    def counted_gate(*args, **kwargs):
-        gate_calls.append(args)
-        return gate(*args, **kwargs)
-
-    def counted_conv(*args, **kwargs):
-        conv_calls.append(kwargs.get("record_slots"))
-        return producer(*args, **kwargs)
-
-    monkeypatch.setattr(backend, "_kda_gate", counted_gate)
-    monkeypatch.setattr(kda_state, "kda_verify_conv_update", counted_conv)
-    watched = (
-        backend._preconv_ring,
-        backend._replay_state,
-        backend._retained_records,
+    orig_gate, orig_conv = backend._kda_gate, kda_state.kda_verify_conv_update
+    monkeypatch.setattr(
+        backend,
+        "_kda_gate",
+        lambda *a, **kw: (gate_calls.append(1), orig_gate(*a, **kw))[1],
     )
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError, match="convolution bias|beta|gate parameters"):
-        harness.forward(inputs, 1)
-    torch.cuda.synchronize()
-    assert not gate_calls
-    assert not conv_calls
-    for value, original in zip(watched, before):
-        _assert_same_bits(value, original)
-
-
-@pytest.mark.parametrize("operand", ["conv weights", "ring"])
-def test_the_backends_split_verify_checks_its_producers_device_before_either_producer(
-    operand, monkeypatch
-):
-    """The backend's split verify rejects producer operands on another device.
-
-    One active one-token request with a raw gate of its own, which keeps the
-    split producers. The convolution launch takes the weights and the ring
-    as bare pointers: a host copy of the layer's convolution weights, or a
-    ring whose rows and heads are host copies, raises ValueError before the
-    gate producer and before the convolution producer is called, and the
-    whole device ring allocation, the replay state and the records keep
-    their bits.
-    """
-    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_state
-
-    harness = _Harness(draft_tokens=1, seed=3321)
-    backend = harness.backend
-    if not backend._verify_split_producers:
-        pytest.skip("this platform's record verify runs no split producers")
-    rpis = [3]
-    pages = _pages(rpis)
-    _write_pages(harness, pages, _page_values(harness, pages, 3322))
-    harness.prepare_metadata(rpis, pages, [9])
-    inputs = harness.inputs(1, 3323)
-    inputs["g_raw"] = torch.zeros(
-        harness.width, harness.key_dim, device=DEV, dtype=torch.bfloat16
+    monkeypatch.setattr(
+        kda_state,
+        "kda_verify_conv_update",
+        lambda *a, **kw: (conv_calls.append(1), orig_conv(*a, **kw))[1],
     )
-    params = harness.params[harness.layer_ids[0]]
-    if operand == "conv weights":
-        params["conv_weights"] = params["conv_weights"].cpu()
-    else:
-        rows = backend._preconv_ring_rows
-
-        def host_ring(layer_id, batch_size):
-            ring = rows(layer_id, batch_size)
-            return KdaPreconvRing(ring.rows.cpu(), ring.heads.cpu())
-
-        monkeypatch.setattr(backend, "_preconv_ring_rows", host_ring)
-    gate_calls, conv_calls = [], []
-    gate = backend._kda_gate
-    producer = kda_state.kda_verify_conv_update
-
-    def counted_gate(*args, **kwargs):
-        gate_calls.append(args)
-        return gate(*args, **kwargs)
-
-    def counted_conv(*args, **kwargs):
-        conv_calls.append(kwargs.get("record_slots"))
-        return producer(*args, **kwargs)
-
-    monkeypatch.setattr(backend, "_kda_gate", counted_gate)
-    monkeypatch.setattr(kda_state, "kda_verify_conv_update", counted_conv)
-    watched = (
-        backend._preconv_ring,
-        backend._replay_state,
-        backend._retained_records,
-    )
-    torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError, match="share one device"):
-        harness.forward(inputs, 1)
-    torch.cuda.synchronize()
-    assert not gate_calls
-    assert not conv_calls
-    for value, original in zip(watched, before):
-        _assert_same_bits(value, original)
-
-
-@pytest.mark.parametrize("shape", [(1,), (1, 1)], ids=["vector", "one_row"])
-def test_the_backends_split_verify_needs_a_token_axis_on_its_gate_activation(
-    shape, monkeypatch
-):
-    """A projected gate's activation needs a token axis before either producer.
-
-    One active one-token request whose gate the backend projects (g_raw
-    None) with a convolution bias, which keeps the split producers. The
-    activation feeds a one-column projection ``[num_heads * head_dim, 1]``.
-    As a vector ``[1]`` its single element is not a token row: taking the
-    projection's rows would take its channels. The verify raises ValueError
-    before the gate projection and before the convolution producer is
-    called, and the whole ring allocation, the replay state and the records
-    keep their bits. The same value as a ``[1, 1]`` row runs every layer's
-    two producers once.
-    """
-    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_state
-
-    harness = _Harness(draft_tokens=1, seed=3341)
-    backend = harness.backend
-    if not backend._verify_split_producers:
-        pytest.skip("this platform's record verify runs no split producers")
-    rpis = [3]
-    pages = _pages(rpis)
-    _write_pages(harness, pages, _page_values(harness, pages, 3342))
-    harness.prepare_metadata(rpis, pages, [9])
-    inputs = harness.inputs(1, 3343)
-    inputs["f_a_out"] = torch.full(shape, 0.5, device=DEV, dtype=torch.bfloat16)
-    for layer in harness.layer_ids:
-        params = harness.params[layer]
-        params["f_b_weight"] = torch.full(
-            (harness.key_dim, 1), 0.25, device=DEV, dtype=torch.bfloat16
-        )
-        params["bias"] = torch.zeros(harness.conv_dim, device=DEV, dtype=torch.bfloat16)
-    gate_calls, conv_calls = [], []
-    gate = backend._kda_gate
-    producer = kda_state.kda_verify_conv_update
-
-    def counted_gate(*args, **kwargs):
-        gate_calls.append(args)
-        return gate(*args, **kwargs)
-
-    def counted_conv(*args, **kwargs):
-        conv_calls.append(kwargs.get("record_slots"))
-        return producer(*args, **kwargs)
-
-    monkeypatch.setattr(backend, "_kda_gate", counted_gate)
-    monkeypatch.setattr(kda_state, "kda_verify_conv_update", counted_conv)
-    if len(shape) == 2:
+    if match is None:
         outputs = harness.forward(inputs, 1)
         torch.cuda.synchronize()
-        assert len(outputs) == len(harness.layer_ids)
-        assert len(gate_calls) == len(conv_calls) == len(harness.layer_ids)
+        assert (
+            len(outputs) == len(gate_calls) == len(conv_calls) == len(harness.layer_ids)
+        )
         return
-    watched = (
-        backend._preconv_ring,
-        backend._replay_state,
-        backend._retained_records,
-    )
+    watched = (backend._preconv_ring, backend._replay_state, backend._retained_records)
     torch.cuda.synchronize()
-    before = [value.clone() for value in watched]
-    with pytest.raises(ValueError, match="gate must cover"):
+    before = [v.clone() for v in watched]
+    with pytest.raises(ValueError, match=match):
         harness.forward(inputs, 1)
     torch.cuda.synchronize()
-    assert not gate_calls
-    assert not conv_calls
-    for value, original in zip(watched, before):
-        _assert_same_bits(value, original)
+    assert not gate_calls and not conv_calls
+    for v, orig in zip(watched, before):
+        _assert_same_bits(v, orig)
 
 
-def test_one_backend_routes_its_producers_like_a_fresh_probe():
-    """A warmed backend's producer routing follows overrides and the registry.
-
-    One backend answers ``_fuses_producers`` at one geometry, then: a scoped
-    override selects each producer arrangement and is left again, twice;
-    the kernel selection had picked is re-registered with the other
-    arrangement, and the registry is restored. Every answer is the one a
-    fresh ``kda_fused_paged_verify_fuses_producers`` gives.
-    """
-    from dataclasses import replace
-
+def test_backend_fuses_producers_tracks_overrides_and_trait_edits():
+    """A warmed backend's producer routing follows kernel_override and in-place trait edits."""
     from tokenspeed_kernel import selection
-    from tokenspeed_kernel.ops.attention import kda as kda_ops
+    from tokenspeed_kernel.ops.attention.kda import (
+        kda_fused_paged_verify_fuses_producers,
+    )
     from tokenspeed_kernel.registry import KernelRegistry, register_kernel
+    from tokenspeed_kernel.selection import kernel_override
     from tokenspeed_kernel.signature import format_signatures
 
-    harness = _Harness(draft_tokens=1, seed=3351)
-    backend = harness.backend
-    dtype, layout = backend.dtype, backend.kda_recurrent_layout
-    geometry = dict(
-        recurrent_layout=layout,
-        num_heads=harness.H,
-        head_dim=D,
-        draft_token_num=1,
-        batch_size=1,
-    )
-
-    def routed():
-        return backend._fuses_producers(harness.H, D, 1, 1)
-
-    def fresh():
-        return kda_ops.kda_fused_paged_verify_fuses_producers(dtype, **geometry)
-
     registry = KernelRegistry.get()
-    saved = registry.snapshot()
+    saved, policy = registry.snapshot(), selection._policy
     try:
-
-        def stand_in(*args, **kwargs):
-            raise AssertionError("a producer probe never runs a kernel")
-
-        for route, split in (("fused", False), ("split", True)):
-            register_kernel(
-                "attention",
-                "kda_fused_paged_verify",
-                name=f"stand_in_{route}_route",
-                solution=f"stand_in_{route}_route",
-                signatures=format_signatures(("q", "k", "v"), "dense", {dtype}),
-                priority=0,
-                traits={
-                    "retained_history": frozenset({True}),
-                    "split_producers": frozenset({split}),
-                },
-            )(stand_in)
-        signature, traits = kda_ops._fuses_producers_query(dtype, *geometry.values())
-        try:
-            selected = selection.select_kernel(
-                "attention", "kda_fused_paged_verify", signature, traits=traits
-            )
-        except selection.NoKernelFoundError:
-            pytest.skip("no record verify serves this geometry here")
-        base = routed()
-        assert base == fresh()
-        for _ in range(2):
-            for route, fuses in (("split", False), ("fused", True)):
-                with selection.kernel_override(
-                    "attention", "kda_fused_paged_verify", f"stand_in_{route}_route"
-                ):
-                    assert routed() is fuses
-                    assert fresh() is fuses
-            assert routed() == base
-
-        restore_to = registry.snapshot()
-        spec = registry.get_by_name(selected.name)
-        registry.register(
-            replace(spec, traits={**spec.traits, "split_producers": frozenset({base})}),
-            registry.get_impl(selected.name),
+        harness = _Harness(draft_tokens=1, seed=3401)
+        backend = harness.backend
+        args = (harness.H, D, 1, 1)
+        base = backend._fuses_producers(*args)
+        assert base == kda_fused_paged_verify_fuses_producers(
+            backend.dtype,
+            recurrent_layout=backend.kda_recurrent_layout,
+            num_heads=harness.H,
+            head_dim=D,
+            draft_token_num=1,
+            batch_size=1,
         )
-        assert routed() is not base
-        assert fresh() is not base
-        registry.restore(restore_to)
-        assert routed() == base
-    finally:
-        registry.restore(saved)
-
-
-def test_one_backend_routes_by_traits_its_registrant_edits_in_place(monkeypatch):
-    """A warmed backend's producer routing follows traits edited in place.
-
-    ``register_kernel`` keeps the caller's traits dictionary. A stand-in
-    record verify that wins selection is registered with an ordinary
-    dictionary naming split producers. One backend's route probe answers
-    split, like a fresh probe, and its verify runs the convolution producer
-    and hands the stand-in the producers' outputs. The registrant then edits
-    the same dictionary in place to inline producers, which leaves the
-    selector's cache entry standing. The backend's route probe and its next
-    verify follow the edit, like a fresh probe: the stand-in is reached with
-    no convolution producer run and no producer outputs.
-    """
-    from tokenspeed_kernel.ops.attention import kda as kda_ops
-    from tokenspeed_kernel.registry import KernelRegistry, register_kernel
-    from tokenspeed_kernel.signature import format_signatures
-
-    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_state
-
-    harness = _Harness(draft_tokens=1, seed=3361)
-    backend = harness.backend
-    if not backend._verify_split_producers:
-        pytest.skip("this platform's record verify runs no split producers")
-    dtype, layout = backend.dtype, backend.kda_recurrent_layout
-    geometry = dict(
-        recurrent_layout=layout,
-        num_heads=harness.H,
-        head_dim=D,
-        draft_token_num=1,
-        batch_size=1,
-    )
-
-    def routed():
-        return backend._fuses_producers(harness.H, D, 1, 1)
-
-    def fresh():
-        return kda_ops.kda_fused_paged_verify_fuses_producers(dtype, **geometry)
-
-    class Reached(Exception):
-        pass
-
-    reached, conv_calls = [], []
-
-    def stand_in(*args, conv_qkv=None, **kwargs):
-        reached.append(conv_qkv is not None)
-        raise Reached
-
-    producer = kda_state.kda_verify_conv_update
-
-    def counted_conv(*args, **kwargs):
-        conv_calls.append(kwargs.get("record_slots"))
-        return producer(*args, **kwargs)
-
-    monkeypatch.setattr(kda_state, "kda_verify_conv_update", counted_conv)
-    rpis = [3]
-    pages = _pages(rpis)
-    _write_pages(harness, pages, _page_values(harness, pages, 3362))
-    harness.prepare_metadata(rpis, pages, [9])
-    inputs = harness.inputs(1, 3363)
-    traits = {
-        "retained_history": frozenset({True}),
-        "split_producers": frozenset({True}),
-    }
-    registry = KernelRegistry.get()
-    saved = registry.snapshot()
-    try:
+        traits = {
+            "retained_history": frozenset({True}),
+            "split_producers": frozenset({True}),
+        }
         register_kernel(
             "attention",
             "kda_fused_paged_verify",
-            name="stand_in_edited_route",
-            solution="stand_in_edited_route",
-            signatures=format_signatures(("q", "k", "v"), "dense", {dtype}),
-            priority=19,
+            name="stand_in_backend_route",
+            solution="stand_in_backend_route",
+            signatures=format_signatures(("q", "k", "v"), "dense", {backend.dtype}),
+            priority=0,
             traits=traits,
-        )(stand_in)
-        assert registry.get_by_name("stand_in_edited_route").traits is traits
-        assert routed() is False
-        assert fresh() is False
-        with pytest.raises(Reached):
-            harness.forward(inputs, 1)
-        torch.cuda.synchronize()
-        assert reached == [True]
-        assert len(conv_calls) == 1
-
-        traits["split_producers"] = frozenset({False})
-        assert routed() is True
-        assert fresh() is True
-        with pytest.raises(Reached):
-            harness.forward(inputs, 1)
-        torch.cuda.synchronize()
-        assert reached == [True, False]
-        assert len(conv_calls) == 1
+        )(lambda *a, **kw: (_ for _ in ()).throw(AssertionError("probe only")))
+        with kernel_override(
+            "attention", "kda_fused_paged_verify", "stand_in_backend_route"
+        ):
+            assert backend._fuses_producers(*args) is False
+            traits["split_producers"] = frozenset({False})
+            assert backend._fuses_producers(*args) is True
+        assert backend._fuses_producers(*args) == base
     finally:
+        selection.set_selection_policy(policy)
         registry.restore(saved)

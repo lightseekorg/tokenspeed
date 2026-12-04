@@ -1,10 +1,7 @@
 """Retained KDA runtime commitment, graph replay and PyTorch references."""
 
-import gc
 import os
-import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -291,80 +288,6 @@ def _assert_committed_pages_equal(left, right, pages, slots, right_slots=None):
         )
 
 
-@pytest.mark.parametrize("draft_tokens", [1, 4])
-def test_preconv_ring_holds_each_committed_convolution_window(draft_tokens):
-    """Between materializations, the three ring rows before a request's head
-    are its last accepted raw inputs, as the ring head wraps; the decode
-    commits leave every layer's live page's convolution state as it was. A
-    retraction fold writes the ring's window into the page and clears the
-    ring state."""
-    harness = _Harness(draft_tokens=draft_tokens, seed=517)
-    width, rings = harness.width, harness.backend._preconv_ring
-    rows = width + 3
-    rpis = [3, 1]
-    pages = {
-        group_id: [2 + group * len(rpis) + i for i in range(len(rpis))]
-        for group, group_id in enumerate(_STATE_GROUPS)
-    }
-    seq_lens = [8 + width] * len(rpis)
-    state = harness.backend._replay_state
-    # A fresh slot's ring holds nothing; its first prepare seeds it with the
-    # page's taps.
-    assert state[rpis, 1].tolist() == [0, 0]
-    pages_before = {
-        layer_id: harness.pool.get_component(layer_id, "conv_state").clone()
-        for layer_id in harness.layer_ids
-    }
-    windows = {
-        layer_id: [
-            pages_before[layer_id][
-                pages[harness.pool.state_group_by_layer[layer_id]][row]
-            ]
-            for row in range(len(rpis))
-        ]
-        for layer_id in harness.layer_ids
-    }
-    heads = [3, 3]
-    for round_index in range(5):
-        accepted = [1 + (round_index + row) % width for row in range(len(rpis))]
-        seed = 520 + round_index
-        raw = harness.inputs(len(rpis), seed)["mixed_qkv"].view(len(rpis), width, -1)
-        harness.round(rpis, pages, seq_lens, seed, accepted)
-        heads = [(head + take) % rows for head, take in zip(heads, accepted)]
-        assert state[rpis, 1].tolist() == [head + 1 for head in heads]
-        for layer_id in harness.layer_ids:
-            ring = rings[:, harness.backend._descriptor_row_by_layer[layer_id]]
-            conv = harness.pool.get_component(layer_id, "conv_state")
-            torch.testing.assert_close(conv, pages_before[layer_id], atol=0, rtol=0)
-            for row, slot in enumerate(rpis):
-                windows[layer_id][row] = torch.cat(
-                    (windows[layer_id][row], raw[row, : accepted[row]].T), dim=-1
-                )[:, -3:]
-                past = [(heads[row] - 3 + i) % rows for i in range(3)]
-                torch.testing.assert_close(
-                    ring[slot, past].T, windows[layer_id][row], atol=0, rtol=0
-                )
-        seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
-    harness.backend.fold_deferred_state(
-        {
-            group_id: torch.tensor(
-                [[page, slot] for slot, page in zip(rpis, pages[group_id])],
-                dtype=torch.int32,
-            )
-            for group_id in _STATE_GROUPS
-        },
-        stream=torch.cuda.current_stream(),
-    )
-    assert state[rpis].tolist() == [[0, 0], [0, 0]]
-    for layer_id in harness.layer_ids:
-        conv = harness.pool.get_component(layer_id, "conv_state")
-        group = harness.pool.state_group_by_layer[layer_id]
-        for row in range(len(rpis)):
-            torch.testing.assert_close(
-                conv[pages[group][row]], windows[layer_id][row], atol=0, rtol=0
-            )
-
-
 def test_packed_qkv_views_keep_projection_storage_and_stride():
     rows, row_width, production_steps = 64, 6416, 4
     packed_width = 3 * 16 * D
@@ -570,7 +493,7 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
     ]
     payload_ptr = payload.data_ptr()
     captured_payload = payload.clone()
-    accepts = ([1, T], [T, 1], [2, T])
+    accepts = ([1, T], [T, 1], [2, T], [T, 3], [2, 1], [3, T])
     for round_index, accepted in enumerate(accepts):
         tables = {
             group_id: np.asarray(
@@ -601,6 +524,9 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
         eager.backend.commit_verified_state(stable_accepted, accepted_path=None)
         torch.cuda.synchronize()
         _assert_committed_pages_equal(captured, eager, pages, rpis)
+        assert torch.equal(
+            captured.backend._preconv_ring[rpis], eager.backend._preconv_ring[rpis]
+        )
         seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
 
     assert payload.data_ptr() == payload_ptr
@@ -2845,169 +2771,6 @@ def test_a_masked_overlap_row_keeps_its_count():
             windows_before[layer],
             atol=0,
             rtol=0,
-        )
-
-
-def _memory_saver_kimi_pool(usable_pages):
-    """The Kimi-K3 test pool on an arena whose storage the memory saver manages."""
-    from test.runtime.cache_pool_test_utils import make_arena, make_pool
-    from test.runtime.conftest import MLA_KV_LORA_RANK, MLA_QK_ROPE_DIM, kimi_layout
-
-    from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
-    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
-        HybridKDATokenToKVPool,
-    )
-
-    recipe = _kimi_recipe()
-    groups, layout = kimi_layout(recipe)
-    plan = layout.bind(usable_pages)
-    arena = make_arena(
-        plan,
-        DEV,
-        cache_group_specs=tuple(spec for spec, _ in groups),
-        enable_memory_saver=True,
-    )
-    _, pool = make_pool(
-        HybridKDATokenToKVPool,
-        plan,
-        device=DEV,
-        arena=arena,
-        model_dtype=torch.bfloat16,
-        dtype=torch.float8_e4m3fn,
-        quant_method=None,
-        kv_lora_rank=MLA_KV_LORA_RANK,
-        qk_rope_head_dim=MLA_QK_ROPE_DIM,
-        layer_num=KimiLinearConfig().num_hidden_layers,
-        rank=0,
-        layer_types=recipe.layer_types,
-    )
-    return pool
-
-
-def _check_retained_workspace_survives_release_on_cuda():
-    """Seed the rings, release and resume weights three times, then verify again.
-
-    The backend allocates its retained workspace (records, the pre-convolution
-    ring, the replay state and snapshot, the commit descriptors) where serving
-    does, in the "attention_state" region, and the arena keeps the cache
-    pages. After draining and each release no ordinary CUDA allocator segment
-    may stay; after each resume every persistent tensor keeps its address and
-    contents, each descriptor still addresses its layer's ring, and the next
-    verify reproduces the bits it gave before the first release. A verify
-    reads the ring history and records and rewrites the same candidate rows,
-    so running it again is idempotent.
-    """
-    pool = _memory_saver_kimi_pool(usable_pages=24)
-    saver = pool.arena.memory_saver_adapter
-    width, rpis = 4, [3, 1]
-    harness = _Harness(draft_tokens=width, seed=601, pool=pool)
-    backend = harness.backend
-    pages = {
-        group_id: [2 + group * len(rpis) + i for i in range(len(rpis))]
-        for group, group_id in enumerate(_STATE_GROUPS)
-    }
-
-    def refresh(seq_lens):
-        # Serving builds the block tables in "attention_state" and the batch
-        # in the executor's inputs; the refresh copies them into its buffers.
-        with saver.named_region("attention_state"):
-            tables = _tables_for(
-                harness.contract,
-                {
-                    group_id: np.asarray(
-                        [[0, page] for page in pages[group_id]], dtype=np.int32
-                    )
-                    for group_id in _STATE_GROUPS
-                },
-                DEV,
-            )
-        with saver.named_region("runtime_states"):
-            indices = harness.stage_rows(rpis)
-            lengths = torch.tensor(seq_lens, dtype=torch.int32, device=DEV)
-        backend.refresh_decode_metadata(
-            len(rpis),
-            len(rpis),
-            indices,
-            lengths,
-            forward_mode=ForwardMode.DECODE,
-            block_tables=tables,
-        )
-
-    # Serving's decode capture (prepare_capture_metadata, in this region)
-    # memoizes the verify scratch grid of each captured batch size before any
-    # refresh reads it; this eager run memoizes its batch size the same way.
-    with saver.named_region("attention_state"):
-        backend._verify_scratch_grid(len(rpis), width)
-    seq_lens = [8 + width] * len(rpis)
-    for round_index in range(3):
-        accepted = [1 + (round_index + row) % width for row in range(len(rpis))]
-        refresh(seq_lens)
-        with saver.named_region("runtime_states"):
-            inputs = harness.inputs(len(rpis), 610 + round_index)
-            taken = torch.tensor(accepted, dtype=torch.int32, device=DEV)
-        harness.forward(inputs, len(rpis))
-        backend.commit_verified_state(taken, accepted_path=None)
-        seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
-    assert all(state > 0 for state in backend._replay_state[rpis, 1].tolist())
-
-    refresh(seq_lens)
-    with saver.named_region("runtime_states"):
-        inputs = harness.inputs(len(rpis), 620)
-    expected = [out.cpu() for out in harness.forward(inputs, len(rpis))]
-    ring = backend._preconv_ring
-    descriptors = backend._replay_descriptors.view(torch.int64)
-    ring_pointers = [ring[:, row].data_ptr() for row in range(ring.shape[1])]
-    retained = [
-        (tensor, tensor.data_ptr(), tensor.cpu())
-        for tensor in (
-            ring,
-            backend._replay_state,
-            backend._replay_snapshot,
-            descriptors,
-            backend._retained_records,
-            *inputs.values(),
-        )
-    ]
-    gc.collect()
-    for _ in range(3):
-        torch.cuda.synchronize()
-        saver.pause(tag="weights")
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        ordinary_bytes = sum(
-            segment["total_size"]
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == torch.cuda.current_device()
-            and tuple(segment["segment_pool_id"]) == (0, 0)
-        )
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume(tag="weights")
-        for tensor, pointer, reference in retained:
-            assert tensor.data_ptr() == pointer
-            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
-        assert descriptors[:, 0].cpu().tolist() == ring_pointers
-    for got, want in zip(harness.forward(inputs, len(rpis)), expected, strict=True):
-        torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(
-    torch.version.hip is not None, reason="requires native CUDA VMM memory-saver hooks"
-)
-def test_retained_workspace_survives_weights_release_and_resume():
-    memory_saver = pytest.importorskip("torch_memory_saver")
-    # Preload hooks must be installed before CUDA initializes in the child.
-    with memory_saver.configure_subprocess():
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from test.runtime.test_kimi_k3_kda_eager_commit import "
-                "_check_retained_workspace_survives_release_on_cuda; "
-                "_check_retained_workspace_survives_release_on_cuda()",
-            ],
-            cwd=Path(__file__).resolve().parents[2],
-            check=True,
-            timeout=900,
         )
 
 

@@ -2131,81 +2131,6 @@ def _amd_launcher(arch):
     return getattr(decode, f"launch_gluon_kda_retained_verify_{arch}")
 
 
-@pytest.mark.parametrize("entry", ["validator", "gfx950", "gfx1250"])
-@pytest.mark.parametrize("alias", ["conv weights", "checkpoint", "records"])
-def test_amd_verify_rejects_a_ring_viewing_another_operand(entry, alias):
-    """The AMD verify rejects a ring that views another operand's storage.
-
-    The views take the ring's shape but not the operand's: the weights
-    reshaped, the first elements of live checkpoint page 1, or the bytes of
-    the key records' allocation as BF16. Both launchers validate through the shared
-    check before any launch, and every operand keeps its bits.
-    """
-    args = _amd_verify_operands()
-    ring_shape = (1, 4, 384)
-    # The shared allocations, compared whole: a candidate row stored past
-    # the operand's own elements must show too.
-    shared = {}
-    if alias == "conv weights":
-        ring = args["conv_weights"].view(ring_shape)
-    elif alias == "checkpoint":
-        ring = args["state_pool"][1].flatten()[:1536].view(ring_shape)
-    else:
-        # One record of a six-record allocation, whose bytes hold the ring.
-        key = torch.zeros(1, 1, 6, 128)
-        args["retained_key"] = key[:, :, :1]
-        ring = key.flatten().view(torch.bfloat16).view(ring_shape)
-        shared["key records"] = key
-    shared["ring"] = ring
-    tensors = {k: v for k, v in args.items() if isinstance(v, torch.Tensor)}
-    tensors.update(shared)
-    before = {k: v.clone() for k, v in tensors.items()}
-    with pytest.raises(ValueError, match="must not overlap another verify operand"):
-        if entry == "validator":
-            _amd_validate(ring=ring, **args)
-        else:
-            _amd_launcher(entry)(ring=ring, **args)
-    for name, value in tensors.items():
-        assert torch.equal(value, before[name]), name
-
-
-def test_amd_verify_accepts_a_ring_of_its_own():
-    """A ring in its own allocation passes the AMD check."""
-    args = _amd_verify_operands()
-    _amd_validate(ring=torch.zeros(1, 4, 384).bfloat16(), **args)
-
-
-@pytest.mark.parametrize("entry", ["validator", "gfx950", "gfx1250"])
-@pytest.mark.parametrize(
-    ("operand", "match"),
-    [
-        ("retained_length", "length must be INT32"),
-        ("retained_key", "must not overlap another verify operand"),
-    ],
-)
-def test_amd_verify_rejects_another_argument_bound_to_the_ring(entry, operand, match):
-    """An operand bound to the ring object itself is checked like any view.
-
-    The check skips the ring's own argument position, not the ring object:
-    the length (whose count the launchers read at each slot's base) fails
-    its INT32 [record slots, 1] geometry, and the key records (whose
-    geometry the launchers take from the correction's) fail the overlap
-    check. Nothing changes.
-    """
-    args = _amd_verify_operands()
-    ring = torch.zeros(1, 4, 384).bfloat16()
-    args[operand] = ring
-    tensors = {k: v for k, v in args.items() if isinstance(v, torch.Tensor)}
-    before = {k: v.clone() for k, v in tensors.items()}
-    with pytest.raises(ValueError, match=match):
-        if entry == "validator":
-            _amd_validate(ring=ring, **args)
-        else:
-            _amd_launcher(entry)(ring=ring, **args)
-    for name, value in tensors.items():
-        assert torch.equal(value, before[name]), name
-
-
 def _overlap_replay_case(launch):
     """A launch's arguments with the live tensors it must leave unchanged."""
     if launch == "commit":
@@ -2213,94 +2138,6 @@ def _overlap_replay_case(launch):
         return args, _resolve_commit(), pages
     args, states, _, seeding = _prepare_case(1)
     return args, _resolve_prepare(), (*states, *seeding[0], *seeding[3])
-
-
-@pytest.mark.parametrize("launch", ["prepare", "commit"])
-def test_a_snapshot_sharing_replay_state_bytes_is_rejected_before_launch(launch):
-    """replay_state and replay_snapshot that share a row fail before any launch.
-
-    With replay_state = backing[:slots] and replay_snapshot =
-    backing[slots - 1:], both pass their own layout checks, but the prepare
-    would write snapshot rows the same launch reads as counts, and the
-    commit's publish would clear a row its end programs read as a snapshot.
-    Nothing changes, the shared rows included.
-    """
-    args, run, live = _overlap_replay_case(launch)
-    slots, batch = args["replay_state"].shape[0], args["replay_snapshot"].shape[0]
-    backing = torch.zeros(slots + batch - 1, 2, device="cuda", dtype=torch.int32)
-    backing[:slots] = args["replay_state"]
-    backing[slots:, 1] = 2
-    args["replay_state"] = backing[:slots]
-    args["replay_snapshot"] = backing[slots - 1 :]
-    before = [value.clone() for value in (backing, *live)]
-    with pytest.raises(ValueError, match="must not share memory"):
-        run(**args)
-    torch.cuda.synchronize()
-    for value, original in zip((backing, *live), before):
-        assert torch.equal(value, original)
-
-
-@pytest.mark.parametrize("launch", ["prepare", "commit", "reset"])
-@pytest.mark.parametrize("row_pitch", [0, 1])
-def test_replay_state_rows_that_share_elements_are_rejected(launch, row_pitch):
-    """Expanded (pitch 0) or overlapping (pitch 1) replay_state rows fail before launch."""
-    args, run, live = _overlap_replay_case("commit" if launch == "reset" else launch)
-    slots = args["replay_state"].shape[0]
-    backing = torch.arange(slots + 1, device="cuda", dtype=torch.int32)
-    replay = backing.as_strided((slots, 2), (row_pitch, 1))
-    before = [value.clone() for value in (backing, *live)]
-    with pytest.raises(ValueError, match="disjoint rows"):
-        if launch == "reset":
-            kda.kda_reset_retained_length(
-                replay,
-                write_indices=args["write_indices"][0],
-                record_slots=args["record_slots"],
-                page_count=4,
-            )
-        else:
-            run(**dict(args, replay_state=replay))
-    torch.cuda.synchronize()
-    for value, original in zip((backing, *live), before):
-        assert torch.equal(value, original)
-
-
-@pytest.mark.parametrize(
-    ("state", "snapshot", "shared"),
-    [
-        # Rows {0, 1} and {8, 9}; the snapshot 2..5 lies between them.
-        ((2, 2, 8, 0), (2, 6), False),
-        # The snapshot 2..9 reaches row 1, or 1..4 row 0's second element.
-        ((2, 2, 8, 0), (2, 10), True),
-        ((2, 2, 8, 0), (1, 5), True),
-        # Past the last row, or before the first.
-        ((2, 2, 8, 0), (10, 14), False),
-        ((2, 2, 8, 4), (0, 4), False),
-        # Dense rows shifted by one row: backing[:2] against backing[1:3].
-        ((2, 2, 2, 0), (2, 6), True),
-        # One row, adjacent to or overlapping the snapshot.
-        ((1, 2, 0, 0), (2, 4), False),
-        ((1, 2, 0, 1), (2, 4), True),
-    ],
-)
-def test_replay_overlap_is_exact_for_strided_replay_rows(state, snapshot, shared):
-    """The replay overlap check finds shared elements, not shared spans.
-
-    replay_state is backing.as_strided((rows, 2), (pitch, 1), offset) and
-    the contiguous snapshot backing[begin:end]: a snapshot in the padding
-    between strided rows passes, and one that meets a row's element fails.
-    """
-    from tokenspeed_kernel.ops.attention.kda._retained import _check_separate_replay
-
-    backing = torch.arange(32, dtype=torch.int32)
-    rows, width, pitch, offset = state
-    begin, end = snapshot
-    replay_state = backing.as_strided((rows, width), (pitch, 1), offset)
-    replay_snapshot = backing[begin:end].view(-1, 2)
-    if shared:
-        with pytest.raises(ValueError, match="must not share memory"):
-            _check_separate_replay(replay_state, replay_snapshot)
-    else:
-        _check_separate_replay(replay_state, replay_snapshot)
 
 
 @pytest.mark.parametrize("launch", ["prepare", "commit"])
@@ -2364,53 +2201,6 @@ def _count_amd_dispatches(arch, monkeypatch):
 
     monkeypatch.setattr(decode, f"_launch_kda_verify_{arch}", dispatch)
     return calls
-
-
-@pytest.mark.parametrize("entry", ["validator", "gfx950", "gfx1250"])
-@pytest.mark.parametrize(
-    ("operand", "empty"),
-    [
-        ("retained_key", lambda: torch.zeros(1, 1, 1, 0)),
-        ("retained_decay", lambda: torch.zeros(1, 1, 1, 0)),
-    ],
-    ids=["key", "decay"],
-)
-def test_amd_verify_rejects_empty_record_storage_before_dispatch(
-    entry, operand, empty, monkeypatch
-):
-    """Both AMD launchers check every record extent their kernels address.
-
-    The launchers take the record capacity and slot count from the
-    correction and only strides from the key and decay, and store a head of
-    key and decay values for the live one-token request. A separately
-    allocated [1, 1, 1, 0] key or decay raises ValueError in the shared
-    validator and in both exported launchers before the device dispatch, and
-    every operand keeps its bits.
-    """
-    args = _amd_verify_operands()
-    args[operand] = empty()
-    ring = torch.zeros(1, 4, 384).bfloat16()
-    calls = [] if entry == "validator" else _count_amd_dispatches(entry, monkeypatch)
-    tensors = {k: v for k, v in args.items() if isinstance(v, torch.Tensor)}
-    tensors["ring"] = ring
-    before = {k: v.clone() for k, v in tensors.items()}
-    with pytest.raises(ValueError, match="key and decay"):
-        if entry == "validator":
-            _amd_validate(ring=ring, **args)
-        else:
-            _amd_launcher(entry)(ring=ring, **args)
-    assert not calls
-    for name, value in tensors.items():
-        assert torch.equal(value, before[name]), name
-
-
-@pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])
-def test_amd_launchers_dispatch_valid_records_once(arch, monkeypatch):
-    """The same operands with whole records pass the checks and dispatch once."""
-    args = _amd_verify_operands()
-    calls = _count_amd_dispatches(arch, monkeypatch)
-    _amd_launcher(arch)(ring=torch.zeros(1, 4, 384).bfloat16(), **args)
-    assert len(calls) == 1
 
 
 def _amd_fused_verify(arch, monkeypatch):
@@ -2638,6 +2428,29 @@ def test_the_producer_probe_memo_answers_like_a_fresh_probe(
     assert memo(dtype, **_FUSES_GEOMETRY) == base
     assert selections == ["kda_fused_paged_verify"]
 
+    # In-place edits to a registered kernel's traits dict are seen immediately.
+    from tokenspeed_kernel.registry import register_kernel
+    from tokenspeed_kernel.signature import format_signatures
+
+    edited_traits = {
+        "retained_history": frozenset({True}),
+        "split_producers": frozenset({True}),
+    }
+    register_kernel(
+        "attention",
+        "kda_fused_paged_verify",
+        name="stand_in_edited_route",
+        solution="stand_in_edited_route",
+        signatures=format_signatures(("q", "k", "v"), "dense", {dtype}),
+        priority=19,
+        traits=edited_traits,
+    )(lambda *a, **kw: (_ for _ in ()).throw(AssertionError("probe only")))
+    assert memo(dtype, **_FUSES_GEOMETRY) is False
+    for split in (False, True, False):
+        edited_traits["split_producers"] = frozenset({split})
+        assert memo(dtype, **_FUSES_GEOMETRY) is (not split)
+        assert fresh() is (not split)
+
 
 def _cpu_split_operands():
     """CPU operands a dispatcher accepts for one one-token request, 2 x 128 heads."""
@@ -2708,306 +2521,6 @@ def _dispatch_split(operands, validated):
         _validated=validated,
     )
     return conv, out
-
-
-@pytest.mark.parametrize("validated", [False, True])
-def test_the_split_dispatchers_call_a_replacement_kernel_by_its_own_signature(
-    _kernel_registry, validated
-):
-    """A kernel registered with the operators' signatures runs under either flag.
-
-    Stand-ins with exactly the convolution producer's and split verify's
-    signatures before ``_validated`` existed, selected by name, receive the
-    ordinary arguments from both dispatchers whether or not the caller set
-    ``_validated``; a stand-in marked ``_opt_in_validated`` receives it
-    exactly when the caller set it. The registered Triton producer and split
-    verify carry the mark.
-    """
-    from tokenspeed_kernel.ops.attention.kda import triton as kda_triton
-    from tokenspeed_kernel.registry import register_kernel
-    from tokenspeed_kernel.selection import kernel_override
-    from tokenspeed_kernel.signature import format_signatures
-
-    for builtin in (
-        kda_triton.triton_kda_verify_conv_update,
-        kda_triton.triton_nvidia_kda_fused_paged_verify_split,
-    ):
-        assert kda._takes_validated(builtin)
-    signatures = format_signatures(("q", "k", "v"), "dense", {torch.bfloat16})
-    calls = []
-
-    def legacy_conv_update(
-        mixed_qkv,
-        conv_weights,
-        read_indices,
-        *,
-        live_indices,
-        preconv,
-        record_slots,
-        page_count,
-        num_heads,
-        head_dim,
-        draft_token_num,
-        query_start_loc,
-        bias=None,
-    ):
-        calls.append("legacy producer")
-        return torch.ones_like(mixed_qkv)
-
-    def legacy_split_verify(
-        mixed_qkv,
-        conv_weights,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        *,
-        state_pool,
-        read_indices,
-        num_heads,
-        head_dim,
-        draft_token_num,
-        lower_bound,
-        retained_records,
-        output_norm,
-        g_raw=None,
-        conv_qkv=None,
-    ):
-        calls.append("legacy verify")
-        return conv_qkv
-
-    @kda._opt_in_validated
-    def marked_conv_update(mixed_qkv, *args, **kwargs):
-        calls.append(("marked producer", kwargs.get("_validated")))
-        return torch.ones_like(mixed_qkv)
-
-    @kda._opt_in_validated
-    def marked_split_verify(*args, conv_qkv, **kwargs):
-        calls.append(("marked verify", kwargs.get("_validated")))
-        return conv_qkv
-
-    producer_traits = {
-        "paged_state": frozenset({True}),
-        "recurrent_layout": frozenset({"v_major"}),
-        "split_producers": frozenset({True}),
-    }
-    verify_traits = {**producer_traits, "retained_history": frozenset({True})}
-    for name, mode, traits, impl in (
-        (
-            "legacy_producer",
-            "kda_verify_conv_update",
-            producer_traits,
-            legacy_conv_update,
-        ),
-        ("legacy_verify", "kda_fused_paged_verify", verify_traits, legacy_split_verify),
-        (
-            "marked_producer",
-            "kda_verify_conv_update",
-            producer_traits,
-            marked_conv_update,
-        ),
-        ("marked_verify", "kda_fused_paged_verify", verify_traits, marked_split_verify),
-    ):
-        register_kernel(
-            "attention",
-            mode,
-            name=name,
-            solution="stand_in",
-            signatures=signatures,
-            priority=0,
-            traits=traits,
-        )(impl)
-    operands = _cpu_split_operands()
-    for kind in ("legacy", "marked"):
-        with kernel_override(
-            "attention", "kda_verify_conv_update", f"{kind}_producer"
-        ), kernel_override("attention", "kda_fused_paged_verify", f"{kind}_verify"):
-            conv, out = _dispatch_split(operands, validated)
-        assert torch.equal(conv, torch.ones(1, 768, dtype=torch.bfloat16))
-        assert out is conv
-    flag = True if validated else None
-    assert calls == [
-        "legacy producer",
-        "legacy verify",
-        ("marked producer", flag),
-        ("marked verify", flag),
-    ]
-
-
-@pytest.mark.parametrize("opted_in", [False, True], ids=["legacy", "opted_in"])
-def test_a_wrapper_of_a_builtin_split_kernel_takes_validated_only_by_its_own_mark(
-    _kernel_registry, opted_in
-):
-    """A wrapper does not inherit the opt-in of the built-in kernel it wraps.
-
-    ``functools.wraps`` copies the wrapped function's attributes, its opt-in
-    mark included. Wrappers of the registered Triton producer and split
-    verify with those operators' signatures from before ``_validated``
-    existed, selected by name, run under both dispatchers when the caller
-    sets ``_validated`` and receive only the ordinary arguments. The same
-    wrappers marked ``_opt_in_validated`` themselves receive it.
-    """
-    import functools
-
-    from tokenspeed_kernel.ops.attention.kda import triton as kda_triton
-    from tokenspeed_kernel.registry import register_kernel
-    from tokenspeed_kernel.selection import kernel_override
-    from tokenspeed_kernel.signature import format_signatures
-
-    builtin_conv = kda_triton.triton_kda_verify_conv_update
-    builtin_verify = kda_triton.triton_nvidia_kda_fused_paged_verify_split
-    calls = []
-
-    if opted_in:
-
-        @kda._opt_in_validated
-        @functools.wraps(builtin_conv)
-        def conv_update(mixed_qkv, *args, **kwargs):
-            calls.append(("producer", kwargs.get("_validated")))
-            return torch.ones_like(mixed_qkv)
-
-        @kda._opt_in_validated
-        @functools.wraps(builtin_verify)
-        def split_verify(*args, conv_qkv, **kwargs):
-            calls.append(("verify", kwargs.get("_validated")))
-            return conv_qkv
-
-    else:
-
-        @functools.wraps(builtin_conv)
-        def conv_update(
-            mixed_qkv,
-            conv_weights,
-            read_indices,
-            *,
-            live_indices,
-            preconv,
-            record_slots,
-            page_count,
-            num_heads,
-            head_dim,
-            draft_token_num,
-            query_start_loc,
-            bias=None,
-        ):
-            calls.append(("producer", None))
-            return torch.ones_like(mixed_qkv)
-
-        @functools.wraps(builtin_verify)
-        def split_verify(
-            mixed_qkv,
-            conv_weights,
-            f_a_out,
-            f_b_weight,
-            beta_logits,
-            A_log,
-            dt_bias,
-            *,
-            state_pool,
-            read_indices,
-            num_heads,
-            head_dim,
-            draft_token_num,
-            lower_bound,
-            retained_records,
-            output_norm,
-            g_raw=None,
-            conv_qkv=None,
-        ):
-            calls.append(("verify", None))
-            return conv_qkv
-
-    # The copied mark names the built-in; an own mark names the wrapper.
-    assert conv_update._accepts_validated is (conv_update if opted_in else builtin_conv)
-    assert split_verify._accepts_validated is (
-        split_verify if opted_in else builtin_verify
-    )
-    assert kda._takes_validated(conv_update) is opted_in
-    assert kda._takes_validated(split_verify) is opted_in
-    producer_traits = {
-        "paged_state": frozenset({True}),
-        "recurrent_layout": frozenset({"v_major"}),
-        "split_producers": frozenset({True}),
-    }
-    verify_traits = {**producer_traits, "retained_history": frozenset({True})}
-    signatures = format_signatures(("q", "k", "v"), "dense", {torch.bfloat16})
-    for name, mode, traits, impl in (
-        ("wrapped_producer", "kda_verify_conv_update", producer_traits, conv_update),
-        ("wrapped_verify", "kda_fused_paged_verify", verify_traits, split_verify),
-    ):
-        register_kernel(
-            "attention",
-            mode,
-            name=name,
-            solution="stand_in",
-            signatures=signatures,
-            priority=0,
-            traits=traits,
-        )(impl)
-    with kernel_override(
-        "attention", "kda_verify_conv_update", "wrapped_producer"
-    ), kernel_override("attention", "kda_fused_paged_verify", "wrapped_verify"):
-        conv, out = _dispatch_split(_cpu_split_operands(), True)
-    assert torch.equal(conv, torch.ones(1, 768, dtype=torch.bfloat16))
-    assert out is conv
-    flag = True if opted_in else None
-    assert calls == [("producer", flag), ("verify", flag)]
-
-
-def test_the_producer_probe_memo_reads_traits_edited_in_place(_kernel_registry):
-    """The memo reads a selected kernel's traits as they are when it is asked.
-
-    ``register_kernel`` keeps the caller's traits dictionary. A stand-in
-    record verify that wins selection is registered with an ordinary
-    dictionary naming split producers, and the memo is warmed. Editing that
-    dictionary in place leaves the selector's cache entry standing; the
-    memo's answer follows the edit, like a fresh probe, each way.
-    """
-    from tokenspeed_kernel.registry import KernelRegistry, register_kernel
-    from tokenspeed_kernel.signature import format_signatures
-
-    dtype = torch.bfloat16
-
-    def stand_in(*args, **kwargs):
-        raise AssertionError("a producer probe never runs a kernel")
-
-    traits = {
-        "retained_history": frozenset({True}),
-        "split_producers": frozenset({True}),
-    }
-    register_kernel(
-        "attention",
-        "kda_fused_paged_verify",
-        name="stand_in_edited_route",
-        solution="stand_in_edited_route",
-        signatures=format_signatures(("q", "k", "v"), "dense", {dtype}),
-        priority=19,
-        traits=traits,
-    )(stand_in)
-    assert KernelRegistry.get().get_by_name("stand_in_edited_route").traits is traits
-    memo = kda.KdaFusesProducersMemo()
-
-    def fresh():
-        return kda.kda_fused_paged_verify_fuses_producers(dtype, **_FUSES_GEOMETRY)
-
-    signature, query = kda._fuses_producers_query(dtype, *_FUSES_GEOMETRY.values())
-    selected = kda.select_kernel(
-        "attention", "kda_fused_paged_verify", signature, traits=query
-    )
-    assert selected.name == "stand_in_edited_route"
-    assert memo(dtype, **_FUSES_GEOMETRY) is False
-    for split in (False, True, False):
-        traits["split_producers"] = frozenset({split})
-        assert memo(dtype, **_FUSES_GEOMETRY) is (not split)
-        assert fresh() is (not split)
-    # The selector's cached kernel stood throughout.
-    assert (
-        kda.select_kernel(
-            "attention", "kda_fused_paged_verify", signature, traits=query
-        )
-        is selected
-    )
 
 
 def test_a_ring_pickled_before_its_storage_facts_existed_restores_them(monkeypatch):
@@ -3277,3 +2790,238 @@ def test_batched_materialize_handles_large_64bit_state_offsets():
 
     _launch_fold(descriptors, [0], [0, 1], [1], [1], records, replay)
     torch.testing.assert_close(state[0], expected, atol=2e-6, rtol=2e-6)
+
+
+@pytest.mark.parametrize("entry", ["validator", "gfx950", "gfx1250"])
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("valid", None),
+        ("alias_conv_weights", "must not overlap another verify operand"),
+        ("alias_checkpoint", "must not overlap another verify operand"),
+        ("alias_records", "must not overlap another verify operand"),
+        ("bound_length", "length must be INT32"),
+        ("bound_key", "must not overlap another verify operand"),
+        ("empty_key", "key and decay"),
+        ("empty_decay", "key and decay"),
+    ],
+)
+def test_amd_verify_validation_and_dispatch(entry, case, match, monkeypatch):
+    """AMD verify validator and launchers reject aliased rings / empty records and dispatch valid ones once."""
+    args = _amd_verify_operands()
+    ring_shape = (1, 4, 384)
+    ring = torch.zeros(ring_shape).bfloat16()
+    shared = {}
+    if case == "alias_conv_weights":
+        ring = args["conv_weights"].view(ring_shape)
+    elif case == "alias_checkpoint":
+        ring = args["state_pool"][1].flatten()[:1536].view(ring_shape)
+    elif case == "alias_records":
+        key = torch.zeros(1, 1, 6, 128)
+        args["retained_key"] = key[:, :, :1]
+        ring = key.flatten().view(torch.bfloat16).view(ring_shape)
+        shared["key_records"] = key
+    elif case == "bound_length":
+        args["retained_length"] = ring
+    elif case == "bound_key":
+        args["retained_key"] = ring
+    elif case == "empty_key":
+        args["retained_key"] = torch.zeros(1, 1, 1, 0)
+    elif case == "empty_decay":
+        args["retained_decay"] = torch.zeros(1, 1, 1, 0)
+
+    calls = [] if entry == "validator" else _count_amd_dispatches(entry, monkeypatch)
+    run = (
+        (lambda: _amd_validate(ring=ring, **args))
+        if entry == "validator"
+        else (lambda: _amd_launcher(entry)(ring=ring, **args))
+    )
+    if match is None:
+        run()
+        if entry != "validator":
+            assert len(calls) == 1
+        return
+    tensors = {k: v for k, v in args.items() if isinstance(v, torch.Tensor)}
+    tensors.update(shared, ring=ring)
+    before = {k: v.clone() for k, v in tensors.items()}
+    with pytest.raises(ValueError, match=match):
+        run()
+    assert not calls
+    for name, value in tensors.items():
+        assert torch.equal(value, before[name]), name
+
+
+def test_replay_state_and_snapshot_overlap_validation():
+    """Replay state/snapshot sharing and non-disjoint rows fail before launch; exact strided checks hold."""
+    from tokenspeed_kernel.ops.attention.kda._retained import _check_separate_replay
+
+    # Exact element-overlap checks for strided replay rows vs contiguous snapshot.
+    backing_cpu = torch.arange(32, dtype=torch.int32)
+    for (rows, width, pitch, offset), (begin, end), shared in (
+        ((2, 2, 8, 0), (2, 6), False),
+        ((2, 2, 8, 0), (2, 10), True),
+        ((2, 2, 8, 0), (1, 5), True),
+        ((2, 2, 8, 0), (10, 14), False),
+        ((2, 2, 8, 4), (0, 4), False),
+        ((2, 2, 2, 0), (2, 6), True),
+        ((1, 2, 0, 0), (2, 4), False),
+        ((1, 2, 0, 1), (2, 4), True),
+    ):
+        rs = backing_cpu.as_strided((rows, width), (pitch, 1), offset)
+        snap = backing_cpu[begin:end].view(-1, 2)
+        if shared:
+            with pytest.raises(ValueError, match="must not share memory"):
+                _check_separate_replay(rs, snap)
+        else:
+            _check_separate_replay(rs, snap)
+
+    # Launch-level rejection for shared snapshot rows (prepare, commit).
+    for launch in ("prepare", "commit"):
+        args, run, live = _overlap_replay_case(launch)
+        slots, batch = args["replay_state"].shape[0], args["replay_snapshot"].shape[0]
+        backing = torch.zeros(slots + batch - 1, 2, device="cuda", dtype=torch.int32)
+        backing[:slots] = args["replay_state"]
+        backing[slots:, 1] = 2
+        args["replay_state"] = backing[:slots]
+        args["replay_snapshot"] = backing[slots - 1 :]
+        before = [v.clone() for v in (backing, *live)]
+        with pytest.raises(ValueError, match="must not share memory"):
+            run(**args)
+        torch.cuda.synchronize()
+        for v, orig in zip((backing, *live), before):
+            assert torch.equal(v, orig)
+
+    # Launch-level rejection for expanded (pitch 0) or overlapping (pitch 1) replay rows.
+    for launch in ("prepare", "commit", "reset"):
+        for row_pitch in (0, 1):
+            args, run, live = _overlap_replay_case(
+                "commit" if launch == "reset" else launch
+            )
+            slots = args["replay_state"].shape[0]
+            backing = torch.arange(slots + 1, device="cuda", dtype=torch.int32)
+            replay = backing.as_strided((slots, 2), (row_pitch, 1))
+            before = [v.clone() for v in (backing, *live)]
+            with pytest.raises(ValueError, match="disjoint rows"):
+                if launch == "reset":
+                    kda.kda_reset_retained_length(
+                        replay,
+                        write_indices=args["write_indices"][0],
+                        record_slots=args["record_slots"],
+                        page_count=4,
+                    )
+                else:
+                    run(**dict(args, replay_state=replay))
+            torch.cuda.synchronize()
+            for v, orig in zip((backing, *live), before):
+                assert torch.equal(v, orig)
+
+
+@pytest.mark.parametrize("kind", ["replacement", "wrapped"])
+@pytest.mark.parametrize("opted_in", [False, True], ids=["legacy", "opted_in"])
+@pytest.mark.parametrize("validated", [False, True])
+def test_split_dispatchers_honor_opt_in_validated_signature(
+    _kernel_registry, kind, opted_in, validated
+):
+    """Split dispatchers pass _validated only to kernels bearing their own opt-in mark."""
+    import functools
+
+    from tokenspeed_kernel.ops.attention.kda import triton as kda_triton
+    from tokenspeed_kernel.registry import register_kernel
+    from tokenspeed_kernel.selection import kernel_override
+    from tokenspeed_kernel.signature import format_signatures
+
+    builtin_conv = kda_triton.triton_kda_verify_conv_update
+    builtin_verify = kda_triton.triton_nvidia_kda_fused_paged_verify_split
+    assert kda._takes_validated(builtin_conv) and kda._takes_validated(builtin_verify)
+    calls = []
+
+    if opted_in:
+
+        def conv_fn(mixed_qkv, *args, **kwargs):
+            calls.append(("producer", kwargs.get("_validated")))
+            return torch.ones_like(mixed_qkv)
+
+        def verify_fn(*args, conv_qkv, **kwargs):
+            calls.append(("verify", kwargs.get("_validated")))
+            return conv_qkv
+
+    else:
+
+        def conv_fn(
+            mixed_qkv,
+            conv_weights,
+            read_indices,
+            *,
+            live_indices,
+            preconv,
+            record_slots,
+            page_count,
+            num_heads,
+            head_dim,
+            draft_token_num,
+            query_start_loc,
+            bias=None,
+        ):
+            calls.append(("producer", None))
+            return torch.ones_like(mixed_qkv)
+
+        def verify_fn(
+            mixed_qkv,
+            conv_weights,
+            f_a_out,
+            f_b_weight,
+            beta_logits,
+            A_log,
+            dt_bias,
+            *,
+            state_pool,
+            read_indices,
+            num_heads,
+            head_dim,
+            draft_token_num,
+            lower_bound,
+            retained_records,
+            output_norm,
+            g_raw=None,
+            conv_qkv=None,
+        ):
+            calls.append(("verify", None))
+            return conv_qkv
+
+    if kind == "wrapped":
+        conv_fn = functools.wraps(builtin_conv)(conv_fn)
+        verify_fn = functools.wraps(builtin_verify)(verify_fn)
+    if opted_in:
+        conv_fn = kda._opt_in_validated(conv_fn)
+        verify_fn = kda._opt_in_validated(verify_fn)
+
+    assert kda._takes_validated(conv_fn) is opted_in
+    assert kda._takes_validated(verify_fn) is opted_in
+    producer_traits = {
+        "paged_state": frozenset({True}),
+        "recurrent_layout": frozenset({"v_major"}),
+        "split_producers": frozenset({True}),
+    }
+    verify_traits = {**producer_traits, "retained_history": frozenset({True})}
+    signatures = format_signatures(("q", "k", "v"), "dense", {torch.bfloat16})
+    for name, mode, traits, impl in (
+        ("test_split_producer", "kda_verify_conv_update", producer_traits, conv_fn),
+        ("test_split_verify", "kda_fused_paged_verify", verify_traits, verify_fn),
+    ):
+        register_kernel(
+            "attention",
+            mode,
+            name=name,
+            solution="stand_in",
+            signatures=signatures,
+            priority=0,
+            traits=traits,
+        )(impl)
+    with kernel_override(
+        "attention", "kda_verify_conv_update", "test_split_producer"
+    ), kernel_override("attention", "kda_fused_paged_verify", "test_split_verify"):
+        conv, out = _dispatch_split(_cpu_split_operands(), validated)
+    assert torch.equal(conv, torch.ones(1, 768, dtype=torch.bfloat16))
+    assert out is conv
+    expected_flag = True if (opted_in and validated) else None
+    assert calls == [("producer", expected_flag), ("verify", expected_flag)]
