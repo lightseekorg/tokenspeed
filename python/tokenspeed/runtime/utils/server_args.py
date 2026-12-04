@@ -89,8 +89,9 @@ SPECULATIVE_SAMPLING_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "son
 # The one backend whose verify reads the DFlash2 candidate selector's sparse
 # draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
 # draft or a v2 Domino corrector records the dense q and takes
-# SPECULATIVE_SAMPLING_BACKENDS, or triton under block verification; DFlash.
-# bind_sampling_backend checks the pairing once the draft is loaded.
+# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
+# records the dense q, on either. DFlash.bind_sampling_backend checks the
+# pairing once the draft is loaded.
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -145,9 +146,9 @@ STEP_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4", "MTP")
 EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Drafters whose topk=1 chain can record sampled proposals for block
 # verification (flashinfer or triton) or synthetic rejection (flashinfer).
-# Block verification reads a dense q. Under DFLASH a base draft and a v2 Domino
-# corrector record one; the DFlash2 selector records a sparse q, and its drafter
-# refuses the pairing when it binds the verifier.
+# Block verification reads a dense q, which every DFLASH draft records under
+# it: a base draft's rows, a v2 Domino corrector's candidate pool and a DFlash2
+# walk's candidates.
 BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
@@ -2550,9 +2551,9 @@ class ServerArgs:
         ``triton`` by a target-sampled exact match unless it runs block
         verification, which reads the dense q. DFLASH is admitted with either
         ``triton`` (a DFlash2 draft's sparse q, or under block verification
-        the dense q of a base draft or a v2 Domino corrector) or a draft-prob
-        backend (a dense q); only the loaded checkpoint says which, so the
-        drafter refuses the wrong pairing when it binds the verifier. The
+        the dense q every DFLASH draft then records) or a draft-prob backend
+        (a dense q); only the loaded checkpoint says which, so the drafter
+        refuses the wrong pairing when it binds the verifier. The
         prefill role of a disaggregated deployment never verifies a chain of
         its own and its drafted candidates ship to the decode node without q,
         so there the flag would only allocate the per-slot distribution

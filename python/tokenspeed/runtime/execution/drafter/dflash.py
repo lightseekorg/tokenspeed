@@ -295,10 +295,11 @@ class DFlash(BaseDrafter):
                 raise ValueError(
                     f"{type(self).__name__} records a {kind} draft q that "
                     f"{type(sampling_backend).__name__} does not read: a "
-                    "DFlash2 draft needs --sampling-backend triton without block "
-                    "verification; a base DFLASH draft or a Domino corrector "
-                    "needs flashinfer, flashinfer_full, sonic, or triton with "
-                    "--speculative-rejection-sample-method block"
+                    "DFlash2 draft needs --sampling-backend triton, and a base "
+                    "DFLASH draft or a Domino corrector flashinfer, "
+                    "flashinfer_full or sonic, unless "
+                    "--speculative-rejection-sample-method block, under which "
+                    "every DFLASH draft records a dense q"
                 )
         # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)

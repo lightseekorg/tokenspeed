@@ -106,9 +106,8 @@ def test_dflash_resolves_with_a_draft_prob_verifier(backend):
 
 @pytest.mark.parametrize("backend", ["flashinfer", "triton"])
 def test_dflash_resolves_block_verification(backend):
-    # Block verification reads a dense q: a base draft's or a v2 Domino
-    # corrector's. The DFlash2 walk records a sparse q instead, and its drafter
-    # refuses the pairing at bind.
+    # Block verification reads a dense q, which every DFLASH draft records
+    # under it.
     args = _args(
         speculative_algorithm="DFLASH",
         sampling_backend=backend,
