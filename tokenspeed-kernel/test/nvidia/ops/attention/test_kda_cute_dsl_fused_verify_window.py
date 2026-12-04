@@ -362,28 +362,32 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
 
 
 @pytest.mark.parametrize(
-    ("window", "batch", "fused"),
+    ("window", "batch", "heads", "fused"),
     [
-        (2, 1, True),
-        (8, 16, True),
-        (16, 4, True),
-        (16, 16, True),
-        (17, 1, False),
-        (8, 17, True),
-        (8, 40, True),
-        (8, 64, True),
-        (16, 17, False),
-        (16, 40, False),
+        (2, 1, HEADS, True),
+        (8, 16, HEADS, True),
+        (16, 4, HEADS, True),
+        (16, 16, HEADS, True),
+        (17, 1, HEADS, False),
+        (8, 17, HEADS, True),
+        (8, 40, HEADS, True),
+        (8, 64, HEADS, True),
+        (16, 17, HEADS, False),
+        (16, 40, HEADS, False),
+        # 144 batch-head pairs get 64-row tiles, so the split producers serve.
+        (8, 24, 6, False),
     ],
 )
-def test_fused_window_serves_small_batches_and_whole_head_tiles(window, batch, fused):
+def test_fused_window_serves_small_batches_and_whole_head_tiles(
+    window, batch, heads, fused
+):
     """Windows of 2 to 16 tokens fuse up to 16 requests; past that only those
-    whose batch gets whole-head tiles (windows up to 8 here) do."""
+    whose batch gets whole-head tiles do."""
     assert (
         kda_fused_paged_verify_fuses_producers(
             torch.bfloat16,
             recurrent_layout="v_major",
-            num_heads=HEADS,
+            num_heads=heads,
             head_dim=DIM,
             draft_token_num=window,
             batch_size=batch,
