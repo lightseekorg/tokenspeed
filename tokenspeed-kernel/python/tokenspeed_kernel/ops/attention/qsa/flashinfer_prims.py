@@ -105,11 +105,11 @@ def flashinfer_prims_qsa_sparse_attention(
 
     if sparse_metadata is None:
         raise ValueError("PrimTS QSA requires logical selection metadata")
-    if isinstance(q_scale, torch.Tensor):
-        raise TypeError("PrimTS QSA requires Python scalar Q/K/V scales")
     fp4_kv = k_cache.dtype == torch.uint8
     kv_scale_factors = None
     if fp4_kv:
+        if q_scale is not None:
+            raise TypeError("PrimTS FP4 QSA does not support q_scale")
         if k_scale is not None or v_scale is not None:
             if not isinstance(k_scale, torch.Tensor) or not isinstance(
                 v_scale, torch.Tensor
@@ -118,11 +118,13 @@ def flashinfer_prims_qsa_sparse_attention(
                     "PrimTS FP4 requires both scale planes or inline scales"
                 )
             kv_scale_factors = (k_scale, v_scale)
-        if q_scale is not None:
-            scale *= q_scale
         value_descale = 1.0
     else:
-        if isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
+        if (
+            isinstance(q_scale, torch.Tensor)
+            or isinstance(k_scale, torch.Tensor)
+            or isinstance(v_scale, torch.Tensor)
+        ):
             raise TypeError("PrimTS QSA requires Python scalar Q/K/V scales")
         scale *= 1.0 if k_scale is None else k_scale
         if q_scale is not None:

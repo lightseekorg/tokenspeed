@@ -79,6 +79,7 @@ class QSAAttnBackend(MHAAttnBackend):
     # Its sparse decode does not take the call sites that read
     # --enable-draft-forward-batch-invariant; only the dense fallback does.
     supports_draft_forward_batch_invariance: bool = False
+    _fp8_query: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -108,6 +109,8 @@ class QSAAttnBackend(MHAAttnBackend):
                 raise ValueError("QSA FP8 queries require BF16 activations")
             if self.kv_cache_dtype is not torch.float8_e4m3fn or self.is_mxfp8:
                 raise ValueError("QSA FP8 queries require E4M3 FP8 KV cache")
+            # Init-time capability probe so unsupported GPUs fail at startup,
+            # not at the first sparse attention dispatch.
             primts = KernelRegistry.get().get_by_name(
                 "flashinfer_prims_qsa_sparse_attention"
             )
