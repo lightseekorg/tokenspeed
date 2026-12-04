@@ -171,7 +171,9 @@ def kda_verify_workspace_bytes(
     *,
     draft_token_num: int,
 ) -> int:
-    """Return static retained-history workspace bytes (slot table, snapshots, gather buffers)."""
+    """Return retained-history workspace bytes: per-execution-slot records, preconv rings,
+    and replay state over all slots, plus commit descriptors and per-row snapshots.
+    """
     from tokenspeed_kernel.ops.attention.kda import (
         KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     )

@@ -170,8 +170,8 @@ def _pack_token_spans(
 
 
 class KdaAttnBackend(CapacityPrefillBackend):
-    """KDA attention backend supporting FlashInfer/CuTe/cuDNN prefill and retained-history
-    speculative verify with per-execution-slot FP32 records and pre-convolution rings.
+    """KDA attention backend with pluggable prefill backends (``KDA_PREFILL_BACKENDS``)
+    and retained-history verify using per-execution-slot FP32 records and pre-convolution rings.
     """
 
     # Execution-slot workspace (never imaged): between materializations a
