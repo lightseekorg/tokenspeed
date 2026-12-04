@@ -294,6 +294,48 @@ def test_empty_and_zero_input(small_case):
     assert torch.count_nonzero(run(plans[0], banks[0], x, ids, weights)) == 0
 
 
+def test_adaptive_route_geometry_graph(small_case):
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import sort_routes
+
+    plans, banks = small_case
+    x, ids, weights = inputs(1792)
+    run(plans[0], banks[0], x, ids, weights)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(plans[0], banks[0], x, ids, weights)
+    for sizes, tile_rows in (
+        ([448] * 8, 256),
+        ([384] * 6 + [640] * 2, 192),
+        ([448] * 8, 256),
+    ):
+        route_ids = torch.repeat_interleave(torch.arange(8), torch.tensor(sizes))
+        ids.copy_(route_ids.reshape(2, -1).T)
+        x.copy_(torch.randn_like(x) * 0.2)
+        graph.replay()
+        assert_equivalent(actual, cubin(banks[1], x, ids, weights))
+        counts = torch.stack(
+            [
+                torch.bincount(ids[shard::8].flatten().long(), minlength=8).int()
+                for shard in range(8)
+            ]
+        )
+        _, _, count, tiles, _, _, fc2_tiles, _ = sort_routes(
+            ids,
+            8,
+            counts,
+            torch.zeros_like(counts),
+            fc1_tile_rows=256,
+            fc2_tile_rows=256,
+            adaptive_tiles=True,
+        )
+        padded = sum((size + tile_rows - 1) // tile_rows * tile_rows for size in sizes)
+        assert count[0].item() == padded
+        assert count[4].item() == tile_rows
+        assert tiles[0 if tile_rows == 192 else 4].item() == padded // tile_rows
+        assert tiles[4 if tile_rows == 192 else 0].item() == 0
+        assert_equivalent(tiles[[0, 4]], fc2_tiles[[0, 4]])
+
+
 @pytest.mark.parametrize("intermediate", [128, 1024])
 def test_graph_and_runtime_rows(small_case, intermediate):
     from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import (
@@ -319,7 +361,7 @@ def test_graph_and_runtime_rows(small_case, intermediate):
     x, ids, weights = inputs(17)
     run(plans[0], banks[0], x, ids, weights)
     # Warm each FC1/FC2 geometry; further row changes must reuse them.
-    for warm_tokens in (513, 1025, 2048):
+    for warm_tokens in (513, 1025, 2048, 3072):
         run(plans[0], banks[0], *inputs(warm_tokens))
     for tokens in (1, 16, 33, 65, 513, 641, 1025, 1537, 2048, 3072):
         varied = inputs(tokens)
@@ -557,6 +599,7 @@ def test_route_maps_with_padding(
             cursors,
             fc2_tile_rows=fc2_tile_rows,
             fc1_tile_rows=fc1_tile_rows,
+            adaptive_tiles=False,
         )
     )
     input_start = output_start = tile_start = 0
