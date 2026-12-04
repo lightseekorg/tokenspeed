@@ -602,9 +602,9 @@ class DFlash2DraftModel(DFlashDraftModel):
                 scale=self.output_multiplier,
                 softcap=self.final_logit_softcapping,
             )
-        self.copy_target_head_fp8(target_model.lm_head)
+        self.copy_target_head_fp8(target_model)
 
-    def copy_target_head_fp8(self, head: nn.Module) -> None:
+    def copy_target_head_fp8(self, target_model: nn.Module) -> None:
         """Copy the target's 16-bit head shard to FP8 under ``fp8_weight_only``.
 
         A live target weight update re-runs this; the copy is written in
@@ -613,6 +613,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         """
         if not isinstance(self.quant_config, Fp8WeightOnlyConfig):
             return
+        head = target_model.lm_head
         shard = head.shard_indices
         if head.weight.dtype not in (torch.bfloat16, torch.float16) or (
             should_apply_lm_head_quant_method(head, head.quant_method)

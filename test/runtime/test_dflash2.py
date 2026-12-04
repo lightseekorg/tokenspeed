@@ -1227,12 +1227,14 @@ def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
     torch.nn.Module.__init__(draft)
     draft.quant_config = Fp8WeightOnlyConfig()
     draft.fp8_head = None
-    draft.copy_target_head_fp8(head)
+    target = torch.nn.Module()
+    target.lm_head = head
+    draft.copy_target_head_fp8(target)
     q, scale = draft.fp8_head
     with torch.no_grad():
         head.weight.mul_(-2.0)
 
-    draft.copy_target_head_fp8(head)
+    draft.copy_target_head_fp8(target)
 
     expected_q, expected_scale = quantize_fp8_weight_rows(
         head.weight[: int(head.shard_indices.num_org_elements)]

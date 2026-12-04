@@ -180,7 +180,7 @@ class DFlash2(DFlash):
     @override
     def on_target_weights_updated(self) -> None:
         super().on_target_weights_updated()
-        self.model.copy_target_head_fp8(self.target_model.lm_head)
+        self.model.copy_target_head_fp8(self.target_model)
 
     @override
     def wire_target(self, target_model) -> None:

@@ -398,16 +398,9 @@ class BaseDrafter:
         """Refresh draft-side state derived from shared target weights.
 
         Called after an in-place target weight update completes and before the
-        device thread accepts another forward. The base re-quantizes the
-        draft's FP8 copies of the shared head
-        (``--speculative-draft-lm-head-quantization``); drafters that derive
-        more from the target extend it.
+        device thread accepts another forward. Most drafters do not cache
+        derived target weights and therefore need no action.
         """
-        if self.draft_model_runner is None:
-            return
-        for module in self.draft_model_runner.model.modules():
-            if isinstance(module, Fp8WeightOnlyLMHead):
-                module.requantize()
 
     def idle_forward_global_num_tokens(
         self,
@@ -619,6 +612,15 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+
+    @override
+    def on_target_weights_updated(self) -> None:
+        """Re-quantize the draft's FP8 copy of the shared head
+        (``--speculative-draft-lm-head-quantization``) in place."""
+        super().on_target_weights_updated()
+        lm_head = self.draft_model_runner.model.lm_head
+        if isinstance(lm_head, Fp8WeightOnlyLMHead):
+            lm_head.requantize()
 
     def __init__(
         self,

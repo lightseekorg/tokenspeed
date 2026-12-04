@@ -242,9 +242,9 @@ def _bf16_head(vocab: int, hidden: int, seed: int):
 
 
 def test_a_live_target_update_requantizes_the_drafts_fp8_head_in_place() -> None:
-    """The base drafter's refresh re-copies the shared head into the FP8
-    tensors captured graphs read."""
-    from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
+    """An Eagle / MTP drafter's refresh re-copies the shared head into the
+    FP8 tensors captured graphs read."""
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
     from tokenspeed.runtime.layers.dense.fp8_weight_only import (
         Fp8WeightOnlyLMHead,
         quantize_fp8_weight_rows,
@@ -259,7 +259,7 @@ def test_a_live_target_update_requantizes_the_drafts_fp8_head_in_place() -> None
     class _DraftRunner:
         model = draft
 
-    drafter = DummyDrafter.__new__(DummyDrafter)
+    drafter = Eagle.__new__(Eagle)
     drafter.draft_model_runner = _DraftRunner()
     with torch.no_grad():
         head.weight.mul_(-2.0)  # a live update writes the target's head in place

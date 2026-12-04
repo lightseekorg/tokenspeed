@@ -219,9 +219,11 @@ class DFlash2Domino(DFlash):
 
     @override
     def on_target_weights_updated(self) -> None:
-        """Rebuild the plan and the token table from the updated weights, in
-        place: captured graphs read them where they were first built."""
+        """Rebuild the plan, the token table and the FP8 head copy from the
+        updated weights, in place: captured graphs read them where they were
+        first built."""
         super().on_target_weights_updated()
+        self.model.copy_target_head_fp8(self.target_model)
         self.rollout_plan.copy_(
             self.corrector.plan(self.num_slots, self.model.embed_proj)
         )
