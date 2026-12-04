@@ -87,8 +87,8 @@ def _assert_close(got, want):
     assert (got != want).float().mean() < 0.02
 
 
-@pytest.mark.parametrize("rows", [1, 3, 8, 16, 17, 64])
-@pytest.mark.parametrize("heads", [12, 16])
+@pytest.mark.parametrize("rows", [1, 3, 8, 16, 17, 32, 64, 128, 192, 208, 257, 1024])
+@pytest.mark.parametrize("heads", [12, 16, 96])
 def test_value_projection_matches_the_batched_gemm(rows, heads):
     attention, w_vc, gate = _inputs(rows, heads, seed=rows * heads)
     projected, gated = (
@@ -103,8 +103,11 @@ def test_value_projection_matches_the_batched_gemm(rows, heads):
     assert torch.equal(gated, sigmoid_mul(projected.clone(), gate))
 
 
-def test_the_op_selects_it_for_the_latent_contiguous_weight():
-    attention, w_vc, gate = _inputs(5, 12, seed=3)
+@pytest.mark.parametrize("rows,heads", [(5, 12), (256, 12), (32, 96), (1024, 96)])
+@pytest.mark.parametrize("gated", [False, True])
+def test_the_op_selects_it_for_the_latent_contiguous_weight(rows, heads, gated):
+    attention, w_vc, gate = _inputs(rows, heads, seed=3)
+    gate = gate if gated else None
     got = mla_project_value(attention, w_vc, gate=gate)
     want = torch.empty_like(got)
     cute_dsl_mla_project_value(attention, w_vc, gate, want)
@@ -119,7 +122,7 @@ def test_the_op_selects_it_for_the_latent_contiguous_weight():
     )
 
 
-def test_row_counts_reuse_one_compiled_kernel():
+def test_row_counts_reuse_compiled_kernels():
     for rows in (1, 9):
         attention, w_vc, gate = _inputs(rows, 12, seed=rows)
         cute_dsl_mla_project_value(
@@ -129,11 +132,48 @@ def test_row_counts_reuse_one_compiled_kernel():
             torch.empty(rows, 12 * VALUE, device="cuda").bfloat16(),
         )
     with assert_no_cute_compile():
-        for rows in (2, 33, 64):
+        for rows in (2, 33, 64, 513, 4097):
             attention, w_vc, gate = _inputs(rows, 12, seed=rows)
             out = torch.empty(rows, 12 * VALUE, device="cuda", dtype=torch.bfloat16)
             cute_dsl_mla_project_value(attention, w_vc, gate, out)
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("offset", [0, 2])
+def test_strided_projection_views(offset):
+    rows, heads = 513, 12
+    attention, w_vc, gate = _inputs(rows, heads, seed=37)
+    padded = torch.empty(rows, heads, LATENT + 8, device="cuda", dtype=torch.bfloat16)
+    attention = padded[:, :, :LATENT].copy_(attention)
+    gate_storage, output_storage = (
+        torch.full(
+            (rows, heads * VALUE + 16 + offset),
+            7.0,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        for _ in range(2)
+    )
+    gate_view = gate_storage[:, offset : offset + heads * VALUE].copy_(gate)
+    output = output_storage[:, offset : offset + heads * VALUE]
+    cute_dsl_mla_project_value(attention, w_vc, gate_view, output)
+    _assert_close(output, _reference(attention, w_vc, gate_view))
+    projected = torch.empty_like(output)
+    cute_dsl_mla_project_value(attention, w_vc, None, projected)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cute_dsl_mla_project_value(attention, w_vc, None, projected)
+        cute_dsl_mla_project_value(attention, w_vc, gate_view, output)
+    for _ in range(2):
+        attention.normal_()
+        gate_view.normal_()
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_close(projected, _reference(attention, w_vc, None))
+        assert torch.equal(output, sigmoid_mul(projected.clone(), gate_view))
+    assert (output_storage[:, :offset] == 7).all()
+    assert (output_storage[:, offset + heads * VALUE :] == 7).all()
 
 
 def test_unaligned_rows_are_rejected():

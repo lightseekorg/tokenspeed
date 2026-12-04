@@ -196,15 +196,10 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
     # count every layer shares; the eight extra resident requests hold none.
     qkv_bytes = 69 * 4 * 8 * 4608 * 2
     retained_bytes = 6 * (69 * 12 * 16 * 128 * 3 * 4 + 4)
-    descriptor_bytes = 69 * (12 * 8 + 4) + 3 * 4 * 8
-    page_and_step_bytes = (2 * 3 + 1) * 4 * 4
-    record_metadata_bytes = 4 * 4 * 8 + 69 * 4 * 8 * 2 * 8
+    descriptor_bytes = 69 * (12 * 8 + 4)
+    record_slot_bytes = 4 * 8
     expected_workspace_bytes = (
-        qkv_bytes
-        + retained_bytes
-        + descriptor_bytes
-        + page_and_step_bytes
-        + record_metadata_bytes
+        qkv_bytes + retained_bytes + descriptor_bytes + record_slot_bytes
     )
 
     setup = recipe.setup()

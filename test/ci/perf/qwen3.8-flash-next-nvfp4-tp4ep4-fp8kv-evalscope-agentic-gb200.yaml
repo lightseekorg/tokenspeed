@@ -1,0 +1,49 @@
+api_version: ci.tokenspeed.io/v1
+name: perf-qwen3.8-flash-next-nvfp4-tp4ep4-fp8kv-agentic-gb200
+type: perf
+workflow_stage: model-test
+triggers:
+  - per-commit
+  - manual
+# The model modules this task serves; pull requests changing only other models skip it.
+model_sources:
+  - python/tokenspeed/runtime/models/qwen3_5.py
+  - python/tokenspeed/runtime/models/qwen3_5_moe.py
+  - python/tokenspeed/runtime/models/qwen3_vision.py
+  - python/tokenspeed/runtime/models/qwen4_exp.py
+  - python/tokenspeed/runtime/models/qwen4_exp_monokernel.py
+runner:
+  labels:
+    - slurm-gb200-4gpu
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps.sh
+  - bash test/agentic_benchmark/Qwen3.8-Flash-Next/tokenspeed/prepare.sh
+server:
+  command: bash test/agentic_benchmark/Qwen3.8-Flash-Next/tokenspeed/configs/attn_tp4_moe_ep4_fp8kv.sh
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 7200
+    interval: 10
+perf:
+  command: >-
+    BENCH_DIR="$PWD/test/agentic_benchmark/Qwen3.8-Flash-Next/tokenspeed" &&
+    SWEEP_DIR=$(mktemp -d "$BENCH_DIR/outputs/ci_XXXXXX") &&
+    BENCH_NAME=attn_tp4_moe_ep4_fp8kv
+    BENCH_PARALLELS="1 8 16 32"
+    BENCH_NUMBERS="4 8 16 32"
+    bash "$BENCH_DIR/run_benchmark.sh"
+    "$BENCH_DIR/.venv-evalscope/bin/evalscope"
+    "$BENCH_DIR/data/agentic_dataset.json"
+    "$SWEEP_DIR"
+report:
+  github_step_summary: true
+# Mean of GB200 runs 46854059894, 46854069895, 46854077529:
+# [decode tok/s/user, output tok/min/GPU].
+perf_threshold: 0.9
+perf_reference:
+  1: [719.50, 9640.58]
+  8: [377.84, 34015.31]
+  16: [265.29, 45372.01]
+  32: [175.97, 60673.55]

@@ -144,6 +144,13 @@ tensor ops, graph-capturable. Every id must be a real expert in
 `[0, num_logical)`; the runtime masks zero experts and padded slots around
 the call and counts the mapped ids into its load counters afterwards.
 
+With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
+symmetric buffer. The input staging kernel hashes the local token row to a
+replica and increments its physical slot counter for live recording rows.
+Only the first hidden-dimension tile handles routes. Short sampling windows
+use a device flag, and CUDA graph replay reads the current replica tables
+and row mask at stable addresses.
+
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
 reads each expert's first replica and replica count before its PDL wait and
@@ -154,6 +161,28 @@ Follow-up: the same fusion for the other routers (one launch instead of four
 tensor ops per MoE layer per forward). Their arguments must follow the
 compile-time parameter rule: token count, top-k, and table width are runtime
 arguments or bucketed, never `constexpr`.
+
+## Mixed MoE TP and EP
+
+Without an all-to-all every rank of the MoE TP x EP group holds every token.
+The rank at EP coordinate `e` and MoE TP coordinate `t` runs the routes to its
+contiguous experts `[e * E_local, (e + 1) * E_local)` on its `t`-th shard of
+their intermediate size, and the caller's TP x EP all-reduce sums the EP and
+TP partials together. An apply kernel can declare `supports_mixed_tp_ep={True}`
+when its partial depends on nothing else: it drops routes outside the expert
+range itself and reads the per-partition intermediate size from the local
+weights. FlashInfer CUTLASS takes both coordinates through its parallelism
+config and adds the FC2 bias on TP rank 0 only. `MoELayer` refuses MoE TP > 1
+with EP > 1 on a kernel that does not declare it.
+
+It declares it only once a TP2 x EP2 shard sum has matched one unsharded
+layer on GPU (`test/runtime/test_moe_mixed_tp_ep.py`). These kernels declare
+it: FlashInfer TRT-LLM MXFP4 SiTU, NVFP4 (SiLU and SiTU) and FP8 block-scale,
+FlashInfer CUTLASS BF16, Triton BF16 routes, and Marlin MXFP4. Triton MXFP4
+adds its FC2 bias on every TP rank, so it does not declare it. The all-to-all
+kernels (DeepEP, Gluon Petit) and MegaMoE own the EP exchange, and the gfx950
+Gluon EP kernels are tuned for fixed EP sizes at MoE TP 1, so none of them
+declares it.
 
 ## FlashInfer adapters (`flashinfer.py`)
 
@@ -167,6 +196,23 @@ The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+
+With precomputed routes, the SiTU kernel plans the routes in the launch that
+quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
+runs only the expert GEMMs from that routing slot
+(`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
+what FlashInfer's routing kernel would write, with each expert's routes in
+token order; the expert outputs and their combination do not depend on that
+order. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+autotuning, larger batches, and calls FlashInfer serves with no routing tile
+keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
+512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
+for its predecessor first and releases the expert GEMMs only once every
+program's stores are visible, since they read the tile metadata before their
+own wait. On SM107, a Kimi K3 TP8
+expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
+128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
+launch replaces 8.0 or 9.6 us of quantize and routing kernels.
 
 ### Opt-in SM90 block-FP8 grouped MoE
 
@@ -411,6 +457,23 @@ on a single expert, and tile 32 takes 157.4 us at 256 rows (tile 16: 164.7 us, t
 8: 205.0 us) and 209.0 us at 512 rows (tile 16: 235.9 us). The 128-token bucket
 measured no faster with tile 32 in serving, and tile 64 leads from 768 rows, so
 other buckets keep the full tuner.
+
+On SM107 the 128- and 256-token buckets (65-256 decode rows) keep tile 16
+instead; the 512-token bucket keeps tile 32. The following table compares
+decode-step latency for Kimi-K3.1 Pro at TP8 on two nodes of four SM107 GPUs.
+The runs used DSpark with an 8-token verify window, synthetic acceptance 2.32,
+greedy sampling, and a 6k-token context. The baseline is tile 8 at 128 tokens
+(the tuner's pick) and tile 32 at 256 tokens. Each policy ran two server
+sessions that share every other tuned tactic:
+
+| Requests | Decode rows | Baseline (milliseconds per step) | Tile 16 (milliseconds per step) | Change |
+|---|---|---|---|---|
+| 16 | 128 | 25.15 | 24.78 | &minus;1.45% |
+| 24 | 192 | 29.81 | 29.59 | &minus;0.75% |
+| 32 | 256 | 35.95 | 35.63 | &minus;0.89% |
+
+Other architectures keep the preceding policy, since the GB300 routings favored
+tile 32 at 256 rows.
 
 ### NVFP4 squared ReLU
 

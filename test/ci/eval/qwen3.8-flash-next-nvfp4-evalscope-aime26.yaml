@@ -1,0 +1,68 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-qwen3.8-flash-next-nvfp4-aime26
+type: eval
+workflow_stage: model-test
+triggers:
+  - per-commit
+  - manual
+model_sources:
+  - python/tokenspeed/runtime/models/qwen3_5.py
+  - python/tokenspeed/runtime/models/qwen3_5_moe.py
+  - python/tokenspeed/runtime/models/qwen3_vision.py
+  - python/tokenspeed/runtime/models/qwen4_exp.py
+  - python/tokenspeed/runtime/models/qwen4_exp_monokernel.py
+runner:
+  labels:
+    - slurm-gb200-4gpu
+env:
+  CI: "true"
+  TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION: cute_dsl_blackwell_qsa_sparse_attention
+install:
+  - bash test/ci_system/install_deps.sh
+server:
+  command: >-
+    ts serve
+    --model nvidia/Qwen3.8-Flash-Next-NVFP4
+    --revision fc694b54fb0174e0913e6adf86691ef85a4ead47
+    --trust-remote-code
+    --language-model-only
+    --attn-tp-size 4
+    --ep-size 4
+    --kv-cache-dtype fp8_e4m3
+    --enable-qsa-prefill-bf16-scratch
+    --mamba-ssm-dtype bfloat16
+    --attention-backend trtllm
+    --moe-backend flashinfer_trtllm
+    --speculative-algorithm MTP
+    --speculative-num-steps 3
+    --speculative-num-draft-tokens 4
+    --speculative-eagle-topk 1
+    --speculative-draft-model-quantization modelopt_mixed
+    --max-model-len 160000
+    --max-num-seqs 16
+    --reasoning-parser qwen3
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1800
+    interval: 10
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]'
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --work-dir .ci-artifacts/published/evalscope-results
+    --model nvidia/Qwen3.8-Flash-Next-NVFP4
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets aime26
+    --dataset-hub huggingface
+    --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
+    --eval-batch-size 16
+    --stream
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"max_tokens":131072,"reasoning_effort":"xhigh"}'
+report:
+  github_step_summary: true
+score_threshold: 0.93

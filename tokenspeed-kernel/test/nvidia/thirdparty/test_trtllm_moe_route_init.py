@@ -25,10 +25,12 @@ import inspect
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
     _clone,
     _entrypoints,
-    _prefer_tile_32,
+    _kimi_k3_decode_tile,
+    _prefer_tile,
     _register_private,
     _require_runner_rebinding,
     _require_tactic_hooks,
@@ -62,7 +64,7 @@ def test_operator_names_are_private():
         _register_private(register, "another::moe", mutates_args=())
 
 
-def test_tile_32_filter_accepts_ffi_arrays():
+def test_tile_filter_accepts_ffi_arrays():
     tvm_ffi = pytest.importorskip("tvm_ffi")
     tactics = [
         tvm_ffi.Array([8, 1]),
@@ -70,14 +72,37 @@ def test_tile_32_filter_accepts_ffi_arrays():
         tvm_ffi.Array([16, 3]),
         tvm_ffi.Array([32, 4]),
     ]
-    assert _prefer_tile_32(tactics) == [tactics[1], tactics[3]]
+    assert _prefer_tile(tactics, 32) == [tactics[1], tactics[3]]
+    assert _prefer_tile(tactics, 16) == [tactics[2]]
     without_tile_32 = [tactics[0], tactics[2]]
-    assert _prefer_tile_32(without_tile_32) is without_tile_32
+    assert _prefer_tile(without_tile_32, 32) is without_tile_32
 
 
 _QWEN38 = dict(top_k=10, num_local_experts=128, intermediate_size=640, num_experts=512)
 _QWEN38_TP1 = {**_QWEN38, "num_local_experts": 512}
 _KIMI_K3 = dict(top_k=16, num_local_experts=896, intermediate_size=384, num_experts=896)
+_SM107 = current_platform().arch_version == ArchVersion(10, 7)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "sm107", "tile"),
+    [
+        (64, True, None),
+        (65, True, 16),
+        (128, True, 16),
+        (256, True, 16),
+        (257, True, 32),
+        (512, True, 32),
+        (768, True, None),
+        (128, False, None),
+        (256, False, 32),
+        (512, False, 32),
+    ],
+)
+def test_kimi_k3_decode_tile_by_bucket_and_arch(num_tokens, sm107, tile):
+    shape = dict(num_tokens=num_tokens, hidden_size=3584, **_KIMI_K3)
+    assert _kimi_k3_decode_tile(**shape, mxfp4=True, sm107=sm107) == tile
+    assert _kimi_k3_decode_tile(**shape, mxfp4=False, sm107=sm107) is None
 
 
 def _moe_runner_and_inputs(num_tokens, hidden_size, weight_dtype, geometry=_QWEN38):
@@ -85,7 +110,7 @@ def _moe_runner_and_inputs(num_tokens, hidden_size, weight_dtype, geometry=_QWEN
     inputs_module = pytest.importorskip("flashinfer.fused_moe.shared.inputs")
     enums = pytest.importorskip("flashinfer.tllm_enums")
     tvm_ffi = pytest.importorskip("tvm_ffi")
-    tactics = [tvm_ffi.Array([8, 1]), tvm_ffi.Array([32, 2])]
+    tactics = [tvm_ffi.Array([8, 1]), tvm_ffi.Array([32, 2]), tvm_ffi.Array([16, 3])]
 
     class MoeOp:
         def trtllm_get_valid_moe_configs(self, *query_key):
@@ -179,19 +204,22 @@ def test_qwen38_tp1_decode_policy_tags_only_its_buckets(
         assert key.extras == extras
 
 
+# Tile on SM107, tile elsewhere (None: no policy tag).
 @pytest.mark.parametrize(
-    ("num_tokens", "weight_dtype", "geometry", "targeted"),
+    ("num_tokens", "weight_dtype", "geometry", "sm107_tile", "tile"),
     [
-        (256, "MxE2m1", _KIMI_K3, True),
-        (512, "MxE2m1", _KIMI_K3, True),
-        (128, "MxE2m1", _KIMI_K3, False),
-        (768, "MxE2m1", _KIMI_K3, False),
-        (256, "E2m1", _KIMI_K3, False),
-        (256, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, False),
+        (128, "MxE2m1", _KIMI_K3, 16, None),
+        (256, "MxE2m1", _KIMI_K3, 16, 32),
+        (512, "MxE2m1", _KIMI_K3, 32, 32),
+        (64, "MxE2m1", _KIMI_K3, None, None),
+        (768, "MxE2m1", _KIMI_K3, None, None),
+        (256, "E2m1", _KIMI_K3, None, None),
+        (128, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, None, None),
+        (256, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, None, None),
     ],
 )
 def test_kimi_k3_decode_policy_tags_only_its_buckets(
-    num_tokens, weight_dtype, geometry, targeted
+    num_tokens, weight_dtype, geometry, sm107_tile, tile
 ):
     core, runner, inputs, _, _ = _moe_runner_and_inputs(
         num_tokens, 3584, weight_dtype, geometry
@@ -201,10 +229,9 @@ def test_kimi_k3_decode_policy_tags_only_its_buckets(
     key = core.AutoTuner._get_cache_key(
         "test_moe", runner, _input_shapes(inputs), autotuner.TuningConfig(), extras
     )
-    if targeted:
-        assert key.extras == (*extras, "tokenspeed-kimi-k3-tile32-v1")
-    else:
-        assert key.extras == extras
+    tile = sm107_tile if _SM107 else tile
+    tag = () if tile is None else (f"tokenspeed-kimi-k3-tile{tile}-v1",)
+    assert key.extras == (*extras, *tag)
 
 
 @pytest.mark.parametrize(
@@ -230,12 +257,25 @@ def test_qwen38_tp1_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
     assert runner.get_valid_tactics(inputs, None) == expected
 
 
-@pytest.mark.parametrize(("num_tokens", "targeted"), [(256, True), (128, False)])
-def test_kimi_k3_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
+# Tile on SM107, tile elsewhere (None: every tactic).
+@pytest.mark.parametrize(
+    ("num_tokens", "sm107_tile", "tile"),
+    [
+        (64, None, None),
+        (128, 16, None),
+        (256, 16, 32),
+        (512, 32, 32),
+        (768, None, None),
+    ],
+)
+def test_kimi_k3_decode_valid_tactics_keep_the_bucket_tile(
+    num_tokens, sm107_tile, tile
+):
     _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
         num_tokens, 3584, "MxE2m1", _KIMI_K3
     )
-    expected = [tactics[1]] if targeted else tactics
+    tile = sm107_tile if _SM107 else tile
+    expected = tactics if tile is None else [t for t in tactics if int(t[0]) == tile]
     assert runner.get_valid_tactics(inputs, None) == expected
 
 

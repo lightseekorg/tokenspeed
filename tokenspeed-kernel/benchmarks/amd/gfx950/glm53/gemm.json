@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "glm53.gemm.mxfp4_linear/tp4-shared-gate-up",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mxfp4_linear",
+        "parameters": {
+          "M": [4, 64, 2048, 8192],
+          "N": 1024,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 6401
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm53.gemm.mxfp4_linear/tp4-shared-down",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mxfp4_linear",
+        "parameters": {
+          "M": [4, 64, 2048, 8192],
+          "N": 6144,
+          "K": 512
+        },
+        "cold_cache": true,
+        "seed": 6402
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm53.gemm.mxfp4_linear/tp8-shared-gate-up",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mxfp4_linear",
+        "parameters": {
+          "M": [4, 64],
+          "N": 512,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 6403
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm53.gemm.mxfp4_linear/tp8-shared-down",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mxfp4_linear",
+        "parameters": {
+          "M": [4, 64],
+          "N": 6144,
+          "K": 256
+        },
+        "cold_cache": true,
+        "seed": 6404
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

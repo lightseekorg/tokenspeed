@@ -107,6 +107,8 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -116,6 +118,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_backend import Group
 from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_sampled_rows
@@ -190,6 +193,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     DeepseekV41Engram,
     EngramGroup,
     EngramHashState,
+    EngramHostAlloc,
     EngramStorage,
     is_engram_embed_checkpoint_name,
     resolve_engram_host_alloc,
@@ -197,7 +201,10 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
 from tokenspeed.runtime.models.deepseek_v41_monokernel import DeepseekV41Monokernel
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
-from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
+from tokenspeed.runtime.moe.expert_location import (
+    ModelConfigForExpertLocation,
+    get_global_expert_location_metadata,
+)
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
     VisionEmbedder,
@@ -2382,12 +2389,18 @@ class V41HCPost:
         return v41_hc_post(self.x, residual, self.post, self.comb)
 
 
+_MHC_ATTN_MAX_ROWS = 16
+# FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
+_MHC_FFN_MAX_ROWS = 336
+
+
 def _v41_hc_post_pre(
     residual,
     pre_mix,
     pending: V41HCPost | None,
     *,
     hc_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    packed_weight: torch.Tensor | None,
     norm: RMSNorm,
     hc_norm_eps: float,
     hc_eps: float,
@@ -2417,6 +2430,26 @@ def _v41_hc_post_pre(
             pending.reduce_group,
         )
         return residual, x, None, None
+    if packed_weight is not None:
+        _, scale, base = hc_weights
+        shifted = try_mhc_decode_boundary(
+            pending.x,
+            residual,
+            pre_mix,
+            pending.post,
+            pending.comb,
+            packed_weight,
+            scale,
+            base,
+            hc_norm_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm.weight,
+            norm.variance_epsilon,
+        )
+        if shifted is not None:
+            residual, x, pre, post, comb = shifted
+            return residual, x, (pre, post, comb), None
     if not prefer_overlap:
         join = (
             try_mhc_shifted_post_pre_norm_quantize_fp8
@@ -2445,7 +2478,7 @@ def _v41_hc_post_pre(
 class DeepseekV41DecoderLayer(nn.Module):
     """Consume the previous HC post and leave this FFN's post to the next input.
 
-    Decode selects communication fusion, local coefficient overlap, then
+    Decode selects communication fusion, packed mHC, local coefficient overlap, then
     MegaMHC. Prefill and mixed batches select MegaMHC before local operations,
     with coefficient overlap available only for the FFN.
     Ordinary reduction stays inside the producer's stream fork. Only admitted
@@ -2525,9 +2558,32 @@ class DeepseekV41DecoderLayer(nn.Module):
                 )
                 param.weight_loader = default_weight_loader
                 self.register_parameter(f"hc_{name}_{suffix}", param)
+        self.register_buffer("hc_attn_packed_weight", None, persistent=False)
+        self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
         # The model's decode monokernel seam when it launches this layer's FFN
         # half (deepseek_v41_monokernel.py; set after loading).
         self.monokernel: DeepseekV41Monokernel | None = None
+
+    def prepare_decode_mhc_weights(self) -> None:
+        # The packed join reads BF16 and changes the mixer's reduction order.
+        if (
+            self.ffn_norm.weight.dtype != torch.bfloat16
+            or global_server_args_dict["disaggregation_mode"] == "prefill"
+            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            return
+        # Stage starts and Engram consume a materialized residual.
+        if self.engram is None and self.layer_id not in (
+            0,
+            self.ced_decoder_start,
+            self.ced_decoder_start + 1,
+        ):
+            self.hc_attn_packed_weight = prepare_mhc_decode_weight(
+                self.hc_attn_fn, self.hc_sinkhorn_iters, out=self.hc_attn_packed_weight
+            )
+        self.hc_ffn_packed_weight = prepare_mhc_decode_weight(
+            self.hc_ffn_fn, self.hc_sinkhorn_iters, out=self.hc_ffn_packed_weight
+        )
 
     def forward(
         self,
@@ -2641,6 +2697,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.attn.mapping.attn.head_tp_group if defer_attn else None,
             ),
             hc_weights=(self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base),
+            packed_weight=(
+                self.hc_ffn_packed_weight
+                if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
+                else None
+            ),
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
@@ -2768,6 +2829,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             pre_mix,
             pending_post,
             hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
             norm=self.attn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
@@ -3103,6 +3169,7 @@ class DeepseekV41Model(nn.Module):
         ):
             raise ValueError("V4.1 layer count and compression ratios disagree")
         self.config, self.mapping = config, mapping
+        self.expert_placement = get_global_expert_location_metadata()
         self.pp_start_layer, self.pp_end_layer = 0, config.num_hidden_layers
         self.engram_hash = None
         self.dspark_capture_layers = ()
@@ -3134,6 +3201,11 @@ class DeepseekV41Model(nn.Module):
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:
             engram_storage = resolve_engram_host_alloc(mapping.attn.tp_size)
+        self.engram_host_layout: str | None = (
+            engram_storage.layout
+            if isinstance(engram_storage, EngramHostAlloc)
+            else None
+        )
         self.aux_stream = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
         )
@@ -3821,6 +3893,29 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
 class DeepseekV41ForCausalLM(BaseCausalLM):
     """V4.1 language and vision model with strict checkpoint coverage."""
 
+    supports_expert_placement = True
+    # MegaMoE dispatches rank-local attention rows itself.
+    expert_placement_local_rows = True
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        """Return contiguous expert weight and scale slot views.
+
+        Each layer maps to its gate/up weights and scales, then its down weights
+        and scales. The processed weights use MXFP4 and the scales use UE8M0.
+        The views share storage with the strided tensors used by captured
+        kernels, so overwriting a slot updates those kernels' inputs.
+        """
+        return {
+            layer.ffn.layer_index: (
+                layer.ffn.experts.w13_weight.data,
+                layer.ffn.experts.w13_weight_scale.data,
+                layer.ffn.experts.w2_weight.data,
+                layer.ffn.experts.w2_weight_scale.data,
+            )
+            for layer in self.model.layers
+        }
+
     model_cls = DeepseekV41Model
     logits_processor_cls = _DeepseekV41LogitsProcessor
 
@@ -4012,11 +4107,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     "weight_scale",
                 ):
                     raise ValueError(f"Unsupported V4.1 expert parameter: {name}")
+                rank = self.mapping.moe.ep_rank
                 count = self.model.config.n_routed_experts // self.mapping.moe.ep_size
-                for expert in range(
-                    self.mapping.moe.ep_rank * count,
-                    (self.mapping.moe.ep_rank + 1) * count,
-                ):
+                local = range(rank * count, (rank + 1) * count)
+                if self.model.expert_placement is not None:
+                    local = self.model.expert_placement.local_slot_logical_experts(
+                        int(prefix.split(".")[1]), rank
+                    )
+                for expert in local:
                     for shard in ("w1", "w3") if projection == "w13" else ("w2",):
                         field = "scale" if suffix == "weight_scale" else "weight"
                         targets[f"{prefix}.experts.{expert}.{shard}.{field}"] = (
@@ -4152,6 +4250,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         params = dict(self.named_parameters())
         targets = self._checkpoint_targets()
         config = self.model.config
+        placement = self.model.expert_placement
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params,
             expert_schema=ExpertCheckpointSchema(
@@ -4162,7 +4261,12 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 extra_names={},
             ),
             fused_schema=None,
-            num_experts=config.n_routed_experts,
+            num_experts=(
+                config.n_routed_experts
+                if placement is None
+                else placement.num_physical_experts
+            ),
+            expert_placement=placement,
             ep_rank=self.mapping.moe.ep_rank,
             ep_size=self.mapping.moe.ep_size,
             fused_gate_up_as_w13=False,
@@ -4211,11 +4315,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     raise TypeError(
                         f"{raw_name}: expected packed FP4/E8M0, got {tensor.dtype}"
                     )
-                local_count = config.n_routed_experts // self.mapping.moe.ep_size
-                if expert_id // local_count != self.mapping.moe.ep_rank:
+                # Use numeric IDs for ownership and require the original local key to match exactly.
+                canonical = (
+                    f"layers.{layer_id}.ffn.experts.{expert_id}.{expert[3]}.{expert[4]}"
+                )
+                if canonical not in targets:
                     skipped["remote_expert"] += 1
                     continue
-                if name not in targets:
+                if name != canonical:
                     raise ValueError(f"Unexpected V4.1 expert tensor: {raw_name}")
                 tensor = tensor.view(torch.uint8)
                 ffn = self.model.layers[layer_id].ffn
@@ -4370,6 +4477,21 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             elif isinstance(module, DeepseekV41Attention):
                 module.prepare_output_projections()
                 module.prepare_fused_decode()
+            elif isinstance(module, DeepseekV41DecoderLayer):
+                module.prepare_decode_mhc_weights()
+            elif isinstance(module, DeepseekV41Engram):
+                module.prepare_mxfp8_rows(sync=False)
+        if (
+            self.model is not None
+            and self.model.config.engram_layer_ids
+            and self.model.engram_host_layout == "shared"
+            and torch.cuda.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            # One barrier after all Engram layers instead of per-layer barriers
+            # so ranks owning different Engram subsets cannot deadlock.
+            torch.distributed.barrier()
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Allocate the decode monokernel's mailbox on the Iris heap and

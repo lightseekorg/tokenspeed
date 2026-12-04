@@ -30,6 +30,39 @@ use ts_collective::{Group, Mesh};
 /// warns that the request's pages are still pinned.
 pub(crate) const DRAIN_STALL: Duration = Duration::from_secs(30);
 
+/// Opt-in environment variable enabling time-based force-retirement of
+/// uncertain native writes after this many seconds. Unset or `0` disables it
+/// (preserving the default strict DMA-fence invariant).
+///
+/// Caveat: time-based expiry cannot prove hardware DMA cancellation (a very
+/// late RDMA write could still overwrite a reused slot), and on the EPD
+/// receiver side it expires relative to local failure while keeping slotless
+/// `Cancel` retries alive until the encode rank acknowledges. Remove once
+/// Mooncake confirms drained write retirement natively.
+pub(crate) const UNSAFE_RETIREMENT_TIMEOUT_ENV: &str = "TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS";
+
+pub(crate) fn unsafe_retirement_timeout() -> Option<Duration> {
+    parse_unsafe_retirement_timeout(std::env::var(UNSAFE_RETIREMENT_TIMEOUT_ENV).ok().as_deref())
+}
+
+fn parse_unsafe_retirement_timeout(raw: Option<&str>) -> Option<Duration> {
+    let text = raw?.trim();
+    if text.is_empty() || text == "0" {
+        return None;
+    }
+    match text.parse::<u64>() {
+        Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
+        _ => {
+            tracing::error!(
+                env = UNSAFE_RETIREMENT_TIMEOUT_ENV,
+                value = text,
+                "ignoring invalid unsafe retirement timeout; expected a positive integer number of seconds"
+            );
+            None
+        }
+    }
+}
+
 /// A failed or cancelled transfer whose readers or writers may still touch
 /// its request's pages ([`PdEvent::Stopped`] has not been reported).
 pub(crate) struct Draining {
@@ -423,5 +456,23 @@ mod tests {
         let mut fresh = None;
         assert!(stalled_drains(&list[..1], &mut fresh, now).is_empty());
         assert_eq!(fresh, None);
+    }
+
+    #[test]
+    fn unsafe_retirement_timeout_is_disabled_by_default_and_parses_positive_seconds() {
+        assert_eq!(parse_unsafe_retirement_timeout(None), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("   ")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("0")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("-10")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("abc")), None);
+        assert_eq!(
+            parse_unsafe_retirement_timeout(Some("300")),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            parse_unsafe_retirement_timeout(Some(" 180 ")),
+            Some(Duration::from_secs(180))
+        );
     }
 }
