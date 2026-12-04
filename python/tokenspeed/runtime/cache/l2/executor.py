@@ -74,6 +74,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed.runtime.cache.host_allocation import (
     HOST_BUFFER_ALIGNMENT_BYTES,
     host_register_enabled,
+    pages_on_node,
     registered_host_bytes,
 )
 from tokenspeed.runtime.cache.host_storage import (
@@ -281,9 +282,12 @@ def _min_over_ranks(value: int, cpu_group) -> int:
     return int(tensor.item())
 
 
-def allocate_blob_arena(rows: int, nbytes: int) -> torch.Tensor:
-    """The pinned ``[rows, nbytes]`` uint8 slot-state arena."""
-    return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
+def allocate_blob_arena(
+    rows: int, nbytes: int, *, numa_node: int | None
+) -> torch.Tensor:
+    """The pinned ``[rows, nbytes]`` uint8 slot-state arena, its pages on ``numa_node``."""
+    with pages_on_node(numa_node):
+        return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
 
 
 class HostCacheExecutor:
@@ -641,7 +645,7 @@ class HostCacheExecutor:
             # One row per retracted request, indexed by the op's snapshot_slot.
             # The scheduler numbers slots from 1, like request-pool indices.
             self.blob_arena = allocate_blob_arena(
-                self.max_retracted_requests + 1, self.blob_bytes
+                self.max_retracted_requests + 1, self.blob_bytes, numa_node=host_node
             )
         if l2_tier:
             logger.info(

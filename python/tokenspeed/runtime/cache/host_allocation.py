@@ -79,12 +79,12 @@ def allocate_host_buffer(
             raise ValueError("Chunked Host registration requires NVIDIA CUDA")
         if register_chunk_bytes % mmap.PAGESIZE:
             raise ValueError("Host registration chunks must be OS-page aligned")
-        with _pages_on_node(numa_node):
+        with pages_on_node(numa_node):
             backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
             backing.register(register_chunk_bytes, serialize=serialize)
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
-    with _pages_on_node(numa_node):
+    with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
     if not align:
         return backing
@@ -93,7 +93,7 @@ def allocate_host_buffer(
 
 
 @contextmanager
-def _pages_on_node(numa_node: int | None):
+def pages_on_node(numa_node: int | None):
     """Bind the pages this thread allocates to ``numa_node``, then restore its policy.
 
     Binding, unlike preferring, reclaims the node's page cache instead of
