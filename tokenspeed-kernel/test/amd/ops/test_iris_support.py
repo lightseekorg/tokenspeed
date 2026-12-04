@@ -24,6 +24,7 @@ import subprocess
 import sys
 
 import pytest
+from iris_dist_utils import require_iris
 
 
 def test_iris_support_imports_without_the_iris_modules():
@@ -40,7 +41,7 @@ def test_iris_support_imports_without_the_iris_modules():
 
 
 def test_iris_support_set_matches_the_policy_table():
-    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    require_iris()
     from tokenspeed_kernel.ops.communication import iris_support
     from tokenspeed_kernel.ops.communication._iris import all_reduce
 

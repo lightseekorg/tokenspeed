@@ -23,6 +23,7 @@
 import re
 
 import pytest
+from iris_dist_utils import require_iris
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -37,7 +38,7 @@ _ARCHS = ("gfx950", "gfx1250")
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    require_iris()
 
 
 def _compile_allgather_columns(arch_name, world_size, input_published):

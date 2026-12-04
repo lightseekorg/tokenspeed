@@ -27,6 +27,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import require_iris
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import polling_cycles, votes_with_subgroup_mask
 
@@ -37,7 +38,18 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    require_iris()
+
+
+@pytest.fixture
+def lamport_on_cpu():
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import ProducerLamport
+
+    # A CPU allocator suffices to check validation before any kernel launch.
+    peers = SimpleNamespace(
+        ctx=torch, world_size=2, device=torch.device("cpu"), rank=0, addresses=(0, 0)
+    )
+    return ProducerLamport(peers, max_numel=512)
 
 
 @pytest.mark.parametrize(
@@ -50,18 +62,24 @@ def _require_iris():
         (512, 0, 1, "16-byte aligned"),
     ],
 )
-def test_lamport_rejects_invalid_payloads(numel, input_offset, output_offset, message):
-    from tokenspeed_kernel.ops.communication._iris.all_reduce import ProducerLamport
-
-    # A CPU allocator suffices to check validation before any kernel launch.
-    peers = SimpleNamespace(
-        ctx=torch, world_size=2, device=torch.device("cpu"), rank=0, addresses=(0, 0)
-    )
-    lamport = ProducerLamport(peers, max_numel=512)
+def test_lamport_rejects_invalid_payloads(
+    lamport_on_cpu, numel, input_offset, output_offset, message
+):
     inputs = torch.empty(numel + input_offset, dtype=torch.bfloat16)[input_offset:]
     out = torch.empty(numel + output_offset, dtype=torch.bfloat16)[output_offset:]
     with pytest.raises(ValueError, match=message):
-        lamport.run(inputs, out)
+        lamport_on_cpu.run(inputs, out)
+
+
+def test_lamport_rejects_strided_views_and_short_input(lamport_on_cpu):
+    storage = torch.empty((2, 1024), dtype=torch.bfloat16)
+    inputs, out = storage.unbind()
+    with pytest.raises(ValueError, match="must be contiguous"):
+        lamport_on_cpu.run(inputs[::2], out[:512])
+    with pytest.raises(ValueError, match="must be contiguous"):
+        lamport_on_cpu.run(inputs[:512], out[::2])
+    with pytest.raises(ValueError, match="at least as many elements"):
+        lamport_on_cpu.run(inputs[:511], out[:512])
 
 
 # Every rank's binary once, and both kernels on the first and last rank, whose

@@ -542,6 +542,12 @@ class ProducerLamport:
             raise ValueError(
                 "Lamport output must contain whole 512-element tiles within mailbox capacity"
             )
+        if not inputs.is_contiguous() or not out.is_contiguous():
+            raise ValueError("Lamport input and output must be contiguous")
+        if inputs.numel() < out.numel():
+            raise ValueError(
+                "Lamport input must contain at least as many elements as output"
+            )
         if (
             inputs.data_ptr() % self.TRANSACTION_BYTES
             or out.data_ptr() % self.TRANSACTION_BYTES
