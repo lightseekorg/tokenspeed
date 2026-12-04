@@ -67,6 +67,35 @@ pub struct PeerTransfers {
     pub pusher: Arc<dyn PagePusher>,
 }
 
+/// The device-side description of the mapped peer arena and its ABI.
+pub struct RegistrationGeometry {
+    /// The device fields of this member.
+    pub device: Vec<geometry::DeviceField>,
+    /// The host pool, when present.
+    pub host: Option<geometry::HostPool>,
+    /// All local transfer registrations, including the host pool.
+    pub regions: Vec<(usize, usize)>,
+    /// The layout contract serialized by the device-side cache builder.
+    pub contract: Vec<u8>,
+    /// Virtual block capacities of the host cache groups.
+    pub host_bounds: Vec<i64>,
+    /// The cache ABI and committed checkpoint identity.
+    pub semantic: [u8; 32],
+}
+
+/// Owns the native transport of a peer that follows KV memory transitions.
+pub trait Registration: Send {
+    /// Retire the old registrations while their memory is still mapped.
+    fn release(&mut self) -> Result<(), String>;
+    /// Register the restored arena under a fresh native session.
+    fn prepare(
+        &mut self,
+        geometry: RegistrationGeometry,
+    ) -> Result<Arc<registered::Replica>, String>;
+}
+
+type PublishedLayout = Arc<Mutex<Option<(v1::Generation, Arc<registered::Replica>)>>>;
+
 /// What a replica's peer sharing runs with.
 #[derive(Debug, Clone)]
 pub struct PeerSettings {
@@ -335,8 +364,7 @@ impl PeerFence {
 
 fn start_endpoint(
     listener: PeerListener,
-    layout: Arc<registered::Replica>,
-    generation: v1::Generation,
+    published: PublishedLayout,
 ) -> Result<VersionedChannel, PeerError> {
     let channel = listener.versioned_channel();
     let PeerListener {
@@ -356,6 +384,10 @@ fn start_endpoint(
                         if let Some(v1::Message::LayoutReq(id, to)) =
                             v1::Message::decode(payload, false)
                         {
+                            let published = published.lock();
+                            let Some((generation, layout)) = published.as_ref() else {
+                                continue;
+                            };
                             let reply = v1::Message::LayoutReply(
                                 id,
                                 generation.clone(),

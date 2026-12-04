@@ -492,7 +492,7 @@ class ServerArgs:
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
     model_loader_extra_config: str | dict | None = None
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
     kv_cache_quant_method: str = "none"
@@ -3113,6 +3113,47 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (self.device == "npu", "Ascend"),
+                    (
+                        self.disaggregation_mode in ("prefill", "decode"),
+                        "a Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.peer_prefix_landing_tier == "device",
+                        "--peer-prefix-landing-tier device",
+                    ),
+                    (
+                        self.weight_memory_policy == "discard",
+                        "--weight-memory-policy discard",
+                    ),
+                    (self.model_update_config is not None, "--model-update-config"),
+                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
+                    (
+                        self.model_update_draft_weights == "retain",
+                        "--model-update-draft-weights retain",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (
@@ -3140,10 +3181,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused
@@ -4156,7 +4193,7 @@ class ServerArgs:
         parser.add_argument(
             "--trust-remote-code",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=ServerArgs.trust_remote_code,
             help="Whether or not to allow for custom models defined on the Hub in their own modeling files.",
         )
         parser.add_argument(
@@ -4177,13 +4214,16 @@ class ServerArgs:
             "--kv-cache-dtype",
             type=str,
             default=ServerArgs.kv_cache_dtype,
-            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8"],
+            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
             help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
             'rows (fp16 activations convert on write). "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
-            "requires an MHA attention backend.",
+            "requires an MHA attention backend. "
+            '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
+            "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
+            "stores the scales inline. The plane-based layout uses separate scales.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",
@@ -5315,10 +5355,10 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             dest="qwen4_exp_flat_kv",
             default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp layout (on by default): target/draft KV, recurrent, PLE "
-            "and QSA caches share one plane, preserving logical groups. "
-            "Full-history block IDs translate to contiguous atom pages; state "
-            "and recent windows use explicit strides. Requires PP=1 and non-MXFP8 KV. "
+            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
+            "one plane per pipeline stage by default. Full-history block IDs "
+            "translate to contiguous atom pages. State and recent windows use "
+            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
             "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(

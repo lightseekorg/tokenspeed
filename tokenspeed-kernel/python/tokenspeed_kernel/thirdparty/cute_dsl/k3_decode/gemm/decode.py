@@ -19,8 +19,12 @@ Both accumulate BF16 products in FP32 and round once to BF16; only the order in 
 the K partials are summed differs."""
 
 import torch
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.projection import (
+    PreparedProjection,
+    deepest_stages,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.splitk import CTA_K
 
-from .projection import PreparedProjection
 from .warp_splitk import (
     _CTA_RESERVED_SMEM,
     _SM_SMEM_BYTES,
@@ -51,6 +55,17 @@ def warp_tactic(m, n, k, sms):
         best = WarpSplitKTactic(output, token, k_tile, 2, 2)
     check_tactic(best, n, k)
     return best
+
+
+def split_tactic(m: int, n: int, k: int, sms: int) -> tuple[int, int, int, int]:
+    """Cluster split-K tactic (M tile, N tile, split, stages) of ``m`` rows of an
+    [n, k] weight: 64-row weight tiles, one token tile holding ``m``, the deepest
+    K split in {4, 2, 1} whose grid fits the SMs and the deepest ring beside its
+    mailbox."""
+    token = next(t for t in (8, 16, 32, 64) if m <= t)
+    tiles, k_tiles = -(-n // 64), k // CTA_K
+    split = next((s for s in (4, 2, 1) if k_tiles % s == 0 and tiles * s <= sms), 1)
+    return 64, token, split, deepest_stages(64, token, split)
 
 
 def warp_eligible(n, k):

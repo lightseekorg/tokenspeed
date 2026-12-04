@@ -442,9 +442,11 @@ class DeviceHandle:
         host_cache_executor=None,
         kv_transfer=None,
         weight_memory: WeightMemoryState | None = None,
+        rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
     ) -> None:
+        self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
@@ -984,6 +986,13 @@ class DeviceHandle:
             self._kv_transfer.release_cache_registration()
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
+
+    def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
+        """Fence restored KV and describe the mappings the peer will register."""
+        if self._rebuild_peer_geometry is None:
+            raise RuntimeError("Peer KV re-registration is unavailable")
+        self.synchronize()
+        return self._rebuild_peer_geometry(weight_version)
 
     def before_kv_resume(self) -> None:
         """Keep KV unmapped while discarded or partially updated weights are invalid."""
@@ -2378,6 +2387,7 @@ def build_device_side(
         )
 
     peer_geometry = None
+    rebuild_peer_geometry = None
     peer_deployment_id = None
     if peer_outbox is not None:
         from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
@@ -2404,13 +2414,25 @@ def build_device_side(
         from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
         state_abi = attention.peer_state_abi
-        semantic_id = peer_semantic_id(
-            server_args.served_model_name,
-            model_config.revision,
-            server_args.weight_version,
-            state_abi,
-            paired_weights=draft_model_config is not None,
-        )
+        if server_args.enable_memory_saver:
+            if not state_abi:
+                raise ValueError(
+                    "Peer memory saver requires a versioned cache state ABI"
+                )
+            # Dynamic peers require positive retirement evidence from both
+            # ends. Static peers can release early or use an expiry bound.
+            state_abi = {**state_abi, "requires_explicit_peer_read_retirement": True}
+
+        def identity_for_version(version: str) -> bytes:
+            return peer_semantic_id(
+                server_args.served_model_name,
+                model_config.revision,
+                version,
+                state_abi,
+                paired_weights=draft_model_config is not None,
+            )
+
+        semantic_id = identity_for_version(server_args.weight_version)
         if semantic_id and (
             draft_model_config is None or server_args.speculative_algorithm == "DFLASH"
         ):
@@ -2436,31 +2458,39 @@ def build_device_side(
         transfer_contract = CacheTransferContract(
             arena.plan, tuple(arena.cache_group_specs), schema
         ).to_wire_bytes()
-        peer_geometry = build_peer_geometry(
-            scheduler_group_ids=tuple(
-                spec.group_id for spec in arena.runtime_contract.group_specs
-            ),
-            groups=layout.groups,
-            field_addresses={
-                field.field_id: arena.field_address(field.field_id)
-                for group in layout.groups
-                for field in group.fields
-            },
-            device_regions=arena.registration_regions(),
-            host_storage=host_cache.storage if host_cache is not None else None,
-            transfer_contract=transfer_contract,
-            semantic_id=semantic_id,
-            host_virtual_bounds=(
-                host_cache.ownership.host_virtual_counts
-                if host_cache is not None
-                else ()
-            ),
-            host_region_planner=(
-                get_peer_host_region_planner(server_args.device)
-                if host_cache is not None
-                else None
-            ),
-        )
+
+        def describe_peer_geometry(digest: bytes) -> PeerGeometry:
+            return build_peer_geometry(
+                scheduler_group_ids=tuple(
+                    spec.group_id for spec in arena.runtime_contract.group_specs
+                ),
+                groups=layout.groups,
+                field_addresses={
+                    field.field_id: arena.field_address(field.field_id)
+                    for group in layout.groups
+                    for field in group.fields
+                },
+                device_regions=arena.registration_regions(),
+                host_storage=host_cache.storage if host_cache is not None else None,
+                transfer_contract=transfer_contract,
+                semantic_id=digest,
+                host_virtual_bounds=(
+                    host_cache.ownership.host_virtual_counts
+                    if host_cache is not None
+                    else ()
+                ),
+                host_region_planner=(
+                    get_peer_host_region_planner(server_args.device)
+                    if host_cache is not None
+                    else None
+                ),
+            )
+
+        peer_geometry = describe_peer_geometry(semantic_id)
+        if server_args.enable_memory_saver:
+
+            def rebuild_peer_geometry(weight_version: str) -> PeerGeometry:
+                return describe_peer_geometry(identity_for_version(weight_version))
 
     kv_transfer = kv_transfer_builder(
         server_args,
@@ -2574,6 +2604,7 @@ def build_device_side(
             host_cache_executor=host_cache_executor,
             kv_transfer=kv_transfer,
             weight_memory=weight_memory,
+            rebuild_peer_geometry=rebuild_peer_geometry,
             forward_reloader=(
                 _forward_reloader(server_args, global_rank)
                 if server_args.allow_reload_forward

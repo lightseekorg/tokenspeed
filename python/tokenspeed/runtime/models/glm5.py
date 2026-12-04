@@ -37,12 +37,17 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     workspace_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import mla_query_absorb_folds
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    mla_absorb_prologue_folds,
+    mla_absorb_rope_set_kv_buffer,
+    mla_query_absorb_folds,
+)
 from tokenspeed_kernel.ops.attention.prologue import mla_prologue_kernel
 from tokenspeed_kernel.ops.attention.prologue.checks import check_mla_request
 from tokenspeed_kernel.ops.attention.prologue.types import (
     KVCacheFormat,
     LatentKVCache,
+    RopeStyle,
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
@@ -193,6 +198,9 @@ class GlmDsaPrefillTopK:
     kv_seq_lens: torch.Tensor
     max_seq_len: int
     kv_workspace_slots: torch.Tensor
+    # The selection as global KV slots (-1 where empty), mapped once for every
+    # layer that shares this top-k.
+    topk_slots: torch.Tensor
     row_starts: torch.Tensor | None = None
     row_ends: torch.Tensor | None = None
     candidate_lens_cpu: torch.Tensor | None = None
@@ -1324,6 +1332,14 @@ class GlmDsaSparseAttentionMixin:
             kv_seq_lens=kv_seq_lens,
             max_seq_len=max_seq_len,
             kv_workspace_slots=kv_workspace_slots,
+            topk_slots=workspace_topk_to_global_slots(
+                workspace_indices=workspace_indices,
+                kv_workspace_slots=kv_workspace_slots,
+                page_table=None if row_requests is None else slot_page_table,
+                page_size=slot_page_size,
+                row_starts=row_starts,
+                row_requests=row_requests,
+            ),
             row_starts=row_starts,
             row_ends=row_ends,
             candidate_lens_cpu=candidate_lens_cpu,
@@ -1522,6 +1538,94 @@ class GlmDsaSparseAttentionMixin:
         )
         write = {"mla_rope": launch, "mla_absorb": mla_absorb}
         return query, write, fp8 or mla_absorb is not None
+
+    def _absorbing_decode_prologue(
+        self,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """``forward_absorb_qkv_proj`` of a decode round's own rows in one
+        launch (``mla_absorb_rope_set_kv_buffer``): the query absorption,
+        then ``triton_mla_prologue``'s RoPE and latent write, whose bytes it
+        keeps. None where the rows take the separate launches: an exchange or
+        a query shard, bitwise numerics (an ``absorption_kernel_plan``),
+        another prologue solution, or rows ``mla_absorb_prologue_folds``
+        refuses.
+        """
+        mqa = self.attn_mqa
+        num_tokens = q.shape[0]
+        if (
+            num_tokens == 0
+            or self.absorption_kernel_plan is not None
+            or self.head_tp_exchanges(ctx)
+            or ctx.query_shard is not None
+        ):
+            return None
+        cache = mqa._local_target(out_cache_loc[:num_tokens], ctx)
+        if not isinstance(cache, LatentKVCache) or cache.format not in (
+            KVCacheFormat.NATIVE,
+            KVCacheFormat.FP8,
+        ):
+            return None
+        rotary = None if mqa.rotary_emb is None else mqa.rotary_emb.as_rotary(positions)
+        if rotary is not None and rotary.mrope is not None:
+            return None
+        kernel = mla_prologue_kernel(
+            q.dtype,
+            num_tokens,
+            self.num_local_heads,
+            expanded=None,
+            rotary=rotary,
+            cache=cache,
+            solution=None,
+            override=None,
+        )
+        q_nope, q_pe = q.view(-1, self.num_local_heads, self.qk_head_dim).split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+        if kernel != "triton_mla_prologue" or not mla_absorb_prologue_folds(
+            q_nope, self.w_kc
+        ):
+            return None
+        rank = self.kv_lora_rank
+        shape = (num_tokens, self.num_local_heads, rank + self.qk_rope_head_dim)
+        fp8 = cache.format is KVCacheFormat.FP8
+        query = torch.empty(
+            shape, dtype=torch.float8_e4m3fn if fp8 else q.dtype, device=q.device
+        )
+        # The check reads the layout of the BF16 query the prologue takes,
+        # which this launch never materializes.
+        check_mla_request(
+            torch.empty(shape, dtype=q.dtype, device="meta"),
+            q_pe,
+            latent_cache,
+            None,
+            rotary,
+            cache,
+        )
+        latent = latent_cache.unsqueeze(1)
+        launch = mla_rope_set_kv_buffer_args(
+            # NoPE never reads positions; the launch only takes their length.
+            positions=cache.slots if rotary is None else rotary.positions,
+            q_rope=q_pe,
+            k_rope=latent[..., rank:],
+            cos_sin_cache=None if rotary is None else rotary.cos_sin_cache,
+            is_neox=rotary is not None and rotary.style is RopeStyle.NEOX,
+            fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
+                k_nope=latent[..., :rank],
+                kv_buffer=cache.kv_cache.squeeze(-2),
+                cache_loc=cache.slots,
+                q_nope=None,
+                sanitize=cache.sanitize,
+                write_mask=cache.write_mask,
+            ),
+            q_rope_out=query[..., rank:],
+        )
+        mla_absorb_rope_set_kv_buffer(launch, q_nope, self.w_kc, query[..., :rank])
+        return query
 
     def forward_dsa_core(
         self,
@@ -1890,6 +1994,14 @@ class GlmDsaSparseAttentionMixin:
                         decode_query,
                     )
             elif decode_query is None:
+                decode_query = self._absorbing_decode_prologue(
+                    q[decode_start:decode_end],
+                    latent_cache[decode_start:decode_end],
+                    positions[decode_start:decode_end],
+                    decode_ctx,
+                    decode_locs,
+                )
+            if decode_query is None:
                 decode_query = self.forward_absorb_qkv_proj(
                     q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
@@ -1952,14 +2064,7 @@ class GlmDsaSparseAttentionMixin:
             ctx,
             output,
             kv_seq_lens=prefill_topk.kv_seq_lens,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=prefill_topk.workspace_indices,
-                kv_workspace_slots=prefill_topk.kv_workspace_slots,
-                page_table=prefill_topk.slot_page_table,
-                page_size=prefill_topk.slot_page_size,
-                row_starts=prefill_topk.row_starts,
-                row_requests=prefill_topk.row_requests,
-            ),
+            topk_slots=prefill_topk.topk_slots,
             topk_lens=prefill_topk.topk_lens,
             max_seq_len=prefill_topk.max_seq_len,
         )
@@ -2104,6 +2209,13 @@ class GlmDsaSparseAttentionMixin:
 class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
     _RAGGED_PREFILL_BACKENDS = ("trtllm_mla", "tokenspeed_mla", "dsa")
     rope_is_neox_style = False
+
+    def owned_decode_value_weight(self) -> torch.Tensor | None:
+        """The absorbed ``w_vc``: a backend that ``projects_decode_values``
+        merges the decode's key splits straight into the value projection
+        (one launch for the split reduction and ``w_vc``), and an owned
+        top-k's KVP combine projects as it merges."""
+        return self.w_vc
 
     def __init__(
         self,

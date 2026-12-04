@@ -9,13 +9,17 @@ import torch
 from typing_extensions import override
 
 from tokenspeed.runtime.layers.attention.configs.base import (
+    AttnConfig,
     SoftmaxAttnConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
     LinearAttnConfig,
 )
+from tokenspeed.runtime.layers.attention.configs.mha import MHACacheFormat
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    FP4_KV_SCALE_BLOCK_SIZE,
+    FP4_VALUE_SCALE_PLANE,
     CacheFieldSpec,
     cache_dtype_bytes,
     cache_dtype_name,
@@ -195,7 +199,7 @@ class QwenGDNRecipe(CacheRecipe):
         )
 
     @cached_property
-    def _kv_shape(self) -> tuple[int, ...]:
+    def _kv_shape(self) -> tuple[int, int, int]:
         spec = self.attn_config.component(SoftmaxAttnConfig)
         return (
             self.prefix_granularity,
@@ -204,7 +208,7 @@ class QwenGDNRecipe(CacheRecipe):
         )
 
     @cached_property
-    def _draft_kv_shape(self) -> tuple[int, ...]:
+    def _draft_kv_shape(self) -> tuple[int, int, int]:
         spec = self.draft_attn_config.component(SoftmaxAttnConfig)
         return (
             self.prefix_granularity,
@@ -217,7 +221,13 @@ class QwenGDNRecipe(CacheRecipe):
         self, layer_id: int, group_id: str, occurrence: int
     ) -> tuple[CacheFieldSpec, ...]:
         if layer_id >= len(self.target_layer_types):
-            return self._draft_fields(layer_id, occurrence)
+            assert self.draft_attn_config is not None
+            return self._kv_fields(
+                layer_id,
+                occurrence,
+                config=self.draft_attn_config,
+                shape=self._draft_kv_shape,
+            )
         if self.layer_types[layer_id] == LINEAR_ATTENTION:
             conv_shape, conv_dtype, ssm_shape, ssm_dtype = self._state_shapes
             return (
@@ -235,56 +245,83 @@ class QwenGDNRecipe(CacheRecipe):
                     exact_page_stride=False,
                 ),
             )
-        kv_dtype = scatter_stored_dtype_name(self.attn_config.kv_cache_dtype)
-        return (
-            CacheFieldSpec(
-                f"layer.{layer_id}.k",
-                f"unit.{2 * occurrence}",
-                self._kv_shape,
-                kv_dtype,
-            ),
-            CacheFieldSpec(
-                f"layer.{layer_id}.v",
-                f"unit.{2 * occurrence + 1}",
-                self._kv_shape,
-                kv_dtype,
-            ),
+        return self._kv_fields(
+            layer_id, occurrence, config=self.attn_config, shape=self._kv_shape
         )
 
-    def _draft_fields(
-        self, layer_id: int, occurrence: int
+    @property
+    def _fp4_inline_scales(self) -> bool:
+        return False
+
+    def _kv_fields(
+        self,
+        layer_id: int,
+        occurrence: int,
+        *,
+        config: AttnConfig,
+        shape: tuple[int, int, int],
     ) -> tuple[CacheFieldSpec, ...]:
-        """One MTP draft layer's full-attention KV, mxfp8 scales included."""
-        config = self.draft_attn_config
-        mxfp8 = bool(config.kv_cache_mxfp8)
-        kv_dtype = (
-            cache_dtype_name(torch.float8_e4m3fn)
-            if mxfp8
-            else scatter_stored_dtype_name(config.kv_cache_dtype)
-        )
-        fields = (
-            CacheFieldSpec(
-                f"layer.{layer_id}.k",
-                f"unit.{2 * occurrence}",
-                self._draft_kv_shape,
-                kv_dtype,
-            ),
-            CacheFieldSpec(
-                f"layer.{layer_id}.v",
-                f"unit.{2 * occurrence + 1}",
-                self._draft_kv_shape,
-                kv_dtype,
-            ),
-        )
-        if not mxfp8:
-            return fields
-        return fields + mxfp8_kv_scale_fields(
-            layer_id=layer_id,
-            occurrence=occurrence,
-            kv_heads=self._draft_kv_shape[1],
-            head_dim=config.component(SoftmaxAttnConfig).head_dim,
-            prefix_granularity=self.prefix_granularity,
-        )
+        """Declare the K/V payload and scale fields for one attention layer."""
+        cache_format = MHACacheFormat.from_config(config)
+        rows_per_page, kv_heads, head_dim = shape
+        payload_shape = shape
+        scale_shape = None
+        if cache_format is MHACacheFormat.FP4:
+            if self.layer_types[layer_id] != FULL_ATTENTION:
+                raise ValueError("FP4 KV cache requires full-attention layers")
+            if min(rows_per_page, kv_heads, head_dim) <= 0:
+                raise ValueError("FP4 KV page dimensions must be positive")
+            if rows_per_page % 4:
+                raise ValueError(
+                    "FP4 KV pages must contain whole four-token scale groups"
+                )
+            if head_dim % FP4_KV_SCALE_BLOCK_SIZE:
+                raise ValueError(
+                    "FP4 head_dim must be a multiple of "
+                    f"{FP4_KV_SCALE_BLOCK_SIZE}, got {head_dim}"
+                )
+            payload_bytes = head_dim // 2
+            scales_per_head = head_dim // FP4_KV_SCALE_BLOCK_SIZE
+            if self._fp4_inline_scales:
+                payload_bytes += scales_per_head
+            else:
+                # Separate V scales interleave four consecutive tokens.
+                scale_shape = (rows_per_page, kv_heads, scales_per_head)
+            payload_shape = (rows_per_page, kv_heads, payload_bytes)
+            payload_dtype = "uint8"
+        elif cache_format is MHACacheFormat.MXFP8:
+            payload_dtype = cache_dtype_name(torch.float8_e4m3fn)
+        else:
+            payload_dtype = scatter_stored_dtype_name(config.kv_cache_dtype)
+
+        fields = []
+        for segment, side in enumerate(("k", "v"), start=2 * occurrence):
+            field_id = f"layer.{layer_id}.{side}"
+            plane_id = f"unit.{segment}"
+            fields.append(
+                CacheFieldSpec(field_id, plane_id, payload_shape, payload_dtype)
+            )
+            if scale_shape is not None:
+                scale_plane = "k_scale" if side == "k" else FP4_VALUE_SCALE_PLANE
+                fields.append(
+                    CacheFieldSpec(
+                        f"layer.{layer_id}.{scale_plane}",
+                        f"{plane_id}.{side}_scale",
+                        scale_shape,
+                        "uint8",
+                    )
+                )
+        if cache_format is MHACacheFormat.MXFP8:
+            fields.extend(
+                mxfp8_kv_scale_fields(
+                    layer_id=layer_id,
+                    occurrence=occurrence,
+                    kv_heads=kv_heads,
+                    head_dim=head_dim,
+                    prefix_granularity=rows_per_page,
+                )
+            )
+        return tuple(fields)
 
     # ---- speculative verify workspace ----
 
