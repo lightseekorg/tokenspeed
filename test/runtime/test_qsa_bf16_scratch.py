@@ -850,6 +850,7 @@ def test_direct_route_has_no_context_limit(kernels):
         seq_lens=unused,
         lengths=lengths,
         scale=1.0,
+        sparse_metadata=None,
     )
     assert output is not None and kernels.direct.count == 1
     assert kernels.copy.count == 0
@@ -903,6 +904,7 @@ def test_long_contexts_for_few_rows_keep_the_fp8_path(kernels):
         seq_lens=unused,
         lengths=lengths,
         scale=1.0,
+        sparse_metadata=None,
     )
     assert output is None and kernels.copy.count == 0
 
@@ -1100,6 +1102,7 @@ class _GpuCall:
             seq_lens=self.seq_lens,
             lengths=self.lengths,
             scale=0.0625,
+            sparse_metadata=None,
         )
 
     def fp8_prefill(self, override):

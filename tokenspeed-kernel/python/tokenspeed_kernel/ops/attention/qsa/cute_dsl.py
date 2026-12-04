@@ -707,7 +707,27 @@ def can_use_cute_dsl_qsa_byte_union(
     metadata: QSASparseMetadata,
     pages: int,
 ) -> bool:
-    """Check the layout and shared-memory budget using only host metadata."""
+    """Check SM107 byte-union prefill eligibility without reading device values.
+
+    Args:
+        q: BF16 queries shaped [rows, 24, 256].
+        k: Physical E4M3FN keys shaped [slots, 2, 256] with unit descale.
+        v: Values with the same shape and dtype as k.
+        metadata: Logical block selections, page table and device query offsets.
+        pages: Length of the longest visible KV sequence in the batch,
+            including its cached prefix, rounded up to whole logical pages.
+
+    Returns:
+        True for contiguous, 16-byte-aligned Q/K/V on SM107 when device query
+        offsets are present, the page size is divisible by four, and the
+        selection has at most 512 four-token block columns. The page-rounded
+        token count must fit in int32 and the builder must fit in the device's
+        per-block opt-in shared memory.
+
+    Raises:
+        ValueError: The layout is eligible but the page table has fewer than
+            ``pages`` columns.
+    """
     if (
         not _PLATFORM.is_nvidia
         or not q.is_cuda

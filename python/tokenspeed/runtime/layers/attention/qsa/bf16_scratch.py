@@ -336,7 +336,7 @@ class QSABf16PrefillScratch:
         seq_lens: torch.Tensor,
         lengths: QSAExtendLengths | None,
         scale: float,
-        sparse_metadata: QSASparseMetadata | None = None,
+        sparse_metadata: QSASparseMetadata | None,
     ) -> torch.Tensor | None:
         """Attend over the scratch, or return None for the FP8 prefill kernel.
 
@@ -353,7 +353,8 @@ class QSABf16PrefillScratch:
             seq_lens: Its device lengths, which ``lengths`` mirrors.
             lengths: The forward's host lengths; None outside a pure extend.
             scale: Softmax scale.
-            sparse_metadata: Logical candidates for grouped FP8 prefill, when available.
+            sparse_metadata: Logical candidates for grouped FP8 prefill. Pass
+                None to use the physical slots.
 
         Returns:
             A view of the scratch output holding the attention, or None. The

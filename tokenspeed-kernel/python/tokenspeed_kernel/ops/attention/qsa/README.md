@@ -573,22 +573,24 @@ so the runtime's scratch path allocates nothing while serving.
 ### Six-query FP8 prefill on SM107
 
 The registered SM107 kernel `cute_dsl_qsa_byte_union_prefill` groups six
-consecutive queries per request. It packs their BF16 query heads and builds
-their physical slot union in one CuTe DSL kernel launch. A membership byte for each
-token selects which of the six queries may attend to it, including private
-causal tails. Page sizes are multiples of four tokens. The builder retains
-a block when its page ID is positive and all four physical slots fit in int32.
-A 128-token by 72-head CuTe kernel gathers physical E4M3FN
-keys and values, converts each tile once per KV head and writes BF16 output
-directly to its original row. Each group stages its live union tiles. An empty
-group executes one zero-masked tile and writes zero output.
-The shared-memory allocation covers up to 512 four-token blocks per query.
-The target's FP8 prefill plan selects this kernel for pure eager extends
-within its row budget. The host's longest visible sequence bounds the page
-bitmap. Calls whose page geometry or bitmap cannot fit the builder use the
-physical-slot prefill tactic. The grouped route reuses the reserved output
-and frees its temporary union and packed queries after the call. Its reduction
-order can change BF16 rounding relative to the physical-slot tactic.
+consecutive queries per request. One CuTe DSL launch packs their BF16 query
+heads and builds their physical slot union. Each token's membership byte
+identifies the queries that may attend to it, including private causal tails.
+The builder retains a block when its page ID is positive and all four physical
+slots fit in int32.
+
+The target's FP8 prefill plan selects this kernel for pure eager extends within
+its row budget. The builder supports up to 512 four-token blocks per query and
+page sizes divisible by four tokens. The longest visible KV sequence bounds
+the page bitmap. Unsupported page geometry or a bitmap that exceeds the
+builder's shared-memory budget sends the call to the physical-slot tactic.
+
+A 128-token by 72-head CuTe kernel gathers physical E4M3FN keys and values
+and converts each live tile once per KV head. It writes BF16 results to their
+original rows in the reserved output. An empty group executes one zero-masked
+tile and writes zeros. The temporary union and packed queries are released
+after the call. The grouped reduction order can change BF16 rounding relative
+to the physical-slot tactic.
 
 Three softmax warpgroups each handle 24 consecutive heads in eight-column
 TMEM stripes. Each four-head slice shares one query membership bit. A
