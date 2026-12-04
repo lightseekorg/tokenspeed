@@ -41,10 +41,46 @@ use crate::executor::{Direction, IoError, JobReport, Pressure, Stats};
 /// What a job runs once it ended: its report.
 pub(crate) type Done = Box<dyn FnOnce(JobReport) + Send>;
 
+struct IsolatedGate {
+    func: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl Drop for IsolatedGate {
+    fn drop(&mut self) {
+        if let Some(func) = self.func.take() {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(func))) {
+                if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+                    tracing::error!("disk job issue gate destructor panicked");
+                })) {
+                    drop_panic_payload(log_payload);
+                }
+                drop_panic_payload(payload);
+            }
+        }
+    }
+}
+
 /// Optional predicate evaluated under the queue lock at admission and when
 /// claiming each queued chunk for issue. Returning `false` cancels the job's
 /// remaining queued chunks without issuing them to the kernel.
-pub(crate) type IssueGate = Arc<dyn Fn() -> bool + Send + Sync>;
+///
+/// Panic isolation lives in the final-owner destructor so a panicking gate
+/// capture cannot unwind normal retirement, unadmitted batch exits, or
+/// abandoned `JobEntry` teardown after a fatal backend breakdown.
+#[derive(Clone)]
+pub(crate) struct IssueGate(Arc<IsolatedGate>);
+
+impl IssueGate {
+    pub(crate) fn new(f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(IsolatedGate {
+            func: Some(Box::new(f)),
+        }))
+    }
+
+    fn call(&self) -> bool {
+        (self.0.func.as_ref().expect("gate live until drop"))()
+    }
+}
 
 /// Retired job handed out of the queue lock so its callback and any attached
 /// issue gate always run and drop outside the lock.
@@ -91,24 +127,11 @@ pub(crate) fn drop_panic_payloads(payloads: Vec<Box<dyn std::any::Any + Send>>) 
     }
 }
 
-/// Drop an [`IssueGate`] outside locks while isolating any panic thrown by its
-/// destructor so neither workers nor callers unwind on gate cleanup.
-pub(crate) fn drop_issue_gate(gate: IssueGate) {
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(gate))) {
-        if let Err(log_payload) = panic::catch_unwind(AssertUnwindSafe(|| {
-            tracing::error!("disk job issue gate destructor panicked");
-        })) {
-            drop_panic_payload(log_payload);
-        }
-        drop_panic_payload(payload);
-    }
-}
-
 /// Evaluate a user-supplied issue gate while isolating panics so a panicking
 /// predicate never strands queue accounting or poisons the executor mutex.
 /// Returns any caught panic payload so the caller can drop it after unlocking.
 pub(crate) fn eval_gate_catching(gate: &IssueGate) -> Result<bool, Box<dyn std::any::Any + Send>> {
-    panic::catch_unwind(AssertUnwindSafe(|| gate()))
+    panic::catch_unwind(AssertUnwindSafe(|| gate.call()))
 }
 
 /// Deliver every callback and drop every retired issue gate outside the queue
@@ -125,9 +148,7 @@ pub(crate) fn report(finished: Finished) {
             }
             drop_panic_payload(payload);
         }
-        if let Some(gate) = gate {
-            drop_issue_gate(gate);
-        }
+        drop(gate);
     }
 }
 
@@ -335,7 +356,7 @@ impl Queues {
         let Some(entry) = self.jobs.get(&job) else {
             return false;
         };
-        if entry.cancelled {
+        if entry.cancelled || entry.error.is_some() {
             return true;
         }
         let stopped = match entry.should_issue.as_ref() {
@@ -874,7 +895,7 @@ mod tests {
             Direction::Write,
             [chunk(Direction::Write, 4096)],
             done1,
-            Some(Arc::new(move || {
+            Some(IssueGate::new(move || {
                 !g.load(std::sync::atomic::Ordering::Acquire)
             })),
             now,
@@ -905,7 +926,7 @@ mod tests {
             Direction::Write,
             [chunk(Direction::Write, 4096)],
             done3,
-            Some(Arc::new(move || {
+            Some(IssueGate::new(move || {
                 g2.load(std::sync::atomic::Ordering::Acquire)
             })),
             now,
@@ -952,7 +973,7 @@ mod tests {
                     chunk(Direction::Write, 4096),
                 ],
                 done1,
-                Some(Arc::new(move || {
+                Some(IssueGate::new(move || {
                     g.load(std::sync::atomic::Ordering::Acquire)
                 })),
                 now,
@@ -1033,7 +1054,7 @@ mod tests {
                 chunk(Direction::Write, 4096),
             ],
             done,
-            Some(Arc::new(move || {
+            Some(IssueGate::new(move || {
                 // Allow chunk 0 claim (call 0), panic on retry check (call 1),
                 // then return true afterwards to verify no sibling can be claimed.
                 match calls_gate.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
@@ -1083,7 +1104,8 @@ mod tests {
         let (done_burst, _seen_burst) = recorder();
         let (done_gated, seen_gated) = recorder();
         let (done_live, _seen_live) = recorder();
-        let gate_deadline = Instant::now() + Duration::from_millis(40);
+        let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate_calls_pacer = gate_calls.clone();
 
         let live_job = {
             let mut queues = shared.queues.lock();
@@ -1094,13 +1116,17 @@ mod tests {
                 done_burst,
                 now,
             );
-            // Queue a 256 KiB gated write whose deadline expires in 40 ms
-            // (16 s token deficit), followed by a live 4 KiB write (250 ms).
+            // Queue a 256 KiB gated write (16 s token deficit) that returns
+            // `true` on the pacer's first check—forcing entry into the capped
+            // wait—and `false` on the second check with no external wake,
+            // followed by a live 4 KiB write (250 ms).
             queues.admit_gated(
                 Direction::Write,
                 [chunk(Direction::Write, BURST)],
                 done_gated,
-                Some(Arc::new(move || Instant::now() < gate_deadline)),
+                Some(IssueGate::new(move || {
+                    gate_calls_pacer.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                })),
                 now,
             );
             queues.admit(
@@ -1125,9 +1151,10 @@ mod tests {
             let pacer = scope.spawn(move || pace(pacer_shared, RATE, BURST));
             let _cleanup = CloseQueuesOnDrop(&shared);
 
-            // Send NO further wakes: the pacer must recheck the gated head on
-            // its own, cancel the expired 256 KiB write, and release the 4 KiB
-            // live write well before the 16-second deficit would have refilled.
+            // Send NO further wakes: the pacer must evaluate the gated head as
+            // open, enter the capped 25 ms wait, wake on its own to recheck,
+            // cancel the 256 KiB write, and release the 4 KiB live write well
+            // before the 16-second deficit would have refilled.
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 let queues = shared.queues.lock();
@@ -1141,9 +1168,53 @@ mod tests {
                 drop(queues);
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert!(
+                gate_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+                "pacer must enter the capped wait after seeing an open gated head"
+            );
             assert_eq!(*seen_gated.lock(), vec![Err(IoError::Cancelled)]);
             drop(_cleanup);
             pacer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn abandoned_inflight_job_entry_isolates_panicking_gate_drop_on_teardown() {
+        struct PanicOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+                panic!("abandoned gate destructor panicked");
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = PanicOnDrop(dropped.clone());
+        let mut queues = Queues::default();
+        let (done, _seen) = recorder();
+        queues.admit_gated(
+            Direction::Read,
+            [chunk(Direction::Read, 4096)],
+            done,
+            Some(IssueGate::new(move || {
+                let _ = &guard;
+                true
+            })),
+            Instant::now(),
+        );
+        // Claim the chunk in flight, then simulate a fatal backend breakdown
+        // that leaves the in-flight entry in `queues.jobs` until `Queues` drops.
+        let _inflight = queues.next(LIMITS).unwrap();
+        let finished = queues.break_down();
+        assert!(finished.is_empty());
+        assert_eq!(queues.jobs.len(), 1);
+
+        // Dropping `queues` (even during an active unwind) must not unwind or abort.
+        let outer = panic::catch_unwind(AssertUnwindSafe(move || {
+            let _queues = queues;
+            panic!("outer unwind");
+        }));
+        assert!(outer.is_err());
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
     }
 }

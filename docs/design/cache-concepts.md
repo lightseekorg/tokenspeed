@@ -131,9 +131,10 @@ clears the cutoffs and releases the slots for immediate reuse. On completion it
 checks slot ownership before touching the bytes.
 
 The holder checks the same job deadline before each RDMA WRITE. A failed read,
-cancellation, or deadline expiry stops new I/O. The holder cancels outstanding
-reads and drains their completions. While draining, it polls every
-`DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
+cancellation, or deadline expiry stops new holder submissions and writes: the
+holder cancels outstanding reads and drains their completions (queued sibling
+reads can still be claimed until their per-job cancellation reaches the
+executor). While draining, it polls every `DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
 executor breaks down with reads still in flight, the holder quarantines their
 staging slots. A final WRITE started before the deadline can finish after it
 and still land the push if all blocks land and the job is still live. A write

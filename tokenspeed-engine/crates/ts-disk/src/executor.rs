@@ -308,6 +308,8 @@ struct Lifecycle {
     exited: Option<mpsc::Receiver<()>>,
     closing: bool,
     closed: bool,
+    #[cfg(test)]
+    on_exit_wait: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Executor {
@@ -364,6 +366,8 @@ impl Executor {
                 exited: Some(exited),
                 closing: false,
                 closed: false,
+                #[cfg(test)]
+                on_exit_wait: None,
             }),
         };
         // From here on, a failed start closes what already runs.
@@ -435,6 +439,8 @@ impl Executor {
                 exited: Some(exited),
                 closing: false,
                 closed: false,
+                #[cfg(test)]
+                on_exit_wait: None,
             }),
         }
     }
@@ -499,7 +505,7 @@ impl Executor {
     where
         F: FnOnce(JobReport) + Send + 'static,
     {
-        self.submit_batch_inner(jobs, Some(Arc::new(should_issue)))
+        self.submit_batch_inner(jobs, Some(dispatch::IssueGate::new(should_issue)))
     }
 
     fn submit_batch_inner<F>(
@@ -510,17 +516,9 @@ impl Executor {
     where
         F: FnOnce(JobReport) + Send + 'static,
     {
-        struct GuardedGate(Option<dispatch::IssueGate>);
-        impl Drop for GuardedGate {
-            fn drop(&mut self) {
-                if let Some(gate) = self.0.take() {
-                    dispatch::drop_issue_gate(gate);
-                }
-            }
-        }
-        // Declare before `queues` so any unadmitted gate drops outside the
-        // queue lock with the same panic isolation as retired gates.
-        let mut should_issue = GuardedGate(should_issue);
+        // Bind before `queues` so any unadmitted gate drops outside the queue
+        // lock (panic isolation lives inside `IssueGate`'s final-owner Drop).
+        let mut should_issue = should_issue;
         let prepared = jobs
             .into_iter()
             .map(|(job, done)| {
@@ -538,7 +536,7 @@ impl Executor {
             return Err(SubmitError::Closed);
         }
         let mut gate_panic = None;
-        let gate_rejected = match should_issue.0.as_ref() {
+        let gate_rejected = match should_issue.as_ref() {
             Some(gate) => match dispatch::eval_gate_catching(gate) {
                 Ok(keep) => !keep,
                 Err(payload) => {
@@ -559,9 +557,9 @@ impl Executor {
         let last_idx = prepared.len() - 1;
         for (idx, (direction, chunks, done)) in prepared.into_iter().enumerate() {
             let gate = if idx == last_idx {
-                should_issue.0.take()
+                should_issue.take()
             } else {
-                should_issue.0.clone()
+                should_issue.clone()
             };
             submitted.push(JobId(
                 queues.admit_gated(direction, chunks, done, gate, now),
@@ -636,6 +634,8 @@ impl Executor {
     /// call does not take shutdown ownership from an external closer.
     pub fn close(&self, timeout: Duration) -> Result<(), CloseError> {
         let current = thread::current().id();
+        #[cfg(test)]
+        let on_exit_wait;
         let (finished, threads, exited) = {
             let mut lifecycle = self.lifecycle.lock();
             if lifecycle.closed {
@@ -647,11 +647,19 @@ impl Executor {
             lifecycle.closing = true;
             let threads = std::mem::take(&mut lifecycle.threads);
             let exited = lifecycle.exited.take();
+            #[cfg(test)]
+            {
+                on_exit_wait = lifecycle.on_exit_wait.take();
+            }
             let finished = self.shared.queues.lock().close();
             (finished, threads, exited)
         };
         self.shared.wake();
         dispatch::report(finished);
+        #[cfg(test)]
+        if let Some(hook) = on_exit_wait {
+            hook();
+        }
         let deadline = Instant::now() + timeout;
         if let Some(exited) = exited {
             for _ in 0..threads.len() {
@@ -682,8 +690,39 @@ impl Drop for ExitNotice {
 
 impl Drop for Executor {
     fn drop(&mut self) {
+        let current = thread::current().id();
+        let worker_drop = {
+            let mut lifecycle = self.lifecycle.lock();
+            if !lifecycle.closed && !lifecycle.closing && lifecycle.worker_ids.contains(&current) {
+                // The last external owner is already gone: close queues and
+                // wake all threads without joining from this worker thread so
+                // every worker and the pacer exit cleanly.
+                lifecycle.closing = true;
+                let _ = std::mem::take(&mut lifecycle.threads);
+                let _ = lifecycle.exited.take();
+                Some(self.shared.queues.lock().close())
+            } else {
+                None
+            }
+        };
+        if let Some(finished) = worker_drop {
+            self.shared.wake();
+            dispatch::report(finished);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracing::error!(
+                    "disk executor dropped on a worker thread; closing queues without joining"
+                );
+            })) {
+                dispatch::drop_panic_payload(payload);
+            }
+            return;
+        }
         if self.close(Duration::from_secs(60)).is_err() {
-            tracing::error!("disk I/O did not retire; leaving its threads and memory");
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracing::error!("disk I/O did not retire; leaving its threads and memory");
+            })) {
+                dispatch::drop_panic_payload(payload);
+            }
         }
     }
 }
@@ -2019,12 +2058,15 @@ mod tests {
             .unwrap(),
         );
         let (in_cb_tx, in_cb_rx) = mpsc::channel();
-        let (queued_cancelled_tx, queued_cancelled_rx) = mpsc::channel();
+        let (entered_wait_tx, entered_wait_rx) = mpsc::channel();
         let inner_result = Arc::new(Mutex::new(None));
         let guard = CloseOnDrop {
             executor: executor.clone(),
             result: inner_result.clone(),
         };
+        executor.lifecycle.lock().on_exit_wait = Some(Box::new(move || {
+            entered_wait_tx.send(()).unwrap();
+        }));
         let ids = executor
             .submit_batch_if(
                 [(
@@ -2032,12 +2074,11 @@ mod tests {
                     move |report: JobReport| {
                         assert_eq!(report.outcome, Ok(()));
                         in_cb_tx.send(()).unwrap();
-                        // Wait until outer close() has finished reporting the queued
-                        // cancellation callback and entered the worker-exit wait.
-                        queued_cancelled_rx
+                        // Wait until outer close() has finished reporting and
+                        // reached the exact worker-exit wait boundary.
+                        entered_wait_rx
                             .recv_timeout(Duration::from_secs(5))
                             .unwrap();
-                        thread::sleep(Duration::from_millis(30));
                     },
                 )],
                 move || {
@@ -2049,20 +2090,8 @@ mod tests {
         assert_eq!(ids.len(), 1);
         in_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        // Queue a second job so outer close() cancels it synchronously right
-        // before entering the worker-exit wait.
-        executor
-            .submit(
-                page_job(&memory, 1, Direction::Read),
-                move |report: JobReport| {
-                    assert_eq!(report.outcome, Err(IoError::Cancelled));
-                    queued_cancelled_tx.send(()).unwrap();
-                },
-            )
-            .unwrap();
-
         // Outer close must not deadlock when the live worker drops the gate
-        // and calls close() while outer close is waiting for worker exits.
+        // and calls close() while outer close is at the worker-exit wait.
         assert!(executor.close(Duration::from_secs(5)).is_ok());
         assert!(matches!(*inner_result.lock(), Some(Err(CloseError))));
     }
@@ -2141,8 +2170,31 @@ mod tests {
         assert!(live.close(Duration::from_secs(5)).is_ok());
         assert!(dropped.load(Ordering::Acquire));
 
-        // Rejected batches (false predicate, empty batch, closed executor) must
-        // also isolate panics thrown by an unadmitted gate's destructor.
+        // Rejected batches (validation error, false predicate, empty batch,
+        // closed executor) must also isolate panics thrown by an unadmitted
+        // gate's destructor.
+        let invalid_dropped = Arc::new(AtomicBool::new(false));
+        let invalid_guard = PanicOnDrop {
+            dropped: invalid_dropped.clone(),
+        };
+        assert_eq!(
+            executor.submit_batch_if(
+                [(
+                    Job {
+                        direction: Direction::Read,
+                        ios: Vec::new(),
+                    },
+                    |_: JobReport| {},
+                )],
+                move || {
+                    let _ = &invalid_guard;
+                    true
+                },
+            ),
+            Err(SubmitError::Empty)
+        );
+        assert!(invalid_dropped.load(Ordering::Acquire));
+
         let rejected_dropped = Arc::new(AtomicBool::new(false));
         let rejected_guard = PanicOnDrop {
             dropped: rejected_dropped.clone(),
@@ -2258,6 +2310,82 @@ mod tests {
             );
             // External close must still own shutdown and succeed cleanly.
             assert!(executor.close(Duration::from_secs(5)).is_ok());
+        }
+    }
+
+    #[test]
+    fn dropping_last_executor_arc_on_worker_closes_queues_and_exits_threads() {
+        for backend in [Backend::Psync, Backend::IoUring] {
+            let temp = batch_file(&format!("worker-last-arc-drop-{backend:?}"));
+            let memory = Memory::map(2 * ALIGNMENT).unwrap();
+            let file = DiskFile::create(&temp.0, memory.size() as u64).unwrap();
+            let executor = Arc::new(
+                Executor::start(
+                    file,
+                    &[(memory.address(), memory.size())],
+                    ExecutorConfig {
+                        backend,
+                        queue_depth: 1,
+                        write_queue_depth: 1,
+                        max_io_bytes: ALIGNMENT,
+                        write_bytes_per_second: 1 << 30,
+                    },
+                )
+                .unwrap(),
+            );
+            let weak_shared = Arc::downgrade(&executor.shared);
+            let (in_cb_tx, in_cb_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (queued_tx, queued_rx) = mpsc::channel();
+            let gate_executor = executor.clone();
+            let ids = executor
+                .submit_batch_if(
+                    [(
+                        page_job(&memory, 0, Direction::Read),
+                        move |report: JobReport| {
+                            assert_eq!(report.outcome, Ok(()));
+                            in_cb_tx.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        },
+                    )],
+                    move || {
+                        let _ = &gate_executor;
+                        true
+                    },
+                )
+                .unwrap();
+            assert_eq!(ids.len(), 1);
+            in_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Queue a second job while the single worker is busy in job 1's callback.
+            executor
+                .submit(
+                    page_job(&memory, 1, Direction::Read),
+                    move |report: JobReport| {
+                        queued_tx.send(report.outcome).unwrap();
+                    },
+                )
+                .unwrap();
+
+            // Drop the only external Arc<Executor> before releasing the worker
+            // so the gate's Drop on the worker runs `Executor::drop`.
+            drop(executor);
+            release_tx.send(()).unwrap();
+
+            assert_eq!(
+                queued_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(IoError::Cancelled)
+            );
+            // Every worker and the pacer must observe closing() and exit,
+            // releasing the last Arc<Shared>.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while weak_shared.upgrade().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{backend:?} workers did not exit after worker-side Executor::drop"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
