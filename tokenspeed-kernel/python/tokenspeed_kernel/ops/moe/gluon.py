@@ -3627,13 +3627,7 @@ if platform.is_amd:
         launch_gluon_latent_input_small_batch_gfx950 as _small_batch_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (
-        LATENT_INPUT_ROUTES_MAX_TOKENS as _ROUTES_MAX_TOKENS_GFX1250,
-    )
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (
         launch_gluon_latent_input_decode_gfx1250 as _decode_gfx1250_impl,
-    )
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (
-        launch_gluon_latent_input_routes_decode_gfx1250 as _routes_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_largem import (
         launch_gluon_latent_input_largem_gfx1250 as _largem_gfx1250_impl,
@@ -3689,60 +3683,6 @@ if platform.is_amd:
             packed_weight,
             beta=kwargs["gate_clamp"],
             linear_beta=kwargs["up_clamp"],
-        )
-
-    @register_kernel(
-        "moe",
-        "latent_input_routes",
-        name="gluon_latent_input_routes_decode_gfx1250",
-        solution="gluon",
-        capability=_GFX1250,
-        signatures=frozenset(
-            {
-                format_signature(
-                    hidden_states=dense_tensor_format(torch.bfloat16),
-                    router_weight=dense_tensor_format(torch.bfloat16),
-                    routed_weight=dense_tensor_format(torch.bfloat16),
-                    shared_gate_up_weight=dense_tensor_format(torch.bfloat16),
-                    correction_bias=dense_tensor_format(torch.float32),
-                )
-            }
-        ),
-        priority=Priority.SPECIALIZED,
-        traits={
-            "weights_packed": frozenset({True}),
-            "hidden_size": frozenset({7168}),
-            "num_experts": frozenset({896}),
-            "latent_size": frozenset({3584}),
-            "shared_size": frozenset({768}),
-            "inputs_contiguous": frozenset({True}),
-            "tokens": frozenset(range(1, _ROUTES_MAX_TOKENS_GFX1250 + 1)),
-            "top_k": frozenset({16}),
-            "weights_dtype": frozenset({torch.float32, torch.bfloat16}),
-            "shared_down": frozenset({False, True}),
-        },
-    )
-    def gluon_latent_input_routes_decode_gfx1250(**kwargs):
-        weights = (
-            kwargs["router_weight"],
-            kwargs["routed_weight"],
-            kwargs["shared_gate_up_weight"],
-        )
-        packed_weight = packed_projection_weight_view(*weights)
-        if packed_weight is None:
-            raise ValueError("Kimi K3 projection weights must be packed")
-        return _routes_gfx1250_impl(
-            kwargs["hidden_states"],
-            *weights,
-            packed_weight,
-            kwargs["correction_bias"],
-            beta=kwargs["gate_clamp"],
-            linear_beta=kwargs["up_clamp"],
-            routed_scaling_factor=kwargs["routed_scaling_factor"],
-            renormalize=kwargs["renormalize"],
-            weights_dtype=kwargs["weights_dtype"],
-            shared_down_weight=kwargs["shared_down_weight"],
-            shared_out=kwargs["shared_out"],
         )
 
     @register_kernel(

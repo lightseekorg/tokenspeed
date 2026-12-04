@@ -56,7 +56,6 @@ __all__ = [
     "latent_moe_expert_shared",
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
-    "try_latent_moe_input_routes",
     "moe_apply",
     "moe_plan",
     "moe_prepare_input_buffers",
@@ -561,128 +560,6 @@ def try_latent_moe_input_projections(
             )
 
     return None
-
-
-def try_latent_moe_input_routes(
-    hidden_states: torch.Tensor,
-    router_weight: torch.Tensor,
-    routed_weight: torch.Tensor,
-    shared_gate_up_weight: torch.Tensor,
-    correction_bias: torch.Tensor,
-    *,
-    gate_clamp: float,
-    up_clamp: float | None,
-    top_k: int,
-    routed_scaling_factor: float,
-    renormalize: bool,
-    weights_dtype: torch.dtype = torch.float32,
-    shared_down_weight: torch.Tensor | None = None,
-    shared_out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Project like :func:`try_latent_moe_input_projections` and route too.
-
-    One fused launch also routes every token like Kimi K3's sigmoid-bias
-    top-k (``kimi3_sigmoid_bias_topk``) over the router logits it returns:
-    each token's ``top_k`` experts with the highest ``sigmoid(logit) + bias``
-    (the lower id on a tie), weighted by their sigmoid, renormalized on
-    request, scaled by ``routed_scaling_factor`` and stored as
-    ``weights_dtype``.
-
-    Args:
-        correction_bias: FP32 selection bias shaped ``[num_experts]``.
-        top_k: Experts per token.
-        shared_down_weight: Optional shared-expert down weight shaped
-            ``[hidden_size, shared_size]``. The launch then also applies it
-            to the shared input and returns that projection in the shared
-            input's place.
-        shared_out: Optional ``[tokens, hidden_size]`` output for the down
-            projection, with unit inner stride; allocated when omitted.
-        Other arguments follow :func:`try_latent_moe_input_projections`.
-
-    Returns:
-        ``(router_logits, routed_input, shared_input, topk_weights,
-        topk_ids)``, the routes shaped ``[tokens, top_k]`` with INT32 ids, or
-        None without projecting when no fused implementation supports the
-        inputs; the caller then projects and routes separately.
-    """
-    if hidden_states.ndim != 2 or hidden_states.shape[0] < 1:
-        raise ValueError("hidden_states must have shape [tokens, hidden_size]")
-    tokens, hidden_size = hidden_states.shape
-    weights = (router_weight, routed_weight, shared_gate_up_weight)
-    if any(
-        weight.ndim != 2
-        or weight.shape[1] != hidden_size
-        or weight.dtype != hidden_states.dtype
-        or weight.device != hidden_states.device
-        for weight in weights
-    ):
-        raise ValueError(
-            "projection weights must match the input width, dtype, and device"
-        )
-    if correction_bias.shape != (router_weight.shape[0],):
-        raise ValueError("correction_bias must have shape [num_experts]")
-    if shared_down_weight is not None and (
-        shared_down_weight.shape != (hidden_size, shared_gate_up_weight.shape[0] // 2)
-        or shared_down_weight.dtype != hidden_states.dtype
-        or shared_down_weight.device != hidden_states.device
-    ):
-        raise ValueError(
-            "shared_down_weight must have shape [hidden_size, shared_size] and "
-            "match the input dtype and device"
-        )
-    if shared_out is not None and shared_down_weight is None:
-        raise ValueError("shared_out needs shared_down_weight")
-
-    signature = format_signature(
-        hidden_states=dense_tensor_format(hidden_states.dtype),
-        router_weight=dense_tensor_format(router_weight.dtype),
-        routed_weight=dense_tensor_format(routed_weight.dtype),
-        shared_gate_up_weight=dense_tensor_format(shared_gate_up_weight.dtype),
-        correction_bias=dense_tensor_format(correction_bias.dtype),
-    )
-    traits = {
-        "tokens": tokens,
-        "hidden_size": hidden_size,
-        "num_experts": router_weight.shape[0],
-        "latent_size": routed_weight.shape[0],
-        "shared_size": shared_gate_up_weight.shape[0] // 2,
-        "inputs_contiguous": all(
-            tensor.is_contiguous()
-            for tensor in (hidden_states, correction_bias, *weights)
-        ),
-        "weights_packed": _weights_packed(weights),
-        "top_k": top_k,
-        "weights_dtype": weights_dtype,
-        "shared_down": shared_down_weight is not None,
-    }
-    try:
-        kernel = select_kernel("moe", "latent_input_routes", signature, traits=traits)
-    except NoKernelFoundError:
-        return None
-    ShapeCapture.get().record(
-        "moe", "latent_input_routes", kernel.name, hidden_states.dtype, traits
-    )
-    with kernel_scope(
-        "moe",
-        "latent_input_routes",
-        hidden_states.dtype,
-        kernel_name=kernel.name,
-        **traits,
-    ):
-        return kernel(
-            hidden_states=hidden_states,
-            router_weight=router_weight,
-            routed_weight=routed_weight,
-            shared_gate_up_weight=shared_gate_up_weight,
-            correction_bias=correction_bias,
-            gate_clamp=gate_clamp,
-            up_clamp=up_clamp,
-            routed_scaling_factor=routed_scaling_factor,
-            renormalize=renormalize,
-            weights_dtype=weights_dtype,
-            shared_down_weight=shared_down_weight,
-            shared_out=shared_out,
-        )
 
 
 # ===-----------------------------------------------------------------------===#
