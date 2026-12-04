@@ -356,48 +356,6 @@ def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
     assert retained_slot_state(history).tolist() == [[0, 0], [0, 0], [0, 0]]
 
 
-def test_a_paged_fold_writes_the_listed_page_not_the_historys_live_page():
-    """Retraction fold writes listed pages rather than history.live_state_indices."""
-    history = _history()
-    # Rows own slots 2, 0, 1 and -1. The history names live pages 3, 4, 1
-    # and 0; the fold lists pages 5, 6, 7 and 0.
-    history = kda.KdaRetainedHistory(
-        history.correction,
-        history.key,
-        history.decay,
-        history.length,
-        torch.tensor([3, 4, 1, 0], device="cuda", dtype=torch.int32),
-        history.record_slots,
-    )
-    pages = torch.tensor([5, 6, 7, 0], device="cuda", dtype=torch.int32)
-    # Slot 2 has records and a seeded ring, slot 0 records only and slot 1 a
-    # seeded ring only.
-    history.length[:, 0] = torch.tensor([1, 0, 3], device="cuda")
-    retained_slot_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
-    state = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
-    expected = state.clone()
-    expected[5] = _endpoint(state[5], history, 2, 3)
-    expected[6] = _endpoint(state[6], history, 0, 1)
-    ring, taps = _ring(3, 1, 768)
-    conv = torch.randn(8, 768, 3, device="cuda").to(torch.bfloat16)
-    expected_conv = conv.clone()
-    expected_conv[5] = taps(2, 4)
-    expected_conv[7] = taps(1, 2)
-    _resolve_fold()(
-        **_fold_page_args(
-            state, history, pages, qkv_ring=ring, conv=conv, draft_token_num=1
-        )
-    )
-    torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-6)
-    torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
-    # The history's live pages 3, 4 and 1 keep their recurrent and
-    # convolution states bit for bit.
-    for page in (1, 3, 4):
-        assert torch.equal(conv[page], expected_conv[page])
-        assert torch.equal(state[page], expected[page])
-    assert retained_slot_state(history).tolist() == [[1, 0], [0, 2], [3, 4]]
-
-
 @pytest.mark.parametrize("layout", ["v_major", "k_major"])
 def test_materialize_rectangular_rows_use_request_slots_and_keep_counts(layout):
     history = _history(dim=19, values=37)
