@@ -2257,7 +2257,7 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
         )
 
 
-def test_bind_sampling_backend_contracts_for_sonic_and_flashinfer():
+def test_bind_sampling_backend_contracts_for_sonic():
     from unittest.mock import patch
 
     from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
@@ -2338,6 +2338,61 @@ def test_bind_sampling_backend_contracts_for_sonic_and_flashinfer():
         triton_backend = TritonSamplingBackend(sonic_cfg)
     with pytest.raises(ValueError, match="adaptive flashinfer or fixed-width sonic"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="FlashInferSamplingBackend requires NVIDIA CUDA",
+)
+def test_bind_sampling_backend_rejects_fixed_width_flashinfer():
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+
+    vocab, pool, width = 512, 6, 5
+    device = torch.device("cuda:0")
+    states = RuntimeStates(pool, vocab, vocab, width, device=device)
+    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+
+    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
+    drafter.device = device
+    drafter.vocab_size = vocab
+    drafter.spec_num_tokens = width
+    drafter.spec_num_steps = width - 1
+    drafter.runtime_states = states
+    drafter.input_buffers = InputBuffers(4, 4 * width, pool, device=device)
+    drafter.draft_model = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
+    )
+    drafter.model = SimpleNamespace(
+        markov_embedding=SimpleNamespace(
+            embedding_dim=8, weight=SimpleNamespace(dtype=torch.bfloat16)
+        )
+    )
+    drafter.verify_budget_policy = None
+    drafter._sampled_workspace = None
+
+    flashinfer = FlashInferSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=True,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            max_bs=4,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=pool,
+            vocab_size=vocab,
+            device=device,
+        )
+    )
+    with pytest.raises(
+        ValueError,
+        match="flashinfer sampled V4.1 DSpark requires adaptive verification",
+    ):
+        drafter.bind_sampling_backend(flashinfer)
 
 
 @pytest.mark.skipif(
