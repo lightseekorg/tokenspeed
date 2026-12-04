@@ -47,6 +47,12 @@ def i32(values):
 
 
 def case():
+    """Build three requests with 7, 0, and 3 query rows and holes in the page table.
+
+    Return the four CUDA int32 inputs (selected blocks, query positions, page
+    table, cumulative query offsets), the host lengths, and a list of sorted
+    visible physical slots per query, including its incomplete causal tail.
+    """
     lengths = (7, 0, 3)
     pages = [
         [3, 6, 0, 1, 10, 2, 7, 5, 8, 4, 11, 9],
@@ -83,6 +89,10 @@ def case():
 
 
 def oracle(q, k, v, slots):
+    """Compute FP64 attention over each query row's visible physical slots.
+
+    Each KV head serves 12 query heads. Rows with no visible slots return zeros.
+    """
     result = torch.zeros_like(q, dtype=torch.float64)
     keys, values = k.double(), v.double()
     for row, visible in enumerate(slots):
