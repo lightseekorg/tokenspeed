@@ -142,6 +142,16 @@ _ROWS_PER_PROGRAM: dict[tuple[int, int], dict[int, int]] = {
     # Qwen4-35B-A3B TP1 GDN in_proj: whole 64-row blocks (193 programs) beat
     # 49 rows a CU in a half-masked block by 9-10% at 5-16 rows.
     (12352, 2048): {8: 64, 16: 64},
+    # Qwen4-35B-A3B TP1 attention QKV: whole 64-row blocks (144 programs)
+    # beat the 32-column programs of wide outputs by 1-5% at 5-8 rows and
+    # 5-8% at 9-16 (16.0-17.1 against 16.6-18.3 us, cold-cache graph replay
+    # in five processes), and ran from 3% faster to 3% slower than 36 rows
+    # a CU in a half-masked block between processes.
+    (9216, 2048): {8: 64, 16: 64},
+    # Qwen4-35B-A3B TP1 PLE key/value projection: whole 64-row blocks (160
+    # programs) beat the 32-column programs by 5-9% at 5-16 rows (16.1-16.8
+    # against 17.1-18.4 us) and 40 rows a CU in a half-masked block by 3-5%.
+    (10240, 2048): {8: 64, 16: 64},
 }
 # Outputs wider than _MFMA_MAX_BLOCK_N columns a CU (N above 8192 on 256 CUs)
 # with no measured tile height in _ROWS_PER_PROGRAM split into 32-column
