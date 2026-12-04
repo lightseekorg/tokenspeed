@@ -53,9 +53,6 @@ dependencies = [
     "numpy",
     "openai>=2.24.1",
     "openai-harmony",
-    # opentelemetry-api 1.46 moved ProxyLoggerProvider and made get_logger
-    # keyword-only. FastAPI 0.165.1 then enables log telemetry on the default
-    # provider and calls get_logger positionally, so every request returns 500.
     "opentelemetry-api<1.46",
     "orjson",
     "packaging",
