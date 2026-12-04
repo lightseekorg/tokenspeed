@@ -63,6 +63,9 @@ from tokenspeed.runtime.sampling.backends.base import (
     SpeculativeSamplingPools,
 )
 from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    _FUSED_TOPK_TOPP_MIN_VOCAB,
+)
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
     dspark_topk_topp_workspace_size as _dspark_topk_topp_workspace_size,
 )
 from tokenspeed.runtime.sampling.backends.dspark_renorm import (
@@ -1153,7 +1156,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         probabilities = softmax(logits, temperature=temperatures)
         # Sub-tile vocabularies need the generic filter; the fused radix
         # implementation can leave those probability rows empty.
-        if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= 1024:
+        if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB:
             return fused_topk_topp_renorm(
                 probabilities, top_ks, top_ps, in_place_skip=False
             )

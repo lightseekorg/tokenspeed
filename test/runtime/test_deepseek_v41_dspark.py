@@ -2289,7 +2289,6 @@ def test_bind_sampling_backend_contracts_for_sonic_and_flashinfer():
         drafter.verify_budget_policy = (
             VerifyBudgetPolicy(True, 1, width, 0.02) if adaptive else None
         )
-        drafter._sample_proposals = None
         drafter._sampled_workspace = None
         return drafter
 
@@ -2307,7 +2306,6 @@ def test_bind_sampling_backend_contracts_for_sonic_and_flashinfer():
     sonic = SonicSamplingBackend(sonic_cfg)
     bound = _drafter(adaptive=False)
     bound.bind_sampling_backend(sonic)
-    assert bound._sample_proposals is None
     assert bound._sampled_workspace is not None
 
     with pytest.raises(ValueError, match="attention TP1"):
@@ -2440,7 +2438,6 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
     )
     drafter.bind_sampling_backend(sampler)
     assert drafter.verify_budget_policy is None
-    assert drafter._sample_proposals is None
     assert drafter._sampled_workspace is not None
 
     windows = torch.zeros(3, 8, 64, 512, dtype=torch.bfloat16, device="cuda:0")

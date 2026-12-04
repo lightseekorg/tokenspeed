@@ -33,10 +33,10 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_workspace_size,
 )
 
+from tokenspeed.runtime.sampling.sampling_params import _TOP_K_FUSED_MAX
+
 # Minimum vocabulary width for the multi-block radix fused_topk_topp extension.
 _FUSED_TOPK_TOPP_MIN_VOCAB = 1024
-# Mirrors K_TOPK_MAX in fused_topk_topp.h: top_k > 128 signals disabled top-k.
-_FUSED_TOPK_TOPP_MAX_K = 128
 
 
 def dspark_topk_topp_workspace_size(
@@ -71,9 +71,7 @@ def torch_small_vocab_topk_topp_renorm(
     vocab_size = probs.shape[1]
     top_k_col = top_ks.to(torch.int64).unsqueeze(1)
     top_p_col = top_ps.to(torch.float32).unsqueeze(1)
-    skip = (top_k_col == 1) | (
-        (top_k_col > _FUSED_TOPK_TOPP_MAX_K) & (top_p_col >= 1.0)
-    )
+    skip = (top_k_col == 1) | ((top_k_col > _TOP_K_FUSED_MAX) & (top_p_col >= 1.0))
 
     k_lim = top_k_col.clamp(min=1, max=vocab_size)
     vals, idx = probs.to(torch.float32).sort(dim=-1, descending=True, stable=True)
