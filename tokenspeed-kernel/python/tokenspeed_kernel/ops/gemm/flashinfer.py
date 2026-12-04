@@ -1064,8 +1064,7 @@ if _bf16_splitk is not None:
 #
 # With PDL and before serving, mm() runs a bias-free BF16 GEMM with
 # TGV_DECODE_MIN_M < M <= TGV_DECODE_MAX_M rows that select_tgv_decode_tile
-# admits
-# with one TGV tile instead of cuBLASLt. Under
+# admits with one TGV tile instead of cuBLASLt. Under
 # PDL, TGV's weight-load warp fills its shared-memory stages while the
 # producer kernel still runs; only its activation-load warp waits for the
 # producer. cuBLASLt loads nothing before the producer finishes. FI's tactic
