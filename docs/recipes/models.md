@@ -1277,6 +1277,48 @@ tokenspeed serve Qwen/Qwen3.8-27B-FP8 \
   --speculative-num-steps 3
 ```
 
+## Qwen4
+
+### Qwen4-35B-A3B
+
+Serve Qwen4-35B-A3B on a single NVIDIA Blackwell or Hopper GPU with a
+TokenSpeed build that supports Qwen4 MoE and NVFP4 KV cache. Use a checkpoint
+with QSA in both the target model and its MTP head. Host KVStore is enabled
+by default.
+
+#### FP8 weights
+
+The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
+`--moe-backend flashinfer_cutlass`.
+
+```bash
+ts serve \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization fp8 \
+    --moe-backend flashinfer_trtllm \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+#### BF16 weights
+
+```bash
+ts serve \
+    --model Qwen/Qwen4-35B-A3B \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --moe-backend flashinfer_cutlass \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+In both commands, replace `/path/to/Qwen4-35B-A3B...` with the local
+directory containing the corresponding FP8 or BF16 checkpoint.
+
 ## Qwen3.8 Flash Next
 
 Qwen3.8-Flash-Next is a multimodal MoE model and an early preview of the

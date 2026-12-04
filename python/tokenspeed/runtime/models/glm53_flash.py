@@ -37,6 +37,7 @@ from typing import Protocol
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
+from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
 from tokenspeed_kernel.ops.residual import mhc_post, mhc_pre
 from tokenspeed_kernel.ops.transform import hadamard_transform
 from tokenspeed_kernel.platform import pdl_enabled
@@ -1191,6 +1192,10 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
             kv_seq_lens=selected.kv_seq_lens,
             max_seq_len=selected.max_seq_len,
             kv_workspace_slots=selected.kv_workspace_slots,
+            topk_slots=workspace_topk_to_global_slots(
+                workspace_indices=selected.workspace_indices,
+                kv_workspace_slots=selected.kv_workspace_slots,
+            ),
         )
 
 

@@ -33,6 +33,12 @@ views. No global workspace or layout-copy launch is needed. Fixed tile and
 alignment variants compile on first use; rows and strides stay dynamic.
 The DCP tail retains its warp-MMA projection order.
 
+Shapes no registered kernel serves (GLM-5.3's 256-wide value heads, prefill
+chunks) take the unfused path. On AMD its batched GEMM is the `gemm.bmm`
+operator over strided views: it reads the token-major `[tokens, heads, 512]`
+latents and writes the token-major output in place, where Torch's `bmm` would
+copy both.
+
 ## KVP decode value tail (`DcpValueTail`)
 
 Under decode context parallelism a rank attends every gathered head over its

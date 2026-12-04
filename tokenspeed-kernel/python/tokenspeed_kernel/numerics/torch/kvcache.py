@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import dequantize_nvfp4_blocks
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -101,3 +102,88 @@ def torch_store_sf_interleaved(
         pos = (off % 32) * 4 + (off // 32)
         for head in range(heads):
             out_words[page * page_stride + head * 128 + pos] = in_words[token, head]
+
+
+# One E4M3 scale covers this many consecutive head_dim channels of an FP4 KV
+# row; the E2M1 payload packs two channels per byte, even channel low nibble.
+FP4_KV_SCALE_BLOCK = 16
+
+
+def torch_quantize_fp4_kv(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize rows to block-16 E2M1 with E4M3 scales, the FP4 KV recipe.
+
+    Per 16-channel block the scale is ``clamp(amax / 6, 2**-9, 448)`` rounded
+    to E4M3; a block whose amax is not finite stores scale byte 127 (E4M3
+    NaN) while its payload quantizes against 448. Channels divide by the
+    stored scale in fp32 and round to E2M1 with ties to even. Runs on CPU.
+
+    Args:
+        x: ``[..., dim]`` rows, ``dim`` a power-of-two multiple of 16.
+
+    Returns:
+        ``(packed, scales)``: uint8 ``[..., dim // 2]`` payloads (even channel
+        in the low nibble) and uint8 ``[..., dim // 16]`` E4M3 scale bytes.
+    """
+    dim = x.shape[-1]
+    if dim % FP4_KV_SCALE_BLOCK or dim & (dim - 1):
+        raise ValueError("FP4 KV needs a power-of-two head dim divisible by 16")
+    groups = x.float().reshape(
+        *x.shape[:-1], dim // FP4_KV_SCALE_BLOCK, FP4_KV_SCALE_BLOCK
+    )
+    amax = torch.nan_to_num(groups.abs(), nan=float("inf"), posinf=float("inf")).amax(
+        -1
+    )
+    sf = (amax / 6).clamp(2**-9, 448).to(torch.float8_e4m3fn)
+    scale = sf.float()
+    sf = torch.where(torch.isfinite(amax), sf.view(torch.uint8), 127)
+    normalized = groups / scale.unsqueeze(-1)
+    absolute = normalized.abs()
+    # RNE: ties alternate between the lower and upper code (even mantissa).
+    code = (
+        (absolute > 0.25).to(torch.uint8)
+        + (absolute >= 0.75).to(torch.uint8)
+        + (absolute > 1.25).to(torch.uint8)
+        + (absolute >= 1.75).to(torch.uint8)
+        + (absolute > 2.5).to(torch.uint8)
+        + (absolute >= 3.5).to(torch.uint8)
+        + (absolute > 5).to(torch.uint8)
+    )
+    code |= torch.signbit(normalized).to(torch.uint8) << 3
+    code = code.reshape(x.shape)
+    return code[..., 0::2] | (code[..., 1::2] << 4), sf
+
+
+def torch_dequantize_fp4_kv(
+    packed: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """Dequantize block-16 E2M1 rows with E4M3 scales, the FP4 KV recipe.
+
+    Args:
+        packed: uint8 ``[..., dim // 2]`` payloads, even channel low nibble.
+        scales: uint8 ``[..., dim // 16]`` E4M3 scale bytes.
+        dtype: Output dtype; the fp32 product rounds to it once.
+
+    Returns:
+        ``[..., dim]`` rows in ``dtype``.
+    """
+    if packed.dtype != torch.uint8 or scales.dtype != torch.uint8:
+        raise ValueError("packed KV and scale storage must be uint8")
+    if scales.shape != (*packed.shape[:-1], packed.shape[-1] // 8):
+        raise ValueError("packed KV / block scale shape mismatch")
+    fp8_scales = scales.view(torch.float8_e4m3fn)
+    return dequantize_nvfp4_blocks(packed, fp8_scales).to(dtype)
+
+
+def torch_interleave_fp4_value_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Convert token-major [slots, heads, scales] to the FP4 V cache layout."""
+    _, heads, scales_per_head = scales.shape
+    # Make each group channel-block-major, then put the resulting physical
+    # rows back into the cache's NHD storage order.
+    return (
+        scales.reshape(-1, 4, heads, scales_per_head)
+        .permute(0, 2, 3, 1)
+        .reshape(-1, heads, 4, scales_per_head)
+        .transpose(1, 2)
+        .reshape_as(scales)
+        .contiguous()
+    )

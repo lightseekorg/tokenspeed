@@ -188,4 +188,10 @@ BUILTIN_MODELS = {
     "Qwen4ExpForCausalLMNextN": ImportRef(
         "tokenspeed.runtime.models.qwen4_exp_nextn", "Qwen4ExpForCausalLMNextN"
     ),
+    "Qwen4MoeForConditionalGeneration": ImportRef(
+        "tokenspeed.runtime.models.qwen4_exp", "Qwen4MoeForConditionalGeneration"
+    ),
+    "Qwen4MoeForCausalLM": ImportRef(
+        "tokenspeed.runtime.models.qwen4_exp", "Qwen4MoeForCausalLM"
+    ),
 }

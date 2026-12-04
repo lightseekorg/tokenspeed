@@ -848,6 +848,19 @@ class MoELayer(torch.nn.Module):
                 self.plan, hidden_states, self, router_logits, **kwargs
             )
 
+    def prepare_routing(self, num_tokens: int) -> object | None:
+        """Routing buffers a fused router can fill for this call's kernel.
+
+        Passed to the router (``moe_topk(prepared_routing=...)``) and then to
+        this layer's forward as ``routing_prepared``, so the kernel skips its
+        own routing launch. None when the kernel has no such buffers or the
+        batch is too large for them.
+        """
+        hook = self.plan.get("prepare_routing")
+        if hook is None:
+            return None
+        return hook(self.plan, self, num_tokens, self.top_k)
+
     def fuse_shared_expert(
         self,
         gate_up_weight: torch.Tensor,
@@ -935,7 +948,10 @@ class MoELayer(torch.nn.Module):
             or with ``do_finalize=False`` ``(route_outputs, route_weights,
             expanded_idx)`` for the caller's finalize. Precomputed routes
             always come with their weights. ``expanded_idx`` is None when the
-            routes are in token order and every row is defined.
+            routes are in token order and every row is defined. A shared
+            expert run in the routed launch (``fuse_shared_expert``) adds one
+            row per token after the ``tokens * top_k`` routed rows, which the
+            finalize adds to the rounded routed sum.
         """
         if not do_finalize and not self.supports_deferred_finalize:
             raise AssertionError("MoELayer does not support do_finalize=False")
