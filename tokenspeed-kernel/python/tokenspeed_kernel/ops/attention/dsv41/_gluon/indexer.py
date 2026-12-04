@@ -189,7 +189,7 @@ def run_dsv41_csa2_index_topk(
     launch_logits,
     select_rows,
     select_blocks,
-    legacy_tiles=False,
+    legacy_tiles,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -228,7 +228,7 @@ def run_dsv41_csa2_index_topk(
         else int(page_table.shape[1]) * _PAGE_SIZE
     )
 
-    tokens = index_q.shape[0]
+    tokens = page_table.shape[0]
     row_out, row_lens, block_out, block_lens = out
     if not tokens or not page_table.shape[1] or need < 1:
         row_out.fill_(-1)
@@ -261,8 +261,12 @@ def run_dsv41_csa2_index_topk(
     # short final tile scores into its leading rows.
     width = need
     score_query_tile = _score_query_tile(min(query_chunk_size, tokens), width, budget)
+    # The scorers index a tile with int32 row offsets (query row times packed
+    # query stride, and row times page-table width); keep both below 2**31.
+    row_elems = max(values[0].numel(), int(page_table.shape[1]), 1)
+    score_query_tile = max(1, min(score_query_tile, (2**31 - 1) // row_elems))
     logits_buffer = torch.empty(
-        (score_query_tile, width), dtype=torch.float32, device=q.device
+        (score_query_tile, width), dtype=torch.float32, device=values.device
     )
 
     for start in range(0, tokens, query_chunk_size):
