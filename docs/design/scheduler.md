@@ -883,13 +883,14 @@ Unrestricted groups preserve their original scheduling and publication.
 live request on every role — never a page per token — so `ReservePrefillDemands`
 reserves nothing for it and the capacity model (§1.4) charges `1` per request.
 Slot 0 is occupied transiently only when resuming a prefix hit (released on the
-next chunk or decode step) or rotating to publish a checkpoint (skipped via
-in-place `kRelease` fallback when no spare State block exists). An in-forward
-checkpoint's block is an extra block only between its forward and the next
-publication point, and only when the pool holds it then (otherwise the chunk is
-cut at the boundary); the bound charges nothing for it. On the D role the
-landing writes slot 1 and slot 0 stays null unless this node already holds the
-prompt-end checkpoint (§3.2).
+next chunk or decode step), restoring a retracted request (`kKeep` rebuilds the
+pair and the next step releases slot 0), or rotating to publish a checkpoint
+(skipped via in-place `kRelease` fallback when no spare State block exists). An
+in-forward checkpoint's block is an extra block only between its forward and
+the next publication point, and only when the pool holds it then (otherwise the
+chunk is cut at the boundary); the bound charges nothing for it. On the D role
+the landing writes slot 1 and slot 0 stays null unless this node already holds
+the prompt-end checkpoint (§3.2).
 
 **Retraction and restore.** A victim publishes its frontier like a finish, so
 its slot 1 rides the L2 leg of the image when there is a Host cache and the
@@ -2384,7 +2385,8 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   alone prepays nothing, so the prepay never makes a request the
   single-request bound (1.4) accepts inadmissible on its own. A State group's
   steady-state table holds one live block (slot 1), with slot 0 occupied
-  transiently only for a prefix hit or checkpoint rotation (1.2).
+  transiently only for a prefix hit, a restore (`kKeep`) or a checkpoint
+  rotation (1.2).
   A replayable group's private suffix starts at the replay window, which is
   inside the forward's input, not beyond it (1.3). A restore grants exactly
   the imaged shape plus the same reserve a first chunk of its resume shape
