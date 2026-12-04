@@ -305,8 +305,11 @@ def test_a_replayed_round_stages_its_block_then_replays(
 def test_mid_chunk_extend_updates_context_and_skips_draft(
     monkeypatch, dp_size: int, via_layout: bool
 ) -> None:
-    """An incomplete prefill chunk still writes context KV and updates prefix
-    lengths, then skips block drafting (both graph replay and eager draft)."""
+    """Verify incomplete prefill chunks write context KV and skip drafting.
+
+    An incomplete prefill chunk still writes context KV and updates prefix
+    lengths, then skips both block graph replay and eager draft.
+    """
     drafter = _drafter(dp_size=dp_size)
     drafter.target_model = object()
     drafter._context_written = False

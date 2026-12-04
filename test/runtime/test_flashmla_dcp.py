@@ -1827,8 +1827,11 @@ def test_flashmla_backend_kvp_verify_rows_merge_to_dense_verify(monkeypatch, deg
 def test_merge_index_candidates_row_owner_packed_gather_matches_replicated(
     monkeypatch, degree: int, rows: int
 ) -> None:
-    """Row-owner candidate merge packs positions and valid counts into one
-    all_gather_single and matches the replicated merge across KVP degrees."""
+    """Verify packed row-owner candidate gather matches replicated merge.
+
+    Row-owner candidate merge packs positions and valid counts into one
+    all_gather_single and matches the replicated merge across KVP degrees.
+    """
     from tokenspeed.runtime.layers.attention.dcp import indexer
 
     torch.manual_seed(100 + degree * 31 + rows)
@@ -1837,7 +1840,7 @@ def test_merge_index_candidates_row_owner_packed_gather_matches_replicated(
     local_rows = padded // degree
     group = tuple(range(degree))
 
-    # Build distinct per-rank local candidates including padding and all-invalid rows.
+    # Build distinct per-rank candidates including padding and empty rows.
     per_rank_offsets = []
     per_rank_scores = []
     per_rank_records = []
@@ -1893,8 +1896,8 @@ def test_merge_index_candidates_row_owner_packed_gather_matches_replicated(
         top_cnt = (top_scores > -float("inf")).sum(dim=-1, dtype=torch.int32)
         return top_pos, top_cnt
 
-    # Run all ranks' local merges from the exact all-to-all exchange, then verify
-    # each rank executes one all_gather_single carrying both positions and counts.
+    # Run every rank's local merge from the all-to-all exchange, then verify
+    # each rank runs one all_gather_single carrying positions and counts.
     merged_per_rank: list[tuple[torch.Tensor, torch.Tensor]] = []
     for owner_rank in range(degree):
         owner_slice = slice(owner_rank * local_rows, (owner_rank + 1) * local_rows)

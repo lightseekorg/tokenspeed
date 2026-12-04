@@ -1409,7 +1409,7 @@ def _cpu_mla_latent_scatter_ref(
     sanitize,
     layer_buffers,
 ) -> None:
-    """CPU reference for the GPU-only Triton mla_latent_norm_rope_scatter kernel."""
+    """CPU reference for Triton mla_latent_norm_rope_scatter."""
     del sanitize
     rows, n_layers, width = latent.shape
     kv_lora = norm_weight.shape[-1]
@@ -1447,20 +1447,92 @@ def _cpu_mla_latent_scatter_ref(
                 buf[slot, 0] = out_row[row_idx].to(buf.dtype)
 
 
+class _CpuLatentPool:
+    """Minimal CPU KV pool double for fused MLA context-write tests."""
+
+    def __init__(self, buffers: list[torch.Tensor], quant_method: str = "none") -> None:
+        self.buffers = buffers
+        self.quant_method = quant_method
+
+    def kv_write_target(self, layer_id: int, slots, write_mask):
+        """Return the layer cache buffer and sanitize flag."""
+        del slots, write_mask
+        return SimpleNamespace(kv_cache=self.buffers[layer_id], sanitize=False)
+
+
+def _cpu_per_layer_mla_context_ref(
+    attns,
+    ctx_hidden: torch.Tensor,
+    positions: torch.Tensor,
+    local_locs: torch.Tensor,
+    write_mask: torch.Tensor | None,
+    ref_buffers: list[torch.Tensor],
+    *,
+    kv_lora: int,
+    rope_dim: int,
+) -> None:
+    """Write per-layer CPU MLA context reference rows into ``ref_buffers``."""
+    width = kv_lora + rope_dim
+    half = rope_dim // 2
+    num_tokens = ctx_hidden.shape[0]
+    for layer_idx, attn in enumerate(attns):
+        kv_w = attn.fused_qkv_a_proj_with_mqa.weight[
+            attn.q_lora_rank : attn.q_lora_rank + width
+        ]
+        raw = torch.nn.functional.linear(ctx_hidden, kv_w)
+        x = raw[:, :kv_lora].float()
+        rstd = torch.rsqrt(
+            (x * x).mean(dim=-1, keepdim=True)
+            + float(attn.kv_a_layernorm.variance_epsilon)
+        )
+        nope = (x * rstd * attn.kv_a_layernorm.weight.float()).to(raw.dtype)
+        cos_sin = attn.rotary_emb.cos_sin_cache
+        cos = cos_sin[positions, :half].float()
+        sin = cos_sin[positions, half:].float()
+        rope_in = raw[:, kv_lora:].float()
+        if attn.rotary_emb.is_neox_style:
+            x1, x2 = rope_in[:, :half], rope_in[:, half:]
+            rope_out = torch.cat(
+                (
+                    (x1 * cos - x2 * sin).to(raw.dtype),
+                    (x2 * cos + x1 * sin).to(raw.dtype),
+                ),
+                dim=-1,
+            )
+        else:
+            x1, x2 = rope_in[:, 0::2], rope_in[:, 1::2]
+            rope_out = torch.stack(
+                (
+                    (x1 * cos - x2 * sin).to(raw.dtype),
+                    (x2 * cos + x1 * sin).to(raw.dtype),
+                ),
+                dim=-1,
+            ).flatten(-2)
+        rows = torch.cat((nope, rope_out), dim=-1)
+        buf = ref_buffers[layer_idx]
+        for row_idx in range(num_tokens):
+            if write_mask is not None and not bool(write_mask[row_idx]):
+                continue
+            buf[int(local_locs[row_idx]), 0] = rows[row_idx]
+
+
 @pytest.mark.parametrize("kvp_degree", [1, 4, 8])
 @pytest.mark.parametrize("stacked", [True, False])
 def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
     monkeypatch, kvp_degree: int, stacked: bool
 ) -> None:
-    """DFlash2 MLA stacks context weights in post_load_weights (preserving
-    addresses across reload) and fused write_context_kv matches the per-layer
-    reference across KVP placements."""
+    """Verify MLA weight stacking, reload address stability, and fused writes.
+
+    DFlash2 MLA stacks context weights in ``post_load_weights`` (preserving
+    addresses across reload) and fused ``write_context_kv`` matches the
+    per-layer reference across KVP placements.
+    """
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.attention.dcp.placement import (
         CachePlacement,
         resolve_cache_slots,
     )
-    from tokenspeed.runtime.models import dflash2 as dflash2_mod
+    from tokenspeed.runtime.models import mla_context_writer
 
     config = _mla_dflash2_config()
     prev_dtype = torch.get_default_dtype()
@@ -1476,16 +1548,15 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
         norm_ptr = model._kv_norm_weight.data_ptr()
         eps_ptr = model._kv_norm_eps.data_ptr()
 
-        # Reloading weights updates stacked tensors in place (graph-safe addresses).
+        # Reloading weights updates stacked tensors in place (graph-safe).
         model.load_weights(_random_mla_dflash2_weights(model, config, seed=29))
         assert model._kv_a_weight.data_ptr() == a_ptr
         assert model._kv_norm_weight.data_ptr() == norm_ptr
         assert model._kv_norm_eps.data_ptr() == eps_ptr
 
-        width = int(config.kv_lora_rank) + int(config.qk_rope_head_dim)
         kv_lora = int(config.kv_lora_rank)
         rope_dim = int(config.qk_rope_head_dim)
-        half = rope_dim // 2
+        width = kv_lora + rope_dim
         for idx, layer in enumerate(model.layers):
             attn = layer.self_attn
             expected_kv = attn.fused_qkv_a_proj_with_mqa.weight[
@@ -1533,66 +1604,26 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
         ]
         fused_buffers = [buf.clone() for buf in ref_buffers]
 
-        class _Pool:
-            def __init__(
-                self, buffers: list[torch.Tensor], quant_method: str = "none"
-            ) -> None:
-                self.buffers = buffers
-                self.quant_method = quant_method
-
-            def kv_write_target(self, layer_id: int, slots, write_mask):
-                del slots, write_mask
-                return SimpleNamespace(kv_cache=self.buffers[layer_id], sanitize=False)
-
         attns = [layer.self_attn for layer in model.layers]
         assert not model._can_fuse_mla_context_write(
-            ctx_hidden, _Pool(fused_buffers), attns, attn_backend
+            ctx_hidden, _CpuLatentPool(fused_buffers), attns, attn_backend
         )
 
-        # Pure-PyTorch per-layer reference (RMSNorm and apply_k_rope are GPU kernels).
+        # Pure-PyTorch per-layer reference (RMSNorm/RoPE are GPU kernels).
         local_locs, write_mask = resolve_cache_slots(cache_locs, placement)
-        for layer_idx, attn in enumerate(attns):
-            kv_w = attn.fused_qkv_a_proj_with_mqa.weight[
-                attn.q_lora_rank : attn.q_lora_rank + width
-            ]
-            raw = torch.nn.functional.linear(ctx_hidden, kv_w)
-            x = raw[:, :kv_lora].float()
-            rstd = torch.rsqrt(
-                (x * x).mean(dim=-1, keepdim=True)
-                + float(attn.kv_a_layernorm.variance_epsilon)
-            )
-            nope = (x * rstd * attn.kv_a_layernorm.weight.float()).to(raw.dtype)
-            cos_sin = attn.rotary_emb.cos_sin_cache
-            cos = cos_sin[positions, :half].float()
-            sin = cos_sin[positions, half:].float()
-            rope_in = raw[:, kv_lora:].float()
-            if attn.rotary_emb.is_neox_style:
-                x1, x2 = rope_in[:, :half], rope_in[:, half:]
-                rope_out = torch.cat(
-                    (
-                        (x1 * cos - x2 * sin).to(raw.dtype),
-                        (x2 * cos + x1 * sin).to(raw.dtype),
-                    ),
-                    dim=-1,
-                )
-            else:
-                x1, x2 = rope_in[:, 0::2], rope_in[:, 1::2]
-                rope_out = torch.stack(
-                    (
-                        (x1 * cos - x2 * sin).to(raw.dtype),
-                        (x2 * cos + x1 * sin).to(raw.dtype),
-                    ),
-                    dim=-1,
-                ).flatten(-2)
-            rows = torch.cat((nope, rope_out), dim=-1)
-            buf = ref_buffers[layer_idx]
-            for row_idx in range(num_tokens):
-                if write_mask is not None and not bool(write_mask[row_idx]):
-                    continue
-                buf[int(local_locs[row_idx]), 0] = rows[row_idx]
+        _cpu_per_layer_mla_context_ref(
+            attns,
+            ctx_hidden,
+            positions,
+            local_locs,
+            write_mask,
+            ref_buffers,
+            kv_lora=kv_lora,
+            rope_dim=rope_dim,
+        )
 
-        # Exercise the fused write_context_kv path with CPU stand-ins for GPU-only
-        # kernel_mm and Triton scatter (stacked GEMM and unstacked fallback both tested).
+        # Exercise fused write_context_kv with CPU stand-ins for GPU-only
+        # kernel_mm and Triton scatter (both stacked and unstacked paths).
         if not stacked:
             model._kv_a_weight = None
         monkeypatch.setattr(
@@ -1601,10 +1632,12 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
             lambda _h, pool, _attns, _backend: pool.quant_method != "per_token_head",
         )
         monkeypatch.setattr(
-            dflash2_mod, "kernel_mm", lambda x, w: torch.nn.functional.linear(x, w)
+            mla_context_writer,
+            "kernel_mm",
+            lambda x, w: torch.nn.functional.linear(x, w),
         )
         monkeypatch.setattr(
-            dflash2_mod,
+            mla_context_writer,
             "mla_latent_norm_rope_scatter",
             lambda *args, **kwargs: _cpu_mla_latent_scatter_ref(
                 *args, **kwargs, layer_buffers=fused_buffers
@@ -1614,7 +1647,7 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
             ctx_hidden,
             positions,
             cache_locs,
-            _Pool(fused_buffers),
+            _CpuLatentPool(fused_buffers),
             attn_backend=attn_backend,
         )
 
@@ -1639,8 +1672,11 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
 
 
 def _check_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
-    """CUDA subprocess check: real fused DFlash2 MLA write matches per-layer
-    for KVP 1/4/8 (stacked and unstacked, BF16 and FP8) and adds 0 B to pool (0, 0)."""
+    """Verify fused CUDA MLA writes match per-layer with 0 B pool delta.
+
+    Exercises KVP 1/4/8, stacked and unstacked projections, and BF16/FP8
+    caches, then checks ordinary allocator pool (0, 0) adds zero bytes.
+    """
     import gc
 
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -1661,12 +1697,12 @@ def _check_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
         )
 
     device = torch.device("cuda")
-    # Real MLA geometry: set_mla_kv_buffer_triton requires kv_lora_rank % 256 == 0.
+    # Real MLA geometry: set_mla_kv_buffer_triton needs kv_lora_rank % 256.
     config = _mla_dflash2_config(kv_lora_rank=512, qk_rope_head_dim=64)
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
-        # Warm any one-time GEMM/FlashInfer library workspace before measuring delta.
+        # Warm one-time GEMM/FlashInfer library workspaces before baseline.
         from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 
         warm_x = torch.randn(32, int(config.hidden_size), device=device)
@@ -1769,8 +1805,8 @@ def _check_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
             model.clear_latent_planes()
 
         _run_fused_vs_per_layer()
-        # Outside TorchMemorySaver (weights region), get_rope caches cos_sin_cache
-        # in module-level _ROPE_DICT; clear it so only PR-owned leaks could remain.
+        # Outside TorchMemorySaver, get_rope caches cos_sin_cache in
+        # _ROPE_DICT; clear it so only PR-owned leaks can remain.
         from tokenspeed.runtime.layers import rotary_embedding
 
         rotary_embedding._ROPE_DICT.clear()
@@ -1781,8 +1817,11 @@ def _check_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
 
 
 def _check_dflash2_mla_fused_context_write_memory_saver() -> None:
-    """CUDA VMM memory-saver check: stacked context weights and lazily built
-    LatentPlanes survive 3 weights pause/resume cycles with 0 B in pool (0, 0)."""
+    """Verify fused MLA context state survives 3 VMM memory-saver cycles.
+
+    Checks stacked context weights and lazily built LatentPlanes preserve
+    addresses and values with 0 B in ordinary pool (0, 0) while paused.
+    """
     import gc
 
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -1793,7 +1832,7 @@ def _check_dflash2_mla_fused_context_write_memory_saver() -> None:
     )
 
     device = torch.device("cuda")
-    # Real MLA geometry: set_mla_kv_buffer_triton requires kv_lora_rank % 256 == 0.
+    # Real MLA geometry: set_mla_kv_buffer_triton needs kv_lora_rank % 256.
     config = _mla_dflash2_config(kv_lora_rank=512, qk_rope_head_dim=64)
     prev_dtype = torch.get_default_dtype()
     prev_saver = global_server_args_dict["enable_memory_saver"]
@@ -1826,7 +1865,7 @@ def _check_dflash2_mla_fused_context_write_memory_saver() -> None:
         placement = CachePlacement(4, 16, (0, 1, 2, 3), 1)
         backend = SimpleNamespace(cache_placement=lambda layer: placement)
 
-        # Warm once to lazily build _latent_planes inside named_region("cache_layout").
+        # Warm once to build _latent_planes in named_region("cache_layout").
         ctx_hidden = torch.randn(
             16, int(config.hidden_size), dtype=torch.bfloat16, device=device
         )
@@ -1886,6 +1925,7 @@ def _check_dflash2_mla_fused_context_write_memory_saver() -> None:
 
 @_CUDA_ONLY
 def test_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
+    """Run CUDA fused MLA context-write accuracy and zero-occupancy checks."""
     import subprocess
     from pathlib import Path
 
@@ -1908,6 +1948,7 @@ def test_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
     reason="requires native CUDA VMM memory-saver hooks",
 )
 def test_dflash2_mla_fused_context_write_survives_memory_saver_sleep() -> None:
+    """Run CUDA VMM memory-saver sleep/resume check for fused MLA writes."""
     import subprocess
     from pathlib import Path
 

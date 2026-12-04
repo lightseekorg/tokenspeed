@@ -44,11 +44,7 @@ from collections.abc import Iterable
 import torch
 from tokenspeed_kernel.ops.attention.prologue import MLAPrologueOutput
 from tokenspeed_kernel.ops.embedding import apply_k_rope
-from tokenspeed_kernel.ops.gemm import mm as kernel_mm
-from tokenspeed_kernel.ops.kvcache.triton import (
-    LatentPlanes,
-    mla_latent_norm_rope_scatter,
-)
+from tokenspeed_kernel.ops.kvcache.triton import LatentPlanes
 from torch import nn
 
 from tokenspeed.runtime.configs.kimi_k3_dspark_config import (
@@ -62,7 +58,6 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.pp_stage import pp_layer_window
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.dcp.placement import resolve_cache_slots
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import ColumnParallelLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -83,6 +78,11 @@ from tokenspeed.runtime.models.dflash import (
     reduce_norm,
 )
 from tokenspeed.runtime.models.dspark import VanillaMarkov
+from tokenspeed.runtime.models.mla_context_writer import (
+    stack_mla_latent_kv_rows,
+    stack_mla_latent_norms,
+    write_fused_mla_context_kv,
+)
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 
@@ -608,6 +608,11 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
     def context_dtype(self) -> torch.dtype:
         return self.context_proj.weight.dtype
 
+    def clear_latent_planes(self) -> None:
+        """Drop cached plane pointers when the draft cache pool changes."""
+        self._latent_planes = None
+        self._latent_planes_key = None
+
     @torch.no_grad()
     def write_context_kv(
         self,
@@ -626,76 +631,29 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
         then one launch normalizes, rotates and stores every layer's rows with
         the bytes of the per-layer norm, RoPE and store chain.
         """
-        rows = ctx_hidden.shape[0]
-        if rows == 0:
+        if ctx_hidden.shape[0] == 0:
             return
         attns = [layer.self_attn for layer in self.layers]
-        first = attns[0]
-        width = first.kv_lora_rank + first.qk_rope_head_dim
-        stacked = self._kv_a_weight
-        if stacked is not None and stacked.dtype == ctx_hidden.dtype:
-            latent = kernel_mm(ctx_hidden.contiguous(), stacked).view(
-                rows, len(attns), width
-            )
-        else:
-            # Each layer's rows start 512-byte aligned like a fresh allocation,
-            # so cuBLAS gets the problem the per-layer F.linear gave it.
-            layer_stride = -(-rows * width // 256) * 256
-            latent = ctx_hidden.new_empty((len(attns), layer_stride))
-            latent = latent[:, : rows * width]
-            for index, attn in enumerate(attns):
-                attn.project_latent_rows(ctx_hidden, latent[index].view(rows, width))
-            latent = latent.view(len(attns), rows, width).transpose(0, 1)
         # Context injection writes the same sharded cache as attention:
         # the backend's placement (None for a replicated group) decides
         # which rows this rank stores and where.
-        placement = attn_backend.cache_placement(first.attn_mqa)
+        placement = attn_backend.cache_placement(attns[0].attn_mqa)
         if any(attn_backend.cache_placement(a.attn_mqa) != placement for a in attns):
             raise ValueError("K3 DSpark draft layers must share one cache placement")
-        local_locs, write_mask = resolve_cache_slots(cache_locs, placement)
-        targets = [
-            token_to_kv_pool.kv_write_target(
-                attn.attn_mqa.layer_id, local_locs, write_mask
-            )
-            for attn in attns
-        ]
-        rotary = first.rotary_emb
-        # Called directly: the kvcache family's one portable Triton solution
-        # has no registry entry.
-        mla_latent_norm_rope_scatter(
-            latent,
-            self._kv_norm_weight,
-            self._kv_norm_eps,
-            rotary.cos_sin_cache,
+        self._latent_planes, self._latent_planes_key = write_fused_mla_context_kv(
+            ctx_hidden,
             positions,
-            local_locs,
-            self._latent_planes_for([target.kv_cache for target in targets]),
-            write_mask=write_mask,
-            is_neox=rotary.is_neox_style,
-            sanitize=targets[0].sanitize,
+            cache_locs,
+            token_to_kv_pool,
+            attns,
+            attn_backend=attn_backend,
+            kv_a_weight=self._kv_a_weight,
+            kv_norm_weight=self._kv_norm_weight,
+            kv_norm_eps=self._kv_norm_eps,
+            cached_planes=self._latent_planes,
+            cached_key=self._latent_planes_key,
+            label="K3 DSpark",
         )
-
-    def _latent_planes_for(self, buffers: list[torch.Tensor]) -> LatentPlanes:
-        """The pointer table of the bound cache's draft planes, built once per pool.
-
-        Building copies the addresses to the device, which graph capture does
-        not allow; the eager warmup before capture builds it for the bound pool.
-        """
-        if not all(isinstance(buffer, torch.Tensor) for buffer in buffers):
-            raise ValueError("K3 DSpark context writes need dense latent planes")
-        key = tuple(
-            (buffer.data_ptr(), buffer.dtype, tuple(buffer.shape), buffer.stride())
-            for buffer in buffers
-        )
-        if key != self._latent_planes_key:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "The K3 DSpark draft cache changed during graph capture; the "
-                    "eager warmup must write context into the bound pool first."
-                )
-            self._latent_planes = LatentPlanes.from_buffers(buffers)
-            self._latent_planes_key = key
-        return self._latent_planes
 
     @torch.no_grad()
     def forward(
@@ -861,8 +819,7 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
-        """Precompute the absorbed decode factors and the stacked context norms
-        and KV rows."""
+        """Precompute absorbed decode factors and stacked context weights."""
         for layer in self.layers:
             absorb_mla_kv_b_proj(layer.self_attn)
         if self.fc_norm is not None:
@@ -871,58 +828,15 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
                 torch.stack([norm.weight.detach() for norm in self.fc_norm], dim=0),
             )
         if self.layers:
-            self._stack_latent_norms()
-            self._stack_latent_kv_rows()
-
-    def _stack_latent_norms(self) -> None:
-        """Stack every layer's kv_a_layernorm for the one-launch context write.
-
-        A reload copies into the existing buffers, which captured graphs read.
-        """
-        attns = [layer.self_attn for layer in self.layers]
-        rotary = attns[0].rotary_emb
-        if rotary is None or any(
-            attn.rotary_emb is None
-            or attn.rotary_emb.cos_sin_cache.data_ptr()
-            != rotary.cos_sin_cache.data_ptr()
-            for attn in attns
-        ):
-            raise ValueError("K3 DSpark draft layers must share one RoPE table")
-        weight = torch.stack([attn.kv_a_layernorm.weight.detach() for attn in attns])
-        eps = torch.tensor(
-            [float(attn.kv_a_layernorm.variance_epsilon) for attn in attns],
-            dtype=torch.float32,
-            device=weight.device,
-        )
-        self._kv_norm_weight = bind_or_copy(self._kv_norm_weight, weight)
-        self._kv_norm_eps = bind_or_copy(self._kv_norm_eps, eps)
-
-    def _stack_latent_kv_rows(self) -> None:
-        """Stack every layer's KV rows of the fused down-projection for the
-        one-GEMM context write.
-
-        Only unquantized fused weights stack; other layouts keep the per-layer
-        projection. A reload copies into the existing buffer, which captured
-        graphs read.
-        """
-        attns = [layer.self_attn for layer in self.layers]
-        weights = [
-            getattr(attn.fused_qkv_a_proj_with_mqa, "weight", None) for attn in attns
-        ]
-        if any(
-            weight is None or weight.dtype not in (torch.bfloat16, torch.float16)
-            for weight in weights
-        ):
-            self._kv_a_weight = None
-            return
-        width = attns[0].kv_lora_rank + attns[0].qk_rope_head_dim
-        stacked = torch.cat(
-            [
-                weight.detach()[attn.q_lora_rank : attn.q_lora_rank + width]
-                for attn, weight in zip(attns, weights, strict=True)
-            ]
-        )
-        self._kv_a_weight = bind_or_copy(self._kv_a_weight, stacked)
+            attns = [layer.self_attn for layer in self.layers]
+            self._kv_norm_weight, self._kv_norm_eps = stack_mla_latent_norms(
+                attns,
+                self._kv_norm_weight,
+                self._kv_norm_eps,
+                strict=True,
+                label="K3 DSpark",
+            )
+            self._kv_a_weight = stack_mla_latent_kv_rows(attns, self._kv_a_weight)
 
 
 EntryClass = [K3DSparkModel]

@@ -209,8 +209,10 @@ def merge_index_candidates_row_owner(
     topk: int,
     group: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Merge disjoint local candidates like :func:`merge_index_candidates`,
-    each query row on one rank of ``group`` instead of on every rank.
+    """Merge disjoint local candidates with one owner rank per query row.
+
+    Like :func:`merge_index_candidates`, but each query row merges on one rank
+    of ``group`` instead of on every rank.
 
     Rank ``d`` owns the ``d``-th equal slice of the rows. One all-to-all sends
     every slice's candidates to its owner, the owner merges its rows over

@@ -60,7 +60,7 @@ _CONTEXT_KV_WRITERS = {
     "models/dflash.py:DFlashDraftModel.write_context_kv",
     "models/dflash2.py:DFlash2DraftModel.write_context_kv",
     "models/kimi_k3_dspark.py:K3DSparkAttention.apply_latent_rope",
-    "models/kimi_k3_dspark.py:K3DSparkModel.write_context_kv",
+    "models/mla_context_writer.py:write_fused_mla_context_kv",
     "execution/drafter/dflash.py:DFlash._write_native_cache_fused",
     "execution/drafter/dflash.py:DFlash._write_native_cache_fused_mla",
     "models/deepseek_v41_dspark.py:DeepseekV41DSparkModel._main_kv",
