@@ -286,7 +286,9 @@ if current_platform().is_amd:
     def gluon_dsa_prefill_topk_fp8_rows_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_prefill_topk_fp8_rows_impl(*args, **kwargs)
+        return _dsa_prefill_topk_fp8_rows_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     @register_kernel(
         "attention",
@@ -321,7 +323,9 @@ if current_platform().is_amd:
     def gluon_dsa_prefill_topk_mxfp4_rows_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_prefill_topk_fp8_rows_impl(*args, **kwargs)
+        return _dsa_prefill_topk_fp8_rows_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     # BF16 plane scorers; radix ties are not lowest-index, so not batch_invariant.
     @register_kernel(
@@ -492,9 +496,15 @@ if current_platform().is_amd:
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
             "topk_layout": frozenset({"global_slots"}),
+            # The cores reduce the selected slots in the order they arrive.
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
-    def gluon_dsa_decode_gfx950(*args, enable_pdl: bool = False, **kwargs):
+    def gluon_dsa_decode_gfx950(
+        *args, enable_pdl: bool = False, slot_order: str, **kwargs
+    ):
+        # Either slot order: the core reduces the slots as they arrive.
+        del slot_order
         kwargs.pop("kv_seq_lens", None)
         return _dsa_decode_impl(*args, warm_split_variants=is_warming_up(), **kwargs)
 
@@ -525,6 +535,8 @@ if current_platform().is_amd:
             "topk": _DSA_FULL_TOPK_WIDTHS,
             "logit_cap": frozenset({False}),
             "topk_layout": frozenset({"global_slots"}),
+            # The cores reduce the selected slots in the order they arrive.
+            "slot_order": frozenset({"selection", "sorted"}),
             "problem_filter": frozenset(
                 {
                     traits_problem_filter(
@@ -541,9 +553,11 @@ if current_platform().is_amd:
             ),
         },
     )
-    def gluon_dsa_decode_dcp_records_gfx950(**kwargs):
+    def gluon_dsa_decode_dcp_records_gfx950(*, slot_order: str, **kwargs):
         """``gluon_dsa_decode_gfx950``'s dense core on a rank-major query,
         its split reduction writing the DCP records."""
+        # Either slot order: the core reduces the slots as they arrive.
+        del slot_order
         return _dsa_decode_records_impl(**kwargs)
 
     @register_kernel(
@@ -572,6 +586,8 @@ if current_platform().is_amd:
             "topk": _DSA_FULL_TOPK_WIDTHS,
             "logit_cap": frozenset({False}),
             "topk_layout": frozenset({"global_slots"}),
+            # The cores reduce the selected slots in the order they arrive.
+            "slot_order": frozenset({"selection", "sorted"}),
             "gate_kind": frozenset({"none", "sigmoid"}),
             "problem_filter": frozenset(
                 {
@@ -590,9 +606,12 @@ if current_platform().is_amd:
             ),
         },
     )
-    def gluon_dsa_decode_projected_value_gfx950(**kwargs):
+    def gluon_dsa_decode_projected_value_gfx950(*, slot_order: str, **kwargs):
         """``gluon_dsa_decode_gfx950``'s dense core, its split reduction
-        merging into the grouped decode GEMM's gated value projection."""
+        merging into the grouped decode GEMM's gated value projection, which
+        it also quantizes per 128-column group given FP8 outputs."""
+        # Either slot order: the core reduces the slots as they arrive.
+        del slot_order
         return _dsa_decode_projected_value_impl(
             warm_split_variants=is_warming_up(), **kwargs
         )
@@ -625,9 +644,15 @@ if current_platform().is_amd:
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
             "topk_layout": frozenset({"global_slots"}),
+            # The cores reduce the selected slots in the order they arrive.
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
-    def gluon_dsa_prefill_gfx950(*args, enable_pdl: bool = False, **kwargs):
+    def gluon_dsa_prefill_gfx950(
+        *args, enable_pdl: bool = False, slot_order: str, **kwargs
+    ):
+        # Either slot order: the core reduces the slots as they arrive.
+        del slot_order
         kwargs.pop("kv_seq_lens", None)
         return _dsa_prefill_impl(*args, warm_split_variants=is_warming_up(), **kwargs)
 
@@ -660,9 +685,15 @@ if current_platform().is_amd:
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
             "topk_layout": frozenset({"global_slots"}),
+            # The cores reduce the selected slots in the order they arrive.
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
-    def gluon_dsa_prefill_fp8_dense_gfx950(*args, enable_pdl: bool = False, **kwargs):
+    def gluon_dsa_prefill_fp8_dense_gfx950(
+        *args, enable_pdl: bool = False, slot_order: str, **kwargs
+    ):
+        # Either slot order: the core reduces the slots as they arrive.
+        del slot_order
         kwargs.pop("kv_seq_lens", None)
         return _dsa_prefill_impl(*args, warm_split_variants=is_warming_up(), **kwargs)
 

@@ -69,19 +69,33 @@ Kimi-K3's BF16 routed latent (width 3584, top-k 16) over 4, 8 or 16 ranks,
 optionally finalizing deferred expert rows first, and applies the latent
 RMSNorm. `allreduce_fusion_config` routes up to 32 rows to FlashInfer LL, up
 to 1024 to BT, and more to the GB300 H3584 HT presets, except on SM107, where
-BT serves every M above 32. Measured on 2 nodes of 4 SM107 GPUs (TP8 across two
-NVLink trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized
-input:
+BT serves every M above 32 and its finalize loads four elements per thread over
+128 threads with all 16 expert rows in flight (two elements, 256 threads and
+one row elsewhere). Measured on 2 nodes of 4 SM107 GPUs (TP8 across two NVLink
+trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized input:
 
 | rows | HT (GB300 presets) | BT |
 |-----:|-------------------:|---:|
-| 1025 | 45.6 / 38.1        | 29.3 / 18.5 |
-| 2048 | 64.5 / 56.7        | 54.0 / 33.4 |
-| 4096 | 103.8 / 97.7       | 98.2 / 60.0 |
-| 8192 | 188.2 / 182.9      | 179.5 / 105.9 |
+| 1025 | 45.6 / 38.1        | 24.1 / 18.5 |
+| 2048 | 64.5 / 56.7        | 44.2 / 33.4 |
+| 4096 | 103.8 / 97.7       | 78.7 / 60.0 |
+| 8192 | 188.2 / 182.9      | 138.4 / 105.9 |
 
-TP4 on one tray orders the protocols the same way. TP16 and more than 8192
-rows are unmeasured. BT keeps three Lamport generations of a publish and a
+The following table shows decode-width latency in microseconds for deferred
+input, measured over a CUDA graph of 40 calls that each read a scaled copy of
+the previous result, with the scaling kernel's time subtracted:
+
+| rows | LL   | BT, two elements, one row | BT, SM107 tuning |
+|-----:|-----:|--------------------------:|-----------------:|
+| 32   | 5.6  | 6.4                       | 6.2              |
+| 64   | 7.4  | 6.8                       | 6.5              |
+| 128  | 10.9 | 7.8                       | 7.1              |
+| 256  | 17.7 | 10.1                      | 8.8              |
+| 512  | 31.2 | 15.8                      | 12.7             |
+| 1024 | 57.3 | 28.6                      | 23.3             |
+
+From 1025 rows, TP4 on one tray orders HT and BT the same way. TP16 and more
+than 8192 rows are unmeasured. BT keeps three Lamport generations of a publish and a
 result mailbox, about 43 KB of symmetric memory per row of capacity against
 14 KB for HT: at 8192 rows the SM107 workspace holds 352 MB per rank, against
 117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.
@@ -228,8 +242,8 @@ concurrent compute and collectives, on GB300).
 
 `multimem.py` keeps one symmetric BF16 buffer per row width and group.
 `multimem_stage` copies a tensor into it; a producer that can write in place
-(the Kimi-K3 o-projection GEMM) takes `multimem_view` instead and skips the
-copy. `multimem_all_reduce_staged` then sums the rows in one Triton kernel:
+(the Kimi-K3 o-projection and shared-expert GEMMs) takes `multimem_view`
+instead. `multimem_all_reduce_staged` then sums the rows in one Triton kernel:
 each rank sums a contiguous share of the 16-byte vectors with
 `multimem.ld_reduce` and stores the sum to every copy with `multimem.st`,
 between two CTA barriers on the handle's signal pads. Up to 32 CTAs run it;
@@ -302,3 +316,49 @@ at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
+
+
+## BF16 TP projections
+
+The column and row projection factories share a persistent BF16 GEMM on
+SM100/SM103. Peer tuples, owner counts and control storage derive from the
+projection group size. Both accept ordinary contiguous local inputs.
+Ordinary projection outputs are independently owned; column intermediates may
+borrow the owner's receive-buffer view until the next call. MLA/DSA and KDA use
+this intermediate path for their QKV/gate projections. Every rank supplies
+the same physical row counts, including empty owners. Calls are serialized on one
+stream, and consumers must finish before that workspace is reused. Input
+exchange runs inside the GEMM launch. Column input exchange uses NVLink multicast;
+borrowed intermediates avoid the copy into an independently owned output.
+
+`bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
+`bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
+`tp_projection_communication.py` holds shared publication and reduction methods.
+The `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair serves FP8.
+
+Native projections and TP collectives follow the process PDL policy, including
+`--disable-pdl`. Independent setup precedes the wait on preceding results or
+shared control state. Output writers signal dependent launches before workspace
+cleanup.
+
+Column projection multicasts input K groups while GEMM computes. Each group's
+last sender publishes its ready epoch. Output subtiles go directly to each
+token owner's receive buffer; a local-grid join and cross-rank exit barrier
+complete its stores. Owner offsets align to 32 rows.
+
+Row projection retains its input all-to-all, row buckets, producer-major
+partial buffers and consumption acknowledgements. Each CTA enters the existing
+reduction queue after its own GEMM tiles retire, so completed partials can be
+reduced while other CTAs continue computing. BF16 partials are summed in FP32
+in rank order and rounded to BF16. Negative zero is reserved for in-band
+readiness; producers canonicalize zero values before publication.
+
+A shape-derived wave rule picks the smallest token tile whose GEMM wave count
+equals that of the largest candidate tile. Row projections that fit one wave
+at width 256 consider widths up to 160, exposing partials earlier to reduction;
+larger row GEMMs and column projections retain candidates up to width 256.
+All reachable variants compile and warm during preparation. Runtime row counts
+do not specialize the kernel.
+Prepare before graph capture and close collectively after destroying graphs;
+release/resume rebuilds the symmetric workspace through the existing
+communication lifecycle.

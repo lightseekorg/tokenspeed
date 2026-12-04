@@ -407,3 +407,87 @@ The ordinary `mm` wrapper applies bias. The kernel preserves a supplied output
 and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the existing registered kernels.
+
+## Cluster split-K projection
+
+On SM107, `cute_dsl_splitk_projection` serves two Kimi K3 MoE front
+projections at decode widths above the K3 decode chain: the routed latent
+shard, written straight into the multicast mailbox's strided rows, and the
+shared-expert gate/up. It runs the K3 decode chain's vendored cluster split-K
+with every TMA descriptor a kernel parameter, so it keeps no device state. Each
+cluster reduces its K slices through DSMEM and stores once, every BF16 pair as
+one 32-bit word, so the mailbox's 32-bit Lamport poll never sees half a word.
+`splitk_projection_tactic` derives the tactic from the shape and the GPU: four
+token tiles (rows per tile rounded up to 16), one 64-row weight tile per CTA,
+the deepest K split in {4, 2, 1} whose grid fits half the SMs (the two
+projections run beside each other on two streams), and the deepest pipeline
+the shared memory holds. On that budget the shared gate/up's 24 weight tiles
+run unsplit (whole-K); only the latent's 7 tiles split K.
+
+Each caller passes the rows at which the split-K beat cuBLASLt's pick. The
+latent serves 65 to 192 rows: there cuBLASLt runs a split-K GEMM plus a
+`splitKreduce` kernel that writes the multicast mailbox, 7.0 + 5.0 us against
+6.4 us at 128 rows in a TP8 profile of the served model (one rank, SM107), and
+the two projections started together on one GPU took 12.0 us against 15.3 us
+at 192 rows. At 256 rows the latent alone was faster in situ (10.6 us against
+7.0 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's
+whole-K shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
+rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
+runs it whole-K.
+
+Other rows keep cuBLASLt, and weights wider than 1536 rows were not measured.
+
+Once serving, a tactic startup did not compile is declined, so no batch shape
+compiles on the forward thread.
+
+Each output is the FP32 sum of the same products in another order, rounded once
+to BF16.
+
+The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
+another summation order changes the choice on near-ties (7 of 268,800 tokens
+with real router weights).
+
+## Weight-only block FP8 with BF16 activations
+
+`plan_w8a16_fp8_block_mm` binds the `gemm/w8a16_fp8_block_mm` operation
+once for a layer's input/output dimensions and numerical envelope. Its leaf
+accepts contiguous E4M3 `[N, K]` codes, FP32 `[ceil(N/128), ceil(K/128)]`
+scales and BF16 `[M, K]` input rows, and writes BF16 `[M, N]` output.
+It must compute with weights rounded as `BF16(FP32(code) * scale)` and
+preserve the selected envelope, without quantizing activations or retaining
+a decoded weight copy. A fused provider may use a different reduction order
+from a dense BF16 GEMM; bitwise equality across providers is not required.
+A provider declaring `batch_invariant` must preserve each row's result when
+the batch changes.
+
+The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
+out)`. All four tensors are contiguous with 16-byte-aligned base pointers;
+`out` is a preallocated BF16 `[M, N]` tensor that the leaf must write in place.
+Its return value is ignored. The wrapper skips the leaf for `M == 0` and
+returns an empty output. Optional bias
+is added in place by the wrapper after the projection and is never passed to
+the leaf; the wrapper returns the same output storage.
+
+The `operands_aligned_16`, `scales_aligned_16` and `out_aligned_16` traits
+guarantee base-pointer alignment only. A provider requiring aligned row starts
+must constrain the static `n`/`k` traits so its row byte widths, including
+`4 * ceil(K / 128)` for scales, satisfy that requirement.
+
+The fixed plan includes operand, scale and output base-pointer alignment. For
+fused dispatch, canonical codes and scales must already have 16-byte-aligned
+base pointers. The runtime validates this when processing loaded weights so
+misaligned storage fails before serving. Loading and dispatch share
+`validate_w8a16_fused_weight_alignment` from this kernel module.
+The wrapper also rejects unaligned
+weight views instead of copying the full weight on every forward. It normalizes
+only activation rows into aligned contiguous storage and validates the actual
+pointers before dispatch.
+Already aligned contiguous inputs pass through without a copy. The composite
+decoder keeps accepting unaligned weight views.
+
+Providers declare hardware, alignment and batch-invariance requirements in
+the registry. When no fused leaf supports the layer, the planner retains
+the existing block decoder plus planned BF16 GEMM, including partial blocks.
+This compatibility choice does not depend on the serving batch size; an
+explicit unavailable kernel override still fails. Both paths read canonical
+codes and scales on every forward, including after in-place weight updates.

@@ -22,8 +22,8 @@
 
 A step accepts ``input_lengths[i]`` tokens of an extend request and
 ``accept_lengths[i]`` of a decode request. That many tokens join the
-request's valid cache. On CUDA (and ROCm) devices one Triton launch does it;
-other devices run the same arithmetic as tensor ops. Models that keep an
+request's valid cache. CUDA, ROCm and Ascend run one Triton kernel.
+Other devices run the same arithmetic as tensor ops. Models that keep an
 n-gram history commit it with the cache length in ``ngram.commit_ngram_inputs``.
 """
 
@@ -35,6 +35,7 @@ from tokenspeed_kernel._triton import tl, triton
 __all__ = ["advance_accepted_frontier"]
 
 _BLOCK = 128
+_ASCEND_MAX_PROGRAMS = 65535
 
 
 @triton.jit(do_not_specialize=["batch_size", "num_extends"])
@@ -62,6 +63,29 @@ def _advance_accepted_frontier_kernel(
     deltas = tl.where(live, deltas, 0)
     valid = tl.load(valid_cache_lengths_ptr + slots, mask=live, other=0)
     tl.store(valid_cache_lengths_ptr + slots, valid + deltas, mask=live)
+
+
+@triton.jit(do_not_specialize=["batch_size", "num_extends", "padding_index"])
+def _advance_accepted_frontier_ascend_kernel(
+    req_pool_indices_ptr,
+    input_lengths_ptr,
+    accept_lengths_ptr,
+    valid_cache_lengths_ptr,
+    batch_size,
+    num_extends,
+    padding_index,
+):
+    for row in range(tl.program_id(0), batch_size, tl.num_programs(0)):
+        slot = tl.load(req_pool_indices_ptr + row)
+        # A padding row, including an out-of-pool sentinel, has no cache
+        # length to advance. Form the update address only for live rows.
+        if slot != padding_index:
+            if row < num_extends:
+                delta = tl.load(input_lengths_ptr + row).to(tl.int32)
+            else:
+                delta = tl.load(accept_lengths_ptr + row).to(tl.int32)
+            cache_ptr = valid_cache_lengths_ptr + slot
+            tl.store(cache_ptr, tl.load(cache_ptr) + delta)
 
 
 def _advance_accepted_frontier_torch(
@@ -131,7 +155,20 @@ def advance_accepted_frontier(
         raise ValueError("advance_accepted_frontier needs colocated tensors")
     if batch_size == 0:
         return
-    if not req_pool_indices.is_cuda:
+    if req_pool_indices.device.type == "npu":
+        _advance_accepted_frontier_ascend_kernel[
+            (min(batch_size, _ASCEND_MAX_PROGRAMS),)
+        ](
+            req_pool_indices,
+            input_lengths,
+            accept_lengths,
+            valid_cache_lengths,
+            batch_size,
+            num_extends,
+            padding_index,
+        )
+        return
+    if req_pool_indices.device.type != "cuda":
         _advance_accepted_frontier_torch(
             req_pool_indices,
             input_lengths,

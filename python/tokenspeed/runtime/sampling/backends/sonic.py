@@ -99,6 +99,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, SamplingParams
 from tokenspeed.runtime.sampling.tree_verify import accepted_path_rows
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs_torch
@@ -249,6 +250,8 @@ class SonicSamplingBackend(SamplingBackend):
             )
             self.out_tok = torch.empty((self.max_bs, 1), dtype=torch.int32)
             self.lengths_buf = torch.ones((self.max_bs,), dtype=torch.int32)
+            self._sample_count_weights = torch.ones_like(self.lengths_buf)
+            self._prefill_state = PrefillSamplingState(self._sample_count_weights)
 
             if self.spec:
 
@@ -735,8 +738,10 @@ class SonicSamplingBackend(SamplingBackend):
         offsets: torch.Tensor,
         config: SonicConfig | None = None,
         shard: SampledVocabShard | None = None,
+        *,
+        batch_row_offset: int = 0,
     ) -> torch.Tensor:
-        """One draw per row into ``out_tok``, counted for penalties; returns the ``[bs, 1]`` tokens.
+        """One draw per row into ``out_tok``, counting only emitted tokens; returns the ``[bs, 1]`` tokens.
 
         With ``shard``, ``logits`` are this rank's raw head logits of its shard.
         """
@@ -754,6 +759,9 @@ class SonicSamplingBackend(SamplingBackend):
             self.scratchpad[:bs],
             config or pick(width, bs),
             enable_pdl=pdl_enabled(),
+            count_weights=self._sample_count_weights[
+                batch_row_offset : batch_row_offset + bs
+            ],
             shard=None if shard is None else self._vocab_shard(shard),
         )
 
@@ -783,6 +791,7 @@ class SonicSamplingBackend(SamplingBackend):
             slot_mapping,
             self._prepare_sampling_offsets(sampling_info),
             shard=shard,
+            batch_row_offset=sampling_info.batch_row_offset,
         ).view(-1)
 
         # TP-rank sync (rank 0 wins) of draws from gathered rows; sharded draws merge the same gathered candidates on every rank.

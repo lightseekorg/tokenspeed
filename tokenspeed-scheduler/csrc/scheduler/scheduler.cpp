@@ -921,10 +921,15 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // longer hold: the lookups they consumed, and the load-backs that
         // landed since the last plan.
         shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
+        // The writes the finishes started pin their sources already: every
+        // plan carries them, as it does a finish's Host store, so a round
+        // without forwards does not hold them back.
+        for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
+            shared_l2_operations.emplace_back(std::move(write));
+        }
         if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
-            // The Host tier is the pool's proxy: the queued publications,
-            // finishes included, are written to the pool, a bounded number at
-            // a time.
+            // The Host tier is the pool's proxy: the queued publications are
+            // written to the pool, a bounded number at a time.
             for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
                 shared_l2_operations.emplace_back(std::move(write));
             }

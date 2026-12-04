@@ -144,7 +144,6 @@ def _kda_value_panels(
         "query_stride",
         "slot_count",
         "slot_stride",
-        "stamp_slots",
         "u_channel_stride",
         "k_channel_stride",
         "d_page_stride",
@@ -169,8 +168,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     read_indices: tl.const,
     output,
     correction,
-    metadata,
-    stamps,
     query_start_loc,
     retained_key,
     retained_decay,
@@ -195,7 +192,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     read_stride,
     query_stride,
     slot_count,
-    stamp_slots,
     total_rows,
     a_log: tl.const,
     dt_bias: tl.const,
@@ -217,7 +213,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     F_A_ROW_STRIDE,
     BETA_ROW_STRIDE,
     CAPACITY: gl.constexpr,
-    STAMP_CAPACITY: gl.constexpr,
     STATE_POOL_PAGE_STRIDE,
     NUM_POOL_SLOTS,
     HAS_LOWER_BOUND: gl.constexpr,
@@ -297,15 +292,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     output_base = (token_base * H + head_idx) * D
 
     read_idx = gl.load(read_indices + sequence_idx * read_stride)
-    # Issue the record metadata with the read index so the state loads wait on
-    # one round trip rather than two.
-    stamp_slot = sequence_idx.to(gl.int64)
-    generation = stamp_slot * 0
-    stamp_start = generation
-    if metadata is not None:
-        stamp_slot = gl.load(metadata + sequence_idx * 3)
-        generation = gl.load(metadata + sequence_idx * 3 + 1)
-        stamp_start = gl.load(metadata + sequence_idx * 3 + 2)
     recurrent_idx = gl.load(live_indices + sequence_idx.to(gl.int64) * live_stride).to(
         gl.int64
     )
@@ -339,16 +325,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         return
 
     valid = (
-        (stamp_slot >= 0)
-        & (stamp_slot < stamp_slots)
-        & (stamp_start >= 0)
-        & (generation >= 0)
-        & (start >= 0)
+        (start >= 0)
         & (token_count >= 0)
         & (token_count <= TOKENS_PER_SEQUENCE)
         & (start + token_count <= CAPACITY)
     )
-    gl.device_assert(valid, "invalid replay metadata")
+    gl.device_assert(valid, "invalid retained history bounds")
     if not valid:
         return
     if token_count == 0:
@@ -509,19 +491,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         qkv_history1 = qkv_history2
         qkv_history2 = qkv_input
 
-    # Stamp the whole window at once; a guarded pair per token costs a branch
-    # and its memory wait each.
-    if stamps is not None and head_idx == 0 and value_split_idx == 0:
-        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
-        stamp_positions = stamp_start + stamp_offsets
-        stamp = (
-            stamps
-            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
-        )
-        stamp_live = stamp_offsets < token_count
-        gl.store(stamp, stamp_positions, mask=stamp_live)
-        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
-
     q_values = ()
     k_values = ()
     decay_values = ()
@@ -672,8 +641,6 @@ def _launch_kda_verify_gfx1250(
     state_pool: torch.Tensor,
     read_indices: torch.Tensor,
     correction: torch.Tensor,
-    record_metadata: torch.Tensor,
-    record_stamps: torch.Tensor,
     query_start_loc: torch.Tensor,
     num_heads: int,
     head_dim: int,
@@ -725,8 +692,6 @@ def _launch_kda_verify_gfx1250(
         read_indices,
         output,
         correction,
-        record_metadata,
-        record_stamps,
         query_start_loc,
         retained_key,
         retained_decay,
@@ -751,7 +716,6 @@ def _launch_kda_verify_gfx1250(
         read_indices.stride(0),
         query_start_loc.stride(0),
         correction.shape[0],
-        read_indices.numel() if record_stamps is None else record_stamps.shape[0],
         mixed_qkv.shape[0],
         A_log,
         dt_bias,
@@ -773,9 +737,6 @@ def _launch_kda_verify_gfx1250(
         F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
         BETA_ROW_STRIDE=beta_logits.stride(0),
         CAPACITY=correction.shape[2],
-        STAMP_CAPACITY=(
-            correction.shape[2] if record_stamps is None else record_stamps.shape[1]
-        ),
         STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
         NUM_POOL_SLOTS=state_pool.shape[0],
         HAS_LOWER_BOUND=lower_bound is not None,
@@ -815,8 +776,6 @@ def launch_gluon_kda_retained_verify_gfx1250(
     retained_length,
     live_indices,
     record_slots,
-    record_metadata,
-    record_stamps,
     num_heads,
     head_dim,
     draft_token_num,
@@ -843,8 +802,6 @@ def launch_gluon_kda_retained_verify_gfx1250(
         retained_length,
         live_indices,
         record_slots,
-        record_metadata,
-        record_stamps,
         num_heads,
         head_dim,
         draft_token_num,
@@ -864,8 +821,6 @@ def launch_gluon_kda_retained_verify_gfx1250(
         read_indices=read_indices,
         query_start_loc=query_start_loc,
         correction=correction,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,

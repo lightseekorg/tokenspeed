@@ -28,7 +28,10 @@ from weakref import WeakValueDictionary
 
 import torch
 from flashinfer.attention.prims_ts.mla_decode import BatchSparseMLADecodePagedTSWrapper
-from tokenspeed_kernel.workspace import retain_for_capture
+from tokenspeed_kernel.workspace import (
+    persistent_workspace_region,
+    retain_for_capture,
+)
 
 
 @dataclass
@@ -76,24 +79,25 @@ def _get_plan(
     if plan is None:
         if capturing:
             raise RuntimeError("warm up Prims-TS DSA on the capture stream first")
-        wrapper = BatchSparseMLADecodePagedTSWrapper()
-        wrapper.plan(
-            q.device,
-            batch_capacity,
-            heads,
-            max_topk=topk,
-            max_extra_topk=0,
-            max_q_len=query_width,
-            packed_query=True,
-            q_dtype=q.dtype,
-            qk_rope_head_dim=64,
-            kv_cache_format="native",
-            extra_kv_cache_format="native",
-            kv_layout="NHD",
-            use_attention_sinks=False,
-            return_lse=return_lse,
-            assume_valid_prefix=False,
-        )
+        with torch.cuda.device(q.device), persistent_workspace_region():
+            wrapper = BatchSparseMLADecodePagedTSWrapper()
+            wrapper.plan(
+                q.device,
+                batch_capacity,
+                heads,
+                max_topk=topk,
+                max_extra_topk=0,
+                max_q_len=query_width,
+                packed_query=True,
+                q_dtype=q.dtype,
+                qk_rope_head_dim=64,
+                kv_cache_format="native",
+                extra_kv_cache_format="native",
+                kv_layout="NHD",
+                use_attention_sinks=False,
+                return_lse=return_lse,
+                assume_valid_prefix=False,
+            )
         plan = _SparsePlan(wrapper)
         _plans[key] = plan
         if len(_plans) > _MAX_EAGER_PLANS:
@@ -103,17 +107,18 @@ def _get_plan(
     if rows not in plan.offsets:
         if capturing:
             raise RuntimeError("warm up the Prims-TS DSA row count before capture")
-        # Build offsets on the device to avoid synchronizing during serving.
-        plan.offsets[rows] = torch.arange(
-            0,
-            (batch_capacity + 1) * query_width,
-            query_width,
-            device=q.device,
-            dtype=torch.int32,
-        ).clamp_max_(rows)
-        plan.full_lengths[rows] = torch.full(
-            (rows,), topk, device=q.device, dtype=torch.int32
-        )
+        with torch.cuda.device(q.device), persistent_workspace_region():
+            # Build offsets on the device to avoid synchronizing during serving.
+            plan.offsets[rows] = torch.arange(
+                0,
+                (batch_capacity + 1) * query_width,
+                query_width,
+                device=q.device,
+                dtype=torch.int32,
+            ).clamp_max_(rows)
+            plan.full_lengths[rows] = torch.full(
+                (rows,), topk, device=q.device, dtype=torch.int32
+            )
     if capturing:
         retain_for_capture(plan)
         _captured_plans[key] = plan

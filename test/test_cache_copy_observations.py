@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -774,6 +775,72 @@ def test_copy_batch_timing_is_shared_and_reports_unsupported_device():
     assert timing.bytes == 32 and timing.rows_by_group == (2,)
     assert timing.group_ids == ("state",) and timing.backend == "dma"
     assert sample.complete(ObservationBatch((), 1)).dropped == 2
+
+
+def test_copy_batch_timing_validates_block_transfer_batch_group_count():
+    """Verify PendingCopyTiming counts batches and validates group counts."""
+    from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
+
+    from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout
+    from tokenspeed.runtime.cache.transfer.observations import PendingCopyTiming
+
+    groups = (
+        CacheGroupLayout("history", 1, (CacheField("kv", 0, 0, 32, 32),)),
+        CacheGroupLayout("state", 1, (CacheField("state", 0, 0, 16, 16),)),
+    )
+    matching = BlockTransferBatch.from_group_pairs(
+        (np.array([1, 2], dtype=np.int64), np.array([3], dtype=np.int64)),
+        (np.array([4, 5], dtype=np.int64), np.array([6], dtype=np.int64)),
+    )
+    sample = PendingCopyTiming(
+        batch_id=13,
+        backend="dma",
+        groups=groups,
+        rows=matching,
+        device_kind="cpu",
+        device_module=Device(),
+        stream=Stream(),
+    )
+    assert sample.rows_by_group == (2, 1)
+    assert sample.bytes == 80
+
+    too_few = BlockTransferBatch.from_group_pairs(
+        (np.array([1], dtype=np.int64),),
+        (np.array([2], dtype=np.int64),),
+    )
+    with pytest.raises(ValueError, match="expected 2"):
+        PendingCopyTiming(
+            batch_id=14,
+            backend="dma",
+            groups=groups,
+            rows=too_few,
+            device_kind="cpu",
+            device_module=Device(),
+            stream=Stream(),
+        )
+
+    too_many = BlockTransferBatch.from_group_pairs(
+        (
+            np.array([1], dtype=np.int64),
+            np.array([2], dtype=np.int64),
+            np.array([3], dtype=np.int64),
+        ),
+        (
+            np.array([4], dtype=np.int64),
+            np.array([5], dtype=np.int64),
+            np.array([6], dtype=np.int64),
+        ),
+    )
+    with pytest.raises(ValueError, match="expected 2"):
+        PendingCopyTiming(
+            batch_id=15,
+            backend="dma",
+            groups=groups,
+            rows=too_many,
+            device_kind="cpu",
+            device_module=Device(),
+            stream=Stream(),
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA copy stream")
