@@ -112,7 +112,7 @@ monokernel classes `Qwen4ExpMonokernelLinearDecoderLayer` and
 
 ```
 Gated DeltaNet layer:  [p1 p2] a1 a2 | b1 b3             [w1] | c1 | m1 m2 m3 [m4s] m4 m5
-QSA attention layer:   a1 a2 | q1 q2 q3 q4 [q4m] q4f q5 q6    | c1 | m1 m2 m3 [m4s] m4 m5 [f1 f2]
+QSA attention layer:   a1 a2 | q1 q2 q3 q4 q5 q6              | c1 | m1 m2 m3 [m4s] m4 m5 [f1 f2]
 ```
 
 Tasks are for one row. "+ per row" means that the count grows with each row.
@@ -131,9 +131,7 @@ functions derive them from the dimensions).
 | `q1` | `qsa.py` | 218; 154 | 28 | 64 rows of `qkv_proj` or `index_qk_proj`. |
 | `q2` | `qsa.py` | 31; 23 per row | 200 | Q and K norm and MRoPE, the KV cache write (rounded once to the cache dtype), the index q heads, and the index key with its block compression. |
 | `q3` | `qsa.py` | 255 per group of up to 4 rows of a request | 0 | Block scores `sum_h relu(q_h . k_b)` of a run of blocks for every row of the group: the rows' 16 index heads are the rows of one MFMA, which reads each compressed-key tile once for them; the next tile loads while the task scores one. Only when there are more complete blocks than `TOPK_BLOCKS`. |
-| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of one chunk of `SELECT_CHUNK` blocks: four 8-bit radix passes in LDS. One task per chunk of the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576). A chunk past the row's blocks does nothing. |
-| `q4m` | `qsa.py` | none; 4 per row | 216 | Only for contexts of more than 8 chunks (`QsaDims.select_groups`): the top blocks of the candidates of one group of 8 chunks, when the row has more blocks than one group (262144 tokens). |
-| `q4f` | `qsa.py` | 1 per row | 255 | The top blocks of the chunks' candidates, when there is more than one chunk; of the `q4m` groups' candidates past one group. |
+| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of `SELECT_CHUNK` blocks of the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576): up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
 | `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. |
 | `q6` | `qsa.py` | 48; 32 per row, up to 2 rows | 0 | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. Past 2 rows, a task also merges the same dims of the further rows. |
 | `w1` | `warm.py` | 28, past 2 rows | 0 | Reads the next layer's late first-projection weights (`layer.late_weights`) into the memory-side cache. |
@@ -230,18 +228,20 @@ timeline:
   Q1 tasks end early and which have no `q2` task: their K / V gathers
   issue right after Q1. The QSA layer at 4 rows was 2 to 6 us faster (300
   to 1500 tokens), the catch-up step 5 us.
-- `q4f` has its own CTA (255). On a shared CTA, it was about 20 us late at
-  128K tokens.
 - The longest context sizes the selection (`QsaDims.blocks_of` of the
   rotary cache's positions, which the runtime passes as
   `index_max_positions`): the score region holds every block, `q3` stages
-  the pages of a 255th of them, and `q4` has a task per chunk. `q4f` reads
-  at most 8 sets of candidates (its LDS and one radix select), so past 8
-  chunks `q4m` reduces each group of 8 chunks first. A block of the global
-  top-k is in the top-k of its chunk and of its group, so the levels select
-  exactly, and a context of at most 8 chunks runs as without `q4m` (its
-  tasks return at once). `q4` is one round at 8 rows, which bounds the
-  contexts at 32 chunks (1048576 tokens); `prepare_*` refuses longer ones.
+  the pages of a 255th of them, and `q4` has a task per chunk. No task
+  reads another chunk's keys: a chunk reads the other chunks' digit counts
+  of a radix pass (256 bins as 128 words a chunk), so a pass costs one
+  mailbox round trip whatever the context, and real scores end after three
+  passes, sometimes four. Levels of candidates (a chunk's top blocks, then
+  a selection from 8 chunks' candidates, and a third level past 8 chunks)
+  took about 12 us each: a poll of 4096 keys and ids, a radix select and a
+  compaction per level. At 1040000 tokens the selection ends 20 us after
+  the last score instead of 35 us. `q4`'s tasks wait on each other, so the
+  stage is one round (one task a CTA) at 8 rows, which bounds the contexts
+  at 32 chunks (1048576 tokens); `prepare_*` refuses longer ones.
 - `f1` and `f2` run on CTAs that are idle after the MoE.
 
 ## Rows and verify

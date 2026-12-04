@@ -27,7 +27,7 @@ Both layer kinds share the hyper-connection mixers (hc.py), the output
 projection and residual combine (out_proj.py) and the MoE (moe.py):
 
     Gated DeltaNet layer:  [p1 p2] a1 a2 | b1 b3 (gdn.py)                | c1 | m1 m2 m3 m4 m5
-    QSA attention layer:   a1 a2 | q1 q2 q3 q4 [q4m] q4f q5 q6 (qsa.py) | c1 | m1 m2 m3 m4 m5 [f1 f2]
+    QSA attention layer:   a1 a2 | q1 q2 q3 q4 q5 q6 (qsa.py) | c1 | m1 m2 m3 m4 m5 [f1 f2]
 
 ``p1 p2`` are the PLE stages of the layers that have one (ple.py). ``f1 f2``
 are the final mixer of the model, which the launch of the last layer also runs.
@@ -256,8 +256,6 @@ def qsa_plan(
             "q2": 200,
             "q3": 0,
             "q4": 20,
-            "q4m": 216,
-            "q4f": 255,
             "q5": 68,
             "q6": 0,
         },
@@ -319,12 +317,6 @@ def _prologue_tasks(plan):
 def _select_chunks(plan):
     """Q4's tasks a row (``QsaDims.select_chunks``)."""
     return plan.plan.dims.select_chunks
-
-
-@gluon.constexpr_function
-def _select_groups(plan):
-    """Q4M's tasks a row (``QsaDims.select_groups``), 0 without the stage."""
-    return plan.plan.dims.select_groups
 
 
 @gluon.constexpr_function
@@ -641,19 +633,6 @@ def _attention_stages(mb, cache, PLAN: gl.constexpr):
     if active:
         row, chunk, _ = schedule.row_task(PLAN, task, _select_chunks(PLAN))
         qsa.topk_stage(mb.row(row), chunk, cache.row(row, CHAIN).length(), "q4")
-    MIDDLE: gl.constexpr = _select_groups(PLAN)
-    if MIDDLE:
-        task, active = schedule.stage_task(PLAN, "q4m")
-        if active:
-            row, group, _ = schedule.row_task(PLAN, task, MIDDLE)
-            qsa.topk_middle_stage(
-                mb.row(row), group, cache.row(row, CHAIN).length(), "q4m"
-            )
-    task, active = schedule.stage_task(PLAN, "q4f")
-    if active:
-        qsa.topk_final_stage(
-            mb.row(task), 0, cache.row(task, CHAIN).length(), MIDDLE > 0, "q4f"
-        )
     # The tasks are split-major: the used splits (the low ones) of every
     # row take the first CTAs of Q5, whose Q1 tasks end early. Past 4 rows,
     # the tasks run in rounds; the later rounds hold the high splits, which

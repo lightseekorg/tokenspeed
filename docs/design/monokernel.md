@@ -110,7 +110,12 @@ an earlier stage writes, and the plan checks this when it is constructed.
 Every CTA runs its tasks in plan order, and all CTAs are resident (at most one
 per compute unit). So a poll waits only on work that some CTA reaches without
 waiting on the poller. A task may issue loads for its own weights before it
-polls, but it never blocks on a later stage.
+polls, but it never blocks on a later stage. The tasks of one stage may
+exchange values in rounds (a selection whose chunks share the counts of each
+radix pass): every task puts a round's values before it polls that round, and
+the stage has at most one task per CTA, so every task reaches each put without
+waiting on a poller. The plan lists such a region among the stage's writes
+only.
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as

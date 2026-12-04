@@ -52,18 +52,16 @@ Next: 24, 12, 2560; Qwen4-35B-A3B: 16, 8, 2048).
   request: ``sum_h relu(q_h . k_b)`` of every complete block, only when
   there are more than ``TOPK_BLOCKS``. The group's rows share each key tile
   (one MFMA of their 16 index heads).
-* top-k (Q4), ``SELECT_CHUNKS`` tasks: each selects the ``TOPK_BLOCKS`` best
-  blocks of its chunk of ``SELECT_CHUNK`` blocks. The task polls the scores
-  once into LDS and runs four 8-bit radix passes there. A tie goes to the
-  lower block. With one chunk, this is the selection. Else the candidates
-  of each chunk go to top-k final (Q4F), 1 task, which selects the best of
-  them. In both cases the ids land in ascending order (TokenSpeed's
-  selection). A block of the global top-k is in the top-k of its chunk, so
-  the two levels select exactly. Dimensions for contexts of more than
-  ``SELECT_FAN_IN`` chunks (``QsaDims.select_groups``) have a middle level
-  (Q4M), one task per group of ``SELECT_FAN_IN`` chunks: past one group of
-  blocks, each task selects the best candidates of its group's chunks and
-  Q4F selects from the groups' candidates.
+* top-k (Q4), a task per chunk of ``SELECT_CHUNK`` blocks
+  (``QsaDims.select_chunks`` a row): the ``TOPK_BLOCKS`` best blocks of the
+  row, in ascending order (TokenSpeed's selection). A tie goes to the lower
+  block. Each task polls the scores of its chunk once into LDS and runs up
+  to four 8-bit radix passes there. In a context of more than one chunk,
+  the chunks run each pass together: every chunk publishes its digit counts
+  and takes the digit from the sum of all chunks' counts, so all of them
+  end with the row's threshold, and with the selected blocks of the chunks
+  before them. Each chunk then publishes its own selected blocks at their
+  places in the selection: no task reads another's keys.
 * attention (Q5), ``KV_HEADS * SPLITS`` tasks: the attended tokens are the
   tokens of the selected blocks, then the tokens of the partial block. An
   FP8 cache's K / V widen to BF16 (exact), as the regular sparse kernel
@@ -126,9 +124,7 @@ TOPK_BLOCKS = gl.constexpr(512)
 # region, Q4's chunks per row (``QsaDims.select_chunks``) and the pages of
 # compressed keys (64 blocks each) that a Q3 task's run spans
 # (``QsaDims.score_pages``).
-SELECT_CHUNK = gl.constexpr(_dims.SELECT_CHUNK)  # blocks a Q4 task selects from
-# Chunks (or groups) whose candidates one Q4M or Q4F task selects from.
-SELECT_FAN_IN = gl.constexpr(_dims.SELECT_FAN_IN)
+SELECT_CHUNK = gl.constexpr(_dims.SELECT_CHUNK)  # blocks of a Q4 task
 SELECT_TILE = gl.constexpr(4096)  # keys per pass of the select loops
 HIST_COPIES = gl.constexpr(16)  # radix histogram copies (see _radix_select)
 SCORE_TASKS = gl.constexpr(_dims.SCORE_TASKS)  # every CTA but the one of Q4F
@@ -136,7 +132,6 @@ SCORE_CHUNK = gl.constexpr(128)  # blocks a Q3 task scores per pass
 # Rows of one request a Q3 task scores together: their 4 index heads each
 # fill the 16 rows of one MFMA, which reads each key tile once for them.
 SCORE_ROWS = gl.constexpr(4)
-assert int(SELECT_FAN_IN) * int(TOPK_BLOCKS) == int(SELECT_TILE)
 SPLITS = gl.constexpr(32)
 TILE = gl.constexpr(16)
 # The tokens of a split. 17 splits hold the most attended tokens,
@@ -162,20 +157,9 @@ def regions(dims: QsaDims) -> tuple[tuple[str, int], ...]:
         ("iq", int(IDX_HEADS * IDX_DIM) // 2),  # normed, rotated index q
         ("ck", int(IDX_DIM) // 2),  # compressed key the token completes
         ("isc", dims.max_blocks),  # FP32 block scores
-        # Q4 candidates' ordered score keys [chunk, TOPK_BLOCKS], their
-        # block ids (-1: unused), Q4M's candidates [group, TOPK_BLOCKS] in
-        # the same form (contexts past SELECT_FAN_IN chunks), and the
-        # selected block ids.
-        ("csc", dims.select_chunks * int(TOPK_BLOCKS)),
-        ("cid", dims.select_chunks * int(TOPK_BLOCKS)),
-        *(
-            (
-                ("msc", dims.select_groups * int(TOPK_BLOCKS)),
-                ("mid", dims.select_groups * int(TOPK_BLOCKS)),
-            )
-            if dims.select_groups
-            else ()
-        ),
+        # The Q4 chunks' radix digit counts [pass, chunk, 128] (two bins a
+        # word), and the selected block ids.
+        ("sh", 4 * dims.select_chunks * 128),
         ("sel", int(TOPK_BLOCKS)),
         # FP32 split outputs [split, kv head, head, dim], split base-2 LSE
         # [split, head], and BF16 pairs of the gated attention output.
@@ -202,24 +186,12 @@ def stages(
 ) -> tuple[Stage, ...]:
     """Q1-Q6 for ``rows`` rows, ``chain`` per request, placed by ``bases``.
     ``X`` is the region prefix of the mixed row (the row of the attention
-    mixer). Q4M is a stage only of dimensions with ``select_groups``."""
-    q1, q2, q3, q4, q4m, q4f, q5, q6 = placement(
-        bases, ("q1", "q2", "q3", "q4", "q4m", "q4f", "q5", "q6")
-    )
-    middle = (
-        (
-            Stage(
-                "q4m",
-                dims.select_groups * rows,
-                q4m,
-                reads=("csc", "cid"),
-                writes=("msc", "mid"),
-            ),
-        )
-        if dims.select_groups
-        else ()
-    )
-    final_reads = ("csc", "cid", "msc", "mid") if dims.select_groups else ("csc", "cid")
+    mixer)."""
+    q1, q2, q3, q4, q5, q6 = placement(bases, ("q1", "q2", "q3", "q4", "q5", "q6"))
+    # Q4's tasks exchange their digit counts (``sh``) within the stage, so
+    # the stage is one round of tasks: each on its own CTA
+    # (:func:`_shared_counts`).
+    assert dims.select_chunks * rows <= _dims.GRID
     return (
         Stage("q1", dims.proj_tasks, q1, reads=(X + "xbf",), writes=("qp",)),
         Stage(
@@ -241,10 +213,8 @@ def stages(
             dims.select_chunks * rows,
             q4,
             reads=("isc",),
-            writes=("csc", "cid", "sel"),
+            writes=("sh", "sel"),
         ),
-        *middle,
-        Stage("q4f", rows, q4f, reads=final_reads, writes=("sel",)),
         Stage(
             "q5",
             int(ATTN_TASKS) * rows,
@@ -911,10 +881,11 @@ def _score_put(mb, c, score, rows, L, last):
 @gluon.constexpr_function
 def _select_layouts(num_warps):
     """(layout of ``[SELECT_TILE]`` keys with 8 per lane, layout of ``[256]``
-    histogram bins)."""
+    histogram bins: every wave holds all of them, so a scan of the bins
+    stays within the wave)."""
     return (
         gl.BlockedLayout([8], [64], [num_warps], [0]),
-        gl.BlockedLayout([1], [64], [num_warps], [0]),
+        gl.BlockedLayout([4], [64], [num_warps], [0]),
     )
 
 
@@ -926,29 +897,35 @@ def _ordered_key(values):
 
 
 @gluon.jit
-def _radix_select(keys_smem, N: gl.constexpr, count):
-    """``(prefix, remaining, bits)`` for the ``TOPK_BLOCKS`` largest of the
-    first ``count`` keys in LDS.
+def _radix_select(mb, chunk, chunks, keys_smem, count):
+    """``(prefix, remaining, bits, before, equal_before)`` for the
+    ``TOPK_BLOCKS`` largest keys of a row's ``chunks`` chunks, seen from
+    chunk ``chunk``, whose first ``count`` keys are in LDS.
 
     Key 0 marks an unused entry, and used keys are above 0. The function does
     not read the tiles past ``count``. On their high ``bits`` bits, the top
     keys are the keys above ``prefix`` and the first ``remaining`` keys equal
-    to it (in index order).
+    to it (in block order, over all chunks). ``before`` of the keys above
+    ``prefix`` and ``equal_before`` of the keys equal to it are in earlier
+    chunks.
 
     The function runs up to four 8-bit radix passes over LDS. Each pass has
     its own histogram. The function zeroes all histograms first, so no pass
-    waits to clear one. The passes stop when the top keys include every key
-    that is left in the chosen bin.
+    waits to clear one. With more than one chunk, each pass publishes the
+    chunk's counts and takes its digit from the counts of every chunk
+    (:func:`_shared_counts`), so every chunk of the row follows the same
+    digits. The passes stop when the top keys include every key that is left
+    in the chosen bin.
     """
     NW: gl.constexpr = gl.num_warps()
     kl: gl.constexpr = _select_layouts(NW)[0]
-    bl: gl.constexpr = _select_layouts(NW)[1]
     # HIST_COPIES copies of each bin, picked by lane. The top digits of the
     # scores are mostly equal. With one copy, the atomics of a wave would
     # serialize on one bin (64-way).
     C: gl.constexpr = HIST_COPIES
     copies: gl.constexpr = gl.BlockedLayout([1, C], [64, 1], [NW, 1], [1, 0])
     cols = gl.arange(0, SELECT_TILE, kl)
+    bl: gl.constexpr = _select_layouts(NW)[1]
     bins = gl.arange(0, 256, bl)
     copy = (cols // 8) % C
     hist_smem = gl.allocate_shared_memory(
@@ -962,16 +939,23 @@ def _radix_select(keys_smem, N: gl.constexpr, count):
     remaining = gl.to_tensor(TOPK_BLOCKS)
     bits = gl.to_tensor(0)
     done = gl.to_tensor(0)
+    before = gl.to_tensor(0)
+    equal_before = gl.to_tensor(0)
     for p in gl.static_range(4):
         if done == 0:
-            for start in gl.static_range(0, N, SELECT_TILE):
+            for start in gl.static_range(0, SELECT_CHUNK, SELECT_TILE):
                 if start < count:
                     keys = keys_smem.slice(start, SELECT_TILE).load(kl)
                     _count_digits(keys, flat_hist, prefix, p, copy, C)
             gl.barrier()
-            counts = gl.convert_layout(
-                gl.sum(hist_smem.slice(p * 256, 256).load(copies), axis=1), bl
-            )
+            if chunks > 1:
+                counts, earlier = _shared_counts(mb, hist_smem, chunk, chunks, p)
+            else:
+                counts = gl.convert_layout(
+                    gl.sum(hist_smem.slice(p * 256, 256).load(copies), axis=1),
+                    bl,
+                )
+                earlier = gl.zeros_like(counts)
             # at_least[b]: matching keys with digit >= b. The chosen digit is
             # the highest b with at_least[b] >= remaining. The keys above it
             # are at_least[digit + 1], the largest at_least below remaining.
@@ -988,11 +972,94 @@ def _radix_select(keys_smem, N: gl.constexpr, count):
                 _select_combine,
             )
             prefix = prefix | ((digit_plus - 1).to(gl.uint32) << (24 - 8 * p))
+            before += gl.sum(gl.where(bins >= digit_plus, earlier, 0), axis=0)
+            equal_before = gl.sum(gl.where(bins + 1 == digit_plus, earlier, 0), axis=0)
             remaining = remaining - above
             bits = bits * 0 + (8 * p + 8)
             # Done when the rest of the chosen bin is exactly what is left.
             done = (through - above == remaining).to(gl.int32)
-    return prefix, remaining, bits
+    return prefix, remaining, bits, before, equal_before
+
+
+@gluon.constexpr_function
+def _shared_groups(chunks):
+    """Groups of ``SELECT_GROUP`` chunks that hold ``chunks`` chunks, a
+    power of two (tensor shapes are)."""
+    return 1 << (chunks // _dims.SELECT_GROUP - 1).bit_length()
+
+
+@gluon.constexpr_function
+def _shared_layouts(chunks, num_warps):
+    """Layouts of :func:`_shared_counts` for ``chunks`` chunks a row:
+    (the poll's ``[groups, SELECT_GROUP, 128]`` count words, where a thread
+    holds the chunks of one group and the waves share out the groups;
+    ``[groups, 128]`` sums of a group's chunks, where a thread holds every
+    group; ``[256, HIST_COPIES]`` with a pair of bins per thread)."""
+    groups = _shared_groups(chunks)
+    # QsaDims.unsupported bounds a row's chunks: a wave holds every pair of
+    # bins of its group.
+    assert groups * 2 <= num_warps
+    return (
+        gl.BlockedLayout(
+            [1, _dims.SELECT_GROUP, 1],
+            [1, 1, 64],
+            [groups, 1, num_warps // groups],
+            [2, 1, 0],
+        ),
+        gl.BlockedLayout([groups, 2], [1, 64], [1, num_warps], [1, 0]),
+        gl.BlockedLayout([2, int(HIST_COPIES)], [64, 1], [num_warps, 1], [1, 0]),
+    )
+
+
+@gluon.jit
+def _shared_counts(mb, hist_smem, chunk, chunks, P: gl.constexpr):
+    """Radix pass ``P`` of a row of ``chunks`` chunks, from chunk ``chunk``:
+    publish the chunk's digit counts (histogram ``P`` in LDS), poll every
+    chunk's, and return ``(counts, earlier)``: per digit, the keys of all
+    chunks and of the chunks before this one.
+
+    A word carries the counts of bins ``2 j`` (low half) and ``2 j + 1``: a
+    chunk has fewer than 2^16 keys. Every chunk puts a pass's counts before
+    it polls that pass, and a row's chunks are on distinct CTAs, so no chunk
+    waits on one that waits on it.
+    """
+    NW: gl.constexpr = gl.num_warps()
+    CHUNKS: gl.constexpr = schedule.dims(mb.plan).select_chunks
+    GROUP: gl.constexpr = _dims.SELECT_GROUP
+    G: gl.constexpr = _shared_groups(CHUNKS)
+    pl: gl.constexpr = _shared_layouts(CHUNKS, NW)[0]
+    gl_: gl.constexpr = _shared_layouts(CHUNKS, NW)[1]
+    pairs: gl.constexpr = _shared_layouts(CHUNKS, NW)[2]
+    bl: gl.constexpr = _select_layouts(NW)[1]
+    own = gl.sum(hist_smem.slice(P * 256, 256).load(pairs), axis=1)
+    own_lo, own_hi = gl.split(gl.reshape(own, [128, 2]))
+    j = gl.arange(0, 128, own_lo.type.layout)
+    mb.put("sh", (P * CHUNKS + chunk) * 128 + j, own_lo | (own_hi << 16))
+    g = gl.arange(0, G, gl.SliceLayout(1, gl.SliceLayout(2, pl)))[:, None, None]
+    i = gl.arange(0, GROUP, gl.SliceLayout(0, gl.SliceLayout(2, pl)))[None, :, None]
+    j = gl.arange(0, 128, gl.SliceLayout(0, gl.SliceLayout(1, pl)))[None, None, :]
+    source = g * GROUP + i
+    got = mb.poll("sh", (P * CHUNKS + gl.minimum(source, chunks - 1)) * 128 + j)
+    # Each thread sums the chunks of its group. The sums of every group
+    # then meet in LDS, where a thread reads all groups of its bins.
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    sums = ()
+    for part in gl.static_range(4):
+        words = (got >> (16 * (part % 2))) & 0xFFFF
+        used = source < gl.where(part < 2, chunks, chunk)
+        partial = gl.sum(gl.where(used, words, 0), axis=1)
+        sums += (gl.allocate_shared_memory(gl.int32, [G, 128], flat, partial),)
+    gl.barrier()
+    counts = gl.join(
+        gl.sum(sums[0].load(gl_), axis=0), gl.sum(sums[1].load(gl_), axis=0)
+    )
+    earlier = gl.join(
+        gl.sum(sums[2].load(gl_), axis=0), gl.sum(sums[3].load(gl_), axis=0)
+    )
+    return (
+        gl.convert_layout(gl.reshape(counts, [256]), bl),
+        gl.convert_layout(gl.reshape(earlier, [256]), bl),
+    )
 
 
 @gluon.jit
@@ -1015,51 +1082,45 @@ def _select_combine(a0, a1, a2, b0, b1, b2):
 
 @gluon.jit
 def _emit_top(
-    mb,
-    keys_smem,
-    ids_smem,
-    N: gl.constexpr,
-    count,
-    prefix,
-    remaining,
-    bits,
-    KEYS: gl.constexpr,
-    IDS: gl.constexpr,
-    base,
+    mb, keys_smem, first, count, prefix, remaining, bits, before, equal_before
 ):
-    """Publish the top keys (see :func:`_radix_select`) of the first
-    ``count`` in index order: ids to ``IDS[base ..]`` and, unless ``KEYS``
-    is "", keys to ``KEYS[base ..]``.
-
-    Returns the number published.
-    """
+    """Publish to ``sel`` the top keys' blocks (see :func:`_radix_select`) of
+    the chunk whose first ``count`` keys are in LDS, blocks ``first ..``, in
+    block order, after the ``before + min(equal_before, remaining)`` that
+    the earlier chunks publish."""
     kl: gl.constexpr = _select_layouts(gl.num_warps())[0]
+    cols = gl.arange(0, SELECT_TILE, kl)
     threshold = prefix >> (32 - bits)
-    written = gl.to_tensor(0)
-    equal_seen = gl.to_tensor(0)
-    for start in gl.static_range(0, N, SELECT_TILE):
+    # The equal keys the earlier chunks publish, and those still to take.
+    equal_taken = gl.minimum(equal_before, remaining)
+    written = before + equal_taken
+    for start in gl.static_range(0, SELECT_CHUNK, SELECT_TILE):
         if start < count:
             keys = keys_smem.slice(start, SELECT_TILE).load(kl)
             valid = keys != 0
             high = keys >> (32 - bits)
+            above = valid & (high > threshold)
             equal = valid & (high == threshold)
-            equal_rank = equal_seen + gl.cumsum(equal.to(gl.int32), axis=0) - 1
-            take = (valid & (high > threshold)) | (equal & (equal_rank < remaining))
-            equal_seen += gl.sum(equal.to(gl.int32), axis=0)
-            position = base + written + gl.cumsum(take.to(gl.int32), axis=0) - 1
-            ids = ids_smem.slice(start, SELECT_TILE).load(kl)
-            mb.put(IDS, position, ids, mask=take)
-            if KEYS != "":
-                mb.put(KEYS, position, keys.to(gl.int32, bitcast=True), mask=take)
-            written += gl.sum(take.to(gl.int32), axis=0)
-    return written
+            # One scan counts both: the keys above in the low half of a
+            # word, the equal keys in the high half (a tile has fewer than
+            # 2^16 keys).
+            seen = gl.cumsum(above.to(gl.int32) + (equal.to(gl.int32) << 16), axis=0)
+            equal_rank = (seen >> 16) - 1
+            left = remaining - equal_taken
+            take = above | (equal & (equal_rank < left))
+            position = written + (seen & 0xFFFF) + gl.minimum(seen >> 16, left) - 1
+            mb.put("sel", position, first + start + cols, mask=take)
+            total = gl.max(seen, axis=0)
+            taken = gl.minimum(total >> 16, left)
+            written += (total & 0xFFFF) + taken
+            equal_taken += taken
 
 
 @gluon.jit
 def topk_stage(mb, task, length, STAGE: gl.constexpr):
-    """Q4 task ``task`` = chunk ``c`` of ``SELECT_CHUNK`` blocks: the chunk's
-    top ``TOPK_BLOCKS`` blocks (ties: the lower block) as candidates for
-    Q4F, or, when the chunk holds every block, the final selection."""
+    """Q4 task ``task`` = chunk ``c`` of ``SELECT_CHUNK`` blocks: the blocks
+    of the chunk that are among the row's top ``TOPK_BLOCKS`` (ties: the
+    lower block), published at their places in the ascending selection."""
     mb.stamp(STAGE, trace.START)
     n = length // COMPRESS
     first = task * SELECT_CHUNK
@@ -1067,7 +1128,6 @@ def topk_stage(mb, task, length, STAGE: gl.constexpr):
         kl: gl.constexpr = _select_layouts(gl.num_warps())[0]
         flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
         keys_smem = gl.allocate_shared_memory(gl.uint32, [SELECT_CHUNK], flat)
-        ids_smem = gl.allocate_shared_memory(gl.int32, [SELECT_CHUNK], flat)
         cols = gl.arange(0, SELECT_TILE, kl)
         # Poll the scores of the chunk once. The radix passes read LDS. Key 0
         # marks the entries past the last block.
@@ -1078,183 +1138,15 @@ def topk_stage(mb, task, length, STAGE: gl.constexpr):
                 got = mb.poll("isc", gl.minimum(b, n - 1))
                 keys = _ordered_key(got.to(gl.float32, bitcast=True))
                 keys_smem.slice(start, SELECT_TILE).store(gl.where(b < n, keys, 0))
-                ids_smem.slice(start, SELECT_TILE).store(b)
         gl.barrier()
         mb.stamp(STAGE, trace.READY)
-        prefix, remaining, bits = _chunk_threshold(keys_smem, count)
-        mb.stamp(STAGE, trace.COMPUTED)
-        if n <= SELECT_CHUNK:
-            _emit_top(
-                mb,
-                keys_smem,
-                ids_smem,
-                SELECT_CHUNK,
-                count,
-                prefix,
-                remaining,
-                bits,
-                "",
-                "sel",
-                0,
-            )
-        else:
-            _emit_candidates(
-                mb, task, keys_smem, ids_smem, count, prefix, remaining, bits
-            )
-    mb.stamp(STAGE, trace.END)
-
-
-@gluon.jit
-def _chunk_threshold(keys_smem, blocks):
-    """:func:`_radix_select` of a chunk, or (take all) when it holds at most
-    ``TOPK_BLOCKS`` blocks."""
-    if blocks > TOPK_BLOCKS:
-        prefix, remaining, bits = _radix_select(keys_smem, SELECT_CHUNK, blocks)
-    else:
-        prefix = gl.to_tensor(0).to(gl.uint32)
-        remaining = gl.to_tensor(TOPK_BLOCKS)
-        bits = gl.to_tensor(32)
-    return prefix, remaining, bits
-
-
-@gluon.jit
-def _emit_candidates(mb, task, keys_smem, ids_smem, count, prefix, remaining, bits):
-    """Publish chunk ``task``'s candidates for Q4F, every slot once per
-    launch: a chunk with fewer than ``TOPK_BLOCKS`` blocks marks the rest
-    unused (key 0)."""
-    base = task * TOPK_BLOCKS
-    written = _emit_top(
-        mb,
-        keys_smem,
-        ids_smem,
-        SELECT_CHUNK,
-        count,
-        prefix,
-        remaining,
-        bits,
-        "csc",
-        "cid",
-        base,
-    )
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    slot = gl.arange(0, TOPK_BLOCKS, lanes)
-    unused = slot >= written
-    mb.put("cid", base + slot, gl.full_like(slot, -1), mask=unused)
-    mb.put("csc", base + slot, gl.zeros_like(slot), mask=unused)
-
-
-@gluon.jit
-def _poll_candidates(
-    mb, keys_smem, ids_smem, KEYS: gl.constexpr, IDS: gl.constexpr, base, count
-):
-    """Poll candidates ``base .. base + count`` (at most ``SELECT_TILE``) of
-    regions ``KEYS`` / ``IDS`` into LDS; key 0 marks the entries past them."""
-    kl: gl.constexpr = _select_layouts(gl.num_warps())[0]
-    c = gl.arange(0, SELECT_TILE, kl)
-    at = base + gl.minimum(c, count - 1)
-    got_k, got_i = mb.poll_many((KEYS, IDS), (at, at))
-    keys = got_k.to(gl.uint32, bitcast=True)
-    keys_smem.store(gl.where(c < count, keys, 0))
-    ids_smem.store(got_i)
-    gl.barrier()
-
-
-@gluon.jit
-def topk_middle_stage(mb, task, length, STAGE: gl.constexpr):
-    """Q4M task ``task`` = group ``g`` of ``SELECT_FAN_IN`` chunks, for
-    contexts of more blocks than one group holds: the best ``TOPK_BLOCKS``
-    of the group's Q4 candidates, as candidates for Q4F (in block order,
-    like the chunks' own). A block of the global top-k is in the top-k of
-    its group, so the three levels select exactly."""
-    mb.stamp(STAGE, trace.START)
-    n = length // COMPRESS
-    GROUP: gl.constexpr = SELECT_FAN_IN * SELECT_CHUNK
-    first = task * GROUP
-    if (n > GROUP) & (first < n):
-        blocks = gl.minimum(n - first, GROUP)
-        count = (blocks + SELECT_CHUNK - 1) // SELECT_CHUNK * TOPK_BLOCKS
-        flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-        keys_smem = gl.allocate_shared_memory(gl.uint32, [SELECT_TILE], flat)
-        ids_smem = gl.allocate_shared_memory(gl.int32, [SELECT_TILE], flat)
-        _poll_candidates(
-            mb,
-            keys_smem,
-            ids_smem,
-            "csc",
-            "cid",
-            task * (SELECT_FAN_IN * TOPK_BLOCKS),
-            count,
+        chunks = (n + SELECT_CHUNK - 1) // SELECT_CHUNK
+        prefix, remaining, bits, before, equal_before = _radix_select(
+            mb, task, chunks, keys_smem, count
         )
-        mb.stamp(STAGE, trace.READY)
-        # A last group of at most TOPK_BLOCKS blocks keeps them all.
-        if blocks > TOPK_BLOCKS:
-            prefix, remaining, bits = _radix_select(keys_smem, SELECT_TILE, count)
-        else:
-            prefix = gl.to_tensor(0).to(gl.uint32)
-            remaining = gl.to_tensor(TOPK_BLOCKS)
-            bits = gl.to_tensor(32)
-        mb.stamp(STAGE, trace.COMPUTED)
-        base = task * TOPK_BLOCKS
-        written = _emit_top(
-            mb,
-            keys_smem,
-            ids_smem,
-            SELECT_TILE,
-            count,
-            prefix,
-            remaining,
-            bits,
-            "msc",
-            "mid",
-            base,
-        )
-        # Every slot once per launch, as the chunks' candidates.
-        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-        slot = gl.arange(0, TOPK_BLOCKS, lanes)
-        unused = slot >= written
-        mb.put("mid", base + slot, gl.full_like(slot, -1), mask=unused)
-        mb.put("msc", base + slot, gl.zeros_like(slot), mask=unused)
-    mb.stamp(STAGE, trace.END)
-
-
-@gluon.jit
-def topk_final_stage(mb, task, length, MIDDLE: gl.constexpr, STAGE: gl.constexpr):
-    """Q4F: the best ``TOPK_BLOCKS`` of the Q4 chunks' candidates, in
-    ascending block order (the candidates are in block order), when there
-    is more than one chunk. With ``MIDDLE`` (dimensions with Q4M), a
-    context of more than ``SELECT_FAN_IN`` chunks takes the Q4M groups'
-    candidates instead."""
-    mb.stamp(STAGE, trace.START)
-    n = length // COMPRESS
-    if n > SELECT_CHUNK:
-        GROUP: gl.constexpr = SELECT_FAN_IN * SELECT_CHUNK
-        flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-        keys_smem = gl.allocate_shared_memory(gl.uint32, [SELECT_TILE], flat)
-        ids_smem = gl.allocate_shared_memory(gl.int32, [SELECT_TILE], flat)
-        count = (n + SELECT_CHUNK - 1) // SELECT_CHUNK * TOPK_BLOCKS
-        if MIDDLE:
-            if n > GROUP:
-                count = (n + GROUP - 1) // GROUP * TOPK_BLOCKS
-                _poll_candidates(mb, keys_smem, ids_smem, "msc", "mid", 0, count)
-            else:
-                _poll_candidates(mb, keys_smem, ids_smem, "csc", "cid", 0, count)
-        else:
-            _poll_candidates(mb, keys_smem, ids_smem, "csc", "cid", 0, count)
-        mb.stamp(STAGE, trace.READY)
-        prefix, remaining, bits = _radix_select(keys_smem, SELECT_TILE, count)
         mb.stamp(STAGE, trace.COMPUTED)
         _emit_top(
-            mb,
-            keys_smem,
-            ids_smem,
-            SELECT_TILE,
-            count,
-            prefix,
-            remaining,
-            bits,
-            "",
-            "sel",
-            0,
+            mb, keys_smem, first, count, prefix, remaining, bits, before, equal_before
         )
     mb.stamp(STAGE, trace.END)
 
@@ -1594,8 +1486,6 @@ __all__ = [
     "regions",
     "score_groups",
     "score_stage",
-    "topk_final_stage",
-    "topk_middle_stage",
     "topk_stage",
     "used_splits",
 ]

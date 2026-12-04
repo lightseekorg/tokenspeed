@@ -448,8 +448,8 @@ def main() -> None:
         "--max-positions",
         type=int,
         default=262144,
-        help="longest context the QSA layer serves (past 262144: the "
-        "three-level block selection)",
+        help="longest context the QSA layer serves (it sizes the block "
+        "selection's chunks)",
     )
     p.add_argument("--requests", type=int, default=1)
     p.add_argument("--chain", type=int, default=1, help="rows per request")

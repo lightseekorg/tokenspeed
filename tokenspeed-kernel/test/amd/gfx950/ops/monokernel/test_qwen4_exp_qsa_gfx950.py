@@ -23,6 +23,8 @@ Qwen3.8-Flash-Next and Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 from utils import is_cdna4
@@ -74,25 +76,12 @@ def _score_pages(plan):
     return plan.plan.dims.score_pages
 
 
-@gluon.constexpr_function
-def _select_groups(plan):
-    return plan.plan.dims.select_groups
-
-
 @gluon.jit
 def _select(mb, length, PLAN: gl.constexpr):
-    """One row's Q4, Q4M (dimensions with it) and Q4F tasks of this CTA."""
-    MIDDLE: gl.constexpr = _select_groups(PLAN)
+    """One row's Q4 task of this CTA."""
     task, active = schedule.stage_task(PLAN, "q4")
     if active:
         qsa.topk_stage(mb, task, length, "q4")
-    if MIDDLE:
-        task, active = schedule.stage_task(PLAN, "q4m")
-        if active:
-            qsa.topk_middle_stage(mb, task, length, "q4m")
-    task, active = schedule.stage_task(PLAN, "q4f")
-    if active:
-        qsa.topk_final_stage(mb, task, length, MIDDLE > 0, "q4f")
 
 
 @gluon.jit
@@ -127,10 +116,9 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
 # the gather of the earlier page address them.
 # An FP8 E4M3 KV cache (unit scale) holds the k and v rounded once from FP32.
 # At 140003 tokens a Q3 task scores two key tiles over pages it stages in
-# LDS, and the top-k runs over five chunks and their final selection. At
-# 300003 tokens of the 1048576-position geometry a Q3 task scores three key
-# tiles and the top-k runs over ten chunks, two groups (Q4M) and their final
-# selection.
+# LDS, and the top-k runs over five chunks. At 300003 tokens of the
+# 1048576-position geometry a Q3 task scores three key tiles and the top-k
+# runs over ten chunks.
 @pytest.mark.parametrize(
     ("geo", "L", "far", "kv_dtype"),
     [
@@ -160,9 +148,8 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
     HIDDEN, HEADS, QKV_N = geo.hidden, geo.heads, geo.qkv_n
     K_OFF, V_OFF = 2 * HEADS * HEAD, (2 * HEADS + 2) * HEAD
     dims = geo.qsa_dims()
-    select = ("q4", "q4m", "q4f") if dims.select_groups else ("q4", "q4f")
     PLAN = qsa_plan(dims, False, 1, 1, "mxfp4", False).only(
-        ("q1", "q2", "q3", *select, "q5", "q6")
+        ("q1", "q2", "q3", "q4", "q5", "q6")
     )
     g = torch.Generator().manual_seed(L)
     dev = "cuda"
@@ -394,12 +381,19 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
     torch.testing.assert_close(obf.float(), ref, rtol=1e-2, atol=2e-2)
 
 
-TOPK_PLAN = qsa_plan(QWEN4_35B.qsa_dims(), False, 1, 1, "mxfp4", False).only(
-    ("q4", "q4f")
-)
+TOPK_PLAN = qsa_plan(QWEN4_35B.qsa_dims(), False, 1, 1, "mxfp4", False).only(("q4",))
 TOPK_PLAN_1M = qsa_plan(QWEN4_35B_1M.qsa_dims(), False, 1, 1, "mxfp4", False).only(
-    ("q4", "q4m", "q4f")
+    ("q4",)
 )
+# 24 chunks a row: three groups of chunks, which is no power of two.
+TOPK_PLAN_786K = qsa_plan(
+    dataclasses.replace(QWEN4_35B, max_positions=786432).qsa_dims(),
+    False,
+    1,
+    1,
+    "mxfp4",
+    False,
+).only(("q4",))
 
 
 @gluon.jit
@@ -408,10 +402,32 @@ def _topk_kernel(scratch, step, seq_len, PLAN: gl.constexpr):
     _select(mb, gl.load(seq_len), PLAN)
 
 
-# One chunk, exactly one chunk, a second chunk of one block, and many chunks.
-# With the middle level (the 1048576-position plan): the same within one
-# group of chunks, then a second group of one block, of fewer blocks than
-# the top-k, of one chunk and a block, three groups, and every group full.
+def _selected(plan, scores):
+    """Q4's selection of a row of block ``scores``; every entry is of this
+    launch."""
+    blocks = scores.numel()
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    start = plan.offset("isc")
+    words = scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    scratch[start : start + blocks] = (launch_tag(STEP, 0) << 32) | words.cuda()
+    seq_len = torch.tensor([blocks * 4 + 1], dtype=torch.int32, device="cuda")
+    step = torch.full((1,), STEP, dtype=torch.int32, device="cuda")
+    _topk_kernel[(plan.grid,)](scratch, step, seq_len, plan.key, num_warps=8)
+    torch.cuda.synchronize()
+    pairs = scratch[plan.offset("sel") : plan.offset("sel") + 512].cpu()
+    assert torch.all((pairs >> 32) == launch_tag(STEP, 0))
+    return (pairs & 0xFFFFFFFF).tolist()
+
+
+def _tokenspeeds_blocks(scores):
+    """The best 512 blocks (ties: the lower block) in ascending order."""
+    best = torch.sort(scores.double(), descending=True, stable=True).indices[:512]
+    return sorted(best.tolist())
+
+
+# One chunk, exactly one chunk, a second chunk of one block, and many chunks;
+# in the 1048576-position plan also 8 chunks and a block, a last chunk of
+# fewer blocks than the top-k, and every chunk full.
 @pytest.mark.parametrize(
     ("TOPK_PLAN", "blocks"),
     [
@@ -437,15 +453,114 @@ def test_topk_selects_tokenspeeds_blocks(TOPK_PLAN, blocks):
     g = torch.Generator().manual_seed(blocks)
     # Few distinct scores, so ties cross chunk boundaries.
     scores = torch.randint(0, 40, (blocks,), generator=g).float() * 0.25
-    scratch = torch.zeros(TOPK_PLAN.scratch_pairs, dtype=torch.int64, device="cuda")
-    start = TOPK_PLAN.offset("isc")
+    assert _selected(TOPK_PLAN, scores) == _tokenspeeds_blocks(scores)
+
+
+def _topk_scores(kind, blocks):
+    """Block scores that take the chunks' shared radix passes down
+    different ways."""
+    g = torch.Generator().manual_seed(blocks)
+    if kind == "equal":
+        # Every block ties: the selection is the first 512 blocks.
+        return torch.full((blocks,), 3.5)
+    if kind == "distinct":
+        # Both signs, distinct values: the passes run past the high digits.
+        return torch.randn(blocks, generator=g) * 40
+    if kind == "low-bits":
+        # The scores differ in their lowest 12 bits only: all four passes.
+        low = torch.randint(0, 4096, (blocks,), generator=g, dtype=torch.int32)
+        return (torch.tensor(100.0).view(torch.int32) + low).view(torch.float32)
+    if kind == "last-chunk":
+        # The whole selection is in the last 600 blocks.
+        scores = torch.rand(blocks, generator=g)
+        scores[-600:] += 2 + torch.rand(600, generator=g)
+        return scores
+    if kind == "one-chunk-and-ties":
+        # 300 blocks of the second chunk lead; 4000 blocks around the end
+        # of the first chunk tie for the other 212 places.
+        scores = torch.rand(blocks, generator=g)
+        scores[6000:10000] = 7.0
+        scores[12000:12300] = 9.0 + torch.rand(300, generator=g)
+        return scores
+    # Ties for the last places in every chunk: each chunk's 5 best blocks
+    # lead, and 40 blocks in the middle of each chunk tie below them.
+    scores = torch.rand(blocks, generator=g)
+    for first in range(0, blocks - 4040, 8192):
+        scores[first + 10 : first + 15] = 9.0 + torch.rand(5, generator=g)
+        scores[first + 4000 : first + 4040] = 8.0
+    return scores
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["equal", "distinct", "low-bits", "last-chunk", "one-chunk-and-ties", "chunk-ties"],
+)
+@pytest.mark.parametrize(
+    ("TOPK_PLAN", "blocks"),
+    [
+        (TOPK_PLAN, 16384),
+        (TOPK_PLAN, 65536),
+        (TOPK_PLAN_1M, 16385),
+        (TOPK_PLAN_1M, 131072),
+        (TOPK_PLAN_1M, 260001),
+        (TOPK_PLAN_1M, 262144),
+        (TOPK_PLAN_786K, 140000),
+        (TOPK_PLAN_786K, 196608),
+    ],
+    ids=lambda value: str(value) if isinstance(value, int) else "",
+)
+def test_topk_ties_and_digits(TOPK_PLAN, blocks, kind):
+    """The selection where blocks tie within and across chunks, where one
+    chunk holds all of it, and where the scores differ in any digit."""
+    scores = _topk_scores(kind, blocks)
+    assert _selected(TOPK_PLAN, scores) == _tokenspeeds_blocks(scores)
+
+
+TOPK_PLAN_ROWS = qsa_plan(QWEN4_35B_1M.qsa_dims(), False, 4, 4, "mxfp4", False).only(
+    ("q4",)
+)
+
+
+@gluon.constexpr_function
+def _select_chunks(plan):
+    return plan.plan.dims.select_chunks
+
+
+@gluon.jit
+def _topk_rows_kernel(scratch, step, seq_len, PLAN: gl.constexpr):
+    """Q4 of every row of one request: row ``r`` is ``rows - 1 - r`` tokens
+    short of ``seq_len``."""
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+    task, active = schedule.stage_task(PLAN, "q4")
+    if active:
+        row, chunk, _ = schedule.row_task(PLAN, task, _select_chunks(PLAN))
+        length = gl.load(seq_len) + row - (schedule.rows(PLAN) - 1)
+        qsa.topk_stage(mb.row(row), chunk, length, "q4")
+
+
+# The rows of a verify differ by a token: two rows end with a full chunk,
+# the next two have one block more (a second chunk); at 131072 blocks the
+# later rows start a 17th chunk.
+@pytest.mark.parametrize("blocks", [8193, 131073])
+def test_topk_rows_select_their_own_blocks(blocks):
+    """Each row of a launch selects from its own blocks and scores."""
+    plan = TOPK_PLAN_ROWS
+    g = torch.Generator().manual_seed(blocks)
+    scores = torch.randint(0, 4000, (4, blocks), generator=g).float() * 0.25
+    lengths = [4 * blocks - 2 + r for r in range(4)]
+    assert [length // 4 for length in lengths] == [blocks - 1] * 2 + [blocks] * 2
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     words = scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    scratch[start : start + blocks] = (launch_tag(STEP, 0) << 32) | words.cuda()
-    seq_len = torch.tensor([blocks * 4 + 1], dtype=torch.int32, device="cuda")
+    for r in range(4):
+        start = r * plan.row_pairs + plan.offset("isc")
+        scratch[start : start + blocks] = (launch_tag(STEP, 0) << 32) | words[r].cuda()
+    seq_len = torch.tensor([lengths[-1]], dtype=torch.int32, device="cuda")
     step = torch.full((1,), STEP, dtype=torch.int32, device="cuda")
-    _topk_kernel[(TOPK_PLAN.grid,)](scratch, step, seq_len, TOPK_PLAN.key, num_warps=8)
+    _topk_rows_kernel[(plan.grid,)](scratch, step, seq_len, plan.key, num_warps=8)
     torch.cuda.synchronize()
-    order = sorted(range(blocks), key=lambda b: (-scores[b].item(), b))
-    pairs = scratch[TOPK_PLAN.offset("sel") : TOPK_PLAN.offset("sel") + 512].cpu()
-    assert torch.all((pairs >> 32) == launch_tag(STEP, 0))
-    assert (pairs & 0xFFFFFFFF).tolist() == sorted(order[:512])
+    for r in range(4):
+        start = r * plan.row_pairs + plan.offset("sel")
+        pairs = scratch[start : start + 512].cpu()
+        assert torch.all((pairs >> 32) == launch_tag(STEP, 0))
+        row_scores = scores[r, : lengths[r] // 4]
+        assert (pairs & 0xFFFFFFFF).tolist() == _tokenspeeds_blocks(row_scores)

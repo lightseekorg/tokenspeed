@@ -407,8 +407,11 @@ from a measurement:
      the first task that its CTA runs (see "Issue early on shared CTAs" in
      [Writing a stage](#writing-a-stage)).
    - Give a long serial task its own CTA.
-   - For a selection over many items, poll the inputs once into LDS, then
-     run chunk tasks plus one final task. Do not poll again for each pass.
+   - For a selection over many items, poll the inputs once into LDS in
+     chunk tasks, and let the chunks exchange only the counts of each radix
+     pass. Do not poll the items again for each pass, and do not pass
+     candidates through levels of tasks: each level costs a poll, a select
+     and a compaction.
 3. Time layer kernels cold, with several copies of the weights in
    rotation. Warm replays hit the Infinity Cache and hide 2 to 4 us.
 4. Compare the old and new kernels in interleaved runs in one process, also

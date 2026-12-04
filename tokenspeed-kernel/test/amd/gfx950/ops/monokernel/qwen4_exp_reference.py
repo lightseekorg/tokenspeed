@@ -102,7 +102,7 @@ class Geometry:
 FLASH_NEXT = Geometry("flash-next", 2560, 320, 512, 10, 640, 16, 48, 24, 2)
 QWEN4_35B = Geometry("qwen4-35b", 2048, 256, 256, 8, 512, 16, 32, 16, 2)
 # The Qwen4-35B-A3B checkpoint's own context: 1048576 positions, whose index
-# blocks take the three-level selection (Q4, Q4M, Q4F).
+# blocks are 32 chunks of the selection (Q4).
 QWEN4_35B_1M = dataclasses.replace(
     QWEN4_35B, name="qwen4-35b-1m", max_positions=1048576
 )

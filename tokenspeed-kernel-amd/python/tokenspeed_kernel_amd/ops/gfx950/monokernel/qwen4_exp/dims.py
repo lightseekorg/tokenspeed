@@ -57,11 +57,12 @@ TILE_ROWS = 64  # projection rows of a B1 / Q1 / P1 task
 # The indexer's projection rows: 4 index q heads of 128, then the index key.
 INDEX_ROWS = 640
 # The indexer's selection (qsa.py Q3 / Q4): blocks of 4 tokens; a Q4 task
-# selects from a chunk of blocks, a Q4M or Q4F task from the candidates of up
-# to 8 chunks or groups; a Q3 task stages pages of 64 compressed keys.
+# holds a chunk of blocks, and a row's chunks come in groups of 8 (a thread
+# of a Q4 task sums the digit counts of a group's chunks); a Q3 task stages
+# pages of 64 compressed keys.
 INDEX_COMPRESS = 4
 SELECT_CHUNK = 8192
-SELECT_FAN_IN = 8
+SELECT_GROUP = 8
 SCORE_TASKS = 255
 SCORE_PAGE = 64
 
@@ -290,27 +291,19 @@ class QsaDims(Dims):
 
     heads: int
     kv_heads: int
-    max_blocks: int = SELECT_FAN_IN * SELECT_CHUNK
+    max_blocks: int = SELECT_GROUP * SELECT_CHUNK
 
     @staticmethod
     def blocks_of(max_positions: int) -> int:
         """``max_blocks`` for contexts of up to ``max_positions`` tokens:
-        their blocks, in whole groups of ``SELECT_FAN_IN`` chunks."""
-        group = SELECT_FAN_IN * SELECT_CHUNK
+        their blocks, in whole groups of ``SELECT_GROUP`` chunks."""
+        group = SELECT_GROUP * SELECT_CHUNK
         return max(1, -(-max_positions // (INDEX_COMPRESS * group))) * group
 
     @property
     def select_chunks(self) -> int:
         """Q4 tasks a row: chunks of ``SELECT_CHUNK`` blocks."""
         return self.max_blocks // SELECT_CHUNK
-
-    @property
-    def select_groups(self) -> int:
-        """Q4M tasks a row: groups of ``SELECT_FAN_IN`` chunks whose
-        candidates a middle level reduces for Q4F. 0 when Q4F reads every
-        chunk's candidates itself."""
-        chunks = self.select_chunks
-        return chunks // SELECT_FAN_IN if chunks > SELECT_FAN_IN else 0
 
     @property
     def score_pages(self) -> int:
@@ -374,14 +367,14 @@ class QsaDims(Dims):
             reasons.append(f"{self.kv_heads} KV heads: not 2")
         if self.proj_tasks > GRID:
             reasons.append(f"qkv_proj: {self.proj_tasks} Q1 tasks exceed the grid")
-        group = SELECT_FAN_IN * SELECT_CHUNK
+        group = SELECT_GROUP * SELECT_CHUNK
         if (
             self.max_blocks % group
-            or not 1 <= self.max_blocks // group <= SELECT_FAN_IN
+            or self.max_blocks < group
             or self.select_chunks * 8 > GRID
         ):
-            # Q4 is one round of chunks at the most rows of a launch (8),
-            # and Q4F reads at most SELECT_FAN_IN groups.
+            # Q4 is one round of chunks at the most rows of a launch (8):
+            # its tasks wait on each other.
             reasons.append(
                 f"contexts of {INDEX_COMPRESS * self.max_blocks} tokens: more "
                 f"than {INDEX_COMPRESS * GRID // 8 * SELECT_CHUNK}"
@@ -405,7 +398,7 @@ __all__ = [
     "SCORE_PAGE",
     "SCORE_TASKS",
     "SELECT_CHUNK",
-    "SELECT_FAN_IN",
+    "SELECT_GROUP",
     "STREAMS",
     "TILE_ROWS",
 ]
