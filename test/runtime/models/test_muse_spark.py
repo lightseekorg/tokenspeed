@@ -2164,6 +2164,11 @@ def test_gathered_projection_reads_a_square_weight_as_out_by_in(
 
 
 def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
+    """One of two ``mp.spawn`` ranks checking Muse's logits under attention DP.
+
+    Attention DP 2 with ``--lm-head-tp-size 2`` on CPU over gloo: each rank's
+    rows must come back with logits over the whole vocabulary.
+    """
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
