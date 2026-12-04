@@ -1590,7 +1590,9 @@ def test_decode_topk_selects_every_visible_key_below_topk(
     page_table[:, : kernel_pages.shape[1]] = kernel_pages
     metadata = SimpleNamespace(
         _dsa_seq_lens_2d=seq_lens_2d,
-        _dsa_plan=dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64),
+        _dsa_plan=dsa_plan(
+            seq_lens_2d=seq_lens_2d.view(-1, q_len_per_req), page_size=64
+        ),
     )
     # Only the leaf surface the selection reads; a real leaf needs the serving stack.
     ctx = SimpleNamespace(
@@ -1729,7 +1731,9 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     seq_lens_2d = seq_lens.repeat_interleave(q_len_per_req).unsqueeze(1).contiguous()
     metadata = SimpleNamespace(
         _dsa_seq_lens_2d=seq_lens_2d,
-        _dsa_plan=dsa.dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64),
+        _dsa_plan=dsa.dsa_plan(
+            seq_lens_2d=seq_lens_2d.view(-1, q_len_per_req), page_size=64
+        ),
     )
     ctx = SimpleNamespace(
         attn_backend=SimpleNamespace(
