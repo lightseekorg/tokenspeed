@@ -18,10 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Allocator-policy preservation, aligned buffers and memory budgeting."""
+"""Allocator-policy preservation, aligned buffers, NUMA binding and memory budgeting."""
 
+import ctypes
+import ctypes.util
 import gc
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -156,7 +159,11 @@ def test_host_buffer_keeps_allocator_policy():
     aligned = host_register_enabled()
     before_threads = psutil.Process().num_threads()
     buffer = allocate_host_buffer(
-        (2 << 20) + 37, register_chunk_bytes=0, serialize=False, align=aligned
+        (2 << 20) + 37,
+        register_chunk_bytes=0,
+        serialize=False,
+        align=aligned,
+        numa_node=None,
     )
     if before is not None and (
         not before["pinned_use_cuda_host_register"]
@@ -173,7 +180,11 @@ def test_host_buffer_keeps_allocator_policy():
     gc.collect()
     assert torch.all(tail.to("cuda", non_blocking=True) == 17).item()
     snapshot = allocate_host_buffer(
-        1 << 20, register_chunk_bytes=0, serialize=False, align=False
+        1 << 20,
+        register_chunk_bytes=0,
+        serialize=False,
+        align=False,
+        numa_node=None,
     )
     snapshot.fill_(29)
     assert torch.all(snapshot.to("cuda", non_blocking=True) == 29).item()
@@ -195,3 +206,81 @@ def test_l2_alignment_padding_fits_the_pinned_reservation():
     assert pinned_host_bytes(payload + 1024 + 100) > 3000
     with pytest.raises(ValueError, match="non-negative"):
         largest_pinned_fit(8192, block_bytes=1024, padding_bytes=-1)
+
+
+def _memory_nodes() -> list[int]:
+    """NUMA nodes with memory, from ``/sys/devices/system/node/has_memory``."""
+    nodes = []
+    for span in Path("/sys/devices/system/node/has_memory").read_text().split(","):
+        first, _, last = span.strip().partition("-")
+        nodes.extend(range(int(first), int(last or first) + 1))
+    return nodes
+
+
+def _numa() -> ctypes.CDLL:
+    numa = ctypes.CDLL(ctypes.util.find_library("numa"), use_errno=True)
+    numa.move_pages.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    numa.get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    return numa
+
+
+def _thread_policy(numa: ctypes.CDLL) -> tuple[int, tuple[int, ...]]:
+    mode = ctypes.c_int()
+    mask = (ctypes.c_ulong * 16)()
+    assert numa.get_mempolicy(ctypes.byref(mode), mask, 1025, None, 0) == 0
+    return mode.value, tuple(mask)
+
+
+def _page_nodes(numa: ctypes.CDLL, buffer: torch.Tensor) -> set[int]:
+    """NUMA nodes of every OS page of ``buffer`` (move_pages without moving)."""
+    start = buffer.data_ptr() // mmap.PAGESIZE * mmap.PAGESIZE
+    pages = list(range(start, buffer.data_ptr() + buffer.numel(), mmap.PAGESIZE))
+    addresses = (ctypes.c_void_p * len(pages))(*pages)
+    status = (ctypes.c_int * len(pages))()
+    assert numa.move_pages(0, len(pages), addresses, None, status, 0) == 0
+    return set(status)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or ctypes.util.find_library("numa") is None,
+    reason="requires pinned memory, CUDA and libnuma",
+)
+@pytest.mark.parametrize("register_chunk_bytes", [0, 16 * mmap.PAGESIZE])
+def test_host_buffer_pages_land_on_the_bound_node(register_chunk_bytes):
+    if not register_chunk_bytes and host_register_enabled():
+        pytest.skip("PyTorch's registration threads fault pages under their own policy")
+    numa = _numa()
+    policy = _thread_policy(numa)
+    buffers = []
+    for node in _memory_nodes():
+        # Distinct live buffers, so the caching allocator cannot hand one back.
+        buffers.append(
+            allocate_host_buffer(
+                (64 << 20) + len(buffers) * mmap.PAGESIZE,
+                align=False,
+                register_chunk_bytes=register_chunk_bytes,
+                serialize=False,
+                numa_node=node,
+            )
+        )
+        assert _page_nodes(numa, buffers[-1]) == {node}
+        assert _thread_policy(numa) == policy
+    # One OS page: a DMA cannot span the chunked path's separate registrations.
+    page = buffers[-1][: mmap.PAGESIZE]
+    page.fill_(23)
+    assert torch.all(page.to("cuda", non_blocking=True) == 23).item()

@@ -192,12 +192,14 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     let origin = Instant::now();
     let _endpoint = start_endpoint(
         listener,
-        layout.clone(),
-        Generation {
-            name: name.clone(),
-            incarnation: 1,
-            epoch: 1,
-        },
+        Arc::new(Mutex::new(Some((
+            Generation {
+                name: name.clone(),
+                incarnation: 1,
+                epoch: 1,
+            },
+            layout.clone(),
+        )))),
     )
     .unwrap();
     let meshes = replica_meshes();

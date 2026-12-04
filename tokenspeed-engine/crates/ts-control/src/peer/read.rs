@@ -24,9 +24,10 @@
 //! thread, each job reporting once all of it retired.
 
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -38,6 +39,7 @@ use parking_lot::Mutex;
 use crate::peer::{
     geometry::Spans,
     push::{PagePusher, PushOutcome, PushTarget},
+    v1::Generation,
 };
 
 /// What moves a read's bytes.
@@ -109,7 +111,25 @@ impl MemberRead {
     }
 }
 
+// Keep the queue entry visible to the memory drain even if the protocol
+// retired its lease using the last-access bound while the native call runs.
+struct ActiveJob(Arc<AtomicUsize>);
+
+impl ActiveJob {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct MemberJob {
+    active: ActiveJob,
     submit_until: Instant,
     push_budget: Duration,
     batches: Vec<(String, Spans, Option<ts_metrics::QueuedPeerRead>)>,
@@ -222,6 +242,7 @@ impl CombineState {
 impl MemberJob {
     fn run(self, reader: &dyn PageReader, pusher: &dyn PagePusher) {
         let MemberJob {
+            active: _active,
             submit_until,
             push_budget,
             batches,
@@ -281,8 +302,11 @@ impl MemberJob {
 
 /// The member's bounded read workers: jobs in, outcomes out.
 pub struct Reads {
+    active: Arc<AtomicUsize>,
     jobs: Option<mpsc::Sender<MemberJob>>,
     workers: Vec<thread::JoinHandle<()>>,
+    /// Owners whose address may already be cached by the current native engine.
+    session_owners: Mutex<HashMap<String, Generation>>,
 }
 
 impl Reads {
@@ -299,8 +323,10 @@ impl Reads {
         // Own each worker as soon as it starts, so a later spawn failure
         // closes the queue and joins the workers that already started.
         let mut reads = Self {
+            active: Arc::default(),
             jobs: Some(jobs),
             workers: Vec::with_capacity(concurrency.get()),
+            session_owners: Mutex::new(HashMap::new()),
         };
         for index in 0..concurrency.get() {
             let (reader, pusher, incoming) = (reader.clone(), pusher.clone(), incoming.clone());
@@ -316,6 +342,31 @@ impl Reads {
             reads.workers.push(worker);
         }
         Ok(reads)
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.active.load(Ordering::Acquire) == 0
+    }
+
+    pub(super) fn claim_sessions(&self, holder: &Generation, batches: &[(String, Spans)]) -> bool {
+        let mut owners = self.session_owners.lock();
+        for (session, _) in batches {
+            if let Some(owner) = owners.get(session) {
+                if owner != holder {
+                    tracing::debug!(%session, ?owner, ?holder, "peer transport address reused");
+                    return false;
+                }
+            } else {
+                owners.insert(session.clone(), holder.clone());
+            }
+        }
+        true
+    }
+
+    /// The old native engine and all its reads have retired.
+    pub(super) fn reset_sessions(&mut self) {
+        debug_assert!(self.idle());
+        self.session_owners.get_mut().clear();
     }
 
     /// Queue this member's entire negotiated plan after its destination fence.
@@ -360,6 +411,7 @@ impl Reads {
         self.jobs
             .as_ref()?
             .send(MemberJob {
+                active: ActiveJob::start(&self.active),
                 submit_until,
                 push_budget,
                 batches,

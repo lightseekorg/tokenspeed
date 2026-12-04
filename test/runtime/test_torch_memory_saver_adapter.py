@@ -2155,6 +2155,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
 
     drafter_cls = DFlash2 if sparse else DFlash
     drafter = drafter_cls.__new__(drafter_cls)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = max_bs
     BaseDrafter.__init__(
         drafter,
         spec_num_tokens=width,
@@ -2247,6 +2249,78 @@ def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
                 "from test.runtime.test_torch_memory_saver_adapter import "
                 "_check_sampled_drafting_on_cuda; "
                 f"_check_sampled_drafting_on_cuda({sparse})",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=90,
+        )
+
+
+def _check_shared_draft_workspace_on_cuda(runtime_kind):
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dspark import DSpark
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    drafter_cls = DSpark if runtime_kind == "dspark" else DFlash
+    drafter = drafter_cls.__new__(drafter_cls)
+    drafter.draft_model_runner = SimpleNamespace(memory_saver_adapter=saver)
+    drafter.spec_num_tokens = 4
+    drafter.logits_processor = SimpleNamespace(tp_size=2)
+    drafter._head_max_bs = 8
+    if runtime_kind == "dspark":
+        drafter._walk_words = None
+        drafter._walk_gathered = None
+    drafter._greedy_gathered_max = None
+    drafter._greedy_gathered_ids = None
+    drafter._greedy_gather_cap = 0
+    device = torch.device("cuda:0")
+    retained = (
+        list(drafter._ensure_walk_buffers(device)) if runtime_kind == "dspark" else []
+    )
+    for cycle in range(3):
+        if cycle == (1 if runtime_kind == "dspark" else 0):
+            retained.extend(
+                drafter._ensure_greedy_gather_buffers(
+                    torch.float32, torch.int64, device
+                )
+            )
+        for tensor in retained:
+            tensor.fill_(cycle + 7)
+        snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary_bytes = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume(tag="weights")
+        for tensor, address, reference in snapshots:
+            assert tensor.data_ptr() == address
+            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+        if runtime_kind == "dspark":
+            assert drafter._ensure_walk_buffers(device)[0] is retained[0]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark"])
+def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_kind):
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_torch_memory_saver_adapter "
+                "import _check_shared_draft_workspace_on_cuda; "
+                f"_check_shared_draft_workspace_on_cuda({runtime_kind!r})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,
