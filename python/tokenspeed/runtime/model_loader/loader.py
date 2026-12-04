@@ -172,6 +172,14 @@ def _initialize_model(
             raise ValueError(
                 "This model does not implement peer expert-weight ownership"
             )
+    if (
+        mapping.dense_weight_sharing_size is not None
+        and not model_config.is_draft_worker
+    ):
+        from tokenspeed.runtime.layers.dense.peer_weights import DensePeerWeightOwner
+
+        if not issubclass(model_class, DensePeerWeightOwner):
+            raise ValueError("This model does not declare dense peer-weight bindings")
     # Profiles opt into runtime policy; VLM wrappers also receive encoder settings.
     extra_kwargs: dict = {}
     if model_config.runtime_config is not None:

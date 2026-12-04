@@ -1043,6 +1043,7 @@ class ServerArgs:
     dense_tp_size: int | None = None
     moe_tp_size: int | None = None
     moe_weight_sharing_size: int | None = None
+    dense_weight_sharing_size: int | None = None
     mapping: Mapping | None = None
     emulate_rank_zero: bool = False
 
@@ -1820,6 +1821,7 @@ class ServerArgs:
             moe_ep_size=moe_ep_size,
             moe_dp_size=moe_dp_size,
             moe_weight_sharing_size=self.moe_weight_sharing_size,
+            dense_weight_sharing_size=self.dense_weight_sharing_size,
             vision_tp_size=vision_tp_size,
             vision_dp_size=vision_dp_size,
             pp_size=pp_size,
@@ -1830,6 +1832,13 @@ class ServerArgs:
             gpu_id_step=self.gpu_id_step,
         )
 
+        if self.dense_weight_sharing_size is not None:
+            if self.device != "cuda":
+                raise ValueError("Dense weight sharing requires CUDA peer storage")
+            if not self.enforce_eager or not self.disable_prefill_graph:
+                raise ValueError(
+                    "Dense weight sharing currently requires eager prefill"
+                )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
@@ -6335,6 +6344,14 @@ class ServerArgs:
             help="Share immutable expert weights across this many workers while executing "
             "each batch locally (DWDP). Omission keeps resident weights. Requires "
             "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+        )
+        parser.add_argument(
+            "--dense-weight-sharing-size",
+            type=int,
+            default=ServerArgs.dense_weight_sharing_size,
+            help="Share processed dense weights across the expert DWDP group. "
+            "Requires the same --moe-weight-sharing-size and eager prefill; "
+            "omission keeps dense weights resident.",
         )
         parser.add_argument(
             "--moe-tp-size",

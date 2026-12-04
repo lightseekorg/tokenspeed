@@ -58,6 +58,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -143,6 +144,7 @@ from tokenspeed.runtime.execution.forward_step import (
 from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.layers.activation import SituAndMul
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.peer_weights import DensePeerWeights
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.dense.w8a8_fp8 import w8a8_fp8_per_channel_mm
 from tokenspeed.runtime.layers.layernorm import (
@@ -5646,28 +5648,44 @@ class KimiLinearModel(nn.Module):
             # L+1's entry on every topology, before that layer mutates snapshots.
             if self.dflash_aux_stream == "attn_res" and layer_idx - 1 in capture_layers:
                 capture_tap(layer_idx - 1)
-            if stream is None:
-                prefix_sum, block_residual = layer(
-                    positions, prefix_sum, ctx, block_residual
+            weights = (
+                nullcontext()
+                if self.peer_weights is None
+                else self.peer_weights.read_dense(
+                    layer_idx, num_tokens=prefix_sum.shape[0]
                 )
-            elif layer_idx != stream_end:
-                stream.next_mix = (
-                    self.layers[layer_idx + 1].pre_attention_mix(
-                        block_residual, stream.rows
+            )
+            with weights:
+                if stream is None:
+                    prefix_sum, block_residual = layer(
+                        positions, prefix_sum, ctx, block_residual
                     )
-                    if layer_idx + 1 < self.pp_end_layer
-                    else self._output_attn_res_mix(block_residual)
-                )
-                prefix_sum, block_residual = layer(
-                    positions, prefix_sum, ctx, block_residual, residual_stream=stream
-                )
-            else:
-                stream.next_mix = None
-                prefix_sum, block_residual = layer(
-                    positions, prefix_sum, ctx, block_residual, residual_stream=stream
-                )
-                prefix_sum = stream.unshard(prefix_sum, block_residual)
-                stream = None
+                elif layer_idx != stream_end:
+                    stream.next_mix = (
+                        self.layers[layer_idx + 1].pre_attention_mix(
+                            block_residual, stream.rows
+                        )
+                        if layer_idx + 1 < self.pp_end_layer
+                        else self._output_attn_res_mix(block_residual)
+                    )
+                    prefix_sum, block_residual = layer(
+                        positions,
+                        prefix_sum,
+                        ctx,
+                        block_residual,
+                        residual_stream=stream,
+                    )
+                else:
+                    stream.next_mix = None
+                    prefix_sum, block_residual = layer(
+                        positions,
+                        prefix_sum,
+                        ctx,
+                        block_residual,
+                        residual_stream=stream,
+                    )
+                    prefix_sum = stream.unshard(prefix_sum, block_residual)
+                    stream = None
             if self.dflash_aux_stream == "prefix" and layer_idx in capture_layers:
                 capture_tap(layer_idx)
             # Clone: the copy must survive the next layer's in-place residual writes.
@@ -5893,9 +5911,34 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 return layer.block_sparse_moe.expert_placement
         return None
 
+    def dense_weight_layers(
+        self,
+    ) -> list[tuple[int, nn.Module, tuple[torch.Tensor, ...]]]:
+        layers = []
+        for index in range(max(1, self.model.pp_start_layer), self.model.pp_end_layer):
+            layer = self.model.layers[index]
+            attn = layer.self_attn
+            absorbed = (
+                tuple(value for value in (attn.w_kc, attn.w_vc) if value is not None)
+                if isinstance(attn, KimiLinearMLAAttention)
+                else ()
+            )
+            layers.append((index, layer, absorbed))
+        return layers
+
     def post_quant_warmup(self) -> None:
-        if self.model.peer_weights is not None:
-            self.model.peer_weights.finalize()
+        controller = self.model.peer_weights
+        if controller is not None:
+            controller.finalize()
+            if self.mapping.dense_weight_sharing_size is not None:
+                dense = DensePeerWeights.from_layers(
+                    self.dense_weight_layers(),
+                    expert_store=controller.store,
+                    partition=controller.partition,
+                    minimum_bytes=1 << 20,
+                    model_identity=f"{global_server_args_dict['model']}@{global_server_args_dict['revision']}:dense",
+                )
+                controller.attach_dense_weights(dense)
 
     def close_peer_weights(self) -> None:
         if self.model.peer_weights is not None:
@@ -6799,6 +6842,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             return None
         return self.language_model.peer_weights_controller()
+
+    def dense_weight_layers(
+        self,
+    ) -> list[tuple[int, nn.Module, tuple[torch.Tensor, ...]]]:
+        if self.language_model is None:
+            raise ValueError("Dense peer weights require a language model")
+        return self.language_model.dense_weight_layers()
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         if self.language_model is None:
