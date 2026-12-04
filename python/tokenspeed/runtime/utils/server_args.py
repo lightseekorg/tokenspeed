@@ -491,7 +491,7 @@ class ServerArgs:
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
     model_loader_extra_config: str | dict | None = None
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
     kv_cache_quant_method: str = "none"
@@ -3112,6 +3112,47 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (self.device == "npu", "Ascend"),
+                    (
+                        self.disaggregation_mode in ("prefill", "decode"),
+                        "a Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.peer_prefix_landing_tier == "device",
+                        "--peer-prefix-landing-tier device",
+                    ),
+                    (
+                        self.weight_memory_policy == "discard",
+                        "--weight-memory-policy discard",
+                    ),
+                    (self.model_update_config is not None, "--model-update-config"),
+                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
+                    (
+                        self.model_update_draft_weights == "retain",
+                        "--model-update-draft-weights retain",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (
@@ -3139,10 +3180,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused
@@ -4155,7 +4192,7 @@ class ServerArgs:
         parser.add_argument(
             "--trust-remote-code",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=ServerArgs.trust_remote_code,
             help="Whether or not to allow for custom models defined on the Hub in their own modeling files.",
         )
         parser.add_argument(

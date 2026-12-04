@@ -149,6 +149,10 @@ enum Op {
         tags: Vec<String>,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    DescribeResumedPeerCache {
+        version: String,
+        reply: mpsc::SyncSender<Result<ts_control::peer::RegistrationGeometry, String>>,
+    },
     FinishMemoryResume {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
@@ -188,6 +192,7 @@ impl Op {
             Op::CheckMemoryTransition { .. } => "Op::CheckMemoryTransition",
             Op::ReleaseMemory { .. } => "Op::ReleaseMemory",
             Op::ResumeMemory { .. } => "Op::ResumeMemory",
+            Op::DescribeResumedPeerCache { .. } => "Op::DescribeResumedPeerCache",
             Op::FinishMemoryResume { .. } => "Op::FinishMemoryResume",
             Op::SnapshotExpertLoad { .. } => "Op::SnapshotExpertLoad",
             Op::SetExpertRecording(_) => "Op::SetExpertRecording",
@@ -629,6 +634,16 @@ impl DataPlane for PythonDataPlane {
         self.ask(|reply| Op::ResumeMemory { tags, reply })
     }
 
+    fn describe_resumed_peer_cache(
+        &mut self,
+        weight_version: &str,
+    ) -> Result<ts_control::peer::RegistrationGeometry, DataPlaneError> {
+        self.ask(|reply| Op::DescribeResumedPeerCache {
+            version: weight_version.to_owned(),
+            reply,
+        })
+    }
+
     fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
         self.ask(|reply| Op::FinishMemoryResume { reply })
     }
@@ -792,6 +807,9 @@ fn forward_loop(
                 | Op::UpdateWeights { reply, .. }
                 | Op::Profile { reply, .. }
                 | Op::ReloadForward { reply, .. } => {
+                    let _ = reply.send(Err(failure));
+                }
+                Op::DescribeResumedPeerCache { reply, .. } => {
                     let _ = reply.send(Err(failure));
                 }
                 Op::SnapshotExpertLoad { reply } => {
@@ -1036,6 +1054,13 @@ fn run(
                 .map(drop)
                 .map_err(python);
             answer(reply, done)?;
+        }
+        Op::DescribeResumedPeerCache { version, reply } => {
+            let geometry = plane
+                .call_method1("describe_resumed_peer_cache", (version,))
+                .and_then(|geometry| crate::peer::registration_geometry(&geometry))
+                .map_err(python);
+            let _ = reply.send(geometry);
         }
         Op::FinishMemoryResume { reply } => {
             let done = plane

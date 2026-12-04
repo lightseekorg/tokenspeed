@@ -399,7 +399,10 @@ decode batches, `1 <= M <= 16`, with one program per CU.
   `_PREFERRED_BUCKETS`, where it beat the default (Torch's skinny GEMM at one
   row, the decode GEMM or hipBLASLt above) in cold-cache standalone sweeps.
   Direct calls take any supported shape.
-- One binary per (shape, M bucket): M = 1, and M = 2-16. Shapes in
+- Two rows of a shape with a measured row-CTA tile (`_ROWS_CONFIGS`) keep
+  that tile.
+- One binary per (shape, M bucket): M = 1, and M = 2-16 (M = 2-4 and 5-16
+  for other outputs wider than 32 columns a CU). Shapes in
   `_ROWS_PER_PROGRAM` may take a tile height of their own for the row
   buckets 1, 2-4, 5-8 and 9-16, and then one binary per such bucket. `M` and
   `N` are runtime arguments.
@@ -412,8 +415,11 @@ shapes and row buckets in `_ROWS_PER_PROGRAM`, a measured tile height
 replaces it: shorter tiles launch several programs per CU, which keeps more
 weight bytes in flight on each CU and trims the power-of-2 padding (a
 16480-wide projection on 256 CUs takes 65 rows a CU, a half-masked 128-row
-block). From M = 2 results do not depend on `rows`: each output's MFMA chain
-is fixed by the constexprs alone.
+block). Other outputs wider than 32 columns a CU at M >= 2 split into
+several programs a CU: 16 columns over eight waves at M = 2-4, 32 columns
+above; one 64-256 column tile a CU ran up to 5x slower than hipBLASLt there.
+From M = 2 results do not depend on `rows`: each output's MFMA chain is
+fixed by the constexprs alone.
 
 - M = 1 (FMA tile): waves split the rows; a lane loads 16 bytes of every
   512-element K chunk, so one load instruction reads 1 KB of a row. Lanes keep
@@ -1200,6 +1206,63 @@ shared buffer after each tile. Tile partitioning, selection masks, online
 softmax, and split reduction are shared across these inputs. Ordinary
 shared-memory stores and loads use compiler-inferred synchronization, including
 the selected-index and single-buffer KV handoffs.
+
+### gfx950 128-key-tile sparse MLA decode
+
+`_dsa_sparse_decode_fp8_kernel` (`dsa/attention.py`) is the core the gfx950
+`dsa_decode` and `dsa_decode_projected_value` leaves run for native-FP8
+decodes with 64 RoPE dims: GLM-5.3's MTP verify batches. The plain decode
+takes it from 32 rows (`_DECODE_CORE_MIN_ROWS`), where it replaced the
+64-key-tile core; below that it keeps the 32-key-tile dense core, whose
+split schedule Kimi-K3.1's projected decode repeats bit for bit. The
+projected decode of any other value shape takes it from 8 rows
+(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Decodes that return an LSE (KVP
+partials, whose bits the DCP records repeat) keep the dense core.
+
+#### Contract
+
+- The leaves' decode contract: `q` `[tokens, heads, 576]`, a dense
+  `[slots, 576]` cache of the same FP8 dtype, int32 `topk_slots`
+  `[tokens, topk]` with -1 holes and `topk_lens`. Each split writes its
+  normalized partial and natural-log LSE (zeros and -inf where it has no
+  live key) for the plain or the projected reduction; one split writes the
+  row.
+- A program walks one row's selection in the order the top-k leaf emitted
+  it, over a contiguous range of 128-key tiles, so the core keeps the
+  leaves' traits (`slot_order` `selection` and `sorted`, no
+  `batch_invariant`: the split count follows the batch). A row's bits do not
+  depend on the other rows at a given split count; equal inputs give equal
+  bits.
+- Numerics are the union-tile core's: FP8 MFMAs, probabilities scaled by
+  2^8 before FP8. Against FP32 the error is the 32- and 64-key cores' (max
+  2.3-2.7e-3, mean 2.3e-4 on outputs of mean magnitude 1e-2).
+- Rows, splits and pool size are runtime values; two KV stage counts are
+  compile-time variants, both warmed with the split variants. Pool offsets
+  follow the union core (unsigned 32-bit buffer copies under 2^32 bytes,
+  64-bit global copies above); query, selection and partial offsets are
+  32-bit under the launcher's 2 GiB checks.
+
+#### Algorithm
+
+A program holds 32 query-head rows of one row (heads padded to 32; more
+heads take 32-head groups) and runs `tile128._attend_tile` on each staged
+tile: full-rate 32x32x64 FP8 MFMAs over 128 keys with four barriers, against
+the 64-key core's half-rate 16x16x32 MFMAs over 64 keys with about ten. A
+decode has only a few tiles a program, so the schedule
+(`_decode_core_plan`) takes the most power-of-two splits whose programs fit
+one a CU and gives each program two KV stages (about 150 KB of LDS): the
+next tile's gather runs under the current tile's products. Past one program
+a CU it takes one stage and two programs a CU. The projected decode keeps at
+least two splits.
+
+The union-tile core does not serve decode. A request's verify rows share
+most of their keys, but at 32-64 rows the decode is bound by each program's
+few dependent tile steps and the split partials, not by key bytes: L2 already
+serves the shared keys, so identical, drifting and unrelated rows of a request
+take the same time. Even with a free, prebuilt union of each request's four
+rows (two 8-head groups, two KV stages), the union core only matches this
+core, and building the unions, with the prefill build or with a hash build
+inside the core, costs more than either core.
 
 ### DeepSeek V4 selected prefill
 

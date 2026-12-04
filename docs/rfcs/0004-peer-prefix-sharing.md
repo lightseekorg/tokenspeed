@@ -414,6 +414,45 @@ transfer engine per rank with the Device arena and any Host L2 pool registered,
 and the replica's members exchange their geometries over the rank mesh before
 serving.
 
+### WeightStore maintenance on Ascend
+
+The initial memory-saver configuration is a single-member Ascend P/D replica
+using Device Peer with local cache tiers, target discard and an explicitly
+versioned WeightStore checkpoint. The model recipe must identify a transferable
+state ABI and the retained DFlash draft. All ranks in the memory domain must
+agree on the memory transition protocol and on remappable Peer participation.
+
+A KV release closes discovery, new reader attempts and new pins. Granted
+leases still process completion and release messages. Peers in the remappable
+namespace retain holder pins until the reader reports actual READ retirement.
+An unknown retirement or a drain timeout leaves the affected memory mapped.
+When a release is refused before any deregistration, the old layout can reopen
+while the old hard pins are retained. A failed handoff after deregistration
+keeps the affected peers closed until they register a new layout.
+
+Every rank in the memory domain must unregister Peer memory before any rank
+unmaps KV. After a flushed WeightStore load commits, each rank restores and
+synchronizes its arena before registering the active layout with a fresh
+Mooncake session. If the transport returns a retired address, the rank retries
+with a bounded number of attempts. Discovery continues on the original logical
+endpoint. A reader with a cached holder layout can get a miss on the first
+request after holder-only maintenance. An empty offer ends that lookup and
+triggers discovery for the next request, keeping the original lookup budget.
+The request can compute the prefix locally.
+
+Readers must obtain a grant under the current generation before submitting a
+READ. Mooncake can retain remote descriptors keyed by transport address. A
+reader that has submitted work to an address fences off a different holder
+generation at that address for the lifetime of its native engine. The request
+computes the prefix locally. A fresh holder address or a subsequent reader KV
+remap allows a new READ.
+
+Every rank installs its prepared layout before Peer admission reopens.
+Dispatch stays paused across partial and complete memory resume calls until
+the controller explicitly resumes the scheduler after both endpoints wake.
+If registration fails anywhere after remap, the group cleans up its staged
+registrations and fails closed through the memory-transition error path.
+
 ### Observability
 
 Per replica: lookups sent and answered, soft-pin losses, hard-pin shortfalls,

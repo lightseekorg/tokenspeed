@@ -48,10 +48,11 @@ concurrency:
 
 jobs:
   select:
+    # Fork pull_request runs do not receive repository configuration variables.
     if: |
       (github.repository == 'lightseekorg/tokenspeed' ||
-       github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY) &&
-      vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true' &&
+       (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
+        vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 10

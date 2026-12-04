@@ -1213,6 +1213,9 @@ class HostDataPlane:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
 
+    def describe_resumed_peer_cache(self, weight_version: str):
+        return self._device.describe_resumed_peer_cache(weight_version)
+
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
         self._device.finish_memory_resume()
@@ -2160,6 +2163,12 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
+    if (
+        server_args.peer_prefix_port is not None
+        and server_args.enable_memory_saver
+        and not replica_memory_transitions
+    ):
+        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

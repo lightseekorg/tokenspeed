@@ -75,6 +75,11 @@ run a clamp and a copy or subtraction.
 # Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.
+On Ascend, int32 page tables select a registered `metadata / prepare_decode_tables`
+implementation (`npu_prepare_decode_tables` via `tokenspeed_kernel_npu` when
+`flash_ops` provides `custom::npu_prepare_decode_tables`, falling back to the
+Torch reference otherwise). Other non-CUDA devices call the Torch reference
+directly.
 The Torch implementation gathers each request's pages along its own table row,
 keeping page holes and padded requests zero. Positions and physical-slot
 arithmetic use int64; destinations retain their existing integer dtypes and
