@@ -127,7 +127,7 @@ class ScatterTests:
         width = x.shape[-1]
         rows = locations.numel()
         use_tile_32 = rows > 512
-        # Same persistent launch as the DSA backend's scatter.
+        # The backend scatter's launch, direct for caps that aren't page multiples.
         grid = (min(48, self.triton.cdiv(rows, 32 if use_tile_32 else 4)),)
         self.scatter[grid](
             x.view(self.torch.int16),
