@@ -155,7 +155,8 @@ tile instead of cuBLASLt when all of these hold:
   off).
 - The operands meet the joint BF16 contract (`flashinfer_joint_bf16_supported`):
   contiguous, 32-byte aligned, K a multiple of 8 (of 128 on SM107, where the
-  joint path pins CuTe DSL), and N <= 8192 or a weight of at most 96 MiB.
+  joint path pins CuTe DSL), and, on SM107, N <= 8192 or a weight of at most
+  96 MiB.
 - Serving has not started (`is_serving()`).
 
 `kimi3_qkvfab_projection`, K3's KDA input projection, sends the rows its own
