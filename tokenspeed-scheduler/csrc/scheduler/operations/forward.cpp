@@ -704,6 +704,11 @@ std::optional<AdmissionResult> Scheduler::tryAdmitPrefillWithoutStatePublication
                           });
     ShapeReplayablePrefillDemands(demands, config_.cache_groups,
                                   CheckedInt32(std::int64_t{first_pos} + prefill_tokens));
+    const std::int32_t next_covered_pages =
+        shared_l2_proxy_ && progress.completed_pages
+            ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
+                                             *progress.completed_pages)
+            : cache_progress.shared_l2_covered_prefix_pages;
     feedback.admission_failed = false;
     std::optional<AdmissionResult> admission =
         admitStep(plan, feedback, request, staged, demands, progress, copy_in_point);
@@ -711,6 +716,7 @@ std::optional<AdmissionResult> Scheduler::tryAdmitPrefillWithoutStatePublication
         return std::nullopt;
     }
     staged.Commit();
+    cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
     published_materialized_checkpoint =
         progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0;
     return admission;
@@ -729,11 +735,17 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
     std::vector<GroupDemand> demands = MakeGroupDemands(resources.block_tables, config_.cache_groups,
                                                         GroupDemand{.extent = DenseGrowth{reserve_tokens}},
                                                         StateStep{.kind = StateStep::Kind::kRelease});
+    const std::int32_t next_covered_pages =
+        shared_l2_proxy_ && progress.completed_pages
+            ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
+                                             *progress.completed_pages)
+            : cache_progress.shared_l2_covered_prefix_pages;
     feedback.admission_failed = false;
     if (!admitStep(plan, feedback, request, staged, demands, progress, /*copy_in_point=*/std::nullopt)) {
         return false;
     }
     staged.Commit();
+    cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
     // Prompt-end tail publication was skipped; release any unused copy-in
     // blocks immediately so they are not pinned across decode.
     resources.copy_in_blocks.clear();
@@ -1001,6 +1013,15 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                 first_extension_prefix_page + static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk);
         }
     }
+    const std::int32_t shared_l2_hit_prefix_pages =
+        shared_l2_proxy_ ? request->GetIf<fsm::Submitted>()->admission.shared_l2_hit_prefix_pages : 0;
+    _assert(shared_l2_hit_prefix_pages >= 0, "shared L2 hit prefix pages must be non-negative");
+    _assert(match.prefix_hashes.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
+            "matched prefix hashes size overflows int32");
+    // A waiting prompt's hit tail can be displaced from TailTable under
+    // kMaxTailsPerPrior before first admission, shrinking the actual match.
+    const std::int32_t shared_l2_covered_prefix_pages =
+        std::min(shared_l2_hit_prefix_pages, static_cast<std::int32_t>(match.prefix_hashes.size()));
     fsm::CacheProgress cache_progress{
         .prefix_hashes = std::vector<std::string>(match.prefix_hashes.begin(), match.prefix_hashes.end()),
         .access_epoch = admission->access_epoch,
@@ -1009,6 +1030,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                  ? std::optional<std::string>{admission->resumed_tail_hash->ToString()}
                                  : std::nullopt,
         .resume_tokens = hit_tokens,
+        .shared_l2_covered_prefix_pages = shared_l2_covered_prefix_pages,
     };
     // Checkpoint demotion counts the first admissions that resume at each
     // page boundary: one more than a conversation's own makes it shared
@@ -1118,6 +1140,14 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
                                                                                 : PublicationPoint::kChunk,
                                    /*allow_state_checkpoint=*/true, /*preserve_source_blocks=*/config_.role == Role::kP,
                                    /*publish_to_cache=*/config_.PublishesCompletedPages());
+        // The covered-page watermark advances only with a committed streaming
+        // admission, so it is read from this attempt's progress and written
+        // back beside the commit.
+        const std::int32_t next_covered_pages =
+            shared_l2_proxy_ && progress.completed_pages
+                ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
+                                                 *progress.completed_pages)
+                : cache_progress.shared_l2_covered_prefix_pages;
 
         std::vector<BlockTable>& tables = request->BlockTablesRef();
         // A chunk publishing a checkpoint at its start rotates (slot 1 -> slot
@@ -1169,6 +1199,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         }
         if (admission) {
             staged.Commit();
+            cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
             published_state_checkpoint =
                 ends_at_state_checkpoint ||
                 (progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0);
@@ -1296,6 +1327,14 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
                                    /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 || prompt_end,
                                    /*preserve_source_blocks=*/config_.role == Role::kP,
                                    /*publish_to_cache=*/config_.PublishesCompletedPages());
+        // The covered-page watermark advances only with a committed streaming
+        // admission, so it is read from this attempt's progress and written
+        // back beside the commit.
+        const std::int32_t next_covered_pages =
+            shared_l2_proxy_ && progress.completed_pages
+                ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
+                                                 *progress.completed_pages)
+                : cache_progress.shared_l2_covered_prefix_pages;
 
         std::vector<GroupDemand> demands = MakeGroupDemands(
             tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{reserve_tokens}}, state_step);
@@ -1312,6 +1351,7 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         }
         if (admitted) {
             staged.Commit();
+            cache_progress.shared_l2_covered_prefix_pages = next_covered_pages;
             rotated_prompt_end = prompt_end;
         }
     }

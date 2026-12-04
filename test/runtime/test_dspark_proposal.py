@@ -31,6 +31,8 @@ HIDDEN = 6
 def _drafter(spec_num_tokens: int = 8, vocab: int = VOCAB) -> DSpark:
     """A DSpark drafter shell carrying only the proposal state."""
     drafter = DSpark.__new__(DSpark)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = 16
     drafter.spec_num_tokens = spec_num_tokens
     drafter.lm_head = None
     drafter.draft_sampler = None  # the greedy walk

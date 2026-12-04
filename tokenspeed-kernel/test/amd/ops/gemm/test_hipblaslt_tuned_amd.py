@@ -39,7 +39,7 @@ if not is_amd() or torch.version.hip is None:
 # tuning and the file stamp are the _hipblaslt implementation's.
 from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import (  # noqa: E402
     TUNED_CONFIG_DIR,
-    find_hipblaslt_tuned_files,
+    find_hipblaslt_tuned_file,
     hipblaslt_file_validators,
     tune_hipblaslt_solutions,
 )
@@ -136,10 +136,15 @@ def _restamp(src: str, dst, key: str, value: str) -> None:
     )
 
 
+def _gemm_rows(path) -> set[str]:
+    with open(path) as f:
+        return {line for line in f if not line.startswith("Validator,")}
+
+
 def test_tuning_extends_existing_file(tuned_file, tmp_path):
     path = tmp_path / "extended.csv"
     path.write_bytes(open(tuned_file, "rb").read())
-    before = {line for line in open(path) if not line.startswith("Validator,")}
+    before = _gemm_rows(path)
     count = tune_hipblaslt_solutions(
         shapes=[(N, K)],
         rows=[TUNED_M, UNTUNED_M],
@@ -148,7 +153,7 @@ def test_tuning_extends_existing_file(tuned_file, tmp_path):
         cold_bytes=64 * 2**20,
     )
     assert count == 2
-    after = {line for line in open(path) if not line.startswith("Validator,")}
+    after = _gemm_rows(path)
     # The listed GEMM keeps its entry, not re-timed; the new one is added.
     assert before < after
     assert any(f"tn_{N}_{UNTUNED_M}_{K}_" in line for line in after)
@@ -181,25 +186,8 @@ def test_this_gpu_finds_its_architectures_committed_file():
     ]
     if not committed:
         pytest.skip(f"no committed gcn_arch= file for {arch_name}")
-    # Whatever name the driver reports, the architecture's file comes first.
-    paths = find_hipblaslt_tuned_files(torch.cuda.get_device_name(), arch_name)
-    assert paths[:1] == committed
-
-
-def _committed_pair(tmp_path, tuned_file, device_file):
-    """Lay out architecture and device files for a test."""
-    arch_name = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).gcnArchName
-    configs = tmp_path / "configs"
-    configs.mkdir()
-    (configs / "gcn_arch=test.csv").write_text(pathlib.Path(tuned_file).read_text())
-    name = torch.cuda.get_device_name().replace(" ", "_")
-    (configs / f"device_name={name}.csv").write_text(
-        pathlib.Path(device_file).read_text()
-    )
-    assert hipblaslt_file_validators(tuned_file)["GCN_ARCH_NAME"] == arch_name
-    return configs
+    # Whatever name the driver reports, the architecture's file is the one.
+    assert find_hipblaslt_tuned_file(arch_name) == committed[0]
 
 
 def _tuned_keys(path: str) -> set[tuple[str, str]]:
@@ -207,37 +195,23 @@ def _tuned_keys(path: str) -> set[tuple[str, str]]:
         return {tuple(line.split(",")[:2]) for line in f if line.startswith("Gemm")}
 
 
-def test_architecture_and_device_files_load_together(tuned_file, tmp_path):
-    device_file = str(tmp_path / "device.csv")
+def test_default_load_reads_the_architecture_file_only(tuned_file, tmp_path):
+    other_file = str(tmp_path / "other.csv")
     assert tune_hipblaslt_solutions(
         shapes=[(N, K)],
         rows=[UNTUNED_M],
         dtype=torch.bfloat16,
-        path=device_file,
+        path=other_file,
         cold_bytes=64 * 2**20,
     )
-    configs = _committed_pair(tmp_path, tuned_file, device_file)
-    expected = sorted(_tuned_keys(tuned_file) | _tuned_keys(device_file))
-    assert len(expected) == 2
-    _run_fresh_process(
-        "import torch\n"
-        "from unittest.mock import patch\n"
-        "from tokenspeed_kernel.ops.gemm._hipblaslt import tuning\n"
-        f"with patch.object(tuning, 'TUNED_CONFIG_DIR', {str(configs)!r}):\n"
-        "    assert tuning.load_hipblaslt_tuned_solutions()\n"
-        "keys = sorted(tuple(r[:2]) for r in torch.cuda.tunable.get_results())\n"
-        f"assert keys == {expected!r}, keys\n",
-        tmp_path,
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "gcn_arch=test.csv").write_text(pathlib.Path(tuned_file).read_text())
+    # A file named after this GPU model, with a matching stamp, is not read.
+    name = torch.cuda.get_device_name().replace(" ", "_")
+    (configs / f"device_name={name}.csv").write_text(
+        pathlib.Path(other_file).read_text()
     )
-
-
-def test_stale_device_file_leaves_the_architecture_file_loaded(tuned_file, tmp_path):
-    stale = tmp_path / "stale-device.csv"
-    stale.write_text(
-        pathlib.Path(tuned_file).read_text().replace(f"_{TUNED_M}_", f"_{UNTUNED_M}_")
-    )
-    _restamp(str(stale), stale, "HIPBLASLT_VERSION", "0-0")
-    configs = _committed_pair(tmp_path, tuned_file, str(stale))
     expected = sorted(_tuned_keys(tuned_file))
     _run_fresh_process(
         "import torch\n"
@@ -251,37 +225,12 @@ def test_stale_device_file_leaves_the_architecture_file_loaded(tuned_file, tmp_p
     )
 
 
-def test_tuning_keeps_architecture_rows_out_of_the_device_file(tuned_file, tmp_path):
-    configs = tmp_path / "configs"
-    configs.mkdir()
-    (configs / "gcn_arch=test.csv").write_text(pathlib.Path(tuned_file).read_text())
-    device_file = tmp_path / "device.csv"
-    # A fresh process, so TunableOp's own writes at exit are covered too.
-    _run_fresh_process(
-        "import torch\n"
-        "from unittest.mock import patch\n"
-        "from tokenspeed_kernel.ops.gemm._hipblaslt import tuning\n"
-        f"with patch.object(tuning, 'TUNED_CONFIG_DIR', {str(configs)!r}):\n"
-        "    tuning.tune_hipblaslt_solutions(\n"
-        f"        shapes=[({N}, {K})], rows=[{TUNED_M}, {UNTUNED_M}],\n"
-        f"        dtype=torch.bfloat16, path={str(device_file)!r},\n"
-        "        cold_bytes=64 * 2**20)\n",
-        tmp_path,
-    )
-    written = _tuned_keys(str(device_file))
-    assert len(written) == 1
-    assert not written & _tuned_keys(tuned_file)
-
-
-def test_regenerating_the_architecture_file_through_a_symlink_keeps_its_rows(
-    tuned_file, tmp_path
-):
+def test_tuning_extends_the_architecture_file_by_default(tuned_file, tmp_path):
     configs = tmp_path / "configs"
     configs.mkdir()
     architecture_file = configs / "gcn_arch=test.csv"
     architecture_file.write_text(pathlib.Path(tuned_file).read_text())
-    link = tmp_path / "link.csv"
-    link.symlink_to(architecture_file)
+    before = _gemm_rows(architecture_file)
     # A fresh process: TunableOp results already in this one would be written too.
     _run_fresh_process(
         "import torch\n"
@@ -289,14 +238,15 @@ def test_regenerating_the_architecture_file_through_a_symlink_keeps_its_rows(
         "from tokenspeed_kernel.ops.gemm._hipblaslt import tuning\n"
         f"with patch.object(tuning, 'TUNED_CONFIG_DIR', {str(configs)!r}):\n"
         "    written = tuning.tune_hipblaslt_solutions(\n"
-        f"        shapes=[({N}, {K})], rows=[{TUNED_M}],\n"
-        f"        dtype=torch.bfloat16, path={str(link)!r},\n"
-        "        cold_bytes=64 * 2**20)\n"
-        # Its own rows are not filtered out as another architecture file's.
-        "assert written == 1, written\n",
+        f"        shapes=[({N}, {K})], rows=[{TUNED_M}, {UNTUNED_M}],\n"
+        "        dtype=torch.bfloat16, cold_bytes=64 * 2**20)\n"
+        "assert written == 2, written\n",
         tmp_path,
     )
-    assert _tuned_keys(str(architecture_file)) == _tuned_keys(tuned_file)
+    after = _gemm_rows(architecture_file)
+    # The listed GEMM keeps its row, not re-timed; the new one is added.
+    assert before < after and len(after) == 2
+    assert list(configs.iterdir()) == [architecture_file]
 
 
 def test_missing_file_keeps_tunableop_disabled(tmp_path):

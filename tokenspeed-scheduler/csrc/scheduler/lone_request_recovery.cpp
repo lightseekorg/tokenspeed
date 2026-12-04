@@ -198,6 +198,11 @@ void LoneRequestRecovery::publishCompletedPagesFirst(ExecutionPlan& plan, Reques
         MakeGroupDemands(request.BlockTablesRef(), config_.cache_groups, GroupDemand{.extent = DenseGrowth{0}},
                          StateStep{.kind = StateStep::Kind::kKeep});
     // No tail: the copy-in blocks stay held; no growth: none is reserved.
+    const std::int32_t next_covered_pages =
+        config_.shared_l2_config
+            ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), request.CacheProgressRef(),
+                                             *pages_only.completed_pages)
+            : request.CacheProgressRef().shared_l2_covered_prefix_pages;
     if (!record(plan,
                 coordinator_.Admit(coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), publish_only,
                                    pages_only, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
@@ -206,6 +211,7 @@ void LoneRequestRecovery::publishCompletedPagesFirst(ExecutionPlan& plan, Reques
         return;
     }
     staged.Commit();
+    request.CacheProgressRef().shared_l2_covered_prefix_pages = next_covered_pages;
     acted_in_plan_ = true;
     spdlog::info(
         "[Scheduler] lone-request compaction: request {} ({} tokens) publishes {} completed pages first; its step "

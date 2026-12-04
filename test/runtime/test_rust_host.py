@@ -641,7 +641,7 @@ def executor():
 def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     executor, history_prefix, history_tokens
 ):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     params = _resolved("r1", temperature=0.0, max_new_tokens=8, stop_token_ids={9})
     plane.admit([("r1", 1, msgspec.msgpack.encode(params), [2, 9], 11, None)])
     scheduler = _scheduler(max_batch_size=4)
@@ -707,7 +707,10 @@ class _RecordingEpd:
 def test_epd_publish_and_rebuild_forward_each_requests_items():
     executor = _CpuExecutor(output_token_cumulative_probs=None)
     epd = _RecordingEpd()
-    plane = _data_plane(DeviceHandle(executor), epd_publisher=epd)
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=epd,
+    )
     items = [
         MultimodalDataItem(modality=Modality.IMAGE, offsets=[(0, 1)]),
         MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 3)]),
@@ -758,7 +761,10 @@ def test_epd_batches_name_a_request_the_plane_holds():
     # lookup error that hides which batch was wrong.
     executor = _CpuExecutor(output_token_cumulative_probs=None)
     epd = _RecordingEpd()
-    plane = _data_plane(DeviceHandle(executor), epd_publisher=epd)
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=epd,
+    )
     with pytest.raises(RuntimeError, match="names request 'gone'"):
         plane.epd_publish([("gone", [(0, 3, 0, 2, 4)])])
     with pytest.raises(RuntimeError, match="names request 'gone'"):
@@ -774,7 +780,7 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
             torch.tensor(cumulative_probs) if cumulative_probs is not None else None
         )
     )
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
     pending = plane.execute(
@@ -810,7 +816,7 @@ def _plan_with_one_request(rid: str):
 
 
 def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
     pending = plane.execute(
@@ -834,7 +840,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
 
 def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
     # This rank's plan has a batch, but the control plane decided it idles.
@@ -858,7 +864,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
 
 
 def test_a_plan_without_a_batch_runs_no_forward(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     assert (
         plane.execute(
             _scheduler(max_batch_size=4).next_execution_plan(),
@@ -891,7 +897,13 @@ def test_the_data_plane_reports_cache_acknowledgments_in_landing_order(executor)
     write_back.op_id = 3
     landed = [snapshot, write_back, Cache.LoadBackDoneEvent(9)]
     host_cache = _HostCache(landed)
-    plane = _data_plane(DeviceHandle(executor, host_cache_executor=host_cache))
+    plane = _data_plane(
+        DeviceHandle(
+            executor,
+            host_cache_executor=host_cache,
+            fence_l2_transfers_before_forward=False,
+        )
+    )
     assert plane.poll_cache_events() == [
         ("SnapshotDoneEvent", 7),
         ("WriteBackDoneEvent", 3),
@@ -901,7 +913,7 @@ def test_the_data_plane_reports_cache_acknowledgments_in_landing_order(executor)
 
 
 def test_the_data_plane_leaves_a_plans_storage_operations_to_the_host(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     # The waiting request's probe: a storage operation, and no forward. The
     # host's L3 executor runs it; the data plane, without a Host cache
     # executor here, launches nothing.
@@ -911,7 +923,7 @@ def test_the_data_plane_leaves_a_plans_storage_operations_to_the_host(executor):
 
 
 def test_a_released_request_is_forgotten(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     params = _resolved("r1")
     plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 10, None)])
     plane.release(["r1"])
@@ -922,7 +934,9 @@ def test_a_released_request_is_forgotten(executor):
 def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
     """The commit waits on the copy event exactly once; the profiler counts
     the forward only when the forward thread runs its committed note."""
-    profiled = _data_plane(DeviceHandle(executor))
+    profiled = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
     profiled.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
     launched = profiled.execute(
         _plan_with_one_request("r1"), None, None, None, (None, 0), None
@@ -944,7 +958,9 @@ def test_a_result_without_a_copy_event_cannot_land():
 
 
 def test_the_forward_thread_is_named_for_its_role(executor):
-    data_plane = _data_plane(DeviceHandle(executor))
+    data_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
     names = []
 
     def forward_thread():
@@ -958,7 +974,7 @@ def test_the_forward_thread_is_named_for_its_role(executor):
 
 
 def test_reused_external_id_binds_the_new_admissions_stops(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     scheduler = _scheduler(max_batch_size=1)
     for admission_id, prompt_length, limit, stops in [
         (41, 4, 6, [7]),

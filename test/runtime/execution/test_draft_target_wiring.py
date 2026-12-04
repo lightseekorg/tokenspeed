@@ -905,7 +905,7 @@ def test_device_weight_update_notifies_drafter_before_returning():
         device="cpu",
         complete_pending_drafting=lambda: None,
     )
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     request = UpdateWeightsFromDistributedReqInput(
         names=[],
         dtype_names=[],
