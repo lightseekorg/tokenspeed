@@ -932,6 +932,19 @@ def test_a_k31_decode_step_reads_its_query_and_index_projections(fused, packed) 
     assert attention.decode_weights() == (*head, "w_kc", "w_vc", "o_proj")
 
 
+@pytest.mark.skipif(
+    current_platform().is_cdna4, reason="gfx950 merges the KVP top-k through Iris"
+)
+def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
+    """Off gfx950, return zero capacity without importing ROCm-only Iris."""
+    from tokenspeed.runtime.models import kimi_k31
+
+    attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.owned_decode_topk = True
+    assert attention.kvp_decode_topk_merge_capacity(64) == (0, 0)
+
+
 def test_k31_layers_take_the_attention_iris_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -949,6 +962,7 @@ def test_k31_layers_take_the_attention_iris_state(
     state = object()
     model = object.__new__(kimi_k31.KimiK31ForConditionalGeneration)
     torch.nn.Module.__init__(model)
+    model.mapping = SimpleNamespace(attn=SimpleNamespace(kvp_size=1))
     model.language_model = SimpleNamespace(
         model=SimpleNamespace(
             layers=[
@@ -1059,7 +1073,9 @@ def test_prefill_topk_split_scores_each_ranks_own_index_queries(monkeypatch) -> 
 
     # Whole 16-row groups per rank: 560 rows, then the remaining 540.
     assert len(calls) == 2
-    fp8_queries = _scorers_take_quantized_index_queries(indexer)
+    fp8_queries = _scorers_take_quantized_index_queries(
+        indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
+    )
     for (q, q_scales), rows in zip(calls, (slice(0, 560), slice(560, num_rows))):
         reference = indexer._project_query(q_lora[rows])
         if fp8_queries:
@@ -1336,7 +1352,11 @@ def test_the_query_norm_and_projection_match_the_two_launches(
     )
     q_norm = torch.empty_like(want_norm)
     got = kimi_k31.KimiK31SparseMLAAttention._normalize_project_query(
-        layer, projected[:, :1536], projected[:, 1536:2048], q_norm
+        layer,
+        projected[:, :1536],
+        projected[:, 1536:2048],
+        q_norm,
+        layer.q_b_wq_b_weight,
     )
     assert len(launches) == int(rows <= 8 and current_platform().is_cdna4)
     assert torch.equal(got, want)
@@ -1397,8 +1417,11 @@ def _assert_fp8_index_query(q, q_scales, reference) -> None:
 
 
 @requires_gpu
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
+def test_configured_index_k_quantization_and_topk(
+    tmp_path, phase, logits_dtype
+) -> None:
     from tokenspeed_kernel.ops.attention.dsa import (
         dsa_decode_topk,
         dsa_plan,
@@ -1413,6 +1436,8 @@ def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
     from tokenspeed.runtime.layers.attention.kv_cache.dsa import split_index_k_rows
     from tokenspeed.runtime.layers.layernorm import LayerNorm
 
+    if logits_dtype == torch.bfloat16 and not current_platform().is_blackwell:
+        pytest.skip("BF16 DeepGEMM head reduction requires Blackwell")
     torch.manual_seed(4)
     model_config = _load_k31_model_config(tmp_path)
     pool, _ = _k31_pool(
@@ -1469,6 +1494,7 @@ def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
             kv_workspace_slots=slots,
             row_starts=torch.zeros_like(ends),
             row_ends=ends,
+            logits_dtype=logits_dtype,
         )
         selected = slots[selected.long()]
     else:
@@ -1479,6 +1505,7 @@ def test_configured_index_k_quantization_and_topk(tmp_path, phase) -> None:
             block_table=_kernel_page_table(block_ids, "cuda"),
             seq_lens_2d=seq_lens_2d,
             plan=dsa_plan(seq_lens_2d=seq_lens_2d, page_size=pool.index_k_page_size),
+            logits_dtype=logits_dtype,
         )
     good = torch.ones(seq_len, device="cuda", dtype=torch.bool)
     good[bad] = False
@@ -1501,7 +1528,9 @@ def test_k31_scores_an_fp8_scaled_plane_with_fp8_index_queries() -> None:
 
     q_out, q_scales = attention._scorer_index_query(q, plane)
 
-    if _scorers_take_quantized_index_queries(attention.indexer):
+    if _scorers_take_quantized_index_queries(
+        attention.indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
+    ):
         _assert_fp8_index_query(q_out, q_scales, q)
     else:
         assert q_out is q and q_scales is None
@@ -1588,7 +1617,7 @@ def test_decode_topk_selects_every_visible_key_below_topk(
 
     [(q, q_scales)] = calls
     if index_k_format == "fp8_scaled" and _scorers_take_quantized_index_queries(
-        attention.indexer
+        attention.indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
     ):
         _assert_fp8_index_query(q, q_scales, indexer_output.query)
     else:
@@ -1794,6 +1823,19 @@ def test_prefill_topk_matches_the_causal_reference(prefix_len, extend_len) -> No
         workspace_indices=selected.workspace_indices,
         kv_workspace_slots=selected.kv_workspace_slots,
     )
+    # The page table the record carries gives the slot map's slots.
+    assert selected.slot_page_table is not None
+    assert torch.equal(
+        workspace_topk_to_global_slots(
+            workspace_indices=selected.workspace_indices,
+            kv_workspace_slots=selected.kv_workspace_slots,
+            page_table=selected.slot_page_table,
+            page_size=selected.slot_page_size,
+            row_starts=selected.row_starts,
+            row_requests=selected.row_requests,
+        ),
+        chosen,
+    )
 
     for row in range(extend_len):
         visible = prefix_len + row + 1
@@ -1934,6 +1976,7 @@ def test_prefill_rows_within_topk_select_every_candidate_unscored(
         max_logits_bytes=1 << 30,
         candidate_lens_cpu=lens_cpu,
         slot_order=global_server_args_dict["dsa_slot_order"],
+        logits_dtype=torch.float32,
     )
 
     scorer, scored_calls = glm5.dsa_prefill_topk, []
@@ -2136,6 +2179,7 @@ def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = Fal
         index_n_heads=32,
         index_k_format="fp8_scaled",
         padded_prefill_replay=padded_prefill_replay,
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",

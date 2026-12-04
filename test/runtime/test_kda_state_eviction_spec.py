@@ -40,6 +40,7 @@ from test.runtime.test_kimi_k3_kda import (
     _backend,
     _KDAHarness,
     _logical_checkpoint,
+    _stage_execution_slots,
     _stub_contract,
     _StubContractPool,
     requires_fla,
@@ -114,9 +115,7 @@ class _KDA:
         # RuntimeStates.stopped, as the executor binds it: a test marks the
         # slot of a request whose round ends it, before that round's commit.
         self.stopped = torch.zeros(16, dtype=torch.bool, device="cuda")
-        # The executor's per-row request ends (sized like its max_bs).
-        self.request_ends = torch.zeros(8, dtype=torch.int32, device="cuda")
-        self.backend.bind_request_stop_flags(self.stopped, self.request_ends)
+        self.backend.bind_request_stop_flags(self.stopped)
         self.backend.init_cuda_graph_state(max_bs=8)
         self.backend.preallocate_verify_workspace(8, width)
         generator = torch.Generator(device="cpu").manual_seed(107)
@@ -143,10 +142,23 @@ class _KDA:
         prefill: bool,
         request_slot: int,
         prompt_tokens: int,
+        execution_slot: int | None = None,
+        fresh: bool = False,
     ):
         # Use the same contract-to-runtime table bridge as the numerical KDA
         # harness, with the complete unmodified scheduler tables supplied here.
         delivered = _KDAHarness._delivered(self, tables)
+        # The row's execution slot keys its records: the request row on this
+        # fused role unless the plan's row says otherwise. As the executor
+        # does, a request's first forward on the slot clears what the slot's
+        # previous owner left there.
+        slot = request_slot if execution_slot is None else execution_slot
+        _stage_execution_slots(self.backend, [slot])
+        if fresh:
+            self.backend.reset_execution_workspace(
+                torch.tensor([slot], device="cuda"),
+                stream=torch.cuda.current_stream(),
+            )
         request_indices = torch.tensor([request_slot], dtype=torch.int32, device="cuda")
         seq_lens = torch.tensor([end], dtype=torch.int32, device="cuda")
         if prefill:
@@ -373,6 +385,8 @@ def test_speculative_decode_evolves_the_live_block_and_preserves_the_checkpoints
         end=4,
         prefill=True,
         request_slot=batch.request_pool_indices[0],
+        execution_slot=batch.execution_slots[0],
+        fresh=batch.execution_slot_fresh[0],
         prompt_tokens=batch.prefill_lengths[0],
     )
     outputs = actual.forward(inputs, begin=0, end=4, prefill=True)
@@ -415,6 +429,8 @@ def test_speculative_decode_evolves_the_live_block_and_preserves_the_checkpoints
             end=computed + _WIDTH,
             prefill=False,
             request_slot=batch.request_pool_indices[0],
+            execution_slot=batch.execution_slots[0],
+            fresh=batch.execution_slot_fresh[0],
             prompt_tokens=0,
         )
         outputs = actual.forward(
@@ -520,6 +536,8 @@ def test_speculative_decode_evolves_the_live_block_and_preserves_the_checkpoints
             end=end,
             prefill=True,
             request_slot=batch.request_pool_indices[0],
+            execution_slot=batch.execution_slots[0],
+            fresh=batch.execution_slot_fresh[0],
             prompt_tokens=batch.prefill_lengths[0],
         )
         outputs = actual.forward(inputs, begin=begin, end=end, prefill=True)
@@ -639,10 +657,10 @@ def test_the_checkpoint_published_at_finish_holds_the_state_its_key_names(
         output_length=width,
         device="cuda",
     )
-    # As the executor does: the decode commit reads the epilogue's stop flags
-    # and reports a row whose deferred state it could not complete.
+    # As the executor does: the decode commit reads the epilogue's stop flags,
+    # and apply_stop_conditions writes per-row request_ends for the control plane.
     request_ends = torch.zeros(8, dtype=torch.int32, device="cuda")
-    actual.backend.bind_request_stop_flags(runtime.stopped, request_ends)
+    actual.backend.bind_request_stop_flags(runtime.stopped)
     commit = _Commit()
     prompt = list(range(4))
     criteria = StopCriteria(stop_token_ids=(_STOP,), token_limit=len(prompt) + 40)
@@ -659,6 +677,8 @@ def test_the_checkpoint_published_at_finish_holds_the_state_its_key_names(
         end=4,
         prefill=True,
         request_slot=batch.request_pool_indices[0],
+        execution_slot=batch.execution_slots[0],
+        fresh=batch.execution_slot_fresh[0],
         prompt_tokens=batch.prefill_lengths[0],
     )
     actual.forward(inputs, begin=0, end=4, prefill=True)
@@ -682,6 +702,8 @@ def test_the_checkpoint_published_at_finish_holds_the_state_its_key_names(
             end=consumed + width,
             prefill=False,
             request_slot=slot,
+            execution_slot=batch.execution_slots[0],
+            fresh=batch.execution_slot_fresh[0],
             prompt_tokens=0,
         )
         actual.forward(inputs, begin=consumed, end=consumed + width, prefill=False)
@@ -877,6 +899,8 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
     )
     executor = HostCacheExecutor(
         pool,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
         draft_pool=None,
         l2_tier=False,
         host_ratio=0,
@@ -941,6 +965,8 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
             prefill=prefill,
             request_slot=batch.request_pool_indices[row],
             prompt_tokens=batch.prefill_lengths[row] if prefill else 0,
+            execution_slot=batch.execution_slots[row],
+            fresh=batch.execution_slot_fresh[row],
         )
         outputs = actual.forward(
             inputs if rid == "source" else pressure_inputs,

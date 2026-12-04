@@ -37,7 +37,8 @@ all-gather of every rank's rider lands. A forward's captured metadata build
 and owned selection with its rider, replayed after the lengths, the table
 and the rider change in place, must select what the eager merge selects
 for the new batch and gather the new riders. All of it holds again on CDNA4
-with the score gather pulling its input from an Iris pull exchange.
+with the score gather pulling its input from an Iris pull exchange, and with
+the scores merged by the Iris gather-merge, the rider riding it, at bs 16.
 """
 
 import sys
@@ -203,7 +204,7 @@ def _assert_same_rows(slots: torch.Tensor, expected: torch.Tensor) -> None:
     )
 
 
-def _worker(rank, degree, rendezvous, pull_exchange):
+def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     # Runtime imports may initialize CUDA, so select the rank's device first.
@@ -250,21 +251,27 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 IrisGroup,
                 get_or_create_context,
             )
+            from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+                IrisTopkGatherMerge,
+            )
             from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
                 IrisPullExchange,
             )
 
-            exchange = IrisPullExchange(
-                IrisGroup(
-                    get_or_create_context(heap_size=1 << 28),
-                    dist.group.WORLD,
-                    rank,
-                    device,
-                ),
-                16 * _Q_LEN * (_TOPK * 4 + _RIDER),
+            peers = IrisGroup(
+                get_or_create_context(heap_size=1 << 28),
+                dist.group.WORLD,
+                rank,
+                device,
             )
-            exchange.peers.finish_prepare()
+            exchange = IrisPullExchange(peers, 16 * _Q_LEN * (_TOPK * 4 + _RIDER))
+            merge = (
+                IrisTopkGatherMerge(peers, 16 * _Q_LEN, _RIDER) if topk_merge else None
+            )
+            peers.finish_prepare()
             backend.iris.install_pull_exchange(group, exchange)
+            if merge is not None:
+                backend.iris.install_topk_merge(group, merge)
         kwargs = dict(
             page_size=_PAGE,
             topk=_TOPK,
@@ -285,6 +292,7 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
 
         def merged(q, q_scales, weights, plane, table, seq_lens, placement):
@@ -303,6 +311,7 @@ def _worker(rank, degree, rendezvous, pull_exchange):
                 metadata=metadata,
                 q_scales=q_scales,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             slots, lens = local_topk_to_global_slots(
                 local_topk_offsets=offsets,
@@ -465,8 +474,10 @@ def _worker(rank, degree, rendezvous, pull_exchange):
         graph = None
         torch.cuda.synchronize()
         dist.barrier(group=coordination)
-        # Every rider gather above ran through the pull exchange.
+        # The bs 1 rider gathers ran through the pull exchange, and the bs 16
+        # owned selections through the gather-merge where it is installed.
         assert exchange is None or int(exchange.state[0]) > 0
+        assert not topk_merge or int(merge.calls[0]) > 0
     finally:
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
@@ -474,12 +485,21 @@ def _worker(rank, degree, rendezvous, pull_exchange):
         dist.destroy_process_group()
 
 
-# NCCL at two and four ranks, the pull exchange at two and at K3.1's eight.
+# NCCL at two and four ranks, the pull exchange at two and at K3.1's eight,
+# then the gather-merge beside it.
 @pytest.mark.parametrize(
-    "degree,pull_exchange", [(2, False), (4, False), (2, True), (8, True)]
+    "degree,pull_exchange,topk_merge",
+    [
+        (2, False, False),
+        (4, False, False),
+        (2, True, False),
+        (8, True, False),
+        (2, True, True),
+        (8, True, True),
+    ],
 )
 def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
-    tmp_path, degree, pull_exchange
+    tmp_path, degree, pull_exchange, topk_merge
 ):
     from tokenspeed_kernel.platform import ArchVersion, current_platform
 
@@ -495,7 +515,7 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
         pytest.skip("the owned selection runs on CDNA4, SM100, and SM103")
     mp.spawn(
         _worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}", pull_exchange),
+        args=(degree, f"file://{tmp_path / 'rendezvous'}", pull_exchange, topk_merge),
         nprocs=degree,
         join=True,
     )

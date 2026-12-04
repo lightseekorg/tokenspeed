@@ -20,6 +20,7 @@
 
 """Bounded packed CSA2 scoring and DeepSelect through existing TS integrations."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -34,7 +35,10 @@ from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
     clean_logits_and_block_max,
     gather_index_pages,
 )
-from tokenspeed_kernel.ops.attention.dsv41._inputs import IndexQueryInput
+from tokenspeed_kernel.ops.attention.dsv41._inputs import (
+    IndexQueryInput,
+    PreparedIndexQuery,
+)
 from tokenspeed_kernel.ops.attention.dsv41._metadata import (
     IndexGeometry,
     index_logit_rows,
@@ -101,8 +105,28 @@ def is_native_indexer_available() -> bool:
     return platform.is_blackwell and has_optional_package("deep_gemm")
 
 
+@lru_cache(maxsize=1)
+def _full_mqa_weights_dtype() -> torch.dtype:
+    # On Blackwell the head weights select the reduction precision.
+    value = os.environ.get("TOKENSPEED_DSV41_MQA_REDUCE_DTYPE", "float32")
+    if value == "float32":
+        return torch.float32
+    if value == "bfloat16":
+        return torch.bfloat16
+    raise ValueError(
+        f"TOKENSPEED_DSV41_MQA_REDUCE_DTYPE must be float32 or bfloat16, got {value!r}"
+    )
+
+
+def mqa_weights_dtype(*, sparse: bool) -> torch.dtype:
+    """Return the head-weight dtype for native sparse or Full MQA scoring."""
+    return torch.bfloat16 if sparse else _full_mqa_weights_dtype()
+
+
 @lru_cache(maxsize=32)
-def _warmup_indexer(heads: int, device: torch.device, enable_pdl: bool) -> None:
+def _warmup_indexer(
+    heads: int, device: torch.device, enable_pdl: bool, weights_dtype: torch.dtype
+) -> None:
     """Compile packed MQA kernels before capture; retain no tensors."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm up packed indexer kernels before graph capture")
@@ -113,13 +137,14 @@ def _warmup_indexer(heads: int, device: torch.device, enable_pdl: bool) -> None:
         cache_block_size=64,
         max_decode_tokens=32,
         device=device,
+        weights_dtype=weights_dtype,
         logits_dtype=torch.bfloat16,
     )
 
 
 def _api_for(heads, device):
     enabled = pdl_enabled()
-    _warmup_indexer(heads, device, enabled)
+    _warmup_indexer(heads, device, enabled, _full_mqa_weights_dtype())
     if deep_gemm.get_pdl() != enabled:
         deep_gemm.set_pdl(enabled)
     return deep_gemm
@@ -247,7 +272,7 @@ def _paged_scores(
             queries[1].contiguous().unsqueeze(1),
         ),
         kv_cache=_mxfp4_cache_view(cache, page_size),
-        weights=weights.float().contiguous(),
+        weights=weights.contiguous(),
         context_lens=context_lens,
         block_table=table,
         schedule_meta=schedule,
@@ -329,7 +354,7 @@ def _dense_scores(
     api = _api(queries)
     starts, packed_ends = dense_ranges(lengths, capacity, offsets)
     logits = api.fp8_fp4_mqa_logits(
-        q=(queries[0].view(torch.int8), queries[1]),
+        q=(queries[0].contiguous().view(torch.int8), queries[1].contiguous()),
         kv=(keys[0].view(torch.int8), keys[1]),
         weights=weights,
         cu_seq_len_k_start=starts,
@@ -348,12 +373,11 @@ def _dense_scores(
     name="deep_gemm_dsv41_index_topk",
     solution="deep_gemm",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
-    # Fuses RoPE and query quantization when index_q is an IndexQueryInput,
-    # and resolves the selection's SelectionSlots in its finishing kernel.
     traits={
         "native_indexer": frozenset({True}),
-        "supports_index_query_input": frozenset({True}),
         "supports_selection_slots": frozenset({True}),
+        "supports_index_query_input": frozenset({True}),
+        "supports_prepared_index_query": frozenset({True}),
     },
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
@@ -387,9 +411,8 @@ def index_topk(
         raise ValueError(
             "Native CSA2 selection requires replicated heads and 8-row blocks"
         )
-    query_values = index_q.values if isinstance(index_q, IndexQueryInput) else index_q
     out = _index_topk_outputs(
-        query_values,
+        index_q.values if isinstance(index_q, IndexQueryInput) else index_q,
         weights,
         index_cache,
         page_table,
@@ -403,8 +426,8 @@ def index_topk(
         process_group,
         out,
     )
-    n = query_values.shape[0]
     rows, lengths, blocks, block_lengths = out
+    n = rows.shape[0]
     capacity = page_table.shape[1] * 64
     if capacity == 0:
         rows.fill_(-1)
@@ -436,8 +459,13 @@ def index_topk(
     cache = index_cache.as_strided(
         (index_cache.shape[0], 64 * 68), (index_cache.stride(0), 1)
     )
-    weight_dtype = torch.bfloat16 if sparse else torch.float32
-    if isinstance(index_q, IndexQueryInput):
+    weight_dtype = mqa_weights_dtype(sparse=sparse)
+    if isinstance(index_q, PreparedIndexQuery):
+        queries = (index_q.data, index_q.scales)
+        # A Reindex layer can score a short window densely on a later replay.
+        # The producer already applied BF16 rounding, so widening is exact.
+        weights = weights.to(weight_dtype).contiguous()
+    elif isinstance(index_q, IndexQueryInput):
         queries, weights = triton_dsv41_index_query_rope_quant(
             index_q.values,
             weights,
@@ -1045,15 +1073,21 @@ def hopper_index_topk(
     return out
 
 
+def sparse_candidate_pages_supported(cache):
+    """Whether native sparse MQA can address the index pages directly."""
+    return (
+        cache.stride(0) % 512 == 0
+        and cache.stride(0) < 2**31
+        and cache.data_ptr() % 16 == 0
+    )
+
+
 def _use_sparse_candidate_scores(cache, candidates, candidate_topk):
-    """Native sparse reads require aligned pages and a candidate consumer."""
     return (
         candidates is not None
         and candidates.shape[1] > 0
         and candidate_topk == 0
-        and cache.stride(0) % 512 == 0
-        and cache.stride(0) < 2**31
-        and cache.data_ptr() % 16 == 0
+        and sparse_candidate_pages_supported(cache)
     )
 
 

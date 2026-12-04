@@ -60,6 +60,7 @@ def _warmup_fp8_fp4_mqa_logits(
     index_head_dim: int,
     device: torch.device,
     max_kv_len: int,
+    weights_dtype: torch.dtype,
     logits_dtype: torch.dtype,
 ) -> None:
     """Pre-compile the ragged prefill sparse-indexer kernel."""
@@ -73,7 +74,7 @@ def _warmup_fp8_fp4_mqa_logits(
             max_kv_len, head_dim_bytes, dtype=torch.uint8, device=device
         ).view(torch.int8)
         k_scales = torch.zeros(max_kv_len, dtype=torch.int32, device=device)
-        weights = torch.ones(num_tokens, num_heads, dtype=torch.float32, device=device)
+        weights = torch.ones(num_tokens, num_heads, dtype=weights_dtype, device=device)
         cu_start = torch.zeros(num_tokens, dtype=torch.int32, device=device)
         cu_end = torch.full((num_tokens,), max_kv_len, dtype=torch.int32, device=device)
 
@@ -95,6 +96,7 @@ def _warmup_fp8_fp4_paged_mqa_logits(
     cache_block_size: int,
     max_decode_tokens: int,
     device: torch.device,
+    weights_dtype: torch.dtype,
     logits_dtype: torch.dtype,
 ) -> None:
     """Pre-compile paged decode indexer and schedule-metadata kernels."""
@@ -117,7 +119,7 @@ def _warmup_fp8_fp4_paged_mqa_logits(
             (num_blocks, cache_block_size, 1, row_bytes),
             (cache_2d.stride(0), row_bytes, row_bytes, 1),
         )
-        weights = torch.ones(num_tokens, num_heads, dtype=torch.float32, device=device)
+        weights = torch.ones(num_tokens, num_heads, dtype=weights_dtype, device=device)
         context_lens = torch.full(
             (num_tokens, 1), cache_block_size, dtype=torch.int32, device=device
         )
@@ -152,6 +154,7 @@ def warmup_mqa_logits(
     cache_block_size: int,
     max_decode_tokens: int,
     device: torch.device,
+    weights_dtype: torch.dtype,
     logits_dtype: torch.dtype,
 ) -> None:
     """Compile packed MQA scoring and paged metadata kernels before capture."""
@@ -160,6 +163,7 @@ def warmup_mqa_logits(
         index_head_dim=index_head_dim,
         device=device,
         max_kv_len=4096,
+        weights_dtype=weights_dtype,
         logits_dtype=logits_dtype,
     )
     _warmup_fp8_fp4_paged_mqa_logits(
@@ -168,5 +172,6 @@ def warmup_mqa_logits(
         cache_block_size=cache_block_size,
         max_decode_tokens=max_decode_tokens,
         device=device,
+        weights_dtype=weights_dtype,
         logits_dtype=logits_dtype,
     )

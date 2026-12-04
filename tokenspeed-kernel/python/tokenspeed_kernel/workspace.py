@@ -37,6 +37,13 @@ launch's state would be read. The session keeps the arena alive as long as an
 owner object, normally the graph, which replays the addresses it captured but
 holds no reference to them. Without a session, or once the arena is used up, a
 captured launch falls back to zeroing a fresh buffer inside the graph.
+
+Eager buffers and arenas outlive the launches that ask for them, so they are
+allocated inside the scope a runtime registers with
+:func:`set_zeroed_state_region` (one that keeps their storage across a memory
+release). Vendor kernel packages that cache their own buffers across launches
+(split-K partials) take the same scope through
+:func:`add_state_region_setter`.
 """
 
 from __future__ import annotations
@@ -44,14 +51,45 @@ from __future__ import annotations
 import contextlib
 import threading
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from weakref import WeakKeyDictionary
 
 import torch
 
 _eager_buffers: dict[tuple[int, int, torch.dtype, int], torch.Tensor] = {}
+# Allocation scope of eager buffers and arenas (set_zeroed_state_region).
+_STATE_REGION: Callable[[], AbstractContextManager[object]] = contextlib.nullcontext
+# Vendor packages' setters that follow it (add_state_region_setter).
+_REGION_SETTERS: list[
+    Callable[[Callable[[], AbstractContextManager[object]]], None]
+] = []
 # Allocations and prepared plans captured graphs use, kept alive by their owners.
 _owned_resources: WeakKeyDictionary[object, dict[int, object]] = WeakKeyDictionary()
+_workspace_region_factory: (
+    Callable[[], contextlib.AbstractContextManager[None]] | None
+) = None
+
+
+def register_workspace_region(
+    region_factory: Callable[[], contextlib.AbstractContextManager[None]] | None,
+) -> None:
+    """Bind the process's persistent workspace allocation context before warmup.
+
+    Args:
+        region_factory: Runtime allocation context factory, or None for the
+            ordinary Torch allocator used by standalone kernel calls.
+    """
+    global _workspace_region_factory
+    _workspace_region_factory = region_factory
+
+
+def persistent_workspace_region() -> contextlib.AbstractContextManager[None]:
+    """Return the allocation context for a retained kernel plan or buffer."""
+    if _workspace_region_factory is None:
+        return contextlib.nullcontext()
+    return _workspace_region_factory()
+
 
 # Slices start on this many bytes.
 _ALIGN = 256
@@ -66,7 +104,8 @@ class _Arena:
     """Zeroed bytes a capture session carves state from."""
 
     def __init__(self, num_bytes: int, device: torch.device) -> None:
-        self.storage = torch.zeros((num_bytes,), dtype=torch.uint8, device=device)
+        with _STATE_REGION():
+            self.storage = torch.zeros((num_bytes,), dtype=torch.uint8, device=device)
         self.used = 0
         # Bytes every take asked for, including those that did not fit.
         self.wanted = 0
@@ -137,9 +176,50 @@ def zeroed_state(
     key = (device_index, stream_id, dtype, numel)
     buffer = _eager_buffers.get(key)
     if buffer is None:
-        buffer = torch.zeros((numel,), dtype=dtype, device=device)
+        with _STATE_REGION():
+            buffer = torch.zeros((numel,), dtype=dtype, device=device)
         _eager_buffers[key] = buffer
     return buffer
+
+
+def set_zeroed_state_region(
+    region: Callable[[], AbstractContextManager[object]],
+) -> None:
+    """Allocate later eager state buffers and capture arenas inside ``region()``.
+
+    Both persist past the launches that use them (an eager buffer for its
+    stream's later launches, an arena as long as its graph), so a runtime that
+    releases memory passes a scope that keeps their addresses and contents
+    (zeros) across a release. A process has one such region: the runtime
+    registers it once, before kernel warmup and graph capture; buffers
+    allocated earlier keep their placement.
+
+    Args:
+        region: Factory of the allocation scope entered around each new eager
+            buffer and arena. Graph capture never enters it: a session's
+            arena is allocated before its capture starts.
+    """
+    global _STATE_REGION
+    _STATE_REGION = region
+    for setter in _REGION_SETTERS:
+        setter(region)
+
+
+def add_state_region_setter(
+    setter: Callable[[Callable[[], AbstractContextManager[object]]], None],
+) -> None:
+    """Pass the state region to a vendor package's own persistent buffers.
+
+    ``setter`` receives the current region now and every region
+    :func:`set_zeroed_state_region` registers later, so a package's cached
+    buffers (such as split-K partials) are placed like this module's.
+
+    Args:
+        setter: The package's function that places its cached buffers in
+            the given region.
+    """
+    _REGION_SETTERS.append(setter)
+    setter(_STATE_REGION)
 
 
 @contextlib.contextmanager
@@ -178,4 +258,12 @@ def capture_session(owner: object) -> Iterator[None]:
         _owned_resources.setdefault(owner, {})[id(arena.storage)] = arena.storage
 
 
-__all__ = ["capture_session", "retain_for_capture", "zeroed_state"]
+__all__ = [
+    "add_state_region_setter",
+    "capture_session",
+    "persistent_workspace_region",
+    "register_workspace_region",
+    "retain_for_capture",
+    "set_zeroed_state_region",
+    "zeroed_state",
+]

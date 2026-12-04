@@ -403,15 +403,6 @@ def _scale_operand(scale, i: gl.constexpr, SPLIT: gl.constexpr):
 
 
 @gluon.jit
-def gemv_template(SPLIT: gl.constexpr, NW: gl.constexpr, RP: gl.constexpr):
-    """Zeros ``[RP, 16 * NW]`` in :func:`gemv`'s result layout, to build a
-    stage's per-row inputs in that layout before the GEMV runs."""
-    acc = gl.zeros([SPLIT, 16, 16 * NW], gl.float32, mfma_layout(SPLIT, NW))
-    out = gl.sum(acc, axis=0)
-    return gl.max(gl.reshape(out, [16 // RP, RP, 16 * NW]), axis=0)
-
-
-@gluon.jit
 def _a_tile(
     smem,
     kit: gl.constexpr,
@@ -613,25 +604,6 @@ def pack_bytes(data):
     b = gl.reshape(data.to(gl.uint8, bitcast=True).to(gl.int32), [G, B // 4, 4])
     shift = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(1, b.type.layout))) * 8
     return gl.sum(b << shift[None, None, :], axis=2)
-
-
-@gluon.jit
-def put_mxfp4(mb, words: gl.constexpr, exponents: gl.constexpr, block0, values):
-    """Publish FP32 ``values [G, 32]`` as MXFP4 blocks ``block0 .. block0 + G - 1``.
-
-    ``words`` receives 4 words per block and ``exponents`` one per block.
-    """
-    G: gl.constexpr = values.shape[0]
-    v = gl.convert_layout(values, block_layout(gl.num_warps()))
-    data, exponent = quantize_mxfp4(v)
-    packed = pack_bytes(data)
-    W: gl.constexpr = packed.shape[1]
-    g = gl.arange(0, G, gl.SliceLayout(1, packed.type.layout))
-    q = gl.arange(0, W, gl.SliceLayout(0, packed.type.layout))
-    mb.put(words, (block0 + g)[:, None] * W + q[None, :], packed)
-    mb.put(
-        exponents, block0 + gl.arange(0, G, exponent.type.layout), exponent.to(gl.int32)
-    )
 
 
 @gluon.jit

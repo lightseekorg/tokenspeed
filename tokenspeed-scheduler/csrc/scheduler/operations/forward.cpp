@@ -70,37 +70,6 @@ constexpr std::int32_t kRetractionSafeSteps = 4096;
 // scan is bounded.
 constexpr std::int32_t kMaxRestoreAttemptsPerRound = 4;
 
-// Waiting prompts a P-role round probes for whole prompts to run beside a
-// chunk that cannot finish -- those it gives way to
-// (SchedulerConfig::prefill_chunk_yield_tokens) and those filling the budget
-// it leaves: each probe walks the prompt's prefix pages, so the scan is
-// bounded.
-constexpr std::int32_t kMaxYieldProbesPerRound = 8;
-
-constexpr std::int32_t kMaxPrefillBypasses = 8;
-
-// An incomplete prefill keeps the head of line: admission reserved only this
-// chunk, and a later candidate could strand it by consuming the capacity it
-// needs to finish.
-bool holdsHeadOfLine(const Request& request) {
-    return request.Is<fsm::Prefilling>();
-}
-
-void recordPrefillBypass(std::span<Request* const> candidates, const Request* admitted) {
-    // Count only for the oldest waiting prompt. Aging every older prompt
-    // together would disable short-work preference after eight admissions.
-    for (Request* older : candidates) {
-        if (older == admitted) {
-            break;
-        }
-        if (auto* waiting = older->GetIf<fsm::Submitted>()) {
-            waiting->admission.prefill_bypasses =
-                std::min(kMaxPrefillBypasses, waiting->admission.prefill_bypasses + 1);
-            break;
-        }
-    }
-}
-
 template <typename Operation>
 void fillBlockTables(Operation& operation, Request& request, const CacheCoordinator& coordinator,
                      std::span<const std::string> group_ids) {
@@ -148,11 +117,10 @@ void holdCopyInBlocks(std::vector<std::vector<CacheBlockRef>>& held, std::vector
 }
 
 bool canConsumeReservedTokensInPlace(const CacheCoordinator& coordinator, std::span<const BlockTable> tables,
-                                     std::int32_t num_tokens, std::int32_t num_computed_tokens) {
+                                     std::int32_t num_tokens) {
     for (std::int32_t i = 0; i < coordinator.NumGroups(); ++i) {
         const BlockTable& table = tables[static_cast<std::size_t>(i)];
-        if (coordinator.GroupBlocksNeededFor(i, table, num_tokens) != 0 ||
-            coordinator.GroupHasReclaimableBlocksAt(i, table, num_computed_tokens)) {
+        if (coordinator.GroupBlocksNeededFor(i, table, num_tokens) != 0) {
             return false;
         }
     }
@@ -260,9 +228,18 @@ RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgres
 
 namespace {
 
+// Stamp the row's execution slot and mark the first forward under this
+// ForwardResources fresh (rows without a slot leave execution_slot_forwarded unset).
+void assignExecutionSlot(ForwardOperationBase& operation, Request& request, Role role) {
+    operation.execution_slot = request.ExecutionSlot(role);
+    if (operation.execution_slot != -1) {
+        operation.execution_slot_fresh = !std::exchange(request.ForwardResourcesRef().execution_slot_forwarded, true);
+    }
+}
+
 template <typename Event>
     requires(std::same_as<Event, fsm::SchedulePrefillFirstChunkEvent> || std::same_as<Event, fsm::SchedulePrefillEvent>)
-PrefillOperation applyPrefillEvent(Request& request, Event& event, const CacheCoordinator& coordinator,
+PrefillOperation applyPrefillEvent(Request& request, Event& event, Role role, const CacheCoordinator& coordinator,
                                    std::span<const std::string> group_ids) {
     request.Apply(event);
     const PrefillInfo info = request.CurrentPrefillInfo();
@@ -270,6 +247,7 @@ PrefillOperation applyPrefillEvent(Request& request, Event& event, const CacheCo
     PrefillOperation operation;
     operation.request_id = request.Id();
     operation.request_pool_index = request.RequestPoolIndex();
+    assignExecutionSlot(operation, request, role);
     operation.input_length = info.extend_len;
     operation.prefill_length = request.PrefillSize();
     operation.input_ids = info.input_ids;
@@ -293,8 +271,9 @@ PrefillOperation applyPrefillEvent(Request& request, Event& event, const CacheCo
     return operation;
 }
 
-DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent event, std::int32_t decode_input_tokens,
-                                 const CacheCoordinator& coordinator, std::span<const std::string> group_ids) {
+DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent event, Role role,
+                                 std::int32_t decode_input_tokens, const CacheCoordinator& coordinator,
+                                 std::span<const std::string> group_ids) {
     request.Apply(std::move(event));
 
     DecodeOperation operation{{
@@ -303,6 +282,7 @@ DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent even
         .input_length = decode_input_tokens,
         .prefill_length = request.PrefillSize(),
     }};
+    assignExecutionSlot(operation, request, role);
     fillBlockTables(operation, request, coordinator, group_ids);
     return operation;
 }
@@ -627,7 +607,10 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                       .checkpoint = false});
         materialization.ApplyOutputDemand(demands);
         ReservePrefillDemands(demands, config_.cache_groups, reserve);
-        if (source != fsm::PrefillSource::kLocal) {
+        if (source == fsm::PrefillSource::kLocal) {
+            ShapeReplayablePrefillDemands(demands, config_.cache_groups,
+                                          CheckedInt32(std::int64_t{hit_tokens} + tokens));
+        } else {
             // A full-history group's blocks up to the landing's end land
             // whole and are not zeroed (GroupDemand::landed_tokens). Cached
             // windows already own the hit's blocks, including a fresh partial
@@ -884,6 +867,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
                                   .completes_prefill = tokens == unscheduled,
                                   .prompt_headroom_tokens = 0,
                               });
+        ShapeReplayablePrefillDemands(demands, config_.cache_groups, CheckedInt32(std::int64_t{first_pos} + tokens));
         return demands;
     };
     // The prompt end's copy-in blocks of the slots this chunk allocates.
@@ -1001,9 +985,11 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
     const bool completed_checkpoint =
         cache_progress.state_checkpoint_tokens > 0 && num_computed_tokens >= cache_progress.state_checkpoint_tokens;
     // Between publication points, consuming an existing reserve cannot fail
-    // and does not change the hash chain, so it needs no admission.
+    // and does not change the hash chain, so it needs no admission. Reclaim any
+    // newly expired sliding-window blocks in place before advancing the frontier.
     if (!completed_page && !completed_checkpoint && state_step.kind != StateStep::Kind::kRotate &&
-        canConsumeReservedTokensInPlace(coordinator_, tables, reserve_tokens, num_computed_tokens)) {
+        canConsumeReservedTokensInPlace(coordinator_, tables, reserve_tokens)) {
+        coordinator_.ReclaimExpired(tables, num_computed_tokens);
         coordinator_.ConsumeReservedTokens(tables, reserve_tokens);
         if (state_step.kind == StateStep::Kind::kRelease) {
             coordinator_.ReleaseStateInputs(tables);
@@ -1078,7 +1064,7 @@ PrefillOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::S
     // The event consumes the Submitted state and with it any L3 Ready hold:
     // the admission's load pairs, and then the ordinary H2D ticket, own the
     // Host sources.
-    PrefillOperation operation = applyPrefillEvent(*request, event, coordinator_, cache_group_ids_);
+    PrefillOperation operation = applyPrefillEvent(*request, event, config_.role, coordinator_, cache_group_ids_);
     std::vector<BlockTransfer> load_pairs = event.TakeLoadPairs();
     if (!load_pairs.empty()) {
         load_back_operations.push_back(startPrefixLoad(*request, std::move(load_pairs)));
@@ -1087,7 +1073,7 @@ PrefillOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::S
 }
 
 PrefillOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::SchedulePrefillEvent event) {
-    return applyPrefillEvent(*request, event, coordinator_, cache_group_ids_);
+    return applyPrefillEvent(*request, event, config_.role, coordinator_, cache_group_ids_);
 }
 
 DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::ScheduleDecodeEvent event) {
@@ -1107,8 +1093,8 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
     std::vector<std::int32_t> spec_candidate_ids =
         config_.role == Role::kP && needs_bootstrap_token ? request->TakeSpecCandidates() : std::vector<std::int32_t>{};
     // The event builds a fresh Decoding, so the restore marker is consumed here.
-    DecodeOperation operation =
-        applyDecodeEvent(*request, std::move(event), config_.decode_input_tokens, coordinator_, cache_group_ids_);
+    DecodeOperation operation = applyDecodeEvent(*request, std::move(event), config_.role, config_.decode_input_tokens,
+                                                 coordinator_, cache_group_ids_);
     if (needs_explicit_token) {
         operation.decode_input_id = explicit_token;
         operation.spec_candidate_ids = std::move(spec_candidate_ids);
@@ -1291,6 +1277,11 @@ Scheduler::StateCommitPages Scheduler::liveDeferredStatePages(const Request& req
     if (request.NumComputedTokens() <= request.PrefillSize()) {
         return pages;  // no decode step has run, so no record has
     }
+    // Skip folding if no forward ran on this execution slot yet (e.g. restored
+    // and retracted before resuming; its live block is already folded).
+    if (!request.ExecutionSlotForwarded()) {
+        return pages;
+    }
     const std::vector<BlockTable>& tables = request.BlockTablesRef();
     for (std::uint32_t group = 0; group < tables.size(); ++group) {
         const std::span<const std::int32_t> page_ids = tables[group].PageIds();
@@ -1306,7 +1297,10 @@ void Scheduler::planStateFolds(const Request& victim, const StateCommitPages& li
     const std::vector<BlockTable>& tables = victim.BlockTablesRef();
     for (const auto& [group, page] : live_state) {
         if (tables[group].PageIds()[kLiveStateSlot] == page) {
-            plan.state_folds[cache_group_ids_[group]].emplace_back(victim.RequestPoolIndex(), page);
+            plan.state_folds[cache_group_ids_[group]].push_back(StateFold{
+                .page = page,
+                .execution_slot = victim.ExecutionSlot(config_.role),
+            });
         }
     }
 }
@@ -1722,8 +1716,8 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
                     build.scheduled.insert(blocker);
                     build.remote_prefill.emplace_back(std::move(*admitted));
                 } else {
-                    if (config_.enable_short_prefill_first && first_admission) {
-                        recordPrefillBypass(candidates, blocker);
+                    if (first_admission) {
+                        prefill_policy_->FirstAdmissionSucceeded(candidates, *blocker);
                     }
                     pushOperation(build, *blocker, std::move(*admitted));
                     blocker->TrackScheduledForward();
@@ -1928,37 +1922,6 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     return true;
 }
 
-namespace {
-
-struct PendingPrefill {
-    Request* request;
-    std::int32_t remaining_tokens;
-};
-
-// The next prompt by rank, with the work it was ranked by; a null request once
-// none is left.
-PendingPrefill popShortPrefill(std::vector<PendingPrefill>& pending) {
-    if (pending.empty()) {
-        return PendingPrefill{nullptr, 0};
-    }
-    // Reevaluate age after every admission, including inside one batch.
-    // min_element preserves submission order for equal work or protected requests.
-    const auto selected =
-        std::min_element(pending.begin(), pending.end(), [](const PendingPrefill& a, const PendingPrefill& b) {
-            const bool aged_a = a.request->GetIf<fsm::Submitted>()->admission.prefill_bypasses >= kMaxPrefillBypasses;
-            const bool aged_b = b.request->GetIf<fsm::Submitted>()->admission.prefill_bypasses >= kMaxPrefillBypasses;
-            if (aged_a != aged_b) {
-                return aged_a;
-            }
-            return !aged_a && a.remaining_tokens < b.remaining_tokens;
-        });
-    const PendingPrefill popped = *selected;
-    pending.erase(selected);
-    return popped;
-}
-
-}  // namespace
-
 std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Request* resident_holder,
                                                          bool has_state_group) {
     const AdmissionMatch match = matchPrefixAtAdmission(&request);
@@ -1996,334 +1959,18 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
     return request.PrefillSize() - hit_tokens + coordinator_.ReplayTokens(hit_tokens);
 }
 
-std::vector<Scheduler::WholePrompt> Scheduler::wholePromptsAfter(std::span<Request* const> candidates, std::size_t from,
-                                                                 const PlanBuild& build, Request* resident_holder) {
-    bool has_state_group = false;
-    for (std::int32_t i = 0; i < coordinator_.NumGroups(); ++i) {
-        has_state_group = has_state_group || coordinator_.GroupIsState(static_cast<std::size_t>(i));
-    }
-    std::vector<WholePrompt> whole_prompts;
-    std::int32_t probes = 0;
-    for (std::size_t index = from; index < candidates.size() && probes < kMaxYieldProbesPerRound; ++index) {
-        Request* request = candidates[index];
-        if (!request->Is<fsm::Submitted>() || build.Scheduled(*request)) {
-            continue;
-        }
-        ++probes;
-        const std::optional<std::int32_t> tokens = wholePromptTokens(*request, resident_holder, has_state_group);
-        if (tokens && *tokens <= std::max(config_.prefill_chunk_yield_tokens, build.token_budget)) {
-            whole_prompts.push_back(WholePrompt{
-                .index = index,
-                .request = request,
-                .tokens = *tokens,
-                // What pushOperation charges a chunk ending at the prompt end.
-                .pages = CeilDiv(request->PrefillSize(), config_.prefix_granularity),
-            });
-        }
-    }
-    return whole_prompts;
-}
-
-std::vector<Scheduler::WholePrompt> Scheduler::carriedPrompts(std::span<const WholePrompt> whole_prompts,
-                                                              std::size_t from, const PlanBuild& build,
-                                                              bool holder_is_new, std::int32_t holder_max_pages) const {
-    std::vector<WholePrompt> carried;
-    const std::int64_t slots =
-        static_cast<std::int64_t>(req_pool_allocator_.AvailableSlots()) - (holder_is_new ? 1 : 0);
-    const std::int64_t page_budget = static_cast<std::int64_t>(build.kv_page_budget) - holder_max_pages;
-    std::int64_t tokens = 0;
-    std::int64_t pages = 0;
-    for (const WholePrompt& prompt : whole_prompts) {
-        // A prompt larger than the knob is never given way to; only the
-        // budget a chunk leaves on its own may take it (carryWholePrompts).
-        if (prompt.index < from || prompt.tokens > config_.prefill_chunk_yield_tokens ||
-            !prompt.request->Is<fsm::Submitted>() || build.Scheduled(*prompt.request)) {
-            continue;
-        }
-        const std::size_t count = carried.size() + 1;
-        if (tokens + prompt.tokens > config_.prefill_chunk_yield_tokens ||
-            build.operations.size() + 1 + count > static_cast<std::size_t>(config_.max_batch_size) ||
-            static_cast<std::int64_t>(count) > slots ||
-            (config_.max_kv_page_num > 0 && pages + prompt.pages > page_budget)) {
-            break;
-        }
-        tokens += prompt.tokens;
-        pages += prompt.pages;
-        carried.push_back(prompt);
-    }
-    return carried;
-}
-
-std::int32_t Scheduler::carryWholePrompts(AdmissionFeedback& feedback, PlanBuild& build,
-                                          std::span<Request* const> candidates, std::span<const WholePrompt> carried,
-                                          std::int32_t decode_reserve) {
-    ProfileSpan profile_span{"Scheduler::carryWholePrompts"};
-    _assert(!build.operations.empty(), "the holder's row is pushed before the prompts it carries");
-    const auto holder_row = static_cast<std::ptrdiff_t>(build.operations.size()) - 1;
-    std::int32_t admitted_prompts = 0;
-    for (const WholePrompt& prompt : carried) {
-        if (build.Full(config_.max_batch_size) || lone_requests_.ActedInPlan()) {
-            break;
-        }
-        Request* request = prompt.request;
-        // The holder left at least what the probes found the carried prompts
-        // take; one whose prefix the holder's admission evicted may take
-        // more now, and then waits.
-        if (!request->Is<fsm::Submitted>() || build.Scheduled(*request) || prompt.tokens > build.token_budget) {
-            continue;
-        }
-        feedback.admission_failed = false;
-        if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, build.token_budget, decode_reserve,
-                                                     build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
-                                                     /*must_complete=*/true)) {
-            if (config_.enable_short_prefill_first) {
-                recordPrefillBypass(candidates, request);
-            }
-            pushOperation(build, *request, std::move(*admitted));
-            request->TrackScheduledForward();
-            ++admitted_prompts;
-            _assert(!holdsHeadOfLine(*request), "a carried prompt completes in its round");
-        } else if (feedback.admission_failed) {
-            feedback.NoteCapacityBlocked(request);
-            break;
-        }
-    }
-    // Admitted first, the holder still runs last: its row moves behind the
-    // carried prompts', so the batch's completing prefills form a prefix and
-    // its one incomplete prefill follows them, as the runtime requires
-    // (docs/design/unified_path.md, "Prefill requests without generated
-    // outputs"). Nothing carried, nothing moves.
-    const auto holder = build.operations.begin() + holder_row;
-    std::rotate(holder, holder + 1, build.operations.end());
-    return admitted_prompts;
-}
-
 bool Scheduler::prefillAllowed(const Request& request, const PlanBuild& build) const {
     return config_.role != Role::kFused ||
            (build.options.allow_prefill &&
             (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark || belowPrefillWatermark()));
 }
 
-// Local prefill phases shared by the P and fused grammars: resident chunks
-// (they hold pages), then new prompts. One loop per tier so the order is
-// visible.
-//
-// Head-of-line: an incomplete prefill that scheduled stops further prefill
-// work (nothing may consume the capacity it still needs), and a resident
-// chunk that FAILED admission stops it too -- admitting behind it would
-// strand it. A readmission whose restore failed for capacity waits without
-// becoming the capacity blocker (retracting a victim for it is pure thrash
-// -- the two simply do not fit together), but it does seal new-prompt
-// admission (new_prompts_sealed): a newcomer taking the pages it is waiting
-// for would starve it. A lone-request compaction ends the plan's prefill
-// phases: a block it moved that nothing holds -- the probe's tail block once
-// the retry copied it, a hit page of a retry that failed -- gets its bytes
-// from the plan's copies, which the runtime runs after the plan's stores
-// (an eviction's write-back), so no later admission may evict it
-// (docs/design/scheduler.md §1.4). A capacity retraction's grant may still
-// admit one request in that plan, behind a victim maybeRetractForCapacity
-// offers only when the plan fills none of its blocks: a resident's
-// compaction then moved only what stays held (a copy-in block) or nothing.
-//
-// With prefill_chunk_yield_tokens (P role), a chunk that cannot finish its
-// prompt -- a resident's or a new prompt's first -- first gives up the tokens
-// of the waiting prompts it can carry whole (carriedPrompts, from the round's
-// once-probed wholePromptsAfter list; for a new prompt only those behind it),
-// and after it keeps the head of line those prompts are admitted complete in
-// the same forward (carryWholePrompts), their rows ahead of its own. On the P
-// role, with or without that option, any chunk that keeps the head of line
-// then fills the budget it leaves the same way: from the same list in
-// submission order or, with enable_short_prefill_first, from the new prompts
-// still ranked, in rank order (popShortPrefill; for a resident's chunk ranked
-// after its admission), so a protected prompt goes first. The carry keeps
-// submission order either way. The chunk is still admitted first, and a
-// resident's chunk that fails admission still stops everything behind it. A
-// chunk whose admission compacted carries and fills none: they would be later
-// admissions in the compaction's plan. The fused role does neither.
 void Scheduler::scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build,
                                          std::span<Request* const> candidates, bool new_prompts_sealed,
                                          std::int32_t decode_reserve) {
     ProfileSpan profile_span{"Scheduler::scheduleLocalPrefillWork"};
-    std::optional<std::vector<WholePrompt>> whole_prompts;
-    for (const bool resident : {true, false}) {
-        if (build.Full(config_.max_batch_size) || build.token_budget <= 0 ||
-            (!resident && (new_prompts_sealed || req_pool_allocator_.AvailableSlots() == 0))) {
-            return;
-        }
-        const bool short_work_first = !resident && config_.enable_short_prefill_first;
-        std::vector<PendingPrefill> pending;
-        // Ranks the new prompts no phase scheduled yet; also for a resident
-        // chunk's fill, after its admission.
-        const auto rank_new_prompts = [&] {
-            pending.reserve(candidates.size());
-            for (Request* request : candidates) {
-                if (!request->Is<fsm::Submitted>() || build.Scheduled(*request)) {
-                    continue;
-                }
-                // Rank only: admission probes again after earlier admissions may evict pages.
-                const auto match = matchPrefixAtAdmission(request);
-                const auto hit_tokens =
-                    std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
-                const auto remaining = match.waits_for_eviction_store ? std::numeric_limits<std::int32_t>::max()
-                                                                      : request->PrefillSize() - hit_tokens +
-                                                                            coordinator_.ReplayTokens(hit_tokens);
-                pending.push_back(PendingPrefill{request, remaining});
-            }
-        };
-        if (short_work_first) {
-            rank_new_prompts();
-        }
-        auto fifo = candidates;
-        const auto next_request = [&]() -> Request* {
-            if (short_work_first) {
-                return popShortPrefill(pending).request;
-            }
-            if (fifo.empty()) {
-                return nullptr;
-            }
-            Request* request = fifo.front();
-            fifo = fifo.subspan(1);
-            return request;
-        };
-        while (true) {
-            if (build.Full(config_.max_batch_size) || build.token_budget <= 0 ||
-                (!resident && req_pool_allocator_.AvailableSlots() == 0) || lone_requests_.ActedInPlan()) {
-                return;
-            }
-            Request* request = next_request();
-            if (request == nullptr) {
-                break;
-            }
-            if ((resident ? !request->Is<fsm::Prefilling>() : !request->Is<fsm::Submitted>()) ||
-                build.Scheduled(*request)) {
-                continue;
-            }
-            // A prompt whose peer landing waits for room is admitted only as one.
-            if (!resident && request->GetIf<fsm::Submitted>()->admission.peer_hit) {
-                if (!adaptive_device_peer_) continue;
-                // Respect the normal priority order before committing pages.
-                schedulePeerLandings(feedback, build, std::span(&request, 1), new_prompts_sealed);
-                if (build.Scheduled(*request)) continue;
-            }
-            if (!prefillAllowed(*request, build)) {
-                // Recheck after every admission: a resident's final chunk or
-                // an earlier newcomer may have crossed the watermark.
-                return;
-            }
-            // The carry takes the prompts submitted after this one, in
-            // submission order, even when it was ranked; so does the fill
-            // when the prompts are not ranked.
-            std::size_t from = 0;
-            if (config_.role == Role::kP && !resident) {
-                from = static_cast<std::size_t>(std::ranges::find(candidates, request) - candidates.begin()) + 1;
-            }
-            // Whether this chunk may hold the head of line: a resident's rest
-            // past the budget, or a new prompt that could not finish it even
-            // with no hit replayed.
-            std::vector<WholePrompt> carried;
-            std::int32_t yield_tokens = 0;
-            if (config_.prefill_chunk_yield_tokens > 0 &&
-                request->PrefillRoundsGivenWay() < config_.prefill_chunk_yield_max_rounds &&
-                (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > build.token_budget) {
-                if (!whole_prompts) {
-                    whole_prompts = wholePromptsAfter(candidates, from, build, resident ? request : nullptr);
-                }
-                // A resident's chunk ends within the budget; a new prompt's
-                // hit is unknown before its admission, so its prompt end.
-                const std::int64_t holder_end =
-                    resident ? static_cast<std::int64_t>(request->PrefillSize() - request->UnscheduledPrefillSize()) +
-                                   build.token_budget
-                             : request->PrefillSize();
-                const auto holder_max_pages = static_cast<std::int32_t>((holder_end + config_.prefix_granularity - 1) /
-                                                                        config_.prefix_granularity);
-                carried = carriedPrompts(*whole_prompts, from, build, /*holder_is_new=*/!resident, holder_max_pages);
-                for (const WholePrompt& prompt : carried) {
-                    yield_tokens += prompt.tokens;
-                }
-            }
-            feedback.admission_failed = false;
-            feedback.chunk_gave_way = false;
-            if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, build.token_budget,
-                                                         decode_reserve, build.load_backs, build.kv_page_budget,
-                                                         yield_tokens, /*must_complete=*/false)) {
-                if (short_work_first) {
-                    recordPrefillBypass(candidates, request);
-                }
-                spdlog::debug("[Scheduler] prefill {} scheduled ({} tokens)", request->Id(), admitted->input_length);
-                pushOperation(build, *request, std::move(*admitted));
-                request->TrackScheduledForward();
-                if (holdsHeadOfLine(*request)) {
-                    // A round counts toward prefill_chunk_yield_max_rounds
-                    // only when the chunk really gave way: it was cut shorter
-                    // for the carry, or a carried prompt ran beside it.
-                    const bool chunk_cut = feedback.chunk_gave_way;
-                    if (carryWholePrompts(feedback, build, candidates, carried, decode_reserve) > 0 || chunk_cut) {
-                        request->NotePrefillGaveWay();
-                    }
-                    // On the P role, whatever prefill_chunk_yield_tokens, the
-                    // budget the chunk still leaves -- a junction, say, ended
-                    // it short -- goes to other whole prompts, admitted the
-                    // same way, unless a carried one already failed for
-                    // capacity or the chunk's admission compacted.
-                    if (config_.role == Role::kP && !build.Full(config_.max_batch_size) && !feedback.admission_failed &&
-                        !lone_requests_.ActedInPlan()) {
-                        if (config_.enable_short_prefill_first) {
-                            // With the new prompts ranked, in rank order,
-                            // submitted before this prompt or not: a
-                            // protected one first, priority reevaluated after
-                            // each admission. A resident's chunk ranks them
-                            // after its admission, which published what its
-                            // last chunk completed.
-                            if (resident) {
-                                rank_new_prompts();
-                            }
-                            while (!build.Full(config_.max_batch_size) && build.token_budget > 0 &&
-                                   req_pool_allocator_.AvailableSlots() > 0 && !feedback.admission_failed) {
-                                // Drop those the carry admitted (the pop reads
-                                // a waiting prompt's bypasses) and those whose
-                                // ranked work exceeds the budget left: it only
-                                // shrinks, so popping them would only skip
-                                // them, at O(n) a pop.
-                                std::erase_if(pending, [&build](const PendingPrefill& prompt) {
-                                    return build.Scheduled(*prompt.request) ||
-                                           prompt.remaining_tokens > build.token_budget;
-                                });
-                                const PendingPrefill next = popShortPrefill(pending);
-                                if (next.request == nullptr) {
-                                    break;
-                                }
-                                // Admitted on the work it was ranked by; its
-                                // admission probes again.
-                                const WholePrompt prompt{.request = next.request, .tokens = next.remaining_tokens};
-                                carryWholePrompts(feedback, build, candidates, std::span<const WholePrompt>(&prompt, 1),
-                                                  decode_reserve);
-                            }
-                        } else {
-                            // Otherwise those behind it in the round's list.
-                            if (!whole_prompts) {
-                                // Probed after the admission, which published
-                                // what a resident's last chunk completed: none
-                                // is stale.
-                                whole_prompts = wholePromptsAfter(candidates, from, build, /*resident_holder=*/nullptr);
-                            }
-                            const auto behind = std::ranges::find_if(
-                                *whole_prompts, [from](const WholePrompt& prompt) { return prompt.index >= from; });
-                            carryWholePrompts(feedback, build, candidates,
-                                              std::span<const WholePrompt>(behind, whole_prompts->end()),
-                                              decode_reserve);
-                        }
-                    }
-                    return;
-                }
-            } else if (feedback.admission_failed) {
-                spdlog::debug("[Scheduler] prefill {} blocked on capacity", request->Id());
-                feedback.NoteCapacityBlocked(request);
-                if (resident) {
-                    return;
-                }
-            }
-        }
-    }
+    PrefillContext context{*this, feedback, build, candidates, new_prompts_sealed, decode_reserve};
+    prefill_policy_->Schedule(context);
 }
 
 // The decode batch shared by the D and fused grammars: every PrefillDone
@@ -2384,7 +2031,11 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
         if (request->Is<fsm::PrefillDone>()) {
             if (auto event = scheduleDecode(build.plan, feedback, request)) {
                 build.scheduled.insert(request);
-                build.remote_decode.emplace_back(applyEventAndBuildOperation(request, std::move(*event)));
+                DecodeOperation operation = applyEventAndBuildOperation(request, std::move(*event));
+                // The peer decodes it on an execution slot of its own.
+                operation.execution_slot = -1;
+                operation.execution_slot_fresh = false;
+                build.remote_decode.emplace_back(std::move(operation));
             }
         }
     }
@@ -2392,8 +2043,9 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
     schedulePrefillWork(feedback, build, candidates, /*new_prompts_sealed=*/false);
 }
 
-// D role: decode worker. One restore rides beside the decode batch, then at
-// most ONE remote admission rides plan.remote_prefill beside it too.
+// D role: decode worker. One restore rides beside the decode batch, then up to
+// SchedulerConfig::max_remote_admissions_per_round (default 1) remote
+// admissions ride plan.remote_prefill beside it too.
 // Retraction picks decode victims and retries the blocked admission in the
 // same round. Nothing on this role is ever Prefilling: a prompt is the peer's
 // work, and a retracted request comes back by restore, never by a local
@@ -2416,18 +2068,19 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
     // prefills use only the remaining execution capacity.
     scheduleDecodeBatch(feedback, build, candidates);
 
-    // Phase 3: at most one remote admission -- the whole prompt reserves at
-    // once, so admitting a queue's worth in one round would drain the pool
-    // before any of their KV arrives. It rides plan.remote_prefill beside
-    // the decode batch: no token budget, no batch slot. No
-    // TrackScheduledForward: the peer runs this prefill, so no forward of
-    // this engine's is out against the pages; the RemotePrefilling state it
-    // enters is what holds them (pdTransferInFlight). As in
-    // scheduleLocalPrefillWork, nothing is admitted after a lone-request
-    // compaction in the plan.
+    // Phase 3: bounded remote admissions (SchedulerConfig::max_remote_admissions_per_round)
+    // -- the whole prompt reserves at once, so capping per-round admissions prevents a
+    // queue burst from draining the pool before any of their KV arrives. It rides
+    // plan.remote_prefill beside the decode batch: no token budget, no batch slot.
+    // No TrackScheduledForward: the peer runs this prefill, so no forward of this
+    // engine's is out against the pages; the RemotePrefilling state it enters is what
+    // holds them (pdTransferInFlight). As in scheduleLocalPrefillWork, nothing is
+    // admitted after a lone-request compaction in the plan.
     if (!new_prompts_sealed) {
+        std::int32_t admitted_remote = 0;
         for (Request* request : candidates) {
-            if (lone_requests_.ActedInPlan()) {
+            if (lone_requests_.ActedInPlan() || admitted_remote >= config_.max_remote_admissions_per_round ||
+                req_pool_allocator_.AvailableSlots() == 0) {
                 break;
             }
             if (!request->Is<fsm::Submitted>()) {
@@ -2440,9 +2093,8 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                                                          /*must_complete=*/false)) {
                 build.scheduled.insert(request);
                 build.remote_prefill.emplace_back(std::move(*admitted));
-                break;
-            }
-            if (feedback.admission_failed) {
+                ++admitted_remote;
+            } else if (feedback.admission_failed) {
                 spdlog::debug("[Scheduler] decode preallocation blocked: rid={} prompt_tokens={}", request->Id(),
                               request->PrefillSize());
                 feedback.NoteCapacityBlocked(request);

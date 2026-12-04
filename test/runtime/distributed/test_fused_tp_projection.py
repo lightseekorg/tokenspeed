@@ -187,18 +187,7 @@ def _check_column_projection(
     workspace = candidate[0].projection_workspace
     assert workspace is candidate[1].projection_workspace
     state = workspace.fused_column
-    if world_size == 8:
-        # TP8 is available only through an explicitly prepared native state.
-        state = create_fused_tp_column_projection_state(
-            dist.group.WORLD,
-            device,
-            4097,
-            input_size,
-            candidate[0].output_size,
-            weight_dtype=torch.float8_e4m3fn,
-        )
-    else:
-        assert state is not None
+    assert state is not None
 
     def counts_for_group(pattern):
         return (tuple(pattern) * ((world_size + len(pattern) - 1) // len(pattern)))[
@@ -849,6 +838,7 @@ def _check_row_projection(
         ("generic_column", 4),
         ("row", 2),
         ("row", 4),
+        ("row", 8),
         ("generic_row", 4),
     ),
 )

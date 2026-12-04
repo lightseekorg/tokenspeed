@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("width", [7, 8])
+@pytest.mark.parametrize("width", [1, 7, 8])
 def test_deep_gemm_block_verify_matches_expanded_queries(width):
     torch.manual_seed(91)
     page_size, pages, heads, topk = 64, 64, 32, 2048
@@ -76,6 +76,7 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
             ),
             solution="deep_gemm",
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     def check(actual, expected):

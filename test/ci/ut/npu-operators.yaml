@@ -7,7 +7,7 @@ triggers:
   - manual
 runner:
   labels:
-    - tokenspeed-npu-arm64
+    - tokenspeed-npu-arm64-1npu
 ut:
   commands:
     - bash test/ci_system/npu/run_step.sh accuracy "$NPU_CI_WORK"

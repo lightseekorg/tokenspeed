@@ -25,11 +25,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from utils import assert_no_cute_compile
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -111,15 +115,37 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
         torch.testing.assert_close(args[name], original, atol=0, rtol=0)
 
 
-def _group32_reference(y):
-    """UE8M0 exponents and E4M3 codes the group-32 quantizers write for y."""
-    groups = y.float().unflatten(-1, (-1, 32))
-    raw = groups.abs().amax(-1).clamp_min(1e-4) * (1.0 / 448.0)
-    bits = raw.view(torch.int32)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    inverse = (exponent << 23).view(torch.float32)
-    codes = (groups / inverse[..., None]).flatten(-2).to(torch.float8_e4m3fn)
-    return exponent, codes
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
+    previous = pdl_enabled()
+    request.addfinalizer(lambda: pdl_enabled(previous))
+    pdl_enabled(enable_pdl)
+    args = _inputs(16, 5120, 20)
+    packed = prepare_mhc_decode_weight(args.pop("weight"), 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    with assert_no_cute_compile():
+        args["pre"] = args["pre"].t().contiguous().t()
+        assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+        for rows in (0, 1, 15, 126, 224, 230, 336, 337):
+            args = _inputs(rows, 5120, 20)
+            weight = args.pop("weight")
+            if rows in (0, 337):
+                assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+                continue
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs = try_mhc_decode_boundary(**args, packed_weight=packed)
+            assert outputs is not None
+            for _ in range(2):
+                args["residual"].normal_()
+                weight.neg_()
+                assert prepare_mhc_decode_weight(weight, 20, out=packed) is packed
+                graph.replay()
+                expected = _reference(dict(args, weight=weight))
+                for got, ref in zip(outputs, expected, strict=True):
+                    torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +165,7 @@ def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
     assert packed.stride() == (1, (tokens + 3) // 4 * 4)
     shifts = torch.arange(4, device=packed.device) * 8
     exponent = ((packed[..., None] >> shifts) & 255).flatten(-2).to(torch.int32)
-    expected_exponent, expected_codes = _group32_reference(y)
+    expected_codes, expected_exponent = quantize_fp8_ue8m0_groups(y, 32, min_amax=1e-4)
     torch.testing.assert_close(exponent, expected_exponent, atol=0, rtol=0)
     torch.testing.assert_close(
         codes.view(torch.uint8), expected_codes.view(torch.uint8), atol=0, rtol=0
@@ -149,9 +175,7 @@ def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
 @pytest.mark.parametrize("tokens", [33, 512, 8192])
 def test_shifted_mhc_refresh_on_two_streams(tokens):
     args = _inputs(tokens, 5120, 20)
-    # A fresh stream needs its own native barrier initialization. CUDA graph
-    # replay is unsupported: split barriers can read the previous replay's
-    # partials.
+    # A fresh stream needs its own native barrier initialization.
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     for stream in streams:
         stream.wait_stream(torch.cuda.current_stream())
@@ -164,6 +188,35 @@ def test_shifted_mhc_refresh_on_two_streams(tokens):
                 for got, ref in zip(actual, _reference(args), strict=True):
                     torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
         stream.synchronize()
+
+
+@pytest.mark.parametrize("quantize_fp8", [False, True], ids=["bf16", "fp8"])
+def test_shifted_mhc_consecutive_graph_replays(quantize_fp8):
+    args = _inputs(33, 5120, 20)
+    join = (
+        try_mhc_shifted_post_pre_norm_quantize_fp8
+        if quantize_fp8
+        else try_mhc_shifted_post_pre_norm
+    )
+    residual = args["residual"]
+    inputs = (residual.clone(), -residual)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Compute both references during stream warmup. Interleaved eager
+        # MegaMHC calls would overwrite the barrier state we want to exercise.
+        expected = [join(**{**args, "residual": value}) for value in inputs]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = join(**args)
+        assert outputs is not None
+        for i in range(32):
+            residual.copy_(inputs[i % 2])
+            graph.replay()
+            for actual, ref in zip(outputs, expected[i % 2], strict=True):
+                if actual.dtype == torch.float8_e4m3fn:
+                    actual, ref = actual.view(torch.uint8), ref.view(torch.uint8)
+                torch.testing.assert_close(actual, ref, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

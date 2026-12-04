@@ -44,13 +44,14 @@ def make_draft(monkeypatch):
 
     from tokenspeed.runtime.distributed import Mapping
     from tokenspeed.runtime.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+    from tokenspeed.runtime.models.glm5 import GlmMoeDsaForCausalLM
     from tokenspeed.runtime.models.glm_moe_dsa_nextn import GlmMoeDsaForCausalLMNextN
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "tp_batch_invariant", "none")
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
 
-    def make(kind: str):
+    def make(kind: str, quant_config=None):
         shape = dict(
             vocab_size=512,
             hidden_size=HIDDEN,
@@ -79,14 +80,18 @@ def make_draft(monkeypatch):
             config = GlmMoeDsaConfig(
                 **shape, index_topk=8, index_head_dim=128, index_n_heads=4
             )
-            cls = GlmMoeDsaForCausalLMNextN
+            cls = (
+                GlmMoeDsaForCausalLM
+                if kind == "glm_moe_dsa_target"
+                else GlmMoeDsaForCausalLMNextN
+            )
         # Fields the runtime reads that these config classes lack or default otherwise.
         config.topk_method = "noaux_tc"
         config.scoring_func = "sigmoid"
         config.rope_scaling = None
         config.moe_layer_freq = 1
         with torch.device("cuda"):
-            return cls(config, Mapping(rank=0, world_size=1), None)
+            return cls(config, Mapping(rank=0, world_size=1), quant_config)
 
     return make
 
@@ -143,6 +148,84 @@ def test_glm_pairs_q_a_and_kv_a_across_update_chunks(make_draft):
         draft.load_weights([(f"{PREFIX}.self_attn.kv_a_proj_with_mqa.weight", kv_a)])
     fused = draft.model.decoder.self_attn.fused_qkv_a_proj_with_mqa.weight
     assert torch.equal(fused, torch.cat([q_a, kv_a]))
+
+
+def _quark_mxfp4_config(block_fp8_modules: list[str]):
+    """AMD Quark MXFP4 metadata with per-layer block-FP8 overrides."""
+    from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+
+    mxfp4 = {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "scale_format": "e8m0",
+    }
+    block_fp8 = {
+        "input_tensors": {
+            "dtype": "fp8_e4m3",
+            "is_dynamic": True,
+            "qscheme": "per_group",
+            "ch_axis": -1,
+            "group_size": 128,
+        },
+        "output_tensors": None,
+        "weight": {
+            "dtype": "fp8_e4m3",
+            "is_dynamic": False,
+            "qscheme": "per_block",
+            "block_size": [128, 128],
+        },
+    }
+    return Mxfp4Config.from_config(
+        {
+            "quant_method": "quark",
+            "global_quant_config": {
+                "input_tensors": mxfp4 | {"is_dynamic": True},
+                "output_tensors": None,
+                "weight": mxfp4 | {"is_dynamic": False},
+            },
+            "export": {"pack_method": "reorder", "weight_format": "real_quantized"},
+            "exclude": [],
+            "layer_quant_config": {module: block_fp8 for module in block_fp8_modules},
+        }
+    )
+
+
+def test_deepseek_draft_keeps_unprefixed_module_names(make_draft):
+    draft = make_draft("deepseek_v3")
+    assert draft.model.decoder.self_attn.o_proj.prefix == "self_attn.o_proj"
+
+
+# The draft layer follows the two target layers; layer 1 is a target layer.
+@pytest.mark.parametrize("kind, layer", [("glm_moe_dsa", 2), ("glm_moe_dsa_target", 1)])
+def test_glm_loads_quark_block_fp8_attention(make_draft, kind, layer):
+    """A Quark MXFP4 checkpoint lists block-FP8 modules by checkpoint name,
+    the draft layer's too, and stores their block scales as ``weight_scale``."""
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.layers.dense import Fp8LinearMethod, Mxfp4LinearMethod
+
+    if not current_platform().is_amd:
+        pytest.skip("Quark MXFP4 checkpoints load on AMD platforms only")
+    o_proj = f"model.layers.{layer}.self_attn.o_proj"
+    model = make_draft(kind, _quark_mxfp4_config([o_proj]))
+    decoder = (
+        model.model.layers[layer]
+        if kind == "glm_moe_dsa_target"
+        else model.model.decoder
+    )
+    attn = decoder.self_attn
+    assert attn.o_proj.prefix == o_proj
+    assert isinstance(attn.o_proj.quant_method, Fp8LinearMethod)
+    assert isinstance(attn.q_b_proj.quant_method, Mxfp4LinearMethod)
+
+    codes = _weight(*attn.o_proj.weight.shape, seed=9).to(torch.float8_e4m3fn)
+    block_scales = _weight(*attn.o_proj.weight_scale_inv.shape, seed=10).abs()
+    model.load_weights(
+        [(f"{o_proj}.weight", codes), (f"{o_proj}.weight_scale", block_scales)]
+    )
+    assert torch.equal(attn.o_proj.weight.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(attn.o_proj.weight_scale_inv, block_scales)
 
 
 if __name__ == "__main__":

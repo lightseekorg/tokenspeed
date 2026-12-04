@@ -114,3 +114,44 @@ def test_verify_scores_the_final_tp_token_once(monkeypatch):
         rtol=1e-6,
         atol=1e-7,
     )
+
+
+def test_chain_scores_after_early_rejection():
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    width, vocab = 8, 512
+    backend = AscendFullSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            enable_output_logprobs=True,
+            max_bs=1,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=1,
+            vocab_size=vocab,
+            device="npu",
+        )
+    )
+    info = SamplingBatchInfo(req_pool_indices=torch.tensor([1], device="npu"))
+    for step, length in enumerate((width, 1)):
+        backend.prepare_step([step + 1], [1], [SamplingParams(temperature=0)], width)
+        targets = torch.arange(width, device="npu") + step * width
+        logits = torch.zeros((width, vocab), device="npu")
+        logits.scatter_(1, targets[:, None], 12.0)
+        candidates = torch.zeros((1, width), device="npu", dtype=torch.int32)
+        candidates[0, 1:] = targets[:-1]
+        if step:
+            candidates[0, 1] = vocab - 1
+        out = LogitsProcessorOutput(next_token_logits=logits)
+        _, lengths = backend.verify(out, info, candidates, tree=None)
+        assert lengths.item() == length
+        expected = logits.log_softmax(-1).gather(1, targets[:, None]).flatten()
+        torch.testing.assert_close(out.next_token_logprobs, expected)

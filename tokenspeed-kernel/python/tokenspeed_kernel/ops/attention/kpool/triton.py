@@ -46,8 +46,6 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _DEFAULT_CHUNK_POOLS = 8192
 _MAX_DENSE_LOGITS_BYTES = 64 * 1024 * 1024
-_CUTE_DSL_TOPK_POOLS = 512
-_CUTE_DSL_Q_LENS = frozenset({1, 2, 3, 4, 5, 6})
 
 _TRAITS = {
     "head_dim": frozenset({128}),
@@ -174,13 +172,13 @@ def triton_kpool_decode_append(
 
 
 @functools.lru_cache(maxsize=1)
-def _load_cute_dsl_topk():
+def _load_gvr_topk():
     from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-        cute_dsl_decode_topk,
-        has_cute_dsl_decode_topk,
+        gvr_decode_topk,
+        has_gvr_topk,
     )
 
-    return cute_dsl_decode_topk, has_cute_dsl_decode_topk
+    return gvr_decode_topk, has_gvr_topk
 
 
 @triton.jit(
@@ -256,7 +254,7 @@ def _select_pools_dense(
     softmax_scale: float,
     apply_relu: bool,
     max_num_pools: int,
-    use_cute_dsl_topk: bool,
+    use_gvr_topk: bool,
     logical_topk: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     num_tokens = q.shape[0]
@@ -265,7 +263,7 @@ def _select_pools_dense(
 
     # Bounded selectors read only each row's valid pools, so the scorer can
     # leave the padded columns uninitialized.
-    bounded_topk = use_cute_dsl_topk or logical_topk is not None
+    bounded_topk = use_gvr_topk or logical_topk is not None
     row_bytes = max_num_pools * torch.float32.itemsize
     rows_per_tile = min(num_tokens, max(1, _MAX_DENSE_LOGITS_BYTES // row_bytes))
     pool_indices = (
@@ -316,14 +314,14 @@ def _select_pools_dense(
                 out=pool_indices[start:end],
                 lens_out=selected_lens[start:end],
             )
-        elif use_cute_dsl_topk:
+        elif use_gvr_topk:
             assert pool_indices is not None
-            cute_dsl_decode_topk, _ = _load_cute_dsl_topk()
-            cute_dsl_decode_topk(
+            gvr_decode_topk, _ = _load_gvr_topk()
+            gvr_decode_topk(
                 logits,
                 pool_lens[start:end],
-                topk_pools,
-                next_n=1,
+                q_len_per_req=1,
+                max_seq_len=max_num_pools,
                 out=pool_indices[start:end],
             )
         else:
@@ -458,7 +456,7 @@ def dense_kpool_decode_topk(
         logical_topk: Bounded ``(logits, row_starts, row_ends, *, topk, out,
             lens_out)`` selector that reads only each row's valid pools and
             writes the selected pool ids to ``out`` and their counts to
-            ``lens_out``. ``None`` keeps the CuTe DSL or ``torch.topk``
+            ``lens_out``. ``None`` keeps the GVR or ``torch.topk``
             selection.
 
     Returns:
@@ -488,14 +486,9 @@ def dense_kpool_decode_topk(
         num_tokens,
         q_len_per_req,
     )
-    _, has_cute_dsl_decode_topk = _load_cute_dsl_topk()
-    use_cute = (
-        logical_topk is None
-        and has_cute_dsl_decode_topk()
-        and topk_pools == _CUTE_DSL_TOPK_POOLS
-        and q_len_per_req in _CUTE_DSL_Q_LENS
-    )
-    if use_cute or logical_topk is not None or torch.cuda.is_current_stream_capturing():
+    _, has_gvr_topk = _load_gvr_topk()
+    use_gvr = logical_topk is None and has_gvr_topk()
+    if use_gvr or logical_topk is not None or torch.cuda.is_current_stream_capturing():
         max_num_pools = max(index_block_table.shape[1] * int(page_size), 1)
         if max_seq_len is not None:
             if int(max_seq_len) < 0:
@@ -504,6 +497,10 @@ def dense_kpool_decode_topk(
                 max_num_pools,
                 max(int(max_seq_len) // pool_size, 1),
             )
+        if use_gvr:
+            # GVR reads FP32 rows whose stride is a multiple of 4; the padded
+            # columns stay past every row's pools.
+            max_num_pools = -(-max_num_pools // 4) * 4
     else:
         max_num_pools = max(int(causal_lens.max().item()) // pool_size, 1)
 
@@ -520,7 +517,7 @@ def dense_kpool_decode_topk(
         softmax_scale=softmax_scale,
         apply_relu=apply_relu,
         max_num_pools=max_num_pools,
-        use_cute_dsl_topk=use_cute,
+        use_gvr_topk=use_gvr,
         logical_topk=logical_topk,
     )
     return expand_kpool_to_flat_kv(

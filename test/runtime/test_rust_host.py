@@ -58,6 +58,11 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     SchedulerConfig,
 )
 
+from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
+from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
+    MsgpackEncoder,
+    TokenizedGenerateReqInput,
+)
 from tokenspeed.runtime.engine.profiler import Profiler  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import request_length_limits  # noqa: E402
 from tokenspeed.runtime.engine.rust_host import (  # noqa: E402
@@ -79,6 +84,11 @@ from tokenspeed.runtime.execution.types import (  # noqa: E402
     ModelExecutionResult,
     RequestHistorySeeds,
     StopCriteria,
+)
+from tokenspeed.runtime.multimodal.inputs import (  # noqa: E402
+    Modality,
+    MultimodalDataItem,
+    MultimodalInputs,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 from tokenspeed.runtime.utils.process import receive_ready_messages  # noqa: E402
@@ -479,6 +489,8 @@ class _CpuExecutor:
         self.output_token_cumulative_probs: torch.Tensor | None = (
             output_token_cumulative_probs
         )
+        # Draft rounds settled by the data plane's non-forward tasks.
+        self.settles = 0
         self.runtime_states = RuntimeStates(
             req_pool_size=4,
             input_vocab_size=512,
@@ -554,8 +566,8 @@ class _CpuExecutor:
         self.idle_forwards.append(dp_metadata)
 
     def complete_pending_drafting(self) -> None:
-        # No drafter: no round is ever pending.
-        pass
+        # No drafter: no round is ever pending, only the call recorded.
+        self.settles += 1
 
     def zero_cache_pages(self, pages) -> None:
         pass
@@ -591,7 +603,9 @@ def _resolved(rid: str, **fields) -> SamplingParams:
     return params
 
 
-def _data_plane(handle: DeviceHandle, *, defer_recurrent_state=False) -> HostDataPlane:
+def _data_plane(
+    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
     server_args.mapping.rank = 0
@@ -609,7 +623,7 @@ def _data_plane(handle: DeviceHandle, *, defer_recurrent_state=False) -> HostDat
         report_compiles=False,
         max_encoder_tokens=None,
         attn_tp_cpu_group=None,
-        epd_publisher=None,
+        epd_publisher=epd_publisher,
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
@@ -674,6 +688,85 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     ]
 
 
+class _RecordingEpd:
+    """Records what the data plane hands the EPD publisher."""
+
+    def __init__(self) -> None:
+        self.published = []
+        self.admissions = []
+        self.rebuilt = []
+
+    def publish(self, landed, *, admissions) -> None:
+        self.published.extend(landed)
+        self.admissions.append(list(admissions))
+
+    def rebuild(self, requests) -> None:
+        self.rebuilt.extend(requests)
+
+
+def test_epd_publish_and_rebuild_forward_each_requests_items():
+    executor = _CpuExecutor(output_token_cumulative_probs=None)
+    epd = _RecordingEpd()
+    plane = _data_plane(DeviceHandle(executor), epd_publisher=epd)
+    items = [
+        MultimodalDataItem(modality=Modality.IMAGE, offsets=[(0, 1)]),
+        MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 3)]),
+    ]
+    params = _resolved("r1", temperature=0.0, max_new_tokens=4)
+    frames = [
+        zmq_wire.REQ_TYPE_ADD,
+        *MsgpackEncoder().encode(
+            TokenizedGenerateReqInput(
+                rid="r1",
+                input_ids=[1, 2, 3],
+                sampling_params=params,
+                stream=True,
+                multimodal_inputs=MultimodalInputs(mm_items=items),
+            )
+        ),
+    ]
+    plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 8, frames)])
+
+    landed = [(0, 3, 0, 2, 4), (1, None, 0, 0, 2)]
+    plane.epd_publish([("r1", landed)])
+    plane.epd_rebuild([("r1", [1, 0])])
+
+    # Admission, the copy and the rebuild each settle the pending draft round
+    # first, and forwards the request's own multimodal items in the order the
+    # host gave.
+    assert executor.settles == 3
+    [(forwarded, published)] = epd.published
+    assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
+    assert published == landed
+    assert epd.admissions == [[1]]
+    [(forwarded, indices)] = epd.rebuilt
+    assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
+    assert indices == [1, 0]
+
+    # A round in which nothing landed still settles the pending draft round:
+    # skipping the empty call would leave a peer that did receive items in
+    # that round waiting on collectives this rank never launches.
+    plane.epd_publish([])
+    assert executor.settles == 4
+    assert len(epd.published) == 1
+    assert epd.admissions == [[1], []]
+
+
+def test_epd_batches_name_a_request_the_plane_holds():
+    # A publish or rebuild for a request the plane does not hold is a
+    # bookkeeping divergence; it names the request instead of raising a bare
+    # lookup error that hides which batch was wrong.
+    executor = _CpuExecutor(output_token_cumulative_probs=None)
+    epd = _RecordingEpd()
+    plane = _data_plane(DeviceHandle(executor), epd_publisher=epd)
+    with pytest.raises(RuntimeError, match="names request 'gone'"):
+        plane.epd_publish([("gone", [(0, 3, 0, 2, 4)])])
+    with pytest.raises(RuntimeError, match="names request 'gone'"):
+        plane.epd_rebuild([("gone", [0])])
+    assert not epd.published
+    assert not epd.rebuilt
+
+
 @pytest.mark.parametrize("cumulative_probs", [None, [0.875]])
 def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
     executor = _CpuExecutor(
@@ -699,7 +792,8 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         row_starts=(0,), counts=(2,), position_starts=(0,), top_k=2
     )
     assert sampled_top_k == 1
-    input_logprobs, input_top, output_top = logprobs
+    input_logprobs, input_top, output_top, full_vocab_topk = logprobs
+    assert full_vocab_topk is None
     assert input_logprobs.tolist() == pytest.approx([0.0, -0.1])
     assert input_top[1].tolist() == [[0, 1], [1, 2]]
     assert tuple(column.tolist() for column in output_top) == ([[-10.0]], [[100]])

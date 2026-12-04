@@ -125,6 +125,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         large_query_grid: bool,
         fp8_gather_depth: int,
         prefetch_fp8_tail: bool,
+        fp8_tail_worker: bool,
     ):
         self.kv_splits = kv_splits
         self.bf16_smem_slots = bf16_smem_slots
@@ -185,6 +186,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         self.fp8_gather_depth = fp8_gather_depth
         self.fp8_gather_ring = fp8_gather_depth + 1
         self.prefetch_fp8_tail = prefetch_fp8_tail
+        self.fp8_tail_worker = fp8_tail_worker
         self.prefetch_private_kv = False
         self.prefetch_private_kv_warp = self.mma_kq_warp_id + 2
         self.overlap_private_tail = False
@@ -237,6 +239,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
             # FP8 retains two score stages for its interleaved K/V stream;
             # only the private tail borrows the otherwise idle MMA warp.
             self.prefetch_private_kv = True
+        if fp8_tail_worker:
+            # The idle MMA warp computes the FP32 tail partial the epilogue merges as BF16 does.
+            self.overlap_private_tail = True
+            self.private_tail_start_warp = self.prefetch_private_kv_warp
+            self.private_tail_warps = 1
         self.o_stages = 1
         self.kv_ring_stages = 2
         if leader_first:
@@ -1480,6 +1487,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             large_query_grid=self.large_query_grid,
             fp8_gather_depth=self.fp8_gather_depth,
             prefetch_fp8_tail=self.prefetch_fp8_tail,
+            fp8_tail_worker=self.fp8_tail_worker,
         )
 
     @cute.jit
@@ -1648,6 +1656,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
             smem_alloc_bits += 128 + (self.threads_per_cta // warp_threads) * 32
             if cutlass.const_expr(self.prefetch_fp8_tail):
                 smem_alloc_bits += 3 * _HEAD_DIM * 2 * k_iter.dtype.width
+            if cutlass.const_expr(self.overlap_private_tail):
+                smem_alloc_bits += self.head_tile * 264 * acc_dtype.width
         smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
         kv_smem_dtype = k_iter.dtype
         self.kv_stages = (smem_capacity * 8 - smem_alloc_bits) // (

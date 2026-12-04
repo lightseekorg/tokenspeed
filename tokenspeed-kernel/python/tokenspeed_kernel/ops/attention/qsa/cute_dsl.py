@@ -696,6 +696,65 @@ def cute_dsl_blackwell_qsa_sparse_attention(
         v_scale=v_scale,
         enable_pdl=pdl_enabled(),
         out=out,
+        prefill=False,
+    )
+
+
+def cute_dsl_blackwell_qsa_sparse_attention_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    *,
+    scale: float,
+    max_seqlen_q: int,
+    metadata_capacity_rows: int | None,
+    k_scale: float | torch.Tensor | None,
+    v_scale: float | torch.Tensor | None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``cute_dsl_blackwell_qsa_sparse_attention`` with the FP8 prefill tactic.
+
+    Unregistered: the runtime's QSA prefill route over an FP8 cache calls it
+    directly for one large call of single-row requests. The QSA README
+    describes the tactic.
+
+    Args:
+        q: BF16 queries [rows, 24, 256].
+        k_cache: FP8 E4M3 key cache [slots, 2, 256].
+        v_cache: Value cache with the same shape and dtype as k_cache.
+        selected_slots: Int32 physical slots shaped [rows, 2051];
+            non-positive entries are masked.
+        scale: Softmax scale applied to query-key scores.
+        max_seqlen_q: Uniform query-token count per request.
+        metadata_capacity_rows: Capacity for stateful fallback plans, unused
+            by this implementation.
+        k_scale: Scalar key-cache descale, folded into scale.
+        v_scale: Scalar value-cache descale, applied to the output.
+        out: Optional contiguous output shaped and typed like q; None
+            allocates one.
+
+    Returns:
+        BF16 attention output with q's shape (``out`` when given).
+
+    Raises:
+        ValueError: The launch has no prefill tactic, which needs these head
+            counts and one query row and one KV split per CTA (large calls).
+    """
+
+    del metadata_capacity_rows  # This backend does not use fallback plan storage.
+    return _cute_dsl_qsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        selected_slots,
+        scale=scale,
+        max_seqlen_q=max_seqlen_q,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        enable_pdl=pdl_enabled(),
+        out=out,
+        prefill=True,
     )
 
 
@@ -742,6 +801,7 @@ if _IS_NVIDIA_BLACKWELL:
         "can_use_cute_dsl_qwen4_exp_qsa_block_topk",
         "cute_dsl_qwen4_exp_qsa_block_topk",
         "cute_dsl_blackwell_qsa_sparse_attention",
+        "cute_dsl_blackwell_qsa_sparse_attention_prefill",
     ]
 else:
     __all__ = []

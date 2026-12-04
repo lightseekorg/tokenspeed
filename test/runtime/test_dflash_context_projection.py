@@ -275,7 +275,7 @@ def _sink_drafter(model, device, max_bs: int, spec_num_tokens: int):
     )
     drafter.context_starts_buf = torch.zeros(max_bs, dtype=torch.int64, device=device)
     drafter.context_locs_buf = torch.zeros(
-        max_bs * spec_num_tokens, dtype=torch.int32, device=device
+        max_bs * spec_num_tokens, dtype=torch.int64, device=device
     )
     drafter._fused_kv_enabled = True
     drafter._init_context_taps()

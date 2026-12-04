@@ -150,20 +150,23 @@ def decode_update(
     token_id,
     prefill: tl.constexpr,
     stride_d: tl.constexpr,
+    count_weights,
+    row_id,
 ):
+    # The draw still reads this slot's history even when it emits no token.
+    commit = True
+    if count_weights is not None:
+        commit = tl.load(count_weights + row_id) != 0
 
+    count = d_ptr + (batch_id * stride_d) + token_id
     if prefill:
-
-        tl.store(d_ptr + (batch_id * stride_d) + token_id, 1)
-
+        tl.store(count, 1, mask=commit)
     else:
-
-        value = tl.load(d_ptr + (batch_id * stride_d) + token_id) + 1
-
-        tl.store(d_ptr + (batch_id * stride_d) + token_id, value)
+        value = tl.load(count, mask=commit, other=0) + 1
+        tl.store(count, value, mask=commit)
 
 
-@jit
+@jit(do_not_specialize_on_alignment=["count_weights"])
 def cumulative_selection_kernel(
     # Input Data Pointer(s).
     s_ptr,  # Scratch-Pad -> [ L, Z_v • M ].
@@ -243,6 +246,7 @@ def cumulative_selection_kernel(
     stride_mb: tl.constexpr = None,  # Batch Stride of Gathered Candidate Pairs.
     whole: tl.constexpr = False,  # Whole-Vocabulary Rows Flag (``whole_block``).
     u_ptr=None,  # Draw Steps -> [ B ] int32, each row's noise step (else 0).
+    count_weights=None,  # [B] int32: 0 for a discarded sample, 1 for an emitted token.
 ) -> None:
 
     # Extract the batch id from program id and load the indicator.
@@ -278,7 +282,9 @@ def cumulative_selection_kernel(
 
         if update_counts:
 
-            decode_update(d_ptr, batch_id, token_id, prefill, stride_d)
+            decode_update(
+                d_ptr, batch_id, token_id, prefill, stride_d, count_weights, row_id
+            )
 
         if enable_pdl:
 
@@ -332,7 +338,9 @@ def cumulative_selection_kernel(
 
             # Increment the decode count for the selected token.
 
-            decode_update(d_ptr, batch_id, selection, prefill, stride_d)
+            decode_update(
+                d_ptr, batch_id, selection, prefill, stride_d, count_weights, row_id
+            )
 
         if enable_pdl:
 
@@ -461,7 +469,9 @@ def cumulative_selection_kernel(
 
             # Increment the decode count for the selected token.
 
-            decode_update(d_ptr, batch_id, token_id, prefill, stride_d)
+            decode_update(
+                d_ptr, batch_id, token_id, prefill, stride_d, count_weights, row_id
+            )
 
         if logprobs or probabilities:
 

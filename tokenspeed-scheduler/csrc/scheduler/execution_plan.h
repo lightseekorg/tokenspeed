@@ -24,6 +24,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,17 @@ struct SchedulerAbort {
     bool operator==(const SchedulerAbort&) const = default;
 };
 
+// Retraction fold entry for one deferred-decode-state group; viewed by Python
+// bindings as an (n, 2) int32 array [page, execution_slot].
+struct StateFold {
+    std::int32_t page{0};             // live block (slot 1)
+    std::int32_t execution_slot{-1};  // captured before retraction releases the slot
+
+    bool operator==(const StateFold&) const = default;
+};
+static_assert(std::is_standard_layout_v<StateFold> && sizeof(StateFold) == 2 * sizeof(std::int32_t),
+              "StateFold is viewed as two int32 columns");
+
 class ExecutionPlan {
 public:
     template <typename OperationType>
@@ -94,17 +106,14 @@ public:
     std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>> pages_to_copy;
     // The live State blocks of this plan's retraction victims that the
     // runtime must fold, per deferred-decode-state group id
-    // (CacheGroupConfig::deferred_decode_state), as (request pool index, page
-    // id): a decoding victim's accepted decode records stay in its request
-    // slot, outside the block its decode steps write in place. The runtime
-    // folds each slot's records into its block on the execution stream ahead
-    // of the plan's stores, copies, zeroing and forward, so the image and every
-    // reader of the published endpoint see the complete state. A victim is
-    // listed once its retraction published its frontier, also when the image
-    // is then refused and the victim aborted, since the publication stands. A
-    // block the publication swapped for another request's equal entry is not
+    // (CacheGroupConfig::deferred_decode_state), as StateFold rows. The
+    // runtime folds each victim's execution slot into its live block on the
+    // execution stream ahead of stores, copies, zeroing, fresh clears, and
+    // forward (docs/design/scheduler.md#execution-slots). Listed whenever
+    // retraction published the frontier (even if the image is later refused
+    // and the victim aborted); blocks swapped for an equal entry are not
     // listed: that entry already holds the complete state. No op id, no ACK.
-    std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>> state_folds;
+    std::map<std::string, std::vector<StateFold>> state_folds;
     // Set when this plan's retractions published decoded endpoints of
     // deferred-decode-state groups (CacheGroupConfig::deferred_decode_state)
     // while peers can pin. The runtime commits the victims' state before the
@@ -120,8 +129,9 @@ public:
     // every round the plan carries one -- rounds with no batch included.
     //
     // remote_decode rides beside any forward work, and so does remote_prefill
-    // on the D role: at most one remote admission per round, beside the
-    // decode batch and a restore (see buildDecodeWorkerPlan).
+    // on the D role: up to SchedulerConfig::max_remote_admissions_per_round
+    // (default 1) remote admissions per round, beside the decode batch and a
+    // restore (see buildDecodeWorkerPlan).
     //
     // P role: completed prefills whose final chunk's result has landed and
     // whose Decode destination is allocated (under deferred decode

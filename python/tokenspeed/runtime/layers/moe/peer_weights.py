@@ -41,6 +41,15 @@ logger = logging.getLogger(__name__)
 class PeerWeightOwner(Protocol):
     def close_peer_weights(self) -> None: ...
 
+    def peer_weights_controller(self) -> MoEPeerWeights | None: ...
+
+
+def peer_weights_controller_for(model: object) -> MoEPeerWeights | None:
+    if not isinstance(model, PeerWeightOwner):
+        return None
+    controller = model.peer_weights_controller()
+    return controller if isinstance(controller, MoEPeerWeights) else None
+
 
 @dataclass
 class _LayerWeights:
@@ -63,6 +72,7 @@ class MoEPeerWeights:
         self._layers: dict[int, _LayerWeights] = {}
         self._first_layer: int | None = None
         self._finalized = False
+        self._owned_updates = False
 
     def publish(
         self,
@@ -124,6 +134,93 @@ class MoEPeerWeights:
             yield
         finally:
             self.release(layer)
+
+    @property
+    def finalized(self) -> bool:
+        """Whether ``finalize()`` has bound full-expert peer views."""
+        return self._finalized
+
+    @property
+    def released(self) -> bool:
+        """Whether the underlying peer-weight physical storage is currently released."""
+        return self.store.released
+
+    @property
+    def owned_updates_enabled(self) -> bool:
+        """Whether the model declared that its loader writes the owned shards."""
+        return self._owned_updates
+
+    def enable_owned_updates(self) -> None:
+        """Declare that ``load_weights`` routes expert tensors into ``owned_weights()``.
+
+        Call this only after ``finalize()`` and after installing the loader that
+        binds every expert tensor to this owner's shard. Until a model declares
+        it, admission refuses online updates: the published parameter views
+        cover all experts, so a plain checkpoint write would land in another
+        owner's pages or in shared staging.
+        """
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before enabling owned updates")
+        self._owned_updates = True
+
+    def managed_parameters(self) -> tuple[torch.nn.Parameter, ...]:
+        """Return every registered layer parameter bound to this controller in layer order."""
+        return tuple(
+            binding.module.get_parameter(name)
+            for binding in self._layers.values()
+            for name in binding.names
+        )
+
+    def vmm_managed_storages(self) -> frozenset[tuple[int, int]]:
+        """Return ``(data_ptr, nbytes)`` pairs for VMM-backed peer tensors after finalization.
+
+        Raises ``RuntimeError`` if called before ``finalize()`` or if VMM tensors exist
+        without any allocated physical memory on the store.
+        """
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before inspecting storage")
+        storages = frozenset(
+            (tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes())
+            for tensor in self.store.vmm_managed_tensors()
+            if tensor.numel()
+        )
+        if storages and self.store.physical_bytes <= 0:
+            raise RuntimeError("Finalized peer weight store reports no physical memory")
+        return storages
+
+    def owned_weights(self, layer: int) -> dict[str, torch.Tensor]:
+        """Return this rank's writable local shard tensors for ``layer`` after finalization."""
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before accessing owned shards")
+        return self.store.owned_weights(layer)
+
+    def prepare_weight_update(self) -> None:
+        """Quiesce peer readers and copy streams before rewriting owned shards; requires finalization."""
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before updating weights")
+        if not self._owned_updates:
+            raise RuntimeError(
+                "Peer expert weights are immutable; restart to change the checkpoint"
+            )
+        self.store.prepare_weight_update()
+
+    def refresh_weights(self) -> None:
+        """Refresh boundary intervals and invalidate staging after owned shards change; requires finalization."""
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before refreshing weights")
+        self.store.refresh_weights()
+
+    def release_storage(self, *, backup: bool) -> None:
+        """Release VMM physical storage after finalization, backing up owned shards to CPU when ``backup`` is True."""
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before releasing storage")
+        self.store.release_storage(backup=backup)
+
+    def resume_storage(self, *, backup: bool) -> None:
+        """Reallocate and remap VMM storage after release, restoring owned shards from CPU when ``backup`` is True."""
+        if not self._finalized:
+            raise RuntimeError("Finalize peer weights before resuming storage")
+        self.store.resume_storage(backup=backup)
 
     def close(self) -> None:
         self.store.close()

@@ -37,7 +37,7 @@ from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack, cache_unpack
 from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
 from tokenspeed_kernel.selection import NoKernelFoundError
-from utils import is_cdna4
+from utils import assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -133,8 +133,16 @@ def test_writer_matches_dsv41_codec(masked):
     assert torch.equal(buf.view(pages, -1), want)
 
 
-@pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("q_len", [1, 4, 8])
+# Each head count at one row and at a wider row block; every row block once.
+@pytest.mark.parametrize(
+    ("q_len", "heads"),
+    [
+        pytest.param(1, 32, id="1-32"),
+        pytest.param(4, 32, id="4-32"),
+        pytest.param(1, 64, id="1-64"),
+        pytest.param(8, 64, id="8-64"),
+    ],
+)
 def test_decode_scores(captured_logits, heads, q_len):
     torch.manual_seed(0)
     pages = 96
@@ -158,7 +166,13 @@ def test_decode_scores(captured_logits, heads, q_len):
         slot_order="selection",
     )
     dsa_ops.dsa_decode_topk(
-        q, weights, seq_lens, table, index_k_format="mxfp4", **common
+        q,
+        weights,
+        seq_lens,
+        table,
+        index_k_format="mxfp4",
+        **common,
+        logits_dtype=torch.float32,
     )
     (logits,) = captured_logits
     offsets = torch.arange(_PAGE, device="cuda")
@@ -170,11 +184,14 @@ def test_decode_scores(captured_logits, heads, q_len):
         _assert_scores(logits[row, :visible], want[0])
     # The same bytes read as fp8_scaled select no scorer.
     with pytest.raises(NoKernelFoundError):
-        dsa_ops.dsa_decode_topk(q, weights, seq_lens, table, **common)
+        dsa_ops.dsa_decode_topk(
+            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
+        )
 
 
-@pytest.mark.parametrize("heads", [32, 64])
-def test_prefill_scores(captured_logits, heads):
+def _check_prefill_scores(captured_logits, heads, **launch) -> None:
+    """Score 300 ragged rows over 3000 workspace keys against the FP32
+    reference."""
     torch.manual_seed(1)
     pages, rows, tokens = 80, 3000, 300
     plane, keys = _mxfp4_plane(
@@ -197,12 +214,67 @@ def test_prefill_scores(captured_logits, heads):
         page_size=_PAGE,
         q_scales=q_scales,
         index_k_format="mxfp4",
+        **launch,
     )
-    (logits,) = captured_logits
+    logits = torch.cat(captured_logits)
     columns = torch.arange(rows, device="cuda")[None]
     live = (columns >= starts[:, None]) & (columns < ends[:, None])
     want = _reference(values, weights, keys[workspace])
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_prefill_scores(captured_logits, heads):
+    _check_prefill_scores(captured_logits, heads)
+
+
+@pytest.mark.parametrize("tile", sparse_mla._MXFP4_PREFILL_TILES[32])
+def test_prefill_scores_on_every_tile(captured_logits, monkeypatch, tile):
+    monkeypatch.setattr(sparse_mla, "_MXFP4_PREFILL_TILES", {32: (tile,)})
+    _check_prefill_scores(captured_logits, 32)
+
+
+def test_prefill_scores_under_the_logits_budget(captured_logits):
+    """A 200-row logits budget scores the 300 rows over several launches."""
+    _check_prefill_scores(captured_logits, 32, max_logits_bytes=200 * 3000 * 4)
+
+
+def test_prefill_warmup_covers_every_tile():
+    torch.manual_seed(4)
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    # From this width on, 1024 rows of 16-row programs give every CU two.
+    width = 2048 * ((2 * cus + 63) // 64)
+    plane, _ = _mxfp4_plane(
+        torch.randn(width, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    q, q_scales, _ = _mxfp4_query(1024, 32)
+    weights = torch.rand(1024, 32, device="cuda")
+
+    def score(shape, warm_variants=False):
+        tokens, rows = shape
+        ends = torch.randint(1, rows + 1, (tokens,), device="cuda", dtype=torch.int32)
+        sparse_mla.launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
+            q[:tokens],
+            weights[:tokens],
+            torch.randperm(width, device="cuda")[:rows],
+            (ends // 3).to(torch.int32),
+            ends,
+            topk=2048,
+            softmax_scale=_SCALE,
+            index_k_cache=plane,
+            page_size=_PAGE,
+            q_scales=q_scales[:tokens],
+            index_k_format="mxfp4",
+            warm_variants=warm_variants,
+        )
+
+    # Each tile in turn: the widest, the narrower chunk, the 8-row tile.
+    assert_warmup_covers(
+        (sparse_mla.gluon_dsa_prefill_topk_fp8_rows_gfx950,),
+        lambda: score((64, 4608), warm_variants=True),
+        score,
+        ((1024, width), (1024, width // 2), (64, 4608)),
+    )
 
 
 @pytest.mark.parametrize("rows,requests", [(8, None), (512, 2)])
@@ -244,3 +316,59 @@ def test_owned_page_scores(rows, requests):
     want = _reference(values, weights, keys[slots])
     live = torch.arange(want.shape[1], device="cuda")[None] < lengths[:, None]
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+@pytest.mark.parametrize("group,requests", [(6, 3), (6, 24), (4, 40)])
+def test_owned_page_verify_groups_score_alike_over_any_split(
+    group, requests, monkeypatch
+):
+    """Verify groups split each request's live span over a GPU-sized grid,
+    scoring exactly as one program per chunk of the whole list."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import index_candidates
+
+    torch.manual_seed(5 + requests)
+    pages, columns = 512, 384
+    plane, keys = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    rows = requests * group
+    q, q_scales, values = _mxfp4_query(rows, 32)
+    weights = torch.rand(rows, 32, device="cuda")
+    table = torch.stack(
+        [torch.randperm(pages, device="cuda")[:columns] for _ in range(requests)]
+    ).to(torch.int32)
+    table = table.repeat_interleave(group, dim=0).contiguous()
+    firsts = torch.randint(1, columns * _PAGE - group, (requests,), device="cuda")
+    lengths = (
+        (firsts[:, None] + torch.arange(group, device="cuda")[None])
+        .reshape(-1)
+        .to(torch.int32)
+    )
+
+    def score():
+        return launch_gluon_dsa_index_candidates_gfx950(
+            q,
+            q_scales,
+            weights,
+            plane,
+            table,
+            lengths,
+            page_size=_PAGE,
+            softmax_scale=_SCALE,
+            query_group_size=group,
+            query_requests=None,
+            request_count=None,
+            index_k_format="mxfp4",
+        )
+
+    split = score()
+    monkeypatch.setattr(index_candidates, "_MXFP4_GROUP_MIN_SPLITS", 1 << 20)
+    whole = score()
+    live = torch.arange(split.shape[1], device="cuda")[None] < lengths[:, None]
+    torch.testing.assert_close(split[live], whole[live], rtol=0, atol=0, equal_nan=True)
+    offsets = torch.arange(_PAGE, device="cuda")
+    for row in (0, rows - 1):
+        visible = int(lengths[row])
+        slots = (table[row].long()[:, None] * _PAGE + offsets).reshape(-1)[:visible]
+        want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])
+        _assert_scores(split[row, :visible], want[0])

@@ -387,19 +387,20 @@ def _plan(
     plan exposes, so a fake cannot hide a renamed one. ``pages_to_zero`` is
     the real plan's shape: every cache group listed, empty or not, with the
     given pages under ``"kv"``. ``pages_to_copy`` and ``state_folds`` are the
-    ``*_arrays()`` views: ``[n, 2]`` int32 arrays per group id, read-only as
-    the binding's are."""
+    ``*_arrays()`` views: int32 arrays per group id, read-only as the
+    binding's are, ``[n, 2]`` (source, destination) copies and ``[n, 2]``
+    (page, execution slot) folds."""
 
-    def arrays(pairs_by_group):
+    def arrays(rows_by_group, width):
         out = {}
-        for group_id, pairs in (pairs_by_group or {}).items():
-            view = np.asarray(pairs, dtype=np.int32).reshape(-1, 2)
+        for group_id, rows in (rows_by_group or {}).items():
+            view = np.asarray(rows, dtype=np.int32).reshape(-1, width)
             view.setflags(write=False)
             out[group_id] = view
         return out
 
-    copies = arrays(pages_to_copy)
-    folds = arrays(state_folds)
+    copies = arrays(pages_to_copy, 2)
+    folds = arrays(state_folds, 2)
     return SimpleNamespace(
         pages_to_zero={"kv": list(pages_to_zero), "state": []},
         pages_to_copy_arrays=lambda: copies,
@@ -894,7 +895,7 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
             _SnapshotBatch([(7, 3, 0), (8, 5, 1)]),
             _RestoreBatch([(9, 4, 2)]),
         ],
-        state_folds={"state": [(3, 30), (5, 50)]},
+        state_folds={"state": [(30, 1), (50, 2)]},
     )
 
     def submit_write_backs(ops, *, prerequisite_stream, fence_stream):
@@ -925,7 +926,11 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
         "load_backs",
     ]
     # The victims' live pages, before anything of the plan reads them.
-    assert trace[0] == ("fold", {"state": [[3, 30], [5, 50]]}, "execution-stream")
+    assert trace[0] == (
+        "fold",
+        {"state": [[30, 1], [50, 2]]},
+        "execution-stream",
+    )
     # Stores precede the zeroing, and the fence they record lands on the
     # stream the zeroing runs on.
     stores = trace[1][1]
@@ -971,7 +976,7 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
     plan = _plan(
         cache=[_SnapshotBatch([(7, 3, 0)])],
         state_commit_fence=11,
-        state_folds={"state": [(3, 30)]},
+        state_folds={"state": [(30, 1)]},
     )
     handle = _handle(
         trace,
@@ -990,7 +995,7 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
     _execute(handle, plan, None)
 
     assert trace[:3] == [
-        ("fold", {"state": [[3, 30]]}, "execution-stream"),
+        ("fold", {"state": [[30, 1]]}, "execution-stream"),
         ("commit recorded", "execution-stream"),
         "stores",
     ]
@@ -1016,7 +1021,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
     plan = _plan(
         pages_to_zero=[2],
         cache=[_SnapshotBatch([(1, 6, 0)])],
-        state_folds={"state": [(6, 60)]},
+        state_folds={"state": [(60, 1)]},
     )
     handle = _handle(
         trace,
@@ -1039,7 +1044,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
     _execute(handle, plan, planned)
 
     assert trace == [
-        ("fold", {"state": [[6, 60]]}, "execution-stream"),
+        ("fold", {"state": [[60, 1]]}, "execution-stream"),
         ("store", [6]),
         "zero",
         ("default waits", "execution-stream"),
@@ -1058,11 +1063,19 @@ def test_a_refused_images_folds_run_with_no_cache_op():
     handle = _handle(trace)
     handle._executor.complete_pending_drafting = lambda: trace.append("settle")
 
-    _execute(handle, _plan(state_folds={"state": [(6, 60)], "state2": [(6, 61)]}), None)
+    _execute(
+        handle,
+        _plan(state_folds={"state": [(60, 1)], "state2": [(61, 1)]}),
+        None,
+    )
 
     assert trace == [
         "settle",
-        ("fold", {"state": [[6, 60]], "state2": [[6, 61]]}, "execution-stream"),
+        (
+            "fold",
+            {"state": [[60, 1]], "state2": [[61, 1]]},
+            "execution-stream",
+        ),
     ]
 
 
@@ -1197,7 +1210,7 @@ def _receiving_handle(trace, *, prepare=None, host_cache_executor=None):
     )
     executor = handle._executor
     executor.prepare_remote_cache_slots = prepare or (
-        lambda slots: trace.append(("prepare", slots))
+        lambda slots, *, remote_prefill: trace.append(("prepare", slots))
     )
     executor.reset_remote_prefill_cache_lengths = lambda op: trace.append("reset")
     executor.zero_cache_pages = lambda pages: trace.append("zero")
@@ -1384,7 +1397,7 @@ class _LandingFenceDevice:
     def _forward(self):
         self.forward_saw_load = self.loaded
 
-    def prepare_remote_cache_slots(self, slots):
+    def prepare_remote_cache_slots(self, slots, *, remote_prefill):
         pass
 
     def reset_remote_prefill_cache_lengths(self, op):
@@ -1428,7 +1441,7 @@ def test_a_failed_slot_preparation_never_triggers_the_pull():
     round itself, before the forward and the pull."""
     trace: list = []
 
-    def prepare(slots):
+    def prepare(slots, *, remote_prefill):
         raise RuntimeError("slot preparation failed")
 
     handle = _receiving_handle(trace, prepare=prepare)
@@ -1658,7 +1671,9 @@ def test_expert_load_reset_and_dump_ride_the_execution_stream(tmp_path):
         ep_rank=1,
         ep_rank_nodes=(0, 0),
     )
-    placement.enable_load_recording(Mapping(rank=1, world_size=2, moe_ep_size=2))
+    placement.enable_load_recording(
+        Mapping(rank=1, world_size=2, moe_ep_size=2), local_rows=False, windowed=False
+    )
     placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5], [0, 4, 0, 4]]))
     streams: list = []
 
@@ -1697,7 +1712,8 @@ def test_expert_load_reset_and_dump_ride_the_execution_stream(tmp_path):
         handle.dump_expert_load(str(tmp_path / "none.pt"))
 
 
-def test_expert_load_counters_start_serving_at_zero_after_the_startup_forwards():
+@pytest.mark.parametrize("windowed", [False, True])
+def test_first_expert_load_window_excludes_startup_routes(windowed):
     """Autotune, warm-up and capture route tokens through the MoE layers; the
     builder zeroes the counters after capture (device drained, reset on the
     execution stream) and before the handle exists, so the first window a
@@ -1706,12 +1722,19 @@ def test_expert_load_counters_start_serving_at_zero_after_the_startup_forwards()
 
     from tokenspeed.runtime.execution.device import start_expert_load_window
     from tokenspeed.runtime.moe import expert_location
+    from tokenspeed.runtime.moe.expert_load_rows import LayerExpertLoad
 
+    mapping = Mapping(rank=0, world_size=2, moe_ep_size=2)
     placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
         torch.tensor([[0, 1, 2, 0]]), 3, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
     )
-    placement.enable_load_recording(Mapping(rank=0, world_size=2, moe_ep_size=2))
+    placement.enable_load_recording(mapping, local_rows=False, windowed=windowed)
     placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5]]))  # startup routes
+    draft = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+        torch.tensor([[1, 0]]), 2, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+    )
+    draft.enable_load_recording(mapping, local_rows=False, windowed=windowed)
+    draft.physical_load.fill_(3)
     trace: list = []
 
     class _DeviceModule:
@@ -1725,7 +1748,9 @@ def test_expert_load_counters_start_serving_at_zero_after_the_startup_forwards()
             return contextlib.nullcontext()
 
     executor = SimpleNamespace(
-        device_module=_DeviceModule(), execution_stream="execution-stream"
+        device_module=_DeviceModule(),
+        execution_stream="execution-stream",
+        draft_model_runner=SimpleNamespace(expert_placement=draft),
     )
     expert_location.set_global_expert_location_metadata(placement)
     try:
@@ -1733,7 +1758,12 @@ def test_expert_load_counters_start_serving_at_zero_after_the_startup_forwards()
     finally:
         expert_location.set_global_expert_location_metadata(None)
     assert trace == ["synchronize", ("stream", "execution-stream")]
-    assert not placement.physical_load.any()
+    for bank in (placement, draft):
+        assert not bank.physical_load.any()
+        bank.reserve_load_rows(1)
+        load = LayerExpertLoad(bank.physical_load[0], bank.load_rows)
+        load.record(torch.tensor([[0]]))
+        assert bank.physical_load[0, 0].item() == 1
     # Without load recording there is nothing to reset and nothing is touched.
     start_expert_load_window(SimpleNamespace())
 
@@ -1753,7 +1783,9 @@ def test_expert_load_snapshot_reads_then_zeroes_on_the_execution_stream():
         ep_rank=1,
         ep_rank_nodes=(0, 0),
     )
-    placement.enable_load_recording(Mapping(rank=1, world_size=2, moe_ep_size=2))
+    placement.enable_load_recording(
+        Mapping(rank=1, world_size=2, moe_ep_size=2), local_rows=False, windowed=False
+    )
     placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5], [0, 4, 0, 4]]))
     streams: list = []
 
@@ -1776,7 +1808,7 @@ def test_expert_load_snapshot_reads_then_zeroes_on_the_execution_stream():
         with mock.patch.object(
             torch.distributed, "all_reduce", side_effect=AssertionError("collective")
         ):
-            snapshot = handle.snapshot_expert_load()
+            snapshot = handle.snapshot_expert_load(draft=False)
     finally:
         expert_location.set_global_expert_location_metadata(None)
     assert streams == ["execution-stream"]
@@ -1825,7 +1857,7 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
             complete_pending_drafting=lambda: None,
         )
     )
-    handle.apply_expert_placement((0,), rows, moves)
+    handle.apply_expert_placement((0,), rows, moves, draft=False)
     assert trace == [
         ("stream", stream),
         ("apply", (0,), [[0, 0, 1, 2]], moves),
@@ -1839,7 +1871,7 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
         )
     )
     with pytest.raises(RuntimeError, match="--enable-eplb"):
-        handle.apply_expert_placement((0,), rows, moves)
+        handle.apply_expert_placement((0,), rows, moves, draft=False)
 
 
 def test_device_rejects_storage_commands_before_submitting_any_work():

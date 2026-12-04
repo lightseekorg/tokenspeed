@@ -40,6 +40,11 @@ from tokenspeed_kernel.signature import (
     format_signature,
     tensor_format,
 )
+from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
+    KdaPrefillPlan,
+    build_kda_prefill_plan,
+    refresh_kda_prefill_plan,
+)
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
@@ -111,8 +116,31 @@ class KdaPrefillResult:
 
 
 @dataclass(frozen=True)
+class KdaPrefillConv:
+    """The causal convolution (with SiLU) a prefill applies to q, k and v first.
+
+    Attributes:
+        weight: ``[3 * heads * key_dim, width]`` taps over the packed
+            ``[q | k | v]`` channels, without bias.
+        states: Channel-major ``[blocks, 3 * heads * key_dim, >= width - 1]``
+            windows: the inputs just before each block's sequence, oldest
+            first. Each sequence's block receives its last inputs.
+        blocks: ``[num_sequences]`` window block of each sequence; negative
+            for none, which reads zeros and writes nothing.
+        has_history: ``[num_sequences]`` bool, whether a sequence resumes from
+            its block's window rather than from zeros.
+    """
+
+    weight: torch.Tensor
+    states: torch.Tensor
+    blocks: torch.Tensor
+    has_history: torch.Tensor
+
+
+@dataclass(frozen=True)
 class KdaOutputNorm:
-    """The gated RMSNorm a KDA layer applies to its attention output.
+    """The gated RMSNorm a KDA (or sigmoid-gated GDN) layer applies to its
+    attention output.
 
     ``out = rmsnorm(core) * weight * sigmoid(gate)`` per head over ``head_dim``,
     in FP32 on the BF16 core output, rounded once to the output dtype.
@@ -268,19 +296,15 @@ KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS = 12
 
 @dataclass(frozen=True)
 class KdaRetainedRecords:
-    """Request-owned records and lengths, packed QKV and validity metadata.
+    """Request-owned records and lengths, packed QKV and query boundaries.
 
     history owns FP32 U/K/decay and accepted lengths. original_qkv optionally
-    receives pre-convolution inputs. metadata is INT64 [batch, 3] containing
-    slot/generation/absolute start; stamps is INT64 [slots, ring_capacity, 2].
-    Stamp capacity is independent of history capacity. query_start_loc gives
-    packed request boundaries. Tensor contents may be refreshed in place.
+    receives pre-convolution inputs. query_start_loc gives packed request
+    boundaries. Tensor contents may be refreshed in place.
     """
 
     original_qkv: torch.Tensor | None
     history: KdaRetainedHistory
-    metadata: torch.Tensor
-    stamps: torch.Tensor
     query_start_loc: torch.Tensor
 
 
@@ -314,6 +338,9 @@ def kda_paged_prefill(
     override: str | None = None,
     solution: str | None = None,
     recurrent_layout: str | None = None,
+    plan: KdaPrefillPlan | None,
+    plan_layer: int,
+    conv: KdaPrefillConv | None = None,
 ) -> KdaPrefillResult:
     """Run packed KDA prefill through capability-based kernel selection.
 
@@ -337,6 +364,14 @@ def kda_paged_prefill(
         solution: Optional registered solution name.
         recurrent_layout: Layout of the backend-owned recurrent state; the
             platform default when omitted.
+        plan: Launch schedules built once from ``cu_seqlens`` and shared by
+            the batch's layers, for kernels with the ``prefill_plan`` trait,
+            or None for a call that plans alone.
+        plan_layer: This launch's row in ``plan``; distinct per launch, 0
+            without a plan.
+        conv: Optional causal convolution to apply to q, k and v first, which
+            are then views of the packed pre-convolution rows. Only kernels
+            for which ``kda_paged_prefill_fuses_conv`` holds accept it.
 
     Returns:
         Packed output and FP32 final state, in the caller's
@@ -367,9 +402,7 @@ def kda_paged_prefill(
             "KDA cu_seqlens_cpu must be a host int64 tensor with one entry "
             f"per cu_seqlens boundary; got {type(cu_seqlens_cpu).__name__}"
         )
-    if solution == "fla":
-        solution = "triton"
-    capacity_kwargs = {}
+    kernel_kwargs = {}
     if capacity is not None:
         capacity.validate(cu_seqlens_cpu, q.shape[1])
     kernel = select_kernel(
@@ -386,7 +419,16 @@ def kda_paged_prefill(
     if capacity is not None and not supports_capacity:
         raise ValueError("Selected KDA kernel does not support planning capacity")
     if supports_capacity:
-        capacity_kwargs["capacity"] = capacity
+        kernel_kwargs["capacity"] = capacity
+    if spec is not None and True in spec.traits.get("prefill_plan", ()):
+        kernel_kwargs["plan"] = plan
+        kernel_kwargs["plan_layer"] = plan_layer
+    elif plan is not None:
+        raise ValueError("Selected KDA kernel does not take a prefill plan")
+    if conv is not None:
+        if spec is None or True not in spec.traits.get("prefill_conv", ()):
+            raise ValueError("Selected KDA kernel does not apply a prefill conv")
+        kernel_kwargs["conv"] = conv
     supported = None if spec is None else spec.traits.get("recurrent_layout")
     # Kernels that declare no layout consume the caller's state as it is.
     relayout = supported is not None and recurrent_layout not in supported
@@ -404,12 +446,62 @@ def kda_paged_prefill(
         cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu,
         lower_bound=lower_bound,
-        **capacity_kwargs,
+        **kernel_kwargs,
     )
     if relayout:
         # Hand the final state back in the caller's layout (a view; no copy).
         return KdaPrefillResult(result.out, result.final_state.transpose(-1, -2))
     return result
+
+
+def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
+    """Whether the prefill kernel selected for ``solution`` reads a shared plan.
+
+    This initialization-time probe selects as ``kda_paged_prefill`` does for
+    ``dtype`` activations, without allocating or launching. When it holds, a
+    caller that scans one batch in several layers builds the plan once
+    (``build_kda_prefill_plan``) and passes each launch its own ``plan_layer``.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get("prefill_plan", ())
+
+
+def kda_paged_prefill_fuses_conv(
+    dtype: torch.dtype, *, override: str | None = None, solution: str | None = None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects accepts ``conv``.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        override/solution: As passed to ``kda_paged_prefill``.
+
+    Returns:
+        True when that kernel applies a ``KdaPrefillConv`` to its inputs, so
+        the caller may skip the separate convolution.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+            override=override,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get("prefill_conv", ())
 
 
 def kda_fused_paged_verify(
@@ -439,8 +531,8 @@ def kda_fused_paged_verify(
     """Append candidates to retained history and return packed attention output.
 
     mixed_qkv and convolution inputs describe packed pre-convolution rows.
-    retained_records supplies request-owned history, private live destinations,
-    packed request boundaries and candidate validity stamps. read_indices
+    retained_records supplies request-owned history, private live destinations
+    and packed request boundaries. read_indices
     identifies immutable source pages; convolution reads them. The round's
     history must already be prepared (resolve_kda_batched_retained_prepare):
     verify reads each row's live page as its dense base, applies its accepted
@@ -674,14 +766,10 @@ def kda_materialize_retained_state(
     source_indices: torch.Tensor,
     recurrent_layout: str,
 ) -> None:
-    """Apply accepted history to gathered dense state in place.
+    """Apply accepted retained history to gathered dense state in place.
 
-    recurrent is the [request, head, V, K] gather output (K,V for k_major).
-    source_indices holds each row's source page, and history.record_slots its
-    records and the count history.length gives. Rows with nonpositive source
-    pages are skipped. The count stays as it is: every layer of a request
-    shares it, so the caller clears it once every layer has gathered
-    (kda_reset_retained_length), on the same stream.
+    Leaves ``history.length`` unchanged (clear once after the last layer via
+    ``kda_reset_retained_length``). Out-of-range counts leave the row untouched.
     """
     from tokenspeed_kernel.ops.attention.kda._retained import materialize
 
@@ -690,34 +778,6 @@ def kda_materialize_retained_state(
         history=history,
         source_indices=source_indices,
         recurrent_layout=recurrent_layout,
-        paged=False,
-    )
-
-
-def kda_materialize_retained_pages(
-    recurrent_pool: torch.Tensor,
-    *,
-    history: KdaRetainedHistory,
-    source_indices: torch.Tensor,
-    recurrent_layout: str,
-) -> None:
-    """Fold each request's accepted records into its private page.
-
-    recurrent_pool holds [page, head, V, K] state (K,V for k_major).
-    source_indices lists one physical page per history.record_slots entry.
-    Positive pages and their slots must be unique. Rows with nonpositive pages
-    are skipped. Every layer of a request shares its count, which this leaves
-    as it is: the caller clears it once every layer has folded
-    (kda_reset_retained_length), on the same stream.
-    """
-    from tokenspeed_kernel.ops.attention.kda._retained import materialize
-
-    materialize(
-        recurrent_pool,
-        history=history,
-        source_indices=source_indices,
-        recurrent_layout=recurrent_layout,
-        paged=True,
     )
 
 
@@ -750,23 +810,12 @@ def kda_reset_retained_length(
 def resolve_kda_batched_retained_commit(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
-    """Resolve retained cross-layer convolution and count publication.
+    """Resolve cross-layer retained conv update and shared count publication.
 
-    Returns a callable or None for unsupported geometry/platform. Its uint64
-    [layers, 12] descriptors hold QKV/conv pointers, the page count, QKV row,
-    conv page, conv channel and conv tap strides, then the recurrent state
-    pointer and its page, head, value and key strides, in elements.
-    record_slots selects each request's slot in replay_length, the count
-    every layer shares. The first launch reads it in every layer; a second,
-    one-dimensional launch then writes each carried request's count once: the
-    records its verify read (the count, or 0 when it lies outside
-    [0, history_capacity - draft_token_num]) plus its acceptance. A request
-    whose slot is set in request_stopped ended in this forward: its accepted
-    records are folded into its live page and its count is cleared. One
-    whose commit a layer that carried it rejects instead is reported as
-    ``REQUEST_ENDED_INCOMPLETE`` in request_ends, the forward's per-row
-    ``apply_stop_conditions`` report. Metadata and all pointers remain stable
-    during CUDA graph capture.
+    Returns a callable or ``None`` if unsupported. Launch 1 updates conv (and
+    folds rows whose ``request_slots`` entry is set in ``request_stopped`` into
+    their live pages); launch 2 writes each carried ``record_slots`` count once
+    (``eff + acceptance``, or ``0`` if stopped).
     """
     return _resolve_batched_retained(
         "kda_retained_commit",
@@ -780,26 +829,31 @@ def resolve_kda_batched_retained_commit(
 def resolve_kda_batched_retained_prepare(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
-    """Resolve the cross-layer fold that readies retained history for verify.
+    """Resolve the cross-layer launch that readies retained history for verify.
 
-    Returns a callable or None for unsupported geometry/platform. It takes the
-    commit's descriptors, layer groups, record slots, FP32 records and shared
-    counts, plus [groups, requests] source and live pages, the packed
-    boundaries and the window (draft_token_num) of the verify that follows.
-    A request's count H overflows when it lies outside
-    [0, capacity - draft_token_num]; the verify and the commit then apply no
-    record, so a verify sees at most capacity - draft_token_num records a
-    request. In each layer, an overflowing request gets the source state with
-    records [0, H) applied in its live page; otherwise a request whose live
-    page differs from its source in the layer's group gets the source state
-    copied, with no record applied. One launch decides and copies, and only
-    reads the counts: the commit alone writes them. Run it once per verify
-    round, after the round's pages, boundaries and record slots are
-    refreshed and before any layer's verify: a second run would copy the
-    unchanged source over the fold.
+    Returns a callable or ``None`` if unsupported. Run once per verify round
+    before forward (read-only on counts): folds overflowing counts into the
+    live page and copies the dense base when ``live != source``.
     """
     return _resolve_batched_retained(
         "kda_retained_prepare",
+        dtype,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        recurrent_layout=recurrent_layout,
+    )
+
+
+def resolve_kda_batched_retained_materialize(
+    dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
+):
+    """Resolve the cross-layer in-place fold for retracted victim pages.
+
+    Returns a callable or ``None`` if unsupported. Folds CSR-grouped victim
+    rows in place, leaving out-of-range counts untouched.
+    """
+    return _resolve_batched_retained(
+        "kda_retained_materialize",
         dtype,
         num_heads=num_heads,
         head_dim=head_dim,
@@ -868,6 +922,7 @@ def kda_retained_supported(
     if (
         conv_kernel_size != 4
         or resolve_kda_batched_retained_prepare(dtype, **geometry) is None
+        or resolve_kda_batched_retained_materialize(dtype, **geometry) is None
         or resolve_kda_batched_retained_commit(dtype, **geometry) is None
     ):
         return False
@@ -909,20 +964,26 @@ import tokenspeed_kernel.ops.attention.kda.gluon  # noqa: E402,F401
 
 __all__ = [
     "KdaOutputNorm",
+    "KdaPrefillConv",
+    "KdaPrefillPlan",
     "KdaPrefillResult",
     "apply_kda_output_norm",
     "kda_fused_paged_verify_fuses_producers",
     "KdaRetainedHistory",
     "KdaRetainedRecords",
     "KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS",
-    "kda_materialize_retained_pages",
     "kda_materialize_retained_state",
     "kda_reset_retained_length",
     "resolve_kda_batched_retained_commit",
+    "resolve_kda_batched_retained_materialize",
     "resolve_kda_batched_retained_prepare",
     "kda_retained_supported",
+    "build_kda_prefill_plan",
+    "kda_prefill_takes_plan",
+    "refresh_kda_prefill_plan",
     "kda_recurrent_layout",
     "kda_paged_prefill",
+    "kda_paged_prefill_fuses_conv",
     "kda_fused_paged_verify",
     "kda_fused_paged_verify_uses_split_producers",
     "kda_verify_conv_update",

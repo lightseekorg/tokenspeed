@@ -1404,18 +1404,39 @@ class SinglePassMultiCTARadixTopKKernel:
             if cutlass.const_expr(ctas_per_group > 1):
                 iter_var = iter_var + cutlass.Int32(1)
 
-        # End-of-kernel cleanup (FlashInfer-style): CTA 0 resets state so the
-        # next kernel call can use torch.empty instead of torch.zeros.
+        # End-of-kernel cleanup (FlashInfer's RadixGroupResetStateLastCTA):
+        # each CTA marks its exit on the arrival counter, and the LAST CTA to
+        # exit resets the group's state for the next launch. Resetting from
+        # CTA 0 is racy: it can pass the final barrier and zero the counter
+        # while a peer that has already arrived still polls for the barrier
+        # target, and that peer then spins on 0 forever.
         if cutlass.const_expr(ctas_per_group > 1):
-            if cta_in_group == 0:
+            arrival_counter_ptr = state_base_ptr + cutlass.Int32(_ARRIVAL_COUNTER)
+            cute.arch.barrier()
+            if tidx == 0:
+                # Release-ordered exit mark: fence, then a relaxed RMW that
+                # returns the count before this CTA's exit.
+                fence_acq_rel_gpu()
+                arrivals_before = cutlass.Int32(
+                    cute.arch.atomic_add(
+                        ptr=arrival_counter_ptr.llvm_ptr,
+                        val=cutlass.Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                )
+                s_scalars[0] = cutlass.Int32(0)
+                if arrivals_before + 1 == (barrier_phase + 1) * ctas_per_group:
+                    s_scalars[0] = cutlass.Int32(1)
+            cute.arch.barrier()
+            if s_scalars[0] == 1:
                 hist_total = cutlass.const_expr(3 * self.radix)
                 for i in range(tidx, hist_total, num_threads):
                     state_row[i] = cutlass.Int32(0)
+                # Every thread's clears land before thread 0 publishes the reset.
+                cute.arch.barrier()
                 if tidx == 0:
-                    st_release_gpu(
-                        state_base_ptr + cutlass.Int32(_ARRIVAL_COUNTER),
-                        cutlass.Int32(0),
-                    )
+                    st_release_gpu(arrival_counter_ptr, cutlass.Int32(0))
 
         griddepcontrol_launch_dependents()
 

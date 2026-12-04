@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
+from tokenspeed_kernel.ops.attention.prologue import packed_mxfp8_row_bytes
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import (
@@ -111,6 +112,12 @@ class MLAConfig(SoftmaxAttnConfig):
             ),
         )
 
+    def cache_row_elements(self, config: AttnConfig) -> int:
+        """Stored latent-row elements, including packed scale bytes and padding."""
+        if config.kv_cache_dtype is torch.uint8 and config.kv_cache_mxfp8:
+            return packed_mxfp8_row_bytes(self.kv_cache_dim)
+        return self.kv_cache_dim
+
     def cache_cell_size(self, config: AttnConfig) -> int:
         if config.kv_cache_quant_method == "per_token_head":
             cell_size = (
@@ -119,7 +126,7 @@ class MLAConfig(SoftmaxAttnConfig):
                 + 1 * torch._utils._element_size(torch.float32)
             )
         else:
-            cell_size = (
-                self.kv_lora_rank + self.qk_rope_head_dim
-            ) * torch._utils._element_size(config.kv_cache_dtype)
+            cell_size = self.cache_row_elements(config) * torch._utils._element_size(
+                config.kv_cache_dtype
+            )
         return cell_size

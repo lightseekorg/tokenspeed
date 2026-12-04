@@ -120,6 +120,10 @@ def resolve_dtype(kv_cache_dtype_str: str) -> torch.dtype:
     elif kv_cache_dtype_str == "mxfp8":
         # fp8-e4m3 data; the UE8M0 scale sidecar lives in the pool's scale buffers (kv_cache_mxfp8)
         return torch.float8_e4m3fn
+    elif kv_cache_dtype_str == "nvfp4":
+        # Packed E2M1 pairs; the pool stores uint8 payloads of half the head
+        # dim plus one E4M3 scale byte per 16 channels (Qwen4-Exp QSA only).
+        return torch.float4_e2m1fn_x2
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype_str!r}")
 
@@ -272,17 +276,21 @@ class AttnConfig:
                 raise ValueError(
                     "DSA query context parallelism requires KVP equal to QCP"
                 )
-            if torch.device(self.device).type != "cuda":
-                raise ValueError("GPU query context parallelism requires CUDA")
-            # The sharded KV write gathers the rotated latent and stores it
-            # with latent_store, which writes native (bf16) rows only.
+            device_type = torch.device(self.device).type
+            if device_type != "cuda" and not (is_v41 and device_type == "npu"):
+                raise ValueError("QCP requires CUDA, or Ascend NPU for V4.1")
+            # The sharded write gathers BF16 rotated latent rows, then
+            # latent_store writes native rows or packs group-32 MXFP8 rows.
+            native_bf16 = (
+                self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
+            )
+            packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
             if not is_v41 and (
-                self.kv_cache_dtype is not torch.bfloat16
-                or self.kv_cache_mxfp8
+                not (native_bf16 or packed_mxfp8)
                 or self.kv_cache_quant_method != "none"
             ):
                 raise ValueError(
-                    "query context parallelism requires a bf16 KV cache; got "
+                    "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
                     f"{self.kv_cache_dtype} (mxfp8={self.kv_cache_mxfp8}, quant "
                     f"method {self.kv_cache_quant_method!r})"
                 )

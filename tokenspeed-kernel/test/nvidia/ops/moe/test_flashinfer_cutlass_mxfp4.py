@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_marlin_mxfp4_apply import _clamped_swiglu_moe_reference
+from tokenspeed_kernel.numerics.torch.moe import mxfp4_silu_moe_experts
 from tokenspeed_kernel.ops.tuning import autotune
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import make_mxfp4_moe_weights
@@ -100,8 +100,26 @@ def _case(num_tokens, seed):
         scale_range=(126, 127),
     )
     topk_ids, topk_weights = _routing(num_tokens, num_experts, top_k, generator)
-    expected = _clamped_swiglu_moe_reference(x, raw, topk_ids, topk_weights, limit)
-    unclamped = _clamped_swiglu_moe_reference(x, raw, topk_ids, topk_weights, None)
+    expected = mxfp4_silu_moe_experts(
+        x,
+        raw["w13_weight"],
+        raw["w13_scale"],
+        raw["w2_weight"],
+        raw["w2_scale"],
+        topk_ids,
+        topk_weights,
+        limit=limit,
+    )
+    unclamped = mxfp4_silu_moe_experts(
+        x,
+        raw["w13_weight"],
+        raw["w13_scale"],
+        raw["w2_weight"],
+        raw["w2_scale"],
+        topk_ids,
+        topk_weights,
+        limit=None,
+    )
     magnitude = expected.float().abs().max()
     assert (
         expected.float() - unclamped.float()

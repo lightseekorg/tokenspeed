@@ -25,7 +25,7 @@ import torch
 
 from tokenspeed.runtime.distributed.comm_backend import set_global_backend
 from tokenspeed.runtime.distributed.comm_backend.emulated import EmulatedRankBackend
-from tokenspeed.runtime.distributed.mapping import KVP_HISTORY_GROUP_NAME
+from tokenspeed.runtime.distributed.mapping import KVP_HISTORY_GROUP_NAME, Mapping
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
@@ -56,6 +56,18 @@ def workspace_token_capacity(
     if not batch_invariant_collectives:
         return oneshot_tokens
     return max(oneshot_tokens, min(max_num_tokens, MNNVL_TWOSHOT_MAX_TOKEN))
+
+
+def trtllm_workspace_groups(mapping: Mapping) -> list[tuple[int, ...]]:
+    """Multi-rank groups that get a trtllm all-reduce workspace, in arming order.
+
+    Every rank arms by role (MoE TP-EP group, then a distinct attention-TP
+    group): arming rendezvouses, so all ranks must arm in the same order.
+    """
+    groups = [mapping.moe.tp_ep_group]
+    if mapping.attn.tp_group != mapping.moe.tp_ep_group:
+        groups.append(mapping.attn.tp_group)
+    return [group for group in groups if len(group) > 1]
 
 
 @dataclass
@@ -262,8 +274,11 @@ class DistributedInitializer:
 
             discover_iris_world()
 
-        # Arm the trtllm AR workspaces; --force-deterministic-rsag overrides at dispatch.
-        if config.hidden_size > 0:
+        # Deterministic collectives do not consume the TRTLLM workspaces.
+        # Enabled fusion (explicit or auto-enabled) still needs those workspaces.
+        if config.hidden_size > 0 and (
+            not config.force_deterministic_rsag or config.comm_fusion_token_capacity > 0
+        ):
             from tokenspeed.runtime.distributed.comm_backend import (
                 get_global_backend,
             )
@@ -284,21 +299,17 @@ class DistributedInitializer:
                     ),
                     config.comm_fusion_token_capacity,
                 )
-                for group in {
-                    config.mapping.attn.tp_group,
-                    config.mapping.moe.tp_ep_group,
-                }:
-                    if len(group) > 1:
-                        ok = trtllm_ar.configure_group(
-                            rank=group.index(config.mapping.rank),
-                            group=group,
-                            max_token_num=max_workspace_tokens,
-                            hidden_dim=config.hidden_size,
-                        )
-                        logger.info(
-                            f"trtllm one-shot all-reduce for group {group!s}: "
-                            f"{('enabled' if ok else 'unavailable (NCCL fallback)')!s}",
-                        )
+                for group in trtllm_workspace_groups(config.mapping):
+                    ok = trtllm_ar.configure_group(
+                        rank=group.index(config.mapping.rank),
+                        group=group,
+                        max_token_num=max_workspace_tokens,
+                        hidden_dim=config.hidden_size,
+                    )
+                    logger.info(
+                        f"trtllm one-shot all-reduce for group {group!s}: "
+                        f"{('enabled' if ok else 'unavailable (NCCL fallback)')!s}",
+                    )
 
         logger.info(
             "Init comm buff end. Avail mem="

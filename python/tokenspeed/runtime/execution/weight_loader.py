@@ -18,14 +18,26 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from dataclasses import dataclass
+from pathlib import Path
+
 import torch
 
 from tokenspeed.runtime.configs.device_config import DeviceConfig
-from tokenspeed.runtime.configs.load_config import LoadConfig
+from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.weight_memory import backup_weights
-from tokenspeed.runtime.model_loader import get_model
-from tokenspeed.runtime.model_loader.weight_utils import require_unit_kv_scale_file
+from tokenspeed.runtime.model_loader import get_model_loader
+from tokenspeed.runtime.model_loader.loader import (
+    CheckpointFileSelection,
+    CheckpointShapeProvider,
+    DefaultModelLoader,
+    DummyModelLoader,
+)
+from tokenspeed.runtime.model_loader.weight_utils import (
+    require_unit_kv_scale_file,
+    safetensors_tensor_shapes,
+)
 from tokenspeed.runtime.utils import (
     get_available_gpu_memory,
     get_colorful_logger,
@@ -38,12 +50,87 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 logger = get_colorful_logger(__name__)
 
 
-class WeightLoader:
-    """Handles model weight loading from disk.
+@dataclass(frozen=True, kw_only=True)
+class LoadedModel:
+    """Weights and source metadata from one model initialization."""
 
-    This class is stateless and does not modify external state.
-    It returns LoadedModel with all necessary information.
+    model: torch.nn.Module
+    checkpoint_shapes: dict[str, tuple[int, ...]]
+
+
+def weights_region(
+    memory_saver_adapter: TorchMemorySaverAdapter,
+    server_args: ServerArgs,
+    *,
+    device: str,
+    is_draft_worker: bool,
+):
+    """The memory-saver region a model's weights are allocated in.
+
+    Weights made after loading from other weights (a draft's quantized copy
+    of the target's LM head) allocate here as well, so ``weights``
+    release/resume covers them like the loaded ones.
+
+    Args:
+        memory_saver_adapter: The model runner's memory saver adapter.
+        server_args: Server arguments.
+        device: Device type ("cuda", "npu", "cpu").
+        is_draft_worker: Whether these are draft allocations; frozen drafts
+            keep CPU backup even when target weights use discard.
     """
+    # Shared target/draft tensors keep their original allocation policy.
+    # Frozen draft allocations are backed up even when the target is discarded.
+    draft_policy = server_args.model_update_draft_weights
+    if device == "npu" and not is_draft_worker and draft_policy is None:
+        # An Ascend disk update can replace the target without an SDK.
+        # A real draft worker still needs an explicit backup policy.
+        draft_policy = "retain"
+    return memory_saver_adapter.region(
+        tag="weights",
+        enable_cpu_backup=backup_weights(
+            policy=server_args.weight_memory_policy,
+            is_draft=is_draft_worker,
+            draft_policy=draft_policy,
+        ),
+    )
+
+
+class WeightLoader:
+    """Load weights and retain source metadata needed for later disk updates."""
+
+    @staticmethod
+    def checkpoint_shapes(
+        model_config: ModelConfig, model: torch.nn.Module
+    ) -> dict[str, tuple[int, ...]]:
+        """Read optional local headers for dummy/config-only startup.
+
+        Dummy/config-only startup does not download weights. If its source
+        already contains safetensors, preserve the same reload preflight as a
+        normal load, without a second remote checkpoint resolution.
+        """
+        source = Path(model_config.model_path)
+        if not source.is_dir() or not any(source.glob("*.safetensors")):
+            return {}
+        # Dummy startup can run while its checkpoint is still being written.
+        try:
+            loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.SAFETENSORS))
+            _, files, _ = loader._prepare_weights(
+                str(source),
+                revision=model_config.revision,
+                fall_back_to_pt=False,
+                weight_files=(
+                    model.checkpoint_weight_files
+                    if isinstance(model, CheckpointFileSelection)
+                    else None
+                ),
+            )
+            return safetensors_tensor_shapes(files)
+        except (OSError, ValueError, RuntimeError, LookupError, TypeError) as error:
+            logger.warning(
+                f"Cannot read optional dummy checkpoint metadata from {source}: {error}; "
+                "later reloads will validate new shards without a held-source shape comparison"
+            )
+            return {}
 
     @staticmethod
     def load_model(
@@ -54,7 +141,28 @@ class WeightLoader:
         memory_saver_adapter: TorchMemorySaverAdapter,
         checkpoint_load_group: tuple[int, ...] | None,
         is_draft_worker: bool,
-    ):
+    ) -> torch.nn.Module:
+        """Load weights and return the initialized model."""
+        return WeightLoader.load_model_with_metadata(
+            model_config=model_config,
+            server_args=server_args,
+            device=device,
+            gpu_id=gpu_id,
+            memory_saver_adapter=memory_saver_adapter,
+            checkpoint_load_group=checkpoint_load_group,
+            is_draft_worker=is_draft_worker,
+        ).model
+
+    @staticmethod
+    def load_model_with_metadata(
+        model_config: ModelConfig,
+        server_args: ServerArgs,
+        device: str,
+        gpu_id: int,
+        memory_saver_adapter: TorchMemorySaverAdapter,
+        checkpoint_load_group: tuple[int, ...] | None,
+        is_draft_worker: bool,
+    ) -> LoadedModel:
         """Load model from disk.
 
         Args:
@@ -64,13 +172,13 @@ class WeightLoader:
             gpu_id: GPU ID
             memory_saver_adapter: Memory saver adapter
             checkpoint_load_group: Global ranks loading this model together,
-                for a distributed loader's collectives; None means every
+                used to coordinate checkpoint reads; None means every
                 rank. See ``LoadConfig.checkpoint_load_group``.
             is_draft_worker: Whether these are draft allocations; frozen drafts
                 keep CPU backup even when target weights use discard.
 
         Returns:
-            LoadedModel with model and dtype
+            The initialized model and its source tensor shapes for disk reloads.
         """
         if (
             server_args.kv_cache_dtype == "fp8_e4m3"
@@ -100,24 +208,15 @@ class WeightLoader:
             checkpoint_load_group=checkpoint_load_group,
         )
 
-        # Shared target/draft tensors keep their original allocation policy.
-        # Frozen draft allocations are backed up even when the target is discarded.
-        draft_policy = server_args.model_update_draft_weights
-        if device == "npu" and not is_draft_worker and draft_policy is None:
-            # An Ascend disk update can replace the target without an SDK.
-            # A real draft worker still needs an explicit backup policy.
-            draft_policy = "retain"
-        with memory_saver_adapter.region(
-            tag="weights",
-            enable_cpu_backup=backup_weights(
-                policy=server_args.weight_memory_policy,
-                is_draft=is_draft_worker,
-                draft_policy=draft_policy,
-            ),
+        with weights_region(
+            memory_saver_adapter,
+            server_args,
+            device=device,
+            is_draft_worker=is_draft_worker,
         ):
-            model = get_model(
+            loader = get_model_loader(load_config)
+            model = loader.load_model(
                 model_config=model_config,
-                load_config=load_config,
                 device_config=DeviceConfig(device),
             )
             initialize_engram = getattr(model, "initialize_engram", None)
@@ -142,4 +241,11 @@ class WeightLoader:
             f"mem={get_available_gpu_memory(device, gpu_id):.2f} GB",
         )
 
-        return model
+        if isinstance(loader, CheckpointShapeProvider):
+            shapes = loader.checkpoint_shapes
+        elif isinstance(loader, DummyModelLoader):
+            shapes = WeightLoader.checkpoint_shapes(model_config, model)
+        else:
+            # Rank-local state and custom formats need not use checkpoint shapes.
+            shapes = {}
+        return LoadedModel(model=model, checkpoint_shapes=dict(shapes))

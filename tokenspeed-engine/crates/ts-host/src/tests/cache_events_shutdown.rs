@@ -105,6 +105,8 @@ class LogprobConfig:
     enable_output_logprobs: bool = False
     supports_prompt_logprobs: bool = False
     logprob_order: str = 'torch'
+    blockwise_logprob_order: bool = False
+    full_vocab_top_k: int = 0
     pipeline_parallel: bool = False
     disaggregated: bool = False
 
@@ -146,6 +148,7 @@ class CpuConfig:
     grammar: object = None
     eplb: object = None
     epd_receive_enabled: bool = False
+    epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
     metrics_prometheus_dir: object = None

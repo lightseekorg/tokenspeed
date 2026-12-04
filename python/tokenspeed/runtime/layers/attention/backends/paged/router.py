@@ -267,6 +267,8 @@ class CacheGroupRouter(AttentionBackend):
     def validate_cache_pool(self, cache_pool: CachePool) -> None:
         super().validate_cache_pool(cache_pool)
         self._learn(cache_pool)
+        for gid, leaf in self.leaves.items():
+            leaf.validate_cache_group_read_range(cache_pool, gid)
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         """A first bind builds and binds the leaves; every bind drops the tables."""
@@ -275,13 +277,13 @@ class CacheGroupRouter(AttentionBackend):
             self._geometry = geometry
             self._forget_bound_pool_state()
         else:
-            self.bind(
-                geometry,
-                {
-                    gid: self._leaf_factory(gid, geometry.granularity_of(gid))
-                    for gid in group_ids
-                },
-            )
+            leaves = {
+                gid: self._leaf_factory(gid, geometry.granularity_of(gid))
+                for gid in group_ids
+            }
+            for gid, leaf in leaves.items():
+                leaf.validate_cache_group_read_range(cache_pool, gid)
+            self.bind(geometry, leaves)
             for leaf in self.leaves.values():
                 leaf.set_cache_pool(cache_pool)
         super()._publish_cache_pool(cache_pool)
@@ -942,6 +944,8 @@ class CacheGroupRouter(AttentionBackend):
     ) -> torch.Tensor:
         """Scratch-buffer slot resolve over the full-history table (side
         writes that must not clobber the published step window)."""
+        if out.dtype != GROUP_WRITE_SLOT_DTYPE:
+            raise ValueError("draft write slots require an int64 destination")
         view = self.draft_history_view()
         if view.table.is_cuda:
             from tokenspeed.runtime.execution.cache_loc_kernel import (
@@ -966,7 +970,7 @@ class CacheGroupRouter(AttentionBackend):
         pages = view.table[:bs].to(torch.int64).gather(1, page_idx)
         locs = pages * view.page_size + pos % view.page_size
         locs = torch.where(overflow | (pages <= 0), torch.zeros_like(locs), locs)
-        out[: bs * num_tokens].copy_(locs.reshape(-1).to(out.dtype))
+        out[: bs * num_tokens].copy_(locs.reshape(-1))
         return out
 
     def publish_draft_step_locations(
@@ -1210,6 +1214,14 @@ class CacheGroupRouter(AttentionBackend):
         # A sink dropped by any leaf is a sink dropped, as for the window.
         return bool(self.leaves) and all(
             leaf.supports_layer_window_sink for leaf in self.leaves.values()
+        )
+
+    @property
+    def supports_draft_forward_batch_invariance(self) -> bool:
+        # A leaf that never reads the flag leaves its groups batch-dependent.
+        return bool(self.leaves) and all(
+            leaf.supports_draft_forward_batch_invariance
+            for leaf in self.leaves.values()
         )
 
     @property

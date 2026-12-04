@@ -160,6 +160,7 @@ def main() -> None:
         lengths,
         placement=CachePlacement(64, pages, (rank,), 0),
         **kw,
+        logits_dtype=torch.float32,
     )
     local = (
         full.reshape(pages, 64, 132)[[0] + list(range(rank + 1, pages, len(group)))]
@@ -175,6 +176,7 @@ def main() -> None:
         lengths,
         placement=CachePlacement(64, pages, group, rank),
         **kw,
+        logits_dtype=torch.float32,
     )
     # Mandatory candidates have equal scores; compare sets, not tie order.
     torch.testing.assert_close(
@@ -199,6 +201,7 @@ def main() -> None:
         plan=dsa_plan(page_size=64, seq_lens_2d=seq2d),
         solution="deep_gemm",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     # Main's native indexer has no forced-window arguments. Compare its
     # unforced policy separately; the checks above exercise mandatory windows.
@@ -211,6 +214,7 @@ def main() -> None:
         lengths,
         placement=CachePlacement(64, pages, group, rank),
         **{**kw, "initial_tokens": 0, "local_tokens": 0},
+        logits_dtype=torch.float32,
     )
     expected_slots = torch.where(
         unforced >= 0,
@@ -237,6 +241,7 @@ def main() -> None:
         lengths,
         placement=CachePlacement(64, pages, (rank,), 0),
         **kw,
+        logits_dtype=torch.float32,
     )
     result, lens = select_dsa_topk(
         q,
@@ -247,6 +252,7 @@ def main() -> None:
         lengths,
         placement=CachePlacement(64, pages, group, rank),
         **kw,
+        logits_dtype=torch.float32,
     )
     # Mandatory candidates have equal scores; compare sets, not tie order.
     torch.testing.assert_close(
@@ -336,7 +342,6 @@ def main() -> None:
     backend.slot_order = "selection"
     # configure_runtime's probe verdicts on a BF16 cache.
     backend._dcp_decode_records_core = False
-    backend._kvp_decode_solution = None
     # A three-row verify without causal lengths: decode derives them from seq_lens_k.
     backend.is_draft = False
     backend.spec_num_tokens = 3
@@ -373,6 +378,7 @@ def main() -> None:
             lengths,
             placement=CachePlacement(64, pages, (rank,), 0),
             **kw,
+            logits_dtype=torch.float32,
         )
         result, lens = select_dsa_topk(
             q,
@@ -383,6 +389,7 @@ def main() -> None:
             lengths,
             placement=CachePlacement(64, pages, group, rank),
             **kw,
+            logits_dtype=torch.float32,
         )
         torch.testing.assert_close(result.sort(-1).values, reference.sort(-1).values)
         torch.testing.assert_close(lens, ref_lens)
@@ -472,6 +479,7 @@ def main() -> None:
         k31_causal,
         placement=k31_sharded,
         page_size=64,
+        logits_dtype=torch.float32,
     )
     single, single_lens = select_dsa_topk(
         k31_q,
@@ -484,6 +492,7 @@ def main() -> None:
         max_logits_bytes=None,
         metadata=metadata,
         **k31_kw,
+        logits_dtype=torch.float32,
     )
     tiled, tiled_lens = select_dsa_topk(
         k31_q,
@@ -495,6 +504,7 @@ def main() -> None:
         placement=k31_sharded,
         max_logits_bytes=3 * 64 * 64 * 4,
         **k31_kw,
+        logits_dtype=torch.float32,
     )
     reference, ref_lens = select_dsa_topk(
         k31_q,
@@ -506,6 +516,7 @@ def main() -> None:
         placement=k31_unsharded,
         max_logits_bytes=None,
         **k31_kw,
+        logits_dtype=torch.float32,
     )
     torch.testing.assert_close(ref_lens, k31_causal.clamp(0, 2048).int())
     for result, lens in ((single, single_lens), (tiled, tiled_lens)):
@@ -529,6 +540,7 @@ def main() -> None:
         plan=dsa_plan(page_size=64, seq_lens_2d=seq2d),
         solution="deep_gemm",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     expected_slots = torch.where(
         single >= 0,

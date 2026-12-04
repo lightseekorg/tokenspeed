@@ -1,6 +1,10 @@
 # RFC 0004: Sharing cached prefixes between engines
 
-Status: Draft for discussion.
+Historical proposal. The original same-layout wire protocol and its independent
+Host and Device drivers have been retired. Current deployments use registered
+peer reads on both single-member and sharded replicas. The current wire,
+publication and DMA retirement rules are documented in
+[Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
 ## Summary
 
@@ -288,7 +292,10 @@ Device cache arena and its Host pool once at startup.
 Each reader rank runs at most four reads concurrently through the engine's
 thread-safe entry points. Workers share a queue and report each job only
 after its synchronous read returns; queued jobs retain their landing's pages
-too. Shutdown drains the queue and joins every worker before the transfer
+too. If a request is cancelled while a prefix is landing, stopping its P/D
+room does not retire the prefix read. The reader keeps the destination pages
+until the peer read finishes; a frozen versioned target stays pinned until its
+lease retires. A cancelled prefix is never published. Shutdown drains the queue and joins every worker before the transfer
 engine can unregister its memory.
 
 - Across nodes: RDMA, GPUDirect where the NIC and GPU allow it.
@@ -372,18 +379,19 @@ gain falls below a minimum fetch size.
 
 ### Engine roles and scope
 
-The first version covers every role, with
-attention TP and KV parallelism; replicated cache groups only, no KV-page
-sharding; no pipeline stages and no query context parallelism. It needs the
-Host tier (`--enable-kvstore`): the Host is half of the capacity a holder
-serves, and its layout is the field list both sides read by. A prefill
-replica that reuses a peer's prefix then transfers to its decode peer through
-the ordinary PD path. A decode replica holds and never reads: it serves the
-history it decoded, prompts and replies, so the next turn's prefill replica
-reads a reply instead of computing it, and its own prompts come from its
-prefill peer (RFC 0005, which also gives the decode role a Host tier under
-write-back). Hybrid models (sliding window, State checkpoints) are in scope
-through the holder's matchers.
+The original protocol covers replicated cache groups with attention TP and KV
+parallelism. Peer sharing requires a single pipeline stage and a single query
+context rank. A prefill replica keeps Host L2 and transfers its prompt to the
+decode replica through the [ordinary PD path](0005-runtime-pd-roles.md).
+A decode replica serves its prompt and generated history to peers. With
+TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`
+and `--peer-prefix-landing-tier device`. Keep prefix caching enabled and
+omit the Host write-back policy. This holder registers only its Device
+arena, including draft cache fields when present. Once a prefix leaves
+Device memory, the holder cannot serve it from L2. Retraction snapshots, if
+configured, remain private. A TP8/KVP8 prefill reader can reuse the
+resident history through the sharded peer protocol. The holder's matchers
+also support hybrid models with sliding windows and state checkpoints.
 
 Out of scope: a storage tier, a central owner, sharing across namespaces, and
 moving PD itself onto the new read entry point.
@@ -402,9 +410,48 @@ layout, pin, release) and `--peer-prefix-min-fetch-tokens` the smallest read
 worth a landing. Lease lifetimes, the lease limit and the read quarantine are
 fixed (`cache/peer.py`). A process draws a random nonzero 32-bit incarnation
 at startup, which its attention-TP members share. The engine host starts one
-transfer engine per rank with the Device arena and the Host pool registered,
+transfer engine per rank with the Device arena and any Host L2 pool registered,
 and the replica's members exchange their geometries over the rank mesh before
 serving.
+
+### WeightStore maintenance on Ascend
+
+The initial memory-saver configuration is a single-member Ascend P/D replica
+using Device Peer with local cache tiers, target discard and an explicitly
+versioned WeightStore checkpoint. The model recipe must identify a transferable
+state ABI and the retained DFlash draft. All ranks in the memory domain must
+agree on the memory transition protocol and on remappable Peer participation.
+
+A KV release closes discovery, new reader attempts and new pins. Granted
+leases still process completion and release messages. Peers in the remappable
+namespace retain holder pins until the reader reports actual READ retirement.
+An unknown retirement or a drain timeout leaves the affected memory mapped.
+When a release is refused before any deregistration, the old layout can reopen
+while the old hard pins are retained. A failed handoff after deregistration
+keeps the affected peers closed until they register a new layout.
+
+Every rank in the memory domain must unregister Peer memory before any rank
+unmaps KV. After a flushed WeightStore load commits, each rank restores and
+synchronizes its arena before registering the active layout with a fresh
+Mooncake session. If the transport returns a retired address, the rank retries
+with a bounded number of attempts. Discovery continues on the original logical
+endpoint. A reader with a cached holder layout can get a miss on the first
+request after holder-only maintenance. An empty offer ends that lookup and
+triggers discovery for the next request, keeping the original lookup budget.
+The request can compute the prefix locally.
+
+Readers must obtain a grant under the current generation before submitting a
+READ. Mooncake can retain remote descriptors keyed by transport address. A
+reader that has submitted work to an address fences off a different holder
+generation at that address for the lifetime of its native engine. The request
+computes the prefix locally. A fresh holder address or a subsequent reader KV
+remap allows a new READ.
+
+Every rank installs its prepared layout before Peer admission reopens.
+Dispatch stays paused across partial and complete memory resume calls until
+the controller explicitly resumes the scheduler after both endpoints wake.
+If registration fails anywhere after remap, the group cleans up its staged
+registrations and fails closed through the memory-transition error path.
 
 ### Observability
 

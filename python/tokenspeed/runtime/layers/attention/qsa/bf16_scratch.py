@@ -25,17 +25,27 @@ of a QSA sparse-attention layer over an FP8 E4M3 cache copies every cache page
 its requests' contexts span into a BF16 scratch, rewrites its selected slots to
 the scratch (``qsa_bf16_kv_scratch``) and attends there with the direct-slot
 CuTe kernel's BF16 path, one query row at a time, instead of the FP8 prefill
-kernel ``qsa_sparse_attention`` selects: FlashInfer FA2 by default on NVIDIA,
-where the CuTe kernel is registered for decode only, or the CuTe kernel's FP8
-path where a kernel override selects it for prefill too. The conversion is
-exact and the FP8 path reads the cache at unit scale, so both read the same
-K/V values and differ only in rounding. The cache itself stays FP8.
+kernel ``qsa_sparse_attention`` selects: by default the native FP8 CuTe
+prefill kernel (``cute_dsl_fp8_qsa_sparse_prefill``, which also rounds Q and P
+to FP8) on SM107 with twelve query heads per KV head and FlashInfer FA2
+otherwise, or the direct-slot CuTe kernel's FP8 path where a kernel override
+selects it. The conversion is exact and the FP8 path reads the cache at unit
+scale, so both read the same K/V values and differ only in rounding. The cache
+itself stays FP8.
 
 A call keeps the FP8 path unless it is a pure extend of the target with
 ``MIN_ROWS`` to ``max_rows`` query rows whose context fits the scratch and
 needs at most ``TOKENS_PER_ROW`` cache tokens per row (for a longer context
 the copy costs more than the BF16 kernel saves). Decode, verify, mixed
 batches and drafts always keep it.
+
+Where ``qsa_prefill_reads_fp8_cache`` holds (SM107, 24 query and 2 KV heads
+per rank), every pure extend of ``MIN_ROWS`` to ``max_rows`` rows instead
+reads the FP8 cache directly with the direct-slot CuTe kernel's FP8 prefill
+tactic, producing output bitwise equal to the scratch path's output, and its
+plan reserves only the output.
+The context gates guard only the copy, so this route also takes the longer
+contexts the scratch leaves to the default FP8 prefill kernel.
 
 The cache recipe reserves the scratch (``QSABf16ScratchPlan.nbytes``) from the
 KV cache budget before the pool is sized, and the target's QSA leaf allocates
@@ -57,6 +67,9 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_bf16_kv_scratch,
     qsa_bf16_scratch_pages,
     select_qsa_sparse_attention_kernel,
+)
+from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+    cute_dsl_blackwell_qsa_sparse_attention_prefill,
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import pdl_enabled
@@ -92,6 +105,8 @@ class QSABf16ScratchPlan:
         q_heads: Query heads per rank.
         capacity_pages: Scratch pages, the reserved page 0 included.
         max_rows: Query rows of the largest call the scratch serves.
+        reads_fp8_cache: Calls attend the FP8 cache directly, so only the
+            output is reserved.
     """
 
     page_size: int
@@ -100,10 +115,13 @@ class QSABf16ScratchPlan:
     q_heads: int
     capacity_pages: int
     max_rows: int
+    reads_fp8_cache: bool
 
     @property
     def nbytes(self) -> int:
         """Bytes of BF16 K and V, the int32 remapped slots and the BF16 output."""
+        if self.reads_fp8_cache:
+            return self.max_rows * self.q_heads * self.head_dim * 2
         kv_bytes = 2 * self.capacity_pages * self.page_size * self.kv_heads * 2
         slot_bytes = self.max_rows * SELECTED_WIDTH * 4
         output_bytes = self.max_rows * self.q_heads * 2
@@ -118,6 +136,7 @@ def plan_qsa_bf16_scratch(
     kv_heads: int,
     head_dim: int,
     q_heads: int,
+    reads_fp8_cache: bool,
 ) -> QSABf16ScratchPlan:
     """Size the scratch from the model length, the prefill chunk and the page.
 
@@ -133,6 +152,7 @@ def plan_qsa_bf16_scratch(
         kv_heads: KV heads per rank.
         head_dim: Head dimension.
         q_heads: Query heads per rank.
+        reads_fp8_cache: ``qsa_prefill_reads_fp8_cache`` for these heads.
 
     Returns:
         The plan the cache recipe reserves and the attention leaf allocates.
@@ -163,6 +183,7 @@ def plan_qsa_bf16_scratch(
         q_heads=q_heads,
         capacity_pages=1 + min(context_pages, row_pages),
         max_rows=max_rows,
+        reads_fp8_cache=reads_fp8_cache,
     )
 
 
@@ -224,7 +245,9 @@ class QSABf16PrefillScratch:
             ValueError: This platform has no CuTe DSL QSA attention kernel.
         """
         self.plan = plan
-        scratch_slots = plan.capacity_pages * plan.page_size
+        # Calls that read the FP8 cache copy nothing: K, V and the slots keep no rows.
+        reads_cache = plan.reads_fp8_cache
+        scratch_slots = 0 if reads_cache else plan.capacity_pages * plan.page_size
         self.k = torch.empty(
             (scratch_slots, plan.kv_heads, plan.head_dim),
             dtype=torch.bfloat16,
@@ -236,7 +259,9 @@ class QSABf16PrefillScratch:
         self.k[: plan.page_size].zero_()
         self.v[: plan.page_size].zero_()
         self.slots = torch.empty(
-            (plan.max_rows, SELECTED_WIDTH), dtype=torch.int32, device=device
+            (0 if reads_cache else plan.max_rows, SELECTED_WIDTH),
+            dtype=torch.int32,
+            device=device,
         )
         self.output = torch.empty(
             (plan.max_rows, plan.q_heads, plan.head_dim),
@@ -247,14 +272,23 @@ class QSABf16PrefillScratch:
         # this scratch, so it borrows the output (max_rows * q_heads *
         # head_dim / 2 entries): the remap reads it before attention writes.
         self.page_map = self.output.view(torch.int32).view(-1)
+        kv_probe = (
+            torch.empty(
+                (0, plan.kv_heads, plan.head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            )
+            if reads_cache
+            else self.k
+        )
         try:
             # The copy pays off through the CuTe kernel's BF16 path, which
             # also writes into ``self.output``; no other solution is wanted.
             self._attention: Callable[..., torch.Tensor] = (
                 select_qsa_sparse_attention_kernel(
                     self.output[:1],
-                    self.k,
-                    self.v,
+                    kv_probe,
+                    kv_probe,
                     self.slots[:1],
                     max_seqlen_q=1,
                     k_scale=None,
@@ -269,9 +303,17 @@ class QSABf16PrefillScratch:
                 "--enable-qsa-prefill-bf16-scratch needs the CuTe DSL QSA "
                 f"sparse-attention kernel (SM100 to SM107): {error}"
             ) from error
+        if reads_cache:
+            # Bypasses the registry: the FP8 prefill tactic has no registered entry.
+            self._attention = cute_dsl_blackwell_qsa_sparse_attention_prefill
+        route = (
+            "QSA prefill: FP8 cache read directly"
+            if reads_cache
+            else f"QSA BF16 prefill scratch: {plan.capacity_pages} pages x "
+            f"{plan.page_size} tokens"
+        )
         logger.info(
-            f"QSA BF16 prefill scratch: {plan.capacity_pages} pages x "
-            f"{plan.page_size} tokens, {plan.max_rows} rows, "
+            f"{route}, {plan.max_rows} rows, "
             f"{self.nbytes / (1 << 20):.1f} MiB reserved from the KV cache budget"
         )
 
@@ -293,7 +335,10 @@ class QSABf16PrefillScratch:
         lengths: QSAExtendLengths | None,
         scale: float,
     ) -> torch.Tensor | None:
-        """Attend over the scratch, or return None for the FP8 path.
+        """Attend over the scratch, or return None for the FP8 prefill kernel.
+
+        A plan that reads the FP8 cache attends it directly instead, without
+        the copy's capacity and ``TOKENS_PER_ROW`` gates.
 
         Args:
             q: BF16 queries ``[rows, q_heads, head_dim]``, real rows only.
@@ -323,35 +368,39 @@ class QSABf16PrefillScratch:
             or (q.is_cuda and torch.cuda.is_current_stream_capturing())
         ):
             return None
-        pages = qsa_bf16_scratch_pages(lengths.seq_lens, plan.page_size)
-        if (
-            pages > plan.capacity_pages
-            or (pages - 1) * plan.page_size > rows * TOKENS_PER_ROW
-        ):
-            return None
-        remapped = self.slots[:rows]
-        qsa_bf16_kv_scratch(
-            k_cache,
-            v_cache,
-            selected_slots,
-            page_table,
-            seq_lens,
-            num_requests=len(lengths.seq_lens),
-            page_size=plan.page_size,
-            scratch_pages=pages,
-            k_scratch=self.k,
-            v_scratch=self.v,
-            page_map=self.page_map,
-            out_slots=remapped,
-            enable_pdl=pdl_enabled(),
-            override=None,
-            solution=None,
-        )
+        if plan.reads_fp8_cache:
+            k, v, slots = k_cache, v_cache, selected_slots
+        else:
+            pages = qsa_bf16_scratch_pages(lengths.seq_lens, plan.page_size)
+            if (
+                pages > plan.capacity_pages
+                or (pages - 1) * plan.page_size > rows * TOKENS_PER_ROW
+            ):
+                return None
+            remapped = self.slots[:rows]
+            qsa_bf16_kv_scratch(
+                k_cache,
+                v_cache,
+                selected_slots,
+                page_table,
+                seq_lens,
+                num_requests=len(lengths.seq_lens),
+                page_size=plan.page_size,
+                scratch_pages=pages,
+                k_scratch=self.k,
+                v_scratch=self.v,
+                page_map=self.page_map,
+                out_slots=remapped,
+                enable_pdl=pdl_enabled(),
+                override=None,
+                solution=None,
+            )
+            k, v, slots = self.k, self.v, remapped
         output = self._attention(
             q,
-            self.k,
-            self.v,
-            remapped,
+            k,
+            v,
+            slots,
             scale=scale,
             max_seqlen_q=1,
             metadata_capacity_rows=None,

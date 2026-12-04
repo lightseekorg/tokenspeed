@@ -30,11 +30,13 @@ hierarchy, unimplemented):
    factorization (needs TP-invariant projection layouts on top of the
    vocab-block log-softmax of `alignment.trainer`).
 
-Two consequences of 3 are enforced at startup, so a model that cannot meet
-them is refused under rl-bitwise with the reason: MoE TP must be 1 (the
-slot-order MoE combine folds over the EP group inside the leaf), and the
-vocabulary must be a whole number of `BLOCKWISE_VOCAB_BLOCK`-wide blocks (the
-trainer's log-softmax folds fixed blocks). Switches that trade batch
+The standard RL policy enforces two consequences of 3 at startup: MoE TP
+must be 1 (the slot-order MoE combine folds over the EP group inside the
+leaf), and the vocabulary must be a whole number of
+`BLOCKWISE_VOCAB_BLOCK`-wide blocks (the trainer's log-softmax folds fixed
+blocks). Registered model policies define their own checkpoint storage and
+vocabulary requirements, while shared launch checks still apply to the
+resolved choices. Switches that trade batch
 invariance for speed are refused too: `--dense-fp8-small-m` (only batches
 inside the FP8 row windows project in FP8, so a row's bits follow the batch's
 row count) under rl-bitwise or `--batch-invariant-collectives`.
@@ -200,7 +202,8 @@ the trainer's vocabulary-shard width independently of serving TP: folding
 eight narrow partials is not the same FP32 arithmetic as folding four wide
 partials. Prompt and output logprobs share the selected operation; logits
 and sampled tokens are unchanged. The model's existing rl-bitwise vocabulary
-eligibility remains a multiple of 32768.
+eligibility under the standard policy remains a multiple of 32768. Registered
+model policies apply their own checkpoint vocabulary requirements.
 
 The invariance layers make a deployment agree with itself. Trainer alignment
 makes it agree with a different program: the training framework's forward,
@@ -349,6 +352,12 @@ Within one deployment they keep the contract as follows.
   `o_proj` / `down_proj` run replicated or at TP1. `resolve_numerics`
   therefore warns when head TP runs under `rl-bitwise` without
   `--tp-batch-invariant attn`.
+- Weight-only block FP8 supports the batch-invariant dense layout: the
+  column-parallel `down_proj` retains codes/scales and computes with BF16
+  activations over the full intermediate dimension. Its FP32 scale multiply
+  rounds weights to BF16 before multiplication. This does not relax the
+  unquantized attention-output requirement or admit activation-quantized dense
+  layouts.
 - Topology invariance across layouts is not promised beyond that: the
   vocab-sharded log-softmax and the trainer-aligned fold remain the deferred
   layers above, and a deployment advertising `rl-bitwise` with one of these
@@ -458,6 +467,77 @@ the current callers.
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
 
+### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
+
+Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served
+trajectory, so the draft's rows must not move with the batch. Two of its
+operators do, and the flag replaces them. It is off by default, also under
+`rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
+library GEMM.
+
+**The flag needs a bitwise envelope** (`--numerics rl-bitwise`) and is refused
+under `auto`. It replaces those two operators only. The draft's other GEMMs
+(`fc`, the query side of `qkv_proj`, `o_proj`, the MLP, the head projection)
+plan batch-invariantly under a bitwise envelope alone; under `auto` they use
+the library GEMM, whose row bits follow the batch's row count, so the drafted
+tokens would still depend on the co-batch.
+
+**A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
+per-layer K|V slice is planned at construction with
+`plan_dense_gemm(batch_invariant=True)`, which selects a leaf that
+declares the `batch_invariant` feature and produces BF16 output from BF16
+inputs. The kernel tree registers none: its only such leaf, on gfx950, writes
+FP32 output, so it cannot serve a BF16 draft. On every platform a provider
+comes from outside the tree; without one the planning fails when the draft
+model is built and the launch stops, as for any other missing provider (see
+[Initialization-time kernel plans](#initialization-time-kernel-plans)).
+
+**Supported and verified: a DFLASH GQA draft whose layers all use a sliding
+window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
+window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
+the launch when the draft model is built: another speculative algorithm, a
+DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
+quantized draft. None of these is verified.
+
+**The drafter attention backend must serve the flag.** Only `mha` and `triton`
+do. The MHA leaf reads the flag and passes it to every decode call, but the one
+decode kernel declaring `batch_invariant` is registered under the Triton
+solution, so a leaf pinned to `fa3`, `fa4` or `flashinfer` would fail kernel
+selection at its first draft decode. The leaf declares this as
+`supports_draft_forward_batch_invariance`, narrowed by its pinned solution as
+`supports_layer_window_sink` is, and `DFlash` checks it when it is built.
+`trtllm` and QSA do not read the flag, so their decode would stay
+batch-dependent while the K|V plan and the per-layer write follow it. In each
+case the launch stops. The check names the cause when the drafter's backend came
+from the target's `--attention-backend`, which the drafter takes only when
+`--drafter-attention-backend` is unset.
+
+* **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
+  argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
+  backend does not). It selects the `triton_invariant_mha_decode_with_kvcache`
+  leaf, which folds each row's keys in index order in one program, in place of
+  the adaptive leaf whose key-split count follows the batch and SM count;
+  selection fails rather than falling back, and no split schedule is passed.
+  The leaf has no split dimension, so it costs time where the batch leaves the
+  device underfilled: a windowed block draft takes 1.75x the adaptive leaf's
+  time at batch 1 and matches it from batch 8, and an unwindowed row over 4K to
+  128K keys takes 5x to 12x at batch 1 (`_triton/invariant_decode.py` lists the
+  measurements). It takes no logit cap and no q/k/v scales.
+* **Context K|V write.** The write multiplies the round's context rows, a count
+  the accepted lengths and the co-batch decide, by the draft's `qkv_proj`.
+  `DFlashAttention` plans the per-layer slice through
+  `plan_dense_gemm(batch_invariant=True)` at construction, so an unmet flag stops
+  the launch. Every round writes through the per-layer path: the stacked fused
+  write is off under the flag. Without the flag a round takes the fused write
+  when no prefill shares it, and that write rounds K once where the per-layer
+  write rounds it after the norm and again after the rotation. Left on, a
+  request's cache rows would follow whether another request prefills in its
+  round. The fused write needs one GEMM and one kernel launch for all layers;
+  the per-layer write needs a GEMM, a norm, a rotation and a scatter per layer.
+
+The flag changes these two operators only. The draft's other operators get
+their batch invariance from the numerics envelope.
+
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
 support from the leaves they planned (`CudaGraphSupport.from_plans`), so a
@@ -499,8 +579,9 @@ surface. A policy supplies its name, bitwise classification, launch resolver
 and checkpoint validator. Plugin discovery precedes CLI choices and launch
 validation; registrations update shared containers and roll back together if
 plugin loading fails. Every policy still passes the model profile gate.
-Only `rl-bitwise` inherits the RL switches and unquantized/vocab-block limits;
-a plugin owns its own policy without changing individual execution entry points.
+`rl-bitwise` uses the registered model policy when one exists, otherwise the
+standard RL switches and unquantized/vocab-block limits. A plugin owns its
+policy without changing individual execution entry points.
 
 The existing `gemm/mm` plan also accepts already quantized FP8 operands and
 canonical scales. Quantization stays in the caller's existing quantization
@@ -688,7 +769,49 @@ The envelope folds that combine in (alignment.trainer above), so the
 combination is accepted; `--enable-eplb` with the rank-order combine stays an
 `auto` launch. The load counters, the CPU-side algorithm and the P2P copies
 never enter the arithmetic; the dispatch algorithm stays static (required
-under rl-bitwise already) and drafts stay trivially placed.
+under rl-bitwise already). Drafts that opt in use their own placement and counters.
+
+## Model-owned RL arithmetic
+
+The public contract remains `--numerics rl-bitwise`. A model can implement it
+with a checkpoint-aware `RLNumericsPolicy`, registered through
+`register_model_rl_numerics(architecture, factory)`. The factory receives the
+checkpoint config, including explicit overrides, and returns a launch resolver
+and a checkpoint validator. Different architectures need not use identical
+rounding, precision, or logprob formulas to implement the same contract against
+their respective training references.
+
+The launch resolves the same registered architecture that the model loader
+uses, before worker environment export and process-group creation. This lets
+the model select its verified arithmetic and parallel mapping before those
+choices become fixed. Standard models retain the existing RL resolver.
+Plugins publish model policies and lightweight profile factories during the
+same registration pass used by every launcher. Both `auto` and `rl-bitwise`
+resolve checkpoint facts from those declarations without importing execution
+classes or replaying registration. Implementation imports remain owned by model
+construction and kernel planning.
+
+Consumers with a narrower qualification scope can inspect the selected policy
+with `launch_rl_numerics(server_args)` without applying the resolver again.
+
+Only the target's resolver runs: its choices apply to the shared launch. A
+draft policy contributes a checkpoint validator, not another launch rewrite.
+Validators must stand alone from their paired resolver. Draft models enforce
+launch- and role-dependent restrictions in their `configure_attention` hook,
+and each target/draft combination needs end-to-end qualification.
+
+The target and draft still independently pass `ModelProfile.numerics_envelopes`
+admission. Their actual checkpoint quantization and vocabulary then pass the
+selected model validator; omitting the checkpoint context for a registered
+policy is an error. Support for quantized checkpoints is opt-in per model,
+not a blanket relaxation of the standard unquantized gate. Plugin-load rollback
+removes model-policy registrations too.
+
+Registration does not establish numerical correctness. Each declared precision,
+layout, and execution scope needs the invariance and independent trainer
+comparison below. Unsupported combinations must fail explicitly. Policy
+selection must preserve explicitly supplied launch choices or reject them;
+it must not silently switch a deployment to a different numerical reference.
 
 ## Acceptance
 
@@ -766,12 +889,13 @@ than `auto` refuses any target or draft model that does not list it — every
 in-tree model included, since none has a profile. The declaration is the
 model's promise and the harnesses are what keep it honest: a model declares
 `rl-bitwise` when it is ready to run them, and a declared model that fails
-either has a bug to fix, not a flag to set. Two incompatibilities are refused
-regardless of the declaration: quantized checkpoints (no batch-invariant
-quantized GEMM leaf exists, so their linears would select shape-dependent
-ones) and a vocabulary that is not a multiple of `BLOCKWISE_VOCAB_BLOCK`
-(the envelope's logprob order folds fixed blocks of it; MoE TP other than 1
-is refused by `resolve_numerics` for the same reason on the MoE side).
+either has a bug to fix, not a flag to set. The standard RL policy additionally
+refuses quantized checkpoints and a vocabulary that is not a multiple of
+`BLOCKWISE_VOCAB_BLOCK`. A registered model policy may admit other separately
+qualified precision and vocabulary configurations through its checkpoint
+validator; it still passes profile admission and the same acceptance harnesses.
+Shared launch constraints remain in force: for example, slot-order MoE combine
+requires MoE TP1 even when a model owns checkpoint validation.
 
 ### Shared torch-order correction-bias routing
 
@@ -823,3 +947,17 @@ vocabulary; the prompt and the first (verified) decode token retain input bounds
 The existing defensive clamp still prevents a stale proposal from indexing
 outside output probability tensors. This extra clamp only runs for split
 vocabularies, stays on the device and is shared by eager and graph execution.
+
+
+## Dummy checkpoint initialization
+
+The dummy loader fills ordinary floating weights before post-processing and
+again afterwards to cover replacement layouts and dtypes. A parameter with
+`dummy_initializer(param, generator)` owns its dummy values: generic fills skip
+it, and the loader invokes its initializer once before post-processing. This
+keeps derived copies consistent and lets quantized weights initialize codes and
+scales together. Every parameter in a coupled pair must have an initializer;
+the companion may use a no-op when the primary initializer writes both.
+Post-processing that replaces a custom-owned parameter must preserve the
+initializer attribute if its result must survive the final fill. Checkpoint
+loads and weight updates do not invoke dummy initializers.

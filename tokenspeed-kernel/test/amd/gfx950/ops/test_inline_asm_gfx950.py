@@ -285,7 +285,10 @@ def _routed_lamport():
     return _compile_gfx950(fn, types, constexprs, 1)
 
 
-def _residual_rmsnorm():
+def _residual_rmsnorm(moe_combine_fp8: bool):
+    # The plain all-reduce + RMSNorm passes placeholders for the unread MoE
+    # and FP8 operands, as its launcher does; the other variant finalizes a
+    # MoE layer's deferred routes and also writes the FP8 group codes.
     from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         iris_lamport_residual_rmsnorm as fn,
@@ -302,6 +305,10 @@ def _residual_rmsnorm():
         "gather_ptr": "*bf16",
         "heaps": ("i64",) * 8,
         "rows": "i32",
+        "route_weights_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
+        "shared_ptr": "*bf16",
+        "fp8_out_ptr": "*fp8e4nv" if moe_combine_fp8 else "*bf16",
+        "fp8_scales_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
     }
     constexprs = dict(
         RANK=5,
@@ -313,6 +320,10 @@ def _residual_rmsnorm():
         NUM_WARPS=16,
         PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
         WAIT_STORES=policy.wait_stores,
+        MOE_COMBINE=moe_combine_fp8,
+        TOP_K=8 if moe_combine_fp8 else 1,
+        HAS_SHARED=moe_combine_fp8,
+        FP8_OUT=moe_combine_fp8,
     )
     return _compile_gfx950(fn, types, constexprs, 16, unspecialized=("rows",))
 
@@ -585,16 +596,18 @@ def _dsa_persistent_topk():
         "lens_out": "*i32",
         "logits_stride": "i32",
         "block_table_cols": "i32",
+        "groups_per_row": "i32",
     }
     constexprs = dict(
         out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
-        GROUPS_PER_ROW=4, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
+        TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
     )  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,
         types,
         constexprs,
         sparse_mla._PERSISTENT_NUM_WARPS,
+        unspecialized=sparse_mla._dsa_persistent_radix_topk_kernel.do_not_specialize,
         options=_sched_options(),
     )
 
@@ -824,7 +837,8 @@ VARIANTS = {
     "sliding_tail-rows16": lambda: _sliding_tail(16),
     "attntail_lamport": _attntail_lamport,
     "routed_lamport": _routed_lamport,
-    "residual_rmsnorm": _residual_rmsnorm,
+    "residual_rmsnorm": lambda: _residual_rmsnorm(False),
+    "residual_rmsnorm-moe_combine_fp8": lambda: _residual_rmsnorm(True),
     "rows_gemv-rows4": lambda: _rows_gemv(4),
     "moetail_fused-rows8": _moetail_fused,
     "moetail_columns-rows16": _moetail_columns,

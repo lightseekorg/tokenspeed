@@ -83,7 +83,9 @@ def _handle(trace, kv_transfer=None):
             # A drafter's pending round, finished before every task but a
             # forward.
             complete_pending_drafting=lambda: trace.append("settle"),
-            prepare_remote_cache_slots=lambda rows: trace.append(("slots", rows)),
+            prepare_remote_cache_slots=lambda rows, *, remote_prefill: trace.append(
+                ("slots", rows)
+            ),
             reset_remote_prefill_cache_lengths=lambda op: trace.append("seed-lengths"),
         ),
         kv_transfer=kv_transfer,

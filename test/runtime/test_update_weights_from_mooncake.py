@@ -709,6 +709,28 @@ def test_discarded_device_rejects_update_before_kv_release_or_weight_remap(
     assert (model.a.item(), model.b.item(), model.total.item()) == (1, 1, 2)
 
 
+def test_peer_owner_without_owned_updates_is_refused_at_admission(monkeypatch):
+    handle, state, _ = _discard_device(monkeypatch, backend="cuda")
+    controller = mock.Mock(released=False, owned_updates_enabled=False)
+    monkeypatch.setattr(handle, "_peer_weight_controllers", lambda: [controller])
+    request = _mooncake_req(11)
+
+    ready, reason = handle.check_weight_update(request)
+    assert not ready
+    assert "immutable" in reason
+    assert not state.failed and not state.updating
+
+    # The direct call refuses before begin_update, so serving stays usable.
+    assert handle.update_weights(request) == (False, reason)
+    assert not state.failed and not state.updating
+    state.require_usable()
+
+    # The model's declaration admits the same request once its storage is ready.
+    controller.owned_updates_enabled = True
+    state.mark_kv_released()
+    assert handle.check_weight_update(request)[0]
+
+
 def test_discarded_device_refuses_partial_non_sdk_updates(sdk, monkeypatch):
     handle, state, model = _discard_device(monkeypatch, backend="cuda")
     _lose_weight_pages(state, model)

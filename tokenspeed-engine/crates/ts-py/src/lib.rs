@@ -233,6 +233,25 @@ struct LoadSnapshot {
     num_waiting_uncached_tokens: Option<i64>,
 }
 
+fn engine_dict<'py>(
+    py: Python<'py>,
+    index: u16,
+    ready: &ts_wire::EngineCoreReadyResponse,
+) -> PyResult<Bound<'py, PyDict>> {
+    let info = PyDict::new(py);
+    info.set_item("index", index)?;
+    info.set_item("max_model_len", ready.max_model_len)?;
+    info.set_item("output_vocab_size", ready.output_vocab_size)?;
+    info.set_item("data_parallel_rank", ready.data_parallel_rank)?;
+    info.set_item("data_parallel_size", ready.data_parallel_size)?;
+    info.set_item("kv_cache_size_tokens", ready.kv_cache_size_tokens)?;
+    info.set_item("request_types", ready.request_types.clone())?;
+    info.set_item("disaggregation_mode", ready.disaggregation_mode.clone())?;
+    info.set_item("bootstrap_host", ready.bootstrap_host.clone())?;
+    info.set_item("bootstrap_port", ready.bootstrap_port)?;
+    Ok(info)
+}
+
 /// The connected engines.
 #[pyclass(frozen, module = "tokenspeed_engine._native")]
 struct Frontend {
@@ -250,18 +269,7 @@ impl Frontend {
     fn engines<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let engines = PyList::empty(py);
         for engine in self.client.engines() {
-            let ready = &engine.ready;
-            let info = PyDict::new(py);
-            info.set_item("index", engine.index)?;
-            info.set_item("max_model_len", ready.max_model_len)?;
-            info.set_item("data_parallel_rank", ready.data_parallel_rank)?;
-            info.set_item("data_parallel_size", ready.data_parallel_size)?;
-            info.set_item("kv_cache_size_tokens", ready.kv_cache_size_tokens)?;
-            info.set_item("request_types", ready.request_types.clone())?;
-            info.set_item("disaggregation_mode", ready.disaggregation_mode.clone())?;
-            info.set_item("bootstrap_host", ready.bootstrap_host.clone())?;
-            info.set_item("bootstrap_port", ready.bootstrap_port)?;
-            engines.append(info)?;
+            engines.append(engine_dict(py, engine.index, &engine.ready)?)?;
         }
         Ok(engines)
     }
@@ -477,6 +485,10 @@ fn chunk_dict<'py>(py: Python<'py>, chunk: OutputChunk) -> PyResult<Bound<'py, P
     dict.set_item("cached_tokens", chunk.cached_tokens)?;
     dict.set_item("reasoning_tokens", chunk.reasoning_tokens)?;
     dict.set_item("output_token_logprobs", chunk.output_token_logprobs)?;
+    dict.set_item(
+        "output_full_vocab_topk",
+        PyBytes::new(py, &chunk.output_full_vocab_topk),
+    )?;
     dict.set_item(
         "output_token_cumulative_probs",
         chunk.output_token_cumulative_probs,

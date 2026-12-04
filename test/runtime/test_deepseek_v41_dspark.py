@@ -35,6 +35,7 @@ from test.runtime.test_deepseek_v41_model import (
     _ctx,
     _loader_model,
     _quant,
+    _require_packed_mhc,
 )
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,6 +64,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
 )
 from tokenspeed.runtime.layers.linear import LinearBase
 from tokenspeed.runtime.layers.moe.expert import MoELayer
+from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
@@ -76,6 +78,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark import (
     _WindowSelection,
     _write_window_rows,
 )
+from tokenspeed.runtime.moe.expert_location import build_expert_placement
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
@@ -590,11 +593,13 @@ def test_window_attention_kernel_matches_reference():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "sampled",
+    "sampled,hidden_size",
     [
-        pytest.param(False, id="greedy"),
+        pytest.param(False, 256, id="greedy"),
+        pytest.param(False, 5120, id="packed-mhc"),
         pytest.param(
             True,
+            256,
             id="sampled",
             marks=pytest.mark.skipif(
                 not (torch.cuda.is_available() and current_platform().is_hopper_plus),
@@ -603,20 +608,31 @@ def test_window_attention_kernel_matches_reference():
         ),
     ],
 )
-def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled):
+def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_size):
+    if hidden_size == 5120:
+        _require_packed_mhc()
+        monkeypatch.setitem(global_server_args_dict, "layer_boundary_norm", "unfused")
     config = _draft_config()
-    config.hidden_size = 256
+    config.hidden_size = hidden_size
     config.moe_intermediate_size = 256
     config.head_dim = 512
     config.qk_rope_head_dim = 64
     config.q_lora_rank = 128
     config.num_attention_heads = config.o_groups = 2
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
-    with torch.device("cuda:0"):
+    dtype = torch.bfloat16 if hidden_size == 5120 else torch.get_default_dtype()
+    with set_default_torch_dtype(dtype), torch.device("cuda:0"):
         adapter = DeepseekV41ForCausalLMDSpark(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
         )
     adapter.load_weights(_draft_checkpoint(adapter.model).items())
+    if hidden_size == 5120:
+        assert [
+            layer.hc_attn_packed_weight is not None for layer in adapter.model.layers
+        ] == [False, True, True]
+        assert all(
+            layer.hc_ffn_packed_weight is not None for layer in adapter.model.layers
+        )
     # The target lends its BF16 embedding and head; the draft's own are placeholders.
     adapter.set_embed_and_head(
         *(
@@ -1121,11 +1137,9 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     assert windows[:, dropped // 64, dropped % 64].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("checkpoint_source", ["temporary", "reference"])
-def test_checkpoint_model_config_and_no_draft_paged_attention(
-    monkeypatch, tmp_path, checkpoint_source
-):
-    if checkpoint_source == "reference":
+@pytest.fixture(params=["temporary", "reference"])
+def dspark_checkpoint_dir(request, tmp_path):
+    if request.param == "reference":
         root = os.environ.get("DEEPSEEK_V41_REFERENCE_DIR")
         if root is None:
             pytest.skip("set DEEPSEEK_V41_REFERENCE_DIR for JSON-only integration")
@@ -1159,6 +1173,43 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
             encoding="utf-8",
         )
 
+    return root
+
+
+def test_online_eplb_draft_choice(dspark_checkpoint_dir):
+    args = ServerArgs(
+        model=dspark_checkpoint_dir,
+        device="cpu",
+        data_parallel_size=2,
+        ep_size=2,
+        speculative_algorithm="DSPARK",
+        enable_eplb=True,
+        ep_dispatch_algorithm="static",
+        expert_distribution_recorder_mode="stat",
+        eplb_rebalance_num_iterations=10,
+    )
+    args.mapping.rank = 0
+    target = ModelConfig(args.model, model_override_args="{}", server_args=args)
+    draft = ModelConfig(
+        args.model, model_override_args="{}", server_args=args, is_draft_worker=True
+    )
+    assert build_expert_placement(args, target, draft=False) is not None
+    # The target architecture only supports EPLB in the target role.
+    assert build_expert_placement(args, target, draft=True) is None
+    with pytest.raises(
+        ValueError, match="--eplb-balance-draft or --no-eplb-balance-draft"
+    ):
+        build_expert_placement(args, draft, draft=True)
+    args.eplb_balance_draft = False
+    assert build_expert_placement(args, draft, draft=True) is None
+    args.eplb_balance_draft = True
+    placement = build_expert_placement(args, draft, draft=True)
+    assert placement.num_logical_experts == draft.hf_text_config.dspark_n_routed_experts
+
+
+def test_checkpoint_model_config_and_no_draft_paged_attention(
+    monkeypatch, dspark_checkpoint_dir
+):
     class ConfigArgs(SimpleNamespace):
         validate_tp_batch_invariant_weights = (
             ServerArgs.validate_tp_batch_invariant_weights
@@ -1186,7 +1237,7 @@ def test_checkpoint_model_config_and_no_draft_paged_attention(
     )
     configs = [
         ModelConfig(
-            model_path=root,
+            model_path=dspark_checkpoint_dir,
             trust_remote_code=False,
             revision=None,
             context_length=512,
@@ -1800,6 +1851,33 @@ def test_adaptive_dp_local_still_rejects_cumulative_probs(sampling_backend):
             _adaptive_dp_local_cli(sampling_backend)
             + ["--enable-output-cumulative-probs"]
         )
+
+
+@pytest.mark.parametrize("sampling_backend", ["greedy", "flashinfer"])
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize("full_vocab_top_k", [0, 128])
+def test_full_vocab_output_rejects_only_adaptive_dspark(
+    sampling_backend, adaptive, full_vocab_top_k
+):
+    argv = _adaptive_dp_local_cli(sampling_backend)
+    if not adaptive:
+        argv.remove("--enable-dsv41-adaptive-dspark")
+        argv.remove("--enable-dp-local-cuda-graph")
+    argv += [
+        "--full-vocab-top-k",
+        str(full_vocab_top_k),
+        "--full-vocab-top-k-solution",
+        "torch",
+        "--logprob-order",
+        "blockwise",
+    ]
+    if adaptive and full_vocab_top_k:
+        with pytest.raises(ValueError, match="--enable-dsv41-adaptive-dspark"):
+            prepare_server_args(argv)
+    else:
+        args = prepare_server_args(argv)
+        assert args.full_vocab_top_k == full_vocab_top_k
+        assert args.enable_dsv41_adaptive_dspark is adaptive
 
 
 @pytest.mark.parametrize(

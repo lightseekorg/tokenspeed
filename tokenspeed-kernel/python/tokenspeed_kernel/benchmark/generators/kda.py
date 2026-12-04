@@ -357,6 +357,8 @@ def prepare_kda_paged_prefill(
             cu_seqlens=kernel_cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             capacity=None,
+            plan=None,
+            plan_layer=0,
             lower_bound=lower_bound,
             override=request.registration,
             solution=request.solution,
@@ -597,7 +599,7 @@ def _history_capacity(parameters: Mapping[str, Any], window: int) -> int:
 
 
 def _retained_benchmark_layer(
-    common, window, capacity, generator, reads, live, metadata, stamps, count, verified
+    common, window, capacity, generator, reads, live, slots, count, verified
 ):
     """One layer's verify inputs over the request slots' shared counts.
 
@@ -630,13 +632,11 @@ def _retained_benchmark_layer(
         torch.zeros(shape, device="cuda"),
         verified,
         live,
-        metadata[:, 0],
+        slots,
     )
     records = kda_ops.KdaRetainedRecords(
         torch.empty_like(projection.mixed_qkv),
         history,
-        metadata,
-        stamps,
         torch.arange(reads.numel() + 1, device="cuda", dtype=torch.int32) * window,
     )
     return dict(
@@ -742,10 +742,7 @@ def prepare_kda_fused_paged_verify(
         },
     )
     reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
-    metadata = torch.zeros(batch, 3, device="cuda", dtype=torch.int64)
-    metadata[:, 0] = torch.arange(batch, device="cuda")
-    metadata[:, 2] = history_length
-    stamps = torch.full((batch, window, 2), -1, device="cuda", dtype=torch.int64)
+    slots = torch.arange(batch, device="cuda", dtype=torch.int64)
     generator = _generator(request.seed)
     # No commit follows, so the verify reads the count itself.
     count = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)
@@ -756,8 +753,7 @@ def prepare_kda_fused_paged_verify(
         generator,
         reads,
         reads.clone(),
-        metadata,
-        stamps,
+        slots,
         count,
         count,
     )
@@ -780,7 +776,6 @@ def prepare_kda_fused_paged_verify(
         history.length.fill_(history_length)
         for records in (history.correction, history.key, history.decay):
             records[:, :, history_length : history_length + window].zero_()
-        stamps.fill_(-1)
 
     def invoke():
         return _invoke_retained_layer(layer, common, override=spec.name, solution=None)
@@ -831,11 +826,7 @@ def prepare_kda_retained_commit(
     kernel = KernelRegistry.get().get_impl(spec.name)
     reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     live = reads + batch
-    metadata = torch.zeros(batch, 3, device="cuda", dtype=torch.int64)
-    metadata[:, 0] = torch.arange(batch, device="cuda")
-    stamps = torch.full(
-        (layers, batch, window, 2), -1, device="cuda", dtype=torch.int64
-    )
+    slots = torch.arange(batch, device="cuda", dtype=torch.int64)
     generator = _generator(request.seed)
     # Every layer shares a request's count; its verify read the round's start.
     replay_length = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)
@@ -849,8 +840,7 @@ def prepare_kda_retained_commit(
             generator,
             reads,
             live,
-            metadata,
-            stamps[layer_idx],
+            slots,
             replay_length,
             verified,
         )
@@ -887,9 +877,9 @@ def prepare_kda_retained_commit(
         field[:, None].expand(-1, layers, -1, -1, -1)
         for field in (first.correction, first.key, first.decay)
     ]
+    # Serving passes the rows' request-pool rows, a contiguous INT32 vector.
+    request_slots = torch.arange(batch, device="cuda", dtype=torch.int32)
     request_stopped = torch.zeros(batch, device="cuda", dtype=torch.bool)
-    # No request ends in the measured rounds, so no row's report changes.
-    request_ends = torch.zeros(batch, device="cuda", dtype=torch.int32)
 
     def reset():
         for layer, conv in zip(layer_inputs, before):
@@ -906,16 +896,14 @@ def prepare_kda_retained_commit(
             write_indices=write_indices,
             accepted_length=accepted,
             query_start_loc=layer_inputs[0]["records"].query_start_loc,
-            record_slots=metadata[:, 0],
+            record_slots=slots,
             record_slot_count=batch,
-            record_metadata=metadata,
-            record_stamps=stamps,
             retained_correction=records[0],
             retained_key=records[1],
             retained_decay=records[2],
             replay_length=replay_length,
+            request_slots=request_slots,
             request_stopped=request_stopped,
-            request_ends=request_ends,
             draft_token_num=window,
             history_capacity=capacity,
             num_heads=profile.heads,

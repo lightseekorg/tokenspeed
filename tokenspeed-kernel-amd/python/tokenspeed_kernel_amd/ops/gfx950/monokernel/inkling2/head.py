@@ -89,7 +89,7 @@ class Cache:
 
     k_cache: gl.tensor  # BF16 [slots, KV heads, DIM]
     v_cache: gl.tensor
-    locations: gl.tensor  # int32 [rows] flat cache slot of each row's token
+    locations: gl.tensor  # [rows] flat cache slot of each row's token
 
 
 @gluon.jit
@@ -244,7 +244,6 @@ def _kv_store(
     out_lo = gl.where(is_k2, k_lo, lo * inv[:, None])
     out_hi = gl.where(is_k2, k_hi, hi * inv[:, None])
     word = mix.pack(out_lo, out_hi)
-    # int32 slots: the offsets that grow with the slot are int64.
     location = gl.load(cache.locations + row).to(gl.int64)
     at = location * (D.kv_heads * DIM // 2) + g[:, None] * (DIM // 2) + p
     k_words = cache.k_cache.to(gl.pointer_type(gl.int32), bitcast=True)

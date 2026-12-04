@@ -33,7 +33,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
 )
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
     slice_to_real_tokens,
@@ -43,6 +42,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
     QSABf16PrefillScratch,
     QSABf16ScratchPlan,
@@ -55,7 +55,6 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -73,6 +72,10 @@ class QSAAttnBackend(MHAAttnBackend):
     MHA supplies the unified metadata path. The indexer owns cross-group
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
+
+    # Its sparse decode does not take the call sites that read
+    # --enable-draft-forward-batch-invariant; only the dense fallback does.
+    supports_draft_forward_batch_invariance: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -99,6 +102,15 @@ class QSAAttnBackend(MHAAttnBackend):
         self._bf16_scratch: QSABf16PrefillScratch | None = None
         # Host lengths of the current forward while the scratch is in use.
         self._extend_lengths: QSAExtendLengths | None = None
+
+    def validate_cache_pool(self, cache_pool: CachePool) -> None:
+        super().validate_cache_pool(cache_pool)
+        # Selected slots feed int32 TMA coordinates for full-KV reads.
+        cache_pool.validate_int32_read_slots(
+            FULL_ATTENTION,
+            self.kernel_page_size,
+            consumer="QSA sparse",
+        )
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
@@ -311,7 +323,18 @@ class QSAAttnBackend(MHAAttnBackend):
                 block_size=selection.block_size,
                 workspace=self._qsa_workspace,
                 seq_lens=layout.seq_lens,
+                decode_warmup_shape=(
+                    self._metadata_capacity_rows // self.spec_num_tokens,
+                    self.spec_num_tokens,
+                ),
             )
+        if k_cache.dtype == torch.uint8:
+            # Inline FP4 carries the E4M3 bytes in the payload rows.
+            k_scale, v_scale = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+        elif k_cache.dtype == torch.float8_e4m3fn:
+            k_scale = v_scale = 1.0
+        else:
+            k_scale = v_scale = None
         output = qsa_sparse_attention(
             q,
             k_cache,
@@ -320,8 +343,8 @@ class QSAAttnBackend(MHAAttnBackend):
             scale=layer.scaling,
             max_seqlen_q=max_seqlen_q,
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
-            k_scale=1.0 if k_cache.dtype == torch.float8_e4m3fn else None,
-            v_scale=1.0 if v_cache.dtype == torch.float8_e4m3fn else None,
+            k_scale=k_scale,
+            v_scale=v_scale,
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
@@ -344,6 +367,7 @@ class QSAAttnBackend(MHAAttnBackend):
         **kwargs,
     ):
         if topk_indices is None:
+            self._reject_dense_fp4()
             return super().forward_decode(
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
@@ -365,10 +389,15 @@ class QSAAttnBackend(MHAAttnBackend):
         **kwargs,
     ):
         if topk_indices is None:
+            self._reject_dense_fp4()
             return super().forward_extend(
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
         return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
 
-
-register_backend("qsa", {AttentionArch.MHA}, QSAAttnBackend)
+    def _reject_dense_fp4(self) -> None:
+        if self.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            raise NotImplementedError(
+                "FP4 KV cache reads through QSA sparse selection; dense MHA "
+                "attention cannot decode it"
+            )

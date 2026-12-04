@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.platform import current_platform
@@ -35,6 +36,9 @@ from tokenspeed_kernel.signature import (
     format_signature,
     tensor_format,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
@@ -121,6 +125,27 @@ class GdnChunkPrefillResult:
 
 
 @dataclass(frozen=True)
+class GdnPrefillStatePages:
+    """Recurrent-state pages read and written by a GDN prefill scan.
+
+    The index tensors are contiguous int32 or int64 vectors on the pool
+    device with one entry per sequence.
+    Repeated adjacent offsets denote an empty slot. With read and write
+    indices of ``-1``, the slot has no scan work and touches no state.
+
+    Args:
+        pool: K-last state pool ``[num_pages, num_v_heads, head_v_dim, head_dim]``.
+        read_indices: Device block ids in sequence order. ``-1`` starts from zero.
+        write_indices: Device block ids in sequence order. ``-1`` skips the write.
+            A page written by one sequence must not be read or written by another.
+    """
+
+    pool: torch.Tensor
+    read_indices: torch.Tensor
+    write_indices: torch.Tensor
+
+
+@dataclass(frozen=True)
 class GdnStateCheckpoints:
     """Recurrent states a chunk prefill stores from inside its scan.
 
@@ -133,9 +158,9 @@ class GdnStateCheckpoints:
     Args:
         every_n_tokens: Interval in tokens; a positive multiple of
             ``GDN_STATE_CHECKPOINT_GRANULARITY``, the scan's chunk size.
-        states: Caller-allocated K-last float32 buffer ``[total, num_v_heads,
-            head_v_dim, head_dim]`` with ``total = sum(len_i //
-            every_n_tokens)``; the kernel overwrites it.
+        states: Caller-allocated K-last buffer ``[total, num_v_heads,
+            head_v_dim, head_dim]`` with ``total = sum(len_i // every_n_tokens)``.
+            Uses float32 for dense state and the pool dtype for indexed state.
         cu_starts: ``[num_seqs + 1]`` int32 cumulative per-sequence counts on
             the device of ``states``.
     """
@@ -281,6 +306,59 @@ def gdn_chunk_prefill_stores_state_checkpoints(
     return True
 
 
+def gdn_chunk_prefill_supports_state_pages(
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    head_dim: int,
+    value_head_dim: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    qk_l2norm: bool,
+    state_checkpoints: bool,
+) -> bool:
+    """Check whether the selected scan can read and write the state pool.
+
+    Args:
+        dtype: Q/K/V dtype.
+        state_dtype: Recurrent-state pool dtype.
+        head_dim: Query and key head dimension.
+        value_head_dim: Value head dimension.
+        num_q_heads: Query and key head count.
+        num_v_heads: Value head count.
+        qk_l2norm: Whether to L2-normalize Q/K in the scan.
+        state_checkpoints: Whether the scan stores in-forward checkpoints.
+
+    Returns:
+        True when indexing the state pool preserves kernel selection.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    traits = _chunk_prefill_traits(
+        head_dim,
+        value_head_dim,
+        num_q_heads,
+        num_v_heads,
+        False,
+        qk_l2norm,
+        state_checkpoints,
+    )
+    try:
+        dense = select_kernel(
+            "attention", "gdn_chunk_prefill", signature, traits=traits
+        )
+        indexed = select_kernel(
+            "attention",
+            "gdn_chunk_prefill",
+            signature,
+            features=frozenset({"state_pages"}),
+            traits={**traits, "state_dtype": state_dtype},
+        )
+    except NoKernelFoundError:
+        return False
+    return dense.name == indexed.name
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -289,7 +367,7 @@ def gdn_chunk_prefill(
     beta: torch.Tensor,
     *,
     scale: float | None,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor | GdnPrefillStatePages,
     cu_seqlens: torch.Tensor,
     qk_l2norm: bool = False,
     output_final_state: bool = True,
@@ -307,10 +385,9 @@ def gdn_chunk_prefill(
         g: Log-space forget gate shaped ``[1, total_tokens, num_v_heads]``.
         beta: Beta gate shaped ``[1, total_tokens, num_v_heads]``.
         scale: Attention scale. ``None`` lets the implementation use its default.
-        initial_state: Recurrent state, K-last: ``[batch, num_v_heads,
-            head_v_dim, head_dim]``. This matches flashinfer's native GDN
-            decode/MTP layout (and the runtime's SSM state pool); backends
-            whose own math is FLA-native (e.g. Triton) transpose internally.
+        initial_state: Dense recurrent state, K-last ``[batch, num_v_heads,
+            head_v_dim, head_dim]``, or a pool and its per-sequence read and
+            write indices. Indexed state requires ``output_final_state=True``.
         cu_seqlens: Cumulative sequence lengths for variable-length prefill.
         qk_l2norm: Whether the selected kernel should L2-normalize Q/K.
         output_final_state: Whether to return the final recurrent state.
@@ -323,9 +400,8 @@ def gdn_chunk_prefill(
         solution: Optional kernel solution to force through normal selection.
 
     Returns:
-        ``GdnChunkPrefillResult`` with output, final state (K-last, same
-        layout as ``initial_state``), and optional backend-native recurrent
-        checkpoints (also K-last).
+        ``GdnChunkPrefillResult`` with output, final state (the updated pool
+        for indexed state), and optional backend-native recurrent checkpoints.
     """
     head_dim = q.shape[-1]
     value_head_dim = v.shape[-1]
@@ -344,11 +420,20 @@ def gdn_chunk_prefill(
         qk_l2norm,
         state_checkpoints is not None,
     )
+    features = None
+    if isinstance(initial_state, GdnPrefillStatePages):
+        if not output_final_state or output_h:
+            raise ValueError(
+                "indexed GDN prefill requires final state and does not return h"
+            )
+        features = frozenset({"state_pages"})
+        traits = {**traits, "state_dtype": initial_state.pool.dtype}
     signature = _attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chunk_prefill",
         signature,
+        features=features,
         traits=traits,
         solution=solution,
         override=override,
@@ -753,6 +838,7 @@ def gdn_decode_mtp(
     tree_ancestors: torch.Tensor | None,
     pending_replay: GdnPendingReplay | None,
     replay_payload: torch.Tensor | None = None,
+    output_norm: KdaOutputNorm | None = None,
     override: str | None = None,
     solution: str | None = None,
 ) -> torch.Tensor:
@@ -822,13 +908,19 @@ def gdn_decode_mtp(
             the inputs' dtype, that a chunked ReplaySSM tree verify fills with
             each token's ``[k | v | a | b]`` as read. The CuTe DSL solution
             also fills this payload for a chain.
+        output_norm: The layer's gated output RMSNorm (``rmsnorm(o) * weight *
+            sigmoid(gate)`` per head over ``head_v_dim``, gate rows ``[B * T,
+            num_v_heads * head_v_dim]``) for the kernel to apply, or None for
+            the raw output. Only kernels declaring the ``output_norm`` trait
+            accept it (see ``gdn_verify_fuses_output_norm``).
         override: Optional kernel override name.
         solution: Optional kernel solution to force through normal selection.
 
     Returns:
-        Decode output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype).
-        Outputs for negative initial-state indices are undefined and must be
-        ignored, including on the FlashInfer FP32 path.
+        Decode output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype),
+        normed when ``output_norm`` is given. Outputs for negative
+        initial-state indices are undefined and must be ignored, including on
+        the FlashInfer FP32 path.
     """
     if output_state_indices is not None:
         if output_state_indices.shape != q.shape[:2]:
@@ -913,6 +1005,7 @@ def gdn_decode_mtp(
         and _chain_rows_dense(q, k, v, a, b),
         "replay_payload": replay_payload is not None,
         "pending_replay": pending_replay is not None,
+        "output_norm": output_norm is not None,
         "strided_state": not initial_state.is_contiguous()
         or (output_state is not None and not output_state.is_contiguous()),
     }
@@ -928,6 +1021,15 @@ def gdn_decode_mtp(
             pending_replay, q, k, v, a, b, initial_state, initial_state_indices
         )
         extra["pending_replay"] = pending_replay
+    if output_norm is not None:
+        if output_norm.gate.shape != (
+            q.shape[0] * q.shape[1],
+            v.shape[2] * v.shape[3],
+        ) or output_norm.weight.shape != (v.shape[3],):
+            raise ValueError(
+                "output_norm needs [B * T, HV * V] gate rows and a [V] weight"
+            )
+        extra["output_norm"] = output_norm
     if solution != "flashinfer" and not output_only:
         # Only the legacy FlashInfer solution retains its old padding contract;
         # other named solutions must still accept the actual state dtype. A
@@ -950,6 +1052,10 @@ def gdn_decode_mtp(
         kernel.name
     ).traits.get("pending_replay", ()):
         raise ValueError("selected GDN verify kernel does not support pending replay")
+    if output_norm is not None and True not in KernelRegistry.get().get_by_name(
+        kernel.name
+    ).traits.get("output_norm", ()):
+        raise ValueError("selected GDN verify kernel does not apply an output norm")
     ShapeCapture.get().record(
         "attention",
         "gdn_decode_mtp",
@@ -1155,6 +1261,30 @@ def gdn_decode_supports(
         ``True`` when the default selection and the selection requiring
         ``trait`` pick the same kernel.
     """
+    return (
+        _gdn_decode_feature_kernel(
+            op,
+            dtype,
+            state_dtype=state_dtype,
+            traits=traits,
+            trait=trait,
+            solution=solution,
+        )
+        is not None
+    )
+
+
+def _gdn_decode_feature_kernel(
+    op: str,
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    traits: dict[str, int | bool],
+    trait: str,
+    solution: str | None,
+) -> str | None:
+    """The kernel both the default selection and the one requiring ``trait``
+    pick (see ``gdn_decode_supports``), or None when they differ."""
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = _attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
@@ -1185,6 +1315,7 @@ def gdn_decode_supports(
         )
         traits.setdefault("replay_payload", False)
         traits.setdefault("pending_replay", False)
+        traits.setdefault("output_norm", False)
     try:
         default = select_kernel(
             "attention",
@@ -1201,8 +1332,42 @@ def gdn_decode_supports(
             solution=solution,
         )
     except NoKernelFoundError:
-        return False
-    return default.name == featured.name
+        return None
+    return default.name if default.name == featured.name else None
+
+
+def gdn_verify_fuses_output_norm(
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    traits: dict[str, int | bool],
+    solution: str | None,
+) -> bool:
+    """Whether the kernel ``gdn_decode_mtp`` selects by default for a verify
+    also applies the layer's gated output RMSNorm (its ``output_norm``).
+
+    Args:
+        dtype: q/k/v dtype.
+        state_dtype: Recurrent-state pool dtype.
+        traits: The verify call's traits, as for ``gdn_decode_supports``.
+        solution: The solution the caller forces, or ``None``.
+
+    Returns:
+        ``True`` when that kernel declares the ``output_norm`` trait and stays
+        selected with it.
+    """
+    kernel_name = _gdn_decode_feature_kernel(
+        "gdn_decode_mtp",
+        dtype,
+        state_dtype=state_dtype,
+        traits=traits,
+        trait="output_norm",
+        solution=solution,
+    )
+    # Undeclared traits do not filter kernels: check the declaration itself.
+    return kernel_name is not None and True in KernelRegistry.get().get_by_name(
+        kernel_name
+    ).traits.get("output_norm", ())
 
 
 def validate_replay_commit_args(
@@ -1496,6 +1661,7 @@ __all__ = [
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
+    "GdnPrefillStatePages",
     "GDN_STATE_CHECKPOINT_GRANULARITY",
     "GdnChainVerifyForm",
     "GdnStateCheckpoints",
@@ -1506,6 +1672,7 @@ __all__ = [
     "gdn_chunk_prefill",
     "gdn_chunk_prefill_capturable",
     "gdn_chunk_prefill_stores_state_checkpoints",
+    "gdn_chunk_prefill_supports_state_pages",
     "gdn_decode_step",
     "gdn_decode_mtp",
     "gdn_decode_supports",
@@ -1514,6 +1681,7 @@ __all__ = [
     "gdn_replay_commit",
     "gdn_replay_commit_supported",
     "gdn_tree_verify_needs_node_states",
+    "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",
     "validate_replay_commit_setup",
 ]

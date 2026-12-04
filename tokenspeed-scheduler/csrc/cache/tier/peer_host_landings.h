@@ -64,6 +64,7 @@ public:
     // Whether the landing finished; an unknown one counts as finished.
     bool ContainsRequest(const std::string& rid) const { return by_request_.contains(rid); }
     bool Completed(std::uint64_t id) const;
+    const std::vector<CacheBlockRef>& Blocks(std::uint64_t id) const { return landings_.at(id).host_blocks; }
     // The runtime ended `request_id`'s landing at `num_tokens`: at its end,
     // every member read every page under a pin the holder vouched for, and
     // the pages are published. Returns the tokens landed past the local hit,

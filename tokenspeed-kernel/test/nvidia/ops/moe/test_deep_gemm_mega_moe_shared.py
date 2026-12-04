@@ -37,6 +37,10 @@ if not (
 ):
     pytest.skip("DeepGEMM MegaMoE needs an SM100-family GPU", allow_module_level=True)
 
+from tokenspeed_kernel.numerics.torch.quantization import (  # noqa: E402
+    dequantize_fp8_groups,
+    fake_quantize_fp8_groups,
+)
 from tokenspeed_kernel.ops.activation import silu_and_mul
 from tokenspeed_kernel.ops.moe import deep_gemm as mega_moe
 
@@ -72,19 +76,8 @@ class _Experts(nn.Module):
 
 def _fp8_round_trip(x):
     """Group-32 UE8M0 E4M3 quantize and dequantize, as the input staging rounds."""
-    tokens, size = x.shape
-    groups = x.float().view(tokens, size // 32, 32)
-    amax = groups.abs().amax(-1).clamp_min(1e-4)
-    bits = (amax / 448.0).view(torch.int32)
-    exponent = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()).clamp(1, 254)
-    scale = (exponent << 23).view(torch.float32)[..., None]
-    return ((groups / scale).to(torch.float8_e4m3fn).float() * scale).view(tokens, size)
-
-
-def _dequantize(codes, scales):
-    scale = (scales.int() << 23).view(torch.float32)
-    return (codes.float().view(codes.shape[0], -1, 32) * scale[..., None]).view(
-        codes.shape
+    return fake_quantize_fp8_groups(
+        x, 32, power_of_two_scale=True, min_scale=1e-4 / 448
     )
 
 
@@ -140,7 +133,8 @@ def test_fused_shared_expert_adds_its_output():
     gate_up, gate_up_scale, down, down_scale = _shared_weights(2)
     # Reference: E4M3 inputs, BF16 gate/up as the kernel clamps them, then the
     # FP8 round trip of the activations before the down projection.
-    w1, w2 = _dequantize(gate_up, gate_up_scale), _dequantize(down, down_scale)
+    w1 = dequantize_fp8_groups(gate_up, gate_up_scale, 32)
+    w2 = dequantize_fp8_groups(down, down_scale, 32)
     g = torch.Generator(device="cuda").manual_seed(3)
     cases = []
     for tokens in (1, 64, 200):

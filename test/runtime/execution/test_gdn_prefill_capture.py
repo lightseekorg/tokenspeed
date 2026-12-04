@@ -37,12 +37,15 @@ register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     gdn_chunk_prefill_capturable,
+    gdn_chunk_prefill_supports_state_pages,
 )
 
+from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
     NULL_MEMORY_DELTA_OBSERVER,
 )
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E402
     MambaForwardMetadata,
 )
@@ -145,11 +148,11 @@ def _source(lengths, prefixes, page_shift):
     )
 
 
-def _capture(backend, bucket, batch_size, forward, dummy):
+def _capture(backend, bucket, batch_sizes, forward, dummy):
     """Capture ``forward`` the way the prefill graph does at startup.
 
     ``dummy(bucket, bs)`` builds the backend metadata of a capture batch; the
-    ordinary and the inline variant are captured for ``batch_size`` requests.
+    configured inline capacities are passed to the production capture plan.
     """
     from tokenspeed.runtime.execution.forward_batch_info import CaptureHiddenMode
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
@@ -161,7 +164,7 @@ def _capture(backend, bucket, batch_size, forward, dummy):
         context_len=bucket,
         max_num_seqs=4,
         data_parallel_size=1,
-        prefill_graph_capture_batch_sizes=[batch_size],
+        prefill_graph_capture_batch_sizes=batch_sizes,
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
@@ -183,7 +186,6 @@ def _capture(backend, bucket, batch_size, forward, dummy):
 
     owner.make_dummy_batch = make_dummy_batch
     owner._capture_all_buckets(None, None, NULL_MEMORY_DELTA_OBSERVER)
-    assert set(owner._captures) == {(bucket, None), (bucket, batch_size)}
     return owner
 
 
@@ -309,7 +311,8 @@ def test_outer_graph_replays_gdn_lengths_pages_and_states(batch_size):
     def dummy(bucket, bs):
         backend.forward_metadata = live([bucket // bs] * bs, [0] * bs, 2)
 
-    owner = _capture(backend, bucket, batch_size, forward, dummy)
+    owner = _capture(backend, bucket, [batch_size], forward, dummy)
+    assert set(owner._captures) == {(bucket, None), (bucket, batch_size)}
     capture, captured = owner._captures[bucket, batch_size]
     output = captured.hidden_states
     assert capture.num_segments == 1
@@ -449,8 +452,21 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
     states = (torch.randn(24, V_HEADS, HEAD_DIM, HEAD_DIM, device="cuda") * 0.1).to(
         state_dtype
     )
+    # A fresh request must start from zero even if the reserved page has
+    # stale bytes. Padding cannot write the reserved page either.
+    states[0].fill_(float("nan"))
     initial_conv, initial_states = conv.clone(), states.clone()
     backend.set_kv_pool(_StatePool({0: (conv, states)}))
+    indexed_scan = gdn_chunk_prefill_supports_state_pages(
+        torch.bfloat16,
+        state_dtype=state_dtype,
+        head_dim=HEAD_DIM,
+        value_head_dim=HEAD_DIM,
+        num_q_heads=K_HEADS,
+        num_v_heads=V_HEADS,
+        qk_l2norm=True,
+        state_checkpoints=True,
+    )
     backend.init_prefill_graph_state(bucket, batch_size)
     raw = torch.randn(bucket, channels, device="cuda", dtype=torch.bfloat16)
     kwargs = dict(
@@ -497,7 +513,9 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
             backend, [(length, 0, 0, 18 + row, 0) for row, length in enumerate(lengths)]
         )
 
-    owner = _capture(backend, bucket, batch_size, forward, dummy)
+    sizes = [1, 2, 4] if indexed_scan and batch_size == 4 else [batch_size]
+    owner = _capture(backend, bucket, sizes, forward, dummy)
+    assert set(owner._captures) == {(bucket, None), (bucket, batch_size)}
     capture, captured = owner._captures[bucket, batch_size]
     output = captured.hidden_states
     assert capture.num_segments == 1
@@ -534,6 +552,15 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
                 [(2047, 4096, 128)],
             ]
         )
+    if indexed_scan and batch_size == 4:
+        cases.extend(
+            [
+                [(2048, 4096, 1920)],
+                [(512, 0, 128)] * 4,
+                [(2047, 0, 1920), (1, 4096, 0)],
+                [(2048, 0, 0)],
+            ]
+        )
     for index, case in enumerate(cases * 2):
         shift = 4 * (index % 2)
         rows = [
@@ -541,6 +568,19 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
             for row, (tokens, prefix, offset) in enumerate(case)
         ]
         tokens = sum(row[0] for row in rows)
+        bs = len(rows)
+        ctx = ForwardContext(
+            attn_backend=backend,
+            token_to_kv_pool=backend.cache_pool,
+            bs=bs,
+            num_extends=bs,
+            input_num_tokens=tokens,
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=ForwardOutputLayout(bs, bs, 0, 1),
+        )
+        replay_bucket, decoder = owner.select_buckets(ctx)
+        assert (replay_bucket, decoder) == (bucket, None)
+        assert owner._merged_capture_bs(replay_bucket, ctx) == batch_size
         _scheduler_metadata(backend, rows)
         source = backend.forward_metadata
         assert (source.state_checkpoints is None) == (not any(r[2] for r in rows))
@@ -552,11 +592,25 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
             bucket, batch_size, ForwardMode.EXTEND, capture=False
         )
         assert backend.prefill_metadata_is_capture_ready
+        if indexed_scan:
+            padding = batch_size - bs
+            assert (
+                fixed.extend_seq_lens_cpu.tolist()
+                == [r[0] for r in rows] + [0] * padding
+            )
+            assert fixed.scan_query_start_loc[bs + 1 :].tolist() == [tokens] * padding
+            assert (
+                fixed.state_in_blocks_by_group["state"][bs:].tolist() == [-1] * padding
+            )
+            assert (
+                fixed.state_out_blocks_by_group["state"][bs:].tolist() == [-1] * padding
+            )
         reset()
         eager = forward()[:tokens].clone()
         assert torch.equal(eager, plain)
         assert torch.equal(conv, plain_conv)
-        assert torch.equal(states, plain_states)
+        assert torch.equal(states[1:], plain_states[1:])
+        assert torch.isnan(states[0]).all()
         reset()
         capture.replay(valid_rows=tokens)
         assert addresses == {
@@ -564,7 +618,8 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
         }
         assert torch.equal(output[:tokens], plain)
         assert torch.equal(conv, plain_conv)
-        assert torch.equal(states, plain_states)
+        assert torch.equal(states[1:], plain_states[1:])
+        assert torch.isnan(states[0]).all()
         assert torch.count_nonzero(output[tokens:]) == 0
 
 

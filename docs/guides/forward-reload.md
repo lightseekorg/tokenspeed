@@ -70,7 +70,10 @@ for example `--cudagraph-capture-sizes 1 16 64 --prefill-graph-max-tokens 2048`.
    Functions, classes, cached functions and Triton kernels are updated *in
    place*, so imports, kernel plans, registry entries and live layers run the
    new code without being rebuilt; module-level caches (compiled CuTe DSL
-   kernels, `functools` caches) start empty.
+   kernels, `functools` caches) start empty. Other data a module or class
+   body binds returns to its source value too, so state prepared at run time
+   (a collective workspace, say) survives only where the module keeps it with
+   `globals().setdefault` or the class body takes it from the live class.
 4. **Warm** the kernels with the same dummy prefill startup runs, from the
    dummy inputs startup had, while the old graphs still serve as a fallback. Startup kernel choices apply again for
    the warmup and the capture, as they do at startup; the tuned tactics,

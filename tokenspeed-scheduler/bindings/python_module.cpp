@@ -84,6 +84,15 @@ void BindForwardCommonFields(Cls& cls) {
             "request_pool_indices",
             [](const Op& op) -> const std::vector<std::int32_t>& { return op.request_pool_indices; },
             nb::rv_policy::reference_internal)
+        // Parallel to request_pool_indices: each row's execution slot
+        // (1..max_batch_size, -1 for a row the transfer peer runs) and
+        // whether this is the request's first forward on it.
+        .def_prop_ro(
+            "execution_slots", [](const Op& op) -> const std::vector<std::int32_t>& { return op.execution_slots; },
+            nb::rv_policy::reference_internal)
+        .def_prop_ro(
+            "execution_slot_fresh", [](const Op& op) -> const std::vector<bool>& { return op.execution_slot_fresh; },
+            nb::rv_policy::reference_internal)
         .def_prop_ro(
             "input_lengths", [](const Op& op) -> const std::vector<std::int32_t>& { return op.input_lengths; },
             nb::rv_policy::reference_internal);
@@ -184,6 +193,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("D", tokenspeed::Role::kD)
         .value("Fused", tokenspeed::Role::kFused);
 
+    nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
+        .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
+        .value("ShortPrefillFirst", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirst);
+
     nb::enum_<tokenspeed::SchedulerConfig::HostWritePolicy>(scheduler_config, "HostWritePolicy")
         .value("Unspecified", tokenspeed::SchedulerConfig::HostWritePolicy::kUnspecified)
         .value("WriteThrough", tokenspeed::SchedulerConfig::HostWritePolicy::kWriteThrough)
@@ -247,6 +260,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     scheduler_config.def(nb::init<>())
         .def_rw("prefix_granularity", &tokenspeed::SchedulerConfig::prefix_granularity)
         .def_rw("max_scheduled_tokens", &tokenspeed::SchedulerConfig::max_scheduled_tokens)
+        .def_rw("prefill_scheduling_policy", &tokenspeed::SchedulerConfig::prefill_scheduling_policy)
         .def_rw("enable_short_prefill_first", &tokenspeed::SchedulerConfig::enable_short_prefill_first)
         .def_rw("max_kv_page_num", &tokenspeed::SchedulerConfig::max_kv_page_num)
         .def_rw("max_batch_size", &tokenspeed::SchedulerConfig::max_batch_size)
@@ -306,7 +320,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         // max_scheduled_tokens), and the most rounds one prompt gives way
         // (unbounded by default; positive while the yield is on).
         .def_rw("prefill_chunk_yield_tokens", &tokenspeed::SchedulerConfig::prefill_chunk_yield_tokens)
-        .def_rw("prefill_chunk_yield_max_rounds", &tokenspeed::SchedulerConfig::prefill_chunk_yield_max_rounds);
+        .def_rw("prefill_chunk_yield_max_rounds", &tokenspeed::SchedulerConfig::prefill_chunk_yield_max_rounds)
+        .def_rw("max_remote_admissions_per_round", &tokenspeed::SchedulerConfig::max_remote_admissions_per_round);
 
     // The config-only sizing model. Python builds it from a SchedulerConfig
     // whose page counts are still zero, sizes the pool from its answers, and
@@ -927,6 +942,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("reason", &tokenspeed::SchedulerAbort::reason)
         .def_ro("detail", &tokenspeed::SchedulerAbort::detail);
 
+    nb::class_<tokenspeed::StateFold>(m, "StateFold")
+        .def_ro("page", &tokenspeed::StateFold::page)
+        .def_ro("execution_slot", &tokenspeed::StateFold::execution_slot);
+
     nb::class_<tokenspeed::ExecutionPlan>(m, "ExecutionPlan")
         .def(nb::init<>())
         .def_prop_ro("forward", collect_forward)
@@ -992,20 +1011,20 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                  return out;
              })
         // The live State blocks of this plan's retraction victims, per
-        // deferred-decode-state group, as (request pool index, page id): the
-        // runtime folds each slot's accepted decode records into its block on
-        // the execution stream before the plan's stores, copies, zeroing and
-        // forward. No ACK.
+        // deferred-decode-state group (tokenspeed::StateFold): the runtime
+        // folds each victim's accepted decode records, kept in its execution
+        // slot's workspace, into its block on the execution stream before the
+        // plan's stores, copies, zeroing and forward. No ACK.
         .def_ro("state_folds", &tokenspeed::ExecutionPlan::state_folds)
         .def("state_folds_arrays", [](nb::handle self) {
             // Zero-copy (n, 2) int32 views of state_folds, one per listed
-            // group: column 0 the request pool index, column 1 the page id.
+            // group: column 0 the page id, column 1 the execution slot.
             auto& plan = nb::cast<tokenspeed::ExecutionPlan&>(self);
             nb::dict out;
-            for (auto& [gid, pairs] : plan.state_folds) {
-                const auto* data = pairs.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(pairs.data());
+            for (auto& [gid, folds] : plan.state_folds) {
+                const auto* data = folds.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(folds.data());
                 out[nb::str(gid.c_str())] =
-                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {pairs.size(), 2}, self);
+                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {folds.size(), 2}, self);
             }
             return out;
         });

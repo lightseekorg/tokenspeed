@@ -92,6 +92,8 @@ GLM_TOOL_CALL_PARSER = "glm47_moe"
 INKLING_REASONING_PARSER = "inkling"
 INKLING2_REASONING_PARSER = "inkling2"
 INKLING_TOOL_CALL_PARSER = "inkling"
+# smg's inkling2 table: the model opens its own turn after a closed prompt.
+INKLING2_TOOL_CALL_PARSER = "inkling2"
 INKLING_ATTENTION_BACKEND = "fa4"
 KIMI_K3_REASONING_PARSER = "kimi_k3"
 KIMI_K3_TOOL_CALL_PARSER = "kimi_k3"
@@ -585,8 +587,12 @@ def _args_with_default_model_parsers(
     Reasoning parser defaults must be visible to both processes: smg extracts
     reasoning_content after generation, while the engine uses the same parser
     family to defer json_schema grammars past the reasoning channel.
-    Inkling2 uses a distinct engine grammar because its generated blocks
-    include model headers. The gateway still uses the Inkling output parser.
+    Inkling2's generated blocks include model headers, so both processes get
+    ``inkling2``: the engine's grammar and smg's table for a model that opens
+    its own turn. smg's ``inkling`` table expects the prompt to open the turn
+    and so spells and reads a JSON answer without its first header. The names
+    also keep smg off the checkpoint's ``response_template``, whose repeated
+    text fields smg does not compile.
 
     Muse Spark Open needs two more defaults. smg reads its ``muse`` parser
     table only under the Symphony parser, so the gateway gets ``--parser
@@ -647,13 +653,16 @@ def _args_with_default_model_parsers(
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
         ):
-            engine_parser = (
+            reasoning_parser = (
                 INKLING2_REASONING_PARSER if is_inkling2 else INKLING_REASONING_PARSER
             )
-            engine_result.extend(["--reasoning-parser", engine_parser])
-            gateway_result.extend(["--reasoning-parser", INKLING_REASONING_PARSER])
+            engine_result.extend(["--reasoning-parser", reasoning_parser])
+            gateway_result.extend(["--reasoning-parser", reasoning_parser])
         if "--tool-call-parser" not in gateway_result:
-            gateway_result.extend(["--tool-call-parser", INKLING_TOOL_CALL_PARSER])
+            tool_call_parser = (
+                INKLING2_TOOL_CALL_PARSER if is_inkling2 else INKLING_TOOL_CALL_PARSER
+            )
+            gateway_result.extend(["--tool-call-parser", tool_call_parser])
         if current_platform().is_nvidia and not is_inkling2:
             # Inkling's NVIDIA rel-bias attention requires FA4; reject bad explicit backends before workers start.
             if "--attention-backend" in engine_result:

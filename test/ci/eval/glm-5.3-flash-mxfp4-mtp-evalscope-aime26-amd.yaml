@@ -1,0 +1,73 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-glm-5.3-flash-mxfp4-mtp-aime26-amd
+type: eval
+workflow_stage: model-test
+triggers:
+  - per-commit
+  - manual
+# The model modules this task serves; pull requests changing only other models skip it.
+model_sources:
+  - python/tokenspeed/runtime/models/deepseek_v3.py
+  - python/tokenspeed/runtime/models/glm5.py
+  - python/tokenspeed/runtime/models/glm53_flash.py
+runner:
+  labels:
+    - amd-mi35x-4gpu-test
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps_rocm.sh
+server:
+  command: >-
+    ts serve
+    --model amd/GLM-5.3-Flash-Quark-MXFP4
+    --served-model-name glm-5.3-flash-mxfp4-mtp
+    --quantization mxfp4
+    --attn-tp-size 4
+    --ep-size 1
+    --language-model-only
+    --max-model-len 98304
+    --max-num-seqs 16
+    --max-total-tokens 1572864
+    --max-prefill-tokens 8192
+    --chunked-prefill-size 8192
+    --max-cudagraph-capture-size 16
+    --cudagraph-capture-sizes 1 2 4 8 16
+    --trust-remote-code
+    --sampling-backend triton
+    --disable-kvstore
+    --kvstore-ratio 0.0
+    --disable-prefix-caching
+    --host 127.0.0.1
+    --port 8000
+    --policy round_robin
+    --disable-health-check
+    --engine-startup-timeout 900
+    --gateway-startup-timeout 600
+    --speculative-algorithm MTP
+    --speculative-num-steps 3
+    --speculative-eagle-topk 1
+    --speculative-num-draft-tokens 4
+    --grammar-backend xgrammar
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1200
+    interval: 10
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.10.0'
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --model glm-5.3-flash-mxfp4-mtp
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets aime26
+    --dataset-hub huggingface
+    --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
+    --eval-batch-size 16
+    --stream
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"seed":42,"max_tokens":96000,"extra_body":{"reasoning_effort":"max"}}'
+report:
+  github_step_summary: true
+score_threshold: 0.83

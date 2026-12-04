@@ -33,6 +33,47 @@
 //!
 //! Metrics never fail serving: an output that errors is logged and skipped.
 
+/// Request observations that may also be grouped by media presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMetricKind {
+    /// Role-local first-token latency.
+    Ttft,
+    /// Output chunk gap per new token.
+    Tpot,
+    /// Input length of an ended request.
+    PromptTokens,
+}
+
+const TTFT_BUCKETS: &[f64] = &[
+    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+const TPOT_BUCKETS: &[f64] = &[
+    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
+];
+
+/// Stable classification captured from normalized request media at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMedia {
+    /// No media items.
+    Text,
+    /// Non-video media, including audio; this is not an image-only label.
+    /// Audio-specific classification is outside the current scope.
+    Multimodal,
+    /// At least one video item, including pre-extracted video frames.
+    Video,
+}
+
+impl RequestMedia {
+    /// Bounded label shared by Prometheus and output reporters.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Multimodal => "multimodal",
+            Self::Video => "video",
+        }
+    }
+}
+
 mod peer;
 pub use peer::{PeerMetrics, QueuedPeerRead};
 mod encoder;
@@ -540,6 +581,7 @@ pub struct EngineMetrics {
     cache_hit_tokens: Metric,
     /// Per-request latency, with the role's own boundaries.
     time_to_first_token: Metric,
+    classified_request: [Metric; 3],
     request_time: Metric,
     decode_time: Metric,
     time_per_output_token: Metric,
@@ -864,6 +906,30 @@ impl EngineMetrics {
                 "Prompt tokens of finished requests served from the prefix cache.",
                 names,
             ),
+            classified_request: [
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_ttft_seconds",
+                    "Role-local TTFT by request media presence.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    TTFT_BUCKETS,
+                ),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_tpot_seconds",
+                    "Output chunk TPOT by request media presence.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    TPOT_BUCKETS,
+                ),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_prompt_tokens",
+                    "Prompt tokens per ended request by media presence, \
+                     including aborted requests.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    &[128.0, 1024.0, 8192.0, 65536.0],
+                ),
+            ],
             time_to_first_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_to_first_token_seconds",
@@ -872,9 +938,7 @@ impl EngineMetrics {
                  bootstrap token alone does not end it, except when that token ends the \
                  request, so the wait for a decode execution permit is included.",
                 names,
-                &[
-                    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-                ],
+                TTFT_BUCKETS,
             ),
             request_time: Metric::histogram(
                 exporter,
@@ -911,9 +975,7 @@ impl EngineMetrics {
                 "tokenspeed:time_per_output_token_seconds",
                 "Time between nonempty emitted chunks divided by tokens in the later chunk.",
                 names,
-                &[
-                    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
-                ],
+                TPOT_BUCKETS,
             ),
             completion_tokens: Metric::counter(
                 exporter,
@@ -1176,6 +1238,29 @@ impl EngineMetrics {
         }
         if cache_hit_tokens > 0 {
             self.cache_hit_tokens.inc(&labels, cache_hit_tokens as f64);
+        }
+    }
+
+    /// Observe one request sample with a bounded media-type label.
+    pub fn observe_classified_request(
+        &self,
+        kind: RequestMetricKind,
+        value: f64,
+        media: RequestMedia,
+    ) {
+        if value.is_finite() && value >= 0.0 {
+            let labels = [
+                &self.labels[0][..],
+                &self.labels[1][..],
+                &self.labels[2][..],
+                media.label(),
+            ];
+            self.classified_request[match kind {
+                RequestMetricKind::Ttft => 0,
+                RequestMetricKind::Tpot => 1,
+                RequestMetricKind::PromptTokens => 2,
+            }]
+            .observe(&labels, value);
         }
     }
 
@@ -1558,6 +1643,7 @@ pub struct KvTransferMetrics {
     request_size_bytes: Metric,
     timeouts: Metric,
     failures: Metric,
+    retirement_errors: Metric,
 }
 
 impl KvTransferMetrics {
@@ -1615,6 +1701,12 @@ impl KvTransferMetrics {
                 "KV transfers that timed out, by transfer stage.",
                 &["model_name", "app_key", "stage"],
             ),
+            retirement_errors: Metric::counter(
+                exporter,
+                "tokenspeed:transfer_retirement_errors",
+                "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
+                &["model_name", "app_key", "protocol", "stage", "rank"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1623,6 +1715,20 @@ impl KvTransferMetrics {
                 &names,
             ),
         }
+    }
+
+    /// One failed cleanup attempt or one throttled stall report, not a request count.
+    pub fn record_retirement_error(&self, protocol: &str, stage: &str, rank: i64) {
+        self.retirement_errors.inc(
+            &[
+                &self.labels[0],
+                &self.labels[1],
+                protocol,
+                stage,
+                &rank.to_string(),
+            ],
+            1.0,
+        );
     }
 
     /// One terminal handoff, emitted by the prefill replica's first member.

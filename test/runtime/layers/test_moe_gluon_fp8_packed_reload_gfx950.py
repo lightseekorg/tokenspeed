@@ -162,6 +162,7 @@ def _small_glm_wrapper(
     )
     torch.nn.Module.__init__(wrapper)
     wrapper.language_model = language
+    wrapper.quant_config = None
     wrapper.vision = None
     name = "model.language_model.model.layers.0.mlp.experts"
     return wrapper, layer, name

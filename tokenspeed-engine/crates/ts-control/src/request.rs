@@ -169,13 +169,16 @@ pub const MAX_STOP_TOKEN_IDS: usize = 16;
 
 /// A request's cumulative reasoning-token usage, counted by token id before
 /// detokenization. Delimiters belong to neither the reasoning nor the answer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ReasoningTokens {
     open_id: i32,
     close_id: i32,
-    implicit_closer: i32,
+    /// Ends the block without the closer; empty when there is none.
+    implicit_closer: Vec<i32>,
     in_reasoning: bool,
     count: i64,
+    /// The last `implicit_closer.len()` tokens seen inside the block.
+    recent: Vec<i32>,
 }
 
 impl ReasoningTokens {
@@ -183,18 +186,21 @@ impl ReasoningTokens {
     pub fn new(grammar: &ReasoningGrammar, prompt_ids: &[i32]) -> Self {
         let (open_id, close_id) = grammar.markers.unwrap_or((-1, -1));
         let in_reasoning = open_id >= 0
-            && prompt_ids
-                .iter()
-                .rposition(|&id| id == open_id || id == close_id)
-                .is_some_and(|i| prompt_ids[i] == open_id);
+            && crate::grammar::prompt_ends_inside_block(
+                prompt_ids,
+                open_id,
+                close_id,
+                &grammar.implicit_closer,
+            );
         // Templates without known single-token markers cannot account by
         // token id; leave them at zero rather than counting the whole reply.
         Self {
             open_id,
             close_id,
-            implicit_closer: grammar.implicit_closer.unwrap_or(-1),
+            implicit_closer: grammar.implicit_closer.clone(),
             in_reasoning,
             count: 0,
+            recent: Vec::new(),
         }
     }
 
@@ -204,10 +210,20 @@ impl ReasoningTokens {
         for id in token_ids {
             if id == self.open_id {
                 self.in_reasoning = true;
-            } else if id == self.close_id || id == self.implicit_closer {
+                self.recent.clear();
+            } else if id == self.close_id {
                 self.in_reasoning = false;
             } else if self.in_reasoning {
                 self.count += 1;
+                self.recent.push(id);
+                let k = self.implicit_closer.len();
+                if k > 0 && self.recent.ends_with(&self.implicit_closer) {
+                    // The opener's own tokens were counted as they came; they
+                    // belong to the tool block, not to the reasoning.
+                    self.count -= k as i64;
+                    self.in_reasoning = false;
+                    self.recent.clear();
+                }
             }
         }
     }
@@ -295,6 +311,12 @@ pub struct RequestState {
     pub output_token_cumulative_probs: Vec<f64>,
     /// Their top-k alternatives' logprobs and ids, when requested.
     pub output_top_logprobs: Option<TopLogprobs>,
+    /// Unsent binary full-vocabulary rows, moved into each streamed output.
+    pub output_full_vocab_topk: Vec<u8>,
+    /// Zero for ordinary requests; otherwise the launch-time head width.
+    pub full_vocab_top_k: usize,
+    /// Vocabulary bound used when validating the binary rows.
+    pub full_vocab_topk_vocab_size: i64,
     /// The prompt positions' logprobs as the chunks deliver them, over
     /// `[logprob_start_len, prompt_len - 1)`; `None` when none is wanted.
     pub input_logprob_rows: Option<Vec<Option<f64>>>,
@@ -336,6 +358,8 @@ pub struct RequestState {
     /// When the frontend received it (wall-clock seconds), 0 if it did not
     /// say.
     pub created_time: f64,
+    /// Request modality retained after encoder inputs are consumed.
+    pub metric_media: Option<ts_metrics::RequestMedia>,
     /// When this role's first output token existed (wall-clock seconds), 0
     /// until then. On a decode role this is normally the first local decode
     /// output; a remote prefill's bootstrap token alone does not stamp it,
@@ -409,6 +433,9 @@ impl RequestState {
             output_logprobs: Vec::new(),
             output_token_cumulative_probs: Vec::new(),
             output_top_logprobs: None,
+            output_full_vocab_topk: Vec::new(),
+            full_vocab_top_k: 0,
+            full_vocab_topk_vocab_size: 0,
             input_logprob_rows: None,
             input_top_logprob_rows: None,
             input_logprobs: None,
@@ -426,6 +453,7 @@ impl RequestState {
             submitted_at: None,
             decode_ready_at: None,
             created_time: 0.0,
+            metric_media: None,
             first_token_time: 0.0,
             stream_output_timing: None,
             timings: None,
@@ -676,20 +704,22 @@ mod tests {
         )
     }
 
-    fn reasoning(markers: Option<(i32, i32)>, implicit_closer: Option<i32>) -> ReasoningGrammar {
+    fn reasoning(markers: Option<(i32, i32)>, implicit_closer: &[i32]) -> ReasoningGrammar {
         ReasoningGrammar {
             continues: String::new(),
             may_open: String::new(),
             schema_slot: String::new(),
+            bounded: None,
+            budget_slot: String::new(),
             markers,
-            implicit_closer,
+            implicit_closer: implicit_closer.to_vec(),
             boundary: None,
         }
     }
 
     #[test]
     fn reasoning_usage_excludes_structural_markers() {
-        let grammar = reasoning(Some((1, 2)), Some(3));
+        let grammar = reasoning(Some((1, 2)), &[3]);
         let mut tokens = ReasoningTokens::new(&grammar, &[9, 1]);
         tokens.push([10, 11, 2, 12]);
         assert_eq!(tokens.count(), 2);
@@ -700,8 +730,21 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_usage_stops_at_an_implicit_closer_spelled_with_several_tokens() {
+        let grammar = reasoning(Some((1, 2)), &[3, 4]);
+        let mut tokens = ReasoningTokens::new(&grammar, &[9, 1]);
+        // A lone 3 is reasoning; 3 then 4 is the tool block's opener, which is not.
+        tokens.push([10, 3, 11, 3, 4, 12, 13]);
+        assert_eq!(tokens.count(), 3);
+        // A prompt that already wrote the opener ends outside the block.
+        let mut after = ReasoningTokens::new(&grammar, &[1, 10, 3, 4, 12]);
+        after.push([13]);
+        assert_eq!(after.count(), 0);
+    }
+
+    #[test]
     fn reasoning_usage_starts_from_the_prompt_state() {
-        let grammar = reasoning(Some((1, 2)), None);
+        let grammar = reasoning(Some((1, 2)), &[]);
         for (prompt, output, expected) in [
             (vec![1, 2], vec![10, 1, 11, 2, 12], 1),
             (vec![], vec![10, 1, 11], 1),
@@ -714,7 +757,7 @@ mod tests {
 
         // A template without known single-token markers cannot account by
         // token id; it must not count the whole reply as reasoning.
-        let mut unmarked = ReasoningTokens::new(&reasoning(None, None), &[]);
+        let mut unmarked = ReasoningTokens::new(&reasoning(None, &[]), &[]);
         unmarked.push([10, 11]);
         assert_eq!(unmarked.count(), 0);
     }
@@ -723,7 +766,7 @@ mod tests {
     fn reasoning_usage_is_independent_of_stream_chunking() {
         // The LongCat adapter supplies the ids of <longcat_think> and
         // </longcat_think>; the counter uses the same path as other parsers.
-        let grammar = reasoning(Some((1, 2)), None);
+        let grammar = reasoning(Some((1, 2)), &[]);
         for (prompt, output, expected) in [
             (vec![1], vec![10, 11, 2, 12, 13], 2),
             (vec![1, 2], vec![12, 13], 0),

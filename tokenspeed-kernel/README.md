@@ -217,6 +217,12 @@ Plugins register through the same `@register_kernel` decorator from their
 own package, set their own priority, and participate in selection like
 in-tree backends. See `tokenspeed_kernel/plugins/README.md`.
 
+Registered implementations may be `ImportRef` declarations. Stateful callables
+use `ImportRef(...).construct(...)`; selection resolves and retains one callable
+per entry. Optional-provider checks and SDK-derived limits run during planning,
+while discovery remains independent of execution imports. See the
+[registration contract](../docs/design/plugin-registration.md).
+
 ### Weight preprocessing
 
 Some kernels need loaded weights converted into a representation suited to their

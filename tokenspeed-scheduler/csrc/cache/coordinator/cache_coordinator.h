@@ -163,12 +163,6 @@ public:
                    ? 0
                    : store_.Geometry()[static_cast<std::size_t>(i)].BlocksNeededFor(table, num_tokens);
     }
-    bool GroupHasReclaimableBlocksAt(std::int32_t i, const BlockTable& table, std::int32_t num_computed_tokens) const {
-        const CacheGroup& group = store_.Groups()[static_cast<std::size_t>(i)];
-        return !group.Allocator()
-                    .ReclaimableBlockLocationsAt(group.Index(), table, groupExpiredBlockEndAt(i, num_computed_tokens))
-                    .empty();
-    }
     // Drops every State table's slot 0 (a decode step that writes slot 1 in
     // place), outside an admission.
     void ReleaseStateInputs(std::span<BlockTable> tables);
@@ -577,6 +571,10 @@ public:
     // each from whichever tier holds it (false for a model without State
     // groups).
     bool HoldsStateCheckpoint(const ContentHash& content_hash) const;
+    // Whether any non-replayable SWA block required at `boundary` resides on
+    // Disk without a Device or Host copy (e.g. partial Host eviction of a
+    // multi-block DFLASH SWA boundary).
+    bool HasDiskOnlySwaEntry(const CacheKey& boundary, std::int32_t tail_tokens) const;
 
     const CheckpointTree& Checkpoints() const { return store_.Checkpoints(); }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
 from tokenspeed_kernel.ops.gemm import (
     _online_quantize_mxfp8,
     mm,
@@ -133,10 +134,6 @@ def _quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, s.view(x.shape[0], x.shape[1] // 32)
 
 
-def _dequantize_mxfp8(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    return q.float() * torch.exp2(s.float() - 127.0).repeat_interleave(32, dim=1)
-
-
 @requires_flashinfer_mxfp8
 @pytest.mark.parametrize("m", [4, 16, 512])
 @pytest.mark.parametrize("n,k", [(2304, 6144), (6144, 2048), (128, 6144)])
@@ -226,7 +223,7 @@ def test_flashinfer_mxfp8_selected_with_online_quant(device: str) -> None:
     # mm() quantizes the activation online with the same FlashInfer quantizer;
     # dequantizing that result keeps quantization noise out of the comparison.
     a_q, a_s = _quantize_mxfp8(a)
-    ref = _dequantize_mxfp8(a_q, a_s) @ _dequantize_mxfp8(b_q, b_s).t()
+    ref = dequantize_fp8_groups(a_q, a_s, 32) @ dequantize_fp8_groups(b_q, b_s, 32).t()
     torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
 
 

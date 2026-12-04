@@ -168,6 +168,10 @@ class BaseCausalLM(nn.Module):
     # refuses the placement flags for a model that does not, so a placement
     # is never installed only to be ignored.
     supports_expert_placement: ClassVar[bool] = False
+    # Whether the placed layers route rank-local rows through their own EP transport.
+    expert_placement_local_rows: ClassVar[bool] = False
+    # A heterogeneous draft that handles placement, load counters and weight moves.
+    supports_draft_eplb: ClassVar[bool] = False
     # Opt in only when complete checkpoint loading and non-parameter state
     # restoration are both defined for this model.
     supports_weight_discard: ClassVar[bool] = False
@@ -554,6 +558,10 @@ class BaseCausalLM(nn.Module):
 
     def weight_discard_ignored_disk_checkpoint_names(self) -> frozenset[str]:
         """Names a full disk checkpoint may carry without a local writer."""
+        return frozenset()
+
+    def reloadable_post_load_hooks(self) -> frozenset[Any]:
+        """Return startup hooks and MoE preprocessors safe to refresh in place during disk weight updates."""
         return frozenset()
 
     def allow_redundant_checkpoint_names(self, names: frozenset[str]) -> None:

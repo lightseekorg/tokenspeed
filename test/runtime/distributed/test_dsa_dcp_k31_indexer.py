@@ -269,6 +269,7 @@ def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
         plan=dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d, solution="deep_gemm"),
         solution="deep_gemm",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     offsets = selected[rows]
     requests = rows // _Q_LEN
@@ -365,6 +366,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
             assert metadata.pages is not None
             assert metadata.pages.kernel == "deep_gemm_dsa_index_candidates"
@@ -379,6 +381,7 @@ def _worker(rank, degree, columns, rendezvous):
                 max_logits_bytes=None,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             # The planned pages, row-sliced across a logits budget's tiles.
             planned_tiled = select_dsa_topk(
@@ -392,6 +395,7 @@ def _worker(rank, degree, columns, rendezvous):
                 max_logits_bytes=budget,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             tiled = select_dsa_topk(
                 q,
@@ -403,6 +407,7 @@ def _worker(rank, degree, columns, rendezvous):
                 placement=sharded,
                 max_logits_bytes=budget,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             reference = select_dsa_topk(
                 q,
@@ -414,6 +419,7 @@ def _worker(rank, degree, columns, rendezvous):
                 placement=unsharded,
                 max_logits_bytes=None,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             # ~5% of bs-64 draws tie at the k-th score; the kept tokens may differ.
             scorer = _index_scorer(q, weights, full, table, requests, causal, unsharded)
@@ -440,6 +446,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
             return [
                 select_dsa_topk(
@@ -453,6 +460,7 @@ def _worker(rank, degree, columns, rendezvous):
                     max_logits_bytes=layer_budget,
                     metadata=metadata,
                     **kwargs,
+                    logits_dtype=torch.float32,
                 )
                 for layer_budget in (None, budget)
             ]
@@ -590,6 +598,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 placement=sharded,
                 max_logits_bytes=budget,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             metadata = build_dcp_index_metadata(
                 q,
@@ -601,6 +610,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 placement=sharded,
                 page_size=_PAGE,
                 columns=columns,
+                logits_dtype=torch.float32,
             )
             assert metadata.columns == min(columns, width)
             if ownership == "one_owner":
@@ -621,6 +631,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 max_logits_bytes=budget,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             per_tile = select_dsa_topk(
                 q,
@@ -633,6 +644,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 max_logits_bytes=budget,
                 columns=columns,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             _assert_same_sets(planned, full, causal)
             _assert_same_sets(per_tile, full, causal)
@@ -650,6 +662,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                     row_owner=True,
                     **owned,
                     **kwargs,
+                    logits_dtype=torch.float32,
                 )
                 _assert_same_sets(owner, full, causal)
             print(
@@ -801,6 +814,7 @@ def _row_owner_worker(rank, degree, rendezvous):
                     local_tokens=0,
                     max_logits_bytes=budget,
                     row_owner=row_owner,
+                    logits_dtype=torch.float32,
                 )
 
             reference = select(unsharded, full, None, False)
@@ -821,7 +835,9 @@ def _row_owner_worker(rank, degree, rendezvous):
         requests, causal = _prefill_rows(_PREFILL, device)
         rows = causal.numel()
         assert rows >= 1024
-        tile_rows = indexer._tile_rows(rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET)
+        tile_rows = indexer._tile_rows(
+            rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET, logits_dtype=torch.float32
+        )
         exchange_rows = indexer._exchange_rows(
             rows, tile_rows, degree, _TOPK, _PREFILL_BUDGET, row_owner=True
         )
@@ -1044,6 +1060,7 @@ def _k31_dsa_layer(records: list):
             self.attn_mqa = _AttentionLayer(layer_id=3)
             self.indexer = Indexer()
             self.index_topk = _TOPK
+            self.indexer_logits_dtype = torch.float32
             self.skip_indexer_topk = False
             self.is_nextn = False
             self.num_local_heads = 1

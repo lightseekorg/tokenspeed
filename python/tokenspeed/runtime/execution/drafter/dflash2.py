@@ -130,6 +130,18 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
 
+    @override
+    def prepare_communication(self) -> None:
+        """The walk exchanges its own candidates; no distributed argmax runs."""
+
+    @override
+    def _configure_target_head(self) -> None:
+        """The candidate selector consumes local full-vocabulary rows."""
+        self._shares_dp_head = False
+        self._head_max_bs = int(self.input_buffers.max_bs)
+        self._replicate_head_over_attention_dp()
+
+    @override
     def wire_target(self, target_model) -> None:
         super().wire_target(target_model)
         # The target's LM-head layout, so a vocab-sharded head under attention

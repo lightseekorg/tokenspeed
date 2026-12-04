@@ -27,6 +27,7 @@ SamplingWorkspace = ErrorClass
 chain_speculative_sampling_target_only = error_fn
 fused_topk_topp_renorm = error_fn
 min_p_renorm_prob = error_fn
+prepare_sampling_scores = error_fn
 sample_from_probs = error_fn
 verify_chain_greedy = error_fn
 
@@ -36,6 +37,7 @@ if current_platform().is_npu:
         chain_speculative_sampling_target_only,
         fused_topk_topp_renorm,
         min_p_renorm_prob,
+        prepare_sampling_scores,
         sample_from_probs,
         verify_chain_greedy,
     )
@@ -45,6 +47,7 @@ __all__ = [
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
     "min_p_renorm_prob",
+    "prepare_sampling_scores",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

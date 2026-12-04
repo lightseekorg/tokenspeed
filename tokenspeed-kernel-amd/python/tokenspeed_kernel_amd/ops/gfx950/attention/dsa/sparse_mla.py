@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from functools import cache
+from functools import cache, partial
 from threading import Lock
 from typing import NamedTuple
 
@@ -64,6 +64,8 @@ _ONEBLOCK_PREFILL_WIDE_SHORT_BLOCK_N = 8192
 _ONEBLOCK_PREFILL_WIDE_LONG_BLOCK_N = 16384
 _ONEBLOCK_PREFILL_WIDE_LONG_MIN_COLS = 512 * 1024
 _ONEBLOCK_COMPACT_FINAL_BLOCK_N = 4096
+# A grid of more rows than CUs shares each CU between two workgroups.
+_ONEBLOCK_SHARED_CU_WAVES_PER_EU = 8
 _TOPK2048_MIDRANGE_MAX_COLS = 256 * 1024
 _ONEBLOCK_RADIX_MAX_COLS = 90000
 _PREFILL_ONEBLOCK_RADIX_MIN_COLS = 98304
@@ -75,6 +77,22 @@ _PERSISTENT_PREFILL_MIN_ROWS = 32
 _TOPK2048_MIDRANGE_MAX_ROWS = 32
 _PERSISTENT_GROUP_CANDIDATES = (2, 4, 8, 16, 32, 64)
 _TUNED_PERSISTENT_TOPK = 2048
+# One-block prefill batches this wide read each row once
+# (_dsa_sampled_topk_kernel): a threshold sampled from the exact head and
+# tail and a 16-key line from each of MID_BLOCKS middle strides passes about
+# TARGET keys into a CAP-entry LDS list, so wider top-k keep the one-block
+# plans.
+_SAMPLED_TOPK_MIN_COLS = 65536
+# Sample weights total up to 512 units per key in int32 (_sampled_threshold).
+_SAMPLED_TOPK_MAX_COLS = (1 << 31) // 512
+_SAMPLED_TOPK_HEAD = 1024
+_SAMPLED_TOPK_TAIL = 4096
+_SAMPLED_TOPK_MID_BLOCKS = 512
+_SAMPLED_TOPK_TARGET = 3072
+_SAMPLED_TOPK_CAP = 4096
+_SAMPLED_TOPK_BLOCK_N = 8192
+# Shorter rows skip the sample: its middle lines need 1024 keys.
+_SAMPLED_TOPK_MIN_LEN = _SAMPLED_TOPK_HEAD + _SAMPLED_TOPK_TAIL + 1024
 _PERSISTENT_BLOCK_N = 8192
 _PERSISTENT_NUM_WARPS = 16
 _PERSISTENT_NUM_BUCKETS = gl.constexpr(1 << 11)
@@ -115,6 +133,10 @@ _BF16_DECODE_NUM_STAGES = 3
 _BF16_DECODE_NUM_WARPS = 4
 # FP8-query scorers: small chunks even the last wave; 4 waves/SIMD suit 32 heads only.
 _FP8_ROWS_PREFILL_TILES = {32: (128, 2048)}
+# mxfp4-query prefill tiles (rows, BLOCK_N, CHUNK_N, stages) by head count, the
+# most work per program first: a launch takes the first whose grid gives every
+# CU the two programs _BF16_PREFILL_WAVES_PER_EU keeps resident, else the last.
+_MXFP4_PREFILL_TILES = {32: ((16, 64, 2048, 4), (16, 64, 1024, 4), (8, 128, 1024, 3))}
 _FP8_ROWS_DECODE_NUM_STAGES = 2
 # Slots and stages a decode program takes per pass over a balanced run.
 _FP8_ROWS_DECODE_RUN_CHUNK_N = 512
@@ -284,10 +306,17 @@ def _persistent_row_metadata(
     return req, row_start, row_end
 
 
+# Prefill derives groups_per_row from the row count and slices the row
+# metadata at any row, so neither specializes: one kernel serves every batch.
 @gluon.jit(
     do_not_specialize=(
+        "block_table",
+        "row_starts",
+        "row_ends",
+        "lens_out",
         "logits_stride",
         "block_table_cols",
+        "groups_per_row",
     ),
 )
 def _dsa_persistent_radix_topk_kernel(
@@ -308,7 +337,7 @@ def _dsa_persistent_radix_topk_kernel(
     page_size: gl.constexpr,
     q_len_per_req: gl.constexpr,
     IS_DECODE: gl.constexpr,
-    GROUPS_PER_ROW: gl.constexpr,
+    groups_per_row,
     TOPK: gl.constexpr,
     BLOCK_N: gl.constexpr,
 ):
@@ -420,7 +449,7 @@ def _dsa_persistent_radix_topk_kernel(
     row_logits = logits + row * logits_stride
     full_tiles = row_len // BLOCK_N
     tail_size = row_len - full_tiles * BLOCK_N
-    tail_owner = full_tiles % GROUPS_PER_ROW
+    tail_owner = full_tiles % groups_per_row
     threshold = gl.full([], 0, gl.uint32)
     threshold_shift = gl.full([], 32, gl.int32)
     remaining = gl.full([], TOPK, gl.int32)
@@ -434,7 +463,7 @@ def _dsa_persistent_radix_topk_kernel(
         shift = gl.maximum(21 - pass_index * 11, 0)
         bucket_mask = gl.where(pass_index == 2, 0x3FF, 0x7FF)
 
-        for tile in range(group, full_tiles, GROUPS_PER_ROW):
+        for tile in range(group, full_tiles, groups_per_row):
             offsets = tile * BLOCK_N + gl.arange(
                 0,
                 BLOCK_N,
@@ -508,10 +537,10 @@ def _dsa_persistent_radix_topk_kernel(
             sem="relaxed",
             scope="gpu",
         )
-        generation_last_arrival = (pass_index + 1) * GROUPS_PER_ROW - 1
+        generation_last_arrival = (pass_index + 1) * groups_per_row - 1
         if old == generation_last_arrival:
             # pass_done gates each generation; the counter cannot exceed
-            # NUM_PASSES * GROUPS_PER_ROW before the final reset.
+            # NUM_PASSES * groups_per_row before the final reset.
             gl.atomic_add(
                 pass_done + row * _PERSISTENT_COUNTER_STRIDE,
                 1,
@@ -560,7 +589,7 @@ def _dsa_persistent_radix_topk_kernel(
         threshold_shift = shift
         remaining -= selected_greater
 
-    for tile in range(group, full_tiles, GROUPS_PER_ROW):
+    for tile in range(group, full_tiles, groups_per_row):
         offsets = tile * BLOCK_N + gl.arange(
             0,
             BLOCK_N,
@@ -679,7 +708,7 @@ def _dsa_persistent_radix_topk_kernel(
         sem="relaxed",
         scope="gpu",
     )
-    if reset_old == GROUPS_PER_ROW - 1:
+    if reset_old == groups_per_row - 1:
         for reset_pass in gl.static_range(_PERSISTENT_NUM_PASSES):
             gl.store(
                 histograms
@@ -2396,8 +2425,13 @@ def _emit_compact_final_topk(
     )
 
 
+# Prefill slices the row metadata at any row; see _dsa_persistent_radix_topk_kernel.
 @gluon.jit(
     do_not_specialize=(
+        "block_table",
+        "row_starts",
+        "row_ends",
+        "lens_out",
         "logits_stride",
         "block_table_cols",
     ),
@@ -3004,6 +3038,427 @@ def _dsa_oneblock_manual_radix_topk_kernel(
         )
 
 
+@gluon.jit
+def _select_radix_bucket(counts, buckets, remaining):
+    """The bucket holding the ``remaining``-th unit of ``counts``' weight,
+    and the weight in the buckets before it."""
+    cumulative = gl.cumsum(counts, 0)
+    before = cumulative - counts
+    hit = (before < remaining) & (cumulative >= remaining)
+    return (
+        gl.sum(gl.where(hit, buckets, 0), axis=0),
+        gl.sum(gl.where(hit, before, 0), axis=0),
+    )
+
+
+@gluon.jit
+def _sample_keys(candidate_logits, offsets):
+    offsets = gl.max_contiguous(gl.multiple_of(offsets, 4), 4)
+    return _fp32_to_topk_key(
+        gl.amd.cdna4.buffer_load(ptr=candidate_logits, offsets=offsets)
+    )
+
+
+@gluon.jit
+def _weigh_keys(
+    keys,
+    weight,
+    prefix,
+    histogram,
+    shift: gl.constexpr,
+    FIRST_PASS: gl.constexpr,
+):
+    layout: gl.constexpr = keys.type.layout
+    if FIRST_PASS:
+        match = gl.full(keys.shape, True, gl.int1, layout=layout)
+    else:
+        match = (keys >> (shift + 12)) == prefix
+    histogram.atomic_scatter_add(
+        gl.zeros(keys.shape, gl.int32, layout=layout) + weight,
+        ((keys >> shift) & 0xFFF).to(gl.int32),
+        axis=0,
+        mask=match,
+    )
+
+
+@gluon.jit
+def _sampled_threshold(
+    candidate_logits,
+    candidate_len,
+    histogram,
+    buckets,
+    histogram_zeros,
+    head_layout: gl.constexpr,
+    tail_layout: gl.constexpr,
+    middle_layout: gl.constexpr,
+    HEAD: gl.constexpr,
+    TAIL: gl.constexpr,
+    MID_BLOCKS: gl.constexpr,
+    TARGET: gl.constexpr,
+):
+    """Estimate a key with about ``TARGET`` of the row's keys at or under it.
+
+    The sample is the exact head and tail of the row, where an indexer's
+    highest scores gather, and one 16-key line from each of ``MID_BLOCKS``
+    equal strides of the middle. A middle under ``MID_BLOCKS * 16`` keys
+    overlaps its lines, sampling each key several times at a fraction of a
+    key's weight; it needs at least 1024 keys."""
+    # Weight units per key: a middle of 1024 keys still weighs each sample.
+    WEIGHT: gl.constexpr = 512
+    LINE: gl.constexpr = 16
+    mid_len = candidate_len - HEAD - TAIL
+    # Each middle sample stands for this many keys, in 1/WEIGHT units.
+    mid_weight = mid_len * WEIGHT // (MID_BLOCKS * LINE)
+    head = _sample_keys(candidate_logits, gl.arange(0, HEAD, layout=head_layout))
+    tail = _sample_keys(
+        candidate_logits,
+        ((candidate_len - TAIL) & -4) + gl.arange(0, TAIL, layout=tail_layout),
+    )
+    sample = gl.arange(0, MID_BLOCKS * LINE, layout=middle_layout)
+    stride = (mid_len - LINE) // (MID_BLOCKS - 1)
+    middle = _sample_keys(
+        candidate_logits,
+        HEAD + (((sample // LINE) * stride) & -4) + sample % LINE,
+    )
+    prefix = gl.full([], 0, gl.uint32)
+    remaining = gl.full([], TARGET * WEIGHT, gl.int32)
+    for pass_index in gl.static_range(2):
+        shift = 20
+        if pass_index == 1:
+            shift = 8
+        histogram.store(histogram_zeros)
+        _weigh_keys(head, WEIGHT, prefix, histogram, shift, pass_index == 0)
+        _weigh_keys(tail, WEIGHT, prefix, histogram, shift, pass_index == 0)
+        _weigh_keys(middle, mid_weight, prefix, histogram, shift, pass_index == 0)
+        bucket, before = _select_radix_bucket(
+            histogram.load(buckets.type.layout), buckets, remaining
+        )
+        prefix = (prefix << 12) | bucket.to(gl.uint32)
+        remaining -= before
+    return (prefix << 8) | 0xFF
+
+
+@gluon.jit
+def _keep_sampled_tile(
+    candidate_logits,
+    tile_start,
+    candidate_len,
+    vector_end,
+    threshold,
+    counters,
+    list_keys,
+    list_offsets,
+    value_layout: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+    CAP: gl.constexpr,
+    IS_TAIL: gl.constexpr,
+):
+    offsets, values, valid = _load_oneblock_tile(
+        candidate_logits,
+        tile_start,
+        candidate_len,
+        vector_end,
+        value_layout,
+        BLOCK_N,
+        IS_TAIL,
+    )
+    keys = _fp32_to_topk_key(values)
+    keep = valid & (keys <= threshold)
+    # One reservation per thread for all its kept keys, ranked in registers:
+    # a returning LDS atomic per key would serialize the tile.
+    kept = keep.to(gl.int32).reshape([BLOCK_N // LOAD_ELEMS, LOAD_ELEMS])
+    count = gl.sum(kept, axis=1)
+    base = counters.atomic_scatter_add(
+        count, gl.zeros_like(count), axis=0, mask=count > 0
+    )
+    slots = gl.expand_dims(base, 1) + gl.cumsum(kept, axis=1) - kept
+    slots = gl.convert_layout(slots.reshape([BLOCK_N]), value_layout)
+    write = keep & (slots < CAP)
+    list_keys.atomic_scatter_xchg(
+        keys.to(gl.int32, bitcast=True), slots, axis=0, mask=write
+    )
+    list_offsets.atomic_scatter_xchg(offsets, slots, axis=0, mask=write)
+
+
+# Prefill slices the row metadata at any row; see _dsa_persistent_radix_topk_kernel.
+def _sampled_topk_launch_metadata(grid, kernel, args):
+    logits = args["logits"]
+    return {
+        "name": kernel.name,
+        # One pass over each row's logits (rows the sample misjudges take
+        # the exact radix and read theirs again), then its top-k and length.
+        "bytes": grid[0]
+        * (logits.shape[-1] * logits.element_size() + (args["topk"] + 1) * 4),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_sampled_topk_launch_metadata,
+    do_not_specialize=("row_starts", "row_ends", "lens_out", "logits_stride"),
+)
+def _dsa_sampled_topk_kernel(
+    logits,
+    row_starts,
+    row_ends,
+    out,
+    lens_out,
+    logits_stride,
+    out_stride: gl.constexpr,
+    topk: gl.constexpr,
+    HEAD: gl.constexpr,
+    TAIL: gl.constexpr,
+    MID_BLOCKS: gl.constexpr,
+    TARGET: gl.constexpr,
+    CAP: gl.constexpr,
+    MIN_LEN: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+):
+    """Prefill top-k reading each long row once.
+
+    A threshold from a sample of the row (``_sampled_threshold``) should
+    pass about ``TARGET`` keys; one pass over the row appends those keys and
+    their offsets to an LDS list, and an exact radix select of the list
+    picks the top-k. A row whose list misses ``[topk, CAP]`` takes the exact
+    radix over the whole row instead, as do rows of more than ``CAP`` but
+    fewer than ``MIN_LEN`` keys. Rows of at most ``CAP`` keys are their own
+    list. Output order and the choice among keys tied at the cutoff are
+    unspecified, as in ``_dsa_oneblock_manual_radix_topk_kernel``.
+    """
+    NW: gl.constexpr = gl.num_warps()
+    BUCKETS: gl.constexpr = 4096
+    value_layout: gl.constexpr = _vector_layout(NW, LOAD_ELEMS)
+    histogram_layout: gl.constexpr = _vector_layout(NW, BUCKETS // (64 * NW))
+    list_layout: gl.constexpr = _vector_layout(NW, CAP // (64 * NW))
+    output_layout: gl.constexpr = _vector_layout(NW, triton.cdiv(topk, 64 * NW))
+    counter_layout: gl.constexpr = _vector_layout(NW, 1)
+    histogram = gl.allocate_shared_memory(
+        gl.int32,
+        [BUCKETS],
+        gl.PaddedSharedLayout.with_identity_for([[BUCKETS, 1]], [BUCKETS], [0]),
+    )
+    counters = gl.allocate_shared_memory(
+        gl.int32, [2], gl.PaddedSharedLayout.with_identity_for([[2, 1]], [2], [0])
+    )
+    list_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[CAP, 1]], [CAP], [0]
+    )
+    list_keys = gl.allocate_shared_memory(gl.int32, [CAP], list_shared_layout)
+    list_offsets = gl.allocate_shared_memory(gl.int32, [CAP], list_shared_layout)
+
+    row = gl.program_id(0)
+    candidate_start = gl.load(row_starts + row).to(gl.int32)
+    candidate_end = gl.load(row_ends + row).to(gl.int32)
+    candidate_len = gl.maximum(candidate_end - candidate_start, 0)
+    gl.store(lens_out + row, gl.minimum(candidate_len, topk).to(gl.int32))
+    output_offsets = gl.arange(0, topk, layout=output_layout)
+    if candidate_len <= topk:
+        gl.store(
+            out + row * out_stride + output_offsets,
+            gl.where(
+                output_offsets < candidate_len, candidate_start + output_offsets, -1
+            ),
+        )
+        return
+
+    candidate_logits = logits + row.to(gl.int64) * logits_stride + candidate_start
+    vector_end = (candidate_len // 4) * 4
+    full_end = candidate_len & -BLOCK_N
+    buckets = gl.arange(0, BUCKETS, layout=histogram_layout)
+    histogram_zeros = gl.zeros([BUCKETS], gl.int32, layout=histogram_layout)
+    counter_zeros = gl.zeros([2], gl.int32, layout=counter_layout)
+    threshold = gl.full([], 0xFFFFFFFF, gl.uint32)
+    if candidate_len >= MIN_LEN:
+        threshold = _sampled_threshold(
+            candidate_logits,
+            candidate_len,
+            histogram,
+            buckets,
+            histogram_zeros,
+            _vector_layout(NW, HEAD // (64 * NW)),
+            _vector_layout(NW, TAIL // (64 * NW)),
+            _vector_layout(NW, MID_BLOCKS * 16 // (64 * NW)),
+            HEAD,
+            TAIL,
+            MID_BLOCKS,
+            TARGET,
+        )
+    # Rows between CAP and MIN_LEN keys skip the list: kept stays 0.
+    listed_end = candidate_len
+    if (candidate_len > CAP) & (candidate_len < MIN_LEN):
+        listed_end = 0
+    listed_full_end = listed_end & -BLOCK_N
+    counters.store(counter_zeros)
+    for tile_start in range(0, listed_full_end, BLOCK_N):
+        _keep_sampled_tile(
+            candidate_logits,
+            tile_start,
+            candidate_len,
+            vector_end,
+            threshold,
+            counters,
+            list_keys,
+            list_offsets,
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+            CAP,
+            False,
+        )
+    if listed_full_end < listed_end:
+        _keep_sampled_tile(
+            candidate_logits,
+            listed_full_end,
+            candidate_len,
+            vector_end,
+            threshold,
+            counters,
+            list_keys,
+            list_offsets,
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+            CAP,
+            True,
+        )
+    counter_slots = gl.arange(0, 2, layout=counter_layout)
+    kept = gl.sum(gl.where(counter_slots == 0, counters.load(counter_layout), 0), 0)
+
+    prefix = gl.full([], 0, gl.uint32)
+    remaining = gl.full([], topk, gl.int32)
+    if (kept >= topk) & (kept <= CAP):
+        # Every key under the k-th is under the threshold, so in the list.
+        listed = gl.arange(0, CAP, layout=list_layout) < kept
+        keys = list_keys.load(list_layout).to(gl.uint32, bitcast=True)
+        list_ones = gl.full([CAP], 1, gl.int32, layout=list_layout)
+        for pass_index in gl.static_range(3):
+            radix_bits = 12
+            shift = 20
+            if pass_index == 1:
+                shift = 8
+            elif pass_index == 2:
+                radix_bits = 8
+                shift = 0
+            if pass_index == 0:
+                match = listed
+            else:
+                match = listed & ((keys >> (shift + radix_bits)) == prefix)
+            histogram.store(histogram_zeros)
+            histogram.atomic_scatter_add(
+                list_ones,
+                ((keys >> shift) & ((1 << radix_bits) - 1)).to(gl.int32),
+                axis=0,
+                mask=match,
+            )
+            bucket, before = _select_radix_bucket(
+                histogram.load(histogram_layout), buckets, remaining
+            )
+            prefix = (prefix << radix_bits) | bucket.to(gl.uint32)
+            remaining -= before
+        greater = listed & (keys < prefix)
+        equal = listed & (keys == prefix)
+        # The keys under the cutoff, then those at it, in list order, which
+        # follows the row tile by tile: neighbouring rows, which select mostly
+        # the same keys, emit them in about the same order, which keeps their
+        # slot lookups cache friendly. One scan ranks both (CAP < 2**16).
+        flags = greater.to(gl.int32) | (equal.to(gl.int32) << 16)
+        ranks = gl.cumsum(flags, axis=0) - flags
+        equal_rank = ranks >> 16
+        selected = candidate_start + list_offsets.load(list_layout)
+        gl.store(out + row * out_stride + (ranks & 0xFFFF), selected, mask=greater)
+        gl.store(
+            out + row * out_stride + (topk - remaining) + equal_rank,
+            selected,
+            mask=equal & (equal_rank < remaining),
+        )
+        return
+
+    for pass_index in gl.static_range(3):
+        radix_bits = 12
+        shift = 20
+        if pass_index == 1:
+            shift = 8
+        elif pass_index == 2:
+            radix_bits = 8
+            shift = 0
+        histogram.store(histogram_zeros)
+        for tile_start in range(0, full_end, BLOCK_N):
+            _accumulate_oneblock_histogram_tile(
+                candidate_logits,
+                tile_start,
+                candidate_len,
+                vector_end,
+                prefix,
+                histogram,
+                shift,
+                radix_bits,
+                value_layout,
+                BLOCK_N,
+                pass_index == 0,
+                False,
+            )
+        if full_end < candidate_len:
+            _accumulate_oneblock_histogram_tile(
+                candidate_logits,
+                full_end,
+                candidate_len,
+                vector_end,
+                prefix,
+                histogram,
+                shift,
+                radix_bits,
+                value_layout,
+                BLOCK_N,
+                pass_index == 0,
+                True,
+            )
+        bucket, before = _select_radix_bucket(
+            histogram.load(histogram_layout), buckets, remaining
+        )
+        prefix = (prefix << radix_bits) | bucket.to(gl.uint32)
+        remaining -= before
+    counters.store(counter_zeros)
+    for tile_start in range(0, full_end, BLOCK_N):
+        _emit_oneblock_topk_tile(
+            candidate_logits,
+            tile_start,
+            candidate_len,
+            vector_end,
+            candidate_start,
+            prefix,
+            topk - remaining,
+            remaining,
+            counters,
+            out,
+            row,
+            out_stride,
+            value_layout,
+            BLOCK_N,
+            0,
+            False,
+        )
+    if full_end < candidate_len:
+        _emit_oneblock_topk_tile(
+            candidate_logits,
+            full_end,
+            candidate_len,
+            vector_end,
+            candidate_start,
+            prefix,
+            topk - remaining,
+            remaining,
+            counters,
+            out,
+            row,
+            out_stride,
+            value_layout,
+            BLOCK_N,
+            0,
+            True,
+        )
+
+
 def _load_elems(block: int, num_warps: int) -> int:
     return max(1, triton.cdiv(int(block), 64 * int(num_warps)))
 
@@ -3107,6 +3562,18 @@ def _oneblock_launch_plan(cols: int, *, is_decode: bool) -> _TopKLaunchPlan:
 # takes the short-row tiles rather than the wide ones with the compact final pass.
 _ROW_BOUNDED_ONEBLOCK_PLAN = _oneblock_launch_plan(
     _ONEBLOCK_RADIX_MAX_COLS, is_decode=False
+)
+# Every prefill plan, one logits width from each of its ranges.
+_ONEBLOCK_PREFILL_PLANS = tuple(
+    dict.fromkeys(
+        _oneblock_launch_plan(cols, is_decode=False)
+        for cols in (
+            _ONEBLOCK_RADIX_MAX_COLS,
+            _PREFILL_ONEBLOCK_RADIX_MIN_COLS,
+            _PREFILL_ONEBLOCK_RADIX_MAX_COLS + 1,
+            _ONEBLOCK_PREFILL_WIDE_LONG_MIN_COLS,
+        )
+    )
 )
 
 
@@ -3315,6 +3782,7 @@ def _dsa_persistent_radix_topk(
     page_size: int = 1,
     q_len_per_req: int = 1,
     is_decode: bool = False,
+    compile_only: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     rows = logits.shape[0]
     histograms, pass_arrivals, pass_done, reset_arrivals, output_counters = workspace
@@ -3323,7 +3791,13 @@ def _dsa_persistent_radix_topk(
         block_table_cols = 0
     else:
         block_table_cols = block_table.shape[1]
-    _dsa_persistent_radix_topk_kernel[(rows, groups)](
+    grid = (rows, groups)
+    launch = (
+        partial(_dsa_persistent_radix_topk_kernel.warmup, grid=grid)
+        if compile_only
+        else _dsa_persistent_radix_topk_kernel[grid]
+    )
+    launch(
         logits,
         histograms,
         pass_arrivals,
@@ -3341,7 +3815,7 @@ def _dsa_persistent_radix_topk(
         page_size=page_size,
         q_len_per_req=q_len_per_req,
         IS_DECODE=is_decode,
-        GROUPS_PER_ROW=groups,
+        groups_per_row=groups,
         TOPK=topk,
         BLOCK_N=block_n,
         num_warps=_PERSISTENT_NUM_WARPS,
@@ -3451,11 +3925,19 @@ def _dsa_oneblock_topk_indices(
     plan: _TopKLaunchPlan,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    compile_only: bool,
+    waves_per_eu: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     device_index = logits.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    waves_per_eu = 8 if logits.shape[0] > _device_compute_units(device_index) else 0
+    if waves_per_eu is None:
+        # Preserve two resident workgroups only when the grid can use them.
+        waves_per_eu = (
+            _ONEBLOCK_SHARED_CU_WAVES_PER_EU
+            if logits.shape[0] > _device_compute_units(device_index)
+            else 0
+        )
     # Fixed per decode call site; prefill rows start at runtime row_starts, unaligned.
     aligned_rows = (
         is_decode
@@ -3463,7 +3945,13 @@ def _dsa_oneblock_topk_indices(
         and logits.stride(0) % 4 == 0
         and logits.data_ptr() % 16 == 0
     )
-    _dsa_oneblock_manual_radix_topk_kernel[(logits.shape[0],)](
+    grid = (logits.shape[0],)
+    launch = (
+        partial(_dsa_oneblock_manual_radix_topk_kernel.warmup, grid=grid)
+        if compile_only
+        else _dsa_oneblock_manual_radix_topk_kernel[grid]
+    )
+    launch(
         logits,
         block_table,
         row_starts,
@@ -3495,10 +3983,120 @@ def _dsa_oneblock_topk_indices(
             _ONEBLOCK_DECODE_TIE_CAP if is_decode and not plan.use_compact_final else 0
         ),
         num_warps=16,
-        # Preserve two resident workgroups only when the grid can use them.
         waves_per_eu=waves_per_eu,
     )
     return out, lens_out
+
+
+def _dsa_sampled_topk_indices(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    compile_only: bool,
+    waves_per_eu: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    device_index = logits.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    if waves_per_eu is None:
+        waves_per_eu = (
+            _ONEBLOCK_SHARED_CU_WAVES_PER_EU
+            if logits.shape[0] > _device_compute_units(device_index)
+            else 0
+        )
+    grid = (logits.shape[0],)
+    launch = (
+        partial(_dsa_sampled_topk_kernel.warmup, grid=grid)
+        if compile_only
+        else _dsa_sampled_topk_kernel[grid]
+    )
+    launch(
+        logits,
+        row_starts,
+        row_ends,
+        out,
+        lens_out,
+        logits.stride(0),
+        out.stride(0),
+        topk=topk,
+        HEAD=_SAMPLED_TOPK_HEAD,
+        TAIL=_SAMPLED_TOPK_TAIL,
+        MID_BLOCKS=_SAMPLED_TOPK_MID_BLOCKS,
+        TARGET=_SAMPLED_TOPK_TARGET,
+        CAP=_SAMPLED_TOPK_CAP,
+        MIN_LEN=_SAMPLED_TOPK_MIN_LEN,
+        BLOCK_N=_SAMPLED_TOPK_BLOCK_N,
+        LOAD_ELEMS=_load_elems(_SAMPLED_TOPK_BLOCK_N, 16),
+        num_warps=16,
+        waves_per_eu=waves_per_eu,
+    )
+    return out, lens_out
+
+
+def _warm_prefill_topk(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    page_size: int,
+    q_len_per_req: int,
+) -> None:
+    """Compile, without launching, the selection kernels other prefill
+    batches pick around these arguments: every one-block plan and the
+    sampled kernel at both residencies, and the persistent kernel."""
+    sampled_residencies = (
+        (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU) if topk <= _SAMPLED_TOPK_TARGET else ()
+    )
+    for waves_per_eu in sampled_residencies:
+        _dsa_sampled_topk_indices(
+            logits,
+            row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+            compile_only=True,
+            waves_per_eu=waves_per_eu,
+        )
+    for plan in _ONEBLOCK_PREFILL_PLANS:
+        for waves_per_eu in (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU):
+            _dsa_oneblock_topk_indices(
+                logits,
+                row_starts,
+                row_starts,
+                row_ends,
+                block_table_cols=0,
+                page_size=page_size,
+                topk=topk,
+                q_len_per_req=q_len_per_req,
+                is_decode=False,
+                plan=plan,
+                out=out,
+                lens_out=lens_out,
+                compile_only=True,
+                waves_per_eu=waves_per_eu,
+            )
+    _dsa_persistent_radix_topk(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        groups=1,
+        block_n=_PERSISTENT_BLOCK_N,
+        workspace=_allocate_persistent_topk_workspace(1, logits.device),
+        out=out,
+        lens_out=lens_out,
+        page_size=page_size,
+        q_len_per_req=q_len_per_req,
+        compile_only=True,
+    )
 
 
 def _dsa_topk_indices(
@@ -3512,6 +4110,7 @@ def _dsa_topk_indices(
     block_table: torch.Tensor | None = None,
     page_size: int = 1,
     q_len_per_req: int = 1,
+    warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if block_table is None:
         is_decode = False
@@ -3520,6 +4119,17 @@ def _dsa_topk_indices(
     else:
         is_decode = True
         block_table_cols = block_table.shape[1]
+    if warm_variants and not is_decode:
+        _warm_prefill_topk(
+            logits,
+            row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+            page_size=page_size,
+            q_len_per_req=q_len_per_req,
+        )
 
     rows, cols = logits.shape
     plan = _dsa_topk_plan(
@@ -3531,6 +4141,21 @@ def _dsa_topk_indices(
     )
     if plan.kind == "multi-cta" and not _whole_page_rows(logits, page_size):
         plan = _oneblock_launch_plan(cols, is_decode=is_decode)
+    if (
+        not is_decode
+        and plan.kind == "oneblock"
+        and topk <= _SAMPLED_TOPK_TARGET
+        and _SAMPLED_TOPK_MIN_COLS <= cols < _SAMPLED_TOPK_MAX_COLS
+    ):
+        return _dsa_sampled_topk_indices(
+            logits,
+            row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+            compile_only=False,
+        )
     if plan.kind == "trivial":
         _dsa_trivial_topk_kernel[(rows,)](
             block_table,
@@ -3578,6 +4203,7 @@ def _dsa_topk_indices(
             page_size=page_size,
             q_len_per_req=q_len_per_req,
             is_decode=is_decode,
+            compile_only=False,
         )
 
     return _dsa_oneblock_topk_indices(
@@ -3593,6 +4219,7 @@ def _dsa_topk_indices(
         plan=plan,
         out=out,
         lens_out=lens_out,
+        compile_only=False,
     )
 
 
@@ -3696,6 +4323,7 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
         plan=_ROW_BOUNDED_ONEBLOCK_PLAN,
         out=out,
         lens_out=lens_out,
+        compile_only=False,
     )
 
 
@@ -5107,6 +5735,23 @@ def _fp8_rows_buffer_load(index_k_cache: torch.Tensor) -> bool:
     ] < 2**31
 
 
+def _fp8_rows_prefill_tile(
+    tiles: tuple[tuple[int, int, int, int], ...],
+    rows: int,
+    cols: int,
+    device: torch.device,
+) -> tuple[int, int, int, int]:
+    """The first of ``tiles`` whose grid gives every CU two programs, else the last."""
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    programs = 2 * _device_compute_units(device_index)
+    for tile in tiles[:-1]:
+        if triton.cdiv(rows, tile[0]) * triton.cdiv(cols, tile[2]) >= programs:
+            return tile
+    return tiles[-1]
+
+
 def _fp8_rows_decode_splits(
     requests: int, chunks: int, waves_per_eu: int, device: torch.device
 ) -> int:
@@ -5276,6 +5921,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
     index_k_format: str = "fp8_scaled",
+    warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score workspace rows of fp8_scaled pages and return top-k row ids.
 
@@ -5285,6 +5931,8 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     holds plane slots, and a program shares each key tile across its
     block of query rows. ``index_k_format`` ``"mxfp4"`` pages take mxfp4
     queries (``_check_fp8_rows_scorer_inputs``) on the E2M1 scaled MFMA.
+    ``warm_variants`` also compiles, without launching, the scorer tiles
+    and selection kernels other prefill batches pick (startup warmup).
     """
     del index_k_fp8, index_k_scale
     topk = int(topk)
@@ -5310,10 +5958,17 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     max_query_rows = q.shape[0]
     if max_logits_bytes is not None:
         max_query_rows = max(1, int(max_logits_bytes) // (workspace_rows * 4))
+        # Even launches, not full ones and a remainder too short to fill the GPU.
+        max_query_rows = triton.cdiv(
+            q.shape[0], triton.cdiv(q.shape[0], max_query_rows)
+        )
     rows_per_program = _BF16_PREFILL_ROWS[q.shape[1]]
     block_n, chunk_n = (_BF16_PREFILL_BLOCK_N, _BF16_PREFILL_CHUNK_N)
     if q_scales is not None:
         block_n, chunk_n = _FP8_ROWS_PREFILL_TILES.get(q.shape[1], (block_n, chunk_n))
+    tiles = ((rows_per_program, block_n, chunk_n, _BF16_PREFILL_NUM_STAGES),)
+    if index_k_format == "mxfp4":
+        tiles = _MXFP4_PREFILL_TILES.get(q.shape[1], tiles)
     # The head weights stand in for a BF16 query's unused scales.
     q_rows_scales = q_scales if q_scales is not None else weights
     for start in range(0, q.shape[0], max_query_rows):
@@ -5321,46 +5976,54 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
         logits = torch.empty(
             (end - start, workspace_rows), dtype=torch.float32, device=q.device
         )
-        grid = (
-            triton.cdiv(end - start, rows_per_program),
-            triton.cdiv(workspace_rows, chunk_n),
-        )
-        gluon_dsa_prefill_topk_fp8_rows_gfx950[grid](
-            q[start:end],
-            q_rows_scales[start:end],
-            *_scaled_index_k_views(index_k_cache, index_k_format),
-            weights[start:end],
-            kv_workspace_slots,
-            row_starts[start:end],
-            row_ends[start:end],
-            logits,
-            end - start,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            weights.stride(0),
-            weights.stride(1),
-            q_rows_scales.stride(0),
-            q_rows_scales.stride(1),
-            logits.stride(0),
-            float(softmax_scale),
-            workspace_rows,
-            PAGE_SIZE=int(page_size),
-            PAGE_STRIDE_BYTES=page_stride_bytes,
-            NUM_HEADS=q.shape[1],
-            HEAD_DIM=_rows_head_dim(q),
-            ROWS=rows_per_program,
-            BLOCK_N=block_n,
-            CHUNK_N=chunk_n,
-            WARPS_M=_BF16_PREFILL_NUM_WARPS,
-            WARPS_N=1,
-            NUM_STAGES=_BF16_PREFILL_NUM_STAGES,
-            Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
-            USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
-            USE_BUFFER_STORE=logits.nbytes < 2**31,
-            num_warps=_BF16_PREFILL_NUM_WARPS,
-            waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
-        )
+        tile = _fp8_rows_prefill_tile(tiles, end - start, workspace_rows, q.device)
+        for variant in tiles if warm_variants else (tile,):
+            rows_per_program, block_n, chunk_n, num_stages = variant
+            grid = (
+                triton.cdiv(end - start, rows_per_program),
+                triton.cdiv(workspace_rows, chunk_n),
+            )
+            launch = (
+                gluon_dsa_prefill_topk_fp8_rows_gfx950[grid]
+                if variant == tile
+                else partial(gluon_dsa_prefill_topk_fp8_rows_gfx950.warmup, grid=grid)
+            )
+            launch(
+                q[start:end],
+                q_rows_scales[start:end],
+                *_scaled_index_k_views(index_k_cache, index_k_format),
+                weights[start:end],
+                kv_workspace_slots,
+                row_starts[start:end],
+                row_ends[start:end],
+                logits,
+                end - start,
+                q.stride(0),
+                q.stride(1),
+                q.stride(2),
+                weights.stride(0),
+                weights.stride(1),
+                q_rows_scales.stride(0),
+                q_rows_scales.stride(1),
+                logits.stride(0),
+                float(softmax_scale),
+                workspace_rows,
+                PAGE_SIZE=int(page_size),
+                PAGE_STRIDE_BYTES=page_stride_bytes,
+                NUM_HEADS=q.shape[1],
+                HEAD_DIM=_rows_head_dim(q),
+                ROWS=rows_per_program,
+                BLOCK_N=block_n,
+                CHUNK_N=chunk_n,
+                WARPS_M=_BF16_PREFILL_NUM_WARPS,
+                WARPS_N=1,
+                NUM_STAGES=num_stages,
+                Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
+                USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
+                USE_BUFFER_STORE=logits.nbytes < 2**31,
+                num_warps=_BF16_PREFILL_NUM_WARPS,
+                waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+            )
         _dsa_topk_indices(
             logits,
             row_starts[start:end],
@@ -5368,5 +6031,6 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            warm_variants=warm_variants,
         )
     return out, lens_out

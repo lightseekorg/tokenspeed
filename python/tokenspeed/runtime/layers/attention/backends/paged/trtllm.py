@@ -37,7 +37,6 @@ from tokenspeed_kernel.ops.attention.mha.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.tree import tree_window_attention
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.execution.workspace import workspace_pool
@@ -55,7 +54,6 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     TRTLLM_MHA_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.layers.common import fp8_cast_contiguous
 from tokenspeed.runtime.utils.env import envs
 
@@ -622,6 +620,3 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
             ),
         )
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
-
-
-register_backend("trtllm", {AttentionArch.MHA}, TRTLLMMHAAttnBackend)

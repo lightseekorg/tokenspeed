@@ -397,6 +397,8 @@ def _executor_config(spec_algo: str) -> ModelExecutorConfig:
         prefill_only=False,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=N,
         enable_speculative_sampling=True,
         enable_dp_local_cuda_graph=False,
@@ -446,6 +448,8 @@ def test_dspark_keeps_the_dense_q_and_the_shared_sampler():
     executor.drafter = None
 
     drafter = DSpark.__new__(DSpark)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = MAX_BS
     BaseDrafter.__init__(
         drafter,
         spec_num_tokens=N,

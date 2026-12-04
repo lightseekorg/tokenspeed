@@ -199,6 +199,9 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
     )
     return HostCacheStorage(
         layout,
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
         group_specs=specs,
         num_host_lcm_blocks=8,
         block_alignment=DIRECT_IO_ALIGNMENT,

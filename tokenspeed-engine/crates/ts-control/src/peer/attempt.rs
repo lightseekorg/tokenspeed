@@ -20,9 +20,11 @@
 
 //! Reader reservations, pin/GO agreement and asynchronous retirement.
 use super::{
+    coordinated::ReadPath,
     geometry::Spans,
     layout::PeerReadPlan,
-    offers::{manifest, prefix, Vote, DONE, READY},
+    offers::{manifest, prefix, Vote, DONE, FREEZE, READY},
+    push::PushTarget,
     read::{MemberRead, ReadRetirement, Reads},
     registered::Replica,
     servicer::empty_event,
@@ -33,8 +35,22 @@ use super::{
 use std::{
     collections::HashMap,
     sync::{mpsc, Arc},
+    time::{Duration, Instant},
 };
-use ts_scheduler::{PeerEventKind, PeerEventView, PeerFetchView, PeerLookupView, PeerPageView};
+use ts_scheduler::{
+    PeerEventKind, PeerEventView, PeerFetchView, PeerLookupView, PeerPageView, PeerTier,
+};
+
+struct MemberPlan {
+    reads: Vec<(String, Spans)>,
+    pushes: Vec<PushTarget>,
+}
+
+impl MemberPlan {
+    fn is_empty(&self) -> bool {
+        self.reads.is_empty() && self.pushes.is_empty()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -43,30 +59,42 @@ enum Phase {
     Offered,
     Planning,
     Pin,
+    Renewing,
     Reading,
+    Quarantine { closed: bool },
     Closing(Disposition),
     Finished,
 }
 pub(super) struct Attempt {
     pub lookup: PeerLookupView,
+    pub require_retirement: bool,
     key: Option<Key>,
     source: Option<Arc<Replica>>,
     offer: Option<Offer>,
     pages: Vec<PeerPageView>,
     phase: Phase,
     fetch: Option<PeerFetchView>,
-    batches: Option<Vec<(String, Spans)>>,
+    plan: Option<MemberPlan>,
     job: Option<MemberRead>,
-    votes: [Option<u8>; 8],
+    votes: Vec<Option<u8>>,
     fenced: bool,
     voted: bool,
-    published: bool,
+    freeze_voted: bool,
+    published_hit: Option<bool>,
+    read_path: Option<ReadPath>,
     deadline: i64,
     retry: i64,
     submit_until: std::time::Instant,
+    sealed_at: Option<Instant>,
+    member_unknown: bool,
+    abort_sent: bool,
+    renewed: bool,
+    pin_started_us: Option<i64>,
+    retired_us: Option<i64>,
     retire_wait: bool,
     invalid: bool,
     frozen: bool,
+    granted: bool,
 }
 
 fn event(kind: PeerEventKind, f: &PeerFetchView, end: i32) -> PeerEventView {
@@ -83,24 +111,34 @@ impl Attempt {
         let deadline = lookup.deadline_us;
         Self {
             lookup,
+            require_retirement: false,
             key: None,
             source: None,
             offer: None,
             pages: Vec::new(),
             phase: Phase::Discovery,
             fetch: None,
-            batches: None,
+            plan: None,
             job: None,
-            votes: [None; 8],
+            votes: Vec::new(),
             fenced: false,
             voted: false,
-            published: false,
+            freeze_voted: false,
+            published_hit: None,
+            read_path: None,
             deadline,
             retry: 0,
             submit_until: std::time::Instant::now() + super::v1::SUBMIT_WINDOW,
+            sealed_at: None,
+            member_unknown: false,
+            abort_sent: false,
+            renewed: false,
+            pin_started_us: None,
+            retired_us: None,
             retire_wait: false,
             invalid: false,
             frozen: false,
+            granted: false,
         }
     }
     /// Once all DMA is retired and the business deadline has passed, only the
@@ -109,12 +147,17 @@ impl Attempt {
         let Phase::Closing(disposition) = self.phase else {
             return None;
         };
-        if !self.published || now < self.deadline {
+        if self.published_hit.is_none() || now < self.deadline {
             return None;
         }
         let release = Message::Release(self.key.take()?, self.offer.take()?.id, disposition);
         self.phase = Phase::Finished;
         Some(release)
+    }
+    pub fn set_lookup_deadline(&mut self, deadline: i64) {
+        if matches!(self.phase, Phase::Discovery | Phase::Query) {
+            self.deadline = deadline;
+        }
     }
     pub fn finished(&self) -> bool {
         self.phase == Phase::Finished
@@ -158,7 +201,10 @@ impl Attempt {
         self.phase = Phase::Query;
         Some(msg)
     }
-    pub fn answer(&mut self, m: &Message, now: i64, round: &mut PeerRound) {
+    pub fn awaiting_answer(&self, k: &Key, received: i64) -> bool {
+        self.phase == Phase::Query && self.key.as_ref() == Some(k) && received < self.deadline
+    }
+    pub fn answer(&mut self, m: &Message, now: i64, economical: bool, round: &mut PeerRound) {
         let Message::Offered(k, offered) = m else {
             return;
         };
@@ -179,18 +225,186 @@ impl Attempt {
                 && manifest(pages) == offer.manifest
                 && self.source.as_ref().is_some_and(|s| {
                     super::layout::covers_interval(&s.contract, 0, offer.end, pages)
+                        && (s.can_push_disk() || pages.iter().all(|p| p.tier != PeerTier::Disk))
                 })
             {
+                if !economical {
+                    round
+                        .decisions
+                        .push((self.lookup.request_id.clone(), "adaptive_recompute"));
+                    round.events.push(e);
+                    return;
+                }
                 e.num_tokens = offer.end;
                 e.pages = pages.clone();
                 e.checkpoint = m.encode();
                 self.offer = Some(offer.clone());
                 self.pages = pages.clone();
                 self.phase = Phase::Offered;
-                self.deadline = now.saturating_add(2_000_000);
+                self.deadline = round.now_us.saturating_add(2_000_000);
             }
         }
+        round.decisions.push((
+            self.lookup.request_id.clone(),
+            if e.num_tokens > 0 {
+                "admission"
+            } else {
+                "lookup_miss"
+            },
+        ));
         round.events.push(e);
+    }
+
+    pub fn reject_discovery(&mut self, round: &mut PeerRound) {
+        if self.phase == Phase::Discovery {
+            round
+                .decisions
+                .push((self.lookup.request_id.clone(), "incompatible"));
+            round
+                .events
+                .push(super::autonomous::fallback(self.lookup.lease.clone()));
+            self.phase = Phase::Finished;
+        }
+    }
+    /// The scheduler keeps the exact positive answer with the waiting request.
+    /// Rehydrate it after the short-lived protocol attempt has been collected.
+    pub fn restore(
+        f: &PeerFetchView,
+        local: &Generation,
+        known: &(Generation, Arc<Replica>),
+    ) -> Option<Self> {
+        let Message::Offered(key, Some((offer, digest, pages))) =
+            Message::decode(&f.checkpoint, true)?
+        else {
+            return None;
+        };
+        if &key.reader != local
+            || key.holder != known.0
+            || key.lease != f.lease.id
+            || f.lease.reader != local.name
+            || f.holder != key.holder.name
+            || f.end_tokens != offer.end
+            || f.tokens.len() != offer.end as usize
+            || prefix(&f.tokens) != digest
+            || manifest(&pages) != offer.manifest
+            || (!known.1.can_push_disk() && pages.iter().any(|p| p.tier == PeerTier::Disk))
+            || !super::layout::covers_interval(&known.1.contract, 0, offer.end, &pages)
+        {
+            return None;
+        }
+        let mut a = Self::new(PeerLookupView {
+            request_id: f.request_id.clone(),
+            deadline_us: 0,
+            lease: f.lease.clone(),
+            holder: f.holder.clone(),
+            max_tokens: offer.end,
+            local_tokens: f.begin_tokens,
+            tokens: Vec::new(),
+            prefix_hashes: Vec::new(),
+        });
+        a.key = Some(key);
+        a.offer = Some(offer);
+        a.source = Some(known.1.clone());
+        a.pages = pages;
+        a.phase = Phase::Offered;
+        Some(a)
+    }
+    pub fn expired(&mut self, k: &Key, o: &Offer, local: &Replica, now: i64) -> Option<Message> {
+        if self.phase != Phase::Pin
+            || self.key.as_ref() != Some(k)
+            || self.offer.as_ref() != Some(o)
+        {
+            return None;
+        }
+        if self.renewed || self.invalid {
+            self.seal();
+            return None;
+        }
+        let f = self.fetch.as_ref()?;
+        let source = self.source.as_ref()?;
+        self.renewed = true;
+        self.phase = Phase::Renewing;
+        self.deadline = now.saturating_add(2_000_000);
+        Some(Message::Lookup(
+            k.clone(),
+            local.semantic,
+            local.digest,
+            source.digest,
+            Prompt {
+                max_tokens: f.end_tokens,
+                prefix_hashes: f.prefix_hashes.clone(),
+                tokens: f.tokens.clone(),
+            },
+        ))
+    }
+    pub fn renewed_offer(&mut self, m: &Message, now: i64) -> Option<Message> {
+        let Message::Offered(k, answer) = m else {
+            return None;
+        };
+        if self.phase != Phase::Renewing || self.key.as_ref() != Some(k) {
+            return None;
+        }
+        let old = self.offer.as_ref()?;
+        if let Some((o, digest, pages)) = answer {
+            if o.id <= old.id {
+                return None;
+            } // delayed original answer
+            if !self.invalid
+                && now < self.deadline
+                && o.end == old.end
+                && o.manifest == old.manifest
+                && manifest(pages) == old.manifest
+                && prefix(&self.fetch.as_ref()?.tokens) == *digest
+            {
+                self.offer = Some(o.clone());
+                self.phase = Phase::Pin;
+                self.deadline = now.saturating_add(2_000_000);
+                return Some(Message::Pin(k.clone(), o.clone()));
+            }
+        }
+        self.seal();
+        None
+    }
+    pub fn estimated_read_path(
+        &self,
+        key: &Key,
+        local: &Replica,
+        end: i32,
+        pages: &[PeerPageView],
+    ) -> Option<ReadPath> {
+        use ts_pd::layout::manifest::logical_slot_ranges;
+        let begin = self.lookup.local_tokens;
+        if begin < 0 || begin >= end {
+            return None;
+        }
+        let slots = local
+            .contract
+            .group_specs
+            .iter()
+            .map(|group| logical_slot_ranges(group, begin.into(), end.into(), false))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let tiers = pages.iter().filter_map(|page| {
+            let ranges = slots.get(page.group_id as usize)?;
+            ranges
+                .iter()
+                .any(|r| r.contains(&i64::from(page.slot)))
+                .then_some(page.tier)
+        });
+        ReadPath::from_tiers(key, self.source.as_ref()?.members.len(), tiers)
+    }
+
+    // A frozen landing has already fallen back even if DMA retirement or
+    // a release ACK arrives later. Consume the clock only once per attempt.
+    pub fn take_read_sample(&mut self, now: i64) -> Option<(ReadPath, i32, i64, bool)> {
+        let hit = self.published_hit?;
+        let path = self.read_path?;
+        let f = self.fetch.as_ref()?;
+        let elapsed = self
+            .retired_us
+            .unwrap_or(now)
+            .checked_sub(self.pin_started_us.take()?)?;
+        Some((path, f.end_tokens - f.begin_tokens, elapsed, hit))
     }
     pub fn reserve(
         &mut self,
@@ -206,16 +420,24 @@ impl Attempt {
         }
         let src = self.source.as_ref()?;
         let mut plan = None;
+        // A native Host reservation names only missing keys. Its planner
+        // already checked that existing and reserved keys cover the prefix.
+        // Every reserved key must still match the validated source manifest.
+        let host_reservation = !f.destinations.is_empty()
+            && f.destinations
+                .iter()
+                .all(|page| page.tier == PeerTier::Host);
         if f.end_tokens == o.end
             && f.begin_tokens < o.end
             && f.holder == k.holder.name
             && f.lease == self.lookup.lease
-            && super::layout::covers_interval(
-                &local.contract,
-                f.begin_tokens,
-                f.end_tokens,
-                &f.destinations,
-            )
+            && (host_reservation
+                || super::layout::covers_interval(
+                    &local.contract,
+                    f.begin_tokens,
+                    f.end_tokens,
+                    &f.destinations,
+                ))
         {
             let by_slot: HashMap<_, _> = self
                 .pages
@@ -229,17 +451,47 @@ impl Attempt {
                 .collect::<Option<Vec<_>>>();
             if let Some(pairs) = pairs {
                 let endpoints: Vec<_> = src.members.iter().map(|m| m.endpoint()).collect();
-                match PeerReadPlan::new(&src.contract, &local.contract, endpoints.len(), 8, rank)
-                    .and_then(|planner| {
-                        planner.reads(&endpoints, &local.members[rank].endpoint(), &pairs)
-                    }) {
-                    Ok(batches) => {
-                        plan = Some(
-                            batches
-                                .into_iter()
-                                .map(|(i, s)| (src.members[i].geometry.session.clone(), s))
-                                .collect::<Vec<_>>(),
-                        );
+                let local_member = &local.members[rank];
+                match PeerReadPlan::new(
+                    &src.contract,
+                    &local.contract,
+                    endpoints.len(),
+                    local.members.len(),
+                    rank,
+                )
+                .and_then(|planner| planner.plan(&endpoints, &local_member.endpoint(), &pairs))
+                {
+                    Ok(planned) => {
+                        let reads = planned
+                            .reads
+                            .into_iter()
+                            .map(|(i, s)| (src.members[i].geometry.session.clone(), s))
+                            .collect::<Vec<_>>();
+                        let pushes = planned
+                            .pushes
+                            .into_iter()
+                            .map(|(i, items)| {
+                                Some(PushTarget {
+                                    endpoint: src.members[i].geometry.push.clone()?,
+                                    session: local_member.geometry.session.clone(),
+                                    holder_incarnation: k.holder.incarnation,
+                                    offer_id: o.id,
+                                    items,
+                                })
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(pushes) = pushes {
+                            // All members pair the same logical slots, including slots
+                            // whose physical destination belongs to a different rank.
+                            self.read_path = ReadPath::from_tiers(
+                                k,
+                                endpoints.len(),
+                                pairs.iter().map(|(p, _)| p.tier),
+                            );
+                            plan = Some(MemberPlan { reads, pushes });
+                        } else {
+                            tracing::warn!("peer reservation push target missing push endpoint");
+                        }
                     }
                     Err(e) => tracing::warn!(%e, "peer reservation cannot be planned"),
                 }
@@ -247,12 +499,14 @@ impl Attempt {
         }
         let value = match &plan {
             None => 0,
-            Some(b) if b.is_empty() => 1,
+            Some(p) if p.is_empty() => 1,
             Some(_) => 2,
         };
+        self.submit_until = std::time::Instant::now() + super::v1::SUBMIT_WINDOW;
+        self.votes = vec![None; local.members.len()];
         self.phase = Phase::Planning;
         self.fetch = Some(f);
-        self.batches = plan;
+        self.plan = plan;
         self.deadline = now.saturating_add(2_000_000);
         Some(Vote {
             key: k.clone(),
@@ -261,37 +515,72 @@ impl Attempt {
             value,
         })
     }
+    pub fn reserve_host(
+        &mut self,
+        scheduler: &mut ts_scheduler::Scheduler,
+        local: &Replica,
+        now: i64,
+        round: &mut PeerRound,
+    ) -> Result<Option<Vote>, super::PeerError> {
+        if self.phase != Phase::Offered {
+            return Ok(None);
+        }
+        let mut retry = false;
+        let end = self
+            .offer
+            .as_ref()
+            .expect("an offered attempt has an offer")
+            .end;
+        let fetches = scheduler
+            .reserve_peer_host(&self.lookup.lease, end, &mut retry)
+            .map_err(|e| super::PeerError::Worker(e.to_string()))?;
+        if let Some(fetch) = fetches.into_iter().next() {
+            self.fence();
+            return Ok(self.reserve(fetch, local, 0, now));
+        }
+        if !retry || now >= self.deadline {
+            round
+                .events
+                .push(super::autonomous::fallback(self.lookup.lease.clone()));
+            self.phase = Phase::Finished;
+        }
+        Ok(None)
+    }
     pub fn fence(&mut self) {
         self.fenced = true;
     }
     pub fn invalidate(&mut self) {
         self.invalid = true;
+        if let Some(job) = &self.job {
+            job.seal();
+        }
     }
     fn seal(&mut self) {
         if self.phase != Phase::Reading {
             self.phase = Phase::Reading;
-            self.votes = [None; 8];
+            self.votes.fill(None);
         }
         self.retire_wait = true;
         if let Some(job) = &self.job {
             job.seal();
         }
+        self.sealed_at.get_or_insert_with(Instant::now);
     }
     fn freeze(&mut self, round: &mut PeerRound) {
-        if self.published {
+        if self.published_hit.is_some() {
             return;
         }
         if let Some(f) = &self.fetch {
             round.events.push(event(PeerEventKind::FetchFrozen, f, 0));
-            self.published = true;
+            self.published_hit = Some(false);
             self.frozen = true;
         }
     }
     fn finish(&mut self, ok: bool, round: &mut PeerRound) {
-        if self.published {
+        if self.published_hit.is_some() {
             return;
         }
-        self.published = true;
+        self.published_hit = Some(ok);
         if let Some(f) = &self.fetch {
             if ok {
                 round
@@ -306,6 +595,7 @@ impl Attempt {
         }
     }
     fn close(&mut self, d: Disposition, now: i64) -> Message {
+        self.retired_us = Some(now);
         self.phase = Phase::Closing(d);
         self.retry = now.saturating_add(50_000);
         self.deadline = now.saturating_add(2_000_000);
@@ -319,6 +609,7 @@ impl Attempt {
         &mut self,
         member: usize,
         v: &Vote,
+        quarantine_us: i64,
         now: i64,
         round: &mut PeerRound,
     ) -> Option<Message> {
@@ -326,9 +617,23 @@ impl Attempt {
             || self.offer.as_ref()?.id != v.offer
             || !matches!(
                 (self.phase, v.stage),
-                (Phase::Planning, READY) | (Phase::Reading, DONE)
+                (Phase::Planning, READY) | (Phase::Reading, DONE | FREEZE)
             )
         {
+            return None;
+        }
+        if v.stage == FREEZE {
+            // Early business fallback while Disk push cancels retry in the
+            // background: every member seals and freezes in the same round,
+            // while still awaiting final DONE votes for TargetRetired/RELEASE.
+            self.seal();
+            self.freeze(round);
+            // This attempt can never publish these bytes again. A holder may
+            // reuse its registered source pages while the target remains held.
+            if self.granted && !self.abort_sent && !self.require_retirement {
+                self.abort_sent = true;
+                return Some(Message::Release(v.key.clone(), v.offer, Disposition::Abort));
+            }
             return None;
         }
         let entry = self.votes.get_mut(member)?;
@@ -349,12 +654,33 @@ impl Attempt {
                 return None;
             }
             self.phase = Phase::Pin;
-            self.votes = [None; 8];
+            self.pin_started_us = Some(now);
+            self.votes.fill(None);
             self.deadline = now.saturating_add(2_000_000);
             return Some(Message::Pin(v.key.clone(), self.offer.clone()?));
         }
         if self.votes.contains(&Some(2)) {
-            return None;
+            // All members reported retirement and at least one is Unknown.
+            // Keep target pages frozen (FetchFrozen) through the agreed
+            // quarantine interval before emitting TargetRetired and
+            // RELEASE(Abort), so write faults or vanished holders cannot
+            // permanently leak device KV blocks or holder pins.
+            let wait_us = quarantine_us.max(0);
+            tracing::warn!(
+                holder = %v.key.holder.name,
+                lease = v.key.lease,
+                offer = v.offer,
+                quarantine_us = wait_us,
+                "peer transfer retired with unknown write state; quarantining targets before TargetRetired and Release(Abort)"
+            );
+            self.pages.clear();
+            self.source = None;
+            self.plan = None;
+            self.phase = Phase::Quarantine { closed: false };
+            self.deadline = now.saturating_add(wait_us);
+            // Each member has clean retirement or has passed its last-access bound.
+            // An early Abort ACK cannot shorten the target's additional quarantine.
+            return Some(Message::Release(v.key.clone(), v.offer, Disposition::Abort));
         }
         if self.frozen {
             if let Some(f) = &self.fetch {
@@ -382,15 +708,22 @@ impl Attempt {
             self.seal();
             return None;
         }
+        self.granted = true;
         self.phase = Phase::Reading;
         self.deadline = now.saturating_add(30_000_000);
         None
     }
     pub fn ack(&mut self, k: &Key, id: u64, d: Disposition, c: Closure, round: &mut PeerRound) {
-        if self.key.as_ref() != Some(k)
-            || self.offer.as_ref().map(|o| o.id) != Some(id)
-            || self.phase != Phase::Closing(d)
-        {
+        if self.key.as_ref() != Some(k) || self.offer.as_ref().map(|o| o.id) != Some(id) {
+            return;
+        }
+        if let Phase::Quarantine { closed } = &mut self.phase {
+            if d == Disposition::Abort && matches!(c, Closure::Closed | Closure::Gone) {
+                *closed = true;
+            }
+            return;
+        }
+        if self.phase != Phase::Closing(d) {
             return;
         }
         match c {
@@ -408,48 +741,119 @@ impl Attempt {
         );
         self.phase = Phase::Finished;
     }
+    fn bound_elapsed(&self, now: Instant, bound_ms: u32) -> bool {
+        let cutoff = self
+            .sealed_at
+            .map_or(self.submit_until, |t| t.min(self.submit_until));
+        bound_ms > 0
+            && now.saturating_duration_since(cutoff) >= Duration::from_millis(bound_ms.into())
+            && now >= cutoff
+    }
+
     pub fn tick(
         &mut self,
+        bound_ms: u32,
         reads: Option<&Reads>,
         meter: Option<(&Arc<ts_metrics::PeerMetrics>, usize)>,
+        push_timeout: Duration,
         now: i64,
         round: &mut PeerRound,
     ) -> (Option<Vote>, Option<Message>) {
-        if self.invalid && matches!(self.phase, Phase::Planning | Phase::Pin | Phase::Reading) {
+        if self.invalid
+            && matches!(
+                self.phase,
+                Phase::Planning | Phase::Pin | Phase::Renewing | Phase::Reading
+            )
+        {
             self.seal();
         }
         if self.phase == Phase::Reading {
-            if now >= self.deadline || self.invalid {
+            if self.granted && (now >= self.deadline || self.invalid) {
                 self.seal();
                 self.freeze(round);
             }
             let mut vote = None;
             if !self.voted {
                 if self.fenced && self.job.is_none() && !self.retire_wait {
-                    if let Some(b) = self.batches.take() {
+                    if let Some(p) = self.plan.take() {
                         let metrics = meter.map(|(m, rank)| (m, self.lookup.holder.as_str(), rank));
-                        self.job = reads
-                            .and_then(|w| w.submit_member_observed(b, self.submit_until, metrics));
+                        self.job = reads.and_then(|w| {
+                            // The native engine caches descriptors by address.
+                            // A new holder can reuse a port even after the old holder
+                            // drained. Fall back without submitting any reads.
+                            if self.require_retirement
+                                && !w.claim_sessions(
+                                    &self.key.as_ref().expect("granted read has a key").holder,
+                                    &p.reads,
+                                )
+                            {
+                                return None;
+                            }
+                            w.submit_member_observed(
+                                p.reads,
+                                p.pushes,
+                                push_timeout,
+                                self.submit_until,
+                                metrics,
+                            )
+                        });
                     }
                 }
-                let result = if let Some(j) = &self.job {
-                    match j.try_retirement() {
-                        Ok(ReadRetirement::Complete) => Some(1),
-                        Ok(ReadRetirement::Aborted) => Some(0),
-                        Ok(ReadRetirement::Unknown(e)) => {
-                            tracing::error!(%e, "peer DMA retirement unknown; keeping landing and source pinned");
-                            Some(2)
+                let (result, cancelling) = match &self.job {
+                    Some(j) => match j.try_retirement() {
+                        Ok(ReadRetirement::Complete) => (Some(1), false),
+                        Ok(ReadRetirement::Aborted) => (Some(0), false),
+                        Ok(ReadRetirement::Unknown(error)) => {
+                            tracing::warn!(%error, lease = self.lookup.lease.id, "peer DMA retirement unknown");
+                            (Some(2), true)
                         }
-                        Err(mpsc::TryRecvError::Disconnected) => Some(2),
-                        _ => None,
+                        Err(mpsc::TryRecvError::Disconnected) => (Some(2), true),
+                        Err(mpsc::TryRecvError::Empty) => (None, j.is_cancelling()),
+                    },
+                    None if self.fenced
+                        && !self.member_unknown
+                        && (self.retire_wait || self.plan.is_none()) =>
+                    {
+                        (Some(0), false)
                     }
-                } else if self.fenced && (self.retire_wait || self.batches.is_none()) {
-                    Some(0)
+                    None => (None, false),
+                };
+                if cancelling {
+                    self.seal();
+                    if !self.freeze_voted {
+                        self.freeze_voted = true;
+                        vote = Some(Vote {
+                            key: self.key.clone().unwrap(),
+                            offer: self.offer.as_ref().unwrap().id,
+                            stage: FREEZE,
+                            value: 1,
+                        });
+                    }
+                }
+                if result == Some(2) {
+                    self.member_unknown = true;
+                    self.job = None;
+                }
+                // DONE=2 certifies that this member crossed its own monotonic
+                // last-claim bound. A blocked native call need not return. Its
+                // sealed sender can no longer affect this attempt or claim work.
+                let result = if self.member_unknown || (result.is_none() && self.job.is_some()) {
+                    if !self.require_retirement
+                        && self.fenced
+                        && self.granted
+                        && self.bound_elapsed(Instant::now(), bound_ms)
+                    {
+                        self.seal();
+                        Some(2)
+                    } else {
+                        None
+                    }
                 } else {
-                    None
+                    result
                 };
                 if let Some(value) = result {
                     self.voted = true;
+                    self.job = None;
                     vote = Some(Vote {
                         key: self.key.clone().unwrap(),
                         offer: self.offer.as_ref().unwrap().id,
@@ -459,6 +863,22 @@ impl Attempt {
                 }
             }
             return (vote, None);
+        }
+        if let Phase::Quarantine { closed } = self.phase {
+            if now >= self.deadline {
+                if self.frozen {
+                    if let Some(f) = &self.fetch {
+                        round.events.push(event(PeerEventKind::TargetRetired, f, 0));
+                    }
+                    self.frozen = false;
+                }
+                if closed {
+                    self.phase = Phase::Finished;
+                    return (None, None);
+                }
+                return (None, Some(self.close(Disposition::Abort, now)));
+            }
+            return (None, None);
         }
         if let Phase::Closing(d) = self.phase {
             if now >= self.deadline {
@@ -477,8 +897,17 @@ impl Attempt {
             }
         } else if now >= self.deadline {
             match self.phase {
-                Phase::Pin | Phase::Planning => self.seal(),
-                Phase::Discovery | Phase::Query | Phase::Offered => {
+                Phase::Pin | Phase::Planning | Phase::Renewing => self.seal(),
+                Phase::Discovery | Phase::Query => {
+                    round
+                        .decisions
+                        .push((self.lookup.request_id.clone(), "lookup_timeout"));
+                    round
+                        .events
+                        .push(super::autonomous::fallback(self.lookup.lease.clone()));
+                    self.phase = Phase::Finished;
+                }
+                Phase::Offered => {
                     self.finish(false, round);
                     self.phase = Phase::Finished;
                 }
@@ -517,6 +946,7 @@ mod verification {
             prefix_hashes: vec![],
             tokens: vec![],
             max_tokens: 128,
+            local_tokens: 0,
         };
         let offer = Offer {
             id: 7,
@@ -524,6 +954,7 @@ mod verification {
             manifest: [0; 32],
         };
         let mut a = Attempt::new(lookup);
+        a.votes = vec![None; 8];
         a.key = Some(key.clone());
         a.offer = Some(offer.clone());
         a.fetch = Some(PeerFetchView {
@@ -558,6 +989,7 @@ mod verification {
                 let (mut a, key, offer) = granted_candidate();
                 let mut round = PeerRound::default();
                 let mut release = None;
+                let quarantine_us = 500_000;
                 for i in 0..8 {
                     let rank = if reverse { 7 - i } else { i };
                     let vote = Vote {
@@ -566,22 +998,84 @@ mod verification {
                         stage: DONE,
                         value: values[rank],
                     };
-                    let action = a.vote(rank, &vote, 2, &mut round);
+                    let action = a.vote(rank, &vote, quarantine_us, 2, &mut round);
                     if i < 7 {
                         assert!(action.is_none());
                     }
                     if action.is_some() {
                         release = action;
                     }
-                    assert!(a.vote(rank, &vote, 3, &mut round).is_none());
+                    assert!(a.vote(rank, &vote, quarantine_us, 3, &mut round).is_none());
                 }
                 assert!(round.landed.is_empty());
                 if values.contains(&2) {
-                    assert!(release.is_none());
+                    assert_eq!(
+                        release,
+                        Some(Message::Release(key.clone(), offer.id, Disposition::Abort))
+                    );
+                    assert!(!a.finished());
+                    assert!(a.frozen);
+                    assert!(a.take_pending_release(i64::MAX).is_none());
                     assert!(round
                         .events
                         .iter()
                         .any(|e| e.kind == PeerEventKind::FetchFrozen));
+                    // Deliver the holder acknowledgement before expiry in one
+                    // permutation, and after expiry in the other.
+                    if reverse {
+                        a.ack(
+                            &key,
+                            offer.id,
+                            Disposition::Abort,
+                            Closure::Closed,
+                            &mut round,
+                        );
+                    }
+                    // Before quarantine deadline, stay frozen and emit nothing.
+                    round.events.clear();
+                    let (v_before, m_before) = a.tick(
+                        100,
+                        None,
+                        None,
+                        Duration::from_secs(1),
+                        2 + quarantine_us - 1,
+                        &mut round,
+                    );
+                    assert!(v_before.is_none() && m_before.is_none());
+                    assert!(round.events.is_empty());
+                    assert!(a.frozen && !a.finished());
+                    // Retire on the deadline. Retry the close only if unacknowledged.
+                    let (v_after, m_after) = a.tick(
+                        100,
+                        None,
+                        None,
+                        Duration::from_secs(1),
+                        2 + quarantine_us,
+                        &mut round,
+                    );
+                    assert!(v_after.is_none());
+                    assert!(!a.frozen);
+                    assert_eq!(round.events.len(), 1);
+                    assert_eq!(round.events[0].kind, PeerEventKind::TargetRetired);
+                    assert_eq!(
+                        m_after,
+                        (!reverse).then(|| Message::Release(
+                            key.clone(),
+                            offer.id,
+                            Disposition::Abort
+                        ))
+                    );
+                    // Ack closes cleanly without emitting a duplicate FetchDone.
+                    round.events.clear();
+                    a.ack(
+                        &key,
+                        offer.id,
+                        Disposition::Abort,
+                        Closure::Closed,
+                        &mut round,
+                    );
+                    assert!(a.finished());
+                    assert!(round.events.is_empty());
                     continue;
                 }
                 let disposition = if values.contains(&0) {
@@ -636,7 +1130,14 @@ mod verification {
         let (mut a, _, _) = granted_candidate();
         let release = a.close(Disposition::Abort, 10);
         assert!(a.take_pending_release(i64::MAX).is_none());
-        a.tick(None, None, 2_000_010, &mut round);
+        a.tick(
+            100,
+            None,
+            None,
+            Duration::from_secs(1),
+            2_000_010,
+            &mut round,
+        );
         assert!(a.take_pending_release(2_000_009).is_none());
         assert_eq!(a.take_pending_release(2_000_010), Some(release));
         assert!(a.finished());
@@ -649,13 +1150,233 @@ mod verification {
             let (mut a, key, offer) = granted_candidate();
             let release = a.close(Disposition::Complete, 1);
             let mut round = PeerRound::default();
-            let (_, retry) = a.tick(None, None, 3_000_001, &mut round);
+            let (_, retry) = a.tick(
+                100,
+                None,
+                None,
+                Duration::from_secs(1),
+                3_000_001,
+                &mut round,
+            );
             assert_eq!(retry, Some(release));
             assert_eq!(round.events.len(), 1);
             assert_eq!(round.events[0].num_tokens, 0);
             a.ack(&key, offer.id, Disposition::Complete, closure, &mut round);
             assert!(a.finished());
             assert!(round.landed.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_native_done_cannot_hold_target_forever_or_publish_late_success() {
+        let (mut a, key, offer) = granted_candidate();
+        let (job, late) = MemberRead::pending_for_test();
+        a.votes = vec![None];
+        a.fenced = true;
+        a.job = Some(job);
+        a.invalidate();
+        let mut round = PeerRound::default();
+        let (v, _) = a.tick(100, None, None, Duration::ZERO, 10, &mut round);
+        assert!(v.is_none() && a.frozen);
+        let sealed = a.sealed_at.unwrap();
+        assert!(!a.bound_elapsed(sealed + Duration::from_millis(99), 100));
+        assert!(a.bound_elapsed(sealed + Duration::from_millis(100), 100));
+        a.sealed_at = Some(Instant::now() - Duration::from_millis(101));
+        let (v, _) = a.tick(100, None, None, Duration::ZERO, 11, &mut round);
+        assert_eq!(v.as_ref().unwrap().value, 2);
+        assert!(late.send(ReadRetirement::Complete).is_err());
+        assert_eq!(
+            a.vote(0, &v.unwrap(), 20, 12, &mut round),
+            Some(Message::Release(key.clone(), offer.id, Disposition::Abort))
+        );
+        a.ack(
+            &key,
+            offer.id,
+            Disposition::Abort,
+            Closure::Closed,
+            &mut round,
+        );
+        a.tick(100, None, None, Duration::ZERO, 31, &mut round);
+        assert!(a.frozen);
+        a.tick(100, None, None, Duration::ZERO, 32, &mut round);
+        assert!(a.finished() && !a.frozen && round.landed.is_empty());
+        assert_eq!(
+            round
+                .events
+                .iter()
+                .filter(|e| e.kind == PeerEventKind::TargetRetired)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_remappable_peer_never_converts_unknown_retirement_into_release() {
+        let (mut attempt, key, offer) = granted_candidate();
+        let (job, worker) = MemberRead::pending_for_test();
+        attempt.require_retirement = true;
+        attempt.votes = vec![None];
+        attempt.fenced = true;
+        attempt.job = Some(job);
+        worker
+            .send(ReadRetirement::Unknown("unproven DMA retirement".into()))
+            .unwrap();
+
+        let mut round = PeerRound::default();
+        let (freeze, release) = attempt.tick(100, None, None, Duration::ZERO, 10, &mut round);
+        assert!(release.is_none());
+        let freeze = freeze.expect("the native failure freezes its target");
+        assert_eq!(freeze.stage, FREEZE);
+        assert_eq!(freeze.key, key);
+        assert_eq!(freeze.offer, offer.id);
+        assert!(attempt.vote(0, &freeze, 20, 10, &mut round).is_none());
+        attempt.sealed_at = Some(Instant::now() - Duration::from_secs(1));
+        let (vote, release) = attempt.tick(100, None, None, Duration::ZERO, 1_000_000, &mut round);
+        assert!(vote.is_none() && release.is_none());
+        assert!(attempt.frozen && !attempt.finished());
+        assert_eq!(round.events.len(), 1);
+        assert_eq!(round.events[0].kind, PeerEventKind::FetchFrozen);
+    }
+
+    #[test]
+    fn early_freeze_vote_unfreezes_and_aborts_once_background_cancel_retires() {
+        let (mut a, key, offer) = granted_candidate();
+        let mut round = PeerRound::default();
+        let freeze_vote = Vote {
+            key: key.clone(),
+            offer: offer.id,
+            stage: FREEZE,
+            value: 1,
+        };
+        assert_eq!(
+            a.vote(0, &freeze_vote, 500_000, 2, &mut round),
+            Some(Message::Release(key.clone(), offer.id, Disposition::Abort))
+        );
+        assert!(a.vote(0, &freeze_vote, 500_000, 2, &mut round).is_none());
+        assert_eq!(round.events.len(), 1);
+        assert_eq!(round.events[0].kind, PeerEventKind::FetchFrozen);
+        assert!(a.frozen);
+
+        round.events.clear();
+        let mut release = None;
+        for rank in 0..8 {
+            let done_vote = Vote {
+                key: key.clone(),
+                offer: offer.id,
+                stage: DONE,
+                value: 0,
+            };
+            if let Some(m) = a.vote(rank, &done_vote, 500_000, 3, &mut round) {
+                release = Some(m);
+            }
+        }
+        assert!(!a.frozen);
+        assert_eq!(round.events.len(), 1);
+        assert_eq!(round.events[0].kind, PeerEventKind::TargetRetired);
+        assert_eq!(
+            release,
+            Some(Message::Release(key, offer.id, Disposition::Abort))
+        );
+    }
+
+    #[test]
+    fn quarantine_survives_invalidate_and_detaches_release_if_holder_is_dead() {
+        let (mut a, key, offer) = granted_candidate();
+        let mut round = PeerRound::default();
+        let quarantine_us = 5_000_000;
+        for rank in 0..8 {
+            let vote = Vote {
+                key: key.clone(),
+                offer: offer.id,
+                stage: DONE,
+                value: if rank == 0 { 2 } else { 0 },
+            };
+            assert_eq!(
+                a.vote(rank, &vote, quarantine_us, 100, &mut round),
+                (rank == 7).then(|| Message::Release(key.clone(), offer.id, Disposition::Abort))
+            );
+        }
+        assert!(a.frozen && !a.finished());
+        // Weight invalidation must never shorten destination quarantine.
+        a.invalidate();
+        round.events.clear();
+        let (_, m) = a.tick(
+            100,
+            None,
+            None,
+            Duration::from_secs(1),
+            4_999_999,
+            &mut round,
+        );
+        assert!(m.is_none() && round.events.is_empty() && a.frozen);
+        assert!(a.take_pending_release(i64::MAX).is_none());
+
+        // At quarantine expiry, emit TargetRetired and enter Closing(Abort).
+        let (_, release) = a.tick(
+            100,
+            None,
+            None,
+            Duration::from_secs(1),
+            5_000_100,
+            &mut round,
+        );
+        assert!(!a.frozen);
+        assert_eq!(round.events.len(), 1);
+        assert_eq!(round.events[0].kind, PeerEventKind::TargetRetired);
+        let expected = Message::Release(key, offer.id, Disposition::Abort);
+        assert_eq!(release, Some(expected.clone()));
+
+        // If holder is dead and never ACKs, Closing detaches Release after 2s without
+        // emitting a duplicate FetchDone, reclaiming the Attempt slot cleanly.
+        round.events.clear();
+        a.tick(
+            100,
+            None,
+            None,
+            Duration::from_secs(1),
+            7_000_100,
+            &mut round,
+        );
+        assert!(round.events.is_empty());
+        assert_eq!(a.take_pending_release(7_000_100), Some(expected));
+        assert!(a.finished());
+    }
+
+    #[test]
+    fn planning_or_pin_timeout_and_invalidate_do_not_freeze_before_grant() {
+        for pre_grant_phase in [Phase::Planning, Phase::Pin] {
+            let (mut a, _, _) = granted_candidate();
+            a.phase = pre_grant_phase;
+            a.granted = false;
+            a.deadline = 100;
+            let mut round = PeerRound::default();
+            // Simulate timeout before Grant ever arrived -> must abort cleanly, not freeze.
+            a.tick(100, None, None, Duration::from_secs(1), 200, &mut round);
+            assert!(!a.frozen, "pre-grant timeout must not mark attempt frozen");
+            assert!(
+                !round
+                    .events
+                    .iter()
+                    .any(|e| e.kind == PeerEventKind::FetchFrozen),
+                "pre-grant timeout must not emit FetchFrozen"
+            );
+
+            // Simulate invalidate() before Grant -> must also not freeze.
+            let (mut b, _, _) = granted_candidate();
+            b.phase = pre_grant_phase;
+            b.granted = false;
+            b.deadline = 10_000;
+            b.invalidate();
+            let mut round2 = PeerRound::default();
+            b.tick(100, None, None, Duration::from_secs(1), 200, &mut round2);
+            assert!(!b.frozen, "pre-grant invalidate must not freeze");
+            assert!(
+                !round2
+                    .events
+                    .iter()
+                    .any(|e| e.kind == PeerEventKind::FetchFrozen),
+                "pre-grant invalidate must not emit FetchFrozen"
+            );
         }
     }
 }

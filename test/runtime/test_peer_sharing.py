@@ -151,6 +151,9 @@ def _setup():
     )
     storage = HostCacheStorage(
         layout,
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
         group_specs=(_spec("full", "full_history"), _spec("swa", "full_history")),
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
@@ -226,16 +229,59 @@ def test_the_geometry_addresses_the_bytes_the_cache_holds():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned Host memory")
-def test_a_host_layout_out_of_the_schedulers_order_is_refused():
+@pytest.mark.parametrize("tier", ["Host", "Device"])
+def test_a_layout_out_of_the_schedulers_order_is_refused(tier):
     groups, device, storage, field_addresses = _setup()
-    with pytest.raises(ValueError, match="scheduler's order"):
+    with pytest.raises(ValueError, match=f"peer {tier} groups") as error:
         build_peer_geometry(
             scheduler_group_ids=("swa", "full"),
-            groups=groups,
+            groups=groups[::-1] if tier == "Host" else groups,
             field_addresses=field_addresses,
             device_regions=((device.data_ptr(), device.numel()),),
             host_storage=storage,
         )
+    assert "('full', 'swa') != ('swa', 'full')" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"host_virtual_bounds": (2,)}, {"host_region_planner": lambda n, _: (n,)}],
+)
+def test_device_only_geometry_refuses_host_registration_options(options):
+    with pytest.raises(ValueError, match="require a Host pool"):
+        build_peer_geometry(
+            scheduler_group_ids=("target",),
+            groups=(CacheGroupLayout("target", 1, (CacheField("k", 0, 0, 32, 24),)),),
+            field_addresses={"k": 4096},
+            device_regions=((4096, 32),),
+            host_storage=None,
+            **options,
+        )
+
+
+def test_device_only_holder_registers_target_and_draft_fields_without_host_pages():
+    groups = (
+        CacheGroupLayout("target", 1, (CacheField("k", 0, 0, 32, 24),)),
+        CacheGroupLayout("draft", 1, (CacheField("v", 0, 256, 16, 12),)),
+    )
+    geometry = build_peer_geometry(
+        scheduler_group_ids=("target", "draft"),
+        groups=groups,
+        field_addresses={"k": 4096, "v": 4352},
+        device_regions=((4096, 512),),
+        host_storage=None,
+        transfer_contract=b"target+draft",
+        semantic_id=bytes(range(32)),
+    )
+    assert geometry.host is None
+    assert geometry.host_virtual_bounds == (1, 1)
+    assert geometry.regions == ((4096, 512),)
+    assert [
+        (f.group, f.field_id, f.address, f.page_stride, f.bytes)
+        for f in geometry.device
+    ] == [(0, "k", 4096, 32, 24), (1, "v", 4352, 16, 12)]
+    assert geometry.transfer_contract == b"target+draft"
+    assert geometry.semantic_id == bytes(range(32))
 
 
 def test_an_incarnation_fits_the_schedulers_lease_ids():
@@ -274,6 +320,32 @@ def test_peer_sharing_runs_with_the_host_tier_and_prefix_caching():
     ).validate_peer_prefix_options()
     with pytest.raises(ValueError, match="requires --peer-prefix-port"):
         _peer_args(peer_prefix_port=None).validate_peer_prefix_options()
+
+
+def test_decode_can_serve_device_history_with_l2_disabled():
+    _peer_args(
+        disaggregation_mode="decode", enable_kvstore=False
+    ).validate_peer_prefix_options()
+
+
+@pytest.mark.parametrize(
+    "role,tier,tp,kvp",
+    [
+        ("prefill", "device", 1, 1),
+        ("decode", "host", 1, 1),
+        ("decode", "device", 2, 1),
+        ("decode", "device", 2, 2),
+    ],
+)
+def test_device_only_serving_requires_a_tp1_decode_device_holder(role, tier, tp, kvp):
+    args = _peer_args(
+        enable_kvstore=False,
+        disaggregation_mode=role,
+        peer_prefix_landing_tier=tier,
+        mapping=Mapping(rank=0, world_size=tp, attn_tp_size=tp, attn_kvp_size=kvp),
+    )
+    with pytest.raises(ValueError, match="--disable-kvstore"):
+        args.validate_peer_prefix_options()
 
 
 @pytest.mark.parametrize("tier", [None, "disk"])
@@ -366,12 +438,49 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         ({"kvstore_storage_backend": "mooncake"}, "--kvstore-storage-backend"),
         ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size"),
         ({"query_context_parallel_size": 2}, "--query-context-parallel-size"),
-        ({"enable_memory_saver": True}, "--enable-memory-saver.*Mooncake MRs"),
+        ({"enable_memory_saver": True}, "Peer memory saver requires Ascend"),
     ],
 )
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
     with pytest.raises(ValueError, match=refused):
         _peer_args(**overrides).validate_peer_prefix_options()
+
+
+def _memory_peer_args(**overrides) -> ServerArgs:
+    return _peer_args(
+        **{
+            "device": "npu",
+            "disaggregation_mode": "prefill",
+            "enable_memory_saver": True,
+            "weight_memory_policy": "discard",
+            "model_update_config": '{"backend":"weight_store"}',
+            "speculative_algorithm": "DFLASH",
+            "model_update_draft_weights": "retain",
+            "weight_version": "1",
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_peer_memory_saver_admits_single_member_ascend_pd(role):
+    _memory_peer_args(disaggregation_mode=role).validate_peer_prefix_options()
+
+
+@pytest.mark.parametrize(
+    "overrides,condition",
+    [
+        ({"disaggregation_mode": "null"}, "a Prefill or Decode worker"),
+        ({"speculative_algorithm": None}, "DFlash speculation"),
+        ({"weight_memory_policy": "cpu_backup"}, "--weight-memory-policy discard"),
+        ({"model_update_config": None}, "--model-update-config"),
+        ({"weight_version": "default"}, "an explicit --weight-version"),
+    ],
+)
+def test_peer_memory_saver_reports_the_failed_requirement(overrides, condition):
+    with pytest.raises(ValueError) as error:
+        _memory_peer_args(**overrides).validate_peer_prefix_options()
+    assert str(error.value) == f"Peer memory saver requires {condition}"
 
 
 def test_attention_dp_replicas_share_one_public_port():
