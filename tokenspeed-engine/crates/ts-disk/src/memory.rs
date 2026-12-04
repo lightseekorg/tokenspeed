@@ -166,6 +166,19 @@ impl BounceMemory {
         }
         let off_size = libc::off_t::try_from(size)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bounce mapping too large"))?;
+        let mut fsize_limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // Check RLIMIT_FSIZE before ftruncate so an oversized bounce mapping
+        // returns EFBIG instead of raising default-fatal SIGXFSZ.
+        // SAFETY: `fsize_limit` is a valid out-pointer for `RLIMIT_FSIZE`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut fsize_limit) } == 0
+            && fsize_limit.rlim_cur != libc::RLIM_INFINITY
+            && (size as u64) > fsize_limit.rlim_cur
+        {
+            return Err(io::Error::from_raw_os_error(libc::EFBIG));
+        }
         // SAFETY: static NUL-terminated name with MFD_CLOEXEC.
         let raw_fd = unsafe { libc::memfd_create(c"ts-disk-bounce".as_ptr(), libc::MFD_CLOEXEC) };
         if raw_fd < 0 {
