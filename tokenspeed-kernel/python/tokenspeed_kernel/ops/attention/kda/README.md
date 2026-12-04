@@ -113,8 +113,8 @@ sparse folding rows. AMD keeps its existing launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
 prefix sums, value tiles and clustered producer sharing. Tiles that split a
-head project the gate on CUDA cores from f_b rows staged in shared memory; a
-whole-head (128-row) tile projects it on BF16 tensor cores from f_b fragments
+head project the gate on CUDA cores from `f_b` rows staged in shared memory; a
+whole-head (128-row) tile projects it on BF16 tensor cores from `f_b` fragments
 held in registers, which keeps its footprint at two CTAs per SM. Bounded windows with
 `window * abs(lower_bound) <= 48` form pairwise products through factored rows;
 other windows sum intermediate gates directly so a large early gate cannot
