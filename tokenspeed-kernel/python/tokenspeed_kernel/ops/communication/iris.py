@@ -241,7 +241,17 @@ class IrisAllReduce:
         world_size: int,
         dtype: torch.dtype,
     ) -> int:
-        """Return the Lamport mailbox bytes, added on top of the heap floor."""
+        """Return the extra symmetric storage required for Lamport.
+
+        Args:
+            staged_max_numel: Maximum staged payload in elements.
+            producer_direct_max_numel: Maximum producer-direct payload in elements.
+            world_size: Number of ranks in the all-reduce group.
+            dtype: Payload element type.
+
+        Returns:
+            Mailbox size in bytes to add above the heap floor, or zero if unused.
+        """
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             all_reduce_lamport_heap_bytes,
         )

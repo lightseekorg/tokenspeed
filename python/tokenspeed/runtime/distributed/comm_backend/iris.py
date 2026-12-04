@@ -371,12 +371,8 @@ class IrisBackend(CommBackend):
         group: Group,
         op=None,
     ) -> tuple[torch.Tensor, ...]:
-        """Borrow consecutive symmetric views for a producer and its reduction."""
-        if not self.can_acquire_outputs(shapes, like, group, op=op):
-            return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        from tokenspeed_kernel.ops.communication.iris import iris_acquire_outputs
-
-        return iris_acquire_outputs(self._get_or_create(group, like.dtype), shapes)
+        """Acquire outputs for a caller using Iris directly on a local group."""
+        return self.acquire_outputs(shapes, like, group, spans_nodes=False, op=op)
 
     def can_acquire_all_reduce_outputs(
         self,
@@ -385,26 +381,58 @@ class IrisBackend(CommBackend):
         group: Group,
         op=None,
     ) -> bool:
-        return self.can_acquire_outputs(shapes, like, group, op=op)
+        return self.can_acquire_outputs(shapes, like, group, spans_nodes=False, op=op)
 
-    def lamport_serves(self, numel: int, group: Group, dtype: torch.dtype) -> bool:
-        """Whether the group's prepared state reduces ``numel`` elements through
-        its Lamport mailbox rather than a pull."""
-        state = self.state(group, dtype)
-        return (
-            state is not None
-            and state.lamport is not None
-            and state.lamport.can_run(numel)
-        )
+    def acquire_outputs(
+        self,
+        shapes: tuple[tuple[int, ...], ...],
+        like: torch.Tensor,
+        group: Group,
+        *,
+        spans_nodes: bool,
+        op=None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Acquire producer-direct or ordinary outputs for the supplied topology.
+
+        Args:
+            shapes: Shapes of the producer's outputs.
+            like: Tensor providing device and dtype.
+            group: Global ranks participating in the reduction.
+            spans_nodes: Whether the group spans multiple nodes.
+            op: Reduction operation.
+
+        Returns:
+            Writable symmetric views for eligible producers or ordinary tensors.
+        """
+        if not self.can_acquire_outputs(
+            shapes, like, group, spans_nodes=spans_nodes, op=op
+        ):
+            return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
+        from tokenspeed_kernel.ops.communication.iris import iris_acquire_outputs
+
+        return iris_acquire_outputs(self._get_or_create(group, like.dtype), shapes)
 
     def can_acquire_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],
         like: torch.Tensor,
         group: Group,
+        *,
+        spans_nodes: bool,
         op=None,
     ) -> bool:
-        """Check producer eligibility without initializing Iris or its heap."""
+        """Check producer eligibility without initializing Iris or its heap.
+
+        Args:
+            shapes: Shapes of the producer's outputs.
+            like: Tensor providing device and dtype.
+            group: Global ranks participating in the reduction.
+            spans_nodes: Whether the group spans multiple nodes.
+            op: Reduction operation.
+
+        Returns:
+            Whether Iris can provide writable symmetric views for these outputs.
+        """
         if not iris_kernels_supported(current_platform()) or not like.is_cuda:
             return False
         numels = tuple(math.prod(shape) for shape in shapes)
@@ -420,7 +448,15 @@ class IrisBackend(CommBackend):
             if state is not None
             else self._producer_direct_max_bytes
         )
-        if sum(numels) * like.dtype.itemsize > max_bytes:
+        total_numel = sum(numels)
+        if total_numel * like.dtype.itemsize > max_bytes:
+            return False
+        # Across trays the prepared Lamport mailbox avoids the slower peer pull.
+        if spans_nodes and (
+            state is None
+            or state.lamport is None
+            or not state.lamport.can_run(total_numel)
+        ):
             return False
         from tokenspeed_kernel.ops.communication.iris import (
             producer_direct_all_reduce_can_run,
@@ -428,7 +464,7 @@ class IrisBackend(CommBackend):
 
         return producer_direct_all_reduce_can_run(
             world_size=len(group),
-            total_numel=sum(numels),
+            total_numel=total_numel,
             dtype=like.dtype,
             max_bytes=max_bytes,
         )

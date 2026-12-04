@@ -21,6 +21,7 @@
 import re
 import socket
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -37,6 +38,30 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def _require_iris():
     pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+
+
+@pytest.mark.parametrize(
+    ("numel", "input_offset", "output_offset", "message"),
+    [
+        (0, 0, 0, "whole 512-element tiles"),
+        (516, 0, 0, "whole 512-element tiles"),
+        (1024, 0, 0, "mailbox capacity"),
+        (512, 1, 0, "16-byte aligned"),
+        (512, 0, 1, "16-byte aligned"),
+    ],
+)
+def test_lamport_rejects_invalid_payloads(numel, input_offset, output_offset, message):
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import ProducerLamport
+
+    # A CPU allocator suffices to check validation before any kernel launch.
+    peers = SimpleNamespace(
+        ctx=torch, world_size=2, device=torch.device("cpu"), rank=0, addresses=(0, 0)
+    )
+    lamport = ProducerLamport(peers, max_numel=512)
+    inputs = torch.empty(numel + input_offset, dtype=torch.bfloat16)[input_offset:]
+    out = torch.empty(numel + output_offset, dtype=torch.bfloat16)[output_offset:]
+    with pytest.raises(ValueError, match=message):
+        lamport.run(inputs, out)
 
 
 # Every rank's binary once, and both kernels on the first and last rank, whose

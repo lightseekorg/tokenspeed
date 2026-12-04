@@ -451,7 +451,7 @@ class ProducerLamport:
     # sits at the crossover. Whole-tile payloads of any shape qualify. The
     # mailbox holds NUM_STAGES * world_size copies of the largest payload, so
     # the full cap costs 63 MiB per rank at TP8.
-    ALL_REDUCE_MAX_NUMEL = (2688 << 10) // 2
+    ALL_REDUCE_MAX_NUMEL = (2688 << 10) // torch.bfloat16.itemsize
     BLOCK_ELEMENTS = 512
     NUM_STAGES = 3
     NUM_SUBGROUPS = 1
@@ -528,6 +528,7 @@ class ProducerLamport:
         )
 
     def can_run(self, numel: int) -> bool:
+        """Check whether numel is positive, fits the mailbox, and fills 512-element tiles."""
         # Depends on the payload size alone, so every rank picks the same protocol.
         return 0 < numel <= self.max_numel and numel % self.BLOCK_ELEMENTS == 0
 
@@ -537,9 +538,15 @@ class ProducerLamport:
         ``inputs`` is read only locally and may be ``out`` itself. Both must be
         contiguous and 16-byte aligned.
         """
-        assert self.can_run(out.numel())
-        assert inputs.data_ptr() % self.TRANSACTION_BYTES == 0
-        assert out.data_ptr() % self.TRANSACTION_BYTES == 0
+        if not self.can_run(out.numel()):
+            raise ValueError(
+                "Lamport output must contain whole 512-element tiles within mailbox capacity"
+            )
+        if (
+            inputs.data_ptr() % self.TRANSACTION_BYTES
+            or out.data_ptr() % self.TRANSACTION_BYTES
+        ):
+            raise ValueError("Lamport input and output must be 16-byte aligned")
         iris_lamport_allreduce[(out.numel() // self.BLOCK_ELEMENTS,)](
             inputs,
             self.mailbox,
@@ -625,7 +632,8 @@ def _iris_subgroup_any(flags):
     the whole lane mask only on wave64 (CDNA4) targets.
 
     Wave32 targets reduce the flags instead, since their lanes can hold
-    several; the reduction spans the workgroup. Without a clobber, LLVM hoisted
+    several. Only a single subgroup may participate on wave32, since the
+    reduction spans the workgroup. Without a clobber, LLVM hoisted
     the peer reads out of the retry loop on wave32 (the gfx1250 Lamport codegen
     test checks they stay in it), so a per-element v_mov copy, which does no
     work, carries the memory clobber there.
@@ -643,6 +651,7 @@ def _iris_subgroup_any(flags):
             is_pure=False,
         )
     else:
+        gl.static_assert(hip_utils.num_warps() == 1, "wave32 polling requires one wave")
         flags = gl.inline_asm_elementwise(
             "v_mov_b32 $0, $1",
             "=v,v,~{memory}",

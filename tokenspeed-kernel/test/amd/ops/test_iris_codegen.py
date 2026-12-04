@@ -43,8 +43,8 @@ def _require_iris():
 def _compile_allgather_columns(arch_name, world_size, input_published):
     """Compile the column all-gather for ``arch_name`` without launching.
 
-    With the input already published, the only stores into peer memory are
-    the barrier epochs.
+    The kernel stores barrier epochs into peer memory in both cases. With
+    input_published=False it also publishes the input before the barrier.
     """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel.ops.communication._iris import all_gather as ag

@@ -36,4 +36,4 @@ def iris_kernels_supported(platform: PlatformInfo) -> bool:
 
     gfx950 (CDNA4) and gfx1250 (CDNA5), the ``IRIS_ARCHES``.
     """
-    return platform.is_cdna4 or platform.is_cdna5
+    return platform.is_amd and platform.arch_version in IRIS_ARCHES

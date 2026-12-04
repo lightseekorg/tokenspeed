@@ -48,21 +48,22 @@ def test_iris_support_set_matches_the_policy_table():
 
 
 @pytest.mark.parametrize(
-    "arch, supported",
-    (((9, 5), True), ((12, 5), True), ((9, 4), False), ((12, 0), False)),
+    ("vendor", "arch", "supported"),
+    (
+        ("amd", (9, 5), True),
+        ("amd", (12, 5), True),
+        ("amd", (9, 4), False),
+        ("amd", (12, 6), False),
+        ("nvidia", (12, 5), False),
+    ),
 )
-def test_iris_support_follows_the_architecture_sets(arch, supported):
-    from tokenspeed_kernel.ops.communication import iris_support
-    from tokenspeed_kernel.platform import ArchVersion
+def test_iris_support_follows_the_architecture_sets(vendor, arch, supported):
+    from dataclasses import replace
 
-    version = ArchVersion(*arch)
-    platform = type(
-        "Platform",
-        (),
-        {
-            "is_cdna4": version == ArchVersion(9, 5),
-            "is_cdna5": version == ArchVersion(12, 5),
-        },
-    )()
+    from tokenspeed_kernel.ops.communication import iris_support
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = replace(
+        current_platform(), vendor=vendor, arch_version=ArchVersion(*arch)
+    )
     assert iris_support.iris_kernels_supported(platform) is supported
-    assert (version in iris_support.IRIS_ARCHES) is supported

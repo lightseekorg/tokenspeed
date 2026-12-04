@@ -30,7 +30,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from iris_dist_utils import get_open_port, skip_if_unsupported, spawn_and_collect
+from iris_dist_utils import (
+    get_open_port,
+    require_iris,
+    skip_if_unsupported,
+    spawn_and_collect,
+)
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -41,9 +46,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip(
-        "tokenspeed_kernel.ops.communication._iris", exc_type=ImportError
-    )
+    require_iris()
 
 
 # ---------------------------------------------------------------------------
@@ -59,12 +62,9 @@ def _require_iris():
     ],
 )
 def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
-    try:
-        from tokenspeed_kernel.ops.communication.iris import (
-            _use_two_stage_producer_direct,
-        )
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication.iris import (
+        _use_two_stage_producer_direct,
+    )
 
     alignment = world_size * (8 // dtype.itemsize)
     min_numel = min_bytes // dtype.itemsize
@@ -76,10 +76,7 @@ def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_plain_two_stage_admits_partitionable_shapes(dtype):
-    try:
-        from tokenspeed_kernel.ops.communication.iris import _use_two_stage_plain
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication.iris import _use_two_stage_plain
 
     elements_per_word = 8 // dtype.itemsize
     # The plain path carries no minimum size -- two-stage measured faster than
@@ -98,10 +95,7 @@ def test_plain_two_stage_admits_partitionable_shapes(dtype):
 
 
 def test_plain_two_stage_is_independent_of_producer_thresholds(monkeypatch):
-    try:
-        from tokenspeed_kernel.ops.communication import iris as iris_ops
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
 
     monkeypatch.setattr(iris_ops, "_PRODUCER_TWO_SHOT_MIN_BYTES", {})
     assert iris_ops._use_two_stage_plain(8, 8 * 7168, torch.bfloat16)

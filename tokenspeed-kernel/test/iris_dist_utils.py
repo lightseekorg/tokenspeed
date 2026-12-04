@@ -20,6 +20,7 @@
 
 """Spawn helpers shared by the multi-GPU Iris tests."""
 
+import importlib.util
 import socket
 
 import pytest
@@ -34,6 +35,13 @@ def get_open_port() -> int:
         return sock.getsockname()[1]
 
 
+def require_iris() -> None:
+    """Skip when Iris is absent and propagate failures importing it."""
+    if importlib.util.find_spec("iris") is None:
+        pytest.skip("iris is not installed")
+    importlib.import_module("tokenspeed_kernel.ops.communication._iris")
+
+
 def skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
     if not torch.cuda.is_available():
         pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
@@ -41,10 +49,7 @@ def skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
     if not current_platform().is_amd:
         pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import tokenspeed_kernel.ops.communication._iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
+    require_iris()
 
 
 def spawn_and_collect(worker_fn, args, world_size: int) -> None:

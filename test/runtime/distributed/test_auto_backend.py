@@ -1,6 +1,8 @@
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
+from functools import partial
 from importlib.util import find_spec
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
@@ -8,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import auto as auto_module
 from tokenspeed.runtime.distributed.comm_backend import iris as iris_module
@@ -25,6 +28,7 @@ from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
 from tokenspeed.runtime.distributed.comm_backend.trtllm_allreduce import (
     TrtllmAllReduceBackend,
 )
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
@@ -78,7 +82,6 @@ def backend(monkeypatch):
     monkeypatch.setattr(instance, "_trtllm_ar", Mock())
     monkeypatch.setattr(instance, "_iris", Mock())
     instance._iris.producer_direct_max_bytes = 1024 * 1024
-    instance._iris.can_acquire_outputs.return_value = True
     instance._iris.can_reduce_outputs.return_value = False
     return instance
 
@@ -225,7 +228,7 @@ def test_unprepared_group_keeps_default_producer_dispatch_limit(monkeypatch):
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     monkeypatch.setattr(
         backend,
@@ -237,6 +240,7 @@ def test_unprepared_group_keeps_default_producer_dispatch_limit(monkeypatch):
         ((513,),),
         SimpleNamespace(is_cuda=True, dtype=torch.bfloat16),
         (0, 1),
+        spans_nodes=False,
     )
 
 
@@ -252,31 +256,17 @@ def test_prepared_group_uses_its_producer_capacity(monkeypatch):
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     like = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
 
-    assert backend.can_acquire_outputs(shapes, like, group)
+    assert backend.can_acquire_outputs(shapes, like, group, spans_nodes=False)
     assert not backend.can_acquire_outputs(
         ((max_tokens + 1, 3584), (max_tokens + 1, 7168)),
         like,
         group,
+        spans_nodes=False,
     )
-
-
-def test_lamport_serves_only_what_a_prepared_mailbox_holds():
-    backend = IrisBackend(Mock())
-    group = tuple(range(8))
-    # Stand-ins for prepared states: a real one needs GPUs and an Iris heap.
-    mailbox = SimpleNamespace(can_run=lambda numel: numel in (512, 1024))
-
-    assert not backend.lamport_serves(512, group, torch.bfloat16)
-    backend._instances[group, torch.bfloat16] = SimpleNamespace(lamport=None)
-    assert not backend.lamport_serves(512, group, torch.bfloat16)
-    backend._instances[group, torch.bfloat16] = SimpleNamespace(lamport=mailbox)
-    assert backend.lamport_serves(1024, group, torch.bfloat16)
-    assert not backend.lamport_serves(1536, group, torch.bfloat16)
-    assert not backend.lamport_serves(512, (0, 1, 2, 3), torch.bfloat16)
 
 
 def test_iris_output_acquisition_does_not_initialize_iris_off_cdna4(monkeypatch):
@@ -287,7 +277,7 @@ def test_iris_output_acquisition_does_not_initialize_iris_off_cdna4(monkeypatch)
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=False, is_cdna5=False),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 4)),
     )
 
     outputs = backend.acquire_all_reduce_outputs(((2, 4),), torch.empty(2, 4), (0, 1))
@@ -302,7 +292,7 @@ def test_iris_output_acquisition_propagates_iris_setup_failure(monkeypatch):
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     monkeypatch.setattr(
         backend,
@@ -422,86 +412,66 @@ def test_amd_collection_past_iris_capacity_uses_grouped_rccl(
 
 
 @needs_iris
-def test_acquire_all_reduce_outputs_uses_iris(backend, monkeypatch):
-    monkeypatch.setattr(
-        "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
-    )
-    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
-    monkeypatch.setitem(global_server_args_dict, "mapping", None)
-    backend._trtllm_ar.has_trtllm_ar.return_value = False
-    expected = (torch.empty(1, 7168), torch.empty(1, 3584))
-    backend._iris.acquire_all_reduce_outputs.return_value = expected
-    like = torch.empty(1, 3584, dtype=torch.bfloat16)
-    shapes = ((1, 7168), (1, 3584))
-
-    result = backend.acquire_all_reduce_outputs(shapes, like, (0, 1))
-
-    assert result is expected
-    backend._iris.acquire_all_reduce_outputs.assert_called_once_with(
-        shapes, like, (0, 1), op=None
-    )
-    backend._iris.can_acquire_outputs.assert_called_once_with(
-        shapes, like, (0, 1), op=None
-    )
-
-
-@needs_iris
-def test_acquire_all_reduce_outputs_amd_uses_base_when_iris_is_ineligible(
-    backend,
-    monkeypatch,
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a ROCm device")
+@pytest.mark.parametrize(
+    ("nprocs_per_node", "maps_world"), [(8, True), (4, True), (4, False)]
+)
+def test_producer_direct_outputs_follow_topology_and_mailbox(
+    monkeypatch, nprocs_per_node, maps_world
 ):
-    monkeypatch.setattr(
-        "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
+    from tokenspeed_kernel.ops.communication._iris import all_reduce as iris_kernels
+    from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+
+    platform = replace(
+        current_platform(), vendor="amd", arch_version=ArchVersion(12, 5)
     )
-    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
-    monkeypatch.setitem(global_server_args_dict, "mapping", None)
-    backend._trtllm_ar.has_trtllm_ar.return_value = False
-    backend._iris.can_acquire_outputs.return_value = False
-    like = torch.empty(1, 3584, dtype=torch.bfloat16)
-    shapes = ((1, 7168), (1, 3584))
+    for module in (auto_module, iris_module, iris_kernels):
+        monkeypatch.setattr(module, "current_platform", lambda: platform)
 
-    result = backend.acquire_all_reduce_outputs(shapes, like, (0, 1))
-
-    assert tuple(output.shape for output in result) == shapes
-    backend._iris.acquire_all_reduce_outputs.assert_not_called()
-
-
-@pytest.mark.parametrize("world_mapped", [True, False])
-def test_acquire_all_reduce_outputs_across_nodes_follows_iris_reach(
-    backend, monkeypatch, world_mapped
-):
-    monkeypatch.setattr(
-        "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(
-            is_amd=True, is_nvidia=False, is_cdna4=False, is_cdna5=True
-        ),
-    )
-    # A gfx1250 group spanning trays reaches Iris only once the world is mapped.
-    monkeypatch.setattr(backend, "_iris_maps_world", lambda: world_mapped)
-    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
-    # TP8 over two four-GPU nodes.
+    backend = AutoBackend()
+    # Simulate the fabric verdict and heap of a TP8 group on one device. The
+    # backend, mailbox capacity, and producer storage views are real.
+    monkeypatch.setattr(backend, "_iris_maps_world", lambda: maps_world)
     monkeypatch.setitem(
-        global_server_args_dict, "mapping", SimpleNamespace(nprocs_per_node=4)
+        global_server_args_dict,
+        "mapping",
+        Mapping(rank=0, world_size=8, nprocs_per_node=nprocs_per_node),
     )
-    backend._trtllm_ar.has_trtllm_ar.return_value = False
-    expected = (torch.empty(1, 7168), torch.empty(1, 3584))
-    backend._iris.acquire_all_reduce_outputs.return_value = expected
-    like = torch.empty(1, 3584, dtype=torch.bfloat16)
-    shapes = ((1, 7168), (1, 3584))
+    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
+    monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", False)
     group = tuple(range(8))
+    like = torch.empty(1, dtype=torch.bfloat16, device="cuda")
+    peers = SimpleNamespace(
+        ctx=SimpleNamespace(zeros=partial(torch.zeros, device=like.device)),
+        group=None,
+        rank=0,
+        world_size=len(group),
+        device=like.device,
+        addresses=(0,) * len(group),
+    )
+    cap = iris_kernels.ProducerLamport.ALL_REDUCE_MAX_NUMEL
+    tile = iris_kernels.ProducerLamport.BLOCK_ELEMENTS
+    spans_nodes = nprocs_per_node < len(group)
+    if spans_nodes:
+        shapes = ((tile,),)
+        assert not backend.can_acquire_all_reduce_outputs(shapes, like, group)
+        (output,) = backend.acquire_all_reduce_outputs(shapes, like, group)
+        assert output.shape == (tile,)
 
-    eligible = backend.can_acquire_all_reduce_outputs(shapes, like, group)
-    result = backend.acquire_all_reduce_outputs(shapes, like, group)
+    state = IrisAllReduce(peers, 0, cap + tile, like.dtype)
+    backend.iris.install(group, state)
 
-    assert eligible is world_mapped
-    if world_mapped:
-        assert result is expected
-    else:
-        assert tuple(output.shape for output in result) == shapes
-        backend._iris.can_acquire_outputs.assert_not_called()
-        backend._iris.acquire_all_reduce_outputs.assert_not_called()
+    for numel, lamport_eligible in (
+        (cap, True),
+        (tile + 4, False),
+        (cap + tile, False),
+    ):
+        shapes = ((tile,), (numel - tile,))
+        expected = maps_world and (not spans_nodes or lamport_eligible)
+        assert backend.can_acquire_all_reduce_outputs(shapes, like, group) is expected
+        outputs = backend.acquire_all_reduce_outputs(shapes, like, group)
+        assert tuple(output.shape for output in outputs) == shapes
+        assert state.owns_outputs(outputs) is expected
 
 
 def test_acquire_all_reduce_outputs_non_amd_keeps_existing_delegation(
@@ -717,8 +687,8 @@ def test_the_workspace_exchange_is_prepared_for_armed_16_bit_gathers(monkeypatch
 @pytest.mark.parametrize(
     "platform",
     (
-        SimpleNamespace(is_nvidia=False, is_cdna4=True, is_cdna5=False),
-        SimpleNamespace(is_nvidia=False, is_cdna4=False, is_cdna5=True),
+        SimpleNamespace(is_nvidia=False, is_amd=True, arch_version=ArchVersion(9, 5)),
+        SimpleNamespace(is_nvidia=False, is_amd=True, arch_version=ArchVersion(12, 5)),
     ),
     ids=("cdna4", "cdna5"),
 )
