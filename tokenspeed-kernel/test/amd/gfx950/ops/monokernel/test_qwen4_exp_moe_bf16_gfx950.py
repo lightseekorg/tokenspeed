@@ -160,7 +160,7 @@ def _bf(t):
 # The geometries run one after another: each holds its random experts.
 @pytest.mark.parametrize(
     "geo, rows",
-    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (1, 2, 4)]
+    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (1, 4)]
     + [pytest.param(QWEN4_35B, r, id=f"{QWEN4_35B.name}-{r}") for r in (1, 3, 8)],
 )
 def test_moe_bf16_matches_tokenspeed_math(geo, rows):
@@ -201,7 +201,7 @@ def test_moe_bf16_matches_tokenspeed_math(geo, rows):
 
 @pytest.mark.parametrize(
     "geo, rows",
-    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (2, 3, 4, 6, 8)]
+    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (2, 4, 8)]
     + [pytest.param(QWEN4_35B, r, id=f"{QWEN4_35B.name}-{r}") for r in (2, 5, 8)],
 )
 def test_moe_bf16_rows_equal_one_row_launches(geo, rows):

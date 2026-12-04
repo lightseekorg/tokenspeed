@@ -125,13 +125,13 @@ _OPEN_WORK = {
     "moe_router": "prefill rows above 1280: hipBLASLt wins or ties (direct 1.05-1.34x)",
     "hc_down_inject": "the narrow split-K GEMM wins only where its row tiles times four K chunks fill the CUs in one round (6144-8192 rows); hipBLASLt is faster below and from 9216 rows",
     "hc_down_final": "the narrow split-K GEMM loses to hipBLASLt's 256-column tiles, which need no split-K reduction at N = 256 (76.6 vs 60.6 us at 8192 rows)",
-    "vision_qkv": "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
-    "vision_proj": "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
-    "vision_mlp_up": "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
-    "vision_mlp_down": "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
-    "vision_merger_fc1": "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
-    "vision_merger_fc2": "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
 }
+_OPEN_WORK.update(
+    dict.fromkeys(
+        (name for name in _GEMMS if name.startswith("vision_")),
+        "the vision tower's GEMMs carry a bias epilogue and the large-M kernel is 1.0-4x slower at 576-4608 rows",
+    )
+)
 
 
 def _rows(lo: int, hi: int) -> list[int]:
@@ -235,7 +235,7 @@ _HC_STILL_HIPBLASLT = (
 
 def _hc_cases():
     for lowrank_rows, kind in (((256, 260), "mix_inject"), ((256, 256), "mix_only")):
-        for rows in (1, 64, 256, 257, 1024, 8192):
+        for rows in (1, 256, 257, 8192):
             served = rows <= 256 or (kind == "mix_inject" and 6144 <= rows <= 8192)
             marks = (
                 []

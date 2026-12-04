@@ -40,31 +40,22 @@ def _checkpoint(tmp_path, architecture: str) -> str:
     return str(tmp_path)
 
 
-@pytest.mark.parametrize("architecture", STARTUP_REQUESTS_ARCHITECTURES)
-def test_qwen4_serves_startup_requests_by_default(tmp_path, architecture):
-    args = ServerArgs(model=_checkpoint(tmp_path, architecture))
-    assert args.enable_startup_requests is True
+QWEN4 = "Qwen4MoeForConditionalGeneration"
 
 
-def test_other_checkpoints_keep_it_off(tmp_path):
-    args = ServerArgs(model=_checkpoint(tmp_path, "LlamaForCausalLM"))
-    assert args.enable_startup_requests is False
-
-
-def test_the_default_can_be_turned_off(tmp_path):
-    args = ServerArgs(
-        model=_checkpoint(tmp_path, "Qwen4MoeForConditionalGeneration"),
-        enable_startup_requests=False,
-    )
-    assert args.enable_startup_requests is False
-
-
-def test_the_default_yields_to_what_startup_requests_do_not_support(tmp_path):
-    args = ServerArgs(
-        model=_checkpoint(tmp_path, "Qwen4MoeForConditionalGeneration"),
-        kvstore_storage_backend="file",
-    )
-    assert args.enable_startup_requests is False
+@pytest.mark.parametrize(
+    ("architecture", "kwargs", "expected"),
+    [
+        *[(a, {}, True) for a in STARTUP_REQUESTS_ARCHITECTURES],
+        ("LlamaForCausalLM", {}, False),
+        (QWEN4, {"enable_startup_requests": False}, False),
+        # The default yields to what startup requests do not support.
+        (QWEN4, {"kvstore_storage_backend": "file"}, False),
+    ],
+)
+def test_startup_requests_default(tmp_path, architecture, kwargs, expected):
+    args = ServerArgs(model=_checkpoint(tmp_path, architecture), **kwargs)
+    assert args.enable_startup_requests is expected
 
 
 def test_an_explicit_request_for_an_unsupported_setup_is_refused(tmp_path):
@@ -72,7 +63,7 @@ def test_an_explicit_request_for_an_unsupported_setup_is_refused(tmp_path):
         ValueError, match="not supported with --kvstore-storage-backend"
     ):
         ServerArgs(
-            model=_checkpoint(tmp_path, "Qwen4MoeForConditionalGeneration"),
+            model=_checkpoint(tmp_path, QWEN4),
             enable_startup_requests=True,
             kvstore_storage_backend="file",
         )

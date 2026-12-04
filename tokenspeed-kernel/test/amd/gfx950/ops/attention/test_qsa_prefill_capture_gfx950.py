@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from qsa_sparse_helpers import capture
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -40,29 +41,24 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (  # noqa: E402
 )
 
 
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_qwen4_geometry_is_capturable(kv_dtype: torch.dtype) -> None:
-    assert qsa_prefill_capturable(
+# The Gluon sparse attention serves head dims 128 and 256; others fall back.
+@pytest.mark.parametrize(
+    ("kv_dtype", "head_dim", "capturable"),
+    [
+        (torch.bfloat16, 256, True),
+        (torch.float8_e4m3fn, 256, True),
+        (torch.bfloat16, 96, False),
+    ],
+)
+def test_prefill_capturable_geometry(kv_dtype, head_dim, capturable) -> None:
+    assert capturable == qsa_prefill_capturable(
         torch.bfloat16,
         kv_dtype,
         torch.bfloat16,
         num_q_heads=16,
         num_kv_heads=2,
-        head_dim=256,
-        value_head_dim=256,
-    )
-
-
-def test_head_dims_without_a_device_bounded_kernel_are_not_capturable() -> None:
-    # The Gluon sparse attention serves 128 and 256; others fall back.
-    assert not qsa_prefill_capturable(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        num_q_heads=16,
-        num_kv_heads=2,
-        head_dim=96,
-        value_head_dim=96,
+        head_dim=head_dim,
+        value_head_dim=head_dim,
     )
 
 
@@ -177,16 +173,9 @@ def test_captured_selection_and_attention_replay_any_live_rows() -> None:
 
     # Capture over a dummy batch that fills the extent.
     layout([(0, rows // max_requests)] * max_requests, out=fixed)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        select_and_attend(index_q, q, fixed, max_requests)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured_slots, captured_out = select_and_attend(
-            index_q, q, fixed, max_requests
-        )
+    graph, (captured_slots, captured_out) = capture(
+        lambda: select_and_attend(index_q, q, fixed, max_requests)
+    )
 
     for batch in ([(0, 90)], [(300, 7), (0, 33)], [(5, 1), (700, 20), (0, 3), (64, 9)]):
         live = sum(new for _, new in batch)

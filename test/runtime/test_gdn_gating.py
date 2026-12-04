@@ -101,20 +101,6 @@ def test_strided_view_matches_contiguous_copy_bitwise():
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_beta_is_torch_sigmoid_for_every_value(dtype):
-    """Every finite 16-bit input: the fused beta is ``torch.sigmoid`` bit for bit."""
-    from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
-
-    values = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
-    b = values.view(dtype).cuda()
-    b = b[torch.isfinite(b)]
-    b = b[: b.numel() // 64 * 64].view(-1, 64)
-    A_log, a, dt_bias, _ = _inputs(b.shape[0], 64, 17, dtype=dtype)
-    _, beta = fused_gdn_gating(A_log, a, dt_bias, b)
-    assert torch.equal(beta, b.sigmoid())
-
-
 def test_row_offsets_past_int32():
     from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 

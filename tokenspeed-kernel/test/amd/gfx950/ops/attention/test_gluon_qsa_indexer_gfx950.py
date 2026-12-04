@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from qsa_sparse_helpers import capture
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
     torch_qsa_paged_block_scores,
 )
@@ -643,15 +644,7 @@ def test_gluon_qsa_block_topk_select_chunks_replay_in_a_captured_graph() -> None
     def run():
         return launch_gluon_qsa_block_topk_select_gfx950(logits, 512, lengths=lengths)
 
-    run()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        selected = run()
+    graph, selected = capture(run)
     for live in (
         [cols] * rows,
         [2000, 40000, 262000, 600, 33000, 32768, 32769, 131072],

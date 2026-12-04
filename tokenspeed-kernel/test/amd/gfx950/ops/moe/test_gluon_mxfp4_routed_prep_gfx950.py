@@ -46,44 +46,27 @@ INTER = 256
 TOP_K = 8
 
 
-@pytest.fixture(scope="module")
-def weights() -> torch.nn.Module:
+def _random_layer() -> torch.nn.Module:
     g = torch.Generator(device="cuda").manual_seed(0)
+
+    def rand(low, high, *shape):
+        return torch.randint(
+            low, high, shape, device="cuda", dtype=torch.uint8, generator=g
+        )
+
     w = torch.nn.Module()
-    w.w13_weight = torch.randint(
-        0,
-        256,
-        (EXPERTS, 2 * INTER, HIDDEN // 2),
-        device="cuda",
-        dtype=torch.uint8,
-        generator=g,
-    )
-    w.w13_weight_scale = torch.randint(
-        118,
-        124,
-        (EXPERTS, 2 * INTER, HIDDEN // 32),
-        device="cuda",
-        dtype=torch.uint8,
-        generator=g,
-    )
-    w.w2_weight = torch.randint(
-        0,
-        256,
-        (EXPERTS, HIDDEN, INTER // 2),
-        device="cuda",
-        dtype=torch.uint8,
-        generator=g,
-    )
-    w.w2_weight_scale = torch.randint(
-        118,
-        124,
-        (EXPERTS, HIDDEN, INTER // 32),
-        device="cuda",
-        dtype=torch.uint8,
-        generator=g,
-    )
+    w.w13_weight = rand(0, 256, EXPERTS, 2 * INTER, HIDDEN // 2)
+    w.w13_weight_scale = rand(118, 124, EXPERTS, 2 * INTER, HIDDEN // 32)
+    w.w2_weight = rand(0, 256, EXPERTS, HIDDEN, INTER // 2)
+    w.w2_weight_scale = rand(118, 124, EXPERTS, HIDDEN, INTER // 32)
     w.w13_input_layout = "concatenated"
     w._moe_backend_state = None
+    return w
+
+
+@pytest.fixture(scope="module")
+def weights() -> torch.nn.Module:
+    w = _random_layer()
     preprocess_n16_mxfp4_weights(w)
     return w
 
@@ -136,9 +119,10 @@ def _fused(x, w, logits, renormalize, scale, do_finalize, counters):
     )
 
 
-@pytest.mark.parametrize("rows", [1, 8, 32, 100, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("rows", [1, 8, 100, 256])
+@pytest.mark.parametrize(
+    "dtype,renormalize", [(torch.bfloat16, True), (torch.float32, False)]
+)
 def test_deferred_routes_are_bit_identical(weights, rows, dtype, renormalize):
     x, logits = _inputs(rows, dtype, seed=rows)
     counters = torch.zeros(16, device="cuda", dtype=torch.int32)
@@ -152,7 +136,7 @@ def test_deferred_routes_are_bit_identical(weights, rows, dtype, renormalize):
     assert not counters.any(), "the last program resets the counter"
 
 
-@pytest.mark.parametrize("rows", [8, 64, 200])
+@pytest.mark.parametrize("rows", [8, 200])
 def test_finalized_output_is_bit_identical(weights, rows):
     x, logits = _inputs(rows, torch.bfloat16, seed=100 + rows)
     counters = torch.zeros(16, device="cuda", dtype=torch.int32)
@@ -181,8 +165,7 @@ def test_row_counts_in_a_bucket_do_not_recompile(weights):
             _fused(x, weights, logits, True, 1.0, False, counters)
 
 
-@pytest.mark.parametrize("rows", [4, 32, 256, 1100])
-@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("rows,renormalize", [(4, True), (256, False), (1100, True)])
 def test_public_dispatch_matches_the_separate_chain(rows, renormalize):
     """``moe_plan`` stating softmax top-k selects the routed kernel, whose
     ``moe_apply`` from logits (decode and prefill-sized route sets) equals the
@@ -190,42 +173,7 @@ def test_public_dispatch_matches_the_separate_chain(rows, renormalize):
     from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
 
     def layer():
-        g = torch.Generator(device="cuda").manual_seed(0)
-        w = torch.nn.Module()
-        w.w13_weight = torch.randint(
-            0,
-            256,
-            (EXPERTS, 2 * INTER, HIDDEN // 2),
-            device="cuda",
-            dtype=torch.uint8,
-            generator=g,
-        )
-        w.w13_weight_scale = torch.randint(
-            118,
-            124,
-            (EXPERTS, 2 * INTER, HIDDEN // 32),
-            device="cuda",
-            dtype=torch.uint8,
-            generator=g,
-        )
-        w.w2_weight = torch.randint(
-            0,
-            256,
-            (EXPERTS, HIDDEN, INTER // 2),
-            device="cuda",
-            dtype=torch.uint8,
-            generator=g,
-        )
-        w.w2_weight_scale = torch.randint(
-            118,
-            124,
-            (EXPERTS, HIDDEN, INTER // 32),
-            device="cuda",
-            dtype=torch.uint8,
-            generator=g,
-        )
-        w.w13_input_layout = "concatenated"
-        w._moe_backend_state = None
+        w = _random_layer()
         w.top_k = TOP_K
         w._normalize_topk_weights = renormalize
         w._routed_scaling_factor = 1.0

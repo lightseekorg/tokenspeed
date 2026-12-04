@@ -66,7 +66,7 @@ class TokenOrderExperts(nn.Module):
         return acc.to(hidden_states.dtype)
 
 
-def _block(defers: bool) -> Qwen3_5MoeSparseMoeBlock:
+def _make_block(experts_cls, quant_config=None) -> Qwen3_5MoeSparseMoeBlock:
     config = Qwen3_5BaseTextConfig(
         hidden_size=64,
         num_experts=8,
@@ -85,15 +85,25 @@ def _block(defers: bool) -> Qwen3_5MoeSparseMoeBlock:
     with (
         patch.object(moe_utils, "MOE_BACKEND", MoeBackend.AUTO),
         patch.object(moe_utils, "ALL2ALL_BACKEND", All2AllBackend.NONE),
-        patch.object(qwen3_5_moe, "MoELayer", TokenOrderExperts),
+        patch.object(qwen3_5_moe, "MoELayer", experts_cls),
     ):
-        block = Qwen3_5MoeSparseMoeBlock(config, mapping)
-    block.experts.deferred_finalize_is_slot_sum = defers
+        block = Qwen3_5MoeSparseMoeBlock(config, mapping, quant_config)
+    return block
+
+
+def _randomize(block) -> Qwen3_5MoeSparseMoeBlock:
     block = block.to(device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         for parameter in block.parameters():
-            parameter.uniform_(-0.1, 0.1)
+            if parameter.is_floating_point():
+                parameter.uniform_(-0.1, 0.1)
     return block
+
+
+def _block(defers: bool) -> Qwen3_5MoeSparseMoeBlock:
+    block = _make_block(TokenOrderExperts)
+    block.experts.deferred_finalize_is_slot_sum = defers
+    return _randomize(block)
 
 
 def _ctx(tokens: int) -> ForwardContext:
@@ -178,40 +188,10 @@ class HalfInput(nn.Module):
 
 
 def _mxfp4_shared_block():
-    config = Qwen3_5BaseTextConfig(
-        hidden_size=64,
-        num_experts=8,
-        num_experts_per_tok=2,
-        moe_intermediate_size=32,
-        shared_expert_intermediate_size=32,
+    quant = Mxfp4Config(
+        is_checkpoint_mxfp4_serialized=True, use_dynamic_mxfp4_activations=True
     )
-    mapping = Mapping(
-        rank=0,
-        world_size=1,
-        attn_tp_size=1,
-        dense_tp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=1,
-    )
-    with (
-        patch.object(moe_utils, "MOE_BACKEND", MoeBackend.AUTO),
-        patch.object(moe_utils, "ALL2ALL_BACKEND", All2AllBackend.NONE),
-        patch.object(qwen3_5_moe, "MoELayer", FusingExperts),
-    ):
-        block = Qwen3_5MoeSparseMoeBlock(
-            config,
-            mapping,
-            Mxfp4Config(
-                is_checkpoint_mxfp4_serialized=True,
-                use_dynamic_mxfp4_activations=True,
-            ),
-        )
-    block = block.to(device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        for parameter in block.parameters():
-            if parameter.is_floating_point():
-                parameter.uniform_(-0.1, 0.1)
-    return block
+    return _randomize(_make_block(FusingExperts, quant))
 
 
 @pytest.mark.parametrize("tokens", [1, 5, 32])

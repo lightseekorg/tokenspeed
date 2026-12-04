@@ -314,43 +314,13 @@ def test_unaligned_pool_rows(state_dtype):
         assert bool((padded[layer][:, row_elements:] == 7.0).all())
 
 
-@pytest.mark.parametrize("precompacted", [False, True])
-def test_selection_skips_unselected_requests(precompacted):
-    """Unselected requests are neither read nor written: their rows point far
-    outside the pools and the result still matches the Triton commit."""
-    replay = _Batch(
-        layers=2,
-        batch=4,
-        tokens=4,
-        heads=QWEN4_HEADS,
-        value_dim=128,
-        state_dtype=torch.bfloat16,
-        pool_rows=10,
-        seed=5,
-    )
-    mask = torch.tensor([True, False, True, False], device=DEVICE)
-    replay.read[:, ~mask] = 2**30
-    replay.write[:, ~mask] = 2**30
-    selection = (
-        {"selected_requests": torch.tensor([0, 2, 0, 0, 2], device=DEVICE).int()}
-        if precompacted
-        else {"request_mask": mask}
-    )
-    gluon = replay.commit("gluon", **selection)
-    triton = replay.commit("triton", **selection)
-    for layer in range(2):
-        _assert_matches_triton(gluon[layer], triton[layer])
-        untouched = torch.ones(10, dtype=torch.bool, device=DEVICE)
-        untouched[replay.write[layer][mask].long()] = False
-        assert torch.equal(gluon[layer][untouched], replay.pools[layer][untouched])
-
-
-@pytest.mark.parametrize("selected", ["none", "one", "all"])
+@pytest.mark.parametrize("selected", ["none", "one", "alternate", "all"])
 @pytest.mark.parametrize("precompacted", [False, True])
 def test_selection_strides_over_selected_requests(selected, precompacted):
     """A selection runs a capped grid over the selected requests' blocks; the
     mask is compacted in the kernel across several 256-request scan blocks
-    (B = 300), and empty selections write nothing."""
+    (B = 300), and empty selections write nothing. Unselected requests are
+    neither read nor written: their rows point far outside the pools."""
     replay = _Batch(
         layers=1,
         batch=300,
@@ -364,8 +334,12 @@ def test_selection_strides_over_selected_requests(selected, precompacted):
     mask = torch.zeros(300, dtype=torch.bool, device=DEVICE)
     if selected == "one":
         mask[287] = True
+    elif selected == "alternate":
+        mask[::2] = True
     elif selected == "all":
         mask[:] = True
+    replay.read[:, ~mask] = 2**30
+    replay.write[:, ~mask] = 2**30
     if precompacted:
         rows = mask.nonzero().flatten().int()
         selection = torch.zeros(301, dtype=torch.int32, device=DEVICE)

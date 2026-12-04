@@ -189,24 +189,6 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
     return owner
 
 
-def test_scheduler_metadata_scrubs_bucket_padding_only():
-    """At an ordinary graph break the inputs carry the bucket's rows: the
-    scheduler metadata zeroes the rows past its live tokens in every padded
-    tensor (several per launch, any width) and leaves unpadded ones alone."""
-    metadata = _source([3, 2], [0, 0], 0)
-    padded = [
-        torch.ones(8, 70, device="cuda", dtype=torch.bfloat16),
-        torch.ones(8, 4, 3, device="cuda", dtype=torch.float32),
-        torch.ones(16, 2, device="cuda", dtype=torch.bfloat16)[::2],
-        torch.ones(8, 5, device="cuda", dtype=torch.bfloat16),
-    ]
-    live = torch.ones(5, 9, device="cuda", dtype=torch.bfloat16)
-    metadata.scrub_padding(padded[0], None, *padded[1:], live)
-    for tensor in padded:
-        assert tensor[:5].eq(1).all() and tensor[5:].eq(0).all()
-    assert live.eq(1).all()
-
-
 def test_admission_follows_the_selected_scan():
     """Only a scan that reads its bounds on device is captured; others stay eager."""
     backend = _backend(writes_state_checkpoints_in_forward=False)

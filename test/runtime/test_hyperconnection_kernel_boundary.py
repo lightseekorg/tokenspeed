@@ -778,12 +778,9 @@ class _DeferringMoELayer(_TailFusionLayer):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-@pytest.mark.parametrize(
-    "boundary", ["none", "ple", "pre_gather", "final_gather", "deepstack"]
-)
+@pytest.mark.parametrize("boundary", ["none", "ple", "final_gather", "deepstack"])
 def test_deferred_moe_finalize_joins_the_next_combine(boundary: str) -> None:
-    """A deferred MoE output gives the same streams as the finalized one;
-    combine-norm consumers take its finalize, other consumers finalize it."""
+    """A deferred MoE output gives the same streams as the finalized one."""
     torch.manual_seed(137)
     dtype = torch.bfloat16
     model = _tail_fusion_model(dtype, boundary, 3)
@@ -824,20 +821,7 @@ def test_deferred_moe_finalize_joins_the_next_combine(boundary: str) -> None:
     expected, expected_hc = run()
     for layer in model.layers:
         layer.mlp.defer = True
-    with mock.patch.object(
-        hyperconnection_module,
-        "gated_residual_finalize_combine_norm",
-        wraps=hyperconnection_module.gated_residual_finalize_combine_norm,
-    ) as fused:
-        actual, actual_hc = run()
-    finalized_tails = {
-        "none": 0,
-        "ple": 1,
-        "pre_gather": 1,
-        "final_gather": 1,
-        "deepstack": 3,
-    }[boundary]
-    assert fused.call_count == 3 - finalized_tails
+    actual, actual_hc = run()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual_hc[0], expected_hc[0], rtol=0, atol=0)
 

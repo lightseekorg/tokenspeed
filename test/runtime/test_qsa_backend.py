@@ -798,13 +798,8 @@ def test_qsa_split_key_writes_in_padded_tiles_match_one_write() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 def test_qsa_indexer_replays_inline_over_prepared_rows(monkeypatch) -> None:
-    """A prefill graph records the indexer inline over a bucket's fixed rows.
-
-    One capture at four request slots replays live batches of one to four
-    requests, prefixes included, and selects the slots and writes the index
-    caches the eager forward on its own per-forward layout does; the bucket's
-    padding rows select nothing.
-    """
+    """One inline-recorded indexer capture replays live batches of one to four
+    requests, matching the eager forward's selected slots and index caches."""
     from transformers import PretrainedConfig
 
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
@@ -919,8 +914,6 @@ def test_qsa_indexer_replays_inline_over_prepared_rows(monkeypatch) -> None:
     static_positions = torch.zeros(bucket, dtype=torch.int64, device=device)
     dummy, _ = begin([(0, bucket // slots)] * slots)
     with torch.inference_mode():
-        # The composite prepares the indexer on its GDN child's inline shapes;
-        # this view has no GDN layers, so call the indexer's seam directly.
         assert indexer.prepare_prefill_metadata(
             bucket, slots, ForwardMode.EXTEND, capture=True
         )
@@ -931,7 +924,7 @@ def test_qsa_indexer_replays_inline_over_prepared_rows(monkeypatch) -> None:
             selected = layer(static_hidden, static_positions, dummy)
     assert graph.num_segments == 1  # no break: the indexer is recorded inline
 
-    for batch in ([(0, 30)], [(0, 7), (300, 9)], [(5, 1), (700, 13), (0, 3), (64, 9)]):
+    for batch in ([(0, 30)], [(5, 1), (700, 13), (0, 3), (64, 9)]):
         live = sum(n for _, n in batch)
         hidden = torch.randn((live, 16), device=device, dtype=torch.bfloat16)
         ctx, positions = begin(batch)

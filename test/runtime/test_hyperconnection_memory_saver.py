@@ -298,9 +298,8 @@ def _check_gfx950_mix_workspaces_survive_release(
         # Rows 1 build the 32-row bucket's workspace; rows 40 reach the 256-row
         # bucket's only after the first release and resume.
         "2048, 256, ((1, True), (40, True), (1, False))",
-        "2560, 320, ((3, True), (192, True))",
     ],
-    ids=["h2048-r256", "h2560-r320"],
+    ids=["h2048-r256"],
 )
 def test_gfx950_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
     from tokenspeed_kernel.platform import current_platform

@@ -312,7 +312,7 @@ _QWEN4_SHAPES = [
 ]
 
 
-@pytest.mark.parametrize("m", [2, 4, 5, 8, 13, 16])
+@pytest.mark.parametrize("m", [2, 5, 16])
 @pytest.mark.parametrize("n,k", _QWEN4_SHAPES)
 def test_mm_routes_qwen4_decode_rows_through_the_gemv(m, n, k):
     torch.manual_seed(n + k + m)

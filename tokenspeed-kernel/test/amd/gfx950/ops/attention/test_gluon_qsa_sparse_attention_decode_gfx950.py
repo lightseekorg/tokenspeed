@@ -24,6 +24,26 @@ from __future__ import annotations
 
 import pytest
 import torch
+from qsa_sparse_helpers import (
+    BLOCK,
+    DIM,
+    HEADS,
+    INT32_SLOTS,
+    KV_HEADS,
+    PAGE,
+    TOPK_BLOCKS,
+    WIDTH,
+    Pool,
+    attend,
+    capture,
+    fp8_scales,
+)
+from qsa_sparse_helpers import per_row as per_row_kernel
+from qsa_sparse_helpers import (
+    queries,
+    reference,
+    slots_from_blocks,
+)
 from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
@@ -47,58 +67,6 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention_decode impo
     launch_gluon_qsa_sparse_attention_decode_gfx950,
 )
 
-_PAGE = 64
-_BLOCK = 4
-_TOPK_BLOCKS = 512
-_WIDTH = _TOPK_BLOCKS * _BLOCK + _BLOCK - 1
-_HEADS, _KV_HEADS, _DIM = 16, 2, 256
-
-
-def _reference(q, k_cache, v_cache, selected_slots, scale):
-    """FP32 softmax attention over each row's valid slots."""
-    out = torch.zeros(q.shape, dtype=torch.float32, device=q.device)
-    group = q.shape[1] // k_cache.shape[1]
-    for row in range(q.shape[0]):
-        slots = selected_slots[row][selected_slots[row] > 0].long()
-        if slots.numel() == 0:
-            continue
-        keys = k_cache[slots].float()
-        values = v_cache[slots].float()
-        for kv in range(k_cache.shape[1]):
-            heads = q[row, kv * group : (kv + 1) * group].float()
-            probs = torch.softmax((heads @ keys[:, kv].T) * scale, dim=-1)
-            out[row, kv * group : (kv + 1) * group] = probs @ values[:, kv]
-    return out
-
-
-class _Pool:
-    """A paged KV pool and the page table of requests placed in it."""
-
-    def __init__(self, num_pages, cache_dtype, seed, num_requests, max_tokens):
-        self.generator = torch.Generator(device="cuda").manual_seed(seed)
-        self.max_tokens = max_tokens
-        pages_per_request = max_tokens // _PAGE
-        # Page 0 holds the NaN slot; every request gets its own pages.
-        num_pages = max(num_pages, num_requests * pages_per_request + 1)
-        slots = num_pages * _PAGE
-        self.k_cache = torch.randn(
-            (slots, _KV_HEADS, _DIM), generator=self.generator, device="cuda"
-        ).to(cache_dtype)
-        self.v_cache = torch.randn(
-            (slots, _KV_HEADS, _DIM), generator=self.generator, device="cuda"
-        ).to(cache_dtype)
-        # Slot 0 may hold NaN; slot 1 must be finite.
-        self.k_cache[0] = float("nan")
-        self.v_cache[0] = float("nan")
-        order = torch.randperm(num_pages - 1, generator=self.generator, device="cuda")
-        self.page_table = (order[: num_requests * pages_per_request] + 1).view(
-            num_requests, pages_per_request
-        )
-
-    def slot(self, request, token):
-        token = token.clamp(max=self.max_tokens - 1)
-        return self.page_table[request, token // _PAGE] * _PAGE + token % _PAGE
-
 
 def _decode_selection(pool, contexts, query_rows, overlap, generator):
     """Logical blocks and physical slots of the verify rows of each request.
@@ -109,19 +77,19 @@ def _decode_selection(pool, contexts, query_rows, overlap, generator):
     window shared by the request's rows (real decode rows share 55-97%).
     """
     rows = len(contexts) * query_rows
-    blocks = torch.full((rows, _TOPK_BLOCKS), -1, dtype=torch.int64, device="cuda")
+    blocks = torch.full((rows, TOPK_BLOCKS), -1, dtype=torch.int64, device="cuda")
     positions = torch.empty(rows, dtype=torch.int64, device="cuda")
     for request, context in enumerate(contexts):
-        last = (context + 1) // _BLOCK
+        last = (context + 1) // BLOCK
         shared = torch.randperm(last + 1, generator=generator, device="cuda")[
-            : int(_TOPK_BLOCKS * 1.3)
+            : int(TOPK_BLOCKS * 1.3)
         ]
         for i in range(query_rows):
             row = request * query_rows + i
             position = context - query_rows + i
             positions[row] = position
-            complete = (position + 1) // _BLOCK
-            count = min(_TOPK_BLOCKS, complete)
+            complete = (position + 1) // BLOCK
+            count = min(TOPK_BLOCKS, complete)
             if count == 0:
                 continue
             own_shared = shared[shared < complete]
@@ -131,29 +99,7 @@ def _decode_selection(pool, contexts, query_rows, overlap, generator):
             chosen = torch.cat([picked, rest]).sort().values
             blocks[row, : chosen.numel()] = chosen
     requests = torch.arange(len(contexts), device="cuda").repeat_interleave(query_rows)
-    return blocks.int(), _slots_from_blocks(pool, requests, blocks, positions)
-
-
-def _slots_from_blocks(pool, requests, blocks, positions):
-    rows = blocks.shape[0]
-    complete = (positions + 1) // _BLOCK
-    members = torch.arange(_BLOCK, device="cuda")
-    tokens = (blocks.clamp(min=0)[:, :, None] * _BLOCK + members).reshape(rows, -1)
-    slots = pool.slot(requests[:, None], tokens)
-    valid = (blocks >= 0)[:, :, None].expand(-1, -1, _BLOCK).reshape(rows, -1)
-    slots = torch.where(valid, slots, -1)
-    tail_tokens = complete[:, None] * _BLOCK + torch.arange(_BLOCK - 1, device="cuda")
-    tail = torch.where(
-        tail_tokens <= positions[:, None], pool.slot(requests[:, None], tail_tokens), -1
-    )
-    return torch.cat([slots, tail], dim=1).int().contiguous()
-
-
-def _queries(rows, seed):
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    return torch.randn(
-        (rows, _HEADS, _DIM), generator=generator, device="cuda"
-    ).bfloat16()
+    return blocks.int(), slots_from_blocks(pool, requests, blocks, positions)
 
 
 def _check(output, expected):
@@ -161,19 +107,18 @@ def _check(output, expected):
     torch.testing.assert_close(output.float(), expected, atol=4e-3, rtol=1e-2)
 
 
-def _launch(q, pool, slots, blocks, query_rows):
-    fp8 = pool.k_cache.dtype == torch.float8_e4m3fn
+def _launch(q, pool, slots, blocks, query_rows, caches=None):
+    k_cache, v_cache = caches or (pool.k_cache, pool.v_cache)
     return launch_gluon_qsa_sparse_attention_decode_gfx950(
         q,
-        pool.k_cache,
-        pool.v_cache,
+        k_cache,
+        v_cache,
         slots,
         blocks,
-        scale=_DIM**-0.5,
+        scale=DIM**-0.5,
         query_rows=query_rows,
-        block_size=_BLOCK,
-        k_scale=1.0 if fp8 else None,
-        v_scale=1.0 if fp8 else None,
+        block_size=BLOCK,
+        **fp8_scales(k_cache.dtype),
     )
 
 
@@ -194,38 +139,28 @@ def _launch(q, pool, slots, blocks, query_rows):
     ],
 )
 def test_decode_union_matches_reference(cache_dtype, contexts, query_rows, overlap):
-    pool = _Pool(1024, cache_dtype, 1, len(contexts), 10240)
+    pool = Pool(1024, cache_dtype, 1, len(contexts), 10240)
     generator = torch.Generator(device="cuda").manual_seed(2)
     blocks, slots = _decode_selection(pool, contexts, query_rows, overlap, generator)
-    q = _queries(slots.shape[0], 3)
+    q = queries(slots.shape[0], 3)
     output = _launch(q, pool, slots, blocks, query_rows)
-    expected = _reference(q, pool.k_cache, pool.v_cache, slots, _DIM**-0.5)
+    expected = reference(q, pool.k_cache, pool.v_cache, slots, DIM**-0.5)
     _check(output, expected)
     # The per-row kernel rounds the same way: same inputs, same BF16 steps.
-    per_row = launch_gluon_qsa_sparse_attention_gfx950(
-        q,
-        pool.k_cache,
-        pool.v_cache,
-        slots,
-        scale=_DIM**-0.5,
-        max_seqlen_q=query_rows,
-        metadata_capacity_rows=None,
-        k_scale=1.0 if cache_dtype == torch.float8_e4m3fn else None,
-        v_scale=1.0 if cache_dtype == torch.float8_e4m3fn else None,
-    )
+    per_row = per_row_kernel(q, pool.k_cache, pool.v_cache, slots, query_rows)
     torch.testing.assert_close(output, per_row, atol=4e-3, rtol=1e-2)
 
 
 # 40 requests: one workgroup per (request, KV head), no split or merge.
 def test_decode_union_without_splits_matches_reference():
     contexts = [3000 + 97 * r for r in range(40)]
-    pool = _Pool(5200, torch.bfloat16, 4, len(contexts), 8192)
+    pool = Pool(5200, torch.bfloat16, 4, len(contexts), 8192)
     generator = torch.Generator(device="cuda").manual_seed(5)
     blocks, slots = _decode_selection(pool, contexts, 4, 0.7, generator)
-    q = _queries(slots.shape[0], 6)
+    q = queries(slots.shape[0], 6)
     output = _launch(q, pool, slots, blocks, 4)
     rows = torch.tensor([0, 1, 2, 3, 77, 158, 159], device="cuda")
-    expected = _reference(q[rows], pool.k_cache, pool.v_cache, slots[rows], _DIM**-0.5)
+    expected = reference(q[rows], pool.k_cache, pool.v_cache, slots[rows], DIM**-0.5)
     _check(output[rows], expected)
 
 
@@ -235,27 +170,27 @@ def test_decode_union_without_splits_matches_reference():
 # tail attend exactly their own valid slots.
 def test_decode_union_is_exact_for_any_block_order_and_holes():
     contexts = [6000, 6000, 3000]
-    pool = _Pool(1024, torch.bfloat16, 7, len(contexts), 8192)
+    pool = Pool(1024, torch.bfloat16, 7, len(contexts), 8192)
     generator = torch.Generator(device="cuda").manual_seed(8)
     blocks, slots = _decode_selection(pool, contexts, 4, 0.8, generator)
     # Request 0: row 2's list reversed (valid prefix out of order, slots too).
     count = int((blocks[2] >= 0).sum())
     order = torch.arange(count - 1, -1, -1, device="cuda")
     blocks[2, :count] = blocks[2, order]
-    slots[2, : count * _BLOCK] = (
-        slots[2, : count * _BLOCK].view(count, _BLOCK)[order].reshape(-1)
+    slots[2, : count * BLOCK] = (
+        slots[2, : count * BLOCK].view(count, BLOCK)[order].reshape(-1)
     )
     # Request 1: a logical id that names another row's block but not its slot.
     blocks[5, 10] = blocks[4, 11]
     slots[6, 400:500] = -1  # whole blocks dropped from a row
-    slots[7, : _TOPK_BLOCKS * _BLOCK] = -1  # tail only
-    slots[4, _TOPK_BLOCKS * _BLOCK :] = -1  # no tail
+    slots[7, : TOPK_BLOCKS * BLOCK] = -1  # tail only
+    slots[4, TOPK_BLOCKS * BLOCK :] = -1  # no tail
     # Request 2: no valid slot at all.
     slots[8:12] = -1
     blocks[8:12] = -1
-    q = _queries(slots.shape[0], 9)
+    q = queries(slots.shape[0], 9)
     output = _launch(q, pool, slots, blocks, 4)
-    expected = _reference(q, pool.k_cache, pool.v_cache, slots, _DIM**-0.5)
+    expected = reference(q, pool.k_cache, pool.v_cache, slots, DIM**-0.5)
     _check(output, expected)
     assert torch.all(output[8:12] == 0)
 
@@ -263,46 +198,27 @@ def test_decode_union_is_exact_for_any_block_order_and_holes():
 # Serving caches exceed 2 GiB: slots at the far end of a larger-than-2^31-byte
 # cache.
 def test_decode_union_reads_caches_beyond_2gib():
-    pool = _Pool(65, torch.bfloat16, 10, 2, 2048)
-    small = pool.k_cache.shape[0]
-    total = 2**31 // (_KV_HEADS * _DIM * 2) + 4 * small
-    k_cache = torch.empty((total, _KV_HEADS, _DIM), dtype=torch.bfloat16, device="cuda")
-    v_cache = torch.empty_like(k_cache)
-    k_cache[:2] = pool.k_cache[:2]
-    v_cache[:2] = pool.v_cache[:2]
-    k_cache[-small:] = pool.k_cache
-    v_cache[-small:] = pool.v_cache
+    pool = Pool(65, torch.bfloat16, 10, 2, 2048)
+    k_cache, v_cache, shift = pool.beyond_2gib()
     generator = torch.Generator(device="cuda").manual_seed(11)
     blocks, slots = _decode_selection(pool, [2000, 1500], 4, 0.7, generator)
-    shift = total - small
     slots = torch.where(slots > 0, slots + shift, slots).int()
-    q = _queries(slots.shape[0], 12)
-    output = launch_gluon_qsa_sparse_attention_decode_gfx950(
-        q,
-        k_cache,
-        v_cache,
-        slots,
-        blocks,
-        scale=_DIM**-0.5,
-        query_rows=4,
-        block_size=_BLOCK,
-        k_scale=None,
-        v_scale=None,
-    )
-    expected = _reference(q, k_cache, v_cache, slots, _DIM**-0.5)
+    q = queries(slots.shape[0], 12)
+    output = _launch(q, pool, slots, blocks, 4, (k_cache, v_cache))
+    expected = reference(q, k_cache, v_cache, slots, DIM**-0.5)
     _check(output, expected)
-    assert int(slots.max()) > 2**31 // (_KV_HEADS * _DIM * 2)
+    assert int(slots.max()) > INT32_SLOTS
 
 
 def test_decode_union_does_not_recompile_per_batch():
-    pool = _Pool(4200, torch.bfloat16, 13, 64, 4096)
+    pool = Pool(4200, torch.bfloat16, 13, 64, 4096)
     generator = torch.Generator(device="cuda").manual_seed(14)
     blocks, slots = _decode_selection(pool, [3000] * 64, 4, 0.7, generator)
 
     def run(requests):
         rows = 4 * requests
         _launch(
-            _queries(rows, requests),
+            queries(rows, requests),
             pool,
             slots[:rows].contiguous(),
             blocks[:rows].contiguous(),
@@ -332,8 +248,8 @@ def _metadata(blocks, pool, query_rows):
         .contiguous(),
         query_positions=torch.zeros(rows, dtype=torch.int32, device="cuda"),
         query_start_loc=tuple(range(0, rows + 1, query_rows)),
-        page_size=_PAGE,
-        block_size=_BLOCK,
+        page_size=PAGE,
+        block_size=BLOCK,
         workspace=None,
         seq_lens=torch.zeros(requests, dtype=torch.int32, device="cuda"),
     )
@@ -357,11 +273,11 @@ def _metadata(blocks, pool, query_rows):
 def test_decode_union_is_selected_for_verify_rows(
     requests, query_rows, with_metadata, expected
 ):
-    pool = _Pool(1024, torch.bfloat16, 15, requests, 2048)
+    pool = Pool(1024, torch.bfloat16, 15, requests, 2048)
     rows = requests * query_rows
-    q = _queries(rows, 16)
-    slots = torch.zeros((rows, _WIDTH), dtype=torch.int32, device="cuda")
-    blocks = torch.zeros((rows, _TOPK_BLOCKS), dtype=torch.int32, device="cuda")
+    q = queries(rows, 16)
+    slots = torch.zeros((rows, WIDTH), dtype=torch.int32, device="cuda")
+    blocks = torch.zeros((rows, TOPK_BLOCKS), dtype=torch.int32, device="cuda")
     kernel = select_qsa_sparse_attention_kernel(
         q,
         pool.k_cache,
@@ -381,37 +297,16 @@ def test_decode_union_is_selected_for_verify_rows(
 # rebuilt on device each replay, and padding requests produce zeros.
 def test_decode_union_replays_in_a_captured_graph():
     requests = 20
-    pool = _Pool(2048, torch.bfloat16, 17, requests, 8192)
+    pool = Pool(2048, torch.bfloat16, 17, requests, 8192)
     generator = torch.Generator(device="cuda").manual_seed(18)
     blocks, slots = _decode_selection(pool, [5000] * requests, 4, 0.7, generator)
-    q = _queries(slots.shape[0], 19)
+    q = queries(slots.shape[0], 19)
     metadata = _metadata(blocks, pool, 4)
 
     def run():
-        return qsa_sparse_attention(
-            q,
-            pool.k_cache,
-            pool.v_cache,
-            slots,
-            scale=_DIM**-0.5,
-            max_seqlen_q=4,
-            metadata_capacity_rows=None,
-            k_scale=None,
-            v_scale=None,
-            override=None,
-            solution=None,
-            sparse_metadata=metadata,
-        )
+        return attend(q, pool.k_cache, pool.v_cache, slots, metadata, max_seqlen_q=4)
 
-    run()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = run()
+    graph, captured = capture(run)
     for live, context, overlap in (
         (requests, 7000, 0.5),
         (11, 2500, 0.9),
@@ -427,8 +322,8 @@ def test_decode_union_replays_in_a_captured_graph():
         graph.replay()
         torch.cuda.synchronize()
         check = torch.tensor([0, 3, 4 * live - 1], device="cuda")
-        expected = _reference(
-            q[check], pool.k_cache, pool.v_cache, slots[check], _DIM**-0.5
+        expected = reference(
+            q[check], pool.k_cache, pool.v_cache, slots[check], DIM**-0.5
         )
         _check(captured[check], expected)
         assert torch.count_nonzero(captured[4 * live :]) == 0

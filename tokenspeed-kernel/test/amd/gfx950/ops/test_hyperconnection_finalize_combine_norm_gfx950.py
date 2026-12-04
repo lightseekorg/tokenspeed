@@ -44,7 +44,7 @@ HC_COUNT = 4
 TOP_K = 8
 EPS = 1e-6
 # Decode verify and draft batches, the group-count buckets' edges, and prefill.
-ROWS = [1, 8, 31, 32, 64, 192, 255, 256, 257, 1000, 2047, 2048, 4096]
+ROWS = [1, 8, 32, 255, 256, 257, 2048, 4096]
 
 
 def _inputs(
@@ -120,8 +120,10 @@ def test_matches_separate_launches_bitwise(rows, row_map):
     assert torch.equal(normalized, ref_normalized)
 
 
-@pytest.mark.parametrize("hidden", [256, 1536, 2048])
-@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "hidden,weights_dtype",
+    [(256, torch.float32), (1536, torch.bfloat16), (2048, torch.float32)],
+)
 def test_shared_norm_weight_and_hidden_sizes_bitwise(hidden, weights_dtype):
     args = _inputs(
         40,

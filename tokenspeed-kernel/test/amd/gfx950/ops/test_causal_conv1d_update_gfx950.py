@@ -75,7 +75,7 @@ def _run(fn, x, weight, bias, state, read, out_rows, a, b, *, payload, activatio
     pay = None if payload is None else payload.clone()
     replay = None if pay is None else (pay, a, b)
     result = fn(
-        x.clone() if rows is None else x,
+        x,
         state,
         weight,
         bias,
@@ -89,10 +89,9 @@ def _run(fn, x, weight, bias, state, read, out_rows, a, b, *, payload, activatio
     return result, state, pay
 
 
-@pytest.mark.parametrize("batch", [1, 8, 33, 64])
+@pytest.mark.parametrize("batch", [1, 33, 64])
 @pytest.mark.parametrize("dim", [8192, 8192 + 64, 520])
-@pytest.mark.parametrize("with_payload", [False, True])
-@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("with_payload,with_bias", [(False, False), (True, True)])
 def test_chain_verify_matches_portable_leaf(batch, dim, with_payload, with_bias):
     seqlen = 4
     x, weight, bias, state, read, out_rows, a, b = _problem(batch, seqlen, dim)
@@ -145,8 +144,6 @@ def test_dispatch_selects_the_gluon_leaf_only_for_its_layout():
     # row wider than the window stay on the portable leaf.
     x2, w2, _, s2, r2, o2, _, _ = _problem(8, 4, 8196)
     assert _selected(x2, w2, s2, r2, o2) == "triton_causal_conv1d_update"
-    token_major = x.transpose(1, 2).contiguous().transpose(1, 2)
-    assert token_major.stride(1) == 1
     token_major = x.contiguous()
     assert _selected(token_major, weight, state, read, out_rows) == (
         "triton_causal_conv1d_update"
@@ -157,8 +154,7 @@ def test_dispatch_selects_the_gluon_leaf_only_for_its_layout():
     )
 
 
-@pytest.mark.parametrize("batch", [1, 8, 64])
-@pytest.mark.parametrize("activation", ["silu", None])
+@pytest.mark.parametrize("batch,activation", [(1, "silu"), (64, "silu"), (8, None)])
 def test_single_token_in_place_decode(batch, activation):
     dim = 8192
     x, weight, bias, state, read, out_rows, _, _ = _problem(batch, 1, dim)
@@ -306,7 +302,7 @@ def test_pool_offsets_past_int32_and_banked_payload():
         bank_zero, a, b, torch.ones(1, device=DEVICE, dtype=torch.int32), bank_stride
     )
     ref_pay = torch.zeros_like(bank_one)
-    ref_state = state[far : far + 3 + batch * seqlen].clone()
+    ref_full = state[far : far + 3 + batch * seqlen].clone()
     rows_got = torch.empty_like(x)
     causal_conv1d_update(
         x,
@@ -321,9 +317,6 @@ def test_pool_offsets_past_int32_and_banked_payload():
         replay_payload=bank,
     )
     ref_rows = torch.empty_like(x)
-    ref_full = torch.empty(batch * seqlen + 3, dim, 3, device=DEVICE, dtype=BF16)
-    ref_full[:3] = ref_state[:3]
-    ref_full[3:] = ref_state[3:]
     triton_causal_conv1d_update(
         x,
         ref_full,

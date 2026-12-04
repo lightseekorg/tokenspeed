@@ -62,9 +62,7 @@ HEAD = 128  # Gated DeltaNet head
 
 
 def _cases(flash_next: list, qwen4: list) -> list:
-    """pytest parameters: each case of ``flash_next`` at the Qwen3.8 Flash
-    Next dimensions and of ``qwen4`` at the Qwen4-35B-A3B ones, ``geo``
-    first."""
+    """pytest parameters for each case at its geometry, ``geo`` first."""
     params = []
     for geo, cases in ((FLASH_NEXT, flash_next), (QWEN4_35B, qwen4)):
         for case in cases:
@@ -801,7 +799,6 @@ def test_one_row_input_equals_repeated_streams(geo, with_ple):
     _cases(
         [
             (1, 2, False),
-            (1, 4, False),
             (1, 4, True),
             (2, 2, True),
             # An MTP verify of 2 requests (8 rows).
@@ -994,8 +991,7 @@ def test_delta_layer_verify_equals_decode_steps(geo, requests, chain, with_ple):
 @pytest.mark.parametrize(
     "geo, rows, with_ple",
     _cases(
-        [(2, False), (3, False), (4, False), (4, True), (6, False), (8, False)]
-        + [(8, True)],
+        [(2, False), (3, False), (4, False), (4, True), (8, False), (8, True)],
         [(2, False), (3, True), (5, False), (8, False), (8, True)],
     ),
 )

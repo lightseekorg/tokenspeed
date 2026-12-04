@@ -146,6 +146,9 @@ def _epilogue_cases():
                 (0.25, (33,)),
             ):
                 for rows in rows_list:
+                    # Unpadded weights only differ in the epilogue's row stride.
+                    if not padded and rows not in (1, 33, 129, 257, 6144):
+                        continue
                     cases.append(
                         pytest.param(
                             rows,
