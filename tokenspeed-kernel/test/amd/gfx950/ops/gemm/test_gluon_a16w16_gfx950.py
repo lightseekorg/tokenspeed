@@ -535,13 +535,17 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(193, 13312, 2560)
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 13312, 2560)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 13312, 2560)
-    # Qwen4 out_proj / o_proj and MTP fc moved to the stream and register-staged
-    # GEMMs, which beat this one at every row count it beat hipBLASLt at.
-    for shape in ((2048, 4096), (2048, 2048)):
-        assert not any(
-            supports_gluon_mm_a16w16_decode_gfx950(rows, *shape)
-            for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
-        )
+    # Qwen4 out_proj / o_proj: the measured 17-64 rows only. The MTP fc keeps
+    # hipBLASLt.
+    assert [
+        rows
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+        if supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 4096)
+    ] == [17, 32, 33, 64]
+    assert not any(
+        supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 2048)
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+    )
     # Its large projections keep hipBLASLt at every row count.
     for n in (12352, 9216, 10240, 248320):
         assert not any(
@@ -842,9 +846,17 @@ _QWEN38_DECODE_CASES = [
     pytest.param((21, 2560, 2560), id="mtp-fc-all-tiles-in-flight"),
 ]
 
+# Qwen4-35B-A3B TP1 verify rows of 5-16 requests.
+_QWEN4_DECODE_CASES = [
+    pytest.param((20, 256, 2048), id="qwen4-router"),
+    pytest.param((64, 640, 2048), id="qwen4-indexer"),
+    pytest.param((28, 2048, 4096), id="qwen4-out-proj"),
+    pytest.param((52, 2048, 4096), id="qwen4-out-proj-64-row-tile"),
+]
 
-@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES)
-def test_qwen38_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
+
+@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES + _QWEN4_DECODE_CASES)
+def test_qwen_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
     torch.manual_seed(0)
     m, n, k = shape
     assert supports_gluon_mm_a16w16_decode_gfx950(m, n, k)

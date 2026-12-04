@@ -139,19 +139,12 @@ _ROWS_PER_PROGRAM: dict[tuple[int, int], dict[int, int]] = {
     (16480, 2560): {1: 8, 4: 16, 8: 16, 16: 32},
     # Qwen3.8-Flash-Next TP1 attention q (with the output gate), k, v.
     (13312, 2560): {1: 8, 4: 32, 8: 32, 16: 64},
+    # Qwen4-35B-A3B TP1 at 5-16 rows: 8-11% faster than the narrow programs.
+    (9216, 2048): {8: 24, 16: 48},  # attention QKV with the output gate
+    (10240, 2048): {8: 24, 16: 64},  # PLE projection
     # Qwen4-35B-A3B TP1 GDN in_proj: whole 64-row blocks (193 programs) beat
     # 49 rows a CU in a half-masked block by 9-10% at 5-16 rows.
     (12352, 2048): {8: 64, 16: 64},
-    # Qwen4-35B-A3B TP1 attention QKV: whole 64-row blocks (144 programs)
-    # beat the 32-column programs of wide outputs by 1-5% at 5-8 rows and
-    # 5-8% at 9-16 (16.0-17.1 against 16.6-18.3 us, cold-cache graph replay
-    # in five processes), and ran from 3% faster to 3% slower than 36 rows
-    # a CU in a half-masked block between processes.
-    (9216, 2048): {8: 64, 16: 64},
-    # Qwen4-35B-A3B TP1 PLE key/value projection: whole 64-row blocks (160
-    # programs) beat the 32-column programs by 5-9% at 5-16 rows (16.1-16.8
-    # against 17.1-18.4 us) and 40 rows a CU in a half-masked block by 3-5%.
-    (10240, 2048): {8: 64, 16: 64},
 }
 # Outputs wider than _MFMA_MAX_BLOCK_N columns a CU (N above 8192 on 256 CUs)
 # with no measured tile height in _ROWS_PER_PROGRAM split into 32-column
@@ -1181,15 +1174,15 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (16480, 2560): frozenset({1, 4, 16}),  # GDN in_proj
     (13312, 2560): frozenset({1, 4, 16}),  # attention QKV with the output gate
     (2560, 6144): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
-    # Qwen4-35B-A3B TP1: 20-45% faster than hipBLASLt (Torch's skinny GEMM at
-    # 2-4 rows) at 4, 8 and 16 rows. Single rows take the row-CTA GEMV.
-    (12352, 2048): frozenset({4, 16}),  # GDN in_proj
-    (9216, 2048): frozenset({4, 16}),  # attention QKV with the output gate
-    (2048, 4096): frozenset({4, 16}),  # GDN out_proj, attention o_proj
-    (10240, 2048): frozenset({4, 16}),  # PLE fused key/value projection
-    (2048, 2048): frozenset({4, 16}),  # MTP fc
-    (640, 2048): frozenset({4, 16}),  # QSA indexer query/key projection
+    # Qwen4-35B-A3B TP1 and its MTP draft layer: 2-49% faster than hipBLASLt
+    # at 2-16 rows. Single rows of the other shapes take the row-CTA GEMV.
     (256, 2048): frozenset({4, 16}),  # MoE router gate
+    (640, 2048): frozenset({4, 16}),  # QSA indexer
+    (2048, 2048): frozenset({4, 16}),  # draft fc
+    (2048, 4096): frozenset({4, 16}),  # GDN out_proj, attention o_proj
+    (9216, 2048): frozenset({4, 16}),  # attention QKV with the output gate
+    (10240, 2048): frozenset({4, 16}),  # PLE projection
+    (12352, 2048): frozenset({4, 16}),  # GDN in_proj
     # LM head: 19% faster than Torch's skinny GEMM at 4 rows; hipBLASLt is
     # faster at 8 and 16 rows.
     (248320, 2048): frozenset({4}),
