@@ -97,11 +97,7 @@ def _reference_tokens(running, taps, raw, weights, gate, beta, begin, end):
 
 
 def _ring(slots, window, channels, *, dtype=torch.bfloat16):
-    """A padded [slots, window + 3, channels] ring of distinct values and its taps.
-
-    ``taps(slot, state)`` is the [channels, 3] window a seeded ring state
-    (the row of the slot's next input, plus one) leaves before its head.
-    """
+    """Create a padded [slots, window + 3, channels] ring and ring-head tensor."""
     rows = window + 3
     ring = torch.randn(slots + 1, rows, channels + 5, device="cuda").to(dtype)[
         1:, :, :channels
@@ -359,9 +355,7 @@ def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
 
 
 def test_a_paged_fold_writes_the_listed_page_not_the_historys_live_page():
-    """A retraction lists the page it folds into; history.live_state_indices
-    names other pages. Each listed page gets the slot's records and, for a
-    seeded ring, its window; the history's live pages stay as they were."""
+    """Retraction fold writes listed pages rather than history.live_state_indices."""
     history = _history()
     # Rows own slots 2, 0, 1 and -1. The history names live pages 3, 4, 1
     # and 0; the fold lists pages 5, 6, 7 and 0.
@@ -449,22 +443,7 @@ def _commit_case(
     request_slots=(1, 3, 0, -1),
     request_slot_dtype=torch.int32,
 ):
-    """Three layers in two State groups commit four rows; row 3 is padding.
-
-    Every layer of a request shares its count and ring state: the rows' record
-    slots hold 2, the records their verify read, and slot 2, which has no row,
-    holds 7. The prepare's snapshot gives each row that count and the ring
-    head its verify started the window at, where its candidates' raw rows
-    wait in each layer's ring (wrapping past the last ring row) after the
-    three taps it read, its source page's. The commit writes each row's
-    count and ring state once, from the snapshot and its acceptance, and
-    writes no page of a request that keeps decoding. ``stopped_slots`` are the
-    request slots set in the five stop flags, and ``request_slots`` the rows'
-    request slots (by default their record slots); a request slot outside the
-    flags reads as not ended. An ended request gets, per layer, its records
-    folded and the ring's window after its acceptance written into its live
-    page.
-    """
+    """Build a 3-layer, 2-group retained commit test case with 3 active rows and 1 padding row."""
     heads, dim, channels, layers, capacity = 2, 128, 768, 3, 8
     reads = torch.tensor(
         [[1, 1, 2, 0], [5, 1, 2, -1]], device="cuda", dtype=torch.int32
@@ -687,9 +666,7 @@ def test_batched_retained_commit_folds_ended_requests(window, state_dtype):
 
 @pytest.mark.parametrize("window", [1, 4])
 def test_a_commit_reads_stop_flags_through_their_stride(window):
-    """The stop flags may be a strided view. The flags between its elements
-    contradict slots 1 and 3, so a commit that read the view as contiguous
-    would end row 0's request and keep row 1's decoding."""
+    """Commit reads strided request_stopped views by stride without reading intervening elements."""
     args, keepalive, actual, expected = _commit_case(window, stopped_slots=(3, 0, 2))
     stopped = args["request_stopped"]
     flags = torch.zeros(2 * stopped.numel(), device="cuda", dtype=torch.bool)
@@ -778,10 +755,7 @@ def test_batched_retained_commit_validates_request_slots():
 
 @pytest.mark.parametrize("count", [-1, 8 - 4 + 1, 8, 9])
 def test_a_commit_applies_no_record_of_an_overflowing_count(count):
-    """A count outside [0, capacity - window] overflowed: the round's prepare
-    folded its records into the live page, and its verify read none. The
-    commit starts that request from zero records, so an ended request folds
-    only this round's, and a decoding one counts only its acceptance."""
+    """Overflowing counts rely on prepare's fold and apply no stale records in commit."""
     for stopped in ((), (3,)):
         args, keepalive, actual, expected = _commit_case(4, stopped_slots=stopped)
         convs, replay, states = actual
@@ -1037,13 +1011,7 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
     "window,capacity,count", [(8, 24, 20), (16, 16, 5)], ids=["rows16", "rows0"]
 )
 def test_a_short_window_folds_the_records_verify_cannot_read(window, capacity, count):
-    """A request shorter than the verify's window folds as a full one would.
-
-    The window kernels read at most capacity - window records (16 when the
-    capacity is 24 and the window 8; none when both are 16). A 2-token request
-    holding more fits its own window, yet the prepare must fold it, or verify
-    would leave records out of its outputs.
-    """
+    """Short-window requests fold overflowing records identically to full-window requests."""
     torch.manual_seed(11)
     history = _history(capacity=capacity)
     # Row 0 continues its own page 3 with two tokens; rows 1-3 are empty.
@@ -1133,12 +1101,7 @@ def test_a_short_window_folds_the_records_verify_cannot_read(window, capacity, c
 
 
 def test_packed_verify_convolution_uses_request_boundaries():
-    """The split producer convolves each request from its ring, wrapping past its end.
-
-    Row r's slot is 3 - r, so slots and rows differ; each ring head puts the
-    three past inputs and the window on different sides of the ring's last
-    row. Row 3 is padding: no page and no window.
-    """
+    """Split conv producer wraps ring indices per request and honors query_start_loc boundaries."""
     if not current_platform().is_nvidia:
         pytest.skip("NVIDIA split producer; AMD verifies packed convolution in fusion")
     torch.manual_seed(7)
@@ -1201,14 +1164,7 @@ def _zero_history_convolution(raw, weights, history):
 
 
 def test_split_producer_takes_part_only_with_a_live_page():
-    """A row with a source page but a masked live page is padding, as in the prepare.
-
-    Row 0 takes part from slot 1 at head 3. Row 1 has source page 3 but live
-    page 0 and shares slot 1 with its ring head at 0, so a ring write would
-    overwrite the taps row 0 reads. Row 2 has source page 4, live page 0 and
-    its own resident slot 2. Both masked rows convolve their inputs over a zero
-    history and leave every ring row as it was.
-    """
+    """Split conv producer treats rows with masked live pages as padding."""
     if not current_platform().is_nvidia:
         pytest.skip("NVIDIA split producer; AMD verifies packed convolution in fusion")
     torch.manual_seed(13)
@@ -1256,12 +1212,7 @@ def test_split_producer_takes_part_only_with_a_live_page():
     reason="ring rows past 2**31 elements need 10 GiB free",
 )
 def test_split_producer_addresses_ring_rows_past_int32():
-    """Ring rows whose offset passes 2**31 elements convolve like near rows.
-
-    The row pitch is 2**29 elements, so rows 4..6 of a four-token window's
-    ring start at or past 2**31 elements. Head 5 reads rows 2..4 and writes
-    rows 5, 6, 0 and 1; only those rows are backed by initialized values.
-    """
+    """Split conv producer uses 64-bit ring slot offsets past 2**31 elements."""
     if not current_platform().is_nvidia:
         pytest.skip("NVIDIA split producer; AMD verifies packed convolution in fusion")
     torch.manual_seed(17)
@@ -1307,13 +1258,7 @@ def test_split_producer_addresses_ring_rows_past_int32():
 
 
 def test_preconv_ring_rows_and_slots_need_their_own_memory():
-    """Expanded or overlapping ring layouts fail at construction, aligned or not.
-
-    Every layout keeps the alignment the fused kernels ask of a ring (row and
-    slot strides of eight elements, a 16-byte base), so only the overlap
-    rejects it. One layer of a [slots, layers, rows, channels] ring and a
-    slot-inner layout keep each element distinct and stay valid.
-    """
+    """KdaPreconvRing rejects expanded or overlapping row/slot strides."""
     slots, rows, channels = 4, 7, 768
     storage = torch.zeros(slots * 3 * rows * channels, dtype=torch.bfloat16)
     heads = torch.full((slots,), 3, dtype=torch.int32)
@@ -1340,12 +1285,7 @@ def test_preconv_ring_rows_and_slots_need_their_own_memory():
 
 
 def test_retained_commit_graph_refresh_and_layer_subset():
-    """A captured commit over a layer subset materializes the ended row it carries.
-
-    Row 1 (slot 3) ended; the replay accepts one token, so each launched
-    layer writes the ring's window after one accepted candidate into its
-    live page. Rows that keep decoding leave their pages.
-    """
+    """Captured commit over a layer subset materializes only ended rows in those layers."""
     args, keepalive, (convs, length, states), _ = _commit_case(4, stopped_slots=(3,))
     commit = _resolve_commit()
     # Noncontiguous record layer views must retain their parent strides;
@@ -1496,15 +1436,7 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
 
 
 def _single_layer_commit(batch, ended_rows, *, window=4, ring_pitch=None):
-    """One layer commits ``batch`` rows; the requests of ``ended_rows`` ended.
-
-    Row r reads page r + 1, writes page batch + r + 1 and owns slot
-    batch - 1 - r, whose ring holds the taps its verify read before its head
-    and its candidates from the head, wrapping; it accepts 1 + r % window
-    candidates after r % 3 records. ``ring_pitch`` spaces the slots' rings
-    that many elements apart. Returns the commit's arguments, the pages and
-    ring, and each row's expected convolution window.
-    """
+    """Build a single-layer commit case with specified ended rows and optional far ring slots."""
     heads, dim, channels, capacity = 2, 128, 768, 8
     rows = window + 3
     pages = 2 * batch + 2
@@ -1628,15 +1560,7 @@ def _check_single_layer_commit(args, pages, windows, ended_rows, before):
 def test_one_commit_launch_publishes_and_materializes_only_ended_rows(
     batch, ended_rows
 ):
-    """The commit is a single launch; only ended requests' pages change.
-
-    Every request gets its count and ring state from the snapshot and its
-    acceptance, or both cleared when it ended. An ended request's live page
-    gets its records folded and the ring's window after its acceptance,
-    which wraps past the ring's last row for some rows, as its taps; every
-    other page keeps its state. With 260 rows the end programs scan two
-    blocks of stop flags, ended rows on both sides of the boundary.
-    """
+    """Commit executes in one kernel launch and writes pages only for ended rows."""
     from torch.autograd import DeviceType
     from torch.profiler import ProfilerActivity, profile
 
@@ -1658,11 +1582,7 @@ def test_one_commit_launch_publishes_and_materializes_only_ended_rows(
     reason="ring slots past 2**31 elements need 10 GiB free",
 )
 def test_an_ended_request_on_a_far_ring_slot_materializes_like_a_near_one():
-    """Ring slots 2**31 elements apart: the far slot's window is written whole.
-
-    Row 0 owns slot 1, whose ring starts at element 2**31; it ends. Row 1 owns
-    slot 0 and keeps decoding.
-    """
+    """Ended requests on ring slots past 2**31 elements materialize identically to near slots."""
     args, pages, windows = _single_layer_commit(2, (0,), ring_pitch=1 << 31)
     assert pages[2].stride(0) >= 2**31
     before = (pages[0].clone(), pages[1].clone())
@@ -1671,25 +1591,7 @@ def test_an_ended_request_on_a_far_ring_slot_materializes_like_a_near_one():
 
 
 def _prepare_case(window, *, state_dtype=torch.float32):
-    """Three layers in two State groups, each layer with its own arena strides.
-
-    Every layer of a request reads the count its slot keeps, and a count
-    past capacity - window overflows. Row 0 moves from a shared source page
-    to its private live page in both groups and fits: its live pages get the
-    source state, with no record applied. Row 1 continues its own pages and
-    overflows the capacity by one record: it folds in place. Row 2 continues
-    its own pages and fits exactly. Rows 3-6 are padding -- an empty window,
-    a source one past the pool, a slot past the record slots, the null page
-    -- and keep their pages. Row 7 continues its own pages with fewer tokens
-    than the window: its own tokens fit, but it folds whenever a full window
-    would overflow. Row 8 moves to a private page in group 0 only and fits:
-    the group-0 layer copies its source, and the group-1 layers leave it.
-
-    Even slots hold no pre-convolution rows yet (ring state 0): each layer
-    that carries their row seeds ring rows 0..2 from its source page's taps.
-    Odd slots' rings are seeded, and stay as they are. Each row's snapshot
-    gets the count its verify applies and its ring head.
-    """
+    """Build a 3-layer, 2-group retained prepare case with strided arenas and ring seeding."""
     heads, dim, layers, capacity, slots, pages, rows = 2, 128, 3, 8, 8, 10, 9
     channels, ring_rows = 3 * heads * dim, window + 3
     groups = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
@@ -2006,8 +1908,7 @@ def test_retained_capability_requires_every_explicit_contract():
 
 
 def test_invalid_ring_verify_raises_without_mutation():
-    """A ring that does not keep the window's rows fails before touching any
-    page, ring or record."""
+    """Invalid ring shapes raise ValueError before mutating any state or ring."""
     history = _history(heads=1, dim=128)
     reads = torch.tensor([1, 1, 2, 0], device="cuda", dtype=torch.int32)
     starts = torch.tensor([0, 2, 4, 6, 6], device="cuda", dtype=torch.int32)
@@ -2057,13 +1958,7 @@ def test_invalid_ring_verify_raises_without_mutation():
 
 
 def _amd_verify_operands():
-    """One slot, one head and a one-token window of AMD verify operands, on the CPU.
-
-    The AMD launchers validate on the host before any launch, so CPU tensors
-    exercise their checks on every platform. A BF16 [1, 4, 384] ring has as
-    many elements as the [384, 4] convolution weights; a checkpoint page
-    holds more.
-    """
+    """Build CPU AMD verify operands for host-side validation tests."""
     channels, dim = 384, 128
     return dict(
         mixed_qkv=torch.randn(1, channels).bfloat16(),
@@ -2142,14 +2037,7 @@ def _overlap_replay_case(launch):
 
 @pytest.mark.parametrize("launch", ["prepare", "commit"])
 def test_a_snapshot_between_strided_replay_rows_runs_like_separate_buffers(launch):
-    """A snapshot in the padding between replay_state rows is accepted.
-
-    The rows sit 2 * batch + 4 elements apart and the snapshot fills the
-    padding after row 0; for the commit's two slots and two rows that is
-    rows {0, 1} and {8, 9} with the snapshot at elements 2..5. The launch
-    leaves the bits of the same launch with separate buffers, in every
-    output, the replay rows and the snapshot, and the padding unchanged.
-    """
+    """A snapshot stored in padding between strided replay_state rows matches separate buffers."""
     args, run, live = _overlap_replay_case(launch)
     state, snapshot = args["replay_state"], args["replay_snapshot"]
     slots, batch = state.shape[0], snapshot.shape[0]
@@ -2204,13 +2092,7 @@ def _count_amd_dispatches(arch, monkeypatch):
 
 
 def _amd_fused_verify(arch, monkeypatch):
-    """``arch``'s registered fused verify wrapper with a stand-in device verify.
-
-    Where the AMD kernels are registered the registered entry is used; it
-    delegates to the module-level wrapper used elsewhere. The stand-in
-    records each call and returns a zero ``[1, tokens, heads, dim]`` result,
-    and the norm returns its input, so only the wrapper's own checks run.
-    """
+    """Return AMD fused verify wrapper with a stand-in device verify and call log."""
     from tokenspeed_kernel.ops.attention.kda import gluon
 
     calls = []
@@ -2235,14 +2117,7 @@ def _amd_fused_verify(arch, monkeypatch):
 def test_amd_fused_verify_checks_its_output_norm_before_the_verify(
     arch, norm, monkeypatch
 ):
-    """Both registered AMD wrappers check the norm's geometry before verifying.
-
-    The norm reshapes the verify's [1, tokens, heads, dim] output to its
-    gate's rows after the verify wrote ring rows and records. With one
-    token and two heads of width 128, a separate gate shaped [0, 256] or
-    an empty weight raises ValueError before the verify is called; a whole
-    [1, 256] gate and [128] weight reach it once.
-    """
+    """AMD fused verify wrappers reject malformed output_norm before calling device verify."""
     args = _amd_verify_operands()
     wrapper, calls = _amd_fused_verify(arch, monkeypatch)
     heads, dim = 2, 128
@@ -2319,11 +2194,7 @@ _FUSES_GEOMETRY = dict(
 
 
 def _register_route_stand_ins(dtype):
-    """Register one stand-in record verify per producer arrangement.
-
-    They lose every ordinary selection (lowest priority) and are reached by
-    name through an override.
-    """
+    """Register temporary stand-in verify kernels for producer-routing tests."""
     from tokenspeed_kernel.registry import register_kernel
     from tokenspeed_kernel.signature import format_signatures
 
@@ -2348,15 +2219,7 @@ def _register_route_stand_ins(dtype):
 def test_the_producer_probe_memo_answers_like_a_fresh_probe(
     _kernel_registry, monkeypatch
 ):
-    """One memo answers like a fresh probe across overrides and registry changes.
-
-    The memo is warmed at one geometry, then a scoped override and the
-    environment override select each producer arrangement and are left
-    again; the selected kernel is re-registered with the other arrangement,
-    removed, and the registry restored; the selection policy is replaced.
-    After each change the memo gives the fresh probe's answer, and it asks
-    the selector again only where the selector's own cache was dropped.
-    """
+    """KdaFusesProducersMemo tracks overrides, env vars, registry/policy changes, and in-place trait edits."""
     from tokenspeed_kernel import selection
     from tokenspeed_kernel.selection import kernel_override
 
@@ -2524,14 +2387,7 @@ def _dispatch_split(operands, validated):
 
 
 def test_a_ring_pickled_before_its_storage_facts_existed_restores_them(monkeypatch):
-    """A ring pickled as its two fields alone unpickles with its storage facts.
-
-    Rings pickled before ``KdaPreconvRing.__reduce__`` existed carry only
-    ``rows`` and ``heads`` in their state. Loading one rebuilds the storage
-    range, the heads-overlap fact and an empty history memo from them, so its
-    storage checks reject a view of its rows and accept separate storage,
-    exactly as the ring it was pickled from.
-    """
+    """Unpickling a legacy two-field KdaPreconvRing restores its storage validation metadata."""
     import pickle
 
     rows = torch.zeros(2, 4, 768, dtype=torch.bfloat16)

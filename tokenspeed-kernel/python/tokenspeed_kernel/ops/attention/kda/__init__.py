@@ -201,16 +201,7 @@ def check_kda_output_norm(
     *,
     device: torch.device | None = None,
 ) -> None:
-    """Raise ValueError unless ``apply_kda_output_norm`` can norm ``tokens`` rows.
-
-    The norm reshapes a ``[tokens, num_heads, head_dim]`` verify output to
-    its gate's ``[tokens, num_heads * head_dim]`` rows and reads
-    ``head_dim`` weights per head. A caller that runs work before the norm
-    (a verify that writes the pre-convolution ring and records) checks it
-    first. The gate needs unit inner stride and the weight must be a dense
-    vector, both floating point and on ``device`` when one is given. None
-    passes.
-    """
+    """Validate ``output_norm`` gate and weight shapes/dtypes for ``[tokens, num_heads, head_dim]`` output."""
     if output_norm is None:
         return
     gate, weight = output_norm.gate, output_norm.weight
@@ -339,14 +330,7 @@ KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS = 13
 
 
 def _elements_are_disjoint(tensor: torch.Tensor) -> bool:
-    """Whether distinct indices of ``tensor`` address distinct elements.
-
-    Dimensions of extent above one, taken by increasing stride, must each
-    step past every element the smaller ones reach. This holds for dense
-    tensors and for views that select from a larger one (such as one layer
-    of a ``[slots, layers, rows, channels]`` ring), and fails for expanded
-    (stride 0) and overlapping views.
-    """
+    """Return whether every index tuple in ``tensor`` maps to a distinct storage offset."""
     reach = 0
     for size, stride in sorted(
         (
@@ -380,24 +364,9 @@ def _raise_shared_ring_storage() -> NoReturn:
 
 @dataclass(frozen=True)
 class KdaPreconvRing:
-    """One layer's per-execution-slot ring of raw pre-convolution QKV rows.
-
-    rows is [record slots, R, channels] in the convolution state's dtype,
-    with unit channel stride and R = window + 3. Every row of every slot is
-    its own memory: no two (slot, row, channel) indices share an element.
-    Ring positions count from the slot's last seed, not from the request's
-    absolute sequence position: the retained prepare seeds an empty slot's
-    rows 0..2 with the three convolution inputs before its window, so its
-    first candidate lands in row 3 whatever the request's length, and each
-    input after that takes the next row mod R. heads is INT32 [requests],
-    the ring row of each request row's first candidate, which the round's
-    prepare wrote (its snapshot). A verify reads the three convolution taps
-    of a request from rows (head - 3 + i) mod R and writes candidate t to
-    row (head + t) mod R; the two sets never overlap. Padding rows (no
-    resident record slot, or no source or live page in the pool) read a
-    zero history and write no row. Construction validates storage
-    metadata, which must stay fixed for the object's lifetime; tensor
-    contents may be refreshed in place.
+    """Per-layer pre-convolution ring ``[record_slots, window + 3, channels]`` and INT32
+    per-request ``heads`` (prepare-snapshotted ring row of each request's first candidate).
+    Rejects expanded or overlapping row/slot strides.
     """
 
     rows: torch.Tensor
@@ -455,14 +424,7 @@ class KdaPreconvRing:
         self.__post_init__()
 
     def check_separate_storage(self, *tensors: torch.Tensor | None) -> None:
-        """Raise ValueError when the ring's storage overlaps one of ``tensors``.
-
-        The test is on whole storages, so a view of any shape into the
-        ring's allocation is rejected even where its own elements miss the
-        ring's, an empty view included. None entries are skipped, as is the
-        check for an empty ring; a tensor with storage of its own never
-        overlaps, empty or not.
-        """
+        """Raise ``ValueError`` if ``self.rows`` shares backing storage with any given tensor."""
         bounds = self._storage_bounds
         if bounds is None:
             return
@@ -481,22 +443,7 @@ class KdaPreconvRing:
         history: KdaRetainedHistory | None = None,
         output_norm: KdaOutputNorm | None = None,
     ) -> None:
-        """Raise ValueError when the ring shares storage with a verify operand.
-
-        A verify, or a convolution producer ahead of a split verify, writes
-        candidate rows to the ring while every other operand of the round
-        is live: the raw projection rows, convolution weights and bias, gate
-        inputs and parameters, the dense checkpoint, page and slot indices,
-        packed boundaries, the output, the ring's own heads, ``history``'s
-        records, counts and indices, and ``output_norm``'s gate and weight.
-        Callers pass the tensors besides the heads, history and norm, and
-        check before any launch.
-
-        The ring and a ``KdaRetainedHistory`` both keep their storage
-        metadata fixed for their lifetimes, so once ``history`` is found
-        separate from this ring the next check with the same object skips
-        its six fields; the heads were compared at construction.
-        """
+        """Validate that ``self.rows`` does not alias verify inputs, checkpoints, records, or output norm."""
         if self._storage_bounds is None:
             return
         if self._heads_overlap:
@@ -538,13 +485,7 @@ def _views_as_heads(
 def _split_verify_beta(
     beta_logits: torch.Tensor | None, tokens: int, num_heads: int
 ) -> torch.Tensor:
-    """The ``[1, tokens, num_heads]`` beta a split verify passes its consumer.
-
-    A ``[rows, num_heads]`` buffer padded past ``tokens`` rows contributes
-    its first ``tokens`` rows. Any other layout must view as
-    ``[1, tokens, num_heads]`` with unit head stride. Raises ValueError
-    otherwise, so a caller can check before its producers run.
-    """
+    """Validate ``beta_logits`` covers ``tokens`` rows of ``num_heads`` and return the slice."""
     if (
         beta_logits is not None
         and beta_logits.ndim == 2
@@ -587,42 +528,8 @@ def check_kda_split_verify_extents(
     conv_weights: torch.Tensor | None = None,
     preconv: KdaPreconvRing | None = None,
 ) -> None:
-    """Raise ValueError unless a split verify's consumer and norm accept its operands.
-
-    The producers of a split verify (the gate projection, then the
-    convolution that writes candidate rows to the pre-convolution ring) run
-    before the recurrent verify checks its operands and before the norm
-    reshapes its output, so a caller checks all of them first, exactly as
-    those consumers will see them:
-
-    - the gate: ``g_raw`` viewing as ``[1, tokens, num_heads, head_dim]``
-      with dense heads, or else ``f_a_out`` (``tokens`` rows) projected by
-      ``f_b_weight`` (``[num_heads * head_dim, f_a_out.shape[-1]]``).
-      ``f_a_out`` needs a token axis (two or more dimensions): a vector has
-      none, and a caller taking its rows (``[:tokens]``) before or after the
-      projection would take channels instead;
-    - beta: the ``[1, tokens, num_heads]`` view of ``_split_verify_beta``;
-    - gate parameters: a dense ``[num_heads]`` ``A_log`` and
-      ``num_heads * head_dim`` dense ``dt_bias`` values;
-    - a supplied convolution bias: a unit-stride floating
-      ``[3 * num_heads * head_dim]`` vector, the channels the producer adds;
-    - where the caller runs the convolution producer, its operands as it
-      reads them: ``mixed_qkv``, dense ``[3 * num_heads * head_dim, 4]``
-      ``conv_weights`` in its dtype, and ``preconv``'s ``[slots,
-      draft_token_num + 3, 3 * num_heads * head_dim]`` rows in its dtype
-      or BF16 with one head per request;
-    - the checkpoint: FP32 or BF16 ``[pages, >= num_heads, head_dim,
-      head_dim]`` matching ``history``'s heads and widths, and a window
-      within the record capacity;
-    - requests: an integer ``read_indices`` vector of ``batch`` pages, one
-      live page and record slot each, integer ``[batch + 1]`` boundaries
-      and at most ``draft_token_num`` tokens per request;
-    - ``output_norm`` (``check_kda_output_norm``);
-    - every tensor operand on ``device``: the producer's, the consumer's,
-      ``history``'s fields and the norm's. The producer's launch does not
-      compare its weights' device with its input's.
-
-    With zero tokens the per-token extents are empty and valid.
+    """Validate split-verify producer and consumer operand shapes, devices, ring aliasing,
+    and optional ``output_norm`` before launching either producer.
     """
     width = num_heads * head_dim
     if g_raw is not None:
@@ -751,14 +658,8 @@ def check_kda_split_verify_extents(
 
 @dataclass(frozen=True)
 class KdaRetainedRecords:
-    """Request-owned records and lengths, pre-convolution ring and query boundaries.
-
-    history owns FP32 U/K/decay and accepted lengths. preconv is the layer's
-    pre-convolution ring a fused verify reads its convolution history from
-    and writes its candidates' raw rows to; None when a split convolution
-    producer (``kda_verify_conv_update``) already did both for this verify.
-    query_start_loc gives packed request boundaries. Tensor contents may be
-    refreshed in place.
+    """Per-layer retained decode operands: optional ``preconv`` ring (``None`` when split
+    conv already ran), ``history``, and packed ``query_start_loc``.
     """
 
     preconv: KdaPreconvRing | None
@@ -966,17 +867,7 @@ _FUSES_PRODUCERS_OP = ("attention", "kda_fused_paged_verify")
 
 
 def _opt_in_validated(impl):
-    """Mark a registered KDA producer or split consumer as taking ``_validated``.
-
-    ``_validated`` is internal to this package's own implementations. The
-    dispatchers (``kda_verify_conv_update``, ``kda_fused_paged_verify``)
-    forward it only to an implementation carrying this mark; any other one
-    (a re-registration or an out-of-tree kernel with the operator's
-    signature) receives the ordinary arguments and runs its own checks.
-
-    The mark names the callable it was set on, so a wrapper that copies it
-    (``functools.wraps``) carries no mark of its own.
-    """
+    """Mark a split-verify kernel as accepting the internal ``_validated`` flag."""
     impl._accepts_validated = impl
     return impl
 
@@ -1011,31 +902,9 @@ def kda_fused_paged_verify(
     conv_qkv: torch.Tensor | None = None,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Append candidates to retained history and return packed attention output.
-
-    mixed_qkv and convolution inputs describe packed pre-convolution rows.
-    retained_records supplies request-owned history, the pre-convolution
-    ring, private live destinations and packed request boundaries.
-    read_indices identifies immutable source pages; pages at or below 0 or
-    past state_pool are padding. The round's history and ring must already
-    be prepared (resolve_kda_batched_retained_prepare): verify reads each
-    row's live page as its dense base, applies its accepted records, and
-    writes candidates after them; it convolves each candidate with the
-    request's three previous inputs from the ring and writes the candidates'
-    raw rows there. Verify itself never writes a page, a length or a ring
-    state; commit subsequently publishes them. f_a_out/f_b_weight project
-    the gate when g_raw is omitted. NVIDIA split producers require both
-    g_raw and conv_qkv, whose producer already used the ring
-    (retained_records.preconv is None then). lower_bound selects bounded
-    sigmoid decay, or None selects softplus decay. Unsupported geometry or
-    kernel selection raises before any state or record is modified.
-
-    ``_validated`` is internal: a split caller (``conv_qkv`` given) that ran
-    ``check_kda_split_verify_extents`` and ``KdaPreconvRing.check_verify_storage``
-    on these same operands before its producers sets it, so the split
-    consumer does not repeat that check. It reaches only a selected
-    implementation marked ``_opt_in_validated``; any other runs its own
-    checks. Other callers leave it False.
+    """Fused KDA speculative verify over paged state (and optional retained history/ring).
+    When ``retained_records`` is given, reads history from ``preconv`` ring and writes
+    candidates without modifying cache pages or replay state.
     """
     if (
         head_dim <= 0
@@ -1235,23 +1104,9 @@ class _HashedKey(tuple):
 
 
 class KdaFusesProducersMemo:
-    """``kda_fused_paged_verify_fuses_producers``, remembered per geometry.
-
-    A selection is reused only while ``select_kernel`` would return that very
-    kernel, and each call reads the producer arrangement from the kernel's
-    registered traits as they are then, so it always equals a fresh call:
-
-    - no override (environment or ``kernel_override``) is active for the
-      operator. The selector resolves an override before its cache and
-      never caches it, so each call under one asks the probe afresh;
-    - the current platform is the one it was selected on;
-    - the registry still holds that kernel in its selection cache under the
-      same key. Registering, re-registering or removing a kernel of the
-      operator, replacing implementations, restoring a registry snapshot,
-      resetting the registry and changing the selection policy all drop
-      that entry, so the next call selects again.
-
-    A geometry with no matching kernel is not remembered.
+    """Per-backend cache for ``kda_fused_paged_verify_fuses_producers``, keyed on the
+    selector's cache epoch and environment overrides so overrides, registry changes,
+    and in-place trait edits stay coherent.
     """
 
     __slots__ = ("_entries",)
@@ -1334,44 +1189,8 @@ def kda_verify_conv_update(
     recurrent_layout: str,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Materialize the convolution producer used by split KDA verification.
-
-    Args:
-        mixed_qkv: Packed raw QKV projection rows.
-        conv_weights: Fused four-tap QKV convolution weights.
-        read_indices: Committed page index for each request.
-        live_indices: Private live page index for each request. A request
-            takes part, as in the retained prepare, when both of its pages
-            lie in (0, page_count) and its record slot is resident; other
-            rows are padding (zero history, no ring write).
-        preconv: The layer's pre-convolution ring and each request's ring
-            head: the convolution reads its history there, and the producer
-            writes each input row there for the accepted-history commit.
-            Its storage must be separate from every operand here, which the
-            producer checks, and from the dense checkpoint, records, gate
-            and norm the split verify after it reads, which a caller running
-            both checks before this producer
-            (``KdaPreconvRing.check_verify_storage`` and
-            ``check_kda_split_verify_extents``).
-        record_slots: Each request's record slot in the ring.
-        page_count: Pages in the State pool read_indices address.
-        bias: Optional ``[3 * num_heads * head_dim]`` per-channel bias
-            before SiLU; None adds zero.
-        num_heads: Per-rank KDA head count.
-        head_dim: KDA head width.
-        draft_token_num: Maximum verify positions per request.
-        query_start_loc: Packed request boundaries.
-        recurrent_layout: Committed recurrent-state layout.
-        _validated: Internal. A split verify that already ran
-            ``check_kda_split_verify_extents`` (with this producer's
-            operands) and ``KdaPreconvRing.check_verify_storage`` on these
-            operands sets it, so the producer skips repeating the device,
-            bias and ring-storage checks those cover. It reaches only a
-            selected implementation marked ``_opt_in_validated``; any other
-            runs its own checks. Other callers leave it False.
-
-    Returns:
-        Convolved and SiLU-activated QKV rows.
+    """Split verify convolution producer: reads 3 taps from ``preconv`` ring, computes
+    causal depthwise conv1d + SiLU, and writes raw candidate rows back to the ring.
     """
     signature = _attention_format_signature(
         q=mixed_qkv,
@@ -1415,21 +1234,9 @@ def kda_materialize_retained_state(
     preconv: torch.Tensor | None = None,
     ring_state: torch.Tensor | None = None,
 ) -> None:
-    """Apply accepted history to gathered dense state and the ring to live pages in place.
-
-    recurrent is the [request, head, V, K] gather output (K,V for k_major).
-    source_indices holds each row's source page, and history.record_slots its
-    records and the count history.length gives. conv_pool is the layer's
-    [pages, channels, 3] convolution state, preconv the layer's
-    [record slots, window + 3, channels] pre-convolution ring and ring_state
-    the INT32 [record slots, 1] ring state every layer of a request shares
-    (0: the ring holds no rows; else the ring row of the next input plus
-    one). A row whose slot's ring is seeded gets the ring's last three
-    inputs, oldest first, written into its live page's
-    (history.live_state_indices) convolution state; the gather that copied
-    the source page's taps there ran before. Rows with nonpositive source
-    pages are skipped. Leaves ``history.length`` and ``ring_state`` unchanged
-    (clear once after the last layer via ``kda_reset_retained_length``).
+    """Apply accepted retained records to gathered ``recurrent`` state in place and,
+    when ``conv_pool``/``preconv``/``ring_state`` are provided, copy seeded ring taps
+    into live ``conv_pool`` pages. Leaves replay state unchanged.
     """
     from tokenspeed_kernel.ops.attention.kda._retained import materialize
 
@@ -1451,16 +1258,8 @@ def kda_reset_retained_length(
     record_slots: torch.Tensor,
     page_count: int,
 ) -> None:
-    """Clear the slot counts and ring states of rows whose page received a dense state.
-
-    replay_state is INT32 [slot, 2]: each slot's accepted count and its
-    pre-convolution ring state, cleared together so the next verify reseeds
-    the ring from the page. write_indices holds each request row's
-    destination page and record_slots its slot; page_count is the State pool's
-    page count. Padding rows -- a page at or below 0, or at or past
-    page_count -- keep their state, as materialization skips them. Every
-    layer shares a request's replay state, so the caller clears it once,
-    after every layer's fold, in a launch ordered behind their dense writes.
+    """Clear INT32 ``[record_slots, 2]`` ``replay_state`` to ``(0, 0)`` for rows with
+    valid ``write_indices`` in ``(0, page_count)``.
     """
     from tokenspeed_kernel.ops.attention.kda._retained import reset_length
 
@@ -1475,24 +1274,9 @@ def kda_reset_retained_length(
 def resolve_kda_batched_retained_commit(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
-    """Resolve the retained cross-layer commit: one launch per verify round.
-
-    Returns a callable or ``None`` if unsupported. Its uint64 ``[layers, 13]``
-    descriptors hold the pre-convolution ring and conv pointers, the page
-    count, ring row, conv page, conv channel and conv tap strides, the
-    recurrent state pointer and its page, head, value and key strides, then
-    the ring's record-slot stride, in elements. ``record_slots`` selects each
-    request's slot in ``replay_state``, the count and ring state every layer
-    shares; ``request_slots`` indexes ``request_stopped``. The launch writes
-    each carried request's count once (the prepare's ``replay_snapshot`` count
-    plus its acceptance) and its ring state past the accepted candidates;
-    between materializations the ring, not the page, holds a request's
-    convolution inputs, so no layer's convolution state is written for a
-    request that keeps decoding. A request whose ``request_slots`` entry is
-    set in ``request_stopped`` ended in this forward: in each layer its
-    accepted records are folded into its live page, the ring's last three
-    accepted inputs become that page's convolution state, and its count and
-    ring state are cleared.
+    """Resolve the single-launch cross-layer retained commit kernel: publishes
+    ``replay_state`` from ``replay_snapshot`` and materializes records + ring taps
+    into live pages for ended requests.
     """
     return _resolve_batched_retained(
         "kda_retained_commit",
@@ -1506,13 +1290,8 @@ def resolve_kda_batched_retained_commit(
 def resolve_kda_batched_retained_prepare(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
-    """Resolve the cross-layer launch that readies retained history and ring for verify.
-
-    Returns a callable or ``None`` if unsupported. Run once per verify round
-    before forward (read-only on ``replay_state``): folds overflowing counts
-    into the live page, copies the dense base when ``live != source``, seeds
-    an unseeded slot's ring rows 0..2 from its source page's convolution taps,
-    and writes each row's applied count and ring head to ``replay_snapshot``.
+    """Resolve the cross-layer retained prepare kernel: folds overflowing counts, copies
+    moved dense bases, seeds unseeded rings from source pages, and writes ``replay_snapshot``.
     """
     return _resolve_batched_retained(
         "kda_retained_prepare",
@@ -1526,13 +1305,8 @@ def resolve_kda_batched_retained_prepare(
 def resolve_kda_batched_retained_materialize(
     dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
 ):
-    """Resolve the cross-layer in-place fold for retracted victim pages.
-
-    Returns a callable or ``None`` if unsupported. For CSR-grouped victim
-    rows, writes a seeded slot's last three ring inputs into the listed
-    page's convolution state and folds in-range retained records into the
-    page's recurrent state, leaving ``replay_state`` unchanged (clear once
-    after via ``kda_reset_retained_length``).
+    """Resolve the cross-layer retraction fold kernel: folds accepted records and copies
+    seeded ring taps into listed live pages over CSR group slices.
     """
     return _resolve_batched_retained(
         "kda_retained_materialize",

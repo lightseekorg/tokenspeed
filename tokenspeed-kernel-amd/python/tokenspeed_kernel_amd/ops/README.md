@@ -2620,24 +2620,13 @@ Reconstruction accumulates in FP32 and rounds when writing the dense base.
 Shared source pages are immutable dense checkpoints. Each active request has a
 private live page.
 
-Each slot also keeps, per layer, a ring of the request's raw pre-convolution
-QKV rows: R = T + 3 rows for the verify window T, in the convolution state's
-dtype. Positions count from the slot's last seed, not from the request's
-sequence position: seeding fills rows 0..2, so a reseeded slot's first
-candidate goes to row 3 whatever the request's length. Beside H, the slot's
-INT32 ring state is 0 while the ring holds no rows, else the ring head plus
-one; the replay state `[slots, 2]` holds both, and every reset clears both.
-Between materializations a seeded ring, not the page, holds the request's
-convolution window: decode commits write no page's convolution state. The
-ring's last three inputs reach the page only at a request's end (the commit),
-a retraction (the fold) and a prefill continuation (the gather), each before
-another reader sees the page. Records overflow and page moves write the
-recurrent state only and leave the ring alone. A slot's new owner (its
-reset) and a restore start unseeded, so the next prepare reseeds the ring
-from the page. At T = 4 on a Kimi-K3 TP8 rank (69 layers, 4608 channels) the
-ring is 7 rows, 4,451,328 bytes (4.245 MiB) a slot.
-The launchers reject a ring whose rows or slots share memory (expanded or
-overlapping strides) or whose storage overlaps the projection inputs.
+Each slot also keeps a per-layer pre-convolution ring of `R = T + 3` raw QKV
+rows in `conv_state.dtype`, paired with INT32 `[slots, 2]` replay state
+`(count, ring_state)` (`0` when unseeded, else `head + 1`). Seeding fills rows
+`0..2` (`head = 3`); ongoing decode commits never write page `conv_state`. The
+last 3 ring rows materialize into the live page only on request end, retraction
+fold, or prefill continuation (overflow folds and page moves keep the ring).
+Launchers reject overlapping ring strides or rings aliasing verify operands.
 
 Standard target decode is a one-token verify window. Verify retains the Gluon
 fused convolution and LDS vectors. On gfx950, windows of four to eight tokens
@@ -2689,26 +2678,14 @@ activation-dtype rounding, gate projection and state-panel scheduling are
 shared by one-token and speculative windows. The registered activation dtype
 is BF16.
 
-Retained commit (`retained_batched_commit_kernel`) is one launch per verify
-round, mirroring the NVIDIA Triton kernel line for line. It clamps the
-accepted count to `[1, min(interval, draft_token_num)]`. For a request that
-keeps decoding it writes no page: the ring keeps the window. For a request that
-ended in this forward, each layer folds its records into its live page and
-writes the ring's last three accepted inputs, rows `(head + take - 3 + i) mod R`
-from the prepare's snapshot head, as the page's convolution taps.
-
-The AMD package receives tensors explicitly without depending on
-`tokenspeed-kernel`. Batched commit uses a 13-column descriptor (ring and
-convolution pointers, page count, per-layer element strides, v-major recurrent
-pointer/strides, and the ring's record-slot stride), per-layer group indices
-into the `[groups, requests]` page bank, `record_slots` for records, rings and
-the shared INT32 `[slots, 2]` replay state, and `request_slots` for
-`request_stopped` (out-of-range reads as not ended). The launch's first
-`cdiv(batch, 256)` programs publish each carried record slot's count (`eff +
-acceptance`) and next ring state from the prepare's snapshot (or clear both if
-stopped); the remaining `layers x min(heads, 16)` end programs visit only
-ended rows to fold records and write the ring's last three accepted inputs.
-Uncarried rows (padding, masked overlap, invalid pages) keep their replay state.
+Retained commit (`retained_batched_commit_kernel`) mirrors the NVIDIA Triton
+single-launch kernel over 13-column descriptors (ring/conv pointers, page
+count, strides, v-major recurrent pointer/strides, ring slot stride). The first
+`cdiv(batch, 256)` programs publish `(eff + take, next_head + 1)` from the
+prepare snapshot (or `(0, 0)` when `request_stopped[request_slot]` is set); the
+remaining `layers x min(heads, 16)` programs fold records and write the last 3
+accepted ring rows into live pages only for ended requests. Uncarried rows stay
+untouched.
 
 Prefill materializes gathered dense inputs and any seeded ring's last three
 inputs via `retained_materialize_kernel` and clears counts and ring states once

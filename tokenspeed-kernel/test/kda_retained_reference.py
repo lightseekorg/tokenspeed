@@ -29,16 +29,12 @@ from tokenspeed_kernel.platform import current_platform
 
 
 def replay_length(slots, *, pad=0, device="cuda"):
-    """A zeroed slot count: column 0 of a fresh INT32 [slots, 2 + pad] replay state.
-
-    The kernels keep each slot's count and its pre-convolution ring state in
-    adjacent columns (``replay_state``).
-    """
+    """Allocate zeroed INT32 [slots, 1] count column inside a padded [slots, 2 + pad] replay state."""
     return torch.zeros(slots, 2 + pad, device=device, dtype=torch.int32)[:, :1]
 
 
 def replay_state(history):
-    """The INT32 [slots, 2] (count, ring state) replay state history.length heads."""
+    """Return the INT32 [slots, 2] (count, ring_state) buffer backing history.length."""
     length = history.length
     slots = length.shape[0]
     end = length.storage_offset() + (slots - 1) * length.stride(0) + 2
@@ -56,7 +52,7 @@ _SNAPSHOTS: dict[tuple, torch.Tensor] = {}
 
 
 def snapshot(history, batch):
-    """The INT32 [batch, 2] snapshot the prepare of ``history`` writes."""
+    """Return an INT32 [batch, 2] prepare snapshot buffer for history."""
     key = (history.length.data_ptr(), batch, str(history.length.device))
     if key not in _SNAPSHOTS:
         _SNAPSHOTS[key] = torch.zeros(
@@ -66,7 +62,7 @@ def snapshot(history, batch):
 
 
 def preconv_ring(history, rows, channels, *, width, dtype=torch.bfloat16):
-    """A zeroed ``width + 3`` row pre-convolution ring per slot, headed by the snapshot."""
+    """Allocate a zeroed [slots, width + 3, channels] ring and initial heads tensor."""
     ring = torch.zeros(
         history.length.shape[0],
         width + 3,
@@ -78,10 +74,7 @@ def preconv_ring(history, rows, channels, *, width, dtype=torch.bfloat16):
 
 
 def ring_taps(history, preconv, slot):
-    """The slot's three ring rows before its published head, as [channels, 3] taps.
-
-    None while the ring holds no rows (ring state 0).
-    """
+    """Return a slot's 3 ring rows before its published head as [channels, 3]."""
     state = int(replay_state(history)[slot, 1])
     if state == 0:
         return None
@@ -193,20 +186,7 @@ def prepare_history(
     conv=None,
     preconv=None,
 ):
-    """Ready one layer's retained history and ring for its verify, as serving does.
-
-    Serving prepares every layer in one launch before the forward; this runs
-    the same batched prepare over a single layer. Rows whose count in
-    history.length exceeds the history capacity minus the verify's window
-    (draft_token_num) get their source state with accepted records applied
-    in their live page, and the verify then applies none; other rows that
-    move to a private live page get their source state copied there. A slot
-    whose ring state is 0 gets ring rows 0..2 seeded from its source page's
-    convolution taps (``conv``). The counts and ring states stay as they are;
-    the snapshot (``snapshot``) receives each row's applied count and ring
-    head. A verify without convolution passes no ``conv`` or ``preconv``, and
-    zero-filled scratch ones stand in.
-    """
+    """Run retained prepare for one layer (fold overflows, copy moved bases, seed rings, snapshot)."""
     _, heads, dim, _ = state_pool.shape
     channels = 3 * heads * dim
     if conv is None:
@@ -291,11 +271,7 @@ def endpoint(base, history, row):
 def check_fused_retained_append(
     x, records, expected, run_verify, *, width, raw_gate_only
 ):
-    """Compare native producers and raw-gate input against the real split path.
-
-    ``run_verify(x, records, output_norm, *, prepare, **producers)`` runs the
-    public verify, after the round's prepare unless ``prepare`` is False.
-    """
+    """Compare fused verify (projected and raw gate) against split producers and reference."""
     heads, dim = x["state_pool"].shape[1:3]
     history, reference_history = records.history, expected.history
     pages = x["state_indices"].long()
@@ -563,11 +539,7 @@ def _run_commit(
     request_stopped,
     conv_state_dtype,
 ):
-    """Run the production batched retained commit over a single layer.
-
-    It reads the snapshot the round's prepare (``prepare_history``) wrote.
-    The history's record slots stand in for the rows' request slots too.
-    """
+    """Run one batched retained commit call and return the resulting state."""
     heads, dim = state.shape[1], state.shape[-1]
     kernel = kda.resolve_kda_batched_retained_commit(
         torch.bfloat16, num_heads=heads, head_dim=dim, recurrent_layout="v_major"
@@ -640,15 +612,7 @@ def publish(
     preconv=None,
     conv=None,
 ):
-    """Publish one layer's accepted counts through the production batched commit.
-
-    No request ends here, so the commit writes no dense state. It follows the
-    round's ``prepare_history``, whose snapshot it reads. A verify run on
-    already-convolved q/k/v leaves no ring or convolution pool; the commit
-    then advances the prepare's zero-filled scratch ones over the state
-    pool's pages. Uploads and scratch tensors are made on the first, eager
-    call; a CUDA-graph capture of a later call reuses them.
-    """
+    """Publish one layer's accepted counts and ring heads through the batched commit kernel."""
     device = state.device
     heads, dim = state.shape[1], state.shape[-1]
     channels = 3 * heads * dim
@@ -705,11 +669,7 @@ def publish(
 
 
 def materialize(case):
-    """Fold each live row's records and ring window into its live page, as a retraction does.
-
-    Then clear the rows' counts and ring states, as the backend does once
-    every layer has folded.
-    """
+    """Fold each live row's records and seeded ring taps into its live page."""
     records = case["records"]
     history = records.history
     pages = torch.where(case["reads"] > 0, history.live_state_indices, 0).to(
@@ -772,14 +732,7 @@ def materialize(case):
 
 
 def check_prefix(case, accepted, expected, *, ended_slots=()):
-    """Check each live row's state and convolution window after its accepted prefix.
-
-    A request that keeps decoding holds the window after its accepted prefix
-    in the three ring rows before its published head, and the commit leaves
-    its live page's convolution state as it was. A request in
-    ``ended_slots`` ended: the commit wrote that window as its live page's
-    convolution state and cleared its ring state. Both bit for bit.
-    """
+    """Verify each live row's recurrent state and logical conv window after commit."""
     output, states, windows = expected
     records = case["records"]
     history = records.history

@@ -4,12 +4,7 @@
 # of https://github.com/fla-org/flash-linear-attention (v0.5.1); vendored here
 # with dual-index in-place state-pool addressing added for the flat KV cache.
 
-"""Packed convolution producer for retained KDA verification.
-
-Read each request's convolution history from its pre-convolution ring and
-retain its candidate QKV rows there without publishing state. Packed query
-boundaries cover live rows and graph padding.
-"""
+"""Triton KDA recurrent decode, verify, and split pre-convolution ring update kernels."""
 
 from __future__ import annotations
 
@@ -179,42 +174,8 @@ def fused_kda_verify_conv_update(
     num_warps: int = 4,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Compute verify conv1d(+silu) rows from the pre-convolution ring.
-
-    Args:
-        qkv_raw: ``[N*T, 3*P]`` FP16/BF16 pre-conv packed q|k|v, request-major.
-        conv_w: ``[3*P, 4]`` contiguous convolution taps in the input dtype.
-        read_indices: ``[N]`` committed page per request.
-        live_indices: ``[N]`` private live page per request. A request takes
-            part when its committed and live pages lie in ``(0,
-            page_count)`` and its record slot in ``[0, slots)``, as in the
-            retained prepare; other rows are padding.
-        preconv: The layer's ``[slots, T + 3, 3*P]`` ring, in the input dtype
-            or BF16 for FP16 inputs, and each request's ring head. A request
-            reads its 3 previous inputs from rows ``(head - 3 + i) mod
-            (T + 3)`` and writes input row t to row ``(head + t) mod
-            (T + 3)``. History and current inputs are converted
-            independently to FP32 for convolution. Padding rows read a zero
-            history and write no ring row; their output rows still hold the
-            convolution of their own inputs.
-        record_slots: ``[N]`` record slot of each request in the ring.
-        page_count: Pages in the State pool ``read_indices`` address.
-        num_heads/head_dim: Per-rank head geometry (P = num_heads*head_dim).
-        draft_token_num: Maximum draft positions per request (T).
-        query_start_loc: Packed request boundaries, with one boundary per request.
-        bias: Optional ``[3*P]`` convolution bias added before SiLU.
-        out: Optional ``[N*T, 3*P]`` output tensor in the input dtype.
-        block_c: Number of feature channels handled by each program.
-        num_warps: Number of warps used by each program.
-        _validated: Internal. Set by a split verify that already ran
-            ``check_kda_split_verify_extents`` with this producer's operands
-            and ``KdaPreconvRing.check_verify_storage`` on them (whose
-            device, bias and storage checks cover the ones below); a
-            supplied ``out`` is still checked here. Other callers leave it
-            False.
-
-    Returns:
-        out: ``[N*T, 3*P]`` convolved and SiLU-activated q|k|v rows.
+    """Compute verify conv1d + SiLU reading 3 taps from ``preconv`` ring and storing
+    raw candidate rows back into the ring for active requests.
     """
     T = draft_token_num
     P = num_heads * head_dim

@@ -109,13 +109,7 @@ def kda_retained_panel(
 
 
 def _elements_are_disjoint(tensor) -> bool:
-    """Whether distinct indices of ``tensor`` address distinct elements.
-
-    Dimensions of extent above one, taken by increasing stride, must each
-    step past every element the smaller ones reach: dense tensors and views
-    selecting from a larger one (one layer of a ring) pass, expanded and
-    overlapping views fail.
-    """
+    """Return whether every index tuple in ``tensor`` maps to a distinct storage offset."""
     reach = 0
     for size, stride in sorted(
         (
@@ -155,23 +149,7 @@ def validate_kda_retained_verify(
     dim,
     window,
 ):
-    """Validate producer/request correspondence for pointer-only AMD launchers.
-
-    The launchers pass pointers and strides, so every extent the kernels
-    address is checked here: the per-token projection, gate and beta rows,
-    the gate parameters, the checkpoint heads, the request vectors and
-    boundaries, the ring, and FP32 correction, key and decay records of one
-    ``[record slots, heads, capacity, dim]`` geometry (the launchers take
-    the capacity and slot count from ``correction`` and the strides from
-    each).
-
-    Also rejects a ring whose storage overlaps any other operand: the
-    projection rows, convolution weights, gate inputs and parameters, the
-    checkpoint, indices and boundaries, ring heads, records and counts, each
-    compared by argument position, so an operand bound to the ring object
-    itself is rejected too. The counts must be INT32 [record slots, 1]. The
-    launchers allocate the output themselves.
-    """
+    """Validate AMD retained verify ring, records, strides, devices, and non-aliasing before launch."""
     import torch
 
     batch, tokens = reads.numel(), mixed.shape[0]
@@ -305,11 +283,7 @@ def validate_kda_retained_verify(
 
 @gluon.jit
 def retained_ring_row(row, WINDOW: gl.constexpr):
-    """Wrap a ring row in [-RING, 2 * RING) into [0, RING), RING = WINDOW + 3.
-
-    Rows stay below 2 * RING, so the INT32 math cannot wrap; callers widen
-    the result before a stride multiplies it.
-    """
+    """Wrap a ring row index into ``[0, WINDOW + 3)``."""
     row = gl.where(row >= WINDOW + _RING_HISTORY, row - (WINDOW + _RING_HISTORY), row)
     return gl.where(row < 0, row + (WINDOW + _RING_HISTORY), row)
 
@@ -329,13 +303,7 @@ def retained_materialize_conv(
     BLOCK: gl.constexpr,
     WAVE: gl.constexpr,
 ):
-    """Write a slot's last three ring inputs, oldest first, as a page's taps.
-
-    ``ring_rows`` points at the slot's ring row 0 of the layer and ``last``
-    is the ring row of the slot's next input, so rows ``last - 3 .. last - 1``
-    (mod RING) hold the convolution's window. The program copies channels
-    ``first_channel + i * channel_step`` blocks of BLOCK.
-    """
+    """Copy the 3 ring rows before ``last`` (oldest first) into the live page's ``conv_state``."""
     lanes = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0]))
     row0 = retained_ring_row(last - 3, WINDOW).to(gl.int64) * ring_row_stride
     row1 = retained_ring_row(last - 2, WINDOW).to(gl.int64) * ring_row_stride
@@ -1090,12 +1058,7 @@ def retained_batched_materialize_kernel(
     BLOCK: gl.constexpr,
     WAVE: gl.constexpr,
 ):
-    """Fold CSR-grouped retracted victim records and seeded ring taps into page state.
-
-    A seeded ring writes its last three accepted inputs into ``conv[page]``
-    even when the record count is 0. Counts outside ``(0, CAPACITY]`` leave
-    recurrent state untouched.
-    """
+    """Fold accepted records and seeded ring taps into CSR-grouped live pages."""
     layer, local_row = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
     pages_cap = gl.load(base + _PAGES).to(gl.int64)

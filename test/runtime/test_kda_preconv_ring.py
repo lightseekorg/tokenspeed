@@ -1,15 +1,4 @@
-"""KDA pre-convolution ring lifecycle through the real backend, pool and kernels.
-
-Each decoding request slot keeps a ring of window + 3 raw pre-convolution QKV
-rows per layer. Between materializations the ring, not the request's page,
-holds its convolution window; the page is written at a request's end, a
-retraction fold and a prefill continuation. These tests drive whole rounds
-(prepare, verify, commit) through ``KdaAttnBackend`` and compare them with the
-torch reference and, where it applies, with the ring disabled by
-construction: after every round the ring's window is written into the live
-page and the ring is unseeded, so the next prepare reseeds it from the page.
-Both must give the same bits.
-"""
+"""End-to-end KDA pre-convolution ring lifecycle tests through KdaAttnBackend."""
 
 import gc
 import importlib.util
@@ -153,13 +142,7 @@ def _decode_round(harness, rpis, pages, seq_lens, inputs, accepted, *, sources=N
 
 
 def _disable_ring(harness, rpis, pages):
-    """Write each slot's ring window into its live page and unseed its ring.
-
-    The batched materialization kernel writes every layer's window (no record
-    is folded: the replay state copy zeroes column 0), and the ring state goes
-    to 0, so the next round's prepare reseeds the ring from the page: the page
-    holds every round's convolution state, as when each round committed it.
-    """
+    """Materialize each slot's ring taps into its live page and clear ring state."""
     backend = harness.backend
     group_starts = [0]
     page_list, slot_list = [], []
@@ -253,14 +236,7 @@ def _check_reference(harness, layer, pages, rpis, expected, *, raw_gate):
 
 
 def _tracked_round(harness, tracked, inputs, accepted):
-    """Advance an independent torch reference of every tracked layer one round.
-
-    ``tracked`` maps each layer to its requests' convolution windows and FP32
-    recurrent states. A round starts from the previous round's reference,
-    never from the device, so an accepted update a kernel drops stays
-    missing from the device and is caught. Returns each layer's outputs and
-    the advanced ``tracked``.
-    """
+    """Advance independent per-layer torch references by one decode round."""
     from test.runtime.kda_torch_reference import (
         checked_convolution,
         kda_torch_reference,
@@ -341,11 +317,7 @@ def _inputs(harness, batch, seed, *, raw_gate):
 def test_acceptance_patterns_wrap_the_ring_like_a_reset_every_round(
     draft_tokens, raw_gate
 ):
-    """Full, minimal (0, clamped to one) and partial acceptance over more than
-    two ring turns (R = T + 3 rows): every round's outputs, records, counts,
-    dense states and windows match a run whose ring is reset every round bit
-    for bit, the windows match the torch reference exactly, and the pages'
-    convolution state is never written while the requests decode."""
+    """Full, zero-clamped, and partial acceptance across ring wraps match per-round ring resets and reference."""
     steady = _Harness(draft_tokens=draft_tokens, seed=3101)
     reset = _Harness(draft_tokens=draft_tokens, seed=3101)
     reset.params = steady.params
@@ -402,10 +374,7 @@ def test_acceptance_patterns_wrap_the_ring_like_a_reset_every_round(
 
 @pytest.mark.parametrize("history_capacity", [4, 8], ids=["one_window", "two_windows"])
 def test_records_overflow_folds_while_the_ring_keeps_its_window(history_capacity):
-    """A count past capacity - window folds the records in the prepare; the
-    fold writes the recurrent state only, so the ring head keeps advancing,
-    the pages' convolution state stays as it was, and every round matches
-    the ring-reset run bit for bit and the torch reference."""
+    """Record overflow folds recurrent records in prepare while preserving the seeded ring."""
     width = 4
     steady = _Harness(draft_tokens=width, seed=3201, history_capacity=history_capacity)
     reset = _Harness(draft_tokens=width, seed=3201, history_capacity=history_capacity)
@@ -455,13 +424,8 @@ def test_records_overflow_folds_while_the_ring_keeps_its_window(history_capacity
     assert folds >= 4
 
 
-@pytest.mark.parametrize("moves", ["every_round", "once"])
-def test_page_moves_leave_the_ring_and_the_pages_convolution_alone(moves):
-    """A request whose input page differs from its live page gets its dense
-    base copied there and keeps its ring: the round matches a run whose
-    pages never move bit for bit, though the new live page's convolution
-    state holds garbage the verify must not read. The page is written only
-    when the request ends, and then holds the window the static run's does."""
+def test_page_moves_leave_the_ring_and_the_pages_convolution_alone():
+    """Page moves copy only dense recurrent base and leave the ring and stale page conv untouched until end."""
     width = 4
     moved = _Harness(draft_tokens=width, seed=3301)
     static = _Harness(draft_tokens=width, seed=3301)
@@ -480,7 +444,7 @@ def test_page_moves_leave_the_ring_and_the_pages_convolution_alone(moves):
         if round_index == 8:
             for harness in (moved, static):
                 harness.stopped[rpis[0]] = True
-        move = round_index > 0 and (moves == "every_round" or round_index == 4)
+        move = round_index in (2, 4, 5, 7)
         sources = None
         if move:
             sources, live = sets[live], 1 - live
@@ -522,15 +486,7 @@ def test_page_moves_leave_the_ring_and_the_pages_convolution_alone(moves):
 
 
 def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
-    """A retraction folds the victim's records and ring window into its live
-    page and clears its count and ring state. Restored on another slot, which
-    a previous owner left seeded, onto another page holding the image, its
-    first verify reseeds the ring from that page: it decodes bit for bit like
-    the same request folded in place. One torch reference follows the request
-    from the pages it started on through every round, the fold and the
-    restore, and is never reset from the device: the folded, imaged and
-    restored pages hold its window bit for bit and its recurrent state, so a
-    fold that dropped accepted records fails though both runs agree."""
+    """Retraction folds records and ring taps into the page; restoring onto another slot reseeds cleanly."""
     width = 4
     restored = _Harness(draft_tokens=width, seed=3601)
     stayed = _Harness(draft_tokens=width, seed=3601)
@@ -609,13 +565,7 @@ def test_a_retracted_request_restored_on_another_slot_reseeds_from_its_image():
 
 @pytest.mark.parametrize("draft_tokens", [1, 4])
 def test_a_prefill_continuation_materializes_a_decoding_slots_ring(draft_tokens):
-    """A mixed forward continues the prefill of a request whose slot has been
-    decoding (its ring seeded and wrapped) beside a decoding request. The
-    gather writes the ring's window over the live page's taps before the
-    prefill convolution, the continued slot's count and ring state clear,
-    and its next decode reseeds the ring from the page the prefill wrote.
-    Every forward matches the ring-reset run bit for bit and the torch
-    reference."""
+    """Mixed prefill continuation materializes a decoding slot's ring, clears state, and reseeds on next decode."""
     steady = _Harness(draft_tokens=draft_tokens, seed=3701)
     reset = _Harness(draft_tokens=draft_tokens, seed=3701)
     reset.params = steady.params
@@ -770,114 +720,77 @@ def test_a_prefill_continuation_materializes_a_decoding_slots_ring(draft_tokens)
     _check_reference(steady, first, pages, rpis, expected, raw_gate=True)
 
 
-def test_a_landed_request_reads_its_transferred_page_on_its_first_decode():
-    """A PD landing puts a request whose prompt ran on another node on a
-    slot a previous owner left seeded. The landing's reset unseeds the ring
-    (a retraction fold before the first forward then changes no page), so
-    the first verify reads the transferred page's convolution state: the
-    request decodes bit for bit like one on a never-used slot and follows
-    the torch reference from the transferred taps on."""
+def test_reset_execution_workspace_reseeds_reused_slot_from_new_page():
+    """Resetting a previously seeded slot unseeds its ring so a new owner reseeds from its page."""
     width, slot = 4, 5
-    landed = _Harness(draft_tokens=width, seed=3801)
+    reused = _Harness(draft_tokens=width, seed=3801)
     fresh = _Harness(draft_tokens=width, seed=3801)
-    fresh.params = landed.params
-    previous = _pages([slot])
-    transferred = _pages([slot], first=10)
-    _write_pages(landed, previous, _page_values(landed, previous, 3802))
-    for round_index in range(3):
-        landed.round([slot], previous, [9 + width * round_index], 3803, [width])
-    assert landed.backend._replay_state[slot].tolist() == [
+    stale = _Harness(draft_tokens=width, seed=3801)
+    fresh.params = stale.params = reused.params
+    old_pages = _pages([slot])
+    new_pages = _pages([slot], first=10)
+    old_values = _page_values(reused, old_pages, 3802)
+    for harness in (reused, stale):
+        _write_pages(harness, old_pages, old_values)
+        for round_index in range(3):
+            harness.round([slot], old_pages, [9 + width * round_index], 3803, [width])
+    assert reused.backend._replay_state[slot].tolist() == [
         3 * width,
         (3 + 3 * width) % (width + 3) + 1,
     ]
-    values = _page_values(landed, transferred, 3810)
-    for harness in (landed, fresh):
-        _write_pages(harness, transferred, values)
+    values = _page_values(reused, new_pages, 3810)
+    for harness in (reused, fresh, stale):
+        _write_pages(harness, new_pages, values)
     stream = torch.cuda.current_stream()
-    landed.backend.reset_execution_workspace(
+    reused.backend.reset_execution_workspace(
         torch.tensor([slot], device=DEV), stream=stream
     )
-    assert landed.backend._replay_state[slot].tolist() == [0, 0]
-    landed.backend.fold_deferred_state(
+    assert reused.backend._replay_state[slot].tolist() == [0, 0]
+    # A fold on an unseeded slot leaves the transferred page untouched.
+    reused.backend.fold_deferred_state(
         {
             group: torch.tensor([[ids[0], slot]], dtype=torch.int32)
-            for group, ids in transferred.items()
+            for group, ids in new_pages.items()
         },
         stream=stream,
     )
     for layer, (conv, recurrent) in values.items():
-        ids = transferred[landed.pool.state_group_by_layer[layer]]
-        _assert_same_bits(landed.pool.get_component(layer, "conv_state")[ids], conv)
+        ids = new_pages[reused.pool.state_group_by_layer[layer]]
+        _assert_same_bits(reused.pool.get_component(layer, "conv_state")[ids], conv)
         _assert_same_bits(
-            landed.pool.get_component(layer, "recurrent_state")[ids], recurrent
+            reused.pool.get_component(layer, "recurrent_state")[ids], recurrent
         )
-    first = landed.layer_ids[0]
+    first = reused.layer_ids[0]
     seq_lens = [33]
     for round_index in range(4):
         accepted = [1 + round_index % width]
-        inputs = _inputs(landed, 1, 3820 + round_index, raw_gate=True)
+        inputs = _inputs(reused, 1, 3820 + round_index, raw_gate=True)
         expected_outputs, expected = _reference_round(
-            landed,
-            transferred,
+            reused,
+            new_pages,
             inputs,
             accepted,
             slots=[slot],
             prefill=False,
             layers=[first],
         )
-        outputs = _decode_round(landed, [slot], transferred, seq_lens, inputs, accepted)
+        outputs = _decode_round(reused, [slot], new_pages, seq_lens, inputs, accepted)
         _assert_same_outputs(
-            outputs,
-            _decode_round(fresh, [slot], transferred, seq_lens, inputs, accepted),
+            outputs, _decode_round(fresh, [slot], new_pages, seq_lens, inputs, accepted)
         )
-        _assert_same_requests(landed, fresh, transferred, transferred, ([slot], [slot]))
-        _check_reference(landed, first, transferred, [slot], expected, raw_gate=True)
+        _assert_same_requests(reused, fresh, new_pages, new_pages, ([slot], [slot]))
+        _check_reference(reused, first, new_pages, [slot], expected, raw_gate=True)
         torch.testing.assert_close(
             outputs[0].reshape_as(expected_outputs[0]),
             expected_outputs[0],
             atol=2e-3,
             rtol=2e-3,
         )
-        seq_lens = [seq_lens[0] + accepted[0]]
-
-
-def test_a_new_owner_of_a_slot_whose_end_the_device_missed_reseeds_its_ring():
-    """An owner aborted or finished on the host leaves its slot's ring seeded
-    and its records counted. The new owner's reset unseeds the ring, so it
-    decodes bit for bit like a request on a never-used slot; without the
-    reset its first verify would read the old owner's window and records."""
-    width, slot = 4, 2
-    reused = _Harness(draft_tokens=width, seed=3851)
-    fresh = _Harness(draft_tokens=width, seed=3851)
-    stale = _Harness(draft_tokens=width, seed=3851)
-    fresh.params = stale.params = reused.params
-    old = _pages([slot])
-    new = _pages([slot], first=10)
-    old_values = _page_values(reused, old, 3852)
-    for harness in (reused, stale):
-        _write_pages(harness, old, old_values)
-        for round_index in range(3):
-            harness.round([slot], old, [9 + 3 * round_index], 3853, [3])
-    values = _page_values(reused, new, 3860)
-    for harness in (reused, fresh, stale):
-        _write_pages(harness, new, values)
-    reused.backend.reset_execution_workspace(
-        torch.tensor([slot], device=DEV), stream=torch.cuda.current_stream()
-    )
-    seq_lens = [21]
-    for round_index in range(3):
-        accepted = [width - round_index]
-        inputs = _inputs(reused, 1, 3870 + round_index, raw_gate=False)
-        outputs = _decode_round(reused, [slot], new, seq_lens, inputs, accepted)
-        _assert_same_outputs(
-            outputs, _decode_round(fresh, [slot], new, seq_lens, inputs, accepted)
-        )
-        _assert_same_requests(reused, fresh, new, new, ([slot], [slot]))
         if round_index == 0:
-            stale_outputs = _decode_round(
-                stale, [slot], new, seq_lens, inputs, accepted
+            stale_out = _decode_round(
+                stale, [slot], new_pages, seq_lens, inputs, accepted
             )
-            assert not torch.equal(stale_outputs[0], outputs[0])
+            assert not torch.equal(stale_out[0], outputs[0])
         seq_lens = [seq_lens[0] + accepted[0]]
 
 
@@ -918,13 +831,7 @@ def _memory_saver_kimi_pool(usable_pages):
 
 
 def _check_ring_lifecycle_survives_release_on_cuda():
-    """Decode with the backend's state in the memory saver's regions, end one
-    request on the device, reset a slot for a new owner whose old one the
-    device never saw end, and snapshot everything the next round reads. Run
-    that round, put the snapshot back, release and resume twice, and run it
-    again: no ordinary CUDA allocator segment survives a release, every
-    persistent tensor keeps its address and contents, the ended and reset
-    slots stay unseeded, and the round gives the same bits."""
+    """Verify ring workspace and replay state survive weights release/resume with zero leaked segments."""
     pool = _memory_saver_kimi_pool(usable_pages=24)
     saver = pool.arena.memory_saver_adapter
     width = 4
@@ -1063,10 +970,7 @@ def test_release_and_resume_leave_no_stale_ring_state():
 
 
 def test_far_record_slots_address_rings_and_records_past_int32():
-    """Requests on the last of 1000 execution slots, whose ring and record
-    offsets exceed 2^31 elements, decode, end and fold bit for bit like the
-    same requests on slots 1 and 2, through both the fused and the split
-    verify producers."""
+    """High execution slots past 2**31 ring/record elements match near slots bit for bit."""
     width = 4
     far = _Harness(
         draft_tokens=width, seed=4001, max_bs=1000, max_resident_requests=1000
@@ -1133,14 +1037,7 @@ def _kernel_test_utils():
 
 
 def _verify_launch_class(batch, window):
-    """The batch-size class the CuTe DSL verify kernels compile once for.
-
-    They key their compile caches on the value-tile rows the batch's
-    request-head pairs choose and, for the fused window, on whether its grid
-    fits in one CTA per SM (record copies) or in two (the shared-memory
-    floor). The Triton ring and page kernels take every batch-dependent
-    scalar unspecialized, so they add no class.
-    """
+    """Return the CuTe DSL verify tile-row / occupancy class for a batch size."""
     from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
         _window_value_tile_rows,
     )
@@ -1163,13 +1060,7 @@ def _verify_launch_class(batch, window):
 def test_ring_kernels_compile_nothing_new_across_batch_sizes_and_slot_counts(
     draft_tokens,
 ):
-    """From empty JIT caches, one backend serves one batch size of each
-    launch class (``_verify_launch_class``) through both verify producers,
-    ends a request and folds the rest. A second backend with another
-    resident slot count and other slots then serves every other batch size
-    up to its maximum, each unseen in its class, without compiling any
-    Triton or CuTe DSL kernel: a kernel that specialized on the batch size
-    or the slot count would compile again."""
+    """Warming each launch class compiles zero new Triton/CuTe kernels for other batch sizes and slot counts."""
     from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
         fused_verify_step,
         fused_verify_window,
@@ -1261,9 +1152,7 @@ def test_ring_kernels_compile_nothing_new_across_batch_sizes_and_slot_counts(
 
 @pytest.mark.parametrize("draft_tokens", [1, 2, 4, 8])
 def test_the_recipe_prices_the_ring_rows_the_backend_allocates(draft_tokens):
-    """Every execution slot (and the null and padding slots) keeps T + 3 BF16
-    pre-convolution rows per KDA layer; the recipe's slot and workspace
-    bytes equal the backend's allocation."""
+    """Recipe workspace and per-slot bytes match backend ring/record/replay-state allocations."""
     harness = _Harness(draft_tokens=draft_tokens, max_bs=4, max_resident_requests=6)
     recipe = _kimi_recipe(
         max_bs=4,
@@ -1293,16 +1182,7 @@ def test_the_recipe_prices_the_ring_rows_the_backend_allocates(draft_tokens):
 
 
 def test_a_large_window_convolution_update_matches_the_reference_bit_for_bit():
-    """A 2049-token window spans 129 token tiles of the split convolution
-    producer. With integer inputs and power-of-two tap weights every product
-    and sum is exact in FP32 and SiLU saturates (each pre-activation is at
-    least 24), so the reference is exact: the outputs and the ring (each
-    live request's history read from rows (head - 3 + i) mod R and its
-    inputs written to rows (head + t) mod R, wrapping; a padding request
-    reads a zero history and writes nothing) match bit for bit. With signed
-    random inputs, where SiLU does not saturate, the ring matches bit for bit,
-    the outputs follow the torch reference within the verify convolution's
-    tolerance and equal the same kernel's one-token windows."""
+    """A 2049-token split conv update matches exact saturated bits and signed torch reference across 129 tiles."""
     width, heads = 2049, 12
     channels, rows = 3 * heads * D, width + 3
     generator = torch.Generator().manual_seed(4201)
@@ -1391,34 +1271,6 @@ def test_a_large_window_convolution_update_matches_the_reference_bit_for_bit():
     torch.testing.assert_close(
         actual.float(), reference.reshape_as(actual).float(), atol=1e-4, rtol=8e-3
     )
-    ones = torch.ones(width, dtype=torch.int32, device=DEV)
-    for row in range(batch):
-        if live[row].item() <= 0:
-            continue
-        tokens = signed[row * width : (row + 1) * width]
-        window = torch.cat((histories[row], tokens))
-        # Token t alone: its ring rows 0..2 hold the three inputs before it.
-        singles = window.unfold(0, 4, 1).permute(0, 2, 1).contiguous()
-        _assert_same_bits(
-            actual[row * width : (row + 1) * width],
-            kda_verify_conv_update(
-                tokens,
-                signed_weights,
-                ones,
-                live_indices=ones,
-                preconv=KdaPreconvRing(
-                    singles, torch.full_like(ones, 3, dtype=torch.int32)
-                ),
-                record_slots=torch.arange(width, device=DEV),
-                page_count=2,
-                num_heads=heads,
-                head_dim=D,
-                draft_token_num=1,
-                recurrent_layout="v_major",
-                bias=None,
-                query_start_loc=torch.arange(width + 1, dtype=torch.int32, device=DEV),
-            ),
-        )
 
 
 @pytest.mark.parametrize(

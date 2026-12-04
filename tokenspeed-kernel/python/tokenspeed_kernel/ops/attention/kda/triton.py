@@ -64,10 +64,7 @@ def triton_kda_verify_conv_update(
     bias: torch.Tensor | None = None,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Materialize the shared split-verify convolution producer.
-
-    ``_validated`` is internal (see ``kda_verify_conv_update``).
-    """
+    """Triton split verify convolution producer over ``KdaPreconvRing``."""
     from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
         fused_kda_verify_conv_update,
     )
@@ -127,22 +124,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
     conv_qkv: torch.Tensor | None = None,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Run target verify with split convolution and gate producers.
-
-    Without conv_qkv, the convolution producer runs here on
-    retained_records.preconv, which must not share storage with any other
-    operand (ValueError before any launch); with it, the producer that made
-    it already read and wrote the ring, and retained_records.preconv is None.
-    Either way every operand the verify and the output norm read must fit
-    the convolved tokens (check_kda_split_verify_extents), checked before
-    any launch. A ``[rows, num_heads]`` beta padded past those tokens
-    contributes its first rows.
-
-    ``_validated`` is internal: a caller that already ran both checks on
-    these operands, with the producer's when it ran one (the runtime's and
-    CuTe's split routes), sets it so they do not run twice. Direct callers
-    leave it False and get every check.
-    """
+    """Triton split verify entry: validates operands, runs conv/gate producers if needed, then verifies."""
     records = retained_records
     from tokenspeed_kernel.ops.attention.kda import _attention_format_signature
     from tokenspeed_kernel.selection import select_kernel

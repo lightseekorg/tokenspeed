@@ -217,20 +217,7 @@ def gluon_kda_retained_verify_gfx950(
     lower_bound: float | None,
     output_norm: KdaOutputNorm | None = None,
 ) -> torch.Tensor:
-    """Verify packed pre-convolution QKV using request-owned accepted records.
-
-    state_pool contains source checkpoints. retained_history selects private
-    live pages and FP32 U/normalized-K/decay storage. Verify writes
-    candidates after the accepted prefix, without publishing length.
-    preconv is the layer's pre-convolution ring and each request's ring
-    head: the convolution reads a request's three previous inputs from it
-    and retains the window's input rows there for commit. raw_g excludes
-    f_a_out/f_b_weight; otherwise both projection inputs are required.
-    num_heads/head_dim describe the checkpoint; draft_token_num bounds each
-    packed interval in query_start_loc. lower_bound selects the decay formula.
-    Return attention output with shape [1, tokens, heads, dim], or with
-    output_norm the normed [tokens, heads * dim] output.
-    """
+    """Launch AMD gfx950 Gluon retained verify kernel over pre-convolution ring and records."""
     if (
         state_pool.ndim != 4
         or state_pool.shape[1:] != (num_heads, head_dim, head_dim)
@@ -316,19 +303,7 @@ def gluon_kda_retained_verify_gfx1250(
     draft_token_num: int,
     lower_bound: float | None,
 ) -> torch.Tensor:
-    """Verify packed pre-convolution QKV using request-owned accepted records.
-
-    state_pool contains source checkpoints. retained_history selects private
-    live pages and FP32 U/normalized-K/decay storage. Verify writes
-    candidates after the accepted prefix, without publishing length.
-    preconv is the layer's pre-convolution ring and each request's ring
-    head: the convolution reads a request's three previous inputs from it
-    and retains the window's input rows there for commit. raw_g excludes
-    f_a_out/f_b_weight; otherwise both projection inputs are required.
-    num_heads/head_dim describe the checkpoint; draft_token_num bounds each
-    packed interval in query_start_loc. lower_bound selects the decay formula.
-    Return attention output with shape [1, tokens, heads, dim].
-    """
+    """Launch AMD gfx1250 Gluon retained verify kernel over pre-convolution ring and records."""
     if (
         state_pool.ndim != 4
         or state_pool.shape[1:] != (num_heads, head_dim, head_dim)
@@ -395,14 +370,7 @@ def _gluon_kda_fused_paged_verify(
     g_raw: torch.Tensor | None = None,
     fuses_norm: bool = False,
 ) -> torch.Tensor:
-    """Fuse gate, convolution and ``verify``; a supplied raw gate takes precedence.
-
-    ``verify`` is the architecture's retained verify, which checks its own
-    operands. The output norm runs inside or after it has written candidate
-    ring rows and records, so the norm's geometry (``check_kda_output_norm``
-    on the verify's ``[tokens, num_heads, head_dim]`` output) and its
-    storage are checked before the verify.
-    """
+    """Shared AMD Gluon verify wrapper validating output norm before device launch."""
     if retained_records.preconv is None:
         raise ValueError("fused KDA verify requires a pre-convolution ring")
     if output_norm is not None:

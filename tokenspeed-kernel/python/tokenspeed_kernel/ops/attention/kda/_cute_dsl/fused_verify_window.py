@@ -18,32 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Multi-token KDA verify with its producers and output norm, in CuTe DSL.
-
-Contract: the split producers (the gate projection ``f_a @ f_b.T`` and
-``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for windows
-of 2 to 16 tokens, in one launch, and with the layer's output norm the gated
-RMSNorm after it. Outputs and records match theirs: the convolution reads
-each request's three previous inputs from its pre-convolution ring and
-retains the window's rows there for commit, and the checkpoint is read only.
-
-The window math and its shared-memory layout are RecoverSsmVerify's: one CTA
-per (value tile, request, head). The C = 128 / VT tiles of a head form a
-cluster that shares the producers. CTA r convolves q and k channels
-[r VT, (r + 1) VT) and its own v tile, projects the gate for keys
-[r VT, (r + 1) VT), and stores the BF16 rows, rounded as the split producers
-store them, into the token rows of every CTA of the cluster. With the output
-norm, each warp of 32 value channels stores its tokens' sums of squares to
-every CTA of the cluster, and each CTA adds the head's four sums in order,
-as the one-token kernel does. Both exchanges are asynchronous stores that
-the receiving CTA's mbarrier counts, so a CTA waits only for its own rows.
-
-Before the programmatic dependency wait a CTA reads only what the previous
-launch does not write: the batch layout, its checkpoint tile and f_b rows
-(bulk copies into shared memory), the convolution taps, the ring rows of the
-convolution history (written by earlier forwards or the round's prepare),
-and the gate and norm parameters. Those loads are first used after the wait, and
-every read of the projection rows is issued right after it.
+"""CuTe DSL fused KDA speculative verify kernel for multi-token windows (SM100/SM103/SM107).
+Reads convolution taps from the slot's pre-convolution ring, runs chunked KDA recurrence
+with retained history replay, and appends candidate records and raw ring rows.
 """
 
 from __future__ import annotations
@@ -935,14 +912,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         pasts,
         window_rows,
     ):
-        """Retain this CTA's pre-convolution channels and publish their convolved rows.
-
-        ``window_rows`` holds each item's W pre-convolution values; a live
-        request's token t goes to ring row ``(first_row + t) mod R`` of its
-        slot's ``history``. The q and k channels go to every CTA of the
-        cluster, the v tile to this one; the window's last valid row stands in
-        for the rows past it.
-        """
+        """Load 3 ring taps and ``W`` raw QKV inputs, run conv1d + SiLU, and populate ``q/k/v``."""
         K = self.key_dim
         W = self.window
         VT = self.value_tile_rows
@@ -1017,12 +987,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         value_start: Int32,
         tidx: Int32,
     ):
-        """Write a live request's staged candidates to their ring rows.
-
-        Candidate t goes to ring row ``(first_row + t) mod R``. Each thread
-        copies 8 channels of one candidate and kind (q, k or v); the CTA's
-        channels of a kind are contiguous in a ring row.
-        """
+        """Store ``W`` raw BF16 QKV candidate rows into the slot's ring for active requests."""
         W = self.window
         VT = self.value_tile_rows
         R = W + CONV_TAPS - 1
@@ -1387,34 +1352,7 @@ def fused_verify_window_supported(
     window: int,
     lower_bound: float | None,
 ) -> bool:
-    """Whether this kernel can address these inputs.
-
-    Args:
-        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
-            before the convolution.
-        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        preconv: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
-            pre-convolution ring and each request's ring head.
-        f_a_out: ``[tokens, rank]`` BF16 gate projection input.
-        f_b_weight: ``[num_heads * head_dim, rank]`` BF16 gate projection.
-        beta_logits: ``[tokens, num_heads]`` beta logits.
-        A_log: ``[num_heads]`` gate decay logarithms.
-        dt_bias: ``[num_heads * head_dim]`` gate bias.
-        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
-            checkpoint in value-major layout.
-        retained_history: Accepted records and per-request live pages.
-        query_start_loc: ``[batch + 1]`` token offset of each request.
-        state_indices: ``[batch]`` source checkpoint page of each request.
-        num_heads: Per-rank head count.
-        head_dim: Head width.
-        window: Tokens per request window.
-        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
-
-    Returns:
-        True when the one-token kernel's layout conditions hold, the window
-        has 2 to 16 tokens and fits the record capacity, the ring keeps
-        window + 3 rows and its rows take 16-byte copies.
-    """
+    """Return whether the CuTe DSL fused verify window kernel supports the given operands."""
     rows = preconv.rows
     return (
         2 <= window <= MAX_WINDOW
@@ -1466,52 +1404,8 @@ def fused_verify_window(
     *,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Run multi-token record verify with the gate and convolution producers fused.
-
-    Args:
-        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
-            before the convolution, request after request.
-        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        preconv: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
-            pre-convolution ring of the layer and each request's ring head
-            (the prepare's snapshot). A request's 3 previous inputs are rows
-            ``(head - 3 + i) mod (window + 3)``; its token t is written to row
-            ``(head + t) mod (window + 3)`` for commit.
-        f_a_out: ``[tokens, 128]`` BF16 gate projection input.
-        f_b_weight: ``[num_heads * head_dim, 128]`` BF16 gate projection.
-        beta_logits: ``[tokens, num_heads]`` beta logits.
-        A_log: ``[num_heads]`` gate decay logarithms.
-        dt_bias: ``[num_heads * head_dim]`` gate bias.
-        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
-        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32
-            committed checkpoint in value-major layout; read only.
-        retained_history: Request-slot FP32 U/normalized-K/decay and accepted
-            lengths. Candidates append after each slot's accepted prefix.
-        query_start_loc: ``[batch + 1]`` token offset of each request; a
-            request has at most ``window`` tokens.
-        state_indices: ``[batch]`` source checkpoint page of each request.
-            Pages at or below 0, or past the checkpoint pool, are padding:
-            zero outputs, no records and no ring rows.
-        num_heads: Per-rank head count.
-        head_dim: Head width; 128.
-        window: Tokens per request window, 2 to 16.
-        out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
-            ``output_norm`` its gated RMSNorm; written.
-        output_norm: The layer's gated output RMSNorm to apply before the
-            store, or None to store the verify output.
-        _validated: Internal. The registered wrapper, which has just found
-            ``fused_verify_window_supported`` true for these operands (with the
-            whole state pool and boundary vector this entry gets slices
-            of), sets it so the predicate is not evaluated twice. Every
-            other check here still runs. Direct callers leave it False.
-
-    Returns:
-        ``out``.
-
-    Raises:
-        ValueError: If ``fused_verify_window_supported`` rejects the inputs,
-            the output norm's gate or weight are laid out otherwise, or the
-            ring shares storage with another operand.
+    """Run the CuTe DSL fused multi-token KDA verify kernel over retained records and
+    pre-convolution ring, writing output into ``out`` and appending candidate records/ring rows.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:

@@ -601,17 +601,7 @@ def _history_capacity(parameters: Mapping[str, Any], window: int) -> int:
 def _retained_benchmark_layer(
     common, window, capacity, generator, reads, live, slots, replay, verified, heads
 ):
-    """One layer's verify inputs over the request slots' shared replay state.
-
-    ``replay`` is the INT32 [slots, 2] count and ring state every layer
-    shares and ``verified`` the [slots, 1] count its verify reads: replay's
-    count column when no commit follows, else a copy of the round's starting
-    count, which the timed commits leave as it is. ``heads`` is the INT32
-    [requests] ring head of each request (the prepare's snapshot). Each
-    request's pre-convolution ring holds its page's convolution taps in rows
-    0..2, as the prepare seeds a slot's first round, and the heads start the
-    candidates at row 3.
-    """
+    """Build one layer of retained KDA benchmark state, preconv ring, and active slots."""
     from tokenspeed_kernel.ops.attention import kda as kda_ops
 
     profile = common["profile"]
@@ -808,11 +798,7 @@ def prepare_kda_fused_paged_verify(
 def prepare_kda_retained_commit(
     request: BenchmarkRequest, platform: PlatformInfo
 ) -> PreparedBenchmark:
-    """Time the all-layer retained commit of a round in which no request ends.
-
-    The commit is one launch: it publishes each request's count and ring
-    state, and its end programs find no ended request, so it writes no page.
-    """
+    """Prepare inputs for benchmarking the batched retained KDA commit kernel."""
     common = _fused_common(request)
     profile, batch = common["profile"], common["batch"]
     window = _positive_parameter(request.parameters, "draft_token_num")

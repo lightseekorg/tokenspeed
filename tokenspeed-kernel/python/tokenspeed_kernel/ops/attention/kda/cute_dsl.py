@@ -197,16 +197,7 @@ def _split_producer_verify(
     retained_records: KdaRetainedRecords,
     output_norm: KdaOutputNorm | None,
 ) -> torch.Tensor:
-    """Run the split gate and convolution producers, then the split verify.
-
-    The convolution producer reads and writes the pre-convolution ring, so
-    the verify that follows takes the records without it. The ring is
-    checked against every operand of both launches first, and every
-    operand the verify and the norm read against the producer's tokens
-    (check_kda_split_verify_extents): the producer's own check cannot see
-    the checkpoint, records, gate, beta, gate parameters or norm its
-    consumer reads.
-    """
+    """Run split conv/gate producers then CuTe DSL retained verify."""
     records = retained_records
     check_kda_split_verify_extents(
         mixed_qkv.shape[0],
@@ -442,21 +433,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         output_norm: KdaOutputNorm | None,
         g_raw: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run one-token record verify with the gate and convolution producers fused.
-
-        Same results as the split producers (``f_a_out @ f_b_weight.T`` and
-        ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify``:
-        outputs, correction and key/gate records, and the pre-convolution rows
-        in the ring of ``retained_records.preconv``, whose rows before each
-        request's head give the convolution history. The recurrent state is
-        read only. Inputs the CuTe DSL kernel cannot address run those split
-        producers instead. ``output_norm`` is applied before the store. Either
-        route raises ValueError before any launch when the ring shares storage
-        with another operand.
-
-        Returns the verify output as ``[1, tokens, num_heads, head_dim]``, or
-        with ``output_norm`` the normed ``[tokens, num_heads * head_dim]``.
-        """
+        """CuTe DSL 1-token fused verify entry; falls back to split producers when unsupported."""
         from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
             fused_verify_step,
             fused_verify_step_supported,
@@ -584,21 +561,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         output_norm: KdaOutputNorm | None,
         g_raw: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run multi-token record verify with the gate and convolution producers fused.
-
-        Same results as the split producers (``f_a_out @ f_b_weight.T`` and
-        ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for
-        windows of 2 to 16 tokens: outputs, correction and key/gate records,
-        and the pre-convolution rows in the ring of ``retained_records.preconv``,
-        whose rows before each request's head give the convolution history.
-        The recurrent state is read only. Inputs the CuTe DSL kernel cannot
-        address run those split producers instead. ``output_norm`` is applied
-        before the store. Either route raises ValueError before any launch
-        when the ring shares storage with another operand.
-
-        Returns the verify output as ``[1, tokens, num_heads, head_dim]``, or
-        with ``output_norm`` the normed ``[tokens, num_heads * head_dim]``.
-        """
+        """CuTe DSL multi-token fused verify entry; falls back to split producers when unsupported."""
         from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
             fused_verify_window,
             fused_verify_window_supported,

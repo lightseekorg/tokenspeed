@@ -569,17 +569,12 @@ reads those buffers before the next refresh rewrites them. KDA's refresh then
 readies every layer's retained history in one launch, outside the graph and
 ahead of the replay, the eager forward or a mixed forward's decode rows: a
 request whose accepted count would overflow the history capacity folds its
-records into its live blocks, one that moves to a live block gets its
-dense base copied there, and one whose pre-convolution ring holds no rows
-gets every layer's ring seeded from its input block's convolution taps, so
-verify only reads live blocks and rings
-(`KdaAttnBackend._prepare_retained_history`). The launch snapshots each
-row's applied count and ring head. Verify, replayed or eager, reads only the
-snapshotted ring head and derives the applied count from the slot's count,
-which only the commit writes; the commit reads both snapshotted fields. An
-extend writes a seeded ring's window into its live blocks before its
-convolution and clears its rows' counts and ring states once, after the last
-KDA layer's gather, eager or replayed.
+records into its live blocks, a moved request gets its dense base copied, and
+an unseeded slot has its pre-convolution rings seeded from the input block's
+convolution taps (`KdaAttnBackend._prepare_retained_history`). The launch also
+snapshots each row's `(eff, head)` for verify and commit. An extend
+materializes any seeded ring into its live blocks before prefill convolution
+and clears `(count, ring_state)` once after the last KDA layer's gather.
 
 After verification, GDN, KDA, and PLE resolve the accepted state's destination
 with `commit_state_pages`, once per state group and only for live requests:
@@ -1786,12 +1781,10 @@ batched recovery over saved records. Fused convolution verification reads
 its convolution history from, and writes its candidates' raw QKV rows to, the
 request slot's pre-convolution ring. The registered backend owns the gate
 projection when the model does not supply a gate. Split convolution producers
-do both in the same launch that computes convolved rows. After acceptance a
-KDA round launches the shared page planner (`commit_state_groups`) and one
-retained commit over every layer, and no convolution commit: the commit
-publishes each carried request's count and ring head and, only for a request
-that ended in the forward, folds its records and writes the ring's last three
-accepted inputs into its live block. A missing batched binding is an error,
+do both in the same launch. After acceptance, KDA runs `commit_state_groups`
+and a single cross-layer retained commit that updates `(count, ring_state)`
+for continuing requests and materializes records + ring taps only for requests
+ending in that forward. A missing batched binding is an error,
 not a reason to recompute each layer through a second commit path. Since forward
 mode is derived from the extend count, zero means decode at this entry. Hybrid
 delegates to the recurrent child.

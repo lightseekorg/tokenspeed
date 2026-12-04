@@ -18,42 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""One-token KDA verify with its convolution and gate producers, in CuTe DSL.
-
-Contract: the split producers (the gate projection ``f_a @ f_b.T`` and
-``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for windows
-of one token, in one launch. Outputs and records match theirs: the
-convolution reads each request's three previous inputs from its
-pre-convolution ring and retains the incoming row there for commit, and the
-checkpoint is read only.
-
-For one request and head, let S0 be the [V, K] state after the accepted prefix:
-
-    q, k, v = silu(conv(history, row))      rounded to BF16, as the producer stores them
-    g       = f_a @ f_b[head].T             rounded to BF16
-    e^G     = decay(g)                      one value per key
-    rk = rsqrt(|k|^2 + 1e-6), rq = rsqrt(|q|^2 + 1e-6) / sqrt(K)
-    c   = beta (v - rk S0 (k e^G))          the correction record
-    out = rq S0 (q e^G) + rq rk (q . k) c
-
-With the layer's output norm the kernel stores, instead of ``out``, its gated
-RMSNorm ``rmsnorm(bf16(out)) * w * sigmoid(gate)`` over the head (the
-o-projection input), as the separate norm kernel computes it from the stored
-BF16 output; only the order of the sum of squares differs.
-
-For an accepted prefix, write each retained update as U times a transposed
-key. Both checkpoint products then use the base with the cumulative decay.
-Each accepted U contributes its key's dot product with the new k or q,
-weighted by subsequent decays. Up to 16 accepted tokens use this projection.
-For longer prefixes the kernel replays into a private shared-memory tile.
-
-One CTA of eight warps covers a request and head, and two CTAs share an SM.
-Four warps convolve the incoming row; the other four project the gate, from
-weights they hold as packed BF16 pairs, and then weigh the retained keys by
-their later decays. Once these operands are ready, the convolution warps
-project the checkpoint while the other four project the retained updates.
-The output warps combine the two contributions and apply the optional gated
-RMSNorm.
+"""CuTe DSL fused KDA single-token verify kernel (SM100/SM103/SM107).
+Fuses pre-convolution ring read/write, conv1d + SiLU, gate projection, retained
+history replay, recurrence step, and optional gated RMSNorm.
 """
 
 from __future__ import annotations
@@ -151,10 +118,7 @@ def _prefetch_l2(byte_addr: Int64, size: int, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ldg_bf16_if(present: Int32, byte_addr: Int64, *, loc=None, ip=None) -> Float32:
-    """A BF16 global load as FP32 when present, else zero; a predicate keeps it branch-free.
-
-    Nothing is read when absent, so the address need not lie in any allocation.
-    """
+    """Predicated BF16 load returning 0 when ``pred`` is false."""
     return Float32(
         _asm(
             T.f32(),
@@ -174,14 +138,7 @@ def _ldg_bf16_if(present: Int32, byte_addr: Int64, *, loc=None, ip=None) -> Floa
 def _store_ring_bf16_if(
     live: Int32, byte_addr: Int64, value: Float32, *, loc=None, ip=None
 ):
-    """Store an FP32 value that is already a BF16 number as a BF16 ring element, when live.
-
-    The store asks L2 to keep the line (``evict_last``): the layer's next
-    verify reads it as convolution history after a round of state traffic
-    (GB300, Kimi-K3 TP8 rank, one-token rounds: 2 to 4 us faster at batches
-    1 and 16, 9 us slower at batch 64, which still saves far more than its
-    old convolution commit cost).
-    """
+    """Predicated BF16 store to the pre-convolution ring with L2 ``evict_last`` hint."""
     _asm(
         None,
         [Int32(live), Int64(byte_addr), Float32(value)],
@@ -1194,39 +1151,7 @@ def fused_verify_step_supported(
     head_dim: int,
     lower_bound: float | None,
 ) -> bool:
-    """Whether this kernel can address these inputs.
-
-    Args:
-        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
-            before the convolution.
-        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        preconv: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
-            pre-convolution ring and each request's ring head; the caller
-            checks the window.
-        f_a_out: ``[tokens, rank]`` BF16 gate projection input.
-        f_b_weight: ``[num_heads * head_dim, rank]`` BF16 gate projection.
-        beta_logits: ``[tokens, num_heads]`` beta logits.
-        A_log: ``[num_heads]`` gate decay logarithms.
-        dt_bias: ``[num_heads * head_dim]`` gate bias.
-        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
-            checkpoint in value-major layout.
-        retained_history: Accepted records and per-request live pages.
-        query_start_loc: Packed request token boundaries.
-        state_indices: Per-request source pages. Pages at or below 0, or past
-            the checkpoint pool, are padding: zero history and no records.
-        num_heads: Per-rank head count.
-        head_dim: Head width.
-        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
-
-    Returns:
-        True when the shapes, dtypes, strides and base alignments fit the
-        kernel: head width and gate rank 128, BF16 activations, 16-byte aligned
-        projection rows, dense request vectors and unit-stride correction
-        channels, with a gate input and beta logit row for every token, the
-        ``[num_heads]`` A_log and ``num_heads * head_dim`` dt_bias values the
-        gate loads, a boundary at ``request`` and ``request + 1`` for every
-        request, and every operand on the projection's device.
-    """
+    """Return whether the CuTe DSL fused 1-token verify kernel supports the given operands."""
     width = num_heads * head_dim
     tokens = mixed_qkv.shape[0]
     rank = f_a_out.shape[-1]
@@ -1315,16 +1240,7 @@ def _on_device(device: torch.device, *tensors: torch.Tensor) -> bool:
 def _check_output(
     out: torch.Tensor, tokens: int, width: int, device: torch.device
 ) -> None:
-    """Raise ValueError unless ``out`` has a row of its own of ``width`` channels per token.
-
-    The kernels store token t's channel c at ``out + t * stride(0) + c`` in
-    BF16, so an active output needs unit channel stride on the input
-    ``device`` and, past one token, a row pitch of at least ``width``: an
-    expanded (pitch 0) or overlapping (pitch below ``width``) output would
-    let distinct tokens overwrite one another. Pitched rows (pitch above
-    ``width``) pass. With zero tokens nothing is stored, so only the rank
-    and width are checked.
-    """
+    """Validate BF16 ``[tokens, width]`` output has unit channel stride and non-overlapping rows."""
     if out.ndim != 2 or out.shape[0] < tokens or out.shape[1] != width:
         raise ValueError(
             "the verify output needs a [tokens, num_heads * head_dim] row per token"
@@ -1392,50 +1308,8 @@ def fused_verify_step(
     *,
     _validated: bool = False,
 ) -> torch.Tensor:
-    """Run one-token record verify with the gate and convolution producers fused.
-
-    Args:
-        mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
-            before the convolution, one token per request.
-        conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        preconv: ``[slots, 4, 3 * num_heads * head_dim]`` BF16
-            pre-convolution ring of the layer and each request's ring head
-            (the prepare's snapshot). A request's 3 previous inputs are rows
-            ``(head - 3 + i) mod 4``; its incoming row is written to row
-            ``head`` for commit.
-        f_a_out: ``[tokens, 128]`` BF16 gate projection input.
-        f_b_weight: ``[num_heads * head_dim, 128]`` BF16 gate projection.
-        beta_logits: ``[tokens, num_heads]`` beta logits.
-        A_log: ``[num_heads]`` gate decay logarithms.
-        dt_bias: ``[num_heads * head_dim]`` gate bias.
-        lower_bound: Bounded-gate lower bound, or None for the softplus gate.
-        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
-            committed checkpoint in value-major layout; read only.
-        retained_history: Request-slot FP32 U/normalized-K/decay and accepted
-            lengths. Candidates append after each slot's accepted prefix.
-        query_start_loc: ``[batch + 1]`` token offset of each request.
-        state_indices: ``[batch]`` source checkpoint page of each request.
-            Pages at or below 0, or past the checkpoint pool, are padding:
-            zero outputs, no records and no ring row.
-        num_heads: Per-rank head count.
-        head_dim: Head width; 128.
-        out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
-            ``output_norm`` its gated RMSNorm; written.
-        output_norm: The layer's gated output RMSNorm to apply before the
-            store, or None to store the verify output.
-        _validated: Internal. The registered wrapper, which has just found
-            ``fused_verify_step_supported`` true for these operands (with the
-            whole state pool and boundary vector this entry gets slices
-            of), sets it so the predicate is not evaluated twice. Every
-            other check here still runs. Direct callers leave it False.
-
-    Returns:
-        ``out``.
-
-    Raises:
-        ValueError: If ``fused_verify_step_supported`` rejects the inputs,
-            the output norm's gate or weight are laid out otherwise, or the
-            ring shares storage with another operand.
+    """Run the CuTe DSL fused 1-token KDA verify kernel over retained records and
+    pre-convolution ring, writing output into ``out`` and appending candidate records/ring rows.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:

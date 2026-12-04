@@ -97,12 +97,7 @@ def _checkpoint_components(pool, pages_by_layer):
 
 
 def _logical_window(backend, layer, page, request_slot):
-    """The convolution window the request's next verify reads.
-
-    While the request slot's pre-convolution ring holds rows (ring state
-    above 0), the three ring rows before its head are the window and the
-    page's convolution state is stale; otherwise the page holds it.
-    """
+    """Return a slot's active [channels, 3] conv taps from its ring when seeded, else its page."""
     conv = backend.kv_pool.get_component(layer, "conv_state")[page].clone()
     if backend._preconv_ring is None:
         # No decode has allocated the request-slot workspace yet.

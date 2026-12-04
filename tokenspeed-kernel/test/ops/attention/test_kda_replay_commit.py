@@ -61,12 +61,7 @@ def test_retained_commit_matches_every_accepted_prefix(width, cross_page):
 @pytest.mark.parametrize("width", [1, 4])
 @pytest.mark.parametrize("cross_page", [False, True])
 def test_ended_request_commit_leaves_a_dense_endpoint(width, cross_page):
-    """The forward that ends a request folds its records and ring into its live page.
-
-    Rows 0 and 2 end: their pages alone hold the accepted endpoint, recurrent
-    and convolution state, and their slots count no record and hold no ring
-    rows. Row 1 keeps its records and its window in its ring.
-    """
+    """Ended-request commit folds records and ring taps into the live page and clears slot state."""
     case = make_case(3, width, cross_page=cross_page, strided=True)
     expected = reference(case)
     verify(case)
@@ -84,12 +79,7 @@ def test_ended_request_commit_leaves_a_dense_endpoint(width, cross_page):
 @pytest.mark.parametrize("width", [1, 4])
 @pytest.mark.parametrize("cross_page", [False, True])
 def test_retraction_writes_the_rings_window_into_the_live_page(width, cross_page):
-    """Decode commits leave the pages' convolution state; a retraction fold writes it.
-
-    After two rounds, each live page plus its slot's records is the
-    endpoint and the ring holds the window. Materialization folds both into
-    the live page, which then alone is the endpoint, and clears the slot.
-    """
+    """Retraction fold writes the slot's ring window into the live page and unseeds the ring."""
     case = make_case(4, width, cross_page=cross_page, strided=True)
     for round_index, take in enumerate((width, max(1, width - 1))):
         expected = reference(case)

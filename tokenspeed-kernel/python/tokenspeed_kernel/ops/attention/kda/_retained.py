@@ -76,10 +76,7 @@ def _check_replay_state(replay_state, *, slots, device):
 
 
 def _check_records(records, replay_state, shape, device) -> None:
-    """Validate the FP32 records and the replay state each record slot shares.
-
-    shape is (record slots, layers, heads, history capacity, head_dim).
-    """
+    """Validate ``(correction, key, decay)`` shapes, strides, dtype, and device."""
     if any(x.shape != shape or x.dtype != torch.float32 for x in records):
         raise ValueError(
             "retained records must be FP32 [record slots, layers, heads, "
@@ -98,17 +95,7 @@ def _byte_span(tensor):
 
 
 def _check_separate_replay(replay_state, snapshot):
-    """Reject a snapshot that shares an element with the replay state.
-
-    The prepare reads replay_state while it writes the snapshot; the
-    commit's publish programs write replay_state while its end programs
-    read the snapshot. Disjoint views of one allocation are allowed,
-    including a snapshot in the padding between strided replay rows.
-    Callers check both layouts first (_check_replay_state,
-    _check_snapshot): the snapshot is contiguous, so its bytes are one
-    interval, and replay_state's are its rows, each of adjacent elements,
-    at a pitch of at least a row when there are several.
-    """
+    """Raise ``ValueError`` if ``replay_state`` and ``replay_snapshot`` share any element."""
     if replay_state.numel() == 0 or snapshot.numel() == 0:
         return
     state_first, state_last = _byte_span(replay_state)
@@ -151,13 +138,7 @@ def materialize(
     preconv=None,
     ring_state=None,
 ):
-    """Apply accepted retained records and seeded ring taps to gathered state.
-
-    Out-of-range counts leave recurrent rows unchanged; seeded ring rows still
-    materialize their last three inputs into the live page's convolution state.
-    When ``conv_pool``, ``preconv``, and ``ring_state`` are all omitted, only
-    the recurrent state is materialized.
-    """
+    """Materialize accepted retained records (and optional seeded ring taps) into gathered state."""
     slots, heads, capacity, values = history.correction.shape
     keys = history.key.shape[-1]
     expected = (values, keys) if recurrent_layout == "v_major" else (keys, values)
@@ -302,19 +283,7 @@ def batched_commit(
     conv_state_dtype,
     recurrent_state_dtype,
 ):
-    """Publish each request's count and ring state and materialize ended requests, in one launch.
-
-    Uses contiguous UINT64 ``[layers, 13]`` descriptors, ``group_indices`` into
-    ``[groups, requests]`` page tables, packed ``query_start_loc``, FP32 records
-    ``[slots, layers, heads, capacity, head_dim]``, shared INT32
-    ``replay_state [slots, 2]`` and the prepare's ``replay_snapshot [requests, 2]``.
-    Acceptance clamps to ``[1, min(interval, draft_token_num)]``.
-    ``request_slots`` indexes ``request_stopped`` (out-of-range reads as not
-    ended) while ``record_slots`` indexes records, rings and replay state.
-    Publish programs write each carried record slot's ``(count, ring_state)``
-    once (or ``(0, 0)`` if stopped); end programs materialize each ended
-    request's ring taps and accepted records into its live page.
-    """
+    """Validate descriptors/operands and launch ``retained_batched_commit_kernel``."""
     if (
         num_heads <= 0
         or head_dim <= 0
@@ -470,17 +439,7 @@ def batched_prepare(
     conv_state_dtype,
     recurrent_state_dtype,
 ):
-    """Ready every layer's retained history and ring for a verify forward in one launch.
-
-    For shared ``replay_state`` ``(H, ring_state)``: fitting
-    ``0 <= H <= capacity - draft_token_num`` copies the source dense base into
-    distinct live pages; overflowing ``capacity - draft_token_num < H <= capacity``
-    folds ``[0, H)`` into the live page; invalid ``H`` copies the source base
-    with no records applied. A slot with ``ring_state == 0`` seeds ring rows
-    ``0..2`` of every layer from its source page's convolution taps.
-    ``replay_snapshot`` receives each row's applied count and ring head.
-    Padding rows leave pages and ring rows untouched.
-    """
+    """Validate descriptors/operands and launch ``retained_batched_prepare_kernel``."""
     if num_heads <= 0 or head_dim <= 0 or history_capacity <= 0:
         raise ValueError(
             "retained preparation requires positive heads, head_dim and capacity"
@@ -586,13 +545,7 @@ def batched_materialize(
     conv_state_dtype,
     recurrent_state_dtype,
 ):
-    """Fold every layer's retracted victim records and seeded ring taps in place.
-
-    ``group_starts`` (length ``groups + 1``) slices 1D ``pages`` and
-    ``record_slots`` per group. For each listed victim row, a seeded ring
-    writes its last three inputs into ``conv[page]`` (even if the record count
-    is 0), and in-range counts fold into ``state[page]``.
-    """
+    """Validate descriptors/operands and launch ``retained_batched_materialize_kernel``."""
     if num_heads <= 0 or head_dim <= 0 or history_capacity <= 0:
         raise ValueError(
             "retained materialization requires positive heads, head_dim and capacity"

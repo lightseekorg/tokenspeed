@@ -18,19 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL multi-token verify with fused producers against the split producers.
-
-The reference projects the gate with ``F.linear``, convolves with the Triton
-verify producer and runs the registered record verify, as serving's split
-producers do. Inputs are serving-shaped: q|k|v,
-f_a and beta are column views of one packed projection row, records view padded
-payload rows, and pages include padding (0 and -1). Destinations start as
-sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records and retained rows must match exactly;
-the gate projection sums in a different order, so a raw gate may differ by one
-BF16 step and outputs and corrections by what that step propagates. The fused
-output norm is checked against the norm kernel on the plain output.
-"""
+"""Tests for CuTe DSL fused multi-token KDA verify window kernel over retained records and preconv ring."""
 
 from __future__ import annotations
 
@@ -862,15 +850,7 @@ def test_only_grids_of_one_cta_per_sm_copy_records_on_64_row_tiles():
 
 @pytest.mark.parametrize("batch", [5, 9])
 def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
-    """Padding rows sharing live slot 0 read a zero history and write no row.
-
-    Rows 1 to 3 share row 0's record slot 0 with ring head 0, so their taps
-    would read rows 4..6, which row 0 (head 3) writes: rows 1 and 2 have
-    pages 0 and -1, row 3 a source page but a masked live page. The fused
-    kernel and the split producers give the same bits; slot 0 holds exactly
-    row 0's taps and window, slots of no taking-part row keep their fill, and
-    the padding rows' outputs are zero.
-    """
+    """Padding rows sharing live slot 0 read zero history and leave slot 0 and padding rings untouched."""
     window, capacity = 4, 9
     x = _inputs(batch, window, seed=233 + batch)
     runs = []
@@ -983,13 +963,7 @@ def _forbid_compile(monkeypatch):
 
 
 def test_a_pitched_output_gives_the_same_bits_as_a_dense_one():
-    """Output rows with a pitch past their width hold the dense output's bits.
-
-    The same three four-token requests verify into a dense [12, 12 * 128]
-    output and into the leading columns of a [12, 12 * 128 + 64] sentinel
-    buffer. The rows match bit for bit, the pitch padding keeps its
-    sentinel, and the ring, records and stamps of the two runs are equal.
-    """
+    """Pitched output rows match dense output bits and leave pitch padding untouched."""
     x = _inputs(3, 4, seed=317)
     tokens = x["mixed_qkv"].shape[0]
     runs = []

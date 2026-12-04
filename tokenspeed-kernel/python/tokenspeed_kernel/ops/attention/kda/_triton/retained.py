@@ -240,14 +240,7 @@ def retained_batched_accept(
     record_slot_count,
     WINDOW: tl.constexpr,
 ):
-    """One layer's checks of a request row's commit.
-
-    ``valid`` says the layer carries the row: its group's source and live
-    pages lie in the pool, the record slot is resident and the window is
-    non-empty. ``old`` is the count of records the round's verify read before
-    its candidates and ``head`` the ring row of its first candidate, both
-    from the prepare's snapshot of the row.
-    """
+    """Validate one layer/row commit entry and load ``(old, head)`` from ``snapshot``."""
     group = tl.load(groups + layer).to(tl.int64)
     valid = (group >= 0) & (group < group_count)
     source = tl.load(
@@ -307,11 +300,7 @@ def retained_fold_ended_request(
     SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Fold a slot's first ``count`` records into its live page's dense state.
-
-    The program applies the records, in order, to the ``[value, key]`` plane
-    of every head ``first_head + i * SPLITS``.
-    """
+    """Fold a slot's first ``count`` records into its live page's dense state."""
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
     state = tl.load(base + _STATE).to(tl.pointer_type(STATE))
     page_stride = tl.load(base + _STATE_PAGE_STRIDE).to(tl.int64)
@@ -361,11 +350,7 @@ def retained_fold_ended_request(
 
 @triton.jit
 def retained_ring_row(row, WINDOW: tl.constexpr):
-    """Wrap a ring row in [-RING, 2 * RING) into [0, RING), RING = WINDOW + 3.
-
-    Rows stay below 2 * RING, so the INT32 math cannot wrap; callers widen
-    the result before a stride multiplies it.
-    """
+    """Wrap a ring row index into ``[0, WINDOW + 3)`` using one compare/add."""
     row = tl.where(row >= WINDOW + _RING_HISTORY, row - (WINDOW + _RING_HISTORY), row)
     return tl.where(row < 0, row + (WINDOW + _RING_HISTORY), row)
 
@@ -384,13 +369,7 @@ def retained_materialize_conv(
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Write a slot's last three ring inputs, oldest first, as a page's taps.
-
-    ``ring_rows`` points at the slot's ring row 0 of the layer and ``last``
-    is the ring row of the slot's next input, so rows ``last - 3 .. last - 1``
-    (mod RING) hold the convolution's window. The program copies channels
-    ``first_channel + i * channel_step`` blocks of BLOCK.
-    """
+    """Copy the 3 ring rows before ``last`` (oldest first) into the live page's ``conv_state``."""
     lanes = tl.arange(0, BLOCK)
     row0 = retained_ring_row(last - 3, WINDOW).to(tl.int64) * ring_row_stride
     row1 = retained_ring_row(last - 2, WINDOW).to(tl.int64) * ring_row_stride
@@ -441,21 +420,7 @@ def retained_publish_rows(
     LAYERS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Write the count and ring state of each request row of a block of BLOCK rows.
-
-    A row the commit carries -- its source and live pages lie in the pool in
-    a state group one of the ``layers`` launched layers lists, its record
-    slot is resident and its window is non-empty -- sets its slot's count to
-    the records its verify read plus the round's acceptance and its ring
-    state to the ring row after the last accepted candidate, plus one; or
-    both to 0 when its ``request_slots`` entry is set in ``request_stopped``
-    (the end programs fold its records and write its convolution window into
-    its live page). The prepare's snapshot holds the applied count and the
-    ring head of each row. Other rows (graph padding, masked overlap rows,
-    rows paged only in groups no launched layer lists) leave every slot
-    alone. Real rows have distinct slots, so no two programs write the same
-    slot.
-    """
+    """Publish updated ``(count, ring_state)`` (or ``(0, 0)`` if stopped) for carried rows."""
     lanes = tl.arange(0, BLOCK)
     row = block.to(tl.int64) * BLOCK + lanes
     in_batch = row < batch
@@ -562,15 +527,7 @@ def retained_end_rows(
     SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Materialize one layer's share ``split`` of every request that ended in this forward.
-
-    The program loads the stop flags of BLOCK rows at once and visits only
-    the rows whose request ended: a row that did not end costs its lane of
-    those loads. For an ended row the layer carries, the program writes its
-    share of the ring's last three accepted inputs into the live page's
-    convolution state and folds records [0, applied count + acceptance) into
-    its share of the live page's heads.
-    """
+    """Fold records and materialize ring taps into live pages for ended rows only."""
     lanes = tl.arange(0, BLOCK)
     for first in range(0, batch, BLOCK):
         rows = first + lanes
@@ -733,16 +690,7 @@ def retained_batched_commit_kernel(
     LAYERS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Publish every request's count and ring state and materialize ended requests, in one launch.
-
-    Programs [0, cdiv(batch, BLOCK)) publish BLOCK rows each
-    (retained_publish_rows); program cdiv(batch, BLOCK) + layer * SPLITS +
-    split materializes share ``split`` of every ended request of ``layer``
-    (retained_end_rows). Publish programs write only the replay state; end
-    programs read the prepare's snapshot, the records and the ring, never the
-    replay state, and write live pages, so no program reads what another
-    writes.
-    """
+    """Single-launch retained commit: publish programs update replay state; end programs materialize stopped rows."""
     program = tl.program_id(0)
     publishers = tl.cdiv(batch, BLOCK)
     if program < publishers:
@@ -877,15 +825,7 @@ def retained_batched_prepare_kernel(
     ROWS: tl.constexpr,
     SEED_BLOCK: tl.constexpr,
 ):
-    """Ready one layer's live page and ring of a request row for the round's verify.
-
-    Folds ``[0, H)`` when ``H`` overflows ``[0, CAPACITY - WINDOW]`` (up to
-    ``CAPACITY``), copies the source base when fitting with ``live != source``
-    or when ``H`` is invalid, seeds an unseeded slot's ring rows ``0..2`` from
-    its source page's convolution taps, and writes each row's applied count
-    and ring head to ``snapshot``. Padding rows leave pages and ring rows
-    untouched.
-    """
+    """Prepare retained verify: snapshot ``(eff, head)``, seed unseeded rings, copy moved bases, and fold overflows."""
     layer, row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
     pages = tl.load(base + _PAGES).to(tl.int64)
@@ -1062,12 +1002,7 @@ def retained_batched_materialize_kernel(
     ROWS: tl.constexpr,
     CONV_BLOCK: tl.constexpr,
 ):
-    """Fold CSR-grouped retracted victim records and seeded ring taps into page state.
-
-    A seeded ring writes its last three accepted inputs into ``conv[page]``
-    even when the record count is 0. Counts outside ``(0, CAPACITY]`` leave
-    recurrent state untouched.
-    """
+    """Fold accepted records and seeded ring taps into CSR-grouped live pages."""
     layer, local_row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
     pages_cap = tl.load(base + _PAGES).to(tl.int64)

@@ -9,28 +9,15 @@ logical endpoint is the base followed by
 `--mamba-ssm-dtype` (FP32 or BF16). Accumulation and history remain FP32.
 Materialization casts the result to the dense base dtype.
 
-Each slot also keeps, per layer, a ring of the request's raw pre-convolution
-QKV rows (`KdaPreconvRing`): R = T + 3 rows for a verify window T, in the
-convolution state's dtype. Positions count from the slot's last seed, not from
-the request's sequence position: seeding fills rows 0..2 with the three inputs
-before the next window, so a reseeded slot's first candidate goes to row 3
-whatever the request's length, and each later input takes the next row mod R.
-The three rows before a request's ring head are the convolution's history and
-its next window goes from the head on; the reads and writes of one verify
-never overlap. Every (slot, row, channel) of a ring is its own memory:
-`KdaPreconvRing` rejects expanded or overlapping row and slot strides, while
-strided views such as one layer of a `[slots, layers, R, channels]` ring stay
-valid. Beside the count, the slot's INT32
-ring state is 0 while the ring holds no rows (the page's convolution state is
-current), else the ring head plus one. The two form the replay state, INT32
-`[slots, 2]`, and every reset clears both. Between materializations a seeded
-ring, not the page, holds the request's convolution window: decode rounds
-write no page's convolution state, and a request's end, a retraction fold
-and a prefill continuation write the ring's last three inputs into the page
-before anything else reads it. At T = 4 on a Kimi-K3 TP8 rank
-(69 layers, 4608 channels) the ring is 7 rows of 0.6064 MiB: 4.245 MiB
-(4,451,328 bytes) a slot, beside 19.41 MiB of FP32 records at the default
-capacity of 16.
+Each slot also keeps a per-layer pre-convolution ring (`KdaPreconvRing`) of
+`R = T + 3` raw QKV rows in `conv_state.dtype` with disjoint row/slot strides,
+paired with an INT32 `[slots, 2]` replay state `(count, ring_state)` where
+`ring_state == 0` means unseeded and `> 0` stores `head + 1`. Seeding fills
+rows `0..2` from the source page's taps (`head = 3`); verify reads `(head - 3 +
+i) mod R` and writes candidate `t` to `(head + t) mod R` without overlap.
+Ongoing decode rounds never write page `conv_state`; the last 3 ring rows are
+materialized into the live page only on request end, retraction fold, or
+prefill continuation.
 
 ## CuTe prefill (`cutedsl_kda`)
 
@@ -64,33 +51,15 @@ valid. Shared source pages hold dense checkpoints; the slot of a request
 starting from one holds no accepted records. Each live destination may alias
 only its own source.
 
-Every verify producer (the CuTe fused step and window kernels, the Triton
-split convolution producer, the AMD Gluon kernels) reads a request's three
-convolution taps from ring rows `(head - 3 + i) mod R` and writes candidate t's
-raw row to `(head + t) mod R`; `head` is the prepare's per-row snapshot
-(`KdaPreconvRing.heads`), loaded beside the record slot, so the tap loads wait
-on one round trip as the page-tap loads did. R is a compile-time value, so a
-compare and an add or subtract replace the modulo. The row index stays below
-R, so its INT32 math cannot wrap. A runtime row stride multiplies an INT64
-row offset; the CuTe kernels compile the pitch of a ring whose rows are
-contiguous (3 P channels) where that measured faster, and keep that offset,
-below R * 3 P, in INT32. A request takes part as in the retained prepare: its
-source and live pages lie in the pool and its record slot is resident.
-Padding rows read a zero history and write no row, and touch no slot's rows
-(slot 0 and empty rings included): the Triton producer and the one-token
-kernel predicate their tap loads and row stores off, and the window kernel,
-where predicated loads cost 10 to 35 us a round, points a padding row's tap
-loads at the layer's convolution weights, which no launch writes during a
-verify, and discards the values. A split verify runs
-the producer (which takes the live pages for that predicate) on the ring and
-then takes records without it (`preconv=None`). The producer runs one
-program per request, channel block and token tile (one tile for windows up to
-16 tokens at the default channel block), which loads its taps and inputs before
-it stores any ring or output row. The one-token kernel stores its ring rows
-with an L2 `evict_last` hint to ask L2 to retain them longer across surrounding
-state traffic. The ring must not share storage with the verify's projection
-inputs or outputs; the Triton producer, the fused CuTe entry points and the AMD
-launchers all reject such a ring before any launch.
+All verify producers (CuTe fused step/window, Triton split conv, AMD Gluon)
+read 3 taps from `(head - 3 + i) mod R` and store candidate `t` to `(head + t)
+mod R` using the prepare-snapshotted `KdaPreconvRing.heads` and compile-time
+`R`. Padding rows (invalid source/live page or non-resident slot) read zero
+history and never write any ring row (the window kernel redirects padding tap
+loads to immutable conv weights and discards them to avoid predication
+overhead). Split verify runs the conv producer with the ring, then calls verify
+with `preconv=None`. All entry points reject rings aliasing verify inputs,
+outputs, or checkpoints before launch.
 
 With a verify window T and a history capacity C, a count H is fitting when
 `0 <= H <= C - T`, overflowing when `C - T < H <= C` and invalid when `H < 0`
@@ -101,28 +70,15 @@ compile-time capacity and window. It writes candidate U/K/decay into the
 record slot after `eff` records and never changes the base or the count.
 Rejected candidate suffixes need no clearing.
 
-Commit is one launch per verify round over the refreshed `[groups, batch]`
-source/live page bank. It clamps acceptance to
-`[1, min(interval, draft_token_num)]`, publishes each carried row's shared INT32
-`[slots, 2]` replay state (count and next ring head) and, only for a request
-that ended in the forward, folds its records and writes the ring's window into
-its live page; a request that keeps decoding has no page written (the verify
-wrote candidate t to ring row `(head + t) mod R`, and the ring keeps the
-window). `record_slots` selects records, rings and replay state independently of
-`request_slots`, which indexes `request_stopped` (out-of-range request slots
-are treated as not ended). Its UINT64 `[layers, 13]` descriptors contain the
-ring and conv pointers, the page count, the ring row and three conv strides,
-the v-major recurrent-state pointer and its page, head, value and key strides,
-then the ring's record-slot stride. Every program reads the round's `eff` and
-ring head from the prepare's snapshot (`replay_snapshot`, INT32 `[requests, 2]`),
-never the replay state the launch publishes. The launch's first
-`cdiv(batch, 256)` programs publish up to 256 carried rows each; the other
-`layers x min(heads, 16)` end programs visit only ended rows to fold their
-heads' records and write their channel slice of the ring's last three accepted
-inputs `(head + take - 3 + i) mod R` into the live page's convolution taps,
-while publish clears the row's count and ring state. Rows carried by no
-launched layer (padding, masked overlap, invalid pages) leave all pages, rings
-and replay states untouched.
+Commit is a single launch over the refreshed `[groups, batch]` page bank and
+UINT64 `[layers, 13]` descriptors (ring/conv pointers, page count, ring/conv
+strides, v-major recurrent pointer/strides, ring slot stride). Reading `(eff,
+head)` from `replay_snapshot` (`[requests, 2]`): the first `cdiv(batch, 256)`
+programs publish each carried slot's `(eff + take, next_head + 1)` (or `(0, 0)`
+when `request_stopped[request_slot]` is set); the remaining
+`layers x min(heads, 16)` programs visit only ended rows to fold records and
+copy the last 3 accepted ring rows into the live page's `conv_state`.
+Continuing requests write no cache pages; uncarried rows stay untouched.
 
 ## NVIDIA verification
 
@@ -235,17 +191,12 @@ Records overflow (the prepare's fold) and page moves leave the ring as it is,
 so retraction, prefill continuation and a request's end in the commit are the
 only points that write a page's convolution state from the ring.
 
-Retained numerical tests cover accepted-prefix rounds, boundary materialization,
-the fold and ring window at a request's end, the single commit launch over one
-and several stop-flag blocks and strided stop flags, batched retraction folds
-and prefill materialization with and without a seeded ring, out-of-range count
-skips, private/shared pages, graph metadata refresh, strided arenas, 64-bit
-page and ring offsets, FP32/BF16 base, norm fusion, ring seeding, ring wrap and
-scalar compile reuse. AMD uses the same retained contract through its
-registered Gluon kernels and the shared prepare. The runtime's
-`test/runtime/test_kda_preconv_ring.py` drives the ring's lifecycle through the
-backend: each decode round must give the same bits as a run whose ring is
-materialized and reseeded every round.
+Retained tests cover accepted-prefix rounds, single-launch commit (publish +
+ended-row fold/conv write), ring seeding/wrap/materialization, batched
+retraction and prefill gathers, out-of-range skips, graph refresh, 64-bit
+offsets, FP32/BF16 base, norm fusion, and compile reuse (plus backend ring
+lifecycle in `test/runtime/test_kda_preconv_ring.py`). AMD follows the same
+contract via Gluon kernels and the shared prepare.
 
 The `kda_fused_paged_verify` and `kda_retained_commit` benchmarks accept
 `history_capacity` (default 16, at least `draft_token_num`).

@@ -18,21 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL one-token verify with fused producers against the split producers.
-
-The reference projects the gate exactly and rounds it to BF16 once, convolves
-with the Triton verify producer and runs the registered record verify, as
-serving's split producers do. Inputs are serving-shaped: q|k|v,
-f_a and beta are column views of one packed projection row, records view padded
-payload rows, and pages include padding (0 and -1). Destinations start as
-sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records and retained rows must match exactly.
-f_a and f_b hold grid values whose gate projection every FP32 summation order
-computes exactly, so both paths round the same raw gate, BF16 ties included,
-and the gates match exactly; outputs and corrections differ by the two kernels'
-arithmetic. The fused output norm is checked against the norm kernel on the
-plain output.
-"""
+"""Tests for CuTe DSL fused 1-token KDA verify kernel over retained records and preconv ring."""
 
 from __future__ import annotations
 
@@ -376,11 +362,7 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
     reason="ring slots past 2**31 elements need 12 GiB free",
 )
 def test_far_ring_slots_past_int32_verify_like_near_ones():
-    """Ring slot offsets past 2**31 elements verify exactly like near slots.
-
-    Rows 0 and 1 own slots 3 and 2, whose rows in the far ring start past
-    2**31 elements; both rings start empty and the prepare seeds them.
-    """
+    """Verify step addresses ring slots past 2**31 elements identically to near slots."""
     x = _inputs(2, seed=71)
     ring_rows, slots = 4, x["slots"]
 
@@ -578,12 +560,7 @@ def test_a_page_past_the_pool_verifies_as_padding():
 
 
 def _share_live_slot_zero(records):
-    """Rows 1 to 3 share live row 0's record slot 0, with ring head 0.
-
-    Rows 1 and 2 have pages 0 and -1; row 3 has a source page but a masked
-    live page. Head 0 points their taps at slot 0's rows 1..3, which row 0
-    reads and writes (head 3). Row 4 keeps its own slot.
-    """
+    """Point padding rows 1..3 at live row 0's record slot 0 with ring head 0."""
     live = records.history.live_state_indices.clone()
     live[3] = 0
     slots = records.history.record_slots.clone()
@@ -598,12 +575,7 @@ def _share_live_slot_zero(records):
 
 
 def test_padding_rows_beside_live_slot_zero_touch_no_ring_row():
-    """Padding rows sharing live slot 0 read a zero history and write no row.
-
-    The fused kernel and the split producers give the same bits; slot 0 holds
-    exactly row 0's taps and candidate, slots of no taking-part row keep their
-    fill, and the padding rows' outputs are zero.
-    """
+    """Padding rows sharing live slot 0 read zero history and leave slot 0 and padding rings untouched."""
     x = _inputs(5, seed=233)
     runs = []
     for fused in (False, True):
@@ -680,12 +652,7 @@ def _count_convolutions(monkeypatch):
 
 
 def test_a_padded_beta_buffer_verifies_its_leading_rows():
-    """A [rows, heads] beta padded past the tokens gives its first rows to the verify.
-
-    The Triton split verify with the same tokens and a beta buffer of twice
-    the rows (the extra rows hold garbage) matches the exact-size beta bit
-    for bit: outputs, records and stamps.
-    """
+    """A beta buffer padded past token count verifies identically using its leading rows."""
     from tokenspeed_kernel.ops.attention.kda.triton import (
         triton_nvidia_kda_fused_paged_verify_split,
     )
@@ -781,13 +748,7 @@ def _count_projections(monkeypatch):
 
 
 def test_a_pitched_output_gives_the_same_bits_as_a_dense_one():
-    """Output rows with a pitch past their width hold the dense output's bits.
-
-    The same three tokens verify into a dense [3, 12 * 128] output and into
-    the leading columns of a [3, 12 * 128 + 64] sentinel buffer. The rows
-    match bit for bit, the pitch padding keeps its sentinel, and the ring,
-    records and stamps of the two runs are equal.
-    """
+    """Pitched output rows match dense output bits and leave pitch padding untouched."""
     x = _inputs(3, seed=317)
     tokens = x["mixed_qkv"].shape[0]
     runs = []

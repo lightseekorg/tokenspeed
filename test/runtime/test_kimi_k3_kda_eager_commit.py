@@ -1700,12 +1700,7 @@ def _logical_state(harness, layer, pages, slots, counts=None):
 
 
 def _logical_conv(harness, layer, pages, slots):
-    """Each request's convolution window, as its next verify reads it.
-
-    While a request slot's ring holds rows (ring state above 0), the three
-    ring rows before its head are the window and the page's convolution
-    state is stale; otherwise the page holds it.
-    """
+    """Return each slot's active [channels, 3] conv taps from its ring when seeded, else its page."""
     conv = harness.pool.get_component(layer, "conv_state")[pages].clone()
     rows = harness.width + 3
     ring = harness.backend._preconv_ring[
@@ -1973,11 +1968,7 @@ def test_retained_rounds_reconstruct_endpoint_and_reuse_rejected(width, captured
 def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     same_page, mamba_ssm_dtype
 ):
-    """Every layer's gather applies the records the row's count covers and
-    writes the slot's seeded ring window over the taps it copied into the
-    live page, which the prefill convolution reads next; the count and ring
-    state clear once, after the last layer's gather has read them. Both are
-    keyed by the row's execution slot (5), not its request row (1)."""
+    """Retained prefill gathers ring taps and records onto the page and resets slot state."""
     harness = _Harness(draft_tokens=4, mamba_ssm_dtype=mamba_ssm_dtype)
     slot = 5
     # The State groups share page memory and every group lists these pages,

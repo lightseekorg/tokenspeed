@@ -1552,11 +1552,7 @@ def launch_gluon_kda_retained_verify_gfx950(
     lower_bound,
     output_norm=None,
 ):
-    """Verify from prepared live history, convolving from the pre-convolution ring.
-
-    output_norm is an optional (gate, weight, eps) gated output RMSNorm, for
-    batches where kda_retained_verify_fuses_output_norm_gfx950 holds.
-    """
+    """Launch the gfx950 Gluon fused KDA verify kernel with retained records and preconv ring."""
     validate_kda_retained_verify(
         mixed_qkv,
         ring,

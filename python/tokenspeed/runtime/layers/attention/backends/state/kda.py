@@ -170,30 +170,8 @@ def _pack_token_spans(
 
 
 class KdaAttnBackend(CapacityPrefillBackend):
-    """Attention backend for KDA linear attention layers (Kimi-K3).
-
-    Everything generic to linear attention -- state paging and cache groups --
-    is inherited. Decode and speculative verify share deferred commitment.
-    Executing requests keep FP32 replay records, a per-layer pre-convolution
-    ring (window + 3 raw QKV rows) and one shared replay state (accepted count
-    and ring head) per execution slot (``bind_execution_slots``), outside the
-    cache arena, so the workspace scales with ``max_bs`` rather than resident
-    requests; cache pages hold only dense checkpoints. Verify reads its
-    convolution history from the slot's ring and writes its candidates' rows
-    there. A decode commit publishes each continuing request's accepted count
-    and next ring head in one launch without writing a block (or folds the
-    records, writes the ring's last three accepted inputs into the live
-    convolution state and clears the replay state when the request ends);
-    retraction folds both in one cross-layer launch before imaging, and a
-    prefill continuation materializes them before the scan. Before each verify
-    round, one launch over every layer readies each live block and seeds any
-    unseeded ring from its source block's convolution state
-    (``_prepare_retained_history``). Standard decode is a one-token window
-    with one accepted token.
-    KDA also replaces the scan seams: its decay gate is
-    per-channel (a low-rank ``f_a``/``f_b`` projection plus raw beta logits)
-    where GDN's is scalar per head, and its decode/verify kernels can fuse
-    the conv, the gate GEMV and the recurrence into a single launch.
+    """KDA attention backend supporting FlashInfer/CuTe/cuDNN prefill and retained-history
+    speculative verify with per-execution-slot FP32 records and pre-convolution rings.
     """
 
     # Execution-slot workspace (never imaged): between materializations a
@@ -530,14 +508,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
-        """Fold each victim's accepted records and ring inputs into its State block.
-
-        Each group in ``state_folds`` maps to an ``(n, 2)`` int32 CPU tensor of
-        ``(page_id, execution_slot)``. One cross-layer launch folds accepted
-        records into the block's recurrent state and writes a seeded ring's
-        last three inputs into its convolution state; a second clears the
-        listed execution slots' shared counts and ring states once.
-        """
+        """Fold listed victim slots' records and seeded ring taps into live pages, then reset replay state."""
         if self._retained_records is None or not state_folds:
             return
         group_starts = [0]
@@ -670,10 +641,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return self._state_components(self._state_layer_ids()[0])[1].shape[0]
 
     def _allocate_replay_workspace(self) -> None:
-        """Allocate the execution-slot records and rings before eager or graph execution.
-
-        Batch refreshes reuse these buffers; binding a pool resets them.
-        """
+        """Allocate per-slot retained records, pre-convolution rings, replay state, and commit descriptors."""
         if self._replay_workspace_ready:
             return
         layer_ids = tuple(self._state_layer_ids())
@@ -952,13 +920,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def _fuses_producers(
         self, heads: int, head_dim: int, draft_token_num: int, batch_size: int
     ) -> bool:
-        """``kda_fused_paged_verify_fuses_producers`` for this backend's dtype and layout.
-
-        ``KdaFusesProducersMemo`` reuses an answer only while kernel selection
-        would still pick the kernel it was read from (no active override, same
-        platform, unchanged registry and policy), so it always equals a fresh
-        call.
-        """
+        """Query ``KdaFusesProducersMemo`` for whether the active verify kernel fuses conv and gate producers."""
         return self._verify_fused_producers(
             self.dtype,
             recurrent_layout=self.kda_recurrent_layout,
@@ -998,12 +960,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         lower_bound: float | None,
         output_norm: KdaOutputNorm | None,
     ) -> torch.Tensor:
-        """Write private candidates; acceptance publishes the selected prefix.
-
-        The convolution reads each request's history from its execution slot's
-        pre-convolution ring, not from ``conv_comp``: the prepare seeded the
-        ring from the source block where it held no rows.
-        """
+        """Run retained verify (fused or split producers) reading/writing the slot's pre-convolution ring."""
         preconv = self._preconv_ring_rows(layer_id, batch_size)
         rows = batch_size * draft_token_num
         heads = value_dim // attn_tp_size // head_v_dim
