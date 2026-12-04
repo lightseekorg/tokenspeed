@@ -2705,7 +2705,8 @@ class KimiLinearMoE(nn.Module):
         # Router (gate+topk) and shared experts run on this stream,
         # overlapped with the main-stream routed chain
         # (down_proj -> fused SiTU MoE -> up_proj). Collectives stay on the default
-        # stream (aux-stream collectives can deadlock across ranks).
+        # stream (aux-stream collectives can deadlock across ranks), except the
+        # <=32-row shared reduce-scatter, which stays in the branch.
         self.stream_fork = StreamFork(alt_stream)
         self.num_experts = config.num_experts
         # Routed-expert slots: the router emits slot ids when a placement is set.

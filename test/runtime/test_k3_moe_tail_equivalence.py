@@ -377,7 +377,7 @@ def test_attention_sum_leaves_the_buffer_before_the_shared_partial(m: int, path:
 
 @collective
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("m", [33, 1025, 8193])
+@pytest.mark.parametrize("m", [1, 32, 33, 1025, 8193])
 def test_shared_branch_overlap_matches_serial_outside_the_decode_graph(m, graph):
     """Eager and prefill-graph forwards overlap the shared branch bit for bit."""
     from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
