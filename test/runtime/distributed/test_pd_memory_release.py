@@ -232,7 +232,7 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         collective_global_num_tokens=[rows] * world,
     )
     executor = ProjectionExecutor(runner, inputs, ctx)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     host = HostDataPlane(
         handle,
         profiler=None,
