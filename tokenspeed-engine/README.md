@@ -108,6 +108,17 @@ updater receives `update_weights(models, version=..., snapshot=...)`. Tensor
 data remains in the SDK's store. Requests without a snapshot use the SDK
 protocol without one.
 
+## Control cancellation
+
+Control replies carry an operation kind but no request identifier. The client
+serializes each kind and retains its turn after caller cancellation until all
+engine replies arrive or the connection closes. Cancelling a caller does not
+cancel a dispatched operation. The operation runs on the client's runtime, so
+shutting down a caller's separate runtime does not release its turn. Any send
+failure closes the connection, including failure at the first engine: a
+timed-out send may still deliver frames, and late replies cannot safely be
+assigned to a subsequent operation.
+
 ## Building
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL

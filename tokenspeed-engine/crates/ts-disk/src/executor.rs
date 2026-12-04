@@ -415,6 +415,60 @@ impl Executor {
         job: Job,
         done: impl FnOnce(JobReport) + Send + 'static,
     ) -> Result<JobId, SubmitError> {
+        let chunks = self.split_job(&job)?;
+        let mut queues = self.shared.queues.lock();
+        if queues.closing() {
+            drop(queues);
+            return Err(SubmitError::Closed);
+        }
+        let id = queues.admit(job.direction, chunks, Box::new(done), Instant::now());
+        drop(queues);
+        self.shared.wake();
+        Ok(JobId(id))
+    }
+
+    /// Validate every job before changing the queue. Assign contiguous job IDs
+    /// in input order under one queue lock, then notify the backend once via
+    /// `wake()`.
+    /// An empty batch succeeds without locking or notifying, even after closing.
+    ///
+    /// On `Ok(ids)`, each callback runs once after its issued requests retire.
+    /// Callbacks can run on an executor thread or during [`Self::cancel`] or
+    /// [`Self::close`], so they must be quick. On `Err`, no jobs are queued
+    /// and the callbacks are dropped without being invoked.
+    pub fn submit_batch<F>(
+        &self,
+        jobs: impl IntoIterator<Item = (Job, F)>,
+    ) -> Result<Vec<JobId>, SubmitError>
+    where
+        F: FnOnce(JobReport) + Send + 'static,
+    {
+        let prepared = jobs
+            .into_iter()
+            .map(|(job, done)| {
+                let chunks = self.split_job(&job)?;
+                Ok((job.direction, chunks, Box::new(done) as dispatch::Done))
+            })
+            .collect::<Result<Vec<_>, SubmitError>>()?;
+        if prepared.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut submitted = Vec::with_capacity(prepared.len());
+        let mut queues = self.shared.queues.lock();
+        if queues.closing() {
+            drop(queues);
+            return Err(SubmitError::Closed);
+        }
+        let now = Instant::now();
+        for (direction, chunks, done) in prepared {
+            submitted.push(JobId(queues.admit(direction, chunks, done, now)));
+        }
+        drop(queues);
+        self.shared.wake();
+        Ok(submitted)
+    }
+
+    fn split_job(&self, job: &Job) -> Result<Vec<Chunk>, SubmitError> {
         if job.ios.is_empty() {
             return Err(SubmitError::Empty);
         }
@@ -440,14 +494,7 @@ impl Executor {
                 .ok_or(SubmitError::Unregistered(io))?;
             chunks.extend(split);
         }
-        let mut queues = self.shared.queues.lock();
-        if queues.closing() {
-            return Err(SubmitError::Closed);
-        }
-        let id = queues.admit(job.direction, chunks, Box::new(done), Instant::now());
-        drop(queues);
-        self.shared.wake();
-        Ok(JobId(id))
+        Ok(chunks)
     }
 
     /// Issue no more of `job`. It still reports, with
