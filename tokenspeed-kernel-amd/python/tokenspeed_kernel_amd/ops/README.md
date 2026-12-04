@@ -65,6 +65,28 @@ only where neither exists, and follow these rules:
 `tokenspeed-kernel/test/amd/gfx950/ops/test_inline_asm_gfx950.py` lists the
 allowed helpers and checks these rules on the compiled kernels.
 
+### Cache hints (gfx950)
+
+A load's non-temporal (`nt`) bit decides how fast a large stream moves and
+whether it evicts the small data other programs re-read. Both
+`cdna4.CachePolicy(nontemporal=True)` and the legacy `cache=".cg"` /
+`cache_modifier=".cg"` set it (`.cg` adds `sc0`; they measure the same).
+Measured on MI350X (cold 1 GB BF16 stream, whole GPU): register loads,
+direct-to-LDS copies and loads in an MFMA operand layout all stop near
+4.2 TB/s without the hint; with it register and direct-to-LDS loads reach
+5.8-5.9 TB/s (operand-layout loads 5.0) once a CU keeps 24-32 KB in flight.
+
+- Data a launch reads once (weights, recurrent states, the scale words
+  that stream with a weight, single-use logits or values) loads with `nt`.
+  Without it the stream also evicts the activations every column tile
+  re-reads: the GDN verify ran 2x slower at 64 requests, the MoE decode
+  stages 1.15-1.2x, the decode GEMM up to 1.6x.
+- Data several programs re-read (activations, a small weight that several
+  row tiles read from L2) keeps the default policy: `nt` on a 0.3-1 MB
+  shared-expert weight read by 4-8 row tiles was 5-20% slower.
+- Stores gain nothing from `nt` in a streaming copy (4.6 vs 4.8 TB/s plain),
+  and `scope=` coherence bits (`sc1`, `sc0 sc1`) make loads no faster.
+
 ## GEMM
 
 ### gfx950 BF16 projections with FP32 output
@@ -110,18 +132,33 @@ Qwen3.8-Flash-Next decode batches.
 - The prefill kernel takes any `M` and `N`; `K` must be a multiple of 128 and
   at least 256.
 - Automatic selection uses the prefill kernel for the Kimi K3 projection shapes
+  and the Qwen4-35B-A3B TP1 GDN in_proj, attention QKV and attention o_proj
   in `_PREFILL_SHAPES` when its workgroups, one 256x256 output block per CU,
-  keep most CUs busy. Long reductions past two rounds of workgroups also need
-  nearly every CU busy.
+  keep most CUs busy. Long reductions past two rounds of workgroups also
+  need nearly every CU busy (o_proj: 6145-8192 and 12545-16384 rows).
+- On MI350X the prefill kernel issues MFMAs in 96-97% of its loop's cycles
+  (in-kernel timestamps), so its 1.0-1.1 PFLOP/s is not a schedule limit: the
+  shader clock under this load is 1.2-1.45 GHz (power management), and per
+  tile the prologue and the store add 16% to the loop, and partial rounds
+  of workgroups the rest. hipBLASLt sits at the same place (0.97-1.03x at
+  4096-16384 rows of in_proj, QKV, PLE KV and MTP fc).
 - The decode kernel takes contiguous inputs with `2 <= M <= 512` and writes BF16
   or FP32 (the MoE router). It runs only `(N, K)` and M buckets
-  (`4, 8, 16, 32, 64, 128, 256, 512`) with a measured config in
-  `_DECODE_CONFIGS`. A shape may also list finer bounds inside a bucket
+  (`4, 8, 16, 32, 64, 128, 256, 512`) with a config: a measured one in
+  `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
+  `_derived_decode_config` computes from the bucket, the weight shape and the
+  CU count. A measured shape may also list finer bounds inside a bucket
   (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
   so a few rows past a power of two do not take the next bucket's tiles. Each
-  entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts its
-  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
-  Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions.
+  measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts
+  its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
+  Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions. Each
+  derived bucket beat `torch.mm` at every row count timed inside it
+  (Qwen4-35B-A3B TP1 MoE router), in cold-cache graph replay on MI350X. The
+  Qwen4 GDN out_proj / attention o_proj and MTP fc beat hipBLASLt here too,
+  but the stream, register-staged and direct-to-LDS BF16 GEMMs beat this
+  kernel at every one of those rows, so it has no bucket for them; the QSA
+  indexer's 17-64 rows went to the stream GEMM the same way.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -154,7 +191,30 @@ grouped tile ordering distributes adjacent output tiles across the eight XCDs.
 Decode GEMMs are weight-bandwidth bound, so the decode kernel uses 16- to
 128-row tiles over one- to three-buffer LDS pipelines and splits K when the
 output alone has too few tiles to fill the GPU. Tiles whose operands fill
-`4096 / BLOCK_K` rows can run on eight waves. When a program's K range has at
+`4096 / BLOCK_K` rows can run on eight waves. The weight copies are
+non-temporal (`WEIGHT_NT`, the `nt` cache bit; only the decode launcher sets
+it) in the M buckets whose rows fit one row tile, which read each weight
+byte once: without the hint the weight stream evicts the activation every
+column tile re-reads, and those launches ran 2-45% slower on MI350X (Kimi K3
+LM head and KDA projections, Muse post-expert, Qwen3.8 MTP fc, Qwen4
+router). A bucket with more rows than a tile reads the weight once per row
+tile and keeps cached copies: non-temporal ones ran 5-26% slower there
+(Kimi K3 shared gate/up at 48-96 rows of 32-row tiles, Qwen3.8 MTP fc at
+64 rows, Qwen4 router at 128-256 rows), unless it measured faster
+non-temporal and is listed in `_DECODE_NT_ROW_TILE_BUCKETS` (Kimi K3 shared
+down at 72-96 rows of 64-row tiles: 11.2 against 12.3-12.7 us). The hint
+follows the bucket, not the row count, so a bucket keeps one binary.
+A derived config applies the bandwidth model
+of the gfx950 Gluon tutorials (a CU needs about 24-32 KB of non-temporal
+loads in flight to stream at the whole-GPU ceiling, so the rate grows with
+the busy CUs, and each program pays one memory round trip before its first
+MFMA): 32-row tiles for
+up to 32 rows and 64-row tiles above, 32-wide column tiles (16-wide for
+weights of at most 1024 rows under 64-row tiles), `SPLIT_K` doubled while
+the programs still fit one per CU and each split keeps at least 256 of K,
+and each split's range issued as at most eight K tiles up front (one LDS
+buffer each, within three quarters of the LDS) or streamed through three
+buffers when deeper. When a program's K range has at
 most eight tiles, it can instead give each tile its own LDS buffer and issue
 every copy up front, waiting on one memory round trip rather than one per
 refilled buffer; longer ranges run those buffers as a ring that keeps all but
@@ -169,7 +229,11 @@ split order with cache-bypassing loads, writes C, and resets the counter, so
 one launch does both phases without an acquire-release fence and results are
 deterministic. The caller passes the counters zeroed and gets them back zeroed
 (`gemm/splitk.py`);
-`gluon_mm_a16w16_decode_num_counters_gfx950` sizes them. Tiles with at least
+`gluon_mm_a16w16_decode_num_counters_gfx950` sizes them. The counters sit 64
+bytes apart (`SPLITK_COUNTER_STRIDE`): packed counters serialize the tiles'
+atomics on one cache line. The router gate GEMM (256 x 2048) went from 5.10 /
+5.43 / 5.63 / 5.74 us to 4.78 / 4.44 / 4.66 / 4.98 us at 32 / 64 / 128 / 256
+rows. Tiles with at least
 eight outputs per lane store C through a row-contiguous layout, 16 bytes per
 lane. An optional XCD remap keeps the M tiles that share a weight tile on one
 XCD's L2.
@@ -397,8 +461,11 @@ decode batches, `1 <= M <= 16`, with one program per CU.
 - Automatic selection (`gemm.mv`, which `gemm.mm` takes for BF16 decode rows)
   uses it only for the `(N, K)` shapes and M buckets (1, 2-4, 5-16) listed in
   `_PREFERRED_BUCKETS`, where it beat the default (Torch's skinny GEMM at one
-  row, the decode GEMM or hipBLASLt above) in cold-cache standalone sweeps.
-  Direct calls take any supported shape.
+  row, the decode GEMM or hipBLASLt above) in cold-cache standalone sweeps
+  (Qwen4-35B-A3B TP1: the MTP draft layer's shared expert, gate|up 1024 x
+  2048 and down 2048 x 512, at 1-16 rows, 0.64-0.85x of hipBLASLt; the down's
+  1-4 rows tie it at the 3.7 us launch floor). Direct calls take any
+  supported shape.
 - Two rows of a shape with a measured row-CTA tile (`_ROWS_CONFIGS`) keep
   that tile.
 - One binary per (shape, M bucket): M = 1, and M = 2-16 (M = 2-4 and 5-16
@@ -410,16 +477,18 @@ decode batches, `1 <= M <= 16`, with one program per CU.
 #### Algorithm
 
 A program computes `rows = cdiv(N, CUs)` consecutive outputs over full K for
-every row of `x`, padded to a power-of-2 block of `BLOCK_N` rows. For the
-shapes and row buckets in `_ROWS_PER_PROGRAM`, a measured tile height
-replaces it: shorter tiles launch several programs per CU, which keeps more
-weight bytes in flight on each CU and trims the power-of-2 padding (a
-16480-wide projection on 256 CUs takes 65 rows a CU, a half-masked 128-row
-block). Other outputs wider than 32 columns a CU at M >= 2 split into
-several programs a CU: 16 columns over eight waves at M = 2-4, 32 columns
-above; one 64-256 column tile a CU ran up to 5x slower than hipBLASLt there.
-From M = 2 results do not depend on `rows`: each output's MFMA chain is
-fixed by the constexprs alone.
+every row of `x`, padded to a power-of-2 block of `BLOCK_N` rows, and for one
+row at most 64 (`_MAX_ROWS_PER_PROGRAM`): a wider weight, such as a 248320-wide
+LM head, launches several 64-row programs per CU, as one 970-row program per CU
+spilled its weight registers and ran ten times slower. For the shapes and row
+buckets in `_ROWS_PER_PROGRAM`, a measured tile height replaces it: shorter
+tiles launch several programs per CU, which keeps more weight bytes in flight
+on each CU and trims the power-of-2 padding (a 16480-wide projection on 256 CUs
+takes 65 rows a CU, a half-masked 128-row block). Other outputs wider than 32
+columns a CU at M >= 2 split into several programs a CU: 16 columns over eight
+waves at M = 2-4, 32 columns above; one 64-256 column tile a CU ran up to 5x
+slower than hipBLASLt there. From M = 2 results do not depend on `rows`: each
+output's MFMA chain is fixed by the constexprs alone.
 
 - M = 1 (FMA tile): waves split the rows; a lane loads 16 bytes of every
   512-element K chunk, so one load instruction reads 1 KB of a row. Lanes keep
