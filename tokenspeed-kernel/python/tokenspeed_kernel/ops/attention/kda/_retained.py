@@ -138,7 +138,7 @@ def materialize(
     recurrent_layout,
     conv_pool,
     qkv_ring,
-    qkv_ring_state,
+    retained_slot_state,
 ):
     """Materialize accepted retained records and seeded ring taps into gathered state."""
     slots, heads, capacity, values = history.correction.shape
@@ -159,6 +159,9 @@ def materialize(
         raise ValueError(
             "gathered recurrent state and source indices must match retained history"
         )
+    _check_retained_slot_state(
+        retained_slot_state, slots=slots, device=recurrent.device
+    )
     if (
         qkv_ring.ndim != 3
         or qkv_ring.shape[0] != slots
@@ -167,16 +170,11 @@ def materialize(
         or conv_pool.ndim != 3
         or conv_pool.shape[1:] != (qkv_ring.shape[2], 3)
         or conv_pool.dtype != qkv_ring.dtype
-        or qkv_ring_state.shape != (slots, 1)
-        or qkv_ring_state.dtype != torch.int32
-        or any(
-            x.device != recurrent.device for x in (conv_pool, qkv_ring, qkv_ring_state)
-        )
+        or any(x.device != recurrent.device for x in (conv_pool, qkv_ring))
     ):
         raise ValueError(
-            "convolution pool [pages, channels, 3], pre-convolution ring "
-            "[record slots, window + 3, channels] and INT32 [record slots, 1] "
-            "ring state must match the retained history"
+            "convolution pool [pages, channels, 3] and pre-convolution ring "
+            "[record slots, window + 3, channels] must match the retained history"
         )
     if rows == 0:
         return
@@ -186,27 +184,26 @@ def materialize(
         history.correction,
         history.key,
         history.decay,
-        history.length,
+        retained_slot_state,
         source_indices,
+        history.live_state_indices,
         history.record_slots,
+        conv_pool,
+        qkv_ring,
         recurrent.stride(),
         history.correction.stride(),
         history.key.stride(),
         history.decay.stride(),
-        history.length.stride(0),
-        source_indices.stride(0),
-        history.record_slots.stride(0),
-        slots,
-        conv_pool,
-        qkv_ring,
-        qkv_ring_state,
-        history.live_state_indices,
-        history.live_state_indices.stride(0),
-        conv_pool.shape[0],
         conv_pool.stride(),
-        qkv_ring.stride(0),
-        qkv_ring.stride(1),
-        qkv_ring_state.stride(0),
+        (qkv_ring.stride(0), qkv_ring.stride(1)),
+        (
+            retained_slot_state.stride(0),
+            source_indices.stride(0),
+            history.live_state_indices.stride(0),
+            history.record_slots.stride(0),
+        ),
+        slots,
+        conv_pool.shape[0],
         K=keys,
         V=values,
         CAPACITY=capacity,

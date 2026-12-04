@@ -51,15 +51,11 @@ _FOLD_RECORDS = tl.constexpr(8)
         "u_strides",
         "k_strides",
         "d_strides",
-        "length_stride",
-        "source_stride",
-        "slot_stride",
+        "conv_strides",
+        "qkv_ring_strides",
+        "vec_strides",
         "slots",
-        "live_stride",
         "conv_pages",
-        "qkv_ring_slot_stride",
-        "qkv_ring_row_stride",
-        "qkv_ring_state_stride",
     ]
 )
 def retained_materialize_kernel(
@@ -67,27 +63,21 @@ def retained_materialize_kernel(
     u,
     key,
     decay,
-    length,
+    retained_slot_state,
     sources,
+    lives,
     record_slots,
+    conv,
+    qkv_ring,
     state_strides,
     u_strides,
     k_strides,
     d_strides,
-    length_stride,
-    source_stride,
-    slot_stride,
-    slots,
-    conv,
-    qkv_ring,
-    qkv_ring_state,
-    lives,
-    live_stride,
-    conv_pages,
     conv_strides,
-    qkv_ring_slot_stride,
-    qkv_ring_row_stride,
-    qkv_ring_state_stride,
+    qkv_ring_strides,
+    vec_strides,
+    slots,
+    conv_pages,
     K: tl.constexpr,
     V: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -96,21 +86,28 @@ def retained_materialize_kernel(
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    slot_state_stride, source_stride, live_stride, slot_stride = (
+        vec_strides[0],
+        vec_strides[1],
+        vec_strides[2],
+        vec_strides[3],
+    )
     row, head = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     source = tl.load(sources + row * source_stride).to(tl.int64)
     slot = tl.load(record_slots + row * slot_stride).to(tl.int64)
     valid = (source > 0) & (slot >= 0) & (slot < slots)
-    count = tl.load(length + slot * length_stride, mask=valid, other=0)
+    slot_state = retained_slot_state + slot * slot_state_stride
+    count = tl.load(slot_state, mask=valid, other=0)
     # A seeded ring holds the slot's last three accepted inputs, which the
     # live page's convolution state may lack: the row's programs copy them,
     # BLOCK channels at a time.
     live = tl.load(lives + row * live_stride, mask=valid, other=0).to(tl.int64)
-    seeded = tl.load(qkv_ring_state + slot * qkv_ring_state_stride, mask=valid, other=0)
+    seeded = tl.load(slot_state + 1, mask=valid, other=0)
     if valid & (seeded > 0) & (live > 0) & (live < conv_pages):
         blocks = tl.num_programs(2)
         retained_materialize_conv(
-            qkv_ring + slot * qkv_ring_slot_stride,
-            qkv_ring_row_stride,
+            qkv_ring + slot * qkv_ring_strides[0],
+            qkv_ring_strides[1],
             conv + live * conv_strides[0],
             conv_strides[1],
             conv_strides[2],

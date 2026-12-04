@@ -154,7 +154,7 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
         recurrent_layout=layout,
         conv_pool=conv,
         qkv_ring=ring,
-        qkv_ring_state=retained_slot_state(history)[:, 1:],
+        retained_slot_state=retained_slot_state(history),
     )
     torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
@@ -419,7 +419,7 @@ def test_materialize_rectangular_rows_use_request_slots_and_keep_counts(layout):
         recurrent_layout=layout,
         conv_pool=conv_pool,
         qkv_ring=qkv_ring,
-        qkv_ring_state=retained_slot_state(history)[:, 1:],
+        retained_slot_state=retained_slot_state(history),
     )
     torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
     assert history.length[:, 0].tolist() == [1, 0, 3]
@@ -990,7 +990,7 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         recurrent_layout="v_major",
         conv_pool=conv,
         qkv_ring=qkv_ring.rows,
-        qkv_ring_state=retained_slot_state(history)[:, 1:],
+        retained_slot_state=retained_slot_state(history),
     )
     torch.testing.assert_close(
         endpoint, torch.stack(expected_final), atol=2e-4, rtol=1e-2
@@ -1907,7 +1907,7 @@ def test_materialize_invalid_count_leaves_state_untouched(bad_count):
         recurrent_layout="v_major",
         conv_pool=conv_pool,
         qkv_ring=qkv_ring,
-        qkv_ring_state=retained_slot_state(history_sub)[:, 1:],
+        retained_slot_state=retained_slot_state(history_sub),
     )
     torch.testing.assert_close(gathered[0], before[0], atol=0, rtol=0)
 

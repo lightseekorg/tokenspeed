@@ -622,7 +622,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 recurrent_layout=self.kda_recurrent_layout,
                 conv_pool=conv_states,
                 qkv_ring=self._layer_qkv_ring(layer_id),
-                qkv_ring_state=self._retained_slot_state[:, 1:],
+                retained_slot_state=self._retained_slot_state,
             )
             # The scan starts from the gathered logical state and stores a
             # dense one into the live page, so these rows' execution slots

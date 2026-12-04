@@ -965,7 +965,7 @@ def kda_materialize_retained_state(
     recurrent_layout: str,
     conv_pool: torch.Tensor,
     qkv_ring: torch.Tensor,
-    qkv_ring_state: torch.Tensor,
+    retained_slot_state: torch.Tensor,
 ) -> None:
     """Apply accepted retained records to gathered ``recurrent`` state in place and
     copy seeded ring taps into live ``conv_pool`` pages. Leaves ``retained_slot_state`` unchanged.
@@ -979,7 +979,7 @@ def kda_materialize_retained_state(
         recurrent_layout=recurrent_layout,
         conv_pool=conv_pool,
         qkv_ring=qkv_ring,
-        qkv_ring_state=qkv_ring_state,
+        retained_slot_state=retained_slot_state,
     )
 
 
