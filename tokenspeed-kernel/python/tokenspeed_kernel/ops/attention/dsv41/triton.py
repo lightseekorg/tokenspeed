@@ -1503,7 +1503,66 @@ def _swa_rope_insert(
     HAS_OUT: tl.constexpr,
     PREFILL_COUNTS=None,
 ):
-    token = tl.program_id(0).to(tl.int64)
+    _swa_rope_insert_row(
+        tl.program_id(0).to(tl.int64),
+        X,
+        W,
+        EPS,
+        HAS_NORM,
+        POS,
+        CS,
+        CACHE,
+        SLOTS,
+        OUT,
+        X0,
+        X1,
+        POS0,
+        CS0,
+        C0,
+        S0,
+        O0,
+        O1,
+        P,
+        NP,
+        MAX_POS,
+        GROUP,
+        VALUES,
+        SCALE_BYTES,
+        HAS_OUT,
+        PREFILL_COUNTS,
+    )
+
+
+@triton.jit
+def _swa_rope_insert_row(
+    token,
+    X,
+    W,
+    EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    POS,
+    CS,
+    CACHE,
+    SLOTS,
+    OUT,
+    X0,
+    X1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    O0,
+    O1: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+    HAS_OUT: tl.constexpr,
+    PREFILL_COUNTS,
+):
+    """Token ``token``'s SWA row of :func:`_swa_rope_insert`."""
     if PREFILL_COUNTS is not None:
         if token >= tl.load(PREFILL_COUNTS + 1):
             return
@@ -1799,8 +1858,42 @@ def _rope_pad_query(
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
 ):
-    token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    _rope_pad_query_head(
+        tl.program_id(0).to(tl.int64),
+        tl.program_id(1).to(tl.int64),
+        X,
+        POS,
+        CS,
+        OUT,
+        X0,
+        X1,
+        P0,
+        CS0,
+        H,
+        HP,
+        R,
+        MAX_POS,
+    )
+
+
+@triton.jit
+def _rope_pad_query_head(
+    token,
+    head,
+    X,
+    POS,
+    CS,
+    OUT,
+    X0: tl.constexpr,
+    X1: tl.constexpr,
+    P0: tl.constexpr,
+    CS0: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    R: tl.constexpr,
+    MAX_POS: tl.constexpr,
+):
+    """Head ``head`` of token ``token`` of :func:`_rope_pad_query`."""
     d = tl.arange(0, 512)
     position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
     valid_position = position < MAX_POS
@@ -1845,6 +1938,174 @@ def _launch_query(values, positions, cache, output, heads_to_write):
             hp,
             cache.shape[1],
             cache.shape[0],
+            num_warps=4,
+            enable_fp_fusion=False,
+            debug=True,
+        )
+    return output
+
+
+@triton.jit(
+    do_not_specialize=["NP"], do_not_specialize_on_alignment=["SWA_POS", "SLOTS"]
+)
+def _rope_pad_query_swa_insert(
+    Q,
+    Q_POS,
+    Q_CS,
+    Q_OUT,
+    Q0: tl.constexpr,
+    Q1: tl.constexpr,
+    QP0: tl.constexpr,
+    Q_CS0: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    R: tl.constexpr,
+    Q_MAX_POS: tl.constexpr,
+    HEADS: tl.constexpr,
+    X,
+    W,
+    EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    SWA_POS,
+    CS,
+    CACHE,
+    SLOTS,
+    X0,
+    X1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+):
+    """:func:`_rope_pad_query` (programs ``(t, h < HEADS)``) and
+    :func:`_swa_rope_insert` without ``out`` (programs ``(t, HEADS)``) in one
+    launch, each program bit for bit its kernel's."""
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    if head < HEADS:
+        _rope_pad_query_head(
+            token, head, Q, Q_POS, Q_CS, Q_OUT, Q0, Q1, QP0, Q_CS0, H, HP, R, Q_MAX_POS
+        )
+    else:
+        _swa_rope_insert_row(
+            token,
+            X,
+            W,
+            EPS,
+            HAS_NORM,
+            SWA_POS,
+            CS,
+            CACHE,
+            SLOTS,
+            X,
+            X0,
+            X1,
+            POS0,
+            CS0,
+            C0,
+            S0,
+            0,
+            0,
+            P,
+            NP,
+            MAX_POS,
+            GROUP,
+            VALUES,
+            SCALE_BYTES,
+            False,
+            None,
+        )
+
+
+@_register_rope("dsv41_rope_pad_query_swa_scatter")
+def rope_pad_query_swa_scatter(
+    values,
+    positions,
+    cache,
+    swa,
+    swa_positions,
+    swa_cos_sin_cache,
+    swa_cache,
+    slots,
+    cache_format,
+    norm_weight,
+    norm_eps,
+    heads_out=None,
+):
+    n, h, _ = values.shape
+    hp = (64 if h <= 64 else 128) if heads_out is None else heads_out
+    if hp < h:
+        raise ValueError(f"heads_out {hp} is below the query's {h} heads")
+    output = torch.empty((n, hp, 512), dtype=values.dtype, device=values.device)
+    if cache_format not in _PAGED_FORMATS["swa"].values():
+        raise ValueError(f"{cache_format!r} is not a SWA row format")
+    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
+    _cache(swa_cache, cache_format)
+    _same_device(swa, (swa_positions, swa_cos_sin_cache, swa_cache, slots, norm_weight))
+    if norm_weight is not None and (
+        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or norm_eps <= 0
+    ):
+        raise ValueError(
+            "SWA normalization requires contiguous [512] weights and positive epsilon"
+        )
+    if swa.dtype != torch.bfloat16 or swa.shape != (n, 512):
+        raise ValueError("SWA values must be BF16 [tokens,512], a row a query token")
+    _integers(swa_positions, swa.shape[:1], "positions")
+    _integers(slots, swa.shape[:1], "slots")
+    if (
+        swa_cos_sin_cache.ndim != 2
+        or swa_cos_sin_cache.shape[1] != 64
+        or swa_cos_sin_cache.dtype != torch.float32
+        or swa_cos_sin_cache.stride(1) != 1
+    ):
+        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
+    if swa_cache.stride(1) != row_bytes or swa_cache.stride(2) != 1:
+        raise ValueError("Fused SWA requires contiguous page bytes")
+    page_size = 64
+    swa_cache = swa_cache.as_strided(
+        (swa_cache.shape[0], page_size * row_bytes), (swa_cache.stride(0), 1)
+    )
+    if n:
+        _rope_pad_query_swa_insert[(n, hp + 1)](
+            values,
+            positions,
+            cache,
+            output,
+            values.stride(0),
+            values.stride(1),
+            positions.stride(0),
+            cache.stride(0),
+            h,
+            hp,
+            cache.shape[1],
+            cache.shape[0],
+            hp,
+            swa,
+            norm_weight,
+            norm_eps,
+            norm_weight is not None,
+            swa_positions,
+            swa_cos_sin_cache,
+            swa_cache,
+            slots,
+            swa.stride(0),
+            swa.stride(1),
+            swa_positions.stride(0),
+            swa_cos_sin_cache.stride(0),
+            swa_cache.stride(0),
+            slots.stride(0),
+            page_size,
+            swa_cache.shape[0],
+            swa_cos_sin_cache.shape[0],
+            group,
+            value_bytes,
+            _scale_bytes(cache_format),
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,

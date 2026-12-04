@@ -2091,16 +2091,6 @@ class DeepseekV41Attention(nn.Module):
             else:
                 q = qr.new_empty((0, self.n_local_heads * self.head_dim))
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-            if (
-                not fused_decode
-                and q.is_cuda
-                and mode.is_decode()
-                and self.head_dim == 512
-                and self.n_local_heads != self.n_kernel_heads
-            ):
-                q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
-            elif not fused_decode and q.shape[0]:
-                q = self.rotary_emb.apply_owned(q, positions, False)
             swa_rope_cache = None
             swa_norm_weight = None
             if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
@@ -2117,11 +2107,51 @@ class DeepseekV41Attention(nn.Module):
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
+            swa_written = False
+            if (
+                not fused_decode
+                and q.is_cuda
+                and mode.is_decode()
+                and self.head_dim == 512
+                and self.n_local_heads != self.n_kernel_heads
+            ):
+                padded = None
+                # The query's RoPE and this step's SWA rows in one launch, on
+                # a backend that offers it.
+                write_with_query = getattr(backend, "write_decode_swa_with_query", None)
+                if (
+                    write_with_query is not None
+                    and swa_norm_weight is not None
+                    and rows.keep_rows is None
+                    and query_gather is None
+                ):
+                    padded = write_with_query(
+                        self.layer_id,
+                        swa,
+                        q,
+                        positions,
+                        requests,
+                        mode,
+                        swa_rope_cache=swa_rope_cache,
+                        swa_norm_weight=swa_norm_weight,
+                        swa_norm_eps=self.kv_norm.variance_epsilon,
+                    )
+                swa_written = padded is not None
+                q = (
+                    padded
+                    if swa_written
+                    else rope_pad_query(
+                        q, positions, self.rotary_emb.cos_sin_cache, None
+                    )
+                )
+            elif not fused_decode and q.shape[0]:
+                q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
                 and self.is_index_source
                 and rows.keep_rows is None
                 and query_gather is None
+                and not swa_written
             ):
                 # Publish this step's SWA rows on the main stream while the
                 # index branch still runs; forward_v41 then skips its write.
