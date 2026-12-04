@@ -509,6 +509,9 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
+graph filler and unused workspace rows together without additional storage.
+
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
 its DSpark drafter's block rows, where a row mask would need one per row
