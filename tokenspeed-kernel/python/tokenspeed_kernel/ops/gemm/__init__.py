@@ -2394,8 +2394,10 @@ def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
     return split_fp32_weight_bf16x3(weight)
 
 
-# Rows one weight-only FP8 GEMV launch takes; larger calls run in chunks.
-MV_FP8_WEIGHT_MAX_M = 32
+# Rows one weight-only FP8 selection takes; larger calls run in chunks. A
+# registered kernel may split its rows further (the gfx950 GEMV launches 32
+# rows at a time unless the streaming GEMM takes the weight).
+MV_FP8_WEIGHT_MAX_M = 64
 
 
 def mv_fp8_weight(
@@ -2408,9 +2410,9 @@ def mv_fp8_weight(
 
     The weight is E4M3 with one FP32 scale per row (output channel), as a
     16-bit weight quantizes once at load. Up to ``MV_FP8_WEIGHT_MAX_M`` rows
-    take a registered GEMV that reads the weight once, or the Torch
-    reference, which upcasts the weight in chunks; more rows run as chunks of
-    that many.
+    take one registered kernel, which reads the weight once or in a few
+    passes, or the Torch reference, which upcasts the weight in chunks; more
+    rows run as chunks of that many.
 
     Args:
         x: ``[M, K]`` 16-bit activations.
@@ -2430,8 +2432,6 @@ def mv_fp8_weight(
     if not x.is_contiguous():
         x = x.contiguous()
     if m > MV_FP8_WEIGHT_MAX_M:
-        # Each chunk re-reads the weight: past this many rows the one-launch
-        # GEMV measured slower than chunks of it (and than a BF16 GEMM).
         for start in range(0, m, MV_FP8_WEIGHT_MAX_M):
             stop = min(start + MV_FP8_WEIGHT_MAX_M, m)
             mv_fp8_weight(x[start:stop], weight, weight_scale, out[start:stop])
@@ -2440,7 +2440,17 @@ def mv_fp8_weight(
         "gemm",
         "mv_fp8_weight",
         mv_fp8_weight_signature(x.dtype),
-        traits={"m": m, "n": n, "k": k},
+        traits={
+            "m": m,
+            "n": n,
+            "k": k,
+            # Offset views can break the alignment a streaming kernel needs;
+            # it also writes whole contiguous output rows.
+            "operands_aligned_16": x.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+            and weight_scale.data_ptr() % 16 == 0,
+            "out_aligned_16": out.data_ptr() % 16 == 0 and out.is_contiguous(),
+        },
     )
     return kernel(x, weight, weight_scale, out)
 

@@ -234,6 +234,23 @@ _A16W8_PREFERRED_MAX_M: dict[tuple[int, int], int] = {
     (2560, 6144): 16,  # the W8A8 GEMM is faster from 32 rows
     (13312, 2560): 32,
     (640, 2560): 32,
+    # Qwen4-35B-A3B TP1, audited with the unbiased harness (weights
+    # rotated over >= 2 GB, graph replay, Proton device time summed
+    # over the call's kernels; FP8 attention weights). Against the token quantizer plus
+    # the skinny FP8 GEMM (11.1-13.9 us at 5-32 rows; three launches) the GEMV
+    # is faster up to 20 rows on the input projection and QKV (8.2-11.0 us
+    # vs 11.5-11.9; they tie at 24), as the server's eager profiles confirm
+    # (0.89x at 8 rows on two GPUs). The output projection (16) and the
+    # indexer (32) stay: the harness has the GEMV 19-35% faster up to 32 and
+    # 64 rows (graph replay charges the chain its two extra launches, 13.9 us
+    # against 11.3 us), but the eager profile, which omits those launches,
+    # has it 13-25% slower (12.1 against 10.8 us at 32 rows, 12.5 against 10.0 us at
+    # 64), and graph-mode throughput is too noisy here (+-8% between
+    # runs) to settle them: no change without both agreeing.
+    (2048, 4096): 16,
+    (640, 2048): 32,
+    (12352, 2048): 20,
+    (9216, 2048): 20,
 }
 
 
