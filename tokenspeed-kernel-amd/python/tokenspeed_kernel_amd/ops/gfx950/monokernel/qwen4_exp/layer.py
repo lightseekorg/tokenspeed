@@ -18,20 +18,22 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""One Qwen3.8-Flash-Next decoder layer as one launch, for 1 to ``MAX_ROWS``
-token rows (decode, or the chained rows of a speculative verify: ``Plan.chain``).
+"""One Qwen4-Exp decoder layer (Qwen3.8-Flash-Next, Qwen4-35B-A3B, ...) as one
+launch, for 1 to ``MAX_ROWS`` token rows (decode, or the chained rows of a
+speculative verify: ``Plan.chain``). A plan carries the layer's dimensions
+(``Plan.dims``, ``dims.py``), so each geometry compiles its own launches.
 
 Both layer kinds share the hyper-connection mixers (hc.py), the output
 projection and residual combine (out_proj.py) and the MoE (moe.py):
 
     Gated DeltaNet layer:  [p1 p2] a1 a2 | b1 b3 (gdn.py)                | c1 | m1 m2 m3 m4 m5
-    QSA attention layer:   a1 a2 | q1 q2 q3 q4 q4f q5 q6 (qsa.py) | c1 | m1 m2 m3 m4 m5 [f1 f2]
+    QSA attention layer:   a1 a2 | q1 q2 q3 q4 [q4m] q4f q5 q6 (qsa.py) | c1 | m1 m2 m3 m4 m5 [f1 f2]
 
 ``p1 p2`` are the PLE stages of the layers that have one (ple.py). ``f1 f2``
 are the final mixer of the model, which the launch of the last layer also runs.
 
 A launch reads the input streams ``h_in`` and writes the output streams
-``h_out`` (both BF16 ``[rows, 4 * HIDDEN]``). It also updates the caches of
+``h_out`` (both BF16 ``[rows, 4 * hidden]``). It also updates the caches of
 the layer: the GDN conv and SSM state, the PLE state, or the KV cache and the
 QSA indexer caches. In a verify, it also updates the verify scratch and
 staging of TokenSpeed.
@@ -67,6 +69,11 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
     ple,
     qsa,
 )
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
+    DeltaDims,
+    Dims,
+    QsaDims,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (
     DeltaLayerWeights,
     MoeBf16Weights,
@@ -77,7 +84,9 @@ GRID = 256
 NUM_WARPS = 8
 # s_sleep units (64 clocks each) CTAs without a mixer task wait at the start.
 HEAD_SLEEP = gl.constexpr(32)
-# C1's first CTA. C1 runs on CTAs C1_BASE .. C1_BASE + 159.
+# C1's first CTA: C1 runs on CTAs C1_BASE .. C1_BASE + hidden / 16 - 1. A
+# Gated DeltaNet layer whose B3 takes other CTAs than B1's moves it
+# (delta_plan).
 C1_BASE = 96
 # The routed and shared experts' formats a plan supports: MXFP4 weights and
 # activations (moe.py) or BF16 (moe_bf16.py).
@@ -91,27 +100,49 @@ KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 WARM_TASKS = 28
 
 
+def _mix_base(dims: Dims) -> int:
+    """The base of a mixer's mix stage (A2), on the grid's last CTAs. The
+    first projection (B1 or Q1) fills the grid from the low CTAs, so it has
+    as few tasks as the geometry allows on A2's CTAs, where it would start
+    only after A2."""
+    return GRID - dims.mix_tasks
+
+
+def _up_base(dims: Dims, down_base: int) -> int:
+    """The base of the MXFP4 M4 for M5 at ``down_base``: CTA 93 (its routed
+    tasks then cover M5's CTAs), or later where the shared expert's tasks,
+    which follow the routed ones and end last, would else take CTAs with an
+    M5 task and delay it."""
+    return max(93, down_base + dims.column_tasks - dims.top_k * dims.rank_blocks)
+
+
 def _tail(
-    src: tuple[str, ...], final: bool, rows: int, experts: str, warm_next: bool
+    src: tuple[str, ...],
+    final: bool,
+    rows: int,
+    experts: str,
+    warm_next: bool,
+    out_base: int,
+    dims: Dims,
 ) -> tuple[Stage, ...]:
-    """The output projection, the MLP mixer and the MoE. ``src`` names the
-    mailbox region of the input streams, if any. ``experts`` is the experts'
-    format (:data:`EXPERTS`). With ``warm_next``, warm tasks (``w1``) run
-    first, and M1 starts after their CTAs.
+    """The output projection (C1, at CTA ``out_base``), the MLP mixer and the
+    MoE. ``src`` names the mailbox region of the input streams, if any.
+    ``experts`` is the experts' format (:data:`EXPERTS`). With ``warm_next``,
+    warm tasks (``w1``) run first, and M1 starts after their CTAs.
 
     With ``final``, the model's final mixer runs after the MoE on the output
     streams (M5 also publishes them in region ``h``), on CTAs that are idle
     then, and writes the LM head's input.
     """
     final_mixer = (
-        hc.stages("f_", {"f1": 57, "f2": 0}, rows, ("h",), False) if final else ()
+        hc.stages("f_", {"f1": 57, "f2": 0}, rows, ("h",), False, dims) if final else ()
     )
     if experts not in EXPERTS:
         raise ValueError(f"experts must be one of {EXPERTS}, got {experts!r}")
     mxfp4 = experts == "mxfp4"
     return (
         *((Stage("w1", WARM_TASKS, 0),) if warm_next else ()),
-        *out_proj.stages({"c1": C1_BASE}, "a_", src),
+        *out_proj.stages({"c1": out_base}, "a_", src, dims),
         # The MLP mixer also publishes its row as MXFP4 for MXFP4 experts.
         *hc.stages(
             "m_",
@@ -119,31 +150,38 @@ def _tail(
             rows,
             ("w",),
             mxfp4,
+            dims,
         ),
         *(moe if mxfp4 else moe_bf16).stages(
             # M5 first takes the CTAs after M4's: their M5 weights stream
-            # while M4 runs.
-            {"m3": 28, "m4": 93, "m5": 96},
+            # while M4 runs. The shared expert's M4 tasks take none of M5's
+            # (_up_base).
+            (
+                {"m3": 28, "m4s": 240, "m4": _up_base(dims, 96), "m5": 96}
+                if mxfp4
+                else {"m3": 28, "m4": 93, "m5": 96}
+            ),
             rows,
             "m_",
             "w",
             ("h",) if final else (),
+            dims,
         ),
         *final_mixer,
     )
 
 
-def _regions(attention, final: bool, experts: str):
+def _regions(attention, final: bool, experts: str, dims: Dims):
     mxfp4 = experts == "mxfp4"
     final_regions = (
-        hc.regions("f_", False) + (("h", int(hc.WIDTH) // 2),) if final else ()
+        hc.regions("f_", False, dims) + (("h", dims.width // 2),) if final else ()
     )
     return (
-        hc.regions("a_", False)
+        hc.regions("a_", False, dims)
         + attention
-        + out_proj.REGIONS
-        + hc.regions("m_", mxfp4)
-        + (moe.REGIONS if mxfp4 else moe_bf16.REGIONS)
+        + out_proj.regions(dims)
+        + hc.regions("m_", mxfp4, dims)
+        + (moe.regions(dims) if mxfp4 else moe_bf16.regions(dims))
         + final_regions
     )
 
@@ -154,35 +192,55 @@ def experts_format(weights: DeltaLayerWeights | QsaLayerWeights) -> str:
 
 
 @functools.cache
-def delta_plan(with_ple: bool, rows: int, chain: int, experts: str) -> Plan:
-    """The plan of a Gated DeltaNet layer for ``rows`` token rows, ``chain``
-    consecutive rows per request (``Plan.chain``), with ``experts`` in the
-    format :data:`EXPERTS` names.
+def delta_plan(
+    dims: DeltaDims, with_ple: bool, rows: int, chain: int, experts: str
+) -> Plan:
+    """The plan of a Gated DeltaNet layer of dimensions ``dims`` for ``rows``
+    token rows, ``chain`` consecutive rows per request (``Plan.chain``), with
+    ``experts`` in the format :data:`EXPERTS` names.
 
     With ``with_ple``, the PLE stages (ple.py) first turn the input streams
     into the streams the rest of the layer reads (mailbox region ``ph``).
     """
     src = ("ph",) if with_ple else ()
+    # Where B1 leaves CTAs free, B3 takes them: past 2 rows it does not share
+    # B1's loads, and on a CTA with a B1 task its state loads would start
+    # only after that task. C1 then takes the CTAs before B3's, since on
+    # B3's its weights would stream only after B3.
+    spare = dims.proj_tasks + dims.value_heads <= GRID
+    b3_base = dims.proj_tasks if spare else 28
+    c1_base = (b3_base - dims.column_tasks) % GRID if spare else C1_BASE
     stages = (
         # P2 takes CTAs without an A1 task where it can: A1's loads then
         # need not wait behind P2's.
-        *(ple.stages({"p1": 0, "p2": 96}, rows) if with_ple else ()),
-        *hc.stages("a_", {"a1": 0, "a2": 176}, rows, src, False),
+        *(ple.stages({"p1": 0, "p2": 96}, rows, dims) if with_ple else ()),
+        *hc.stages("a_", {"a1": 0, "a2": _mix_base(dims)}, rows, src, False, dims),
         # B1's slots map to its tasks so that the z tasks avoid A2's CTAs
         # (gdn.Z_FIRST).
-        *gdn.stages({"b1": 0, "b3": 28}, rows, chain, "a_"),
+        *gdn.stages({"b1": 0, "b3": b3_base}, rows, chain, "a_", dims),
         # Past 2 rows, the layer warms the next one's weights (WARM_TASKS).
-        *_tail(src, False, rows, experts, rows > 2),
+        *_tail(src, False, rows, experts, rows > 2, c1_base, dims),
     )
-    regions = _regions(gdn.REGIONS, False, experts) + (ple.REGIONS if with_ple else ())
-    return Plan(grid=GRID, stages=stages, regions=regions, rows=rows, chain=chain)
+    regions = _regions(gdn.regions(dims), False, experts, dims) + (
+        ple.regions(dims) if with_ple else ()
+    )
+    return Plan(
+        grid=GRID,
+        stages=stages,
+        regions=regions,
+        rows=rows,
+        chain=chain,
+        dims=dims,
+    )
 
 
 @functools.cache
-def qsa_plan(final: bool, rows: int, chain: int, experts: str, prefix: bool) -> Plan:
-    """The plan of a QSA full-attention layer for ``rows`` token rows,
-    ``chain`` per request (``Plan.chain``), with ``experts`` in the format
-    :data:`EXPERTS` names. With ``final``, the final mixer of the model runs
+def qsa_plan(
+    dims: QsaDims, final: bool, rows: int, chain: int, experts: str, prefix: bool
+) -> Plan:
+    """The plan of a QSA full-attention layer of dimensions ``dims`` for
+    ``rows`` token rows, ``chain`` per request (``Plan.chain``), with
+    ``experts`` in the format :data:`EXPERTS` names. With ``final``, the final mixer of the model runs
     after the layer (see :func:`_tail`).
 
     With ``prefix`` (the prefix launch of an MTP draft's first step), the
@@ -191,24 +249,36 @@ def qsa_plan(final: bool, rows: int, chain: int, experts: str, prefix: bool) -> 
     """
     # Q6 takes the CTAs before C1's (at most qsa.MERGE_ROWS rows of tasks):
     # C1's weights then stream while Q6 runs.
-    assert int(qsa.MERGE_TASKS) * qsa.MERGE_ROWS <= C1_BASE
+    assert dims.merge_tasks * qsa.MERGE_ROWS <= C1_BASE
     attention = qsa.stages(
-        {"q1": 28, "q2": 200, "q3": 0, "q4": 20, "q4f": 255, "q5": 68, "q6": 0},
+        {
+            "q1": 28,
+            "q2": 200,
+            "q3": 0,
+            "q4": 20,
+            "q4m": 216,
+            "q4f": 255,
+            "q5": 68,
+            "q6": 0,
+        },
         rows,
         chain,
         "a_",
+        dims,
     )
-    mixer = hc.stages("a_", {"a1": 0, "a2": 176}, rows, (), False)
+    mixer = hc.stages("a_", {"a1": 0, "a2": _mix_base(dims)}, rows, (), False, dims)
     if prefix:
         stages = (*mixer, *attention[:2])
     else:
-        stages = (*mixer, *attention, *_tail((), final, rows, experts, False))
+        tail = _tail((), final, rows, experts, False, C1_BASE, dims)
+        stages = (*mixer, *attention, *tail)
     return Plan(
         grid=GRID,
         stages=stages,
-        regions=_regions(qsa.REGIONS, final, experts),
+        regions=_regions(qsa.regions(dims), final, experts, dims),
         rows=rows,
         chain=chain,
+        dims=dims,
     )
 
 
@@ -217,6 +287,56 @@ def _stream_src(plan):
     """Where the attention half reads the layer's streams: the PLE stages'
     region ``ph``, or "" for the global input."""
     return "ph" if plan.plan.has_stage("p1") else ""
+
+
+@gluon.constexpr_function
+def _hidden(plan):
+    """A stream's width (``Dims.hidden``)."""
+    return plan.plan.dims.hidden
+
+
+@gluon.constexpr_function
+def _value_heads(plan):
+    """A Gated DeltaNet layer's value heads."""
+    return plan.plan.dims.value_heads
+
+
+# (Compile-time functions read no plain Python function: these repeat
+# ple.conv_tasks and qsa.prologue_tasks.)
+@gluon.constexpr_function
+def _conv_tasks(plan):
+    """P2's tasks a row (``ple.conv_tasks``)."""
+    return plan.plan.dims.width // (int(ple.CHUNK) * int(ple.PASSES))
+
+
+@gluon.constexpr_function
+def _prologue_tasks(plan):
+    """Q2's tasks a row (``qsa.prologue_tasks``)."""
+    return plan.plan.dims.heads + int(qsa.KV_HEADS) + int(qsa.IDX_HEADS) + 1
+
+
+@gluon.constexpr_function
+def _select_chunks(plan):
+    """Q4's tasks a row (``QsaDims.select_chunks``)."""
+    return plan.plan.dims.select_chunks
+
+
+@gluon.constexpr_function
+def _select_groups(plan):
+    """Q4M's tasks a row (``QsaDims.select_groups``), 0 without the stage."""
+    return plan.plan.dims.select_groups
+
+
+@gluon.constexpr_function
+def _score_pages(plan):
+    """Pages a Q3 task stages (``QsaDims.score_pages``)."""
+    return plan.plan.dims.score_pages
+
+
+@gluon.constexpr_function
+def _merge_tasks(plan):
+    """Q6's tasks a row (``QsaDims.merge_tasks``)."""
+    return plan.plan.dims.merge_tasks
 
 
 @gluon.constexpr_function
@@ -279,17 +399,19 @@ def _expert_stages(mb, h_out, experts, OUT: gl.constexpr, PLAN: gl.constexpr):
 
 @gluon.jit
 def _mxfp4_expert_stages(mb, h_out, experts, OUT: gl.constexpr, PLAN: gl.constexpr):
+    if schedule.has_stage(PLAN, "m4s"):
+        shared_task, shared_active = schedule.stage_task(PLAN, "m4s")
+        if shared_active:
+            moe.shared_up_stage(mb, shared_task, experts, "m_")
     up_task, up_active = schedule.stage_task(PLAN, "m4")
     down_task, down_active = schedule.stage_task(PLAN, "m5")
-    if up_active:
-        if down_active:
-            moe.up_down_stage(
-                mb, up_task, down_task, experts, h_out, "m_", "m_", "w", OUT
-            )
-        else:
+    if up_active & down_active & moe.fused(PLAN):
+        moe.up_down_stage(mb, up_task, down_task, experts, h_out, "m_", "m_", "w", OUT)
+    else:
+        if up_active:
             moe.up_stage(mb, up_task, experts, "m_")
-    elif down_active:
-        moe.down_stage(mb, down_task, experts, h_out, "m_", "w", OUT)
+        if down_active:
+            moe.down_stage(mb, down_task, experts, h_out, "m_", "w", OUT)
 
 
 @gluon.jit
@@ -327,7 +449,7 @@ def _tail_stages(
     if active:
         out_proj.out_stage(mb, task, out_w, streams, "", "a_", "c1")
     # The MLP mixer reads the streams that C1 publishes.
-    mlp_in = hc.Streams(streams.ptr, streams.stride, "w")
+    mlp_in = hc.Streams(streams.ptr, streams.stride, "w", streams.hidden)
     task, active = schedule.stage_task(PLAN, "m1")
     if active:
         hc.reduce_stage(mb, task, mlp_in, mlp_mixer, "m_", "m1")
@@ -342,7 +464,7 @@ def _tail_stages(
     _expert_stages(mb, h_out, experts, OUT, PLAN)
     if schedule.has_stage(PLAN, "f1"):
         # The final mixer reads the output streams that M5 publishes.
-        final_in = hc.Streams(h_out, hc.HIDDEN, "h")
+        final_in = hc.Streams(h_out, _hidden(PLAN), "h", _hidden(PLAN))
         final = hc.Mixer(*final_mixer)
         task, active = schedule.stage_task(PLAN, "f1")
         if active:
@@ -358,11 +480,11 @@ def _ple_stages(mb, h_in, h_stride, weights, step, PLAN: gl.constexpr):
     task, active = schedule.stage_task(PLAN, "p1")
     if active:
         ple.projection_stage(mb, task, weights, step, "p1")
-    streams = hc.Streams(h_in, h_stride, "")
+    streams = hc.Streams(h_in, h_stride, "", _hidden(PLAN))
     first, rounds = schedule.stage_rounds(PLAN, "p2")
     for i in range(rounds):
         row, task, tok = schedule.row_task(
-            PLAN, first + i * schedule.grid(PLAN), ple.CONV_TASKS
+            PLAN, first + i * schedule.grid(PLAN), _conv_tasks(PLAN)
         )
         ple.conv_stage(
             mb.row(row),
@@ -377,6 +499,7 @@ def _ple_stages(mb, h_in, h_stride, weights, step, PLAN: gl.constexpr):
 
 @gluon.jit
 def _delta_stages(mb, weights, state, PLAN: gl.constexpr):
+    VALUE_HEADS: gl.constexpr = _value_heads(PLAN)
     b1_task, b1_active = schedule.stage_task(PLAN, "b1")
     # B3 runs one task per (request, value head), in rounds past the grid
     # (decode steps of more than 5 rows).
@@ -391,8 +514,8 @@ def _delta_stages(mb, weights, state, PLAN: gl.constexpr):
             gdn.projection_recurrence_stage(
                 mb,
                 b1_task,
-                b3_first // gdn.VALUE_HEADS,
-                b3_first % gdn.VALUE_HEADS,
+                b3_first // VALUE_HEADS,
+                b3_first % VALUE_HEADS,
                 weights,
                 state,
                 "a_",
@@ -405,8 +528,8 @@ def _delta_stages(mb, weights, state, PLAN: gl.constexpr):
         if (i < b3_rounds) & ((i > 0) | ~(b1_active & fused)):
             gdn.recurrence_stage(
                 mb,
-                b3_task // gdn.VALUE_HEADS,
-                b3_task % gdn.VALUE_HEADS,
+                b3_task // VALUE_HEADS,
+                b3_task % VALUE_HEADS,
                 weights,
                 state,
                 "b3",
@@ -446,7 +569,7 @@ def gluon_qwen4_exp_delta_layer_gfx950(
     """
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, table)
-    streams = hc.Streams(h_in, h_stride, _stream_src(PLAN))
+    streams = hc.Streams(h_in, h_stride, _stream_src(PLAN), _hidden(PLAN))
     schedule.head_sleep(PLAN, _stage_name(PLAN, 0), _stage_name(PLAN, 1), HEAD_SLEEP)
     if schedule.has_stage(PLAN, "p1"):
         _ple_stages(
@@ -489,7 +612,7 @@ def _prologue(mb, weights, cache, PLAN: gl.constexpr):
     CHAIN: gl.constexpr = schedule.chain(PLAN)
     task, active = schedule.stage_task(PLAN, "q2")
     if active:
-        row, task, tok = schedule.row_task(PLAN, task, qsa.PROLOGUE_TASKS)
+        row, task, tok = schedule.row_task(PLAN, task, _prologue_tasks(PLAN))
         qsa.prologue_stage(mb.row(row), task, tok, weights, cache.row(row, CHAIN), "q2")
 
 
@@ -511,15 +634,26 @@ def _attention_stages(mb, cache, PLAN: gl.constexpr):
             tok,
             cache.row(row, CHAIN),
             CHAIN,
+            _score_pages(PLAN),
             "q3",
         )
     task, active = schedule.stage_task(PLAN, "q4")
     if active:
-        row, chunk, _ = schedule.row_task(PLAN, task, qsa.SELECT_CHUNKS)
+        row, chunk, _ = schedule.row_task(PLAN, task, _select_chunks(PLAN))
         qsa.topk_stage(mb.row(row), chunk, cache.row(row, CHAIN).length(), "q4")
+    MIDDLE: gl.constexpr = _select_groups(PLAN)
+    if MIDDLE:
+        task, active = schedule.stage_task(PLAN, "q4m")
+        if active:
+            row, group, _ = schedule.row_task(PLAN, task, MIDDLE)
+            qsa.topk_middle_stage(
+                mb.row(row), group, cache.row(row, CHAIN).length(), "q4m"
+            )
     task, active = schedule.stage_task(PLAN, "q4f")
     if active:
-        qsa.topk_final_stage(mb.row(task), 0, cache.row(task, CHAIN).length(), "q4f")
+        qsa.topk_final_stage(
+            mb.row(task), 0, cache.row(task, CHAIN).length(), MIDDLE > 0, "q4f"
+        )
     # The tasks are split-major: the used splits (the low ones) of every
     # row take the first CTAs of Q5, whose Q1 tasks end early. Past 4 rows,
     # the tasks run in rounds; the later rounds hold the high splits, which
@@ -542,13 +676,13 @@ def _attention_stages(mb, cache, PLAN: gl.constexpr):
     if active:
         # Task t merges tasks t, t + TASKS, ... of the attended rows.
         TASKS: gl.constexpr = schedule.stage_tasks(PLAN, "q6")
-        MERGES: gl.constexpr = qsa.MERGE_TASKS * (
+        MERGES: gl.constexpr = _merge_tasks(PLAN) * (
             schedule.stage_tasks(PLAN, "q5") // qsa.ATTN_TASKS
         )
         for j in gl.static_range((MERGES + TASKS - 1) // TASKS):
             index = task + j * TASKS
             if index < MERGES:
-                row, merge, _ = schedule.row_task(PLAN, index, qsa.MERGE_TASKS)
+                row, merge, _ = schedule.row_task(PLAN, index, _merge_tasks(PLAN))
                 qsa.merge_stage(mb.row(row), merge, cache.row(row, CHAIN), "q6")
 
 
@@ -583,7 +717,7 @@ def gluon_qwen4_exp_qsa_layer_gfx950(
     """
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, table)
-    streams = hc.Streams(h_in, h_stride, "")
+    streams = hc.Streams(h_in, h_stride, "", _hidden(PLAN))
     weights = qsa.Weights(*qsa_weights)
     cache = qsa.Cache(*cache)
     schedule.head_sleep(PLAN, "a1", "a2", HEAD_SLEEP)
@@ -625,28 +759,32 @@ def _advance_step(step, G: gl.constexpr):
         gl.store(step, gl.load(step) + 1)
 
 
-def late_weights(weights: DeltaLayerWeights | QsaLayerWeights) -> torch.Tensor:
+def late_weights(weights: DeltaLayerWeights | QsaLayerWeights) -> torch.Tensor | None:
     """The weights of a layer's first projection (B1 or Q1) that its launch
     reads last, as int32 words: those of the tasks on A2's CTAs, which start
     after A2. The previous launch can warm them (``warm`` of
     :func:`launch_gluon_qwen4_exp_delta_layer_gfx950`). For Q1, these are its
     ``qkv_proj`` tasks there (the index projection's few tasks are left out).
+    None when no such task runs on A2's CTAs.
     """
     delta = isinstance(weights, DeltaLayerWeights)
+    dims = weights.dims
     plan = (
-        delta_plan(False, MAX_ROWS, MAX_ROWS, "mxfp4")
+        delta_plan(dims, False, MAX_ROWS, MAX_ROWS, "mxfp4")
         if delta
-        else qsa_plan(False, MAX_ROWS, MAX_ROWS, "mxfp4", False)
+        else qsa_plan(dims, False, MAX_ROWS, MAX_ROWS, "mxfp4", False)
     )
     a2, first = plan.stage("a2"), plan.stage("b1" if delta else "q1")
     ctas = {(a2.base + t) % plan.grid for t in range(a2.tasks)}
     slots = [t for t in range(first.tasks) if (first.base + t) % plan.grid in ctas]
     if delta:
-        tasks = sorted(gdn.slot_work_host(t) for t in slots)
+        tasks = sorted(gdn.slot_work_host(t, dims) for t in slots)
         w, rows = weights.qkvzba, int(gdn.ROWS)
     else:
-        tasks = [t for t in slots if t < int(qsa.QKV_TASKS)]
+        tasks = [t for t in slots if t < dims.qkv_tasks]
         w, rows = weights.qkv_w, int(qsa.ROWS)
+    if not tasks:
+        return None
     if tasks != list(range(tasks[0], tasks[-1] + 1)):
         raise AssertionError("the late tasks' weights must be contiguous")
     return w[tasks[0] * rows : (tasks[-1] + 1) * rows].reshape(-1).view(torch.int32)
@@ -675,7 +813,7 @@ def _check_streams(
 ) -> None:
     """``h`` has the plan's rows, ``h_out`` (None: a launch without
     output) ``out_rows`` rows."""
-    width, hidden = int(hc.WIDTH), int(hc.HIDDEN)
+    width, hidden = plan.dims.width, plan.dims.hidden
     tensors = (("h", h, plan.rows, (width, hidden)),)
     if h_out is not None:
         tensors += (("h_out", h_out, out_rows, (width,)),)
@@ -717,10 +855,10 @@ def _check_requests(plan: Plan, **operands: torch.Tensor) -> None:
             raise ValueError(f"{name} needs {requests} requests, got {tuple(t.shape)}")
 
 
-def _stream_stride(h: torch.Tensor) -> int:
-    """Elements between the input streams: 0 when ``h`` is one row that
-    stands for all four (``hc.Streams.stride``)."""
-    return 0 if h.shape[-1] == int(hc.HIDDEN) else int(hc.HIDDEN)
+def _stream_stride(h: torch.Tensor, hidden: int) -> int:
+    """Elements between the input streams of width ``hidden``: 0 when ``h``
+    is one row that stands for all four (``hc.Streams.stride``)."""
+    return 0 if h.shape[-1] == hidden else hidden
 
 
 @dataclass(frozen=True)
@@ -729,14 +867,14 @@ class PleStep:
 
     token: torch.Tensor  # int [rows]: each row's token
     context: torch.Tensor  # int64 context pool [pages, 2] (oldest first)
-    conv_state: torch.Tensor  # conv state pool [pages, 4 * HIDDEN, 9]
+    conv_state: torch.Tensor  # conv state pool [pages, 4 * hidden, 9]
     page_in: torch.Tensor  # int32 [requests]: each request's input page
     # int32 [rows]: decode cache pages or verify scratch rows. Verify uses
     # r * (chain + 1) + 1 + t for request r and token t, leaving the first
     # row of each request for the carried conv state. Nonpositive means skip.
     page_out: torch.Tensor
     context_out: torch.Tensor  # int64 [*, 2]: the context pool or scratch
-    conv_out: torch.Tensor  # [*, 4 * HIDDEN, 9]: the conv pool or scratch
+    conv_out: torch.Tensor  # [*, 4 * hidden, 9]: the conv pool or scratch
 
     def kernel_args(self) -> tuple:
         """The kernel operand of ``ple.Step``."""
@@ -781,10 +919,10 @@ def launch_gluon_qwen4_exp_delta_layer_gfx950(
     recurrent state from row to row).
 
     Args:
-        h: Input streams, BF16 ``[rows, 4 * HIDDEN]``, or ``[rows, HIDDEN]``:
+        h: Input streams, BF16 ``[rows, 4 * hidden]``, or ``[rows, hidden]``:
             one row per request that stands for all four streams (the first
             layer's embedding).
-        h_out: Output streams, BF16 ``[rows, 4 * HIDDEN]`` (may not alias ``h``).
+        h_out: Output streams, BF16 ``[rows, 4 * hidden]`` (may not alias ``h``).
         weights: The layer (``pack_delta_layer``).
         conv_state: Conv state pool ``[pages, QKV, 3]`` BF16. Pages may be
             strided. The inner planes must be dense.
@@ -826,7 +964,10 @@ def launch_gluon_qwen4_exp_delta_layer_gfx950(
     ):
         raise ValueError("warm must be contiguous int32 words, 4 at a time")
     _check_layer(layer)
-    plan = delta_plan(weights.ple is not None, _rows(h), chain, experts_format(weights))
+    dims = weights.dims
+    plan = delta_plan(
+        dims, weights.ple is not None, _rows(h), chain, experts_format(weights)
+    )
     _check_streams(h, h_out, scratch, plan, plan.rows)
     _check_rows(plan, conv_out_rows=conv_out_rows)
     _check_requests(plan, state_in=state_in, state_out=state_out)
@@ -836,7 +977,7 @@ def launch_gluon_qwen4_exp_delta_layer_gfx950(
         or ssm_state.stride(-1) != 1
     ):
         raise ValueError("state pages must hold dense planes")
-    width = int(gdn.QKV - gdn.KEY + 2 * gdn.VALUE_HEADS)
+    width = dims.qkv - dims.key_dim + 2 * dims.value_heads
     if replay is not None and (
         replay.shape[0] < plan.rows
         or replay.shape[-1] != width
@@ -873,7 +1014,7 @@ def launch_gluon_qwen4_exp_delta_layer_gfx950(
         step,
         layer,
         h,
-        _stream_stride(h),
+        _stream_stride(h, dims.hidden),
         h_out,
         weights.attn_mixer.kernel_args(),
         weights.gdn_args(),
@@ -974,6 +1115,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
             step and a count that is 0 between launches.
     """
     final = weights.final_mixer is not None
+    dims = weights.dims
     if advance_step and (
         step.dtype != torch.int32 or step.numel() < 2 or not step.is_contiguous()
     ):
@@ -986,14 +1128,12 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
         raise ValueError("mixed_out must be given exactly when the final mixer runs")
     if mixed_out is not None and (
         mixed_out.dtype != torch.bfloat16
-        or tuple(mixed_out.shape) != (rows, int(hc.HIDDEN))
+        or tuple(mixed_out.shape) != (rows, dims.hidden)
         or not mixed_out.is_contiguous()
     ):
-        raise ValueError(
-            f"mixed_out must be contiguous BF16 [{rows}, {int(hc.HIDDEN)}]"
-        )
+        raise ValueError(f"mixed_out must be contiguous BF16 [{rows}, {dims.hidden}]")
     _check_layer(layer)
-    plan = qsa_plan(final, rows, chain, experts_format(weights), prefix)
+    plan = qsa_plan(dims, final, rows, chain, experts_format(weights), prefix)
     if staging is not None:
         token_k, staged_positions, logical, recent = staging
         if (
@@ -1083,7 +1223,7 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
         step,
         layer,
         h,
-        _stream_stride(h),
+        _stream_stride(h, dims.hidden),
         # A prefix launch writes no streams: any BF16 pointer stands for them.
         h if h_out is None else h_out,
         weights.attn_mixer.kernel_args(),

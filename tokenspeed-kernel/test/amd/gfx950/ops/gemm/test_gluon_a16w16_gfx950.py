@@ -54,6 +54,7 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd._triton import triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import (  # noqa: E402
     skinny as skinny_module,
 )
@@ -64,7 +65,9 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
     supports_gluon_mm_a16w16_prefill_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+    SPLITK_COUNTER_STRIDE,
     _choose_mfma_lds_mediumm_config,
+    _derived_decode_config,
     _get_partial_scratch,
     _launch_decode_config,
     _supports_mfma_lds_smallm,
@@ -364,6 +367,30 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     assert not supports_gluon_mm_a16w16_prefill_gfx950(7168, 2304, 1536)
 
 
+def test_prefill_routes_qwen4_in_proj_and_qkv_with_busy_cus() -> None:
+    # GDN in_proj spans 49 workgroups across N: 6144 tokens launch 1176
+    # workgroups over five rounds (92% busy); 3072 tokens launch 588 over
+    # three, 76.6% busy, just under the bound.
+    n, k = 12352, 2048
+    assert supports_gluon_mm_a16w16_prefill_gfx950(6144, n, k)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, n, k)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, n, k)
+    # QKV spans 36: 1536 tokens launch 216 workgroups in one round (84%).
+    assert supports_gluon_mm_a16w16_prefill_gfx950(1536, 9216, k)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(2048, 9216, k)
+    # The PLE key/value projection keeps hipBLASLt.
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(8192, 10240, k)
+    # mm takes the kernel there, with one BF16 rounding of the FP32 product.
+    torch.manual_seed(0)
+    a = torch.randn((6144, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    expected = launch_gluon_mm_a16w16_prefill_gfx950(a, b, torch.bfloat16)
+    torch.testing.assert_close(
+        expected, torch_mm(a, b, None, None, torch.bfloat16), atol=_ATOL, rtol=_RTOL
+    )
+    assert torch.equal(mm(a, b), expected)
+
+
 # Kimi K3 TP8 decode shapes covering split-K (router with FP32 output, shared
 # expert gate/up), N not a multiple of BLOCK_N (qkvfab), M not a multiple of
 # BLOCK_M, and the single-pass path.
@@ -502,6 +529,19 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(193, 13312, 2560)
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 13312, 2560)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 13312, 2560)
+    # Qwen4 out_proj / o_proj and MTP fc moved to the stream and register-staged
+    # GEMMs, which beat this one at every row count it beat hipBLASLt at.
+    for shape in ((2048, 4096), (2048, 2048)):
+        assert not any(
+            supports_gluon_mm_a16w16_decode_gfx950(rows, *shape)
+            for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+        )
+    # Its large projections keep hipBLASLt at every row count.
+    for n in (12352, 9216, 10240, 248320):
+        assert not any(
+            supports_gluon_mm_a16w16_decode_gfx950(rows, n, 2048)
+            for rows in (2, 16, 17, 64, 128, 256)
+        )
 
 
 # The K3.1 TP8 speculative-verify buckets at ragged and full row counts, twice
@@ -541,6 +581,13 @@ _QWEN38_TP1_BUCKETS = [
     ((13312, 2560), (193, 196, 256)),
 ]
 
+# Qwen4-35B-A3B TP1 buckets, whose configs follow from the shape
+# (_DERIVED_DECODE_BUCKETS): MoE router at verify rows (four a request) and
+# draft rows, at both edges of each bucket.
+_QWEN4_TP1_BUCKETS = [
+    ((256, 2048), (17, 40, 64, 65, 129, 200, 256)),
+]
+
 
 @pytest.mark.parametrize(
     "n,k,rows",
@@ -549,6 +596,7 @@ _QWEN38_TP1_BUCKETS = [
         for (n, k), rows in _K31_VERIFY_BUCKETS
         + _K31_DSPARK_BUCKETS
         + _QWEN38_TP1_BUCKETS
+        + _QWEN4_TP1_BUCKETS
     ],
 )
 def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
@@ -583,7 +631,9 @@ def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
     rows_per_tile = config[0] + config[8]
     counters = zeroed_state(
-        -(-m // rows_per_tile) * -(-n // config[1]), dtype=torch.int32, device="cuda"
+        -(-m // rows_per_tile) * -(-n // config[1]) * SPLITK_COUNTER_STRIDE,
+        dtype=torch.int32,
+        device="cuda",
     )
     for _ in range(2):
         a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -598,9 +648,9 @@ def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
 
 
 # Kimi K3 shared gate/up, the Muse TP8 pre-expert projection, whose 64-row
-# bucket splits K, and the indexer wq_b, which has only a 32-row and a 64-row
-# tile.
-@pytest.mark.parametrize("n,k", [(1536, 7168), (512, 8192), (4096, 1536)])
+# bucket splits K, the indexer wq_b, which has only a 32-row and a 64-row
+# tile, and the Qwen4 MoE router, whose configs are derived from its shape.
+@pytest.mark.parametrize("n,k", [(1536, 7168), (512, 8192), (4096, 1536), (256, 2048)])
 def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
     torch.manual_seed(0)
     a = torch.randn((64, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -628,6 +678,142 @@ def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
         run,
         (2, 6, 7, 12, 14, 16, 20, 27, 32, 40, 48, 61, 64),
     )
+
+
+# Shapes and CU counts beyond the measured ones: ragged N, a K that is not a
+# power of two, a long K that splits deep, and GPUs with fewer CUs. The
+# derived config must launch and keep one BF16 rounding of the FP32 sum.
+@pytest.mark.parametrize(
+    "n,k,bucket,cus",
+    [
+        (1000, 2560, 32, 256),
+        (2048, 4096, 128, 256),
+        (640, 2048, 64, 80),
+        (3000, 1536, 128, 304),
+        (256, 16384, 256, 256),
+        (512, 7168, 32, 104),
+    ],
+)
+def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
+    n: int, k: int, bucket: int, cus: int
+) -> None:
+    torch.manual_seed(0)
+    config = _derived_decode_config(bucket, n, k, cus)
+    block_m, block_n, _, _, _, _, split_k, _ = config
+    # At most one program per CU, unless the tiles alone exceed the CUs.
+    tiles = triton.cdiv(bucket, block_m) * triton.cdiv(n, block_n)
+    assert split_k == 1 or tiles * split_k <= cus
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    counters = zeroed_state(
+        tiles * SPLITK_COUNTER_STRIDE, dtype=torch.int32, device=b.device
+    )
+    for m in (bucket // 2 + 1, bucket):
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+        out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        _launch_decode_config(a, b, out, counters, config, warm=False)
+        torch.testing.assert_close(
+            out, _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+        )
+        assert not bool(counters.any())
+
+
+# (N, K, rows, kernel mm selects): the Qwen4-35B-A3B TP1 dense projections
+# at single, draft (one a request) and verify (four a request) rows. The
+# row-CTA GEMV takes single rows, the decode GEMV 2-16 rows, the decode GEMM
+# the router's derived buckets, the direct-to-LDS GEMM the projections' row
+# ranges in _DIRECT_ROWS, the register-staged GEMM those in _REGTILE_ROWS, the
+# weight-streaming GEMM the LM head's 5-64 rows, the o_proj's and MTP fc's 17-32
+# rows, the indexer's 17-73 rows and the MTP shared expert's 17-64; hipBLASLt
+# keeps the rest.
+_QWEN4_SELECTION = [
+    (12352, 2048, 1, "gluon_rowcta_bf16_gemv_gfx950"),
+    (12352, 2048, 16, "gluon_gemv_a16w16_gfx950"),
+    (12352, 2048, 32, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 129, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 160, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 176, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 48, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 192, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 248, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 249, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (10240, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
+    (10240, 2048, 200, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 4096, 8, "gluon_gemv_a16w16_gfx950"),
+    (2048, 4096, 17, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 4096, 32, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 4096, 33, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 4096, 128, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 4096, 208, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 4096, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 2048, 24, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 2048, 64, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 2048, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 2048, 257, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 2048, 1024, "gluon_mm_a16w16_direct_gfx950"),
+    (640, 2048, 32, "gluon_mm_a16w16_stream_gfx950"),
+    (640, 2048, 64, "gluon_mm_a16w16_stream_gfx950"),
+    (640, 2048, 80, "gluon_mm_a16w16_direct_gfx950"),
+    (640, 2048, 73, "gluon_mm_a16w16_stream_gfx950"),
+    (640, 2048, 74, "gluon_mm_a16w16_direct_gfx950"),
+    (640, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
+    (256, 2048, 4, "gluon_gemv_a16w16_gfx950"),
+    (256, 2048, 256, "gluon_mm_a16w16_decode_gfx950"),
+    (248320, 2048, 1, "gluon_rowcta_bf16_gemv_gfx950"),
+    (248320, 2048, 4, "gluon_gemv_a16w16_gfx950"),
+    (248320, 2048, 5, "gluon_mm_a16w16_stream_gfx950"),
+    (248320, 2048, 8, "gluon_mm_a16w16_stream_gfx950"),
+    (248320, 2048, 27, "gluon_mm_a16w16_stream_gfx950"),
+    (248320, 2048, 32, "gluon_mm_a16w16_stream_gfx950"),
+    (248320, 2048, 128, "gluon_mm_a16w16_quad_gfx950"),
+    (248320, 2048, 140, "torch_decode_gemv"),
+    (248320, 2048, 200, "gluon_mm_a16w16_quad_gfx950"),
+    (1024, 2048, 1, "gluon_gemv_a16w16_gfx950"),
+    (1024, 2048, 4, "gluon_gemv_a16w16_gfx950"),
+    (1024, 2048, 16, "gluon_gemv_a16w16_gfx950"),
+    (1024, 2048, 17, "gluon_mm_a16w16_stream_gfx950"),
+    (1024, 2048, 64, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 512, 1, "gluon_gemv_a16w16_gfx950"),
+    (2048, 512, 16, "gluon_gemv_a16w16_gfx950"),
+    (2048, 512, 17, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 512, 64, "gluon_mm_a16w16_stream_gfx950"),
+]
+
+
+@pytest.mark.parametrize("n,k,m,kernel", _QWEN4_SELECTION)
+def test_qwen4_projections_select_by_row_count(n: int, k: int, m: int, kernel: str):
+    """mm selects by the row count alone, and its result is the selected
+    kernel's: one BF16 rounding of the FP32 product."""
+    name = _select_mv(
+        m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
+    ).__name__
+    assert name == kernel
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    assert _use_mv(a, b, None) is (kernel != "torch_decode_gemv")
+    torch.testing.assert_close(
+        mm(a, b), _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+    )
+
+
+def test_qwen4_decode_row_count_does_not_recompile() -> None:
+    # The router's four derived buckets (17-32, 33-64, 65-128, 129-256 rows).
+    torch.manual_seed(0)
+    n, k = 256, 2048
+    a = torch.randn((256, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+
+    def run(rows):
+        out = _decode(a[:rows], b, torch.bfloat16)
+        torch.testing.assert_close(out, torch.mm(a[:rows], b.T), atol=1e-4, rtol=_RTOL)
+
+    for rows in (17, 32, 33, 64, 65, 128, 129, 256):
+        run(rows)
+    with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
+        for rows in (20, 27, 40, 61, 72, 100, 160, 200, 255):
+            run(rows)
 
 
 @pytest.mark.parametrize("m", [2, 7, 16, 24, 32])

@@ -54,6 +54,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple import 
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     InForwardStateCheckpoints,
 )
+from tokenspeed.runtime.layers.attention.backends.state.utils import zero_rows_from
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_context_field,
@@ -357,7 +358,8 @@ class _PleExecutionPlan(NamedTuple):
     plausible embeddings for the wrong tokens rather than an error.
     """
 
-    lengths: list[int]
+    # Host request lengths; None for a prefill graph's fixed index.
+    lengths: list[int] | None
     num_real_tokens: int
     flat_ids: torch.Tensor
     index: tuple
@@ -926,13 +928,39 @@ class Qwen4ExpPLELayer(nn.Module):
             return None
         backend = self._ple_backend(ctx)
         metadata = self._metadata(backend)
-        # A padded-bucket replay hands us bucket rows whose tail is filler, so
-        # the lengths decide how many rows are real before anything reads them.
-        lengths = self._lengths(metadata, input_ids.shape[0], ctx.bs)
-        num_real_tokens = sum(lengths)
-        (input_ids,) = slice_to_real_tokens(num_real_tokens, input_ids)
-        input_pages = metadata.input_blocks[: ctx.bs]
-        output_pages = metadata.output_blocks[: ctx.bs]
+        prefill_index = backend.prefill_index()
+        if prefill_index is not None:
+            # A prefill graph's shape: every row of the bucket, with the
+            # fixed index the backend refreshed before the forward (rows past
+            # the live tokens continue the last request; unused request slots
+            # have no tokens and no blocks).
+            rows = input_ids.shape[0]
+            if prefill_index.req.shape[0] != rows:
+                raise RuntimeError("PLE prefill rows do not match this forward")
+            slots = prefill_index.lengths.shape[0]
+            lengths = None
+            num_real_tokens = rows
+            input_pages = prefill_index.input_blocks
+            output_pages = prefill_index.output_blocks
+            index = (
+                prefill_index.req,
+                prefill_index.col,
+                prefill_index.lengths,
+                prefill_index.starts,
+                rows,
+                rows,
+                slots,
+            )
+            uniform_length = 0
+        else:
+            # A padded-bucket replay hands us bucket rows whose tail is
+            # filler, so the lengths decide how many rows are real before
+            # anything reads them.
+            lengths = self._lengths(metadata, input_ids.shape[0], ctx.bs)
+            num_real_tokens = sum(lengths)
+            (input_ids,) = slice_to_real_tokens(num_real_tokens, input_ids)
+            input_pages = metadata.input_blocks[: ctx.bs]
+            output_pages = metadata.output_blocks[: ctx.bs]
         pool = ctx.token_to_kv_pool
         load_tracker = getattr(pool, "layerwise_load_tracker", None)
         if load_tracker is not None:
@@ -953,7 +981,8 @@ class Qwen4ExpPLELayer(nn.Module):
                 context_field, input_pages, self.ple_embedding.eos_token_id
             )
             initial_conv = self._read_pages(conv_field, input_pages)
-        index, uniform_length = self._prefetch_indices(lengths, input_ids.device)
+        if prefill_index is None:
+            index, uniform_length = self._prefetch_indices(lengths, input_ids.device)
         flat_ids = input_ids.flatten()
         verify = metadata.verify_width is not None
         context_scratch = conv_scratch = None
@@ -1093,7 +1122,6 @@ class Qwen4ExpPLELayer(nn.Module):
             ),
         }
 
-    @break_point
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1106,12 +1134,32 @@ class Qwen4ExpPLELayer(nn.Module):
         into the short conv's epilogue, so the PLE delta is never materialized
         and the caller needs no residual add of its own.
 
-        This runs as an eager break under a breakable capture: everything
-        per-request here -- the index bundle, the state page ids, and the
-        ``bs``-shaped page gather / scatter / conv-final grids -- would
-        otherwise bake into the graph at the capture batch size (the prefill
-        graph captures every bucket with a single dummy request) and then be
-        replayed verbatim for a ragged multi-request batch.
+        Everything per-request here -- the index bundle, the state page ids,
+        and the ``bs``-shaped page gather / scatter / conv-final grids -- is
+        read from the PLE backend's fixed prefill index on a shape an inline
+        prefill capture retained (``prefill_metadata_is_capture_ready``), so
+        the graph records the layer. Any other forward runs it as an eager
+        break over its live layout (:meth:`_forward_break`).
+        """
+        if (
+            not ctx.forward_mode.is_idle()
+            and self._ple_backend(ctx).prefill_metadata_is_capture_ready
+        ):
+            return self._apply(hidden_states, input_ids, ctx)
+        return self._forward_break(hidden_states, input_ids, ctx)
+
+    @break_point
+    def _forward_break(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """:meth:`forward` as an eager break over the live layout.
+
+        Under an ordinary capture the per-request layout would otherwise bake
+        into the graph at the capture batch size and then be replayed
+        verbatim for a ragged multi-request batch.
 
         The break's handoff buffer is keyed by output shape and shared with
         same-shape breaks, and this output survives past the next break: it is
@@ -1120,6 +1168,14 @@ class Qwen4ExpPLELayer(nn.Module):
         ``hc_count * hidden_size`` while an attention break emits
         ``heads * head_dim`` -- keep those distinct.
         """
+        return self._apply(hidden_states, input_ids, ctx)
+
+    def _apply(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
         if self._prefetched is None:
             self.start_prefetch(input_ids, ctx)
         plan, pending, final_context, context_tail = self._prefetched
@@ -1179,6 +1235,11 @@ class Qwen4ExpPLELayer(nn.Module):
                     context_field,
                     conv_field,
                 )
+        prefill_index = plan.backend.prefill_index()
+        if prefill_index is not None:
+            # Padding rows leave the layer zero, as a break's scrubbed handoff
+            # would: later layers then see the rows the ordinary route gives.
+            zero_rows_from(prefill_index.live_rows, conv_output)
         return conv_output
 
     def _write_checkpoints(

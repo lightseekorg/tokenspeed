@@ -26,10 +26,7 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-from tokenspeed_kernel.ops.activation.triton import (
-    fused_gate_sigmoid_mul_add,
-    moe_finalize_gate_add,
-)
+from tokenspeed_kernel.ops.activation.triton import fused_gate_sigmoid_mul_add
 from tokenspeed_kernel.ops.moe import try_router_gemm_nvfp4
 from torch import nn
 
@@ -41,12 +38,14 @@ from tokenspeed.runtime.execution.forward_step import (
     get_is_capture_mode,
     get_is_cuda_graph_phase,
 )
+from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
 from tokenspeed.runtime.layers.mlp import GatedMLP, GatedMLPFusion, gated_activation
+from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
 from tokenspeed.runtime.layers.moe.utils import (
@@ -340,6 +339,50 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         else:
             self.shared_expert = None
             self.shared_expert_gate = None
+        # Whether the routed experts' launch also runs the shared expert (see
+        # fuse_shared_expert).
+        self.shared_expert_fused = False
+
+    def process_weights_after_loading(self, module: nn.Module) -> None:
+        # Loaders call this once per module, before the shared expert's
+        # projections (its children) prepare their own weights.
+        self.fuse_shared_expert()
+
+    def fuse_shared_expert(self) -> None:
+        """Hand an MXFP4 shared expert to the routed experts' kernel when it
+        runs one (the gfx950 A4W4 launch).
+
+        The kernel lays out its own copy of the loaded weights: every routed
+        launch then returns the shared expert's rows after the route rows and
+        this block no longer runs the shared expert's projections, which
+        stay as loaded for the decode monokernel (it reads them itself).
+        """
+        shared = self.shared_expert
+        if (
+            shared is None
+            or self.shared_expert_fused
+            or self.use_mega_moe
+            or self.use_deepep
+            or self.mapping.moe.has_tp_ep
+            or self.experts.plan.get("fuse_shared_expert") is None
+        ):
+            return
+        projections = (shared.gate_up_proj, shared.down_proj)
+        if not all(
+            isinstance(projection.quant_method, Mxfp4LinearMethod)
+            and projection.mxfp4_linear_weight is None
+            for projection in projections
+        ):
+            return
+        self.experts.process_weights_after_loading(self.experts)
+        # The hook re-lays the weights out in place: it gets copies (1.5 MB
+        # a layer at Qwen4-35B-A3B widths).
+        self.shared_expert_fused = self.experts.fuse_shared_expert(
+            shared.gate_up_proj.weight.data.clone(),
+            shared.gate_up_proj.weight_scale.data.clone(),
+            shared.down_proj.weight.data.clone(),
+            shared.down_proj.weight_scale.data.clone(),
+        )
 
     def warmup(self) -> None:
         """Reserve and warm the selected persistent MoE backend before capture."""
@@ -376,7 +419,38 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx
             )
         return self._forward_tp(
-            hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx
+            hidden_states,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            ctx,
+            defer_shared_gate_finalize=False,
+        )
+
+    def forward_deferring_finalize(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        ctx: ForwardContext,
+    ) -> torch.Tensor | DeferredSharedGateMoEOutput:
+        """:meth:`forward`, leaving the routed finalize and the shared-expert
+        gate add to the consumer when the expert kernel defers its finalize
+        and no communication follows the experts.
+
+        Returns:
+            The block output, or a :class:`DeferredSharedGateMoEOutput` that
+            the consumer finalizes (possibly fused into its own launch).
+        """
+        if self.use_mega_moe or self.use_deepep:
+            return self.forward(
+                hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx
+            )
+        return self._forward_tp(
+            hidden_states,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            ctx,
+            defer_shared_gate_finalize=not self.mapping.moe.has_tp_ep,
         )
 
     def _forward_mega_moe(
@@ -467,7 +541,16 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
+        *,
+        defer_shared_gate_finalize: bool,
+    ) -> torch.Tensor | DeferredSharedGateMoEOutput:
+        """Route, run the experts and the shared expert, finalize and reduce.
+
+        ``defer_shared_gate_finalize`` (only without post-MoE communication)
+        returns the deferred routes and the shared expert's output instead
+        of finalizing them, whenever the finalize would be
+        ``moe_finalize_gate_add``.
+        """
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
@@ -483,16 +566,16 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         router_logits = self.comm_manager.pre_mlp_comm(router_logits, ctx)
 
         shared_output = None
+        # A fused shared expert runs inside the routed launch.
+        run_shared = self.shared_expert is not None and not self.shared_expert_fused
         with self.stream_fork.scope(
             enable=(
-                self.shared_expert is not None
-                and hidden_states.shape[0] > 0
-                and get_is_cuda_graph_phase()
+                run_shared and hidden_states.shape[0] > 0 and get_is_cuda_graph_phase()
             ),
             overlap=get_is_capture_mode(),
         ) as fork:
             with fork.branch():
-                if self.shared_expert is not None:
+                if run_shared:
                     shared_output = self.shared_expert(hidden_states)
 
             if hidden_states.shape[0] > 0:
@@ -521,6 +604,15 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 and not isinstance(topk_output.output_scale, torch.Tensor)
                 and topk_output.output_scale == 1.0
             )
+            if (
+                self.shared_expert_fused
+                and hidden_states.shape[0] > 0
+                and not fuse_finalize
+            ):
+                # The kernel's own finalize adds the shared rows ungated.
+                raise RuntimeError(
+                    "a fused shared expert needs the deferred gate-add finalize"
+                )
             final_hidden_states = self.experts(
                 hidden_states=hidden_states,
                 topk_output=topk_output,
@@ -530,17 +622,28 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 x_quantized=x_quantized,
             )
 
+        if fuse_finalize and self.shared_expert_fused:
+            # The shared expert's token rows follow the route rows.
+            route_outputs, route_weights, _ = final_hidden_states
+            num_routes = route_weights.shape[0] * route_weights.shape[1]
+            shared_output = route_outputs[num_routes:]
+            final_hidden_states = (route_outputs[:num_routes], route_weights, None)
+
         if shared_output is not None:
             if fuse_finalize:
                 gemm2_out, expert_weights, expanded_idx = final_hidden_states
-                final_hidden_states = moe_finalize_gate_add(
-                    gemm2_out,
-                    expanded_idx,
-                    expert_weights,
-                    hidden_states,
-                    self.shared_expert_gate.weight.squeeze(0),
-                    shared_output,
+                deferred = DeferredSharedGateMoEOutput(
+                    route_outputs=gemm2_out,
+                    route_rows=expanded_idx,
+                    route_weights=expert_weights,
+                    moe_input=hidden_states,
+                    shared_gate_weight=self.shared_expert_gate.weight.squeeze(0),
+                    shared_output=shared_output,
                 )
+                if defer_shared_gate_finalize:
+                    # No communication follows (the rows are this rank's).
+                    return deferred
+                final_hidden_states = deferred.finalize()
             elif self.shared_expert_gate is not None and hidden_states.shape[0] > 0:
                 fused_gate_sigmoid_mul_add(
                     hidden_states,

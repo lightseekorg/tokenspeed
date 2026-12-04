@@ -1067,6 +1067,7 @@ class TestDummyGroupTablesTest:
             enforce_eager=False,
             disable_prefill_graph=False,
             data_parallel_size=1,
+            coordinated_dp_size=1,
         )
         pool = _fake_pool(runtime_contract=object())
         with (
@@ -1298,6 +1299,7 @@ class TestNarrowingPrefillGraphTest:
                 enforce_eager=False,
                 disable_prefill_graph=False,
                 data_parallel_size=1,
+                coordinated_dp_size=1,
                 max_num_seqs=3,
                 context_len=512,
                 chunked_prefill_size=1024,
@@ -1345,6 +1347,7 @@ class TestNarrowingPrefillGraphTest:
                 enforce_eager=False,
                 disable_prefill_graph=False,
                 data_parallel_size=2,
+                coordinated_dp_size=2,
                 max_num_seqs=8,
             )
             with (

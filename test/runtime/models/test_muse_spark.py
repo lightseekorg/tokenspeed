@@ -34,7 +34,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.configs.base import (
+    AttnConfig,
+    SoftmaxAttnConfig,
+)
 from tokenspeed.runtime.layers.linear import ColumnParallelLinear, RowParallelLinear
 
 sys.path.insert(
@@ -693,8 +697,11 @@ def test_tensor_parallel_checkpoint_loading_preserves_gate_up_pairing(
     monkeypatch.setattr(
         module.process_group_manager, "get_device_process_group", lambda group: None
     )
-    rank, ranks, intermediate = 7, 8, 4096
+    # Muse Spark's MoE width: the gfx950 A4W4 shard kernel is tuned for, and
+    # selected only at, hidden 4096.
+    rank, ranks, intermediate, hidden = 7, 8, 4096, 4096
     config = _tiny_config()
+    config.moe_hidden_size = hidden
     config.moe_intermediate_size = intermediate
     mapping = Mapping(
         rank=rank,
@@ -742,13 +749,21 @@ def test_tensor_parallel_checkpoint_loading_preserves_gate_up_pairing(
     local_intermediate = intermediate // ranks
     weight_divisor = 2 if quantized else 1
     specifications = [
-        ("gate_up_proj", "w13_weight", (4, 2 * intermediate, 128 // weight_divisor)),
-        ("down_proj", "w2_weight", (4, 128, intermediate // weight_divisor)),
+        (
+            "gate_up_proj",
+            "w13_weight",
+            (4, 2 * intermediate, hidden // weight_divisor),
+        ),
+        ("down_proj", "w2_weight", (4, hidden, intermediate // weight_divisor)),
     ]
     if quantized:
         specifications += [
-            ("gate_up_proj_scale", "w13_weight_scale", (4, 2 * intermediate, 4)),
-            ("down_proj_scale", "w2_weight_scale", (4, 128, intermediate // 32)),
+            (
+                "gate_up_proj_scale",
+                "w13_weight_scale",
+                (4, 2 * intermediate, hidden // 32),
+            ),
+            ("down_proj_scale", "w2_weight_scale", (4, hidden, intermediate // 32)),
         ]
     checkpoint, expected_shards = {}, {}
     for source_name, parameter_name, shape in specifications:
@@ -1269,22 +1284,42 @@ def test_owned_attention_stores_prepared_rows_once(
         write_targets.append(slots)
         return HeadKVCache(k_cache, v_cache, None, slots)
 
-    def attend(q, k, v, layer, pool, mode, bs, **kwargs):
-        assert kwargs["save_kv_cache"] is False
-        assert torch.equal(k.flatten(1), prepared_k)
-        assert torch.equal(v.flatten(1), prepared_v)
-        return q
+    class PreparedRowsBackend(AttentionBackend):
+        # A real backend whose forward checks the rows it is handed; its
+        # capture-readiness hook is the base default (the layer breaks).
+        def padded_write_locations(self, layer, forward_mode, rows):
+            return positions
+
+        def forward(self, q, k, v, layer, token_to_kv_pool, forward_mode, bs, **kwargs):
+            assert kwargs["save_kv_cache"] is False
+            assert torch.equal(k.flatten(1), prepared_k)
+            assert torch.equal(v.flatten(1), prepared_v)
+            return q
+
+    softmax = SoftmaxAttnConfig(
+        num_attention_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        attn_tp_size=1,
+    )
+    backend = PreparedRowsBackend(
+        AttnConfig(
+            device="cuda",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
+            context_len=rows,
+            max_bs=1,
+            max_resident_requests=1,
+            components=(softmax,),
+        ),
+        softmax,
+    )
 
     ctx = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         bs=1,
-        attn_backend=SimpleNamespace(
-            padded_write_locations=lambda *args: positions,
-            cache_placement=lambda layer: None,
-            sparse_topk=SparseTopKShare(),
-            query_dtype=lambda layer, mode, activation: activation,
-            forward=attend,
-        ),
+        attn_backend=backend,
         token_to_kv_pool=SimpleNamespace(
             dtype=torch.bfloat16, kv_write_target=write_target
         ),

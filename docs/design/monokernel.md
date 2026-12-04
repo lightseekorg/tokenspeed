@@ -100,8 +100,8 @@ when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
-Spark target, the MTP draft of a Qwen3.8 target) and follows the same rule:
-when a piece of it cannot be packed, startup fails and names each piece and
+Spark target, the MTP draft of a Qwen3.8 or Qwen4 MoE target) and follows the
+same rule: when a piece of it cannot be packed, startup fails and names each piece and
 why. Every other draft keeps the regular path. The model's layer loop is the
 same with and without the switch.
 

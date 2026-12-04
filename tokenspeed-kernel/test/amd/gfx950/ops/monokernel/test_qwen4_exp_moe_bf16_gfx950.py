@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3.8-Flash-Next MoE stages with BF16 experts (the MTP draft layer's),
-on TokenSpeed's own unquantized expert weights."""
+"""Qwen4-Exp MoE stages with BF16 experts (the MTP draft layer's), on
+TokenSpeed's own unquantized expert weights, at the Qwen3.8-Flash-Next and
+Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from monokernel_testing import fill  # noqa: E402
+from qwen4_exp_reference import FLASH_NEXT, QWEN4_35B, Geometry  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
@@ -51,13 +53,14 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (  # noq
     qsa_plan,
 )
 
-HIDDEN, EXPERTS, INTER = 2560, 512, 640
 STEP = 13
 TAG = launch_tag(STEP, 0)
 
 
-def _plan(rows: int):
-    return qsa_plan(False, rows, 1, "bf16", False).only(("m3", "m4", "m5"))
+def _plan(geo: Geometry, rows: int):
+    return qsa_plan(geo.qsa_dims(), False, rows, 1, "bf16", False).only(
+        ("m3", "m4", "m5")
+    )
 
 
 @gluon.jit
@@ -78,8 +81,10 @@ def _moe_kernel(scratch, step, experts, out, trace_buf, PLAN: gl.constexpr):
 
 
 @functools.cache
-def _weights():
-    """Random BF16 experts (about 6.7 GB), shared by the tests."""
+def _weights(geo: Geometry):
+    """Random BF16 experts (about 6.7 GB at the Qwen3.8-Flash-Next
+    dimensions), shared by the tests of a geometry."""
+    HIDDEN, EXPERTS, INTER = geo.hidden, geo.experts, geo.inter
     g = torch.Generator(device="cuda").manual_seed(0)
 
     def bf16(*shape, scale):
@@ -95,12 +100,12 @@ def _weights():
     }
 
 
-def _run(x, residual, inject):
+def _run(geo, x, residual, inject):
     """The stages on ``rows`` rows. Returns the output streams and the
     router logits that M3 published."""
     rows = x.shape[0]
-    plan = _plan(rows)
-    w = _weights()
+    plan = _plan(geo, rows)
+    w = _weights(geo)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     for r in range(rows):
         at = r * plan.row_pairs
@@ -119,7 +124,7 @@ def _run(x, residual, inject):
             residual[r].view(-1, 2).view(torch.int32).flatten(),
             TAG,
         )
-    out = torch.empty(rows, 4 * HIDDEN, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(rows, geo.width, dtype=torch.bfloat16, device="cuda")
     step = torch.full((1,), STEP, dtype=torch.int32, device="cuda")
     _moe_kernel[(plan.grid,)](
         scratch,
@@ -135,15 +140,15 @@ def _run(x, residual, inject):
     logits = []
     for r in range(rows):
         at = plan.offset("lg") + r * plan.row_pairs
-        words = (scratch[at : at + 256] & 0xFFFFFFFF).to(torch.int32)
+        words = (scratch[at : at + geo.experts // 2] & 0xFFFFFFFF).to(torch.int32)
         logits.append(words.view(torch.bfloat16))
     return out, torch.stack(logits)
 
 
-def _inputs(rows, seed):
+def _inputs(geo, rows, seed):
     g = torch.Generator().manual_seed(seed)
-    x = (torch.randn(rows, HIDDEN, generator=g) * 0.5).bfloat16().cuda()
-    residual = torch.randn(rows, 4 * HIDDEN, generator=g).bfloat16().cuda()
+    x = (torch.randn(rows, geo.hidden, generator=g) * 0.5).bfloat16().cuda()
+    residual = torch.randn(rows, geo.width, generator=g).bfloat16().cuda()
     inject = torch.randn(rows, 2, 4, generator=g).cuda()
     return x, residual, inject
 
@@ -152,20 +157,26 @@ def _bf(t):
     return t.bfloat16().float()
 
 
-@pytest.mark.parametrize("rows", [1, 2, 4])
-def test_moe_bf16_matches_tokenspeed_math(rows):
+# The geometries run one after another: each holds its random experts.
+@pytest.mark.parametrize(
+    "geo, rows",
+    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (1, 2, 4)]
+    + [pytest.param(QWEN4_35B, r, id=f"{QWEN4_35B.name}-{r}") for r in (1, 3, 8)],
+)
+def test_moe_bf16_matches_tokenspeed_math(geo, rows):
     """TokenSpeed's BF16 MoE at one row: FP32 gate / up and down of a routed
     expert (the routed sum rounded once), BF16 gate / up and down of the
     shared expert."""
-    x, residual, inject = _inputs(rows, rows)
-    out, logits = _run(x, residual, inject)
-    w = _weights()
+    HIDDEN, INTER = geo.hidden, geo.inter
+    x, residual, inject = _inputs(geo, rows, rows)
+    out, logits = _run(geo, x, residual, inject)
+    w = _weights(geo)
     torch.testing.assert_close(
         logits.float(), _bf(x.float() @ w["router_w"].float().T), rtol=1e-2, atol=1e-3
     )
     for r in range(rows):
         xr = x[r].float()
-        top_w, top_e = torch.topk(torch.softmax(logits[r].float(), 0), 10)
+        top_w, top_e = torch.topk(torch.softmax(logits[r].float(), 0), geo.top_k)
         top_w = top_w / top_w.sum()
 
         def act(gate, up):
@@ -188,11 +199,15 @@ def test_moe_bf16_matches_tokenspeed_math(rows):
         )
 
 
-@pytest.mark.parametrize("rows", [2, 3, 4, 6, 8])
-def test_moe_bf16_rows_equal_one_row_launches(rows):
+@pytest.mark.parametrize(
+    "geo, rows",
+    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (2, 3, 4, 6, 8)]
+    + [pytest.param(QWEN4_35B, r, id=f"{QWEN4_35B.name}-{r}") for r in (2, 5, 8)],
+)
+def test_moe_bf16_rows_equal_one_row_launches(geo, rows):
     """Each row of a multi-row launch is bitwise its own one-row launch."""
-    x, residual, inject = _inputs(rows, 10 + rows)
-    together, _ = _run(x, residual, inject)
+    x, residual, inject = _inputs(geo, rows, 10 + rows)
+    together, _ = _run(geo, x, residual, inject)
     for r in range(rows):
-        alone, _ = _run(x[r : r + 1], residual[r : r + 1], inject[r : r + 1])
+        alone, _ = _run(geo, x[r : r + 1], residual[r : r + 1], inject[r : r + 1])
         assert torch.equal(together[r], alone[0]), r

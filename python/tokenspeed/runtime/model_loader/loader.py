@@ -719,8 +719,8 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
     such a module later land in the processed layout. A hook counts as a
     transform unless it is in ``no_op_post_load_hooks``; an MoE layer's hook
     transforms exactly when its planned kernel has a weight preprocessor, and a
-    DeepSeek V4 MoE block's or an ``MoEBlock``'s exactly when it fused its
-    shared expert.
+    DeepSeek V4 MoE block's, an ``MoEBlock``'s or a Qwen3.5 MoE block's exactly
+    when it fused its shared expert.
 
     Returns:
         ``"<module name> (<hook owner>)"`` for each such module, in
@@ -730,6 +730,7 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
     from tokenspeed.runtime.layers.moe.expert import MoELayer
     from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
     from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
+    from tokenspeed.runtime.models.qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
 
     no_op_hooks: frozenset[Any] = no_op_post_load_hooks()
     if isinstance(model, BaseCausalLM):
@@ -754,8 +755,10 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
             elif hook in (
                 DeepseekV4MoE.process_weights_after_loading,
                 MoEBlock.process_weights_after_loading,
+                Qwen3_5MoeSparseMoeBlock.process_weights_after_loading,
             ):
-                # Only fusing rewrites the shared expert's weights in place.
+                # Only fusing lays the shared expert's weights out for the
+                # routed kernel (in place, or in the kernel's own copy).
                 if not module.shared_expert_fused:
                     continue
                 owner_name = owner.__name__

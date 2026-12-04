@@ -414,6 +414,9 @@ def _trait_value_matches(spec_values: frozenset[Any], trait_value: Any) -> bool:
 # multiples). ``ispp`` is the intermediate size per partition; ``hidden`` the
 # MoE input width. Both are geometry a kernel's weight layout may reject, so
 # they must veto selection rather than fail later in weight preprocessing.
+# Traits a kernel may declare only for requests that state them.
+_STATED_TRAITS = ("routing_method",)
+
 _ALIGNED_SIZE_TRAITS = {
     "ispp": "ispp_alignment",
     "hidden": "hidden_alignment",
@@ -459,6 +462,11 @@ def spec_matches_traits(
     # A kernel pinned to exact sizes needs the request to state the size.
     for size_name in _ALIGNED_SIZE_TRAITS:
         if size_name in spec.traits and size_name not in traits:
+            return False
+    # A kernel that implements one routing function serves only layers that
+    # state theirs.
+    for stated_name in _STATED_TRAITS:
+        if stated_name in spec.traits and stated_name not in traits:
             return False
     for trait_name, trait_value in traits.items():
         if trait_name in _ALIGNED_SIZE_TRAITS:

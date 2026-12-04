@@ -313,23 +313,26 @@ class _RuntimeMixedAttention:
         return sum(all_queries)
 
     def forward(self):
+        from tokenspeed.runtime.execution.context import ForwardContext
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 
+        ctx = ForwardContext(
+            attn_backend=self.router,
+            token_to_kv_pool=self.cache,
+            bs=3,
+            num_extends=3,
+            input_num_tokens=self.q.shape[0],
+            forward_mode=ForwardMode.MIXED,
+            output_layout=ForwardOutputLayout(3, 3, 0, 1),
+        )
         outputs = {}
         # The clone consumes each shape-keyed handoff before the next break
         # overwrites it, matching the lifetime rule of the model's o-projection.
         q = self.q + 0
         for gid, layer in self.layers.items():
-            output = self.router.forward(
-                q,
-                q[:, :KV_HEADS],
-                q[:, :KV_HEADS],
-                layer,
-                self.cache,
-                ForwardMode.MIXED,
-                3,
-                save_kv_cache=False,
-            )
+            # PagedAttention.attend owns the layer's break.
+            output = layer.attend(q, q[:, :KV_HEADS], q[:, :KV_HEADS], ctx)
             outputs[gid] = output.clone()
         return outputs
 

@@ -51,7 +51,10 @@ def _state_input_page(table, row, table_stride, live):
     return tl.where(checkpoint > 0, checkpoint, working)
 
 
-@triton.jit(do_not_specialize=["bs", "table_stride"])
+@triton.jit(
+    do_not_specialize=["bs", "table_stride"],
+    do_not_specialize_on_alignment=["table"],
+)
 def _verify_state_blocks_kernel(
     table,
     pages_out,
@@ -294,7 +297,8 @@ def verify_state_groups(
 
 
 @triton.jit(
-    do_not_specialize=["bs", "draft_tokens", "table_stride", "out_row", "out_stride"]
+    do_not_specialize=["bs", "draft_tokens", "table_stride", "out_row", "out_stride"],
+    do_not_specialize_on_alignment=["accepted", "table"],
 )
 def _commit_state_pages_kernel(
     accepted,

@@ -138,6 +138,7 @@ def test_configurations_the_graphs_cannot_bake_record_nothing(setup) -> None:
     drafter, _ = make_eagle(
         model=model,
         dp_size=2 if setup == "attention_dp" else 1,
+        requires_forward_coordination=setup == "attention_dp",
         world_size=2 if setup == "pipeline" else 1,
         pp_size=2 if setup == "pipeline" else 1,
     )
@@ -273,9 +274,29 @@ def test_a_split_draft_plans_its_kv_writer_beside_the_decode_steps() -> None:
     }
     wide = drafter.extend_graph_plan([16, 8192])
     assert wide[KV_WRITER_SERIES] == [(2048, 1)]
-    # Attention DP keeps step 0 whole: nothing is recorded.
-    dp, _ = make_eagle(model=ToySplitDraftModel("cpu"), dp_size=2, world_size=2)
+    # Attention DP kept in step keeps step 0 whole: nothing is recorded.
+    dp, _ = make_eagle(
+        model=ToySplitDraftModel("cpu"),
+        dp_size=2,
+        requires_forward_coordination=True,
+        world_size=2,
+    )
     assert dp.extend_graph_plan([16, 32]) == {}
+
+
+def test_independent_attention_dp_ranks_record_what_a_lone_replica_records() -> None:
+    # Ranks that share only expert weights advance independently: each runs
+    # its own extend rounds, so it records the lone replica's plan.
+    lone, _ = make_eagle(model=ToySplitDraftModel("cpu"))
+    rank, _ = make_eagle(
+        model=ToySplitDraftModel("cpu"),
+        dp_size=2,
+        requires_forward_coordination=False,
+        world_size=2,
+    )
+
+    assert rank.extend_graph_plan([16, 32]) == lone.extend_graph_plan([16, 32])
+    assert rank.extend_graph_plan([16, 32])
 
 
 @pytest.mark.parametrize("final", [True, False])

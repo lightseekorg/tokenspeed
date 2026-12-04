@@ -251,15 +251,17 @@ NOT_SPLIT_IN_PROJ = "split in_proj_qkvz / in_proj_ba"
 NOT_PLE_TABLE = (
     "a PLE table that is offloaded, sharded, or cast to a type other than FP8 E4M3"
 )
+NOT_RENORMALIZED = "the router does not renormalize its top-k weights"
 NO_INDEXER = "no QSA indexer"
 NO_OUTPUT_GATE = "no attention output gate"
 NOT_ROTARY = "a rotary cache that is not FP32 with 64 dims"
 # The routed experts' kernels whose weights the monokernel reads in place,
 # and the expert format (the kernel's ``layer.EXPERTS``) of each: the W4A4
-# kernel's N16 banks, or the unquantized BF16 weights (the Quark
-# checkpoint's MTP draft layer).
+# kernels' N16 banks (with the top-k before the kernel, or folded into it),
+# or the unquantized BF16 weights (the Quark checkpoint's MTP draft layer).
 EXPERT_KERNELS = {
     "gluon_mxfp4_a4w4_moe_apply_gfx950": "mxfp4",
+    "gluon_mxfp4_a4w4_routed_moe_apply_gfx950": "mxfp4",
     "gluon_bf16_precomputed_moe_apply": "bf16",
 }
 
@@ -273,6 +275,8 @@ def _common_reasons(layer: torch.nn.Module) -> list[str]:
         reasons.append(NOT_SHARED_MOE)
     elif layer.mlp.experts.plan["apply_kernel_name"] not in EXPERT_KERNELS:
         reasons.append(NOT_SUPPORTED_EXPERTS)
+    elif not layer.mlp.topk.topk_config.renormalize:
+        reasons.append(NOT_RENORMALIZED)
     if layer.mapping.attn.tp_size != 1:
         reasons.append(ATTENTION_TP)
     if layer.mapping.moe.world_size != 1:
@@ -302,6 +306,7 @@ def _moe_tensors(mlp) -> tuple[dict, bool]:
         "router_w": mlp.gate.weight.data,
         "shared_gate_w": mlp.shared_expert_gate.weight.data,
         "experts": fmt,
+        "top_k": mlp.topk.topk_config.top_k,
     }
     if fmt == "bf16":
         dense = _bf16_all((mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj))
@@ -502,8 +507,8 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
         """
         del positions
         state = self.monokernel_state
-        rows = hidden_states.shape[0]
         hidden_states = _streams(hidden_states, residual)
+        rows = hidden_states.shape[0]
         gdn = ctx.attn_backend.linear_attn_backend
         state_in, state_out, conv_state, ssm_state = gdn.layer_state(self.layer_id)
         ple = None
@@ -567,6 +572,8 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         * a QSA indexer,
         * the sigmoid output gate,
         * an FP32 rotary cache of 64 dims,
+        * a rotary cache of at most 1048576 positions (the contexts whose
+          index blocks the launch scores and selects from),
         * BF16 or per-channel FP8 attention and indexer projections (the
           Quark W4A4 checkpoint and its AttnFP8 variant; ``qkv_proj`` and
           ``index_qk_proj`` in one format), and a shared expert in the routed
@@ -597,6 +604,13 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
             "k_norm_w": self.k_norm.weight.data,
             "iq_norm_w": indexer.q_layernorm.weight.data,
             "ik_norm_w": indexer.k_layernorm.weight.data,
+            # The indexer's selection: blocks of compress_ratio tokens, the
+            # top block_topk of them.
+            "index_compress": indexer.compress_ratio,
+            "index_topk_blocks": indexer.block_topk,
+            # The longest context: the positions of the rotary cache. The
+            # kernel sizes its block scores and selection for it.
+            "index_max_positions": cos_sin.shape[0],
             "out": out,
             "mlp_mixer": _mixer(self.mlp_hyper_connection),
             **moe_tensors,
@@ -630,8 +644,8 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         """
         del input_ids
         state = self.monokernel_state
-        rows = hidden_states.shape[0]
         hidden_states = _streams(hidden_states, residual)
+        rows = hidden_states.shape[0]
         backend = qwen4_exp_backend(ctx.attn_backend).indexer_backend
         metadata = backend.metadata_for(ctx.forward_mode)
         full = backend.full_attn_backend.group_view(FULL_ATTENTION, ctx.bs)

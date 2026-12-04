@@ -474,6 +474,10 @@ class ForwardStepRunner:
         )
         self.overlap_schedule_depth = config.overlap_schedule_depth
         self.dp_size = config.data_parallel_size
+        # Decode graph shapes follow the DP group's largest batch only when
+        # the ranks' forwards are kept in step; uncoordinated DP ranks replay
+        # graphs sized by their own batch, like a lone replica.
+        self.coordinated_dp = config.coordinated_dp_size > 1
         self.world_size = config.world_size
         # User intent (enforce_eager), a backend-declared restriction
         # (resolve_cuda_graph_support in ModelExecutor), or a role with no
@@ -914,7 +918,7 @@ class ForwardStepRunner:
         # For DP mode, global_num_tokens must be set so that the MoE
         # all-gather comm layers know token counts for all DP ranks.
         # During capture, use uniform dummy counts across ranks.
-        if self.dp_size > 1 and not self.dp_local_graph:
+        if self.coordinated_dp and not self.dp_local_graph:
             ctx.global_num_tokens = [bs * self.max_tokens_per_req] * self.world_size
             # global_bs must ALSO be set at capture. The draft first step's
             # collective sizing (reported via report_collective_sizing) reads
@@ -1131,7 +1135,7 @@ class ForwardStepRunner:
                         else CaptureHiddenMode.NULL
                     ),
                 )
-                if self.dp_size > 1 and not self.dp_local_graph:
+                if self.coordinated_dp and not self.dp_local_graph:
                     ctx.global_num_tokens = [
                         bs * self.max_tokens_per_req
                     ] * self.world_size
@@ -1363,7 +1367,7 @@ class ForwardStepRunner:
                 )
 
     def _global_graph_bs(self, ctx: ForwardContext) -> int | None:
-        if self.dp_size <= 1 or ctx.global_num_tokens is None:
+        if not self.coordinated_dp or ctx.global_num_tokens is None:
             return None
         max_num_tokens = max(ctx.global_num_tokens)
         return (max_num_tokens + self.max_tokens_per_req - 1) // self.max_tokens_per_req
@@ -1373,7 +1377,7 @@ class ForwardStepRunner:
             return False
         if not ctx.forward_mode.is_decode():
             return False
-        if self.dp_size > 1:
+        if self.coordinated_dp:
             if not ctx.all_decode_or_idle:
                 return False
             global_bs = self._global_graph_bs(ctx)

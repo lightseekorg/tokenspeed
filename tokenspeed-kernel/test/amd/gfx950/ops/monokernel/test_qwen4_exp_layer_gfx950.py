@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""A whole Qwen3.8-Flash-Next Gated DeltaNet layer as one monokernel launch."""
+"""Whole Qwen4-Exp layers as one monokernel launch each, at the
+Qwen3.8-Flash-Next and Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ import functools
 
 import pytest
 import torch
-from utils import is_cdna4
+from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -36,8 +37,8 @@ from monokernel_testing import (  # noqa: E402
     round_mxfp4,
     softplus,
 )
-from qwen4_exp_reference import bf  # noqa: E402
 from qwen4_exp_reference import fp8_rows  # noqa: E402
+from qwen4_exp_reference import FLASH_NEXT, QWEN4_35B, Geometry, bf  # noqa: E402
 from qwen4_exp_reference import cos_sin as _cos_sin  # noqa: E402
 from qwen4_exp_reference import gemma, index_norm, rotate  # noqa: E402
 from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit  # noqa: E402
@@ -50,13 +51,28 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
     preprocess_n16_mxfp4_weights,
 )
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (  # noqa: E402
+    layer as layer_kernels,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
     dequantize_mxfp4,
 )
 
-HIDDEN, WIDTH, LOWRANK = 2560, 10240, 320
-QKV, VALUE, HEAD = 10240, 6144, 128
-EXPERTS, INTER = 512, 640
+HEAD = 128  # Gated DeltaNet head
+
+
+def _cases(flash_next: list, qwen4: list) -> list:
+    """pytest parameters: each case of ``flash_next`` at the Qwen3.8 Flash
+    Next dimensions and of ``qwen4`` at the Qwen4-35B-A3B ones, ``geo``
+    first."""
+    params = []
+    for geo, cases in ((FLASH_NEXT, flash_next), (QWEN4_35B, qwen4)):
+        for case in cases:
+            values = case if isinstance(case, tuple) else (case,)
+            params.append(
+                pytest.param(geo, *values, id="-".join([geo.name, *map(str, values)]))
+            )
+    return params
 
 
 def _bf16_weight(rows: int, cols: int, g, scale: float = 0.02) -> torch.Tensor:
@@ -85,7 +101,9 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
 class _Mixer:
     """A random ``GatedResidualSimple`` and TokenSpeed's two-launch mix."""
 
-    def __init__(self, g):
+    def __init__(self, g, geo: Geometry):
+        HIDDEN, WIDTH, LOWRANK = geo.hidden, geo.width, geo.lowrank
+        self.hidden = HIDDEN
         self.norm_w = (torch.randn(WIDTH, generator=g) * 0.1).bfloat16().cuda()
         self.down = _bf16_weight(LOWRANK, WIDTH, g, 0.01)
         self.inject = _bf16_weight(4, WIDTH, g, 0.01)
@@ -97,6 +115,8 @@ class _Mixer:
 
     def __call__(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(mixed row, per-stream output gates)`` of streams ``h``."""
+        HIDDEN = self.hidden
+        WIDTH = 4 * HIDDEN
         streams = h.float().view(4, HIDDEN)
         inv = torch.rsqrt(streams.square().mean(-1) + 1e-6)
         scale = 1.0 + self.norm_w.float().view(4, HIDDEN)
@@ -113,7 +133,9 @@ class _Mixer:
 class _Moe:
     """A random sparse MoE block, TokenSpeed's banks of it and its math."""
 
-    def __init__(self, g):
+    def __init__(self, g, geo: Geometry):
+        HIDDEN, EXPERTS, INTER = geo.hidden, geo.experts, geo.inter
+        self.inter, self.top_k = INTER, geo.top_k
         self.router_w = (
             (torch.randn(EXPERTS, HIDDEN, generator=g) * 0.02).bfloat16().cuda()
         )
@@ -137,6 +159,7 @@ class _Moe:
             "router_w": self.router_w,
             "shared_gate_w": self.gate_w[None, :],
             "experts": "mxfp4",
+            "top_k": geo.top_k,
             "banks": (
                 bank.w13_weight,
                 bank.w13_weight_scale,
@@ -148,8 +171,9 @@ class _Moe:
         }
 
     def __call__(self, mixed: torch.Tensor) -> torch.Tensor:
+        INTER = self.inter
         logits = bf(self.router_w.float() @ mixed)
-        top_w, top_e = torch.topk(torch.softmax(logits, 0), 10)
+        top_w, top_e = torch.topk(torch.softmax(logits, 0), self.top_k)
         top_w = top_w / top_w.sum()
 
         def expert(wgu, sgu, wdn, sdn, routed):
@@ -172,9 +196,11 @@ class _Moe:
 
 
 @functools.cache
-def _bf16_experts() -> dict:
-    """Random BF16 experts (about 6.7 GB), as the MTP draft layer of the
-    Quark checkpoint holds them: the prepare ops' ``"bf16"`` MoE tensors."""
+def _bf16_experts(geo: Geometry) -> dict:
+    """Random BF16 experts (about 6.7 GB at the Qwen3.8-Flash-Next
+    dimensions), as the MTP draft layer of the Quark checkpoint holds them:
+    the prepare ops' ``"bf16"`` MoE tensors."""
+    HIDDEN, EXPERTS, INTER = geo.hidden, geo.experts, geo.inter
     g = torch.Generator(device="cuda").manual_seed(5)
 
     def weight(*shape, scale):
@@ -184,6 +210,7 @@ def _bf16_experts() -> dict:
         "router_w": weight(EXPERTS, HIDDEN, scale=0.02),
         "shared_gate_w": weight(1, HIDDEN, scale=0.02),
         "experts": "bf16",
+        "top_k": geo.top_k,
         "w13": weight(EXPERTS, 2 * INTER, HIDDEN, scale=0.02),
         "w2": weight(EXPERTS, HIDDEN, INTER, scale=0.04),
         "shared_gu": weight(2 * INTER, HIDDEN, scale=0.02),
@@ -202,12 +229,16 @@ class _Ple:
 
     EOS = 9
 
-    def __init__(self, g, token: int, context: tuple[int, int]):
+    def __init__(self, g, token: int, context: tuple[int, int], geo: Geometry):
+        HIDDEN, WIDTH = geo.hidden, geo.width
+        self.hidden = HIDDEN
         self.sizes = torch.tensor([97 + 2 * i for i in range(16)], dtype=torch.int64)
         self.offsets = torch.cumsum(self.sizes, 0) - self.sizes
         self.multipliers = torch.tensor([1000003, 999983, 1000033], dtype=torch.int64)
         rows = int(self.sizes.sum())
-        self.table = (torch.randn(rows, 160, generator=g) * 0.5).bfloat16().cuda()
+        self.table = (
+            (torch.randn(rows, HIDDEN // 16, generator=g) * 0.5).bfloat16().cuda()
+        )
         self.kv = _bf16_weight(5 * HIDDEN, HIDDEN, g)
         self.gk, self.gq, self.gc = (
             (1 + 0.1 * torch.randn(WIDTH, generator=g)).bfloat16().cuda()
@@ -264,6 +295,8 @@ class _Ple:
 
     def __call__(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(new streams, next conv state)`` of streams ``h``."""
+        HIDDEN = self.hidden
+        WIDTH = 4 * HIDDEN
         kv = bf(self.kv.float() @ self.embedding())
         value = kv[WIDTH:]
         streams, nrms = [], []
@@ -299,31 +332,41 @@ class _Ple:
 # The PLE context is (t-2, t-1). An EOS t-1 blocks t-2 in the trigram heads.
 # "fp8": weight-only FP8 in_proj_qkvzba and out_proj (the AttnFP8 checkpoint).
 @pytest.mark.parametrize(
-    ("ple_context", "weights_format"),
-    [
-        (None, "bf16"),
-        ((1717, 3131), "bf16"),
-        ((1717, _Ple.EOS), "bf16"),
-        ((1717, 3131), "fp8"),
-    ],
+    ("geo", "ple_context", "weights_format"),
+    _cases(
+        [
+            (None, "bf16"),
+            ((1717, 3131), "bf16"),
+            ((1717, _Ple.EOS), "bf16"),
+            ((1717, 3131), "fp8"),
+        ],
+        [
+            (None, "bf16"),
+            ((1717, 3131), "bf16"),
+            ((1717, _Ple.EOS), "bf16"),
+            ((1717, 3131), "fp8"),
+        ],
+    ),
 )
-def test_delta_layer_matches_tokenspeed_math(ple_context, weights_format):
+def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format):
+    HIDDEN, WIDTH, QKV, VALUE = geo.hidden, geo.width, geo.qkv, geo.value
+    VH, KEY = geo.value_heads, geo.key_heads * HEAD
     with_ple = ple_context is not None
     g = torch.Generator().manual_seed(0)
     dev = "cuda"
     h = (torch.randn(WIDTH, generator=g) * 3).bfloat16().cuda()
-    attn_mixer, mlp_mixer = _Mixer(g), _Mixer(g)
-    qkvzba = _bf16_weight(QKV + VALUE + 96, HIDDEN, g)
+    attn_mixer, mlp_mixer = _Mixer(g, geo), _Mixer(g, geo)
+    qkvzba = _bf16_weight(QKV + VALUE + 2 * VH, HIDDEN, g)
     conv_w = (torch.randn(QKV, 4, generator=g) * 0.5).bfloat16().cuda()
     conv_state = torch.randn(3, QKV, 3, generator=g).bfloat16().cuda()
-    a_log = (torch.randn(48, generator=g) * 0.5).cuda()
-    dt_bias = (torch.randn(48, generator=g) * 0.5).cuda()
+    a_log = (torch.randn(VH, generator=g) * 0.5).cuda()
+    dt_bias = (torch.randn(VH, generator=g) * 0.5).cuda()
     gdn_norm = (1 + 0.1 * torch.randn(HEAD, generator=g)).bfloat16().cuda()
-    ssm = (torch.randn(3, 48, HEAD, HEAD, generator=g) * 0.1).cuda()
+    ssm = (torch.randn(3, VH, HEAD, HEAD, generator=g) * 0.1).cuda()
     slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
     out_w = _bf16_weight(HIDDEN, VALUE, g)
-    moe = _Moe(g)
-    ple_block = _Ple(g, 4242, ple_context) if with_ple else None
+    moe = _Moe(g, geo)
+    ple_block = _Ple(g, 4242, ple_context, geo) if with_ple else None
     conv_before, ssm_before = conv_state.clone(), ssm.clone()
 
     qkvzba_in, qkvzba = _dense(qkvzba, weights_format)
@@ -382,13 +425,13 @@ def test_delta_layer_matches_tokenspeed_math(ple_context, weights_format):
     proj = bf(qkvzba.float() @ mixed)
     window = torch.cat([conv_before[1].float(), proj[:QKV, None]], 1)
     conv = (window * conv_w.float()).sum(1)
-    q, k, v = bf(conv * torch.sigmoid(conv)).split([2048, 2048, VALUE])
+    q, k, v = bf(conv * torch.sigmoid(conv)).split([KEY, KEY, VALUE])
     z = proj[QKV : QKV + VALUE]
-    b, a = proj[QKV + VALUE :].split(48)
+    b, a = proj[QKV + VALUE :].split(VH)
     state = ssm_before[1].clone()
     outputs = []
-    for vh in range(48):
-        kh = vh // 3
+    for vh in range(VH):
+        kh = vh // (VH // geo.key_heads)
         qn = q[kh * HEAD : (kh + 1) * HEAD]
         kn = k[kh * HEAD : (kh + 1) * HEAD]
         qn = qn / torch.sqrt((qn * qn).sum() + 1e-6)
@@ -423,31 +466,41 @@ def test_delta_layer_matches_tokenspeed_math(ple_context, weights_format):
 # ``final``, the layer also runs the model's final mixer (the last layer).
 # An FP8 E4M3 KV cache (unit scale) holds the token's k and v rounded once.
 @pytest.mark.parametrize(
-    ("L", "final", "kv_dtype"),
-    [
-        (999, False, torch.bfloat16),
-        (2998, False, torch.bfloat16),
-        (999, True, torch.bfloat16),
-        (999, False, torch.float8_e4m3fn),
-        (2998, True, torch.float8_e4m3fn),
-        # Weight-only FP8 projections: the AttnFP8 checkpoint's QSA layer.
-        pytest.param(2998, True, torch.float8_e4m3fn, id="fp8-proj"),
-    ],
+    ("geo", "L", "final", "kv_dtype", "fp8_proj"),
+    _cases(
+        [
+            (999, False, torch.bfloat16, False),
+            (2998, False, torch.bfloat16, False),
+            (999, True, torch.bfloat16, False),
+            (999, False, torch.float8_e4m3fn, False),
+            (2998, True, torch.float8_e4m3fn, False),
+            # Weight-only FP8 projections: the AttnFP8 checkpoint's QSA layer.
+            (2998, True, torch.float8_e4m3fn, True),
+        ],
+        [
+            (999, False, torch.bfloat16, False),
+            (2998, True, torch.bfloat16, False),
+            (2998, True, torch.float8_e4m3fn, False),
+            (2998, True, torch.float8_e4m3fn, True),
+        ],
+    ),
 )
-def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
+def test_qsa_layer_matches_tokenspeed_math(geo, L, final, kv_dtype, fp8_proj):
+    HIDDEN, WIDTH, LOWRANK, HEADS = geo.hidden, geo.width, geo.lowrank, geo.heads
+    K_OFF, V_OFF, QKV_N = 2 * HEADS * 256, (2 * HEADS + 2) * 256, geo.qkv_n
     page, max_pos = 256, 4096
     g = torch.Generator().manual_seed(1)
     dev = "cuda"
     h = (torch.randn(WIDTH, generator=g) * 3).bfloat16().cuda()
-    attn_mixer, mlp_mixer = _Mixer(g), _Mixer(g)
-    qkv = _bf16_weight(13312, HIDDEN, g)
+    attn_mixer, mlp_mixer = _Mixer(g, geo), _Mixer(g, geo)
+    qkv = _bf16_weight(QKV_N, HIDDEN, g)
     idx = _bf16_weight(640, HIDDEN, g)
-    out_w = _bf16_weight(HIDDEN, 6144, g)
+    out_w = _bf16_weight(HIDDEN, HEADS * 256, g)
     q_norm_w = (torch.randn(256, generator=g) * 0.1).bfloat16().cuda()
     k_norm_w = (torch.randn(256, generator=g) * 0.1).bfloat16().cuda()
     iq_w = (torch.randn(128, generator=g) * 0.1).bfloat16().cuda()
     ik_w = (torch.randn(128, generator=g) * 0.1).bfloat16().cuda()
-    moe = _Moe(g)
+    moe = _Moe(g, geo)
     table = _cos_sin(max_pos)
     n_pages = max_pos // page
     full_table = (torch.randperm(n_pages, generator=g) + 1).int().cuda()
@@ -473,7 +526,7 @@ def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
     kt = torch.stack([k_cache[slot(t)].float() for t in attended])
     vt = torch.stack([v_cache[slot(t)].float() for t in attended])
 
-    weights_format = "fp8" if "fp8-proj" in request.node.callspec.id else "bf16"
+    weights_format = "fp8" if fp8_proj else "bf16"
     qkv_in, qkv = _dense(qkv, weights_format)
     idx_in, idx = _dense(idx, weights_format)
     out_in, out_w = _dense(out_w, weights_format)
@@ -485,11 +538,14 @@ def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
         "k_norm_w": k_norm_w,
         "iq_norm_w": iq_w,
         "ik_norm_w": ik_w,
+        "index_compress": 4,
+        "index_topk_blocks": 512,
+        "index_max_positions": 262144,
         "out": out_in,
         "mlp_mixer": mlp_mixer.raw,
         **moe.tensors,
     }
-    final_mixer = _Mixer(g) if final else None
+    final_mixer = _Mixer(g, geo) if final else None
     if final:
         # Like the model's final mixer: no inject rows in the projection.
         norm_w, projection, up = final_mixer.raw
@@ -536,24 +592,28 @@ def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
     idx_proj = bf(idx.float() @ mixed)
     q = [
         bf(rotate(gemma(proj[i * 512 : i * 512 + 256], q_norm_w), table, L))
-        for i in range(24)
+        for i in range(HEADS)
     ]
     # The cache rounds the FP32 k once, and the BF16 v, to its dtype.
     k_new = torch.stack(
         [
-            rotate(gemma(proj[12288 + i * 256 : 12544 + i * 256], k_norm_w), table, L)
+            rotate(
+                gemma(proj[K_OFF + i * 256 : K_OFF + 256 + i * 256], k_norm_w),
+                table,
+                L,
+            )
             .to(kv_dtype)
             .float()
             for i in range(2)
         ]
     )
-    v_new = proj[12800:13312].view(2, 256).to(kv_dtype).float()
+    v_new = proj[V_OFF:QKV_N].view(2, 256).to(kv_dtype).float()
     keys = torch.cat([kt, k_new[None]])
     values = torch.cat([vt, v_new[None]])
     outs = []
-    for i in range(24):
-        p = torch.softmax(keys[:, i // 12] @ q[i] / 16.0, 0)
-        a = bf(p @ values[:, i // 12])
+    for i in range(HEADS):
+        p = torch.softmax(keys[:, i // geo.group] @ q[i] / 16.0, 0)
+        a = bf(p @ values[:, i // geo.group])
         outs.append(bf(a * torch.sigmoid(proj[i * 512 + 256 : i * 512 + 512])))
     attn = bf(out_w.float() @ torch.cat(outs))
     w = bf(h.float().view(4, HIDDEN) + attn[None, :] * attn_gate[:, None])
@@ -596,33 +656,35 @@ def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
         )
 
 
-def _delta_tensors(g, with_ple: bool) -> dict:
+def _delta_tensors(g, with_ple: bool, geo: Geometry) -> dict:
     """A random Gated DeltaNet layer's ``prepare`` tensors."""
-    attn_mixer, mlp_mixer, moe = _Mixer(g), _Mixer(g), _Moe(g)
+    HIDDEN, QKV, VALUE, VH = geo.hidden, geo.qkv, geo.value, geo.value_heads
+    attn_mixer, mlp_mixer, moe = _Mixer(g, geo), _Mixer(g, geo), _Moe(g, geo)
     tensors = {
         "attn_mixer": attn_mixer.raw,
-        "qkvzba": _bf16_weight(QKV + VALUE + 96, HIDDEN, g),
+        "qkvzba": _bf16_weight(QKV + VALUE + 2 * VH, HIDDEN, g),
         "conv_w": (torch.randn(QKV, 4, generator=g) * 0.5).bfloat16().cuda(),
-        "a_log": (torch.randn(48, generator=g) * 0.5).cuda(),
-        "dt_bias": (torch.randn(48, generator=g) * 0.5).cuda(),
+        "a_log": (torch.randn(VH, generator=g) * 0.5).cuda(),
+        "dt_bias": (torch.randn(VH, generator=g) * 0.5).cuda(),
         "norm_w": (1 + 0.1 * torch.randn(HEAD, generator=g)).bfloat16().cuda(),
         "out": _bf16_weight(HIDDEN, VALUE, g),
         "mlp_mixer": mlp_mixer.raw,
         **moe.tensors,
     }
     if with_ple:
-        tensors["ple"] = _Ple(g, 4242, (1717, 3131)).tensors
+        tensors["ple"] = _Ple(g, 4242, (1717, 3131), geo).tensors
     return tensors
 
 
-@pytest.mark.parametrize("rows", [1, 4])
-def test_fp8_ple_table_equals_its_dequantized_bf16_table(rows):
+@pytest.mark.parametrize("geo, rows", _cases([1, 4], [1, 8]))
+def test_fp8_ple_table_equals_its_dequantized_bf16_table(geo, rows):
     """A layer whose PLE table is FP8 E4M3 with a scalar scale computes and
     writes exactly what it does with the BF16 table of the values that
     TokenSpeed's device lookup dequantizes, ``bf16(float(fp8) * scale)``."""
+    WIDTH, QKV, VH = geo.width, geo.qkv, geo.value_heads
     g = torch.Generator().manual_seed(31)
     dev = "cuda"
-    tensors = _delta_tensors(g, True)
+    tensors = _delta_tensors(g, True, geo)
     scale = 0.0234375
     fp8 = (tensors["ple"]["table"].float() / scale).to(torch.float8_e4m3fn)
     dequantized = (fp8.float() * scale).bfloat16()
@@ -632,7 +694,7 @@ def test_fp8_ple_table_equals_its_dequantized_bf16_table(rows):
     h = (torch.randn(rows, WIDTH, generator=g) * 3).bfloat16().cuda()
     initial = {
         "conv": torch.randn(pages, QKV, 3, generator=g).bfloat16().cuda(),
-        "ssm": (torch.randn(pages, 48, HEAD, HEAD, generator=g) * 0.1).cuda(),
+        "ssm": (torch.randn(pages, VH, HEAD, HEAD, generator=g) * 0.1).cuda(),
         "ple_state": torch.randn(pages, WIDTH, 9, generator=g).bfloat16().cuda(),
         "context": torch.randint(10, 9000, (pages, 2), generator=g).cuda(),
     }
@@ -681,14 +743,15 @@ def test_fp8_ple_table_equals_its_dequantized_bf16_table(rows):
         assert torch.equal(quantized[name], reference[name]), name
 
 
-@pytest.mark.parametrize("with_ple", [False, True])
-def test_one_row_input_equals_repeated_streams(with_ple):
+@pytest.mark.parametrize("geo, with_ple", _cases([False, True], [False, True]))
+def test_one_row_input_equals_repeated_streams(geo, with_ple):
     """A layer given one row (stream stride 0, the first layer's embedding)
     computes exactly what it computes from the row repeated as four streams."""
+    HIDDEN, WIDTH, QKV, VH = geo.hidden, geo.width, geo.qkv, geo.value_heads
     g = torch.Generator().manual_seed(2)
     dev = "cuda"
-    tensors = _delta_tensors(g, with_ple)
-    ple_block = _Ple(g, 4242, (1717, 3131)) if with_ple else None
+    tensors = _delta_tensors(g, with_ple, geo)
+    ple_block = _Ple(g, 4242, (1717, 3131), geo) if with_ple else None
     if with_ple:
         tensors["ple"] = ple_block.tensors
     fused = prepare_qwen4_exp_delta_layer(
@@ -696,7 +759,7 @@ def test_one_row_input_equals_repeated_streams(with_ple):
     )
     scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
     conv0 = torch.randn(3, QKV, 3, generator=g).bfloat16().cuda()
-    ssm0 = (torch.randn(3, 48, HEAD, HEAD, generator=g) * 0.1).cuda()
+    ssm0 = (torch.randn(3, VH, HEAD, HEAD, generator=g) * 0.1).cuda()
     row = (torch.randn(1, HIDDEN, generator=g) * 3).bfloat16().cuda()
     slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
     results = []
@@ -734,18 +797,21 @@ def test_one_row_input_equals_repeated_streams(with_ple):
 # block) with and without the PLE block, two requests' blocks of 2, and two
 # requests' blocks of 4 (8 rows) with and without the PLE block.
 @pytest.mark.parametrize(
-    "requests, chain, with_ple",
-    [
-        (1, 2, False),
-        (1, 4, False),
-        (1, 4, True),
-        (2, 2, True),
-        # An MTP verify of 2 requests (8 rows).
-        (2, 4, False),
-        (2, 4, True),
-    ],
+    "geo, requests, chain, with_ple",
+    _cases(
+        [
+            (1, 2, False),
+            (1, 4, False),
+            (1, 4, True),
+            (2, 2, True),
+            # An MTP verify of 2 requests (8 rows).
+            (2, 4, False),
+            (2, 4, True),
+        ],
+        [(1, 2, False), (1, 4, True), (2, 4, False), (2, 4, True)],
+    ),
 )
-def test_delta_layer_verify_equals_decode_steps(requests, chain, with_ple):
+def test_delta_layer_verify_equals_decode_steps(geo, requests, chain, with_ple):
     """A verify launch of ``chain`` tokens per request computes what as many
     one-token decode steps do. It gives:
 
@@ -756,10 +822,12 @@ def test_delta_layer_verify_equals_decode_steps(requests, chain, with_ple):
       state after the last token.
 
     It writes no state page."""
+    WIDTH, QKV, VH = geo.width, geo.qkv, geo.value_heads
+    KEY = geo.key_heads * HEAD
     g = torch.Generator().manual_seed(40 + requests * chain)
     dev = "cuda"
     rows = requests * chain
-    tensors = _delta_tensors(g, with_ple)
+    tensors = _delta_tensors(g, with_ple, geo)
     fused = prepare_qwen4_exp_delta_layer(
         max_rows=rows, tensors=tensors, dense_tiled=False
     )
@@ -768,7 +836,7 @@ def test_delta_layer_verify_equals_decode_steps(requests, chain, with_ple):
     base = torch.arange(requests, dtype=torch.int32, device=dev) * (chain + 1) + 1
     pages = requests * (chain + 1) + 1
     conv0 = torch.randn(pages, QKV, 3, generator=g).bfloat16().cuda()
-    ssm0 = (torch.randn(pages, 48, HEAD, HEAD, generator=g) * 0.1).cuda()
+    ssm0 = (torch.randn(pages, VH, HEAD, HEAD, generator=g) * 0.1).cuda()
     h = (torch.randn(rows, WIDTH, generator=g) * 3).bfloat16().cuda()
     t = torch.arange(chain, dtype=torch.int32, device=dev)
     scratch_rows = ((base - 1)[:, None] + 1 + t[None, :]).flatten()
@@ -787,7 +855,7 @@ def test_delta_layer_verify_equals_decode_steps(requests, chain, with_ple):
     windows = torch.zeros(
         requests * (chain + 1), QKV, 3, dtype=torch.bfloat16, device=dev
     )
-    payload = torch.zeros(rows, QKV - 2048 + 96, dtype=torch.bfloat16, device=dev)
+    payload = torch.zeros(rows, QKV - KEY + 2 * VH, dtype=torch.bfloat16, device=dev)
     h_verify = torch.empty(rows, WIDTH, dtype=torch.bfloat16, device=dev)
     qwen4_exp_delta_layer_decode(
         fused,
@@ -909,7 +977,7 @@ def test_delta_layer_verify_equals_decode_steps(requests, chain, with_ple):
         write_indices=(base + chain)[None],
         accepted_length=torch.full((requests,), chain, dtype=torch.int32, device=dev),
         draft_token_num=chain,
-        geometry=(16, 48, HEAD, HEAD),
+        geometry=(geo.key_heads, VH, HEAD, HEAD),
         state_dtype=torch.float32,
         # The pool is one fresh allocation, and its row stride is a multiple of
         # 16 bytes.
@@ -924,23 +992,20 @@ def test_delta_layer_verify_equals_decode_steps(requests, chain, with_ple):
 # 2 rows (B1 also runs the recurrence), 3 and 4 past them, and 6 and 8 in
 # blocks of 8 (layer.MAX_ROWS); the PLE block's rows at 4 and 8.
 @pytest.mark.parametrize(
-    "rows, with_ple",
-    [
-        pytest.param(2, False, id="False-2"),
-        pytest.param(3, False, id="False-3"),
-        pytest.param(4, False, id="False-4"),
-        pytest.param(4, True, id="True-4"),
-        pytest.param(6, False, id="False-6"),
-        pytest.param(8, False, id="False-8"),
-        pytest.param(8, True, id="True-8"),
-    ],
+    "geo, rows, with_ple",
+    _cases(
+        [(2, False), (3, False), (4, False), (4, True), (6, False), (8, False)]
+        + [(8, True)],
+        [(2, False), (3, True), (5, False), (8, False), (8, True)],
+    ),
 )
-def test_delta_layer_rows_equal_one_row_launches(rows, with_ple):
+def test_delta_layer_rows_equal_one_row_launches(geo, rows, with_ple):
     """Each request row of a multi-row launch computes and writes exactly
     what a launch of that row alone does."""
+    WIDTH, QKV, VH = geo.width, geo.qkv, geo.value_heads
     g = torch.Generator().manual_seed(10 + rows)
     dev = "cuda"
-    tensors = _delta_tensors(g, with_ple)
+    tensors = _delta_tensors(g, with_ple, geo)
     fused = prepare_qwen4_exp_delta_layer(
         max_rows=rows, tensors=tensors, dense_tiled=False
     )
@@ -952,7 +1017,7 @@ def test_delta_layer_rows_equal_one_row_launches(rows, with_ple):
     h = (torch.randn(rows, WIDTH, generator=g) * 3).bfloat16().cuda()
     initial = {
         "conv": torch.randn(pages, QKV, 3, generator=g).bfloat16().cuda(),
-        "ssm": (torch.randn(pages, 48, HEAD, HEAD, generator=g) * 0.1).cuda(),
+        "ssm": (torch.randn(pages, VH, HEAD, HEAD, generator=g) * 0.1).cuda(),
         "ple_state": torch.randn(pages, WIDTH, 9, generator=g).bfloat16().cuda(),
         "context": torch.randint(10, 9000, (pages, 2), generator=g).cuda(),
     }
@@ -1005,15 +1070,17 @@ def test_delta_layer_rows_equal_one_row_launches(rows, with_ple):
         assert torch.equal(together[name], alone[name]), name
 
 
-def test_warming_the_next_layer_changes_no_result():
+@pytest.mark.parametrize("geo", _cases([()], [()]))
+def test_warming_the_next_layer_changes_no_result(geo):
     """A 4-row launch that warms the next layer's weights computes and
     writes exactly what it does without warming, and leaves the warm words
     unchanged (here a count that is not a multiple of a CTA's load step)."""
+    WIDTH, QKV, VH = geo.width, geo.qkv, geo.value_heads
     g = torch.Generator().manual_seed(21)
     dev = "cuda"
     rows = 4
     fused = prepare_qwen4_exp_delta_layer(
-        max_rows=rows, tensors=_delta_tensors(g, False), dense_tiled=False
+        max_rows=rows, tensors=_delta_tensors(g, False, geo), dense_tiled=False
     )
     scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
     page_in = torch.arange(rows, dtype=torch.int32, device=dev) * 2 + 1
@@ -1021,7 +1088,7 @@ def test_warming_the_next_layer_changes_no_result():
     h = (torch.randn(rows, WIDTH, generator=g) * 3).bfloat16().cuda()
     initial = {
         "conv": torch.randn(2 * rows + 1, QKV, 3, generator=g).bfloat16().cuda(),
-        "ssm": (torch.randn(2 * rows + 1, 48, HEAD, HEAD, generator=g) * 0.1).cuda(),
+        "ssm": (torch.randn(2 * rows + 1, VH, HEAD, HEAD, generator=g) * 0.1).cuda(),
     }
     warm = torch.randint(-(2**31), 2**31 - 1, (1_000_004,), dtype=torch.int32).cuda()
     warm0 = warm.clone()
@@ -1060,26 +1127,30 @@ def test_warming_the_next_layer_changes_no_result():
     assert torch.equal(warm, warm0)
 
 
-def _qsa_tensors(g, final: bool, experts: str) -> dict:
+def _qsa_tensors(g, final: bool, experts: str, geo: Geometry) -> dict:
     """A random QSA layer's ``prepare`` tensors, with MXFP4 or BF16
     (``experts``) experts."""
-    attn_mixer, mlp_mixer = _Mixer(g), _Mixer(g)
-    moe = _Moe(g).tensors if experts == "mxfp4" else _bf16_experts()
+    HIDDEN = geo.hidden
+    attn_mixer, mlp_mixer = _Mixer(g, geo), _Mixer(g, geo)
+    moe = _Moe(g, geo).tensors if experts == "mxfp4" else _bf16_experts(geo)
     tensors = {
         "attn_mixer": attn_mixer.raw,
-        "qkv": _bf16_weight(13312, HIDDEN, g),
+        "qkv": _bf16_weight(geo.qkv_n, HIDDEN, g),
         "index_qk": _bf16_weight(640, HIDDEN, g),
         "q_norm_w": (torch.randn(256, generator=g) * 0.1).bfloat16().cuda(),
         "k_norm_w": (torch.randn(256, generator=g) * 0.1).bfloat16().cuda(),
         "iq_norm_w": (torch.randn(128, generator=g) * 0.1).bfloat16().cuda(),
         "ik_norm_w": (torch.randn(128, generator=g) * 0.1).bfloat16().cuda(),
-        "out": _bf16_weight(HIDDEN, 6144, g),
+        "index_compress": 4,
+        "index_topk_blocks": 512,
+        "index_max_positions": 262144,
+        "out": _bf16_weight(HIDDEN, geo.heads * 256, g),
         "mlp_mixer": mlp_mixer.raw,
         **moe,
     }
     if final:
-        norm_w, projection, up = _Mixer(g).raw
-        tensors["final_mixer"] = (norm_w, projection[:LOWRANK], up)
+        norm_w, projection, up = _Mixer(g, geo).raw
+        tensors["final_mixer"] = (norm_w, projection[: geo.lowrank], up)
     return tensors
 
 
@@ -1087,23 +1158,33 @@ def _qsa_tensors(g, final: bool, experts: str) -> dict:
 # Q6 merges at most 2 rows of tasks at once (qsa.MERGE_ROWS): 2 rows, and 4
 # and 8 rows with either experts' format, and with an FP8 KV cache.
 @pytest.mark.parametrize(
-    ("lengths", "final", "experts", "kv_dtype"),
-    [
-        ((999, 37), False, "mxfp4", torch.bfloat16),
-        ((999, 2998, 64, 1203), True, "mxfp4", torch.bfloat16),
-        ((999, 2998, 64, 1203), True, "bf16", torch.bfloat16),
-        ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
-        ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
-        ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
-    ],
+    ("geo", "lengths", "final", "experts", "kv_dtype"),
+    _cases(
+        [
+            ((999, 37), False, "mxfp4", torch.bfloat16),
+            ((999, 2998, 64, 1203), True, "mxfp4", torch.bfloat16),
+            ((999, 2998, 64, 1203), True, "bf16", torch.bfloat16),
+            ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
+            ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
+            ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
+        ],
+        [
+            ((999, 37), False, "mxfp4", torch.bfloat16),
+            ((999, 2998, 64), True, "bf16", torch.bfloat16),
+            ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
+            ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
+            ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
+        ],
+    ),
 )
-def test_qsa_layer_rows_equal_one_row_launches(lengths, final, experts, kv_dtype):
+def test_qsa_layer_rows_equal_one_row_launches(geo, lengths, final, experts, kv_dtype):
     """Each request row of a multi-row launch computes and writes exactly
     what a launch of that row alone does."""
+    HIDDEN, WIDTH = geo.hidden, geo.width
     rows, page, max_pos = len(lengths), 256, 4096
     g = torch.Generator().manual_seed(20 + rows)
     dev = "cuda"
-    tensors = _qsa_tensors(g, final, experts)
+    tensors = _qsa_tensors(g, final, experts, geo)
     fused = prepare_qwen4_exp_qsa_layer(
         max_rows=rows, tensors=tensors, dense_tiled=False
     )
@@ -1190,32 +1271,43 @@ def test_qsa_layer_rows_equal_one_row_launches(lengths, final, experts, kv_dtype
 # With an FP8 KV cache, the verify merges its own tokens' k and v as the
 # decode steps read them back from the cache.
 @pytest.mark.parametrize(
-    ("starts", "chain", "final", "kv_dtype"),
-    [
-        ((997,), 4, False, torch.bfloat16),
-        ((2996,), 4, False, torch.bfloat16),
-        ((1001, 38), 2, True, torch.bfloat16),
-        ((2998,), 3, False, torch.bfloat16),
-        # Two requests' 4-token verifies (8 rows): an MTP verify of 2 requests.
-        ((997, 2996), 4, True, torch.bfloat16),
-        ((997,), 4, False, torch.float8_e4m3fn),
-        ((997, 2996), 4, True, torch.float8_e4m3fn),
-        # Past 130K tokens a Q3 task scores several key tiles, and the top-k
-        # runs over several chunks.
-        ((139997,), 4, False, torch.float8_e4m3fn),
-    ],
+    ("geo", "starts", "chain", "final", "kv_dtype"),
+    _cases(
+        [
+            ((997,), 4, False, torch.bfloat16),
+            ((2996,), 4, False, torch.bfloat16),
+            ((1001, 38), 2, True, torch.bfloat16),
+            ((2998,), 3, False, torch.bfloat16),
+            # Two requests' 4-token verifies (8 rows): an MTP verify of 2
+            # requests.
+            ((997, 2996), 4, True, torch.bfloat16),
+            ((997,), 4, False, torch.float8_e4m3fn),
+            ((997, 2996), 4, True, torch.float8_e4m3fn),
+            # Past 130K tokens a Q3 task scores several key tiles, and the
+            # top-k runs over several chunks.
+            ((139997,), 4, False, torch.float8_e4m3fn),
+        ],
+        [
+            ((997,), 4, False, torch.bfloat16),
+            ((1001, 38), 2, True, torch.bfloat16),
+            ((997, 2996), 4, True, torch.bfloat16),
+            # The served context (64K) at its far end.
+            ((65531,), 4, True, torch.bfloat16),
+        ],
+    ),
 )
-def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
+def test_qsa_layer_verify_equals_decode_steps(geo, starts, chain, final, kv_dtype):
     """A verify launch of ``chain`` tokens per request computes what as many
     one-token decode steps do (outputs, KV and compressed caches). It also
     stages each token's raw index key, positions and ring location instead
     of writing the recent ring."""
     requests, page = len(starts), 256
     max_pos = max(4096, -(-(max(starts) + chain) // page) * page)
+    HIDDEN, WIDTH = geo.hidden, geo.width
     rows = requests * chain
     g = torch.Generator().manual_seed(60 + rows)
     dev = "cuda"
-    tensors = _qsa_tensors(g, final, "mxfp4")
+    tensors = _qsa_tensors(g, final, "mxfp4", geo)
     fused = prepare_qwen4_exp_qsa_layer(
         max_rows=rows, tensors=tensors, dense_tiled=False
     )
@@ -1356,23 +1448,27 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
 # The draft scratch is the attention's; the experts are the MTP draft layer's
 # BF16 ones (the decode tests cover MXFP4 experts at one row).
 @pytest.mark.parametrize(
-    ("start", "kv_dtype"),
-    [
-        (1000, torch.bfloat16),
-        (1002, torch.bfloat16),
-        (2996, torch.bfloat16),
-        (1002, torch.float8_e4m3fn),
-    ],
+    ("geo", "start", "kv_dtype"),
+    _cases(
+        [
+            (1000, torch.bfloat16),
+            (1002, torch.bfloat16),
+            (2996, torch.bfloat16),
+            (1002, torch.float8_e4m3fn),
+        ],
+        [(1002, torch.bfloat16), (2996, torch.bfloat16)],
+    ),
 )
-def test_qsa_layer_draft_steps_equal_decode_steps(start, kv_dtype):
+def test_qsa_layer_draft_steps_equal_decode_steps(geo, start, kv_dtype):
     """MTP draft steps (one row, ``draft`` scratch) compute what decode steps
     compute (outputs, KV and compressed caches). They stage each index key
     and its group-start position in the draft scratch, which the next steps'
     compression reads, and write no ring."""
+    WIDTH = geo.width
     page, max_pos = 256, 4096
     g = torch.Generator().manual_seed(80 + start % 7)
     dev = "cuda"
-    tensors = _qsa_tensors(g, False, "bf16")
+    tensors = _qsa_tensors(g, False, "bf16", geo)
     fused = prepare_qwen4_exp_qsa_layer(max_rows=1, tensors=tensors, dense_tiled=False)
     scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
     h = (torch.randn(4, WIDTH, generator=g) * 3).bfloat16().cuda()
@@ -1459,25 +1555,20 @@ def test_qsa_layer_draft_steps_equal_decode_steps(start, kv_dtype):
 # mixer. The MXFP4 experts run in one case, whose live row is the third: it
 # completes the block, and the last row's index key is masked.
 @pytest.mark.parametrize(
-    ("accepted", "experts", "final", "kv_dtype"),
-    [
-        *(
-            pytest.param(
-                accepted,
-                "bf16",
-                final,
-                torch.bfloat16,
-                id=f"{accepted}-bf16-{final}",
-            )
+    ("geo", "accepted", "experts", "final", "kv_dtype"),
+    _cases(
+        [
+            (accepted, "bf16", final, torch.bfloat16)
             for final in (False, True)
             for accepted in (1, 2, 3, 4)
-        ),
-        pytest.param(3, "mxfp4", False, torch.bfloat16, id="3-mxfp4-False"),
-        pytest.param(2, "bf16", True, torch.float8_e4m3fn, id="2-bf16-True-fp8"),
-    ],
+        ]
+        + [(3, "mxfp4", False, torch.bfloat16), (2, "bf16", True, torch.float8_e4m3fn)],
+        [(1, "bf16", True, torch.bfloat16), (3, "mxfp4", False, torch.bfloat16)]
+        + [(4, "mxfp4", True, torch.bfloat16)],
+    ),
 )
 def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
-    accepted, experts, final, kv_dtype
+    geo, accepted, experts, final, kv_dtype
 ):
     """The MTP draft's first step: a prefix launch over the verified rows as
     a chain, then the live row (the last accepted one, TokenSpeed's draft
@@ -1485,10 +1576,11 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
     decode step does. Only the accepted rows write index keys and
     compressed keys (TokenSpeed's draft write mask). The live row's output
     and final mixer output are its decode step's."""
+    HIDDEN, WIDTH = geo.hidden, geo.width
     start, chain, page, max_pos = 997, 4, 256, 4096
     g = torch.Generator().manual_seed(90 + accepted)
     dev = "cuda"
-    tensors = _qsa_tensors(g, final, experts)
+    tensors = _qsa_tensors(g, final, experts, geo)
     fused = prepare_qwen4_exp_qsa_layer(
         max_rows=chain, tensors=tensors, dense_tiled=False
     )
@@ -1584,3 +1676,157 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
         assert _same(caught_up[name], every_step[name]), name
     for name in ("raw_key", "rope_position", "compressed"):
         assert torch.equal(caught_up[name], accepted_steps[name]), name
+
+
+def _shapes(geo: Geometry, kind: str) -> dict:
+    """A layer's prepare tensors as empty CPU tensors of their shapes: the
+    dimension checks read shapes only."""
+
+    def t(*shape):
+        return torch.empty(*shape, dtype=torch.bfloat16)
+
+    H, W, LR, I = geo.hidden, geo.width, geo.lowrank, geo.inter
+    tensors = {
+        "attn_mixer": (t(W), t(LR + 8, W), t(W, LR)),
+        "mlp_mixer": (t(W), t(LR + 8, W), t(W, LR)),
+        "router_w": t(geo.experts, H),
+        "shared_gate_w": t(1, H),
+        "experts": "bf16",
+        "top_k": geo.top_k,
+        "w13": t(geo.experts, 2 * I, H),
+        "w2": t(geo.experts, H, I),
+        "shared_gu": t(2 * I, H),
+        "shared_dn": t(H, I),
+    }
+    if kind == "delta":
+        tensors.update(
+            qkvzba=t(geo.qkv + geo.value + 2 * geo.value_heads, H),
+            conv_w=t(geo.qkv, 4),
+            a_log=t(geo.value_heads),
+            dt_bias=t(geo.value_heads),
+            norm_w=t(HEAD),
+            out=t(H, geo.value),
+        )
+    else:
+        tensors.update(
+            qkv=t(geo.qkv_n, H),
+            index_qk=t(640, H),
+            q_norm_w=t(256),
+            k_norm_w=t(256),
+            iq_norm_w=t(128),
+            ik_norm_w=t(128),
+            index_compress=4,
+            index_topk_blocks=512,
+            index_max_positions=262144,
+            out=t(H, geo.heads * 256),
+        )
+    return tensors
+
+
+# Each case breaks one structural precondition of the stages: the routing's
+# logit lanes (384 experts), a value head group (40 value heads over 16 key
+# heads), the indexer's top-k (2048 blocks), a KV head's 16 MFMA rows (34
+# query heads per KV head), whole MXFP4 cells (a hidden size of 2176), a
+# context past the selection's chunks (2097152 positions).
+@pytest.mark.parametrize(
+    ("kind", "change"),
+    [
+        ("delta", {"experts": 384}),
+        ("delta", {"value_heads": 40}),
+        ("qsa", {"index_topk_blocks": 2048}),
+        ("qsa", {"index_max_positions": 2097152}),
+        ("qsa", {"heads": 68}),
+        ("qsa", {"hidden": 2176}),
+    ],
+)
+def test_prepare_refuses_dimensions_the_stages_do_not_serve(kind, change):
+    """``prepare_*`` returns None for a layer whose dimensions break a
+    structural precondition of the stages (``Dims.unsupported``), so the
+    runtime seam's startup error names the layer; the geometries it serves
+    pack."""
+    prepare = (
+        prepare_qwen4_exp_delta_layer
+        if kind == "delta"
+        else prepare_qwen4_exp_qsa_layer
+    )
+    fields = {k: v for k, v in change.items() if not k.startswith("index_")}
+    tensors = _shapes(Geometry(**{**QWEN4_35B.__dict__, **fields}), kind)
+    tensors.update({k: v for k, v in change.items() if k.startswith("index_")})
+    assert prepare(max_rows=1, tensors=tensors, dense_tiled=False) is None
+
+
+@pytest.mark.parametrize("geo", _cases([()], [()]))
+def test_layer_launches_compile_once_per_plan(geo):
+    """A layer kernel compiles once for each plan (rows, chain): the per-step
+    values (lengths, positions, pages, tables, the step, the layer slot) are
+    runtime arguments. After warming each class Triton keys an integer
+    argument on (the layer slot: 1, divisible by 16, other), launches at
+    other lengths, pages and slots compile nothing."""
+    g = torch.Generator().manual_seed(7)
+    dev = "cuda"
+    page, max_pos, rows = 256, 8192, 2
+    fused = prepare_qwen4_exp_qsa_layer(
+        max_rows=rows, tensors=_qsa_tensors(g, False, "mxfp4", geo), dense_tiled=False
+    )
+    scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
+    pages = max_pos // page
+    full_table = torch.stack(
+        [torch.randperm(pages) + 1 + r * pages for r in range(rows)]
+    )
+    qsa_table = torch.stack(
+        [torch.randperm(max_pos // 256) + 1 + r * (max_pos // 256) for r in range(rows)]
+    )
+    recent = torch.stack(
+        [torch.randperm(max_pos // 64) + 1 + r * (max_pos // 64) for r in range(rows)]
+    )
+    k_cache = torch.zeros((rows * pages + 1) * page, 2, 256, dtype=torch.bfloat16)
+    caches = {
+        "k_cache": k_cache.to(dev),
+        "v_cache": torch.zeros_like(k_cache, device=dev),
+        "compressed": torch.zeros(
+            rows * max_pos // 256 + 1, 64, 1, 128, dtype=torch.bfloat16, device=dev
+        ),
+        "raw_key": torch.zeros(
+            rows * max_pos // 64 + 1, 4, 1, 128, dtype=torch.bfloat16, device=dev
+        ),
+        "rope_position": torch.zeros(
+            rows * max_pos // 64 + 1, 3, dtype=torch.int64, device=dev
+        ),
+    }
+    h = torch.randn(rows, geo.width, generator=g).bfloat16().to(dev)
+
+    def launch(lengths, layer_index, step):
+        L = torch.tensor(lengths, device=dev)
+        qwen4_exp_qsa_layer_decode(
+            fused,
+            h,
+            torch.empty_like(h),
+            chain=1,
+            cos_sin=_cos_sin(max_pos),
+            positions=L[None].expand(3, -1).contiguous(),
+            seq_len=(L + 1).int(),
+            full_table=full_table.int().to(dev),
+            page_size=page,
+            qsa_table=qsa_table.int().to(dev),
+            recent_table=recent.int().to(dev),
+            staging=None,
+            draft=None,
+            accepted=None,
+            scratch=scratch,
+            step=torch.full((1,), step, dtype=torch.int32, device=dev),
+            layer_index=layer_index,
+            mixed_out=None,
+            advance_step=False,
+            **caches,
+        )
+
+    launch((999, 37), 3, 1)
+    launch((2998, 64), 16, 2)
+    launch((511, 12), 1, 3)
+    torch.cuda.synchronize()
+    with assert_no_triton_compile(layer_kernels.gluon_qwen4_exp_qsa_layer_gfx950):
+        for step, (lengths, layer_index) in enumerate(
+            [((4100, 7), 5), ((63, 8000), 32), ((2051, 1203), 39), ((100, 101), 1)]
+        ):
+            launch(lengths, layer_index, 10 + step)
+        torch.cuda.synchronize()

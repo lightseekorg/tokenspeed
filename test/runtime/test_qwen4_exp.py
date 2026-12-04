@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.ple import (
     ple_page_gather_pair,
     prepare_ngram_reciprocals,
 )
+from tokenspeed_kernel.profiling import ShapeCapture
 from transformers import PretrainedConfig
 
 import tokenspeed.runtime.distributed.comm_manager as comm_module
@@ -488,8 +489,13 @@ def test_hyperconnection_norm_for_reuses_the_mix_time_norm() -> None:
 
 
 @_requires_cuda
-def test_hyperconnection_fused_projection_matches_split_checkpoint_weights() -> None:
-    hc_count, hidden_size, lowrank = 4, 8, 6
+# 6 is a small probe; 320 is the config default (Flash-Next) and 256 is
+# Qwen4-35B-A3B's width, which the fused projection must also split correctly.
+@pytest.mark.parametrize("lowrank", [6, 256, 320])
+def test_hyperconnection_fused_projection_matches_split_checkpoint_weights(
+    lowrank: int,
+) -> None:
+    hc_count, hidden_size = 4, 8
     mixer = GatedResidualSimple(
         HyperConnectionConfig(
             hc_count=hc_count,
@@ -670,6 +676,14 @@ def _qsa_extend_round(
     )
 
 
+class _LinearStateChild:
+    """Stands in for the GDN child (GPU kernels), which this test never calls."""
+
+    def register_step_counter(self, step_counter) -> None:
+        # The hybrid wrapper records the PD step; the child must not record again.
+        self.step_counter = step_counter
+
+
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize(
     ("mode", "query_width"),
@@ -710,7 +724,7 @@ def test_qsa_dispatch_uses_router_slots_and_records_one_pd_step(
         )
         kv_width = 1
     attention = (
-        HybridLinearAttnBackend(router, SimpleNamespace(), [3]) if hybrid else router
+        HybridLinearAttnBackend(router, _LinearStateChild(), [3]) if hybrid else router
     )
     backend = Qwen4ExpBackend(
         _qsa_config(kernel_page_size=64, max_bs=4, spec=4), attention, None, None
@@ -793,7 +807,6 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         return torch.zeros(8, indexer.block_topk, dtype=torch.int32)
 
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
-    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", str(budget_mb))
     monkeypatch.setattr(qsa_indexer_module, "qwen4_exp_qsa_block_topk", select_blocks)
     monkeypatch.setattr(
         qsa_indexer_module,
@@ -810,6 +823,7 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
+        max_logits_bytes=budget_mb << 20,
     )
     assert selection.selected_slots is output
     assert selection.selected_blocks.shape == (8, indexer.block_topk)
@@ -1183,6 +1197,11 @@ def test_qwen4_exp_qsa_pure_verify_skips_recent_write(monkeypatch) -> None:
     assert len(compression_calls) == 1
 
 
+class _IdentityProjection(torch.nn.Module):
+    def forward(self, hidden):
+        return hidden, None
+
+
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize(
@@ -1191,12 +1210,19 @@ def test_qwen4_exp_qsa_pure_verify_skips_recent_write(monkeypatch) -> None:
 def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
     sparse, narrow, mode
 ) -> None:
-    from tokenspeed.runtime.utils.cuda_stream import StreamFork
-
-    layer = object.__new__(qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer)
-    torch.nn.Module.__init__(layer)
-    layer.enable_fp8_attn_proj = False
-    layer.qsa_fork = StreamFork(None)
+    # The real layer is built on CPU; its projections, indexer and attention are
+    # replaced below so the test sees only the row selection in self_attention.
+    layer = qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer(
+        _tiny_ple_config(
+            num_hidden_layers=1, layer_types=["full_attention"], ple_layer_ids=[]
+        ),
+        Mapping(rank=0, world_size=1),
+        0,
+        None,
+        "mtp.layers.0.self_attn",
+        None,
+        enable_fp8_attn_proj=False,
+    )
     q = torch.arange(24, dtype=torch.float32).reshape(6, 4)
     k, v = q + 100, q + 200
     topk = torch.arange(12, dtype=torch.int32).reshape(6, 2)
@@ -1232,11 +1258,11 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
     )
     layer._project_qkv = lambda hidden: (q, k, v, None)
     layer.indexer = (lambda hidden, positions, context: topk) if sparse else None
-    layer.o_proj = lambda hidden: (hidden, None)
+    layer.o_proj = _IdentityProjection()
     attn_mode = ForwardMode.DECODE if narrow and not sparse else mode
     round_ctx = ctx
 
-    class _Attention:
+    class _Attention(torch.nn.Module):
         attend_live_rows = PagedAttention.attend_live_rows
 
         def prologue(self, query, keys, values, positions, context):
@@ -1262,8 +1288,6 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
                 else:
                     assert indices is None
             return q
-
-        __call__ = forward
 
     layer.attn = _Attention()
     output = layer.self_attention(torch.arange(6), q, ctx)
@@ -1562,6 +1586,7 @@ def test_qwen4_exp_qsa_select_slots_matches_reference() -> None:
         full_page_size=full_page_size,
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
+        max_logits_bytes=256 << 20,
     )
     selected = selection.selected_slots
     for row in range(2):
@@ -1602,6 +1627,69 @@ class _EmbeddingOnlyDraft(torch.nn.Module):
 
 class _HeadOnlyTarget(BaseCausalLM):
     model_cls = _EmbeddingOnlyDraft
+
+
+def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
+    monkeypatch, tmp_path
+):
+    """The draft's fc_hidden projects every residual stream of every token:
+    ``gemm.mm`` must see ``[tokens * hc_count, hidden]``, a 2-D activation, since
+    only 2-D rows select the decode kernels (a 3-D one ends on hipBLASLt with
+    the batch as its row count)."""
+    mapping = Mapping(rank=0, world_size=1)
+    config = PretrainedConfig(
+        hc_count=4,
+        hidden_size=4,
+        vocab_size=8,
+        rms_norm_eps=1e-6,
+        num_hidden_layers=1,
+        tie_word_embeddings=False,
+        draft_moe_quantization="none",
+    )
+    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(config, mapping).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    generator = torch.Generator(device="cuda").manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(
+            *shape, generator=generator, device="cuda", dtype=torch.bfloat16
+        )
+
+    with torch.no_grad():
+        for layer in (draft.fc_embedding, draft.fc_hidden):
+            layer.weight.copy_(randn(*layer.weight.shape))
+    tokens = 3
+    embedded = randn(tokens, 4)
+    captured = randn(tokens, 4 * 4)
+
+    capture = ShapeCapture.get()
+    capture.clear()
+    capture.enabled = True
+    try:
+        fused = draft._fuse_inputs(embedded, captured)
+    finally:
+        capture.enabled = False
+    path = tmp_path / "shapes.json"
+    capture.dump(path)
+    capture.clear()
+    rows = sorted(
+        record["shape_params"]["M"] for record in json.loads(path.read_text())
+    )
+    assert rows == [tokens, tokens * 4]
+
+    streams = draft.pre_fc_norm_hidden(captured).unflatten(-1, (4, 4))
+    expected = torch.nn.functional.linear(
+        streams, draft.fc_hidden.weight
+    ) + torch.nn.functional.linear(
+        draft.pre_fc_norm_embedding(embedded), draft.fc_embedding.weight
+    ).unsqueeze(
+        -2
+    )
+    torch.testing.assert_close(fused, expected.flatten(-2), atol=2**-6, rtol=2**-7)
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -1916,7 +2004,9 @@ def test_qwen4_exp_ple_reads_state_block_metadata() -> None:
         verify_width=None,
     )
     layer._metadata = lambda ctx: metadata
-    layer._ple_backend = lambda ctx: SimpleNamespace()
+    layer._ple_backend = lambda ctx: SimpleNamespace(
+        prefill_metadata_is_capture_ready=False, prefill_index=lambda: None
+    )
     waited_layers = []
     pool = SimpleNamespace(
         arena=SimpleNamespace(field=fields.__getitem__),
@@ -2197,7 +2287,9 @@ def test_qwen4_exp_ple_handles_a_ragged_padded_batch() -> None:
         verify_width=None,
     )
     layer._metadata = lambda ctx: metadata
-    layer._ple_backend = lambda ctx: SimpleNamespace()
+    layer._ple_backend = lambda ctx: SimpleNamespace(
+        prefill_metadata_is_capture_ready=False, prefill_index=lambda: None
+    )
     pool = SimpleNamespace(arena=SimpleNamespace(field=fields.__getitem__))
     ctx = SimpleNamespace(
         bs=2,
@@ -2246,7 +2338,9 @@ def test_qwen4_exp_ple_in_forward_checkpoint_matches_a_forward_ending_there() ->
             return torch.cat((values.sin(), values.cos()), dim=-1), None
 
     layer.kv_proj = KVProjection()
-    layer._ple_backend = lambda ctx: SimpleNamespace()
+    layer._ple_backend = lambda ctx: SimpleNamespace(
+        prefill_metadata_is_capture_ready=False, prefill_index=lambda: None
+    )
     pool = SimpleNamespace(arena=SimpleNamespace(field=fields.__getitem__))
     tokens = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8]
     hidden = torch.linspace(-1.0, 1.0, 2 * len(tokens)).reshape(len(tokens), 2)
@@ -3559,20 +3653,37 @@ def test_ple_prescan_rejects_invalid_checkpoint(tmp_path, indexed, error):
 
 @pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize("offload", [False, True])
-def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
+def test_ple_online_fp8_checkpoint_prescan(monkeypatch, tmp_path, draft, offload):
     _, ple = _ple_checkpoint_loader_stub(torch.float8_e4m3fn, offload=offload)
     if draft:
-        model_cls = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN
+        # The draft head is built by its real constructor; only the transformer
+        # (GPU kernels) is substituted, and it carries the PLE under test.
+        monkeypatch.setattr(
+            qwen4_exp_nextn, "Qwen4ExpDraftModel", _SharedHeadDraftTransformer
+        )
+        model = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(
+            PretrainedConfig(
+                hidden_size=128,
+                vocab_size=128,
+                hc_count=4,
+                rms_norm_eps=1e-6,
+                num_hidden_layers=1,
+                tie_word_embeddings=False,
+                draft_moe_quantization="none",
+                num_experts=None,
+                split_ngram_parts=2,
+            ),
+            Mapping(rank=0, world_size=1),
+        )
         checkpoint_prefix = "mtp."
     else:
-        model_cls = Qwen4ExpForCausalLM
+        model = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
+        model.mapping = Mapping(rank=0, world_size=1)
+        model.quant_config = None
+        model.model = torch.nn.Module()
         checkpoint_prefix = "model."
-    model = model_cls.__new__(model_cls)
-    torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
-    model.mapping = Mapping(rank=0, world_size=1)
-    model.quant_config = None
-    model.model = torch.nn.Module()
     model.model.ple = ple
 
     source = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4)
@@ -4053,6 +4164,8 @@ def _lookup_flat(embedding, input_ids, initial, req, col, starts):
 
 def _ngram_embedding_pair(
     store_fp8: bool,
+    embedding_dim: int = 64,
+    heads_per_ngram: int = 4,
 ) -> tuple[Qwen4ExpNGramEmbedding, Qwen4ExpNGramEmbedding]:
     """A device-resident and a host-offloaded n-gram table holding equal rows."""
 
@@ -4062,10 +4175,13 @@ def _ngram_embedding_pair(
         config = _tiny_ple_config(
             ple_embed_dtype="float8_e4m3fn" if store_fp8 else None,
             ple_offload_embedding=offload,
+            heads_per_ngram=heads_per_ngram,
         )
         with torch.device("cuda"):
             built.append(
-                Qwen4ExpNGramEmbedding(config, mapping, 64, 0, None, "ple_embedding")
+                Qwen4ExpNGramEmbedding(
+                    config, mapping, embedding_dim, 0, None, "ple_embedding"
+                )
             )
     device, host = built
 
@@ -4118,8 +4234,15 @@ def test_ple_host_gather_shard_mask(store_fp8, scale_mode) -> None:
     not torch.cuda.is_available(), reason="host n-gram gather requires CUDA"
 )
 @pytest.mark.parametrize("store_fp8", [False, True])
-def test_ple_host_gather_matches_device_lookup(store_fp8: bool) -> None:
-    device, host = _ngram_embedding_pair(store_fp8)
+# The second shape is Qwen4-35B-A3B's: 16 n-gram heads (8 per n-gram) of width
+# 128, so the gather reads 2048-wide rows.
+@pytest.mark.parametrize(("embedding_dim", "heads_per_ngram"), [(64, 4), (2048, 8)])
+def test_ple_host_gather_matches_device_lookup(
+    store_fp8: bool, embedding_dim: int, heads_per_ngram: int
+) -> None:
+    device, host = _ngram_embedding_pair(store_fp8, embedding_dim, heads_per_ngram)
+    assert device.ngram_heads == 2 * heads_per_ngram
+    assert device.head_dim == embedding_dim // device.ngram_heads
 
     assert not host.lookup.ngram_embedding.weight.is_cuda
     # Pageable host storage has no device-visible address; the gather kernel
@@ -4161,7 +4284,10 @@ def test_ple_host_table_skips_device_allocation(
     """
 
     caplog.set_level(logging.INFO, logger="tokenspeed.runtime.layers.qwen4_exp_ple")
-    config = _tiny_ple_config(ngram_vocab_size_base=1_000_003)
+    # Offloading defaults to on only for CUDA builds, so request it explicitly.
+    config = _tiny_ple_config(
+        ngram_vocab_size_base=1_000_003, ple_offload_embedding=True
+    )
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.max_memory_allocated()

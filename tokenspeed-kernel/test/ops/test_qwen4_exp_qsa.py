@@ -140,6 +140,73 @@ def test_qwen4_exp_qsa_prepare_metadata_matches_torch(
     )
 
 
+@pytest.mark.parametrize("uniform", [False, True])
+def test_qwen4_exp_qsa_prepare_metadata_marks_padding_rows(
+    device: str, uniform: bool
+) -> None:
+    """Rows past the requests' rows become padding in place, live rows unchanged."""
+    seq_lens = torch.tensor([10, 7], device=device, dtype=torch.int32)
+    lengths = 3 if uniform else torch.tensor([6, 3], device=device, dtype=torch.int32)
+    live = 6 if uniform else 9
+    tables = [
+        torch.arange(1, 9, device=device, dtype=torch.int32).reshape(2, 4)
+        for _ in range(2)
+    ]
+    args = (tables[0], 256, tables[1], 64, 4)
+    unpadded = qwen4_exp_qsa_prepare_metadata(
+        seq_lens, lengths, live, *args, enable_pdl=False
+    )
+    dtypes = [tensor.dtype for tensor in unpadded]
+    for rows in (live + 1, 37):
+        # Stale contents, as fixed buffers hold the previous forward's rows.
+        out = tuple(
+            torch.full((rows,), 99, device=device, dtype=dtype) for dtype in dtypes
+        )
+        padded = qwen4_exp_qsa_prepare_metadata(
+            seq_lens, lengths, rows, *args, enable_pdl=False, out=out
+        )
+        for value, buffer, reference, pad in zip(
+            padded, out, unpadded, (-1, 0, 0, 0, 0), strict=True
+        ):
+            assert value is buffer
+            assert torch.equal(value[:live], reference)
+            assert torch.equal(value[live:], torch.full_like(value[live:], pad))
+
+
+def test_qwen4_exp_qsa_prepare_metadata_rejects_mismatched_outputs(
+    device: str,
+) -> None:
+    seq_lens = torch.tensor([4], device=device, dtype=torch.int32)
+    table = torch.ones((1, 1), device=device, dtype=torch.int32)
+    out = tuple(
+        torch.empty(8, device=device, dtype=dtype)
+        for dtype in (torch.int64, torch.int32, torch.int64, torch.int64, torch.int64)
+    )
+    with pytest.raises(ValueError, match="invalid shapes or dtypes"):
+        qwen4_exp_qsa_prepare_metadata(
+            seq_lens, 4, 8, table, 256, table, 64, 4, enable_pdl=False, out=out
+        )
+
+
+def test_qwen4_exp_qsa_prepare_metadata_padding_reuses_one_binary(
+    device: str,
+) -> None:
+    """Request and row counts vary per forward without new specializations."""
+    table = torch.ones((16, 4), device=device, dtype=torch.int32)
+
+    def run(batch: int, rows: int) -> None:
+        seq_lens = torch.full((batch,), 5, device=device, dtype=torch.int32)
+        lengths = torch.ones(batch, device=device, dtype=torch.int32)
+        qwen4_exp_qsa_prepare_metadata(
+            seq_lens, lengths, rows, table, 256, table, 64, 4, enable_pdl=False
+        )
+
+    run(1, 1)
+    with assert_no_triton_compile(qsa_ops._qwen4_exp_qsa_prepare_metadata_kernel):
+        for batch, rows in ((2, 16), (3, 17), (16, 48), (5, 112)):
+            run(batch, rows)
+
+
 def test_qwen4_exp_qsa_prepare_metadata_slots_pass_int32(device: str) -> None:
     # FlatKV atom pages times the 256-token page pass int32 on large pools.
     far_page = (1 << 23) + 5

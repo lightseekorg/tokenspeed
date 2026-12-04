@@ -548,6 +548,14 @@ class MoELayer(torch.nn.Module):
             activation=self.activation,
             # e.g. "precomputed_topk" when fused kernels cannot reproduce the routing; None = unconstrained.
             routing_mode=routing_mode,
+            # RenormalizeNaive is softmax over all experts, top-k, optional
+            # renormalization: the router an in-kernel softmax top-k reproduces.
+            routing_method=(
+                "softmax_topk"
+                if self._routing_method_type == RoutingMethodType.RenormalizeNaive
+                and self._correction_bias is None
+                else None
+            ),
             # True for callers that always finalize the routes themselves.
             requires_deferred_finalize=requires_deferred_finalize,
             a2a_backend=self._spec.a2a_backend,

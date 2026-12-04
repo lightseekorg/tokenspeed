@@ -42,8 +42,11 @@ token-shaped segments across batch sizes. Inline captures include compatible
 recurrent attention. An indexed GDN scan needs only one request capacity per
 token bucket because unused slots take no tokens. Full attention keeps its
 breaks. Mixed batches, request counts beyond capacity, layerwise transfer and
-DP use the ordinary route subject to its admission rules. Both routes finish
-with the model's eager logits tail.
+attention-DP ranks whose forwards are kept in step use the ordinary route
+subject to its admission rules. Attention-DP ranks that advance independently
+(``ModelExecutorConfig.coordinated_dp_size`` 1) select and replay like a lone
+replica, inline variants included. Both routes finish with the model's eager
+logits tail.
 
 A :class:`NarrowingPrefillModel` drops its row count once, at a fixed layer,
 by a completion-dependent amount (DeepSeek-V4.1's CED decoder runs on each
@@ -544,7 +547,10 @@ class PrefillGraph:
         self.memory_saver_adapter = memory_saver_adapter
         self.drafter = drafter
         self.num_warmup = num_warmup
-        self.dp_size = config.data_parallel_size
+        # Width of the attention-DP group whose forwards are kept in step, and
+        # so must replay rank-uniform graphs. Ranks that advance independently
+        # select, capture and replay like a lone replica.
+        self.dp_size = config.coordinated_dp_size
         # The expert load counters' live-row mask (None without load
         # recording): a bucket replay marks the filler rows past each rank's
         # real tokens before the graph runs and clears the mark after.
@@ -575,10 +581,7 @@ class PrefillGraph:
             # prefill eager while text-only peers replay desyncs the EP
             # collectives. Until the DP metadata gather carries a multimodal
             # flag, keep the graph off for multimodal models under DP.
-            or (
-                config.data_parallel_size > 1
-                and model_runner.model_config.is_multimodal_active
-            )
+            or (self.dp_size > 1 and model_runner.model_config.is_multimodal_active)
         )
         self._dp_stage_live_counts: torch.Tensor | None = None
         self._dp_stage_group: torch.distributed.ProcessGroup | None = None
@@ -597,7 +600,7 @@ class PrefillGraph:
         self.decoder_buckets: list[int] = []
         if self._narrowing is not None and not self.disable:
             window = self._narrowing.max_decoder_rows_per_request
-            max_bs = config.max_num_seqs // self.dp_size
+            max_bs = config.max_num_seqs // config.data_parallel_size
             token_budget = (
                 config.chunked_prefill_size
                 if config.chunked_prefill_size > 0
@@ -937,7 +940,8 @@ class PrefillGraph:
         for bucket in buckets:
             # Retain the ordinary graph for mixed/different-count batches.
             plan.append((bucket, None))
-            # DP admission must be rank-uniform; keep its existing route.
+            # Admission across ranks kept in step must be rank-uniform; keep
+            # their existing route.
             if self.dp_size > 1:
                 continue
             plan.extend(

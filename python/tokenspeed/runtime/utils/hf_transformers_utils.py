@@ -615,6 +615,7 @@ def get_config(
         in (
             "Qwen4ExpForConditionalGeneration",
             "Qwen4ExpForCausalLM",
+            # Qwen4 MoE checkpoints share the Qwen4-Exp MTP draft.
             "Qwen4MoeForConditionalGeneration",
             "Qwen4MoeForCausalLM",
         )

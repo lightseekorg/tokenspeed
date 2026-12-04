@@ -231,10 +231,10 @@ def test_measured_tile_heights_match_one_program_per_cu_bitwise(n, k, bucket):
     assert torch.equal(out, one_per_cu)
 
 
-def test_gemv_compiles_once_per_tile_bucket():
+@pytest.mark.parametrize("n,k", [(16480, 2560), (12352, 2048)])
+def test_gemv_compiles_once_per_tile_bucket(n, k):
     # Each row bucket of a measured shape may take its own tile height, so
     # one launch per bucket covers every row count.
-    n, k = 16480, 2560
     w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
 
     def run(m):
@@ -295,6 +295,56 @@ def test_mm_takes_the_gemv_only_at_its_measured_buckets(m):
         assert (selected is registered_gemv) is prefers_gluon_gemv_a16w16_gfx950(
             m, n, k
         ), (m, n, k)
+
+
+# Qwen4-35B-A3B TP1 dense projections: GDN in_proj (measured 64-row tiles
+# from 5 rows), attention QKV, GDN out_proj / o_proj, PLE key/value, MTP fc,
+# QSA indexer and MoE router, at draft (one a request) and verify (four a
+# request) row counts.
+_QWEN4_SHAPES = [
+    (12352, 2048),
+    (9216, 2048),
+    (2048, 4096),
+    (10240, 2048),
+    (2048, 2048),
+    (640, 2048),
+    (256, 2048),
+]
+
+
+@pytest.mark.parametrize("m", [2, 4, 5, 8, 13, 16])
+@pytest.mark.parametrize("n,k", _QWEN4_SHAPES)
+def test_mm_routes_qwen4_decode_rows_through_the_gemv(m, n, k):
+    torch.manual_seed(n + k + m)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    expected = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_gluon_gemv_a16w16_gfx950(x, w, expected)
+    torch.testing.assert_close(
+        expected, _reference(x, w), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+    )
+    assert torch.equal(mm(x, w), expected)
+
+
+def test_gemv_caps_the_tile_of_a_wide_weight():
+    """A weight wider than 64 rows a CU (the 248320-wide LM head) runs 64-row
+    programs, several a CU, and one binary serves its 2-4 row bucket."""
+    n, k = 248320, 2048
+    torch.manual_seed(0)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+
+    def run(m):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        out = launch_gluon_gemv_a16w16_gfx950(x, w, x.new_empty(m, n))
+        torch.testing.assert_close(
+            out, _reference(x, w), rtol=_RTOL[torch.bfloat16], atol=_ATOL
+        )
+        assert torch.equal(mm(x, w), out)
+
+    run(4)
+    with assert_no_triton_compile(gluon_gemv_a16w16_gfx950):
+        for m in (2, 3):
+            run(m)
 
 
 # Row counts each M bucket of _PREFERRED_BUCKETS covers.

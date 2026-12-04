@@ -101,6 +101,16 @@ The upstream implementation at
 contains both behaviors and can be built against the deployment's CUDA toolkit.
 Record the exact source and wheel hashes when using a local build.
 
+On ROCm the `0.0.9.post1` wheel cannot serve as the allocator: it ships only
+CUDA-named hooks (`libcuda`/`libcudart`), so `--enable-memory-saver` fails at
+startup in `configure_subprocess`. A source build for HIP (`USE_ROCM`) needs
+the sources of the commit above, and its preload hook must interpose
+`hipMalloc`/`hipFree`, which Torch calls on ROCm; a hook that interposes only
+`cudaMalloc`/`cudaFree` loads but intercepts nothing, so pause frees no device
+memory. Check that a `pause` returns the region's bytes
+(`test/runtime/memory_saver_gpu.py` probes this and skips the GPU release tests
+otherwise).
+
 With the native CUDA or ROCm allocator, TokenSpeed temporarily disables expandable
 segments in memory-saver allocation, graph capture, pause, and resume scopes.
 KV cache arenas also need non-expandable device storage for RDMA

@@ -32,13 +32,14 @@ Read these documents with this one:
 | Model directory | Model |
 |---|---|
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
-| [`qwen4_exp/`](qwen4_exp/README.md) | Qwen3.8-Flash-Next: Gated DeltaNet and QSA attention layers. |
+| [`qwen4_exp/`](qwen4_exp/README.md) | Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B): Gated DeltaNet and QSA attention layers, their dimensions a plan parameter. |
 
 ## Adding a model's kernels
 
 These are the gfx950 steps of "Adding a model" in the kernel boundary's
-README. The [Qwen3.8-Flash-Next kernels](qwen4_exp/README.md) are the full
-example. Their README gives the stages, the placement, and the rows and verify
+README. The [Qwen4-Exp kernels](qwen4_exp/README.md) are the full example,
+also of one stage source serving several checkpoints' dimensions
+(`Plan.dims`). Their README gives the stages, the placement, and the rows and verify
 design. Their module docstrings give each stage's math and task split.
 
 1. **Write one stage module per block** in `<model>/`. A module has:

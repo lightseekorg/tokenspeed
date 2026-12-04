@@ -76,9 +76,6 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 )
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.execution.breakable_cuda_graph import (
-    scrub_padding_tail,
-)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import (
@@ -94,7 +91,10 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     in_forward_state_checkpoints,
     scan_checkpoint_plan,
 )
-from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
+from tokenspeed.runtime.layers.attention.backends.state.utils import (
+    row_stride_i32,
+    zero_rows_from,
+)
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
@@ -237,11 +237,21 @@ class MambaForwardMetadata:
         """Live packed extent; capacity metadata may override storage geometry."""
         if self.extend_seq_lens_cpu is None:
             return None
-        return int(sum(int(x) for x in self.extend_seq_lens_cpu))
+        # The host prefix sum is built with the lengths; every layer asks for
+        # this, so read its last entry instead of summing per element.
+        return int(self.cu_extend_seq_lens_cpu[-1])
 
     def scrub_padding(self, *tensors: torch.Tensor | None) -> None:
-        """Zero the padded tail rows of token-shaped inputs in place."""
-        scrub_padding_tail(self.prefill_token_extent, *tensors)
+        """Zero the padded tail rows of token-shaped inputs in place.
+
+        Only tensors with rows past the live extent (a padded bucket at an
+        ordinary graph break) are scrubbed, several per launch; the device
+        bound is the last query boundary, which equals the host extent.
+        """
+        extent = self.prefill_token_extent
+        padded = [t for t in tensors if t is not None and t.shape[0] > extent]
+        if padded:
+            zero_rows_from(self.query_start_loc[-1:], *padded)
 
 
 def _prefill_conv_writes_qkv(key_split_dim: int, value_split_dim: int) -> bool:
@@ -2145,7 +2155,7 @@ class MambaAttnBackend(AttentionBackend):
             conv_cache_indices = state_out_blocks
             extend_seq_lens_cpu = self.forward_metadata.extend_seq_lens_cpu
 
-            # Zero padded rows so garbage can't reach recurrent state (see scrub_padding_tail).
+            # Zero padded rows so garbage can't reach recurrent state (see scrub_padding).
             num_real_tokens = seq_len
             if extend_seq_lens_cpu is not None:
                 num_real_tokens = self.forward_metadata.prefill_token_extent
@@ -2719,8 +2729,7 @@ class MambaAttnBackend(AttentionBackend):
                 f"{type(self).__name__} applies no prefill convolution"
             )
         head_k_dim = query.shape[3]
-        beta = b.sigmoid()
-        g = fused_gdn_gating(A_log, a, dt_bias)
+        g, beta = fused_gdn_gating(A_log, a, dt_bias, b)
         g = g.unsqueeze(0)
         beta = beta.unsqueeze(0)
 

@@ -658,6 +658,20 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Whether unused request slots can have zero scan tokens."""
         return False
 
+    def attention_is_capture_ready(
+        self, layer: PagedAttention, forward_mode: ForwardMode
+    ) -> bool:
+        """Whether ``layer``'s core attention can be recorded in a breakable graph.
+
+        True when this forward's metadata for the layer sits at fixed
+        addresses that are refreshed in place before every use: a prefill
+        graph's captured shape (``prepare_prefill_metadata``), or decode
+        metadata, which follows the refresh-in-place decode contract.
+        ``PagedAttention.attend`` then runs without its eager break. Default:
+        False, the break stays.
+        """
+        return False
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:
