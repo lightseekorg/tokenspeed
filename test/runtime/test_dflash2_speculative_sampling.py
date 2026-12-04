@@ -329,6 +329,7 @@ def _dense_dflash2(monkeypatch, device: str) -> tuple[DFlash2, RuntimeStates]:
     drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, device)
     drafter.device, drafter.draft_vocab_size = device, VOCAB
     drafter.draft_sampler, drafter._pick_logits = None, None
+    drafter._shares_dp_head = False
     drafter.logits_processor = SimpleNamespace(require_full_vocab_logits=lambda: None)
     return drafter, states
 
