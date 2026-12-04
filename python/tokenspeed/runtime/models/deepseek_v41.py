@@ -47,9 +47,11 @@ keeps -- each prompt's last window (one row for a chunk that leaves its prompt
 open) plus every decode row -- after the candidate source has written the
 decoder's global KV for all rows. DSpark captures the kept rows and the model
 reports them as ``ctx.captured_rows``. PP and CP are not implemented.
-Attention and MoE TPxEP widths match, or attention/dense/MoE use TP1.
+Attention and MoE TPxEP widths match, or attention/dense use TP1 with MoE EP
+(MoE TP1) or, under attention DP, with an MoE TPxEP group of every rank.
 Fused EP keeps rows local and exchanges actual counts after CED narrowing.
-Ordinary attention DP/EP requires attention/dense/MoE TP1 and eager prefill.
+Ordinary attention DP requires attention/dense TP1, MoE TP1 or an MoE TPxEP
+group of every rank, and eager prefill.
 
 The staged FP8 encoder writes the candidate source KV on all input rows.
 Narrowing selects the decoder rows before that source computes its queries.
@@ -3028,19 +3030,31 @@ class DeepseekV41Model(nn.Module):
         super().__init__()
         if mapping.pp_size != 1:
             raise NotImplementedError("V4.1 full-prompt baseline requires PP=1")
-        local_ep = (
-            mapping.attn.tp_size == mapping.dense.tp_size == mapping.moe.tp_size == 1
+        replicated_attn = mapping.attn.tp_size == mapping.dense.tp_size == 1
+        local_ep = replicated_attn and mapping.moe.tp_size == 1
+        # Attention DP with TP1 attention/dense gathers every DP rank's rows
+        # over the MoE TPxEP group before each MoE and reduce-scatters the
+        # partial sums back after it (CommManager.pre_moe_comm/post_moe_comm).
+        # That exchange is the same whether the group splits the experts (EP)
+        # or their intermediate dimension (TP), so MoE TP is admitted when the
+        # group spans every rank.
+        dp_moe = (
+            mapping.attn.has_dp
+            and replicated_attn
+            and mapping.moe.tp_ep_size == mapping.world_size
         )
-        if mapping.attn.tp_size != mapping.moe.tp_ep_size and not local_ep:
+        if mapping.attn.tp_size != mapping.moe.tp_ep_size and not (local_ep or dp_moe):
             raise NotImplementedError(
-                "V4.1 requires attention TP == MoE TPxEP or EP with attention/dense/MoE TP1"
+                "V4.1 requires attention TP == MoE TPxEP, or attention/dense TP1 "
+                "with MoE EP (or attention DP over an MoE TPxEP group of every rank)"
             )
         if mapping.attn.has_dp and not (
             get_moe_backend().is_gluon_petit() or get_moe_backend().is_mega_moe()
         ):
-            if not local_ep:
+            if not (local_ep or dp_moe):
                 raise NotImplementedError(
-                    "V4.1 ordinary attention DP/EP requires attention/dense/MoE TP1"
+                    "V4.1 ordinary attention DP requires attention/dense TP1 and "
+                    "MoE TP1 or an MoE TPxEP group of every rank"
                 )
             if not global_server_args_dict["disable_prefill_graph"]:
                 raise ValueError("V4.1 ordinary DP/EP requires --disable-prefill-graph")
