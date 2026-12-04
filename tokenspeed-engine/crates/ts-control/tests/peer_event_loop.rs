@@ -40,8 +40,8 @@ use ts_control::{
     control::ControlConfig,
     eplb::SlotMoves,
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-        Subsystems,
+        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
+        LoopError, Ranks, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
@@ -51,13 +51,16 @@ use ts_control::{
         push::{PagePusher, PushItem},
         read::Arena,
         registered::{Member, Replica},
-        Peer, PeerListener, PeerSettings, PeerTransfers,
+        Peer, PeerListener, PeerSettings, PeerTransfers, Registration, RegistrationGeometry,
     },
 };
 use ts_pd::{BootstrapInfo, LandedItems, PdError, PdEvent, TransferPeer};
 use ts_scheduler::{CacheEvent, ExecutionPlan, Scheduler};
 use ts_wire::{
-    control::{FlushCacheReqInput, ProfileReq},
+    control::{
+        FlushCacheReqInput, ProfileReq, ReleaseMemoryOccupationReqInput,
+        ResumeMemoryOccupationReqInput,
+    },
     ControlOutput, ControlRequest, EngineRequest, SamplingParams, TokenizedGenerateReqInput,
 };
 
@@ -286,8 +289,70 @@ impl Frontend for ChannelFrontend {
 }
 
 #[derive(Default)]
+struct MemoryProbe(StdMutex<Vec<&'static str>>);
+
+impl MemoryProbe {
+    fn mark(&self, event: &'static str) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct TestRegistration {
+    probe: Arc<MemoryProbe>,
+    layout: Arc<Replica>,
+    fail: bool,
+    wait_for: Option<mpsc::Receiver<()>>,
+}
+
+impl Registration for TestRegistration {
+    fn release(&mut self) -> Result<(), String> {
+        self.probe.mark("unregister");
+        Ok(())
+    }
+
+    fn prepare(&mut self, _: RegistrationGeometry) -> Result<Arc<Replica>, String> {
+        self.probe.mark("register");
+        if let Some(wait) = self.wait_for.take() {
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("registration test never released the delayed rank");
+        }
+        if self.fail {
+            return Err("induced peer registration failure".into());
+        }
+        Ok(self.layout.clone())
+    }
+}
+
+fn release_kv() -> EngineRequest {
+    EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
+        ReleaseMemoryOccupationReqInput {
+            tags: Some(vec!["kv_cache".into()]),
+            transition_id: Some("release".into()),
+            rid: None,
+            http_worker_ipc: None,
+        },
+    )))
+}
+
+fn resume_kv() -> EngineRequest {
+    EngineRequest::Control(Box::new(ControlRequest::ResumeMemoryOccupation(
+        ResumeMemoryOccupationReqInput {
+            tags: Some(vec!["kv_cache".into()]),
+            transition_id: Some("resume".into()),
+            rid: None,
+            http_worker_ipc: None,
+        },
+    )))
+}
+
+#[derive(Default)]
 struct DeviceHooks {
     peer_fence: Option<ts_control::peer::PeerFence>,
+    memory: Option<Arc<MemoryProbe>>,
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
@@ -368,16 +433,39 @@ impl DataPlane for HookedDevice {
         _tags: &[String],
         _release: bool,
     ) -> Result<(bool, String), DataPlaneError> {
-        unreachable!("peer-only tests use protocol 2")
+        assert!(self.hooks.memory.is_some());
+        Ok((true, String::new()))
     }
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        if let Some(probe) = &self.hooks.memory {
+            probe.mark("unmap");
+        }
         Ok(())
     }
     fn reload_forward(&mut self, _: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
         Ok((true, "ok".into()))
     }
     fn resume_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        if let Some(probe) = &self.hooks.memory {
+            probe.mark("remap");
+        }
         Ok(())
+    }
+    fn describe_resumed_peer_cache(
+        &mut self,
+        _: &str,
+    ) -> Result<RegistrationGeometry, DataPlaneError> {
+        let probe = self.hooks.memory.as_ref().expect("remappable test");
+        probe.mark("fenced");
+        // Geometry is supplied to the fake native registration, which returns its layout.
+        Ok(RegistrationGeometry {
+            device: Vec::new(),
+            host: None,
+            regions: Vec::new(),
+            contract: Vec::new(),
+            host_bounds: Vec::new(),
+            semantic: [9; 32],
+        })
     }
     fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
         Ok(())
@@ -438,7 +526,7 @@ fn spawn_rank(
     transfer: Option<Box<dyn TransferPeer + Send>>,
     depth: usize,
     stop: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
+) -> thread::JoinHandle<Result<(), LoopError>> {
     thread::spawn(move || {
         let mesh = Mesh::connect(rank, listener, &addrs, Duration::from_secs(10)).unwrap();
         let outputs = OutputProcessor::new(
@@ -461,6 +549,11 @@ fn spawn_rank(
         );
         let mut config = loop_config(depth);
         config.limits.requires_bootstrap = transfer.is_some();
+        if hooks.memory.is_some() {
+            config.controls.replica_memory_transitions = true;
+            config.controls.shared_weight_version = Some("v1".into());
+            config.controls.allow_reload_forward = false;
+        }
         let mut ev = EventLoop::new(
             sched,
             HookedDevice {
@@ -492,13 +585,55 @@ fn spawn_rank(
                 peer,
             },
         );
-        ev.run(&stop).unwrap();
+        ev.run(&stop)
     })
+}
+
+fn test_layout(base: u64, session: &str) -> Arc<Replica> {
+    let contract = serde_json::json!({
+        "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": PAGE_BYTES, "num_lcm_blocks": PAGES-1,
+            "groups": [{"group_id":"full_attention","cache_blocks_per_lcm_block":1,"page_count":PAGES}],
+            "planes": [{"plane_id":"kv","bytes_per_lcm_block":PAGE_BYTES,"arena_offset_bytes":0}],
+            "fields": [{"group_id":"full_attention","field_id":"layer.0.kv","plane_id":"kv",
+                "shape":[PAGE,4],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":PAGE_BYTES}],
+            "resident_block_bytes":null},
+        "group_specs":[{"group_id":"full_attention","attn_kind":"full_history","rows_per_page":PAGE,
+            "entry_stride_tokens":1,"sliding_window_tokens":null,"replayable":false,
+            "transfer_policy":"full_suffix","shard_count":1}],
+        "transfer_schema":{"fields":[]},"field_addresses":null
+    });
+    let member = Member {
+        geometry: RankGeometry {
+            session: session.into(),
+            ..rank_geometry(base)
+        },
+        bounds: vec![1],
+        disk_bounds: vec![],
+        regions: vec![(base, PAGES as u64 * PAGE_BYTES)],
+    };
+    let layout = Replica::register(
+        [9; 32],
+        contract.to_string().as_bytes(),
+        &[member.encode(0)],
+        true,
+    )
+    .unwrap();
+    Arc::new(layout)
 }
 
 #[test]
 fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving() {
-    use ts_control::peer::{geometry::Spans, read::PageReader};
+    blocked_peer_read_case(false);
+}
+
+#[test]
+fn both_arenas_remain_mapped_until_a_blocked_native_read_returns() {
+    blocked_peer_read_case(true);
+}
+
+fn blocked_peer_read_case(remappable: bool) {
+    use ts_control::peer::{geometry::Spans, net::PeerNet, read::PageReader, v1::Message};
+    use ts_wire::control::ResumeSchedulerReqInput;
 
     struct BlockedRead {
         arena: Arena,
@@ -554,38 +689,14 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
             incarnation,
             if pd.is_some() { "P" } else { "Fused" },
         )));
-        let contract = serde_json::json!({
-            "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": PAGE_BYTES, "num_lcm_blocks": PAGES-1,
-                "groups": [{"group_id":"full_attention","cache_blocks_per_lcm_block":1,"page_count":PAGES}],
-                "planes": [{"plane_id":"kv","bytes_per_lcm_block":PAGE_BYTES,"arena_offset_bytes":0}],
-                "fields": [{"group_id":"full_attention","field_id":"layer.0.kv","plane_id":"kv",
-                    "shape":[PAGE,4],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":PAGE_BYTES}],
-                "resident_block_bytes":null},
-            "group_specs":[{"group_id":"full_attention","attn_kind":"full_history","rows_per_page":PAGE,
-                "entry_stride_tokens":1,"sliding_window_tokens":null,"replayable":false,
-                "transfer_policy":"full_suffix","shard_count":1}],
-            "transfer_schema":{"fields":[]},"field_addresses":null
-        });
-        let member = Member {
-            geometry: rank_geometry(base),
-            bounds: vec![1],
-            disk_bounds: vec![],
-            regions: vec![(base, PAGES as u64 * PAGE_BYTES)],
-        };
-        let layout = Replica::register(
-            [9; 32],
-            contract.to_string().as_bytes(),
-            &[member.encode(0)],
-            true,
-        )
-        .unwrap();
+        let layout = test_layout(base, "local");
         let mut peer = Peer::start(
             PeerSettings {
                 incarnation,
                 ..peer_settings(&name)
             },
             0,
-            Arc::new(layout),
+            layout.clone(),
             Some(pl),
             scheduler.clone(),
             PeerTransfers {
@@ -595,6 +706,15 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
             300_000,
         )
         .unwrap();
+        let memory = remappable.then(|| Arc::new(MemoryProbe::default()));
+        if let Some(probe) = &memory {
+            peer.enable_memory_transitions(Box::new(TestRegistration {
+                probe: probe.clone(),
+                layout,
+                fail: false,
+                wait_for: None,
+            }));
+        }
         peer.start_versioned_progress(None).unwrap();
         let fe = Arc::new(FrontendState::default());
         let mesh = Listener::bind("127.0.0.1").unwrap();
@@ -609,21 +729,22 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
             Some(fe.clone()),
             Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
+                memory: memory.clone(),
             }),
             Some(peer),
             pd.map(|pd| Box::new(pd) as Box<dyn TransferPeer + Send>),
             1,
             stop.clone(),
         );
-        (name, scheduler, fe, thread)
+        (name, scheduler, fe, thread, memory)
     };
     let arena = Arena::new(200_000);
-    let (holder_name, holder, holder_fe, holder_thread) =
+    let (holder_name, holder, holder_fe, holder_thread, holder_memory) =
         start(1, 4096, Arc::new(arena.clone()), None);
     let (entered, entered_rx) = mpsc::channel();
     let (resume, resume_rx) = mpsc::channel();
     let (remote, incoming) = mpsc::channel();
-    let (_, reader, reader_fe, reader_thread) = start(
+    let (_, reader, reader_fe, reader_thread, reader_memory) = start(
         2,
         50_000,
         Arc::new(BlockedRead {
@@ -646,7 +767,7 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
     read.bootstrap_host = Some("127.0.0.1".into());
     read.bootstrap_port = Some(8998);
     read.bootstrap_room = Some(1);
-    read.peer_holder = Some(holder_name);
+    read.peer_holder = Some(holder_name.clone());
     read.peer_expected_tokens = Some(4 * PAGE as u64);
     reader_fe.push(EngineRequest::Add(read));
     entered_rx
@@ -660,6 +781,73 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
         ])
         .unwrap();
     assert_eq!(reader_fe.wait_finished("read"), "abort");
+    if remappable {
+        reader_fe.push(release_kv());
+        holder_fe.push(release_kv());
+        let (incoming, replies) = mpsc::channel();
+        let discovery = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
+        let callback = format!("127.0.0.1:{}", discovery.port());
+        discovery
+            .versioned(&holder_name, &Message::LayoutReq(1, callback.clone()))
+            .unwrap();
+        // The slow reader still has a grant. Let the holder process the
+        // release request before cancelling it, while nothing is unmapped.
+        // An initial layout reply can race admission of the release request.
+        if replies.recv_timeout(Duration::from_millis(100)).is_ok() {
+            discovery
+                .versioned(&holder_name, &Message::LayoutReq(2, callback.clone()))
+                .unwrap();
+            assert_eq!(
+                replies.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+        }
+        holder_fe.push(EngineRequest::Control(Box::new(
+            ControlRequest::ResumeScheduler(ResumeSchedulerReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+        let cancelled = holder_fe.wait_replies(2);
+        assert!(matches!(&cancelled[0],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if !reply.success));
+        assert!(matches!(&cancelled[1], ControlOutput::ResumeScheduler(reply) if reply.success));
+        discovery
+            .versioned(&holder_name, &Message::LayoutReq(3, callback))
+            .unwrap();
+        let frames = replies
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled release did not restore the old layout");
+        assert!(matches!(
+            Message::decode(&frames[1], true),
+            Some(Message::LayoutReply(3, generation, _, _, _)) if generation.epoch == 1
+        ));
+        assert!(holder_memory.as_ref().unwrap().events().is_empty());
+        holder_fe.push(release_kv());
+
+        // Stop the business request and wait beyond the static READ timeout
+        // fallback. The holder must keep its earlier grant pinned all the way
+        // through the actual native completion.
+        let deadline = Instant::now() + Duration::from_millis(550);
+        while Instant::now() < deadline {
+            assert!(holder.lock().peer_stats().pinned_blocks > 0);
+            assert!(reader_memory.as_ref().unwrap().events().is_empty());
+            assert!(holder_memory.as_ref().unwrap().events().is_empty());
+            thread::sleep(Duration::from_millis(5));
+        }
+        resume.send(()).unwrap();
+        for (frontend, count) in [(&reader_fe, 1), (&holder_fe, 3)] {
+            assert!(matches!(&frontend.wait_replies(count)[count-1],
+                             ControlOutput::ReleaseMemoryOccupation(reply) if reply.success));
+        }
+        for probe in [reader_memory.unwrap(), holder_memory.unwrap()] {
+            assert_eq!(probe.events(), ["unregister", "unmap"]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader_thread.join().unwrap().unwrap();
+        holder_thread.join().unwrap().unwrap();
+        return;
+    }
     let flush = || {
         EngineRequest::Control(Box::new(ControlRequest::FlushCache(FlushCacheReqInput {
             rid: None,
@@ -694,6 +882,130 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
     reader_fe.push(EngineRequest::Add(next));
     assert_eq!(reader_fe.wait_finished("after-cancel"), "length");
     stop.store(true, Ordering::Relaxed);
-    reader_thread.join().unwrap();
-    holder_thread.join().unwrap();
+    reader_thread.join().unwrap().unwrap();
+    holder_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn one_rank_registration_failure_rolls_back_all_restored_peers() {
+    use ts_control::peer::{net::PeerNet, v1::Message};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (release_failed_rank, delayed_rank) = mpsc::channel();
+    let mut delayed_rank = Some(delayed_rank);
+    let listeners: Vec<_> = (0..2)
+        .map(|_| Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let addrs: Vec<_> = listeners
+        .iter()
+        .map(|listener| format!("127.0.0.1:{}", listener.port().unwrap()))
+        .collect();
+    let ranks = listeners
+        .into_iter()
+        .enumerate()
+        .map(|(rank, listener)| {
+            let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+            let name = format!("127.0.0.1:{}", pl.port());
+            let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+                &name, 5_000_000, 1, "Fused",
+            )));
+            let mut peer = Peer::start(
+                peer_settings(&name),
+                0,
+                test_layout(4096, "old"),
+                Some(pl),
+                scheduler.clone(),
+                PeerTransfers {
+                    reader: Arc::new(Arena::new(200_000)),
+                    pusher: Arc::new(NoPushes),
+                },
+                300_000,
+            )
+            .unwrap();
+            let probe = Arc::new(MemoryProbe::default());
+            peer.enable_memory_transitions(Box::new(TestRegistration {
+                probe: probe.clone(),
+                layout: test_layout(4096, "new"),
+                fail: rank == 1,
+                wait_for: if rank == 1 { delayed_rank.take() } else { None },
+            }));
+            peer.start_versioned_progress(None).unwrap();
+            let frontend = Arc::new(FrontendState::default());
+            let thread = spawn_rank(
+                rank,
+                listener,
+                addrs.clone(),
+                vec![rank],
+                Some(vec![0, 1]),
+                scheduler,
+                Some(frontend.clone()),
+                Arc::new(DeviceHooks {
+                    peer_fence: Some(peer.fence()),
+                    memory: Some(probe.clone()),
+                }),
+                Some(peer),
+                None,
+                0,
+                stop.clone(),
+            );
+            (frontend, probe, thread, name)
+        })
+        .collect::<Vec<_>>();
+    for (frontend, _, _, _) in &ranks {
+        frontend.push(release_kv());
+    }
+    for (frontend, _, _, _) in &ranks {
+        assert!(matches!(&frontend.wait_replies(1)[0],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success));
+    }
+    for (frontend, _, _, _) in &ranks {
+        frontend.push(resume_kv());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ranks
+        .iter()
+        .all(|(_, probe, _, _)| probe.events().contains(&"register"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "both ranks did not begin registration"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (incoming, replies) = mpsc::channel();
+    let probe = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
+    let callback = format!("127.0.0.1:{}", probe.port());
+    for (rank, (_, _, _, endpoint)) in ranks.iter().enumerate() {
+        probe
+            .versioned(
+                endpoint,
+                &Message::LayoutReq(rank as u64 + 1, callback.clone()),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        replies.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    release_failed_rank.send(()).unwrap();
+    for (frontend, probe, thread, _) in ranks {
+        assert!(thread
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("peer cache remains paused"));
+        assert_eq!(
+            probe.events(),
+            [
+                "unregister",
+                "unmap",
+                "remap",
+                "fenced",
+                "register",
+                "unregister"
+            ]
+        );
+        assert_eq!(frontend.replies.lock().unwrap().len(), 1);
+    }
 }

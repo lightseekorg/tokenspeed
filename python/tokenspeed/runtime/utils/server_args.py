@@ -3112,6 +3112,26 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
+        if self.enable_memory_saver and (
+            self.device != "npu"
+            or self.disaggregation_mode not in ("prefill", "decode")
+            or self.mapping.attn.tp_size != 1
+            or self.mapping.attn.kvp_size != 1
+            or self.peer_prefix_landing_tier != "device"
+            or self.weight_memory_policy != "discard"
+            or self.model_update_config is None
+            or self.speculative_algorithm != "DFLASH"
+            or self.model_update_draft_weights != "retain"
+            or not self.weight_version.strip()
+            or self.weight_version.strip() == "default"
+            or self.disk_tier_paths is not None
+            or self.shared_l2_config is not None
+        ):
+            raise ValueError(
+                "Peer memory saver requires Ascend P/D TP1/KVP1, Device landing, "
+                "discard policy, DFlash draft retain, an explicit weight version "
+                "and Model Updater, with local cache tiers"
+            )
         unsupported = [
             setting
             for setting, refused in (
@@ -3139,10 +3159,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused

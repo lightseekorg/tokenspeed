@@ -404,6 +404,11 @@ impl Controls {
         }
     }
 
+    /// Checkpoint identity last committed by the agreed weight update.
+    pub(crate) fn shared_weight_version(&self) -> Option<&str> {
+        self.shared_weight_version.as_deref()
+    }
+
     /// Check the requested shared identity without publishing it. All fallible
     /// isolation preparation must finish before this metadata becomes visible.
     pub fn prepare_shared_weight_version(
@@ -628,8 +633,13 @@ impl Controls {
 
     /// Memory regions were resumed.
     pub fn finish_resume(&mut self, tags: &[String]) {
+        self.finish_resume_with_dispatch(tags, true);
+    }
+
+    /// The caller resumes dispatch after both P/D endpoints wake.
+    pub(crate) fn finish_resume_with_dispatch(&mut self, tags: &[String], dispatch: bool) {
         self.released.retain(|tag| !tags.contains(tag));
-        if !tags.is_empty() && self.released.is_empty() {
+        if dispatch && !tags.is_empty() && self.released.is_empty() {
             // Fully awake: schedule again.
             self.state = PauseState::Unpaused;
         }

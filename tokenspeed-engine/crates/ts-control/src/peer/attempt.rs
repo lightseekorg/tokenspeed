@@ -67,6 +67,7 @@ enum Phase {
 }
 pub(super) struct Attempt {
     pub lookup: PeerLookupView,
+    pub require_retirement: bool,
     key: Option<Key>,
     source: Option<Arc<Replica>>,
     offer: Option<Offer>,
@@ -110,6 +111,7 @@ impl Attempt {
         let deadline = lookup.deadline_us;
         Self {
             lookup,
+            require_retirement: false,
             key: None,
             source: None,
             offer: None,
@@ -628,7 +630,7 @@ impl Attempt {
             self.freeze(round);
             // This attempt can never publish these bytes again. A holder may
             // reuse its registered source pages while the target remains held.
-            if self.granted && !self.abort_sent {
+            if self.granted && !self.abort_sent && !self.require_retirement {
                 self.abort_sent = true;
                 return Some(Message::Release(v.key.clone(), v.offer, Disposition::Abort));
             }
@@ -825,7 +827,11 @@ impl Attempt {
                 // last-claim bound. A blocked native call need not return. Its
                 // sealed sender can no longer affect this attempt or claim work.
                 let result = if self.member_unknown || (result.is_none() && self.job.is_some()) {
-                    if self.fenced && self.granted && self.bound_elapsed(Instant::now(), bound_ms) {
+                    if !self.require_retirement
+                        && self.fenced
+                        && self.granted
+                        && self.bound_elapsed(Instant::now(), bound_ms)
+                    {
                         self.seal();
                         Some(2)
                     } else {
@@ -1191,6 +1197,34 @@ mod verification {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_remappable_peer_never_converts_unknown_retirement_into_release() {
+        let (mut attempt, key, offer) = granted_candidate();
+        let (job, worker) = MemberRead::pending_for_test();
+        attempt.require_retirement = true;
+        attempt.votes = vec![None];
+        attempt.fenced = true;
+        attempt.job = Some(job);
+        worker
+            .send(ReadRetirement::Unknown("unproven DMA retirement".into()))
+            .unwrap();
+
+        let mut round = PeerRound::default();
+        let (freeze, release) = attempt.tick(100, None, None, Duration::ZERO, 10, &mut round);
+        assert!(release.is_none());
+        let freeze = freeze.expect("the native failure freezes its target");
+        assert_eq!(freeze.stage, FREEZE);
+        assert_eq!(freeze.key, key);
+        assert_eq!(freeze.offer, offer.id);
+        assert!(attempt.vote(0, &freeze, 20, 10, &mut round).is_none());
+        attempt.sealed_at = Some(Instant::now() - Duration::from_secs(1));
+        let (vote, release) = attempt.tick(100, None, None, Duration::ZERO, 1_000_000, &mut round);
+        assert!(vote.is_none() && release.is_none());
+        assert!(attempt.frozen && !attempt.finished());
+        assert_eq!(round.events.len(), 1);
+        assert_eq!(round.events[0].kind, PeerEventKind::FetchFrozen);
     }
 
     #[test]

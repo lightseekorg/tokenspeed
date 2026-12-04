@@ -414,6 +414,33 @@ transfer engine per rank with the Device arena and any Host L2 pool registered,
 and the replica's members exchange their geometries over the rank mesh before
 serving.
 
+### WeightStore maintenance on Ascend
+
+A single-member P/D replica can use Device Peer with coordinated memory saver,
+local cache tiers, target discard and an explicitly versioned checkpoint. The
+model recipe must identify a transferable state ABI and the retained draft.
+
+A KV release closes discovery, new reader attempts and new pins. Granted
+leases still process completion and release messages. Peers in the remappable
+namespace retain holder pins until the reader reports actual READ retirement.
+An unknown retirement or a drain timeout leaves the affected memory mapped.
+When a release is refused before any deregistration, the old layout can reopen
+while the old hard pins are retained. A failed handoff after deregistration
+keeps the affected peers closed until they register a new layout.
+
+Every rank in the memory domain must unregister Peer memory before any rank
+unmaps KV. After a flushed WeightStore load commits, each rank restores and
+synchronizes its arena before registering the active layout with a fresh
+Mooncake session. If the transport returns a retired address, the rank retries
+with a bounded number of attempts. Discovery continues on the original logical
+endpoint. The transport address history is local to each rank. Compliant
+readers must obtain a grant under the current generation before submitting a
+READ. Generation checks are enforced by the Peer protocol.
+Every rank installs its prepared layout before Peer admission reopens.
+Dispatch resumes through the existing maintenance control. If registration
+fails anywhere after remap, the group cleans up its staged registrations and
+fails closed through the memory-transition error path.
+
 ### Observability
 
 Per replica: lookups sent and answered, soft-pin losses, hard-pin shortfalls,

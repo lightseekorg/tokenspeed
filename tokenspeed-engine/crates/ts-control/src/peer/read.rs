@@ -26,7 +26,7 @@
 use std::{
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -109,7 +109,25 @@ impl MemberRead {
     }
 }
 
+// Keep the queue entry visible to the memory drain even if the protocol
+// retired its lease using the last-access bound while the native call runs.
+struct ActiveJob(Arc<AtomicUsize>);
+
+impl ActiveJob {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct MemberJob {
+    active: ActiveJob,
     submit_until: Instant,
     push_budget: Duration,
     batches: Vec<(String, Spans, Option<ts_metrics::QueuedPeerRead>)>,
@@ -222,6 +240,7 @@ impl CombineState {
 impl MemberJob {
     fn run(self, reader: &dyn PageReader, pusher: &dyn PagePusher) {
         let MemberJob {
+            active: _active,
             submit_until,
             push_budget,
             batches,
@@ -281,6 +300,7 @@ impl MemberJob {
 
 /// The member's bounded read workers: jobs in, outcomes out.
 pub struct Reads {
+    active: Arc<AtomicUsize>,
     jobs: Option<mpsc::Sender<MemberJob>>,
     workers: Vec<thread::JoinHandle<()>>,
 }
@@ -299,6 +319,7 @@ impl Reads {
         // Own each worker as soon as it starts, so a later spawn failure
         // closes the queue and joins the workers that already started.
         let mut reads = Self {
+            active: Arc::default(),
             jobs: Some(jobs),
             workers: Vec::with_capacity(concurrency.get()),
         };
@@ -316,6 +337,10 @@ impl Reads {
             reads.workers.push(worker);
         }
         Ok(reads)
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.active.load(Ordering::Acquire) == 0
     }
 
     /// Queue this member's entire negotiated plan after its destination fence.
@@ -360,6 +385,7 @@ impl Reads {
         self.jobs
             .as_ref()?
             .send(MemberJob {
+                active: ActiveJob::start(&self.active),
                 submit_until,
                 push_budget,
                 batches,
