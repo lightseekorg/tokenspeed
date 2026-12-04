@@ -125,9 +125,23 @@ class ScatterTests:
         self, x: torch.Tensor, cache: torch.Tensor, locations: torch.Tensor, page: int
     ) -> None:
         width = x.shape[-1]
-        cap = cache.numel() // width
-        block = self.triton.next_power_of_2(width)
-        self.scatter[(locations.numel(),)](x, cache, locations, width, cap, page, block)
+        rows = locations.numel()
+        # Backend scatter tuning (not a correctness bound): 32-row tiles past 512 rows.
+        use_tile_32 = rows > 512
+        # One program per AIV (48); direct launch for caps that aren't page multiples.
+        grid = (min(48, self.triton.cdiv(rows, 32 if use_tile_32 else 4)),)
+        self.scatter[grid](
+            x.view(self.torch.int16),
+            cache.view(self.torch.int16),
+            locations,
+            rows,
+            cache.numel() // width,
+            page,
+            WIDTH=width,
+            BLOCK=self.triton.next_power_of_2(width),
+            IS_WIDTH_128=width == 128,
+            USE_TILE_32=use_tile_32,
+        )
 
     def reference_cache(self, x_cpu, cache_initial_cpu, locations_cpu, page):
         expected = cache_initial_cpu.clone()
