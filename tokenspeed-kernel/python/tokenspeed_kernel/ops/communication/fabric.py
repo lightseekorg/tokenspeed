@@ -474,6 +474,16 @@ def group_host_span(ranks: Sequence[int]) -> int | None:
     return len({_host_map[rank] for rank in ranks})
 
 
+def _symm_mem_reachable_ranks(ranks: Sequence[int]) -> bool:
+    """Whether symmetric-memory peer handles can map across ``ranks``."""
+    span = group_host_span(ranks)
+    if span is None:
+        return False
+    if span <= 1:
+        return True
+    return group_has_fabric(ranks)
+
+
 def symm_mem_reachable(group: torch.distributed.ProcessGroup) -> bool:
     """Whether symmetric-memory peer handles can map across ``group``'s ranks.
 
@@ -497,12 +507,7 @@ def symm_mem_reachable(group: torch.distributed.ProcessGroup) -> bool:
     if not torch.distributed.is_initialized():
         return False
     ranks = torch.distributed.get_process_group_ranks(group)
-    span = group_host_span(ranks)
-    if span is None:
-        return False
-    if span <= 1:
-        return True
-    return group_has_fabric(ranks)
+    return _symm_mem_reachable_ranks(ranks)
 
 
 def multicast_reachable(group: torch.distributed.ProcessGroup) -> bool:
@@ -517,7 +522,9 @@ def multicast_reachable(group: torch.distributed.ProcessGroup) -> bool:
     need unicast peer handles should gate on :func:`symm_mem_reachable` so
     disabling multicast does not disable unicast peer kernels.
     """
-    if not symm_mem_reachable(group):
+    if not torch.distributed.is_initialized():
         return False
     ranks = torch.distributed.get_process_group_ranks(group)
+    if not _symm_mem_reachable_ranks(ranks):
+        return False
     return group_has_multicast(ranks)
