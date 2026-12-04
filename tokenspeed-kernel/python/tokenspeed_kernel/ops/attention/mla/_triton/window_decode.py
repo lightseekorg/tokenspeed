@@ -77,6 +77,7 @@ def _mla_window_decode_split_kernel(
     row = tl.program_id(0)
     head_block = tl.program_id(1)
     split = tl.program_id(2)
+    wide_row = row.to(tl.int64)
 
     offs_h = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
     mask_h = offs_h < num_heads
@@ -84,7 +85,7 @@ def _mla_window_decode_split_kernel(
     offs_rope = tl.arange(0, QK_ROPE_HEAD_DIM)
     offs_n = tl.arange(0, BLOCK_N)
 
-    q_ptr = Q + row * stride_qb + offs_h[:, None] * stride_qh
+    q_ptr = Q + wide_row * stride_qb + offs_h[:, None] * stride_qh
     q_latent = tl.load(q_ptr + offs_r[None, :], mask=mask_h[:, None], other=0.0)
     q_rope = tl.load(
         q_ptr + KV_LORA_RANK + offs_rope[None, :], mask=mask_h[:, None], other=0.0
@@ -101,6 +102,7 @@ def _mla_window_decode_split_kernel(
     window_start = tl.maximum(0, context_len - WINDOW_LEFT + block_position)
     split_start = (window_start // BLOCK_N) * BLOCK_N + split * split_len
     split_end = tl.minimum(split_start + split_len, cache_len)
+    row_pages = page_table + wide_row * page_table_stride_b
 
     m_i = tl.full([BLOCK_H], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
@@ -109,7 +111,7 @@ def _mla_window_decode_split_kernel(
         tokens = start_n + offs_n
         mask_n = (tokens >= window_start) & (tokens < cache_len)
         pages = tl.load(
-            page_table + row * page_table_stride_b + tokens // PAGE_SIZE,
+            row_pages + tokens // PAGE_SIZE,
             mask=mask_n,
             other=0,
         ).to(tl.int64)
@@ -141,7 +143,7 @@ def _mla_window_decode_split_kernel(
     out = acc / l_safe[:, None]
     tl.store(
         PartO
-        + row * stride_po_b
+        + wide_row * stride_po_b
         + split * stride_po_s
         + offs_h[:, None] * stride_po_h
         + offs_r[None, :],
@@ -151,7 +153,10 @@ def _mla_window_decode_split_kernel(
     if STORE_LSE:
         lse = tl.where(has_keys, m_i + tl.log(l_safe), float("-inf"))
         tl.store(
-            PartLse + row * stride_pl_b + split * stride_pl_s + offs_h * stride_pl_h,
+            PartLse
+            + wide_row * stride_pl_b
+            + split * stride_pl_s
+            + offs_h * stride_pl_h,
             lse,
             mask=mask_h,
         )
@@ -178,7 +183,7 @@ def _mla_window_decode_combine_kernel(
     BLOCK_S: tl.constexpr,
     HAS_LSE: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     offs_s = tl.arange(0, BLOCK_S)
     mask_s = offs_s < num_splits
