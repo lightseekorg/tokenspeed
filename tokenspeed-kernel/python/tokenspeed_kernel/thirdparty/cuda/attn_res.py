@@ -170,6 +170,8 @@ class AttnResJunction:
     """
 
     RANKS = 8
+    # Source counts (snapshots plus the residual) attn_res_junction is instantiated for.
+    MAX_SOURCES = 12
 
     def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
         import torch.distributed._symmetric_memory as symm_mem
@@ -209,15 +211,17 @@ class AttnResJunction:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
-    def serves(self, partial: torch.Tensor) -> bool:
-        """Whether a junction reduces this partial.
+    def serves(self, partial: torch.Tensor, num_sources: int) -> bool:
+        """Whether a junction reduces this partial and mixes this many sources.
 
         Args:
             partial: A rank's partial rows.
+            num_sources: Snapshots mixed plus the residual.
 
         Returns:
             Whether ``partial`` is contiguous BF16 ``[T, H]`` with ``T`` from
-            ``min_rows`` through ``max_rows``.
+            ``min_rows`` through ``max_rows``, and ``num_sources`` is at most
+            ``MAX_SOURCES``.
         """
         return (
             partial.ndim == 2
@@ -225,6 +229,7 @@ class AttnResJunction:
             and partial.dtype == torch.bfloat16
             and partial.is_contiguous()
             and self.min_rows <= partial.shape[0] <= self.max_rows
+            and num_sources <= self.MAX_SOURCES
         )
 
     def __call__(
@@ -243,7 +248,8 @@ class AttnResJunction:
         """All-reduce ``partial`` and mix it as :func:`attn_res_fwd_packed`.
 
         Args:
-            partial: This rank's partial rows that :meth:`serves` accepts.
+            partial: This rank's partial rows that :meth:`serves` accepts with
+                ``num_blocks + 1`` sources.
             parity: 0 or 1, alternating between consecutive junctions.
             layer_residual: BF16 ``[T, H]`` residual, updated in place.
             has_delta: Add the sum into ``layer_residual``; else write it there.

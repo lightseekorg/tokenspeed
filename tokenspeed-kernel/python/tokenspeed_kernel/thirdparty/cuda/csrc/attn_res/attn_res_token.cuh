@@ -61,9 +61,6 @@ struct JunctionArgs {
   float rms_eps;
 };
 
-// CTAs of the junction kernel device ``dev`` keeps resident at once, into ``ctas``.
-cudaError_t attn_res_junction_resident_ctas(int N, bool has_delta, int dev, int* ctas);
-
 // Launches on the current device ``dev``; the sum is a delta for ``layer_residual`` with ``has_delta``.
 cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
                                   cudaStream_t stream, bool enable_pdl);

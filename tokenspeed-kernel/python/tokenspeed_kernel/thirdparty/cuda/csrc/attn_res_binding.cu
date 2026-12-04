@@ -276,9 +276,11 @@ void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peer
   TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_junction: rank must be in [0, 8)";
   TVM_FFI_ICHECK_EQ(layer_residual.ndim(), 2) << "attn_res_junction: layer_residual must be [T, H]";
   TVM_FFI_ICHECK_EQ(layer_residual.size(0), T) << "attn_res_junction: layer_residual must have T rows";
+  TVM_FFI_ICHECK_EQ(layer_residual.size(1), 7168) << "attn_res_junction: layer_residual H must be 7168";
   TVM_FFI_ICHECK_EQ(block_residual.ndim(), 3) << "attn_res_junction: block_residual must be [K, T, H]";
   TVM_FFI_ICHECK(num_blocks <= block_residual.size(0) && block_residual.size(1) == T)
       << "attn_res_junction: block_residual must hold num_blocks snapshots of T rows";
+  TVM_FFI_ICHECK_EQ(block_residual.size(2), 7168) << "attn_res_junction: block_residual H must be 7168";
   TVM_FFI_ICHECK(T * 7168 <= std::numeric_limits<int>::max())
       << "attn_res_junction: the block-residual stride must fit in int32";
   for (TensorView tensor : {partial, recv, gather, layer_residual, block_residual, res_weight,

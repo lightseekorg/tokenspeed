@@ -1311,14 +1311,6 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
   return status;
 }
 
-cudaError_t attn_res_junction_resident_ctas(int N, bool has_delta, int dev, int* ctas) {
-  cudaError_t status = cudaErrorInvalidValue;
-  attn_res_token::with_junction(N, has_delta, [&](auto variant) {
-    status = decltype(variant)::resident_ctas(dev, ctas);
-  });
-  return status;
-}
-
 cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
                                   cudaStream_t stream, bool enable_pdl) {
   cudaError_t status = cudaErrorInvalidValue;

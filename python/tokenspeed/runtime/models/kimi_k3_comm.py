@@ -336,7 +336,11 @@ class K3AttnComm:
             ``attn_res_fwd``, or None where the junction does not serve.
         """
         junction = cls.attnres_junction
-        if junction is None or eps != out_norm_eps or not junction.serves(partial):
+        if (
+            junction is None
+            or eps != out_norm_eps
+            or not junction.serves(partial, num_valid_blocks + 1)
+        ):
             return None
         residual = torch.empty_like(partial) if prefix is None else prefix
         hidden = junction(
