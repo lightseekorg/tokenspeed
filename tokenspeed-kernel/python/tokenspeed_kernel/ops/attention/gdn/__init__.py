@@ -832,7 +832,7 @@ GDN_CHAIN_VERIFY_MAX_TOKENS = 16
 GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS = 13
 GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES = 24
 
-# State dtypes whose 2- to 16-token chains take the chain form (measured on Blackwell).
+# State dtypes whose 2- to 16-token chains take the chain form on Blackwell and PPU.
 GDN_CHAIN_VERIFY_CHAIN_STATE_DTYPES = frozenset({torch.bfloat16})
 
 
@@ -852,16 +852,19 @@ def gdn_chain_verify_form(
     num_tokens: int, num_states: int, state_dtype: torch.dtype, *, chain_form: bool
 ) -> GdnChainVerifyForm:
     """The fastest form of a chain of ``num_tokens`` over ``num_states`` states."""
-    if not current_platform().is_blackwell or num_tokens > GDN_CHAIN_VERIFY_MAX_TOKENS:
+    platform = current_platform()
+    if num_tokens > GDN_CHAIN_VERIFY_MAX_TOKENS:
         return GdnChainVerifyForm.STEP
     if (
         chain_form
+        and (platform.is_blackwell or platform.is_ppu)
         and num_tokens >= 2
         and state_dtype in GDN_CHAIN_VERIFY_CHAIN_STATE_DTYPES
     ):
         return GdnChainVerifyForm.CHAIN
     if (
-        num_tokens >= GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS
+        platform.is_blackwell
+        and num_tokens >= GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS
         and num_states >= GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES
     ):
         return GdnChainVerifyForm.TREE

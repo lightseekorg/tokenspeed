@@ -68,7 +68,9 @@ def test_gdn_chain_verify_policy(
     monkeypatch, is_blackwell, num_tokens, num_states, state_dtype, chain_form, form
 ):
     monkeypatch.setattr(
-        gdn, "current_platform", lambda: SimpleNamespace(is_blackwell=is_blackwell)
+        gdn,
+        "current_platform",
+        lambda: SimpleNamespace(is_blackwell=is_blackwell, is_ppu=False),
     )
     picked = gdn.gdn_chain_verify_form(
         num_tokens, num_states, state_dtype, chain_form=chain_form

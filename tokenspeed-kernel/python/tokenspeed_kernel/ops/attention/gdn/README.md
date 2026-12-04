@@ -316,12 +316,14 @@ chunked-chain candidate and the general MTP kernels under that one contract.
 Explicit `solution` and `override` requests use the same selection.
 
 The `chunked_chain` trait describes the Triton candidate's supported input:
-an output-only 2–16-token Blackwell chain, BF16 state, equal power-of-two head
+an output-only 2–16-token Blackwell or PPU chain, BF16 state, equal power-of-two head
 dimensions from 64, contiguous heads and request-major rows. Packed projection
 views satisfy that layout; arbitrary inner strides do not. A replay payload
 destination excludes this candidate. CuTe WY has higher priority for its
 supported 128-by-128 geometry; unsupported inputs retain normal fallback.
 State-writing and tree verifies never select the chain candidate.
+On PPU, value tiles sharing a query head can reuse its Q/K Gram products.
+The shared products live only for the current verification step.
 
 The general Triton fallback may use its tree computation with a cached
 one-path mask for 13–16-token chains with at least 24 states. This policy and
