@@ -924,7 +924,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         if (!admission) {
             admission = lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point);
         }
-        // Under kStateSlots = 1, a lone, quiescent request matching a cached
+        // Under kStateLiveBlocksPerRequest = 1, a lone, quiescent request matching a cached
         // State checkpoint needs both slot 0 (claimed hit) and slot 1 (live),
         // which can exceed a pool sized for 1x State; wait while transfers or
         // compaction are in flight, and only fall back to a cold start when

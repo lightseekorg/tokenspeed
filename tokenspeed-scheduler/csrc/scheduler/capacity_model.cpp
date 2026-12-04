@@ -44,7 +44,7 @@ std::int64_t ceilDiv(std::int64_t value, std::int64_t divisor) {
 // A transient input slot is used only when resuming a prefix hit or rotating
 // to publish a checkpoint, and degrades to in-place evolution when no spare
 // block is available.
-constexpr std::int64_t kStateSlots = 1;
+constexpr std::int64_t kStateLiveBlocksPerRequest = 1;
 
 }  // namespace
 
@@ -139,7 +139,7 @@ std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t to
         if (group.attn_kind == AttnKind::kState) {
             // One live block on every role; cold start leaves slot 0 null and
             // checkpoint publication degrades to in-place when tight.
-            group_pages[i] = token_limit == 0 ? 0 : kStateSlots;
+            group_pages[i] = token_limit == 0 ? 0 : kStateLiveBlocksPerRequest;
             continue;
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
@@ -198,7 +198,7 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
         if (group.attn_kind == AttnKind::kState) {
             // A State group's steady-state working set is one live block per
             // live request, whatever history the request carries.
-            group_pages[i] = live_requests * kStateSlots;
+            group_pages[i] = live_requests * kStateLiveBlocksPerRequest;
             continue;
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
