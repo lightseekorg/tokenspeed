@@ -303,7 +303,6 @@ class DensePeerWeights:
 
     def prefetch_first(self) -> None:
         self.store.prefetch(self._first_layer)
-        self.store.wait_prefetch_submitted(self._first_layer)
 
     def acquire(self, layer: int) -> None:
         self.store.acquire(layer)
@@ -312,7 +311,6 @@ class DensePeerWeights:
         next_layer = self._next[layer]
         if next_layer is not None:
             self.store.prefetch(next_layer)
-            self.store.wait_prefetch_submitted(next_layer)
 
     def release(self, layer: int) -> None:
         self.store.release(layer)

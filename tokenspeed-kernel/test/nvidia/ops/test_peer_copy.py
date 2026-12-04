@@ -124,3 +124,83 @@ def test_worker_copies_after_release_and_before_ready_readers(batch_copies):
         torch.testing.assert_close(seen, pattern, rtol=0, atol=0)
     finally:
         worker.close()
+
+
+@needs_gpu
+@pytest.mark.parametrize("close_parent_first", [False, True])
+def test_shared_stream_endpoints_order_jobs_and_keep_separate_layers(
+    close_parent_first,
+):
+    device = torch.device("cuda", torch.cuda.current_device())
+    stream = torch.cuda.Stream(device=device)
+    reader = torch.cuda.Stream(device=device)
+    writer = torch.cuda.Stream(device=device)
+    source = torch.empty(3 << 20, dtype=torch.uint8, device=device)
+    middle = torch.zeros_like(source)
+    output = torch.zeros_like(source)
+    seen = torch.empty_like(source)
+    flags_a, flags_b = SequenceFlags(2, device), SequenceFlags(2, device)
+    parent = CopyEngineWorker(device, stream, 1)
+    child = CopyEngineWorker(device, stream, 5)
+    parent.set_layer(
+        7,
+        build_copy_schedule(
+            {1: [(middle.data_ptr(), source.data_ptr(), source.numel())]},
+            ranks=64,
+            rank=0,
+        ),
+    )
+    child.set_layer(
+        7,
+        build_copy_schedule(
+            {1: [(output.data_ptr(), middle.data_ptr(), middle.numel())]},
+            ranks=64,
+            rank=0,
+        ),
+    )
+    torch.cuda.synchronize()
+    try:
+        for cycle in range(1, 11):
+            with torch.cuda.stream(writer):
+                source.fill_(cycle)
+                flags_a.write(1, cycle, writer)
+            parent.fetch(
+                7,
+                flags_a,
+                wait_index=1,
+                wait_value=cycle,
+                ready_index=0,
+                ready_value=cycle,
+            )
+            job = child.fetch(
+                7, flags_b, wait_index=1, wait_value=0, ready_index=0, ready_value=cycle
+            )
+            child.wait_submitted(job)
+            with torch.cuda.stream(reader):
+                flags_b.wait(0, cycle, reader)
+                seen.copy_(output)
+            torch.cuda.synchronize()
+            assert torch.all(seen == cycle).item()
+        if close_parent_first:
+            parent.close()
+            output.zero_()
+            torch.cuda.synchronize()
+            child.fetch(
+                7, flags_b, wait_index=1, wait_value=0, ready_index=0, ready_value=11
+            )
+            child.close()
+            torch.cuda.synchronize()
+            assert torch.all(output == 10).item()
+        else:
+            child.close()
+            middle.zero_()
+            torch.cuda.synchronize()
+            parent.fetch(
+                7, flags_a, wait_index=1, wait_value=10, ready_index=0, ready_value=11
+            )
+            parent.close()
+            torch.cuda.synchronize()
+            assert torch.all(middle == 10).item()
+    finally:
+        child.close()
+        parent.close()

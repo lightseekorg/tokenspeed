@@ -63,12 +63,14 @@ strides and offsets, and binds stable views before cache sizing. Small weights
 and storage shared across layers remain replicated. Weight ownership does not
 change the worker's local execution groups.
 
-Dense and expert stores have separate staging slots on the same copy stream.
-CPU submission ordering preserves layer lookahead without waiting for GPU copy
-completion. Each dense layer acquires its weights before execution and releases
-them after its readers are enqueued; teardown closes dense storage before the
-expert store. CPU-backed sleep/wake releases and restores both stores; online
-updates retain the model owner's existing opt-in requirements.
+Dense and expert stores have separate staging slots and layer descriptors on
+the same copy stream. One worker submits both stores' jobs in FIFO order, so
+prefetch preserves layer lookahead without blocking the forward thread on a
+future layer's submission. Each acquire still waits for its own ready write to
+be submitted before enqueuing the GPU wait. Each dense layer releases its slot
+after its readers are enqueued; teardown drains each store's submissions before
+freeing its storage. CPU-backed sleep/wake releases and restores both stores;
+online updates retain the model owner's existing opt-in requirements.
 
 ## Forward ordering
 

@@ -129,8 +129,6 @@ class MoEPeerWeights:
 
         def acquire_and_prefetch() -> None:
             dense.acquire(layer)
-            if layer in self._layers:
-                self.store.wait_prefetch_submitted(layer)
             dense.prefetch_next(layer)
 
         run_eager(acquire_and_prefetch)
@@ -147,8 +145,6 @@ class MoEPeerWeights:
             if self.dense_weights is not None:
                 self.dense_weights.prefetch_first()
             self.store.prefetch(self._first_layer)
-            if self.dense_weights is not None:
-                self.store.wait_prefetch_submitted(self._first_layer)
 
         run_eager(prefetch)
 
@@ -163,8 +159,6 @@ class MoEPeerWeights:
             next_layer = self._layers[layer].next_layer
             if next_layer is not None:
                 self.store.prefetch(next_layer)
-                if self.dense_weights is not None:
-                    self.store.wait_prefetch_submitted(next_layer)
 
         run_eager(release_and_prefetch)
 
