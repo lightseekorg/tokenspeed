@@ -151,14 +151,11 @@ Qwen3.8-Flash-Next decode batches.
   (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
   so a few rows past a power of two do not take the next bucket's tiles. Each
   measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts
-  its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
-  Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions. Each
-  derived bucket beat `torch.mm` at every row count timed inside it
-  (Qwen4-35B-A3B TP1 MoE router), in cold-cache graph replay on MI350X. The
-  Qwen4 GDN out_proj / attention o_proj and MTP fc beat hipBLASLt here too,
-  but the stream, register-staged and direct-to-LDS BF16 GEMMs beat this
-  kernel at every one of those rows, so it has no bucket for them; the QSA
-  indexer's 17-64 rows went to the stream GEMM the same way.
+  its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8,
+  Qwen3.8-Flash-Next TP1/TP2 and Qwen4-35B-A3B TP1 shapes; table comments
+  note the exceptions. Each derived bucket beat `torch.mm` at every row count
+  timed inside it (Qwen4-35B-A3B TP1 MoE router), in cold-cache graph replay
+  on MI350X.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -3983,7 +3980,8 @@ whole row once.
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for the
-HC4 / H2560 / R320 stream at every row count. Decode batches (1 to 192 rows)
+HC4 / H2560 / R320 (Qwen3.8-Flash-Next) and HC4 / H2048 / R256
+(Qwen4-35B-A3B) streams at every row count. Decode batches (1 to 192 rows)
 run as two Gluon launches: a split-K down projection and an up projection
 whose epilogue applies the gate. Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
@@ -3993,10 +3991,10 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 10240
-  and `R` equal to 256 plus a power of two of at least 32. Returns the mixed
-  `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the input
-  dtype.
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 1024
+  and `R` equal to 256, or 256 plus a power of two of at least 32. Returns
+  the mixed `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the
+  input dtype.
 - Numerics follow the GEMM-plus-epilogue path: both projections accumulate in
   FP32 and are rounded to the input dtype before the scale/SiLU and the
   sigmoid gate, so only the accumulation order differs (at most one ulp).
@@ -4009,8 +4007,9 @@ never reaches memory.
 #### Algorithm
 
 The down projection splits `K = 4 * H` into 1024-deep slices, one per
-workgroup, with 16-wide weight tiles: about 200 workgroups each stream 32 KB
-of weight, which keeps every CU busy and the last split's reduction small.
+workgroup, with 16-wide weight tiles: each workgroup streams 32 KB of weight
+(about 200 workgroups at H2560/R320, about 140 at H2048/R256), which keeps
+every CU busy and the last split's reduction small.
 Operands are loaded with 16-byte coalesced loads, all issued before the
 first MFMA; the conversion to the MFMA operand layout broadcasts a shared
 operand through LDS rather than re-reading it per wave. Each split writes an
@@ -4019,13 +4018,14 @@ sums the partials, applies scale and SiLU, and writes the activation (and
 inject logits).
 
 The up projection gives each workgroup 16 hidden columns of all four
-branches as one MFMA tile, one branch per wave, with the 320-deep reduction
-loaded as a 256 + 64 pair so every load is in flight at once. The epilogue
+branches as one MFMA tile, one branch per wave, with the rank reduction
+loaded as a 256-deep head plus the optional tail (64 at R320, none at R256)
+so every load is in flight at once. The epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 
 The prefill up projection tiles 128 rows by 32 hidden columns of all four
-branches, streaming the 320-deep rank in 32-deep slices through three LDS
+branches, streaming the rank (320 or 256) in 32-deep slices through three LDS
 stages while the normalized branches load into registers in a layout that
 holds every branch of eight columns in one lane, so the branch sum needs no
 cross-lane traffic. Three four-wave programs share a CU, so one program's
