@@ -283,14 +283,14 @@ def test_prefill_only_kimi_reserves_no_decode_workspace() -> None:
 def test_lcm_parent_demand_uses_per_group_packing() -> None:
     recipe, _, layout = kimi_tp8_layout(max_bs=1, max_scheduled_tokens=8_192)
 
-    # State groups hold only an input checkpoint and a live page. The full
-    # history uses ceil(1024 / 12) = 86 parents; three state groups use two
-    # parents each. The inverse capacity search must agree at the boundary.
-    assert recipe.parents_needed(layout, 131_072) == 92
-    admitted = recipe.token_capacity(layout, 92)
+    # State groups hold one live page per request in steady state. The full
+    # history uses ceil(1024 / 12) = 86 parents; three state groups use one
+    # parent each. The inverse capacity search must agree at the boundary.
+    assert recipe.parents_needed(layout, 131_072) == 89
+    admitted = recipe.token_capacity(layout, 89)
     assert admitted >= 131_072
-    assert recipe.parents_needed(layout, admitted) <= 92
-    assert recipe.token_capacity(layout, 91) < admitted
+    assert recipe.parents_needed(layout, admitted) <= 89
+    assert recipe.token_capacity(layout, 88) < admitted
 
 
 def test_sparse_state_parent_demand_tracks_decode_and_overlap_width() -> None:
@@ -307,8 +307,8 @@ def test_sparse_state_parent_demand_tracks_decode_and_overlap_width() -> None:
         overlap_schedule_depth=1,
     )
 
-    # State tables keep two slots regardless of decode width or overlap.
-    # Additional full-attention protection still fits in the same packed parent.
+    # State tables keep one live block per request regardless of decode width or
+    # overlap. Additional full-attention protection still fits in the same packed parent.
     assert overlapped.parents_needed(layout, 131_072) == baseline.parents_needed(
         layout, 131_072
     )

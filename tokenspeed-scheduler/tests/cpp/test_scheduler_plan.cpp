@@ -1669,7 +1669,7 @@ TEST_F(PrefillChunkYieldSuite, TheRankedFillEndsAtItsFirstCapacityFailure) {
 TEST_F(PrefillChunkYieldSuite, TheFillEndsAtItsFirstCapacityFailure) {
     const auto run = [this](bool with_a) {
         hybrid_ = true;
-        pages_ = 28;
+        pages_ = 19;
         Restart(0);
         const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
         Publish("earlier", Extending(shared, {5100, 5101, 5102}));
@@ -1739,7 +1739,7 @@ TEST_F(PrefillChunkYieldSuite, AResidentChunkWhoseRestFitsTheBudgetFillsAfterIts
 // acknowledged.
 TEST_F(PrefillChunkYieldSuite, AChunkWaitsForTheTransferOfWhatFilledItsBudgetInATightPool) {
     hybrid_ = true;
-    pages_ = 34;
+    pages_ = 31;
     Restart(16);
     const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
@@ -1918,7 +1918,7 @@ TEST_F(PrefillChunkYieldSuite, ALongPromptStillFinishesUnderAStreamOfShortPrompt
 // therefore still gives way to s3 in the next round.
 TEST_F(PrefillChunkYieldSuite, ARoundThatGaveNothingDoesNotCountTowardTheBound) {
     hybrid_ = true;
-    pages_ = 35;
+    pages_ = 32;
     max_rounds_ = 1;
     Restart(16);
     const std::vector<std::int32_t> shared = MakeTokens(40, 5000);

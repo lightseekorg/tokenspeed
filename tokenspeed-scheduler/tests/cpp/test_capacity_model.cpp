@@ -56,7 +56,8 @@ CacheGroupConfig Sliding(const std::string& id, std::int32_t block_granularity, 
     };
 }
 
-// A State group declares no token span: two slots per request.
+// A State group declares no token span: one live block per request in steady
+// state.
 CacheGroupConfig State(const std::string& id, std::int32_t packing) {
     return CacheGroupConfig{
         .group_id = id,
@@ -232,11 +233,11 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     // an admission and the copy-in block it may hold beside it: 1024 + 16 *
     // (ceil(67 / 64) + 2 * ceil(63 / 64)).
     EXPECT_EQ(pages[0], 1024 + 16 * (2 + 1 + 1));
-    // A State group is two slots per request -- the checkpoint the next
-    // forward reads and the block it writes -- whatever its history.
-    EXPECT_EQ(model.SingleRequestGroupPages(4096)[1], 2);
+    // A State group's steady-state working set is one live block per request,
+    // whatever its history.
+    EXPECT_EQ(model.SingleRequestGroupPages(4096)[1], 1);
     EXPECT_EQ(model.SingleRequestGroupPages(0)[1], 0);
-    EXPECT_EQ(pages[1], 16 * 2);
+    EXPECT_EQ(pages[1], 16);
     // Each request retains ceil((127 + 4 + 4 + 63) / 64) window pages plus
     // the one lookback block a tail handover holds and the copy-in block
     // beside it; one in-flight chunk adds the three blocks a 128-token window
@@ -245,7 +246,7 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
 
     // The prefill role protects no in-flight decode step and keeps writing
     // past no published tail block: the full group's protected spill and its
-    // copy-in block disappear; the State group's two slots hold on every
+    // copy-in block disappear; the State group's live slot holds on every
     // role.
     SchedulerConfig prefill = cfg;
     prefill.role = Role::kP;
@@ -255,10 +256,10 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     }
     const std::vector<std::int64_t> prefill_pages = CapacityModel{prefill}.ConcurrentGroupPages(65536, 4096);
     EXPECT_EQ(prefill_pages[0], 1024 + 16 * (1 + 1));
-    EXPECT_EQ(prefill_pages[1], 16 * 2);
+    EXPECT_EQ(prefill_pages[1], 16);
     SchedulerConfig decode = prefill;
     decode.role = Role::kD;
-    EXPECT_EQ(CapacityModel{decode}.ConcurrentGroupPages(65536, 4096)[1], 16 * 2);
+    EXPECT_EQ(CapacityModel{decode}.ConcurrentGroupPages(65536, 4096)[1], 16);
 }
 
 // A request holds copy-in blocks beside the copy sources a tail handover

@@ -350,7 +350,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
         )
     )
     # Full history reserves an unaligned tail, prefix handover, and prompt-end
-    # copy-in page per resident request. State keeps its checkpoint and live page.
+    # copy-in page per resident request. State keeps its live page.
     resident_requests = recipe.scheduler_limits.max_resident_requests
     assert (
         pages[FULL_ATTENTION]
@@ -359,7 +359,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
     state_ids = [
         spec.group_id for spec in recipe._group_specs if spec.attn_kind == "state"
     ]
-    assert state_ids and all(pages[gid] == 2 * resident_requests for gid in state_ids)
+    assert state_ids and all(pages[gid] == resident_requests for gid in state_ids)
     expected = sum(-(-pages[gid] // packing[gid]) for gid in pages)
     assert expected == recipe.parents_needed(layout, token_capacity)
     assert expected != sum(pages.values()) // max(packing.values())

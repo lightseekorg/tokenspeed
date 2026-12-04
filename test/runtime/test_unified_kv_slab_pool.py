@@ -487,13 +487,13 @@ class TestStateCacheGroupPageCountTest:
         assert (pages["linear_attention"]) > (0)
         assert (pages["linear_attention"]) <= (pages["full_attention"])
 
-    def test_state_demand_is_two_blocks_per_live_request(self):
+    def test_state_demand_is_one_block_per_live_request(self):
         small = self._pages(max_total_tokens=128)
         large = self._pages(max_total_tokens=1 << 20)
         assert (small["linear_attention"]) == (large["linear_attention"])
-        assert (small["linear_attention"]) == (2 * 2)
-        assert (self._pages(max_scheduled_tokens=16)["linear_attention"]) == (2 * 2)
-        assert (self._pages(max_scheduled_tokens=37)["linear_attention"]) == (2 * 2)
+        assert (small["linear_attention"]) == 2
+        assert (self._pages(max_scheduled_tokens=16)["linear_attention"]) == 2
+        assert (self._pages(max_scheduled_tokens=37)["linear_attention"]) == 2
 
     def test_overlap_and_decode_width_change_nothing_for_state(self):
         for depth in (0, 1):
@@ -501,7 +501,7 @@ class TestStateCacheGroupPageCountTest:
                 _pytest_first_1 = self._pages(
                     overlap_schedule_depth=depth, decode_input_tokens=width
                 )["linear_attention"]
-                _pytest_second_2 = 2 * 2
+                _pytest_second_2 = 2
                 _pytest_msg_3 = (depth, width)
                 assert _pytest_first_1 == _pytest_second_2, _pytest_msg_3
 

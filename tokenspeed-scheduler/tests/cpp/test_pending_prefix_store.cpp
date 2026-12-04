@@ -114,10 +114,10 @@ class SamePlanPrefixStoreTest : public PendingPrefixStoreTest {
 protected:
     SchedulerConfig MakeConfig() override {
         SchedulerConfig config = PendingPrefixStoreTest::MakeConfig();
-        config.device_allocator.total_pages = 25;
-        config.cache_groups.front().total_pages = 25;
+        config.device_allocator.total_pages = 24;
+        config.cache_groups.front().total_pages = 24;
         config.cache_groups.push_back(CacheGroupConfig{
-            .group_id = "state", .block_granularity = 0, .total_pages = 25, .attn_kind = AttnKind::kState});
+            .group_id = "state", .block_granularity = 0, .total_pages = 24, .attn_kind = AttnKind::kState});
         SetTestSnapshotPool(config);
         return config;
     }

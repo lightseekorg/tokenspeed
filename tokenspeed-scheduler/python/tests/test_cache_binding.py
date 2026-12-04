@@ -285,15 +285,16 @@ def test_an_eviction_store_is_stream_ordered_and_published_at_its_ack():
 
 
 def test_device_evictions_count_a_requests_own_reclaim_apart():
-    """K3 shape on twelve Device parents, a block each, a page per chunk. a
+    """K3 shape on ten Device parents, a block each, a page per chunk. a
     publishes two pages and its checkpoint at 4 (five parents); b resumes
-    there, its first chunk takes four parents more. b's second chunk, its
-    prompt's last token, rotates a's checkpoint out of slot 0 and needs five
-    parents -- its page, a State slot per group and the copy-in block of its
-    prompt end at 7 -- with three free: its own released checkpoint funds the
-    rest, counted as the request's reclaim, not as an admission's victim."""
+    there, its first chunk takes four parents more (one page and three live
+    State slots). b's second chunk, its prompt's last token, releases a's
+    checkpoint out of slot 0 (in-place evolution on slot 1) and needs two
+    parents -- its page and the copy-in block of its prompt end at 7 -- with
+    one free: its own released checkpoint funds the rest, counted as the
+    request's reclaim, not as an admission's victim."""
     cfg = _make_k3_config()
-    cfg.num_device_pages = 13  # page 0 = null sentinel, 12 usable parents
+    cfg.num_device_pages = 11  # page 0 = null sentinel, 10 usable parents
     cfg.max_scheduled_tokens = PAGE
     for group in cfg.cache_groups:
         group.total_pages = cfg.num_device_pages

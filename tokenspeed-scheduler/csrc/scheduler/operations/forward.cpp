@@ -127,6 +127,65 @@ bool canConsumeReservedTokensInPlace(const CacheCoordinator& coordinator, std::s
     return true;
 }
 
+std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinator,
+                                               std::span<const CacheGroupConfig> cache_groups,
+                                               std::vector<BlockTable>& tables, fsm::PrefillSource source,
+                                               std::int32_t hit_tokens, std::int32_t unscheduled,
+                                               std::int32_t landing_end, std::int32_t decode_input_tokens,
+                                               std::int32_t headroom, bool others_hold_pages,
+                                               const CheckpointMaterializationPlan& materialization) {
+    const std::int32_t tokens = materialization.chunk_tokens;
+    // Sliding-window prepay (docs/design/scheduler.md §1). A remote landing
+    // has no later local chunk: the peer fills the whole prompt.
+    const std::int32_t later_chunk_tokens = source != fsm::PrefillSource::kRemote ? unscheduled - tokens : 0;
+    // Only beside another page holder. Any holder, not only one sharing the
+    // hit: hit pages may become shared after this admission.
+    const bool prepays = (hit_tokens > 0 || later_chunk_tokens > 0) && others_hold_pages;
+    const PrefillReserve reserve{
+        .decode_input_tokens = decode_input_tokens,
+        .completes_prefill = tokens == unscheduled,
+        .prompt_headroom_tokens = headroom > 0 ? unscheduled - tokens + headroom : 0,
+        .swa_hit_tokens = prepays ? hit_tokens : 0,
+        .swa_later_chunk_tokens = prepays ? later_chunk_tokens : 0,
+        .swa_prompt_after_hit_tokens = unscheduled,
+    };
+    // Every State table starts as [claimed checkpoint or null, fresh] for a
+    // local/peer chunk (null starts from the zero state and writes slot 1);
+    // the PD peer's landing fills slot 1 and leaves slot 0 null unless the
+    // prompt-end checkpoint was claimed.
+    std::vector<GroupDemand> demands = MakeGroupDemands(
+        tables, cache_groups, GroupDemand{.extent = DenseGrowth{tokens}},
+        StateStep{.kind = source == fsm::PrefillSource::kRemote ? StateStep::Kind::kLand : StateStep::Kind::kRotate,
+                  .checkpoint = false});
+    materialization.ApplyOutputDemand(demands);
+    ReservePrefillDemands(demands, cache_groups, reserve);
+    if (source == fsm::PrefillSource::kLocal) {
+        ShapeReplayablePrefillDemands(demands, cache_groups, CheckedInt32(std::int64_t{hit_tokens} + tokens));
+    } else {
+        // A full-history group's blocks up to the landing's end land whole and
+        // are not zeroed (GroupDemand::landed_tokens). Cached windows already
+        // own the hit's blocks, including a fresh partial tail block.
+        // Replayable windows own no hit blocks: the peer must fill their whole
+        // retained suffix.
+        for (std::size_t i = 0; i < demands.size(); ++i) {
+            const CacheGroupConfig& group = cache_groups[i];
+            if (group.attn_kind == AttnKind::kFull) {
+                demands[i].landed_tokens = landing_end;
+            } else if (group.attn_kind == AttnKind::kSlidingWindow) {
+                const std::int32_t block_granularity = coordinator.GroupBlockGranularity(static_cast<std::int32_t>(i));
+                const std::int32_t hit_blocks = group.replayable ? 0 : CeilDiv(hit_tokens, block_granularity);
+                const std::int32_t retained_begin = std::max(0, landing_end - *group.sliding_window_tokens + 1);
+                demands[i].extent = SparseSuffix{
+                    .extent_tokens = landing_end,
+                    .first_block = std::max(hit_blocks, retained_begin / block_granularity),
+                    .head_blocks = group.sink_tokens / block_granularity + (group.sink_tokens % block_granularity != 0),
+                };
+            }
+        }
+    }
+    return demands;
+}
+
 }  // namespace
 
 // Whether a request's first decode publishes its prompt end and keeps writing
@@ -448,6 +507,29 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
     return admission;
 }
 
+bool Scheduler::releaseOldestRetainedInputCheckpoint(const Request* exclude) {
+    Request* oldest = nullptr;
+    std::uint64_t oldest_epoch = std::numeric_limits<std::uint64_t>::max();
+    for (const std::unique_ptr<Request>& candidate : requests_) {
+        if (candidate.get() == exclude || !candidate->HoldsPages()) {
+            continue;
+        }
+        const fsm::CacheProgress& progress = candidate->CacheProgressRef();
+        if (progress.retained_input_checkpoint.empty()) {
+            continue;
+        }
+        if (oldest == nullptr || progress.access_epoch < oldest_epoch) {
+            oldest = candidate.get();
+            oldest_epoch = progress.access_epoch;
+        }
+    }
+    if (oldest == nullptr) {
+        return false;
+    }
+    oldest->CacheProgressRef().retained_input_checkpoint.clear();
+    return true;
+}
+
 std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
                                                     StagedCacheProgress& staged, std::span<const GroupDemand> demands,
                                                     const RequestProgress& progress,
@@ -456,10 +538,121 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
             admitWithKvEventTracking(plan, feedback, request, demands, progress, copy_in_point)) {
         return admission;
     }
+    // Optional input-checkpoint holds on peer residents must not force an
+    // admission failure or a retraction.
+    while (releaseOldestRetainedInputCheckpoint(&request)) {
+        feedback.admission_failed = false;
+        if (std::optional<AdmissionResult> admission =
+                admitWithKvEventTracking(plan, feedback, request, demands, progress, copy_in_point)) {
+            return admission;
+        }
+    }
     std::optional<AdmissionResult> admission =
         lone_requests_.AdmitStep(plan, request, staged, demands, progress, copy_in_point);
     feedback.admission_failed = !admission;
     return admission;
+}
+
+std::optional<AdmissionResult> Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
+    ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
+    std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
+    std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint, std::int32_t& tokens_this_round) {
+    const std::int32_t prompt_tokens = request.PrefillSize();
+    const std::int32_t landing_end = source == fsm::PrefillSource::kRemote ? prompt_tokens : 0;
+    std::int32_t cold_tokens = landing_end;
+    if (source == fsm::PrefillSource::kLocal) {
+        std::int32_t budget = YieldingChunkBudget(coordinator_, /*first_pos=*/0, /*resumes_hit=*/false, prompt_tokens,
+                                                  unyielded_budget, yield_tokens);
+        budget = static_cast<std::int32_t>(std::min<std::int64_t>(budget, std::max<std::int64_t>(0, kv_token_limit)));
+        cold_tokens = PrefillChunkTokens(coordinator_, /*first_pos=*/0, /*resumes_hit=*/false, prompt_tokens, budget,
+                                         /*junction_tokens=*/0);
+    }
+    if (cold_tokens == 0) {
+        return std::nullopt;
+    }
+    CheckpointMaterializationPlan cold_plan = PlanCheckpointMaterialization(
+        state_checkpoint, /*first_pos=*/0, cold_tokens, /*junction_tokens=*/0, config_.max_scheduled_tokens,
+        coordinator_.PrefixGranularity(), checkpoints_.production, config_.cache_groups);
+    if (cold_plan.NeedsExtraOutput()) {
+        cold_plan = cold_plan.WithoutExtraOutput();
+    }
+    const std::vector<GroupDemand> demands =
+        makeFirstChunkDemands(coordinator_, config_.cache_groups, tables, source, /*hit_tokens=*/0, prompt_tokens,
+                              landing_end, decode_input_tokens, headroom, /*others_hold_pages=*/false, cold_plan);
+    const std::optional<CopyInPoint> copy_in_point =
+        source != fsm::PrefillSource::kRemote ? promptEndCopyInPoint(request, /*resume_tokens=*/0) : std::nullopt;
+    PrefixProbe empty_probe = coordinator_.Prober().ProbePrefix(std::span<const std::string>{});
+    std::optional<AdmissionResult> admission =
+        coordinator_.Admit(PrefixProbe{empty_probe}, demands, RequestProgress{}, /*copy_in_blocks=*/{}, copy_in_point,
+                           /*request_access_epoch=*/std::nullopt, request.SessionId(), request.CacheGroupId());
+    if (!admission) {
+        admission = lone_requests_.AdmitFirstChunk(plan, request, std::move(empty_probe), demands, copy_in_point);
+    }
+    if (admission) {
+        tokens_this_round = cold_plan.chunk_tokens;
+    }
+    return admission;
+}
+
+std::optional<AdmissionResult> Scheduler::tryAdmitPrefillWithoutStatePublication(
+    ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
+    std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
+    std::optional<CopyInPoint> copy_in_point, bool& published_materialized_checkpoint) {
+    fsm::CacheProgress& cache_progress = request.CacheProgressRef();
+    StagedCacheProgress staged{cache_progress};
+    if (first_pos >= cache_progress.junction_tokens) {
+        cache_progress.junction_tokens = 0;
+    }
+    const RequestProgress progress = AdvanceRequestProgress(
+        request, cache_progress, request.NumComputedTokens(), coordinator_.PrefixGranularity(),
+        config_.StreamsDeviceCacheToHost(), PublicationPoint::kChunk, /*allow_state_checkpoint=*/false,
+        /*preserve_source_blocks=*/config_.role == Role::kP, /*publish_to_cache=*/config_.PublishesCompletedPages());
+    std::vector<BlockTable>& tables = request.BlockTablesRef();
+    std::vector<GroupDemand> demands =
+        MakeGroupDemands(tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{prefill_tokens}},
+                         StateStep{.kind = StateStep::Kind::kRelease, .checkpoint = false});
+    ReservePrefillDemands(demands, config_.cache_groups,
+                          PrefillReserve{
+                              .decode_input_tokens = reserve_num_tokens_in_next_schedule_event,
+                              .completes_prefill = prefill_tokens == unscheduled,
+                              .prompt_headroom_tokens = 0,
+                          });
+    ShapeReplayablePrefillDemands(demands, config_.cache_groups,
+                                  CheckedInt32(std::int64_t{first_pos} + prefill_tokens));
+    feedback.admission_failed = false;
+    std::optional<AdmissionResult> admission =
+        admitStep(plan, feedback, request, staged, demands, progress, copy_in_point);
+    if (!admission) {
+        return std::nullopt;
+    }
+    staged.Commit();
+    published_materialized_checkpoint =
+        progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0;
+    return admission;
+}
+
+bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                               Request& request, std::int32_t num_computed_tokens,
+                                                               std::int32_t reserve_tokens) {
+    fsm::ForwardResources& resources = request.ForwardResourcesRef();
+    fsm::CacheProgress& cache_progress = resources.cache_progress;
+    StagedCacheProgress staged{cache_progress};
+    const RequestProgress progress = AdvanceRequestProgress(
+        request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
+        config_.StreamsDeviceCacheToHost(), PublicationPoint::kChunk, /*allow_state_checkpoint=*/false,
+        /*preserve_source_blocks=*/config_.role == Role::kP, /*publish_to_cache=*/config_.PublishesCompletedPages());
+    std::vector<GroupDemand> demands = MakeGroupDemands(resources.block_tables, config_.cache_groups,
+                                                        GroupDemand{.extent = DenseGrowth{reserve_tokens}},
+                                                        StateStep{.kind = StateStep::Kind::kRelease});
+    feedback.admission_failed = false;
+    if (!admitStep(plan, feedback, request, staged, demands, progress, /*copy_in_point=*/std::nullopt)) {
+        return false;
+    }
+    staged.Commit();
+    // Prompt-end tail publication was skipped; release any unused copy-in
+    // blocks immediately so they are not pinned across decode.
+    resources.copy_in_blocks.clear();
+    return true;
 }
 
 Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
@@ -499,7 +692,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         return FirstChunkOutcome{};
     }
 
-    const std::int32_t hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
+    std::int32_t hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
     // Where a landing ends: the whole prompt from the PD peer, a prefix from
     // a holder. A local hit that already reaches the holder's leaves nothing
     // to land.
@@ -520,11 +713,11 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // junction: the first chunk is cut there so its natural checkpoint lands
     // where the KV is already cached.
     const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
-    const std::int32_t junction_tokens = kv_tokens > hit_tokens ? kv_tokens : 0;
+    std::int32_t junction_tokens = kv_tokens > hit_tokens ? kv_tokens : 0;
     _assert(junction_tokens == 0 || junction_tokens < request->PrefillSize(),
             "a junction lies inside the unmatched prompt");
 
-    const std::int32_t unscheduled = request->PrefillSize() - hit_tokens;
+    std::int32_t unscheduled = request->PrefillSize() - hit_tokens;
     // A first chunk that cannot finish its prompt gives way to the whole
     // prompts carried behind it (prefill_chunk_yield_tokens); unchanged
     // without them.
@@ -580,61 +773,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // The first chunk's demands for a chunk of `tokens`, with or without an
     // in-forward State checkpoint.
     const auto chunk_demands = [&](const CheckpointMaterializationPlan& materialization) {
-        const auto tokens = materialization.chunk_tokens;
-        // Sliding-window prepay (docs/design/scheduler.md §1). A remote
-        // landing has no later local chunk: the peer fills the whole prompt.
-        const std::int32_t later_chunk_tokens = source != fsm::PrefillSource::kRemote ? unscheduled - tokens : 0;
-        // Only beside another page holder. Any holder, not only one sharing
-        // the hit: hit pages may become shared after this admission.
-        const bool prepays = (hit_tokens > 0 || later_chunk_tokens > 0) && others_hold_pages;
-        const PrefillReserve reserve{
-            .decode_input_tokens = decode_input_tokens,
-            .completes_prefill = tokens == unscheduled,
-            .prompt_headroom_tokens = headroom > 0 ? unscheduled - tokens + headroom : 0,
-            .swa_hit_tokens = prepays ? hit_tokens : 0,
-            .swa_later_chunk_tokens = prepays ? later_chunk_tokens : 0,
-            .swa_prompt_after_hit_tokens = unscheduled,
-        };
-        // Every State table starts as [checkpoint or zero state, fresh] for a
-        // local chunk, which reads slot 0 and writes slot 1; the PD peer's
-        // landing fills slot 1 and reads nothing, so it leaves slot 0 null
-        // unless the prompt-end checkpoint was claimed. A holder's landing
-        // fills slot 1 as a local chunk's forward would, and the next chunk
-        // rotates it in.
-        std::vector<GroupDemand> demands = MakeGroupDemands(
-            tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{tokens}},
-            StateStep{.kind = source == fsm::PrefillSource::kRemote ? StateStep::Kind::kLand : StateStep::Kind::kRotate,
-                      .checkpoint = false});
-        materialization.ApplyOutputDemand(demands);
-        ReservePrefillDemands(demands, config_.cache_groups, reserve);
-        if (source == fsm::PrefillSource::kLocal) {
-            ShapeReplayablePrefillDemands(demands, config_.cache_groups,
-                                          CheckedInt32(std::int64_t{hit_tokens} + tokens));
-        } else {
-            // A full-history group's blocks up to the landing's end land
-            // whole and are not zeroed (GroupDemand::landed_tokens). Cached
-            // windows already own the hit's blocks, including a fresh partial
-            // tail block. Replayable windows own no hit blocks: the peer must
-            // fill their whole retained suffix.
-            for (std::size_t i = 0; i < demands.size(); ++i) {
-                const CacheGroupConfig& group = config_.cache_groups[i];
-                if (group.attn_kind == AttnKind::kFull) {
-                    demands[i].landed_tokens = landing_end;
-                } else if (group.attn_kind == AttnKind::kSlidingWindow) {
-                    const std::int32_t block_granularity =
-                        coordinator_.GroupBlockGranularity(static_cast<std::int32_t>(i));
-                    const std::int32_t hit_blocks = group.replayable ? 0 : CeilDiv(hit_tokens, block_granularity);
-                    const std::int32_t retained_begin = std::max(0, landing_end - *group.sliding_window_tokens + 1);
-                    demands[i].extent = SparseSuffix{
-                        .extent_tokens = landing_end,
-                        .first_block = std::max(hit_blocks, retained_begin / block_granularity),
-                        .head_blocks =
-                            group.sink_tokens / block_granularity + (group.sink_tokens % block_granularity != 0),
-                    };
-                }
-            }
-        }
-        return demands;
+        return makeFirstChunkDemands(coordinator_, config_.cache_groups, tables, source, hit_tokens, unscheduled,
+                                     landing_end, decode_input_tokens, headroom, others_hold_pages, materialization);
     };
     // A carried prompt runs whole or waits: one this budget or its shaping
     // would leave incomplete is not admitted, and that is no capacity failure.
@@ -644,8 +784,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // Accounting only, read before Admit takes the probe: what a Host suffix
     // adds when it carries the hit past the Device's own boundary (even when
     // it adds only a State checkpoint over Device KV).
-    const bool host_won = match.probe.host.num_common_tokens > match.probe.device_only_hit_tokens;
-    const std::int32_t host_gain_tokens = host_won ? hit_tokens - match.probe.device_only_hit_tokens : 0;
+    bool host_won = match.probe.host.num_common_tokens > match.probe.device_only_hit_tokens;
+    std::int32_t host_gain_tokens = host_won ? hit_tokens - match.probe.device_only_hit_tokens : 0;
     // First admission has computed nothing to publish or reclaim. A failed
     // admission changes nothing; one that cannot also hold the in-forward
     // checkpoint's block ends the chunk at the boundary instead, so the next
@@ -661,7 +801,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     const std::optional<CopyInPoint> copy_in_point =
         source != fsm::PrefillSource::kRemote ? promptEndCopyInPoint(*request, hit_tokens) : std::nullopt;
     // Read before the lone-request hand-over below may take the probe.
-    const std::int32_t probed_device_full_page_tokens = match.probe.device.full_page_tokens;
+    std::int32_t probed_device_full_page_tokens = match.probe.device.full_page_tokens;
+    const bool had_state_hit = hit_tokens > 0 || match.probe.state_at_prompt_end.has_value();
     std::optional<AdmissionResult> admission;
     if (writes_checkpoint) {
         ++checkpoint_stats_->planned;
@@ -683,11 +824,38 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     }
     if (!admission) {
         const std::vector<GroupDemand> demands = chunk_demands(checkpoint_plan);
-        admission = coordinator_.Admit(PrefixProbe{match.probe}, demands, RequestProgress{},
-                                       /*copy_in_blocks=*/{}, copy_in_point, /*request_access_epoch=*/std::nullopt,
-                                       request->SessionId(), request->CacheGroupId());
+        const auto admit_with_probe = [&] {
+            return coordinator_.Admit(PrefixProbe{match.probe}, demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                                      copy_in_point, /*request_access_epoch=*/std::nullopt, request->SessionId(),
+                                      request->CacheGroupId());
+        };
+        admission = admit_with_probe();
+        while (!admission && releaseOldestRetainedInputCheckpoint(/*exclude=*/nullptr)) {
+            admission = admit_with_probe();
+        }
         if (!admission) {
             admission = lone_requests_.AdmitFirstChunk(plan, *request, std::move(match.probe), demands, copy_in_point);
+        }
+        // On a 1-State-block pool, a lone request matching a cached checkpoint
+        // needs both slot 0 (claimed hit) and slot 1 (live); retry as a cold
+        // start so the cached checkpoint can be evicted to fund slot 1.
+        if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 &&
+            source != fsm::PrefillSource::kPeer && had_state_hit) {
+            admission = tryAdmitLoneFirstChunkWithoutPrefixHit(plan, *request, source, tables, unyielded_budget,
+                                                               decode_input_tokens, kv_token_limit, yield_tokens,
+                                                               headroom, state_checkpoint, tokens_this_round);
+            if (admission) {
+                hit_tokens = 0;
+                junction_tokens = 0;
+                unscheduled = request->PrefillSize();
+                host_won = false;
+                host_gain_tokens = 0;
+                probed_device_full_page_tokens = 0;
+                writes_checkpoint = false;
+                feedback.chunk_gave_way = false;
+                match.prefix_hashes = {};
+                match.extension_hashes = {};
+            }
         }
     }
     if (!admission) {
@@ -837,64 +1005,93 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     // other chunk end publishes only its completed full pages.
     const bool ends_at_junction = cache_progress.junction_tokens > 0 && first_pos == cache_progress.junction_tokens;
     const bool ends_at_state_checkpoint = state_checkpoint > 0 && first_pos == state_checkpoint;
-    StagedCacheProgress staged{cache_progress};
-    if (first_pos >= cache_progress.junction_tokens) {
-        cache_progress.junction_tokens = 0;
-    }
-    if (ends_at_state_checkpoint) {
-        cache_progress.published_state_checkpoint_tokens = state_checkpoint;
-    }
-    const RequestProgress progress = AdvanceRequestProgress(
-        *request, cache_progress, request->NumComputedTokens(), coordinator_.PrefixGranularity(),
-        config_.StreamsDeviceCacheToHost(),
-        ends_at_junction || ends_at_state_checkpoint ? PublicationPoint::kStateCheckpoint : PublicationPoint::kChunk,
-        /*allow_state_checkpoint=*/true, /*preserve_source_blocks=*/config_.role == Role::kP,
-        /*publish_to_cache=*/config_.PublishesCompletedPages());
-
-    std::vector<BlockTable>& tables = request->BlockTablesRef();
-    // A chunk reads the state its predecessor wrote (slot 1 -> slot 0) and
-    // writes a fresh slot 1. The prompt headroom was prepaid at first-chunk
-    // admission.
-    const auto chunk_demands = [&](const CheckpointMaterializationPlan& materialization) {
-        const auto tokens = materialization.chunk_tokens;
-        std::vector<GroupDemand> demands =
-            MakeGroupDemands(tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{tokens}},
-                             StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = false});
-        materialization.ApplyOutputDemand(demands);
-        ReservePrefillDemands(demands, config_.cache_groups,
-                              PrefillReserve{
-                                  .decode_input_tokens = reserve_num_tokens_in_next_schedule_event,
-                                  .completes_prefill = tokens == unscheduled,
-                                  .prompt_headroom_tokens = 0,
-                              });
-        ShapeReplayablePrefillDemands(demands, config_.cache_groups, CheckedInt32(std::int64_t{first_pos} + tokens));
-        return demands;
-    };
+    const bool publishes_chunk_state =
+        config_.PublishesCompletedPages() && (ends_at_junction || ends_at_state_checkpoint);
+    const bool rotates_chunk_state = publishes_chunk_state && coordinator_.NumStateGroups() > 0;
     // The prompt end's copy-in blocks of the slots this chunk allocates.
     const std::optional<CopyInPoint> copy_in_point = promptEndCopyInPoint(*request, cache_progress.resume_tokens);
-    // As for a first chunk: without room for the in-forward checkpoint's
-    // block the chunk ends at the boundary instead.
     std::optional<AdmissionResult> admission;
-    if (writes_checkpoint) {
-        ++checkpoint_stats_->planned;
-        AdmissionFeedback checkpoint_feedback;
-        admission = admitWithKvEventTracking(plan, checkpoint_feedback, *request, chunk_demands(checkpoint_plan),
-                                             progress, copy_in_point);
+    bool published_state_checkpoint = false;
+    {
+        StagedCacheProgress staged{cache_progress};
+        if (first_pos >= cache_progress.junction_tokens) {
+            cache_progress.junction_tokens = 0;
+        }
+        if (ends_at_state_checkpoint) {
+            cache_progress.published_state_checkpoint_tokens = state_checkpoint;
+        }
+        const RequestProgress progress =
+            AdvanceRequestProgress(*request, cache_progress, request->NumComputedTokens(),
+                                   coordinator_.PrefixGranularity(), config_.StreamsDeviceCacheToHost(),
+                                   ends_at_junction || ends_at_state_checkpoint ? PublicationPoint::kStateCheckpoint
+                                                                                : PublicationPoint::kChunk,
+                                   /*allow_state_checkpoint=*/true, /*preserve_source_blocks=*/config_.role == Role::kP,
+                                   /*publish_to_cache=*/config_.PublishesCompletedPages());
+
+        std::vector<BlockTable>& tables = request->BlockTablesRef();
+        // A chunk publishing a checkpoint at its start rotates (slot 1 -> slot
+        // 0, fresh slot 1) so the published block stays immutable; every other
+        // intermediate chunk releases slot 0 and evolves slot 1 in place. The
+        // prompt headroom was prepaid at first-chunk admission.
+        const auto chunk_demands = [&](const CheckpointMaterializationPlan& materialization) {
+            const auto tokens = materialization.chunk_tokens;
+            std::vector<GroupDemand> demands = MakeGroupDemands(
+                tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{tokens}},
+                StateStep{.kind = publishes_chunk_state ? StateStep::Kind::kRotate : StateStep::Kind::kRelease,
+                          .checkpoint = false});
+            materialization.ApplyOutputDemand(demands);
+            ReservePrefillDemands(demands, config_.cache_groups,
+                                  PrefillReserve{
+                                      .decode_input_tokens = reserve_num_tokens_in_next_schedule_event,
+                                      .completes_prefill = tokens == unscheduled,
+                                      .prompt_headroom_tokens = 0,
+                                  });
+            ShapeReplayablePrefillDemands(demands, config_.cache_groups,
+                                          CheckedInt32(std::int64_t{first_pos} + tokens));
+            return demands;
+        };
+        // As for a first chunk: without room for the in-forward checkpoint's
+        // block the chunk ends at the boundary instead.
+        if (writes_checkpoint) {
+            ++checkpoint_stats_->planned;
+            AdmissionFeedback checkpoint_feedback;
+            admission = admitWithKvEventTracking(plan, checkpoint_feedback, *request, chunk_demands(checkpoint_plan),
+                                                 progress, copy_in_point);
+            if (!admission) {
+                ++checkpoint_stats_->chunk_end_fallbacks;
+                checkpoint_plan = checkpoint_plan.WithoutExtraOutput();
+                writes_checkpoint = checkpoint_plan.NeedsExtraOutput();
+                prefill_tokens = checkpoint_plan.chunk_tokens;
+            }
+        }
         if (!admission) {
-            ++checkpoint_stats_->chunk_end_fallbacks;
-            checkpoint_plan = checkpoint_plan.WithoutExtraOutput();
-            writes_checkpoint = checkpoint_plan.NeedsExtraOutput();
-            prefill_tokens = checkpoint_plan.chunk_tokens;
+            if (rotates_chunk_state) {
+                // Chunk-end State rotation is optional when the pool has no
+                // spare State block; leave lone-request recovery to the
+                // in-place fallback below.
+                AdmissionFeedback rotate_feedback;
+                admission = admitWithKvEventTracking(plan, rotate_feedback, *request, chunk_demands(checkpoint_plan),
+                                                     progress, copy_in_point);
+            } else {
+                admission = admitStep(plan, feedback, *request, staged, chunk_demands(checkpoint_plan), progress,
+                                      copy_in_point);
+            }
+        }
+        if (admission) {
+            staged.Commit();
+            published_state_checkpoint =
+                ends_at_state_checkpoint ||
+                (progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0);
         }
     }
-    if (!admission) {
-        admission =
-            admitStep(plan, feedback, *request, staged, chunk_demands(checkpoint_plan), progress, copy_in_point);
+    if (!admission && rotates_chunk_state) {
+        admission = tryAdmitPrefillWithoutStatePublication(plan, feedback, *request, prefill_tokens, unscheduled,
+                                                           first_pos, reserve_num_tokens_in_next_schedule_event,
+                                                           copy_in_point, published_state_checkpoint);
     }
     if (!admission) {
         return std::nullopt;
     }
-    staged.Commit();
     holdCopyInBlocks(request->CopyInBlocksRef(), std::move(admission->copy_in_blocks));
     const bool completes_prefill = prefill_tokens == unscheduled;
     const std::int32_t decode_reserve = completes_prefill ? reserve_num_tokens_in_next_schedule_event : 0;
@@ -904,8 +1101,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
             std::make_shared<CheckpointLifecycle>(checkpoint_stats_, coordinator_.NumStateGroups());
         cache_progress.state_checkpoint_blocks = std::move(admission->state_checkpoint_blocks);
     }
-    if (state_checkpoint > 0 && (ends_at_state_checkpoint ||
-                                 (progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0))) {
+    if (state_checkpoint > 0 && published_state_checkpoint) {
         cache_progress.retained_input_checkpoint =
             coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint);
     }
@@ -998,20 +1194,44 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         return fsm::ScheduleDecodeEvent{config_.decode_input_tokens, std::move(decode_slot)};
     }
 
-    StagedCacheProgress staged{cache_progress};
-    const RequestProgress progress =
-        AdvanceRequestProgress(*request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
-                               config_.StreamsDeviceCacheToHost() && first_decode,
-                               prompt_end ? PublicationPoint::kOwnerContinues : PublicationPoint::kChunk,
-                               /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 || prompt_end,
-                               /*preserve_source_blocks=*/config_.role == Role::kP,
-                               /*publish_to_cache=*/config_.PublishesCompletedPages());
+    const bool rotates_prompt_end_state = prompt_end && coordinator_.NumStateGroups() > 0;
+    bool admitted = false;
+    bool rotated_prompt_end = false;
+    {
+        StagedCacheProgress staged{cache_progress};
+        const RequestProgress progress =
+            AdvanceRequestProgress(*request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
+                                   config_.StreamsDeviceCacheToHost() && first_decode,
+                                   prompt_end ? PublicationPoint::kOwnerContinues : PublicationPoint::kChunk,
+                                   /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 || prompt_end,
+                                   /*preserve_source_blocks=*/config_.role == Role::kP,
+                                   /*publish_to_cache=*/config_.PublishesCompletedPages());
 
-    std::vector<GroupDemand> demands =
-        MakeGroupDemands(tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{reserve_tokens}}, state_step);
-    // The first decode spends the prompt end's copy-in blocks; a decode
-    // reserves none.
-    if (!admitStep(plan, feedback, *request, staged, demands, progress, /*copy_in_point=*/std::nullopt)) {
+        std::vector<GroupDemand> demands = MakeGroupDemands(
+            tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{reserve_tokens}}, state_step);
+        // The first decode spends the prompt end's copy-in blocks; a decode
+        // reserves none. When a State group rotates to publish the prompt end,
+        // that rotation is optional if the pool has no spare State block; leave
+        // lone-request recovery to the in-place fallback below.
+        if (rotates_prompt_end_state) {
+            AdmissionFeedback prompt_end_feedback;
+            admitted = admitWithKvEventTracking(plan, prompt_end_feedback, *request, demands, progress,
+                                                /*copy_in_point=*/std::nullopt)
+                           .has_value();
+        } else {
+            admitted = admitStep(plan, feedback, *request, staged, demands, progress, /*copy_in_point=*/std::nullopt)
+                           .has_value();
+        }
+        if (admitted) {
+            staged.Commit();
+            rotated_prompt_end = prompt_end;
+        }
+    }
+    if (!admitted && rotates_prompt_end_state) {
+        admitted = tryAdmitFirstDecodeWithoutPromptEndPublication(plan, feedback, *request, num_computed_tokens,
+                                                                  reserve_tokens);
+    }
+    if (!admitted) {
         // Deferred decode allocation rests on a prompt's remote decode
         // taking no block: the Decode node allocated because the prompt
         // holds every page it needs. The prompt stays as it is and is tried
@@ -1029,9 +1249,8 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         }
         return std::nullopt;
     }
-    staged.Commit();
     ++decode_admissions_;
-    if (prompt_end) {
+    if (rotated_prompt_end) {
         cache_progress.prompt_end_rotated = true;
     }
 
@@ -1883,6 +2102,9 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
             : promptEndCopyInPoint(*request, retracted->cache_progress.resume_tokens);
     std::optional<AdmissionResult> result =
         coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
+    while (!result && releaseOldestRetainedInputCheckpoint(/*exclude=*/nullptr)) {
+        result = coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
+    }
     if (!result) {
         result = lone_requests_.Restore(*request, retracted->image, demands, copy_in_point,
                                         retracted->cache_progress.access_epoch);
