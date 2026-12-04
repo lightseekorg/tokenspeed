@@ -128,6 +128,11 @@ def tied_lm_head_logits_processor(
     of that group hold the same rows with or without attention DP, so the
     vocabulary is gathered over it as without DP. ``mapping.lm_head``
     (replicated under attention DP by default) does not describe this head.
+
+    Raises:
+        ValueError: ``mapping.lm_head`` is vocab-sharded over a group other
+            than attention TP (``--lm-head-tp-size``), which cannot reshard
+            the embedding.
     """
     attn, lm_head = mapping.attn, mapping.lm_head
     if lm_head.has_tp and lm_head.tp_group != attn.tp_group:
