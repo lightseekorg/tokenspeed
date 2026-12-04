@@ -133,11 +133,13 @@ explicitly.
   policy refuses io_uring.
 
 For non-fixed direct I/O on either backend, if `O_DIRECT` returns `EFAULT` on a
-mapped range (for example, device-pinned memory or a mid-piece VMA boundary),
-the backend checks that the entire chunk is still mapped, allocates a bounce
-pool on demand if needed, switches the piece to bounce I/O, and retries from the
-completed offset. An `EFAULT` on an unmapped chunk propagates
-`IoError::Os(EFAULT)` without touching the caller address.
+CPU-accessible range (for example, device-pinned memory or a mid-piece VMA
+boundary), the backend checks VMA coverage and direction permissions, allocates
+a `memfd`-backed bounce pool on demand if needed, switches the piece to bounce
+I/O, and retries from the completed offset. Bounce transfers copy to and from
+caller addresses through kernel `pread`/`pwrite` on the shared `memfd` backing
+the bounce pool so invalid, read-only, `PROT_NONE`, or concurrently unmapped
+caller ranges propagate `IoError::Os(EFAULT)` on every route without `SIGSEGV`.
 
 Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
 priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
@@ -152,32 +154,45 @@ the job immediately, it runs the completion callback synchronously on the
 calling thread.
 
 `Executor::close(timeout)` immediately closes queue admission and cancels
-queued work. Each caller's deadline starts on entry and includes time spent
-in cancellation callbacks, which the first closer delivers synchronously.
-Worker joins run in the background. A cancellation callback on the closing
-thread can call `close` again to wait for the workers. A close from an
-executor worker returns `CloseError::CalledFromWorker` without waiting for its
-own exit. A wait deadline that expires before shutdown completes returns
+queued work. The first closer delivers callbacks for jobs it cancels
+synchronously; `timeout` starts on entry and bounds any remaining wait after
+synchronous callback delivery (an already-completed terminal result is returned
+immediately once callbacks finish). Worker joins run in the background without
+running arbitrary user panic-payload destructors on the reaper thread. Active
+cancellation callbacks from both `cancel()` and `close()` are tracked and must
+finish before `close` returns `Ok(())` or any drained fault. A close from an
+executor worker returns `CloseError::CalledFromWorker`, and a close from an
+active cancellation callback returns `CloseError::CalledFromCallback`, unless a
+permanent unsafe failure (`ReaperFailed` or `Unretired`) is already known. A
+wait deadline that expires before shutdown completes returns
 `CloseError::TimedOut` to that caller; a subsequent close can still succeed
-after clean shutdown. Once all workers exit and all kernel I/O retires, any
-recorded breakdown or panic returns a drained fault (`BackendBreakdown`,
-`WorkerPanic`, or `CallbackPanic`) for which
-`CloseError::is_memory_safe_to_unmap()` is true. Caught worker and callback
-panics are logged before being discarded. After a wake poll fails, the io_uring
-worker reaps available data completions without issuing new work or retries.
-Ring teardown unregisters fixed buffers when registration succeeded (retrying
-`EINTR` and treating `ENXIO` as already unregistered). If unregistering fails or
-data requests remain unretired, the ring, its bounce pool, and the backing file
-descriptor stay alive for the life of the process and `close` returns
-`CloseError::Unretired` (or `CloseError::ReaperFailed` if the reaper thread
-could not start). Active psync workers hold their bounce buffers until their
-transfers return. Callers pass buffer addresses as integers and keep the
-registered regions mapped until `close` returns `Ok(())` or an error with
-`is_memory_safe_to_unmap() == true`, or for the life of the process otherwise.
-From submission until the job's completion callback runs or shutdown confirms
-retirement, a disk read requires a writable buffer with exclusive access for the
-executor. A disk write requires readable memory whose contents stay unchanged
-and can be shared with other readers.
+after clean shutdown. Once all workers exit, all active cancellation callbacks
+finish, and all kernel I/O retires, any recorded breakdown or panic returns a
+drained fault (`BackendBreakdown`, `WorkerPanic`, or `CallbackPanic`) for which
+`CloseError::is_memory_safe_to_unmap()` is true, and memory ownership leases
+attached via `Executor::retain_until_retired` (such as the peer staging ring and
+Host pool reference) are released. Caught worker and callback panics are logged
+in unwind-contained guards before being discarded or forgotten. After a wake
+poll fails, the io_uring worker reaps available data completions without issuing
+new work or retries. Once closing is observed, the io_uring worker stops arming
+new wake polls and retires any armed wake poll before unregistering fixed
+buffers (preventing Linux 5.10 `IORING_UNREGISTER_BUFFERS` stalls). Ring
+teardown unregisters fixed buffers when registration succeeded (retrying `EINTR`
+up to a bounded limit and treating `ENXIO` as already unregistered). If
+unregistering fails or data requests remain unretired, the ring, its bounce
+pool, and the backing file descriptor stay alive for the life of the process and
+`close` returns `CloseError::Unretired` (or `CloseError::ReaperFailed` if the
+reaper thread could not start), retaining attached memory leases for the life of
+the process. If `Executor::start` fails after spawning earlier threads, it joins
+those threads directly on the calling thread without spawning a reaper. Active
+psync workers hold their bounce buffers until their transfers return. Callers
+pass buffer addresses as integers and keep the registered regions mapped until
+`close` returns `Ok(())` or an error with `is_memory_safe_to_unmap() == true`,
+or for the life of the process otherwise. From submission until the job's
+completion callback runs or shutdown confirms retirement, a disk read requires a
+writable buffer with exclusive access for the executor. A disk write requires
+readable memory whose contents stay unchanged and can be shared with other
+readers.
 
 ### Cleaning
 

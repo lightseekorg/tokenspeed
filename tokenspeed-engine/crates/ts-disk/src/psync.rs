@@ -32,7 +32,7 @@ use crate::{
     dispatch::{self, Chunk, Shared},
     executor::{Direction, IoError},
     file::{DiskFile, ALIGNMENT},
-    memory::{is_range_mapped, Memory},
+    memory::{is_range_accessible, BounceMemory},
 };
 
 /// Upper bound on transient `EINTR`/`EAGAIN` retries per chunk so a broken
@@ -88,7 +88,7 @@ fn run_worker(
         active: None,
         completed: false,
     };
-    let mut bounce: Option<Memory> = None;
+    let mut bounce: Option<BounceMemory> = None;
     let mut piece_states: Vec<PieceIoState> = Vec::new();
     loop {
         let chunk = {
@@ -125,7 +125,7 @@ fn run_worker(
 fn transfer(
     fd: RawFd,
     chunk: Chunk,
-    bounce: &mut Option<Memory>,
+    bounce: &mut Option<BounceMemory>,
     piece_states: &mut Vec<PieceIoState>,
     max_io_bytes: usize,
     issue_direct: impl FnMut(RawFd, Chunk) -> io::Result<usize>,
@@ -143,9 +143,14 @@ fn transfer(
             (_, Ok(())) => Ok(()),
             (moved, Err(IoError::Os(libc::EFAULT))) => {
                 // Device-pinned memory (including mid-piece VMA boundaries) can
-                // reject direct I/O while remaining CPU-mapped. Check coverage
-                // before copying through staging.
-                if !is_range_mapped(chunk.address, chunk.len) {
+                // reject direct I/O while remaining CPU-accessible. Check VMA
+                // coverage and permissions before demoting; BounceMemory also
+                // performs fault-safe kernel copies on every bounced transfer.
+                if !is_range_accessible(
+                    chunk.address,
+                    chunk.len,
+                    chunk.direction == Direction::Read,
+                ) {
                     return Err(IoError::Os(libc::EFAULT));
                 }
                 let buf_size = max_io_bytes.max(chunk.len);
@@ -155,7 +160,7 @@ fn transfer(
                         bounce_bytes = buf_size,
                         piece = piece_idx,
                         "psync O_DIRECT hit EFAULT on mapped memory (device-pinned VM_PFNMAP/VM_IO); \
-                         staging piece through per-worker anonymous mmap bounce buffer"
+                         staging piece through per-worker bounce buffer"
                     );
                 }
                 piece_states[piece_idx] = PieceIoState::Bounce;
@@ -179,27 +184,24 @@ fn transfer(
     }
 }
 
-fn ensure_bounce(bounce: &mut Option<Memory>, min_bytes: usize) -> Result<&Memory, IoError> {
+fn ensure_bounce(
+    bounce: &mut Option<BounceMemory>,
+    min_bytes: usize,
+) -> Result<&BounceMemory, IoError> {
     if bounce.as_ref().is_none_or(|b| b.size() < min_bytes) {
-        let mapped = Memory::map(min_bytes)
+        let mapped = BounceMemory::map(min_bytes)
             .map_err(|err| IoError::Os(err.raw_os_error().unwrap_or(libc::ENOMEM)))?;
         *bounce = Some(mapped);
     }
     Ok(bounce.as_ref().expect("just initialized"))
 }
 
-fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoError> {
+fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &BounceMemory) -> Result<(), IoError> {
     assert!(chunk.len <= bounce.size());
     if chunk.direction == Direction::Write {
-        // SAFETY: `Executor::start` requires every registered piece to stay
-        // CPU-readable until `Executor::close` returns; `bounce` is worker-owned.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                chunk.address as *const u8,
-                bounce.address() as *mut u8,
-                chunk.len,
-            );
-        }
+        bounce
+            .copy_from_caller(0, chunk.address, chunk.len)
+            .map_err(IoError::Os)?;
     }
     let bounce_chunk = Chunk {
         address: bounce.address(),
@@ -207,15 +209,9 @@ fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoEr
     };
     let (moved, result) = transfer_raw(fd, bounce_chunk, issue);
     if chunk.direction == Direction::Read && moved > 0 {
-        // SAFETY: `bounce` holds the bytes read from disk; `Executor::start`
-        // requires every registered piece to stay CPU-writable until `close`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bounce.address() as *const u8,
-                chunk.address as *mut u8,
-                moved,
-            );
-        }
+        bounce
+            .copy_to_caller(0, chunk.address, moved)
+            .map_err(IoError::Os)?;
     }
     result
 }
@@ -294,6 +290,7 @@ fn issue(fd: RawFd, chunk: Chunk) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use crate::memory::Memory;
     use std::{
         os::unix::fs::FileExt,
         path::PathBuf,
@@ -645,7 +642,7 @@ mod tests {
 
         let mut bounce = None;
         let mut states = Vec::new();
-        // First I/O on piece 0 succeeds and marks piece 0 Direct.
+        // First I/O on piece 0 succeeds while piece 0 remains Direct.
         let ok_chunk = Chunk {
             job: 1,
             direction: Direction::Write,
@@ -775,5 +772,108 @@ mod tests {
         );
         assert!(bounce.is_none());
         assert_eq!(states, [PieceIoState::Direct]);
+    }
+
+    #[test]
+    fn real_mixed_rw_ro_vma_rejects_ro_read_with_efault_on_direct_and_bounced_pieces() {
+        // SAFETY: sysconf takes a constant and does not dereference a pointer.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let scratch = ScratchFile::new("psync-mixed-rw-ro");
+        let file = DiskFile::create(&scratch.0, (2 * page_size) as u64).unwrap();
+        let mut memory = Memory::map(2 * page_size).unwrap();
+        let first = vec![0x24u8; page_size];
+        let second = vec![0x8bu8; page_size];
+        memory.write_at(0, &first);
+        memory.write_at(page_size, &second);
+        // SAFETY: second page is owned by `memory`.
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    (memory.address() + page_size) as *mut libc::c_void,
+                    page_size,
+                    libc::PROT_READ,
+                )
+            },
+            0
+        );
+
+        let mut bounce = None;
+        let mut states = Vec::new();
+        // Write spanning RW prefix + RO suffix succeeds directly.
+        transfer(
+            file.raw_fd(),
+            Chunk {
+                job: 1,
+                direction: Direction::Write,
+                file_offset: 0,
+                address: memory.address(),
+                len: 2 * page_size,
+                piece: 0,
+            },
+            &mut bounce,
+            &mut states,
+            2 * page_size,
+            issue,
+        )
+        .unwrap();
+        assert_eq!(states, [PieceIoState::Direct]);
+
+        // Read into RO page on Direct piece must fail with EFAULT without demoting.
+        let ro_read = Chunk {
+            job: 2,
+            direction: Direction::Read,
+            file_offset: 0,
+            address: memory.address() + page_size,
+            len: page_size,
+            piece: 0,
+        };
+        assert_eq!(
+            transfer(
+                file.raw_fd(),
+                ro_read,
+                &mut bounce,
+                &mut states,
+                2 * page_size,
+                issue,
+            ),
+            Err(IoError::Os(libc::EFAULT))
+        );
+        assert_eq!(states, [PieceIoState::Direct]);
+        assert!(bounce.is_none());
+
+        // Force piece 0 onto the Bounce route (simulating prior device-pinned EFAULT),
+        // then verify RO reads still propagate EFAULT cleanly and RW reads succeed.
+        states[0] = PieceIoState::Bounce;
+        assert_eq!(
+            transfer(
+                file.raw_fd(),
+                ro_read,
+                &mut bounce,
+                &mut states,
+                2 * page_size,
+                issue,
+            ),
+            Err(IoError::Os(libc::EFAULT))
+        );
+        memory.write_at(0, &vec![0u8; page_size]);
+        transfer(
+            file.raw_fd(),
+            Chunk {
+                job: 3,
+                direction: Direction::Read,
+                file_offset: page_size as u64,
+                address: memory.address(),
+                len: page_size,
+                piece: 0,
+            },
+            &mut bounce,
+            &mut states,
+            2 * page_size,
+            issue,
+        )
+        .unwrap();
+        let mut actual = vec![0u8; page_size];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, second);
     }
 }

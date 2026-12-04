@@ -67,9 +67,10 @@ pub enum Direction {
 /// One range of a job: `len` bytes between `file_offset` in the file and
 /// `address` in registered memory, each a multiple of [`ALIGNMENT`].
 /// From submission until the job's completion callback runs or
-/// [`Executor::close`] returns `Ok(())`, the address range must remain valid
-/// and CPU-accessible. A read needs writable memory with exclusive access
-/// for the executor. A write needs readable memory whose contents stay
+/// [`Executor::close`] returns `Ok(())` or a drained fault where
+/// [`CloseError::is_memory_safe_to_unmap`] is true, the address range must
+/// remain valid and CPU-accessible. A read needs writable memory with exclusive
+/// access for the executor. A write needs readable memory whose contents stay
 /// unchanged and can be shared with other readers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Io {
@@ -223,6 +224,12 @@ pub enum CloseError {
     /// confirm it.
     #[error("disk executor close called from a worker thread")]
     CalledFromWorker,
+    /// Called from an active cancellation callback running on this thread,
+    /// which cannot wait for itself to return. Shutdown was initiated; call
+    /// [`Executor::close`] again after the callback returns or from another
+    /// thread to confirm retirement.
+    #[error("disk executor close called from an active cancellation callback")]
+    CalledFromCallback,
     /// All workers exited and all kernel I/O retired, so registered memory is
     /// safe to unmap, but a backend error broke down the executor.
     #[error("disk backend broke down; all I/O retired")]
@@ -247,10 +254,13 @@ pub enum CloseError {
 }
 
 impl CloseError {
-    /// Whether calling [`Executor::close`] again (from a non-worker thread)
-    /// may still observe completed shutdown.
+    /// Whether calling [`Executor::close`] again (from outside worker threads
+    /// and active callbacks) may still observe completed shutdown.
     pub fn is_retryable(self) -> bool {
-        matches!(self, Self::TimedOut | Self::CalledFromWorker)
+        matches!(
+            self,
+            Self::TimedOut | Self::CalledFromWorker | Self::CalledFromCallback
+        )
     }
 
     /// Whether all workers exited and all kernel I/O retired, making it safe
@@ -371,11 +381,17 @@ struct LifecycleState {
     shutdown: Shutdown,
     threads: Vec<thread::JoinHandle<()>>,
     worker_ids: Vec<thread::ThreadId>,
-    callbacks_done: bool,
-    closer: Option<thread::ThreadId>,
+    active_callbacks: usize,
+    callback_threads: Vec<thread::ThreadId>,
+    leases: Vec<Box<dyn std::any::Any + Send + Sync>>,
     failure: Option<CloseError>,
     #[cfg(test)]
     reaper_spawn_error: Option<io::Error>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWN_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -446,34 +462,91 @@ impl Executor {
             file.size(),
             config.max_io_bytes,
         );
-        // From here on, a failed start closes what already runs.
-        match config.backend {
-            Backend::IoUring => {
-                let ring = uring::Ring::new(
-                    &file,
-                    &executor.pieces,
-                    config.queue_depth,
-                    config.max_io_bytes,
-                )
-                .map_err(StartError::Ring)?;
-                executor.spawn_ring(file, ring)?;
-            }
-            Backend::Psync => {
-                let max_io_bytes = config.max_io_bytes;
-                for index in 0..config.queue_depth {
-                    let file = file.clone();
-                    executor.spawn(format!("ts-disk-io-{index}"), move |shared| {
-                        psync::run(shared, &file, max_io_bytes);
-                    })?;
+        // Spawn the pacer first so thread exhaustion fails before registering
+        // fixed buffers. On any failure below, zero jobs have been submitted,
+        // so join already-spawned threads directly instead of spawning a reaper.
+        let started = (|| -> Result<(), StartError> {
+            let rate = config.write_bytes_per_second;
+            let max_io_bytes = config.max_io_bytes;
+            executor.spawn("ts-disk-pacer".to_owned(), move |shared| {
+                dispatch::pace(shared, rate, max_io_bytes);
+            })?;
+            match config.backend {
+                Backend::IoUring => {
+                    let ring = uring::Ring::new(
+                        &file,
+                        &executor.pieces,
+                        config.queue_depth,
+                        config.max_io_bytes,
+                    )
+                    .map_err(StartError::Ring)?;
+                    executor.spawn_ring(file, ring)?;
+                }
+                Backend::Psync => {
+                    let max_io_bytes = config.max_io_bytes;
+                    for index in 0..config.queue_depth {
+                        let file = file.clone();
+                        executor.spawn(format!("ts-disk-io-{index}"), move |shared| {
+                            psync::run(shared, &file, max_io_bytes);
+                        })?;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = started {
+            executor.abort_start();
+            return Err(error);
         }
-        let rate = config.write_bytes_per_second;
-        let max_io_bytes = config.max_io_bytes;
-        executor.spawn("ts-disk-pacer".to_owned(), move |shared| {
-            dispatch::pace(shared, rate, max_io_bytes);
-        })?;
         Ok(executor)
+    }
+
+    fn abort_start(&self) {
+        let threads = {
+            let mut state = self.lifecycle.state.lock();
+            let _ = self.shared.queues.lock().close();
+            state.shutdown = Shutdown::Closing;
+            state.worker_ids.clear();
+            std::mem::take(&mut state.threads)
+        };
+        self.shared.wake();
+        for worker in threads {
+            let worker_name = worker.thread().name().unwrap_or("<unnamed>").to_owned();
+            if let Err(payload) = worker.join() {
+                dispatch::log_error_contained(|| {
+                    tracing::error!(
+                        worker = worker_name.as_str(),
+                        panic = dispatch::panic_message(payload.as_ref()),
+                        "disk worker thread panicked during start rollback"
+                    );
+                });
+                dispatch::forget_opaque_panic(payload);
+            }
+        }
+        let mut state = self.lifecycle.state.lock();
+        state.shutdown = Shutdown::Closed;
+        self.lifecycle.changed.notify_all();
+    }
+
+    /// Attach an ownership lease (for example an `Arc<Memory>` or a Python
+    /// reference owning the Host cache pool) for registered memory accessed by
+    /// this executor. Attached leases are dropped only once [`Executor::close`]
+    /// confirms all workers exited and all kernel I/O retired (`Ok(())` or a
+    /// fault with [`CloseError::is_memory_safe_to_unmap`]); if shutdown cannot
+    /// prove retirement, the leases are retained for the life of the process.
+    pub fn retain_until_retired(&self, lease: impl std::any::Any + Send + Sync + 'static) {
+        let mut state = self.lifecycle.state.lock();
+        if state.shutdown == Shutdown::Closed
+            && state.active_callbacks == 0
+            && state
+                .failure
+                .is_none_or(CloseError::is_memory_safe_to_unmap)
+        {
+            drop(state);
+            drop(lease);
+            return;
+        }
+        state.leases.push(Box::new(lease));
     }
 
     pub(super) fn new(
@@ -510,6 +583,12 @@ impl Executor {
         name: String,
         run: impl FnOnce(&Arc<Shared>) + Send + 'static,
     ) -> Result<(), StartError> {
+        #[cfg(test)]
+        if FAIL_SPAWN_NAME.with(|target| target.borrow().as_deref() == Some(name.as_str())) {
+            return Err(StartError::Thread(io::Error::from_raw_os_error(
+                libc::EAGAIN,
+            )));
+        }
         let shared = self.shared.clone();
         let lifecycle = self.lifecycle.clone();
         let mut state = self.lifecycle.state.lock();
@@ -575,9 +654,27 @@ impl Executor {
     /// [`IoError::Cancelled`] unless a request failed, once what it issued
     /// retired. A job that already reported is ignored.
     pub fn cancel(&self, job: JobId) {
-        let finished = self.shared.queues.lock().cancel(job.0);
+        let current = thread::current().id();
+        // Declare the guard before `finished` so `finished` always drops before
+        // `active_callbacks` decrements, even if `wake` or the callback unwinds.
+        let mut _guard = None;
+        let finished = {
+            let mut state = self.lifecycle.state.lock();
+            let finished = self.shared.queues.lock().cancel(job.0);
+            if finished.is_some() {
+                state.active_callbacks += 1;
+                state.callback_threads.push(current);
+                _guard = Some(CallbackGuard {
+                    lifecycle: &self.lifecycle,
+                    thread: current,
+                });
+            }
+            finished
+        };
         self.shared.wake();
-        dispatch::report(finished.into_iter().collect());
+        if let Some(item) = finished {
+            dispatch::report(vec![item]);
+        }
     }
 
     /// The queues now.
@@ -595,65 +692,108 @@ impl Executor {
         self.shared.queues.lock().broken()
     }
 
-    /// Cancel queued work and wait for the threads to stop. The caller runs
-    /// callbacks for jobs it cancels. Other callers wait for those callbacks
-    /// and for worker joins within their own timeout. A callback on the
-    /// closing thread can re-enter and wait for the workers.
-    /// A caller whose deadline expires before shutdown completes receives
-    /// [`CloseError::TimedOut`] and can call close again. An executor worker
-    /// can initiate shutdown and receives [`CloseError::CalledFromWorker`]
-    /// because it cannot wait for itself. Once all workers exit and all kernel
-    /// I/O retires, any recorded breakdown or panic returns a drained fault
-    /// ([`CloseError::is_memory_safe_to_unmap`] is true). Unretired kernel I/O
-    /// or reaper start failure returns [`CloseError::Unretired`] or
-    /// [`CloseError::ReaperFailed`], requiring registered memory to stay mapped.
+    /// Cancel queued work and wait for the threads and active cancellation
+    /// callbacks to stop. The first closer runs callbacks for jobs it cancels
+    /// synchronously; `timeout` starts on entry and bounds any remaining wait
+    /// after those callbacks finish. A close called from an executor worker
+    /// returns [`CloseError::CalledFromWorker`], and a close called from an
+    /// active cancellation callback returns [`CloseError::CalledFromCallback`],
+    /// unless a permanent unsafe failure ([`CloseError::ReaperFailed`] or
+    /// [`CloseError::Unretired`]) is already known. A caller whose deadline
+    /// expires before shutdown completes receives [`CloseError::TimedOut`] and
+    /// can call close again. Once all workers exit, all active cancellation
+    /// callbacks finish, and all kernel I/O retires, any recorded breakdown or
+    /// panic returns a drained fault ([`CloseError::is_memory_safe_to_unmap`]
+    /// is true) and attached leases are released. Unretired kernel I/O or
+    /// reaper start failure returns [`CloseError::Unretired`] or
+    /// [`CloseError::ReaperFailed`], keeping attached leases alive and
+    /// requiring registered memory to stay mapped.
     pub fn close(&self, timeout: Duration) -> Result<(), CloseError> {
         let start = Instant::now();
         let current = thread::current().id();
         let mut state = self.lifecycle.state.lock();
         if state.shutdown == Shutdown::Open {
-            let finished = self.shared.queues.lock().close();
-            state.shutdown = Shutdown::Closing;
-            state.closer = Some(current);
-            self.start_reaper(&mut state);
-            drop(state);
-            // A cancellation callback may call close while we report it.
-            self.shared.wake();
             {
-                let mut notice = CancellationNotice {
-                    lifecycle: &self.lifecycle,
-                    completed: false,
-                    callback_panicked: false,
-                };
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    dispatch::report(finished)
-                })) {
-                    Ok(callback_panicked) => {
-                        notice.completed = true;
-                        notice.callback_panicked = callback_panicked;
+                // Declare `_guard` before `finished` so callbacks drop before
+                // `active_callbacks` reaches zero, even on unwind.
+                let mut _guard = None;
+                let finished = {
+                    let finished = self.shared.queues.lock().close();
+                    state.shutdown = Shutdown::Closing;
+                    if !finished.is_empty() {
+                        state.active_callbacks += 1;
+                        state.callback_threads.push(current);
+                        _guard = Some(CallbackGuard {
+                            lifecycle: &self.lifecycle,
+                            thread: current,
+                        });
                     }
-                    Err(payload) => {
-                        tracing::error!(
-                            panic = dispatch::panic_message(payload.as_ref()),
-                            "disk cancellation callback panicked during close"
-                        );
-                        dispatch::discard_panic(payload);
+                    self.start_reaper(&mut state);
+                    finished
+                };
+                drop(state);
+                self.shared.wake();
+                if !finished.is_empty() {
+                    let record_panic = || {
+                        let mut state = self.lifecycle.state.lock();
+                        state.failure.get_or_insert(CloseError::CallbackPanic);
+                        self.lifecycle.changed.notify_all();
+                    };
+                    let panicked =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            dispatch::report_with_on_panic(finished, record_panic)
+                        })) {
+                            Ok(panicked) => panicked,
+                            Err(payload) => {
+                                record_panic();
+                                dispatch::log_error_contained(|| {
+                                    tracing::error!(
+                                        panic = dispatch::panic_message(payload.as_ref()),
+                                        "disk cancellation callback panicked during close"
+                                    );
+                                });
+                                dispatch::discard_panic(payload);
+                                true
+                            }
+                        };
+                    if panicked {
+                        record_panic();
                     }
                 }
             }
             state = self.lifecycle.state.lock();
         }
-        if state.worker_ids.contains(&current) {
-            return Err(CloseError::CalledFromWorker);
-        }
         if state.shutdown == Shutdown::ReaperFailed {
             return Err(state.failure.unwrap_or(CloseError::ReaperFailed));
         }
+        if state.worker_ids.contains(&current) {
+            return Err(if state.failure == Some(CloseError::Unretired) {
+                CloseError::Unretired
+            } else {
+                CloseError::CalledFromWorker
+            });
+        }
+        if state.callback_threads.contains(&current) {
+            return Err(if state.failure == Some(CloseError::Unretired) {
+                CloseError::Unretired
+            } else {
+                CloseError::CalledFromCallback
+            });
+        }
         loop {
-            if state.shutdown == Shutdown::Closed
-                && (state.callbacks_done || state.closer == Some(current))
-            {
-                return state.failure.map_or(Ok(()), Err);
+            if state.shutdown == Shutdown::ReaperFailed {
+                return Err(state.failure.unwrap_or(CloseError::ReaperFailed));
+            }
+            if state.shutdown == Shutdown::Closed && state.active_callbacks == 0 {
+                let result = state.failure.map_or(Ok(()), Err);
+                let leases = if result.map_or_else(CloseError::is_memory_safe_to_unmap, |()| true) {
+                    std::mem::take(&mut state.leases)
+                } else {
+                    Vec::new()
+                };
+                drop(state);
+                drop(leases);
+                return result;
             }
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -682,25 +822,35 @@ impl Executor {
         let shared = self.shared.clone();
         // The reaper joins workers through thread-local teardown so the
         // closing thread can enforce its timeout. It takes ownership of the
-        // handles only after startup succeeds.
+        // handles only after startup succeeds and never runs arbitrary panic
+        // payload destructors on its thread.
         let spawn = || {
             thread::Builder::new()
                 .name("ts-disk-reaper".to_owned())
                 .spawn(move || {
+                    let mut guard = ReaperGuard {
+                        lifecycle: &lifecycle,
+                        shared: &shared,
+                        published: false,
+                    };
                     let threads = std::mem::take(&mut lifecycle.state.lock().threads);
                     for worker in threads {
+                        let worker_name = worker.thread().name().unwrap_or("<unnamed>").to_owned();
                         if let Err(payload) = worker.join() {
-                            tracing::error!(
-                                panic = dispatch::panic_message(payload.as_ref()),
-                                "disk worker thread panicked"
-                            );
+                            dispatch::log_error_contained(|| {
+                                tracing::error!(
+                                    worker = worker_name.as_str(),
+                                    panic = dispatch::panic_message(payload.as_ref()),
+                                    "disk worker thread panicked"
+                                );
+                            });
                             lifecycle
                                 .state
                                 .lock()
                                 .failure
                                 .get_or_insert(CloseError::WorkerPanic);
                             lifecycle.changed.notify_all();
-                            dispatch::discard_panic(payload);
+                            dispatch::forget_opaque_panic(payload);
                         }
                     }
                     let queues = shared.queues.lock();
@@ -716,6 +866,7 @@ impl Executor {
                     }
                     state.worker_ids.clear();
                     state.shutdown = Shutdown::Closed;
+                    guard.published = true;
                     lifecycle.changed.notify_all();
                 })
         };
@@ -724,7 +875,9 @@ impl Executor {
         #[cfg(not(test))]
         let result = spawn();
         if let Err(error) = result {
-            tracing::error!(%error, "starting the disk thread reaper failed");
+            dispatch::log_error_contained(|| {
+                tracing::error!(%error, "starting the disk thread reaper failed");
+            });
             if state.failure != Some(CloseError::Unretired) {
                 state.failure = Some(CloseError::ReaperFailed);
             }
@@ -752,21 +905,42 @@ impl Drop for RingFile<'_> {
     }
 }
 
-struct CancellationNotice<'a> {
+struct CallbackGuard<'a> {
     lifecycle: &'a Lifecycle,
-    completed: bool,
-    callback_panicked: bool,
+    thread: thread::ThreadId,
 }
 
-impl Drop for CancellationNotice<'_> {
+impl Drop for CallbackGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.lifecycle.state.lock();
-        if !self.completed || self.callback_panicked {
-            state.failure.get_or_insert(CloseError::CallbackPanic);
+        state.active_callbacks -= 1;
+        if let Some(pos) = state
+            .callback_threads
+            .iter()
+            .position(|&id| id == self.thread)
+        {
+            state.callback_threads.swap_remove(pos);
         }
-        state.callbacks_done = true;
-        state.closer = None;
         self.lifecycle.changed.notify_all();
+    }
+}
+
+struct ReaperGuard<'a> {
+    lifecycle: &'a Lifecycle,
+    shared: &'a Shared,
+    published: bool,
+}
+
+impl Drop for ReaperGuard<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.shared.mark_unretired();
+            let mut state = self.lifecycle.state.lock();
+            state.failure = Some(CloseError::Unretired);
+            state.worker_ids.clear();
+            state.shutdown = Shutdown::Closed;
+            self.lifecycle.changed.notify_all();
+        }
     }
 }
 
@@ -803,13 +977,21 @@ impl Drop for Executor {
         match self.close(CLOSE_TIMEOUT) {
             Ok(()) => {}
             Err(error) if error.is_memory_safe_to_unmap() => {
-                tracing::warn!(%error, "disk executor closed after a drained fault");
+                dispatch::log_error_contained(|| {
+                    tracing::warn!(%error, "disk executor closed after a drained fault");
+                });
             }
             Err(error) => {
-                tracing::error!(
-                    %error,
-                    "disk executor shutdown did not confirm it is safe to unmap memory"
-                );
+                // Retirement was not confirmed; retain attached memory leases
+                // for the life of the process so mappings are never unmapped.
+                let leases = std::mem::take(&mut self.lifecycle.state.lock().leases);
+                std::mem::forget(leases);
+                dispatch::log_error_contained(|| {
+                    tracing::error!(
+                        %error,
+                        "disk executor shutdown did not confirm it is safe to unmap memory"
+                    );
+                });
             }
         }
     }
@@ -1180,17 +1362,27 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_callback_can_close_reentrantly() {
+    fn cancelled_callback_reentrant_close_returns_called_from_callback_and_records_eager_panic() {
         let (executor, exited) = executor_with_worker(|_| {});
         exited.recv_timeout(Duration::from_secs(10)).unwrap();
         let executor = Arc::new(executor);
-        let callback_executor = executor.clone();
         let (inner_tx, inner) = mpsc::channel();
+        // First callback panics; second callback calls close() re-entrantly.
+        // The first panic must be recorded eagerly while the re-entrant close
+        // still refuses to certify unmap safety (returns CalledFromCallback).
         queue_write(&executor, move |report| {
             assert_eq!(report.outcome, Err(IoError::Cancelled));
+            panic!("first callback panic");
+        });
+        let callback_executor = executor.clone();
+        queue_write(&executor, move |report| {
+            assert_eq!(report.outcome, Err(IoError::Cancelled));
+            let seen_failure = callback_executor.close_failure();
             let started = Instant::now();
             let result = callback_executor.close(Duration::from_secs(2));
-            inner_tx.send((result, started.elapsed())).unwrap();
+            inner_tx
+                .send((seen_failure, result, started.elapsed()))
+                .unwrap();
         });
         let (outer_tx, outer) = mpsc::channel();
         let closer = executor.clone();
@@ -1199,12 +1391,60 @@ mod tests {
                 .send(closer.close(Duration::from_secs(10)))
                 .unwrap();
         });
-        let (result, elapsed) = inner.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(result, Ok(()));
+        let (seen_failure, result, elapsed) = inner.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(seen_failure, Some(CloseError::CallbackPanic));
+        assert_eq!(result, Err(CloseError::CalledFromCallback));
+        assert!(CloseError::CalledFromCallback.is_retryable());
+        assert!(!CloseError::CalledFromCallback.is_memory_safe_to_unmap());
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-        assert_eq!(outer.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        assert_eq!(
+            outer.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(CloseError::CallbackPanic)
+        );
         thread.join().unwrap();
-        assert_eq!(executor.close(Duration::ZERO), Ok(()));
+        assert_eq!(
+            executor.close(Duration::ZERO),
+            Err(CloseError::CallbackPanic)
+        );
+    }
+
+    #[test]
+    fn concurrent_cancel_callback_blocks_close_and_reentrant_close_returns_called_from_callback() {
+        let timeout = Duration::from_secs(10);
+        let (executor, exited) = executor_with_worker(|_| {});
+        exited.recv_timeout(timeout).unwrap();
+        let executor = Arc::new(executor);
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let (reentrant_tx, reentrant) = mpsc::channel();
+        let cb_exec = executor.clone();
+        let job_id = executor
+            .submit(write_job(), move |report| {
+                assert_eq!(report.outcome, Err(IoError::Cancelled));
+                entered_tx.send(()).unwrap();
+                release.recv_timeout(timeout).unwrap();
+                let res = cb_exec.close(Duration::from_secs(2));
+                reentrant_tx.send(res).unwrap();
+            })
+            .unwrap();
+
+        let canceller = executor.clone();
+        let cancel_thread = thread::spawn(move || canceller.cancel(job_id));
+        entered.recv_timeout(timeout).unwrap();
+
+        // Workers already exited, but the concurrent cancel() callback is still
+        // running: close() must NOT certify retirement yet.
+        assert_eq!(
+            executor.close(Duration::from_millis(20)),
+            Err(CloseError::TimedOut)
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            reentrant.recv_timeout(timeout).unwrap(),
+            Err(CloseError::CalledFromCallback)
+        );
+        cancel_thread.join().unwrap();
+        assert_eq!(executor.close(timeout), Ok(()));
     }
 
     #[test]
@@ -1445,5 +1685,225 @@ mod tests {
         assert_eq!(err, CloseError::ReaperFailed);
         assert!(!err.is_memory_safe_to_unmap());
         assert_eq!(executor.close_failure(), Some(CloseError::ReaperFailed));
+    }
+
+    #[test]
+    fn worker_close_reports_reaper_failed_before_called_from_worker() {
+        let timeout = Duration::from_secs(10);
+        let (start_tx, start) = mpsc::channel();
+        let (result_tx, result) = mpsc::channel();
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let executor = Arc::new(Executor::new(
+            shared,
+            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
+            ALIGNMENT as u64,
+            ALIGNMENT,
+        ));
+        let worker_exec = executor.clone();
+        executor
+            .spawn("test-disk-worker".to_owned(), move |_| {
+                start.recv_timeout(timeout).unwrap();
+                result_tx.send(worker_exec.close(timeout)).unwrap();
+            })
+            .unwrap();
+        executor.lifecycle.state.lock().reaper_spawn_error =
+            Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        start_tx.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap(),
+            Err(CloseError::ReaperFailed)
+        );
+        assert_eq!(
+            executor.close(Duration::ZERO),
+            Err(CloseError::ReaperFailed)
+        );
+    }
+
+    #[test]
+    fn worker_panic_payload_drop_does_not_run_on_reaper_or_deadlock_close() {
+        struct CloseOnDrop {
+            executor: Arc<Executor>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.executor.close(Duration::from_secs(5));
+            }
+        }
+
+        let timeout = Duration::from_secs(10);
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let executor = Arc::new(Executor::new(
+            shared,
+            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
+            ALIGNMENT as u64,
+            ALIGNMENT,
+        ));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_exec = executor.clone();
+        let worker_dropped = dropped.clone();
+        executor
+            .spawn("test-opaque-panic-worker".to_owned(), move |_| {
+                panic::panic_any(CloseOnDrop {
+                    executor: worker_exec,
+                    dropped: worker_dropped,
+                });
+            })
+            .unwrap();
+        let started = Instant::now();
+        assert_eq!(executor.close(timeout), Err(CloseError::WorkerPanic));
+        assert!(started.elapsed() < timeout / 2);
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn start_failure_joins_earlier_workers_directly_without_reaper() {
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                FAIL_SPAWN_NAME.with(|target| *target.borrow_mut() = None);
+            }
+        }
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("ts-disk-start-rollback-{}", std::process::id()));
+        let memory = crate::memory::Memory::map(ALIGNMENT).unwrap();
+        for (backend, queue_depth, fail_on) in [
+            (Backend::Psync, 2, "ts-disk-io-1"),
+            (Backend::IoUring, 1, "ts-disk-uring"),
+        ] {
+            let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let _reset = ResetHook;
+            FAIL_SPAWN_NAME.with(|target| *target.borrow_mut() = Some(fail_on.to_owned()));
+            let mut config = start_config(backend);
+            config.queue_depth = queue_depth;
+            let err = Executor::start(file, &[(memory.address(), memory.size())], config)
+                .err()
+                .expect("start must fail on injected thread EAGAIN");
+            assert!(matches!(err, StartError::Thread(_)));
+        }
+
+        // Also verify abort_start joins directly even when reaper spawn would fail.
+        let (executor, exited) = executor_with_worker(|shared| {
+            dispatch::pace(shared, ALIGNMENT as u64, ALIGNMENT);
+        });
+        executor.lifecycle.state.lock().reaper_spawn_error =
+            Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        executor.abort_start();
+        exited.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(executor.close(Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn close_on_workerless_executor_reports_broken_and_unretired_queues() {
+        // Broken with no inflight -> BackendBreakdown (safe to unmap).
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let broken_exec = Executor::new(
+            shared.clone(),
+            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
+            ALIGNMENT as u64,
+            ALIGNMENT,
+        );
+        let _ = shared.break_down([], []);
+        let err = broken_exec.close(Duration::ZERO).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
+
+        // Inflight abandoned on workerless executor -> Unretired (unsafe).
+        let shared2 = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            None,
+        ));
+        let unretired_exec = Executor::new(
+            shared2.clone(),
+            Pieces::new(&[(ALIGNMENT, ALIGNMENT)]).unwrap(),
+            ALIGNMENT as u64,
+            ALIGNMENT,
+        );
+        queue_write(&unretired_exec, |_| {});
+        {
+            let mut queues = shared2.queues.lock();
+            queues.release_write();
+            assert!(queues.next(shared2.limits).is_some());
+        }
+        let err = unretired_exec.close(Duration::ZERO).unwrap_err();
+        assert_eq!(err, CloseError::Unretired);
+        assert!(!err.is_memory_safe_to_unmap());
+    }
+
+    #[test]
+    fn unretired_overrides_callback_panic_to_unsafe() {
+        let timeout = Duration::from_secs(10);
+        let (release_tx, release) = mpsc::channel();
+        let (executor, _) = executor_with_worker(move |shared| {
+            release.recv_timeout(timeout).unwrap();
+            shared.mark_unretired();
+        });
+        let executor = Arc::new(executor);
+        let (panicked_tx, panicked) = mpsc::channel();
+        queue_write(&executor, move |_| {
+            panicked_tx.send(()).unwrap();
+            panic!("callback panic before unretired worker exits");
+        });
+        let closer = executor.clone();
+        let handle = thread::spawn(move || closer.close(timeout));
+        panicked.recv_timeout(timeout).unwrap();
+        release_tx.send(()).unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err, CloseError::Unretired);
+        assert!(!err.is_memory_safe_to_unmap());
+    }
+
+    #[test]
+    fn retain_until_retired_releases_on_safe_close_and_keeps_on_timeout_and_unsafe_drop() {
+        let timeout = Duration::from_secs(10);
+        // 1. Held across TimedOut, released once close() confirms retirement.
+        let (release_tx, release) = mpsc::channel();
+        let (executor, _) = executor_with_worker(move |_| release.recv().unwrap());
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        executor.retain_until_retired(lease);
+        assert_eq!(executor.close(Duration::ZERO), Err(CloseError::TimedOut));
+        assert!(weak.upgrade().is_some());
+        release_tx.send(()).unwrap();
+        assert_eq!(executor.close(timeout), Ok(()));
+        assert!(weak.upgrade().is_none());
+
+        // 2. Retained across Drop when shutdown fails with ReaperFailed / Unretired.
+        let (executor2, _) = executor_with_worker(|_| {});
+        executor2.lifecycle.state.lock().reaper_spawn_error =
+            Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        let lease2 = Arc::new(());
+        let weak2 = Arc::downgrade(&lease2);
+        executor2.retain_until_retired(lease2);
+        assert_eq!(executor2.close(timeout), Err(CloseError::ReaperFailed));
+        assert!(weak2.upgrade().is_some());
+        drop(executor2);
+        assert!(weak2.upgrade().is_some());
     }
 }

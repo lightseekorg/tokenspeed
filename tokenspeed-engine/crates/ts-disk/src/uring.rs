@@ -36,7 +36,7 @@ use crate::{
     dispatch::{self, Chunk, Shared},
     executor::{Direction, IoError, Pieces, PIECE_BYTES},
     file::{DiskFile, ALIGNMENT},
-    memory::{is_range_mapped, Memory},
+    memory::{is_range_accessible, BounceMemory},
 };
 
 /// The user data of the eventfd poll; data requests use their slot index.
@@ -45,6 +45,10 @@ const WAKE_UP: u64 = u64::MAX;
 /// Upper bound on transient `EINTR`/`EAGAIN` retries per chunk so a broken
 /// device cannot livelock `Executor::close`.
 const MAX_TRANSIENT_RETRIES: u8 = 16;
+
+/// Upper bound on `EINTR` retries around io_uring registration / teardown
+/// syscalls so continuous signals cannot livelock startup or `Executor::close`.
+const MAX_EINTR_RETRIES: usize = 64;
 
 /// Linux `ioprio` encoding (`class << 13 | level`): foreground reads run at
 /// best-effort level 0, background cleaning writes at best-effort level 7
@@ -106,7 +110,7 @@ struct FixedCandidate {
 
 struct Buffers {
     piece_routes: Vec<PieceRoute>,
-    bounce_pool: Option<Memory>,
+    bounce_pool: Option<BounceMemory>,
     bounce_route: PieceRoute,
     registered_fixed: bool,
 }
@@ -120,7 +124,11 @@ impl Buffers {
         mut unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut register = |iovecs: &[libc::iovec]| retry_eintr(|| register(iovecs));
-        let unregister = || retry_eintr(&mut unregister);
+        let unregister = || match retry_eintr(&mut unregister) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => Ok(()),
+            Err(error) => Err(error),
+        };
         match register(buffers) {
             Ok(()) => {
                 let piece_routes = (0..buffers.len())
@@ -280,20 +288,21 @@ impl Buffers {
     }
 }
 
-fn map_bounce_pool(depth: usize, max_io_bytes: usize) -> io::Result<Memory> {
+fn map_bounce_pool(depth: usize, max_io_bytes: usize) -> io::Result<BounceMemory> {
     let bytes = depth
         .checked_mul(max_io_bytes)
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    Memory::map(bytes)
+    BounceMemory::map(bytes)
 }
 
 fn retry_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
+    for _ in 0..MAX_EINTR_RETRIES {
         match op() {
             Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
             result => return result,
         }
     }
+    op()
 }
 
 fn is_unfixed_fallback_errno(errno: Option<i32>) -> bool {
@@ -395,6 +404,7 @@ pub(crate) struct Ring {
     max_io_bytes: usize,
     buffers: Buffers,
     r_disabled: bool,
+    wake_poll_armed: bool,
     #[cfg(test)]
     bounce_copies: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -479,7 +489,9 @@ impl Drop for RingTeardown<'_> {
                     // The kernel may still hold the fixed buffers, including the bounce pool.
                     self.shared.mark_unretired();
                     std::mem::forget(ring);
-                    tracing::error!(%error, "unregistering io_uring fixed buffers failed");
+                    dispatch::log_error_contained(|| {
+                        tracing::error!(%error, "unregistering io_uring fixed buffers failed");
+                    });
                 }
             }
         }
@@ -489,14 +501,23 @@ impl Drop for RingTeardown<'_> {
 impl Drop for Ring {
     fn drop(&mut self) {
         if self.buffers.registered_fixed {
-            let _ = self.unregister_buffers();
+            match self.unregister_buffers() {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(error) => {
+                    // The kernel may still hold the registered bounce pool.
+                    std::mem::forget(self.buffers.bounce_pool.take());
+                    dispatch::log_error_contained(|| {
+                        tracing::error!(
+                            %error,
+                            "unregistering io_uring fixed buffers during Ring drop failed"
+                        );
+                    });
+                }
+            }
             self.buffers.registered_fixed = false;
         }
     }
-}
-
-fn bounce_slot_addr(pool: &Option<Memory>, slot: usize, slot_size: usize) -> usize {
-    pool.as_ref().expect("bounce routes have a pool").address() + slot * slot_size
 }
 
 fn build_ring(entries: u32) -> io::Result<(IoUring, bool)> {
@@ -568,6 +589,7 @@ impl Ring {
             max_io_bytes,
             buffers,
             r_disabled,
+            wake_poll_armed: false,
             #[cfg(test)]
             bounce_copies: Default::default(),
             #[cfg(test)]
@@ -609,34 +631,98 @@ impl Ring {
         };
         let ring = teardown.ring.as_mut().expect("the worker owns its ring");
         if let Err(error) = ring.run_worker(shared, &mut teardown.requests) {
-            tracing::error!(%error, "io_uring broke down");
+            dispatch::log_error_contained(|| {
+                tracing::error!(%error, "io_uring broke down");
+            });
             dispatch::report(teardown.requests.break_down(shared));
+            if teardown.requests.free.len() == ring.depth && ring.wake_poll_armed {
+                let eventfd = shared
+                    .eventfd
+                    .as_ref()
+                    .expect("the io_uring backend wakes through an eventfd")
+                    .as_raw_fd();
+                let _ = ring.retire_wake_poll(shared, eventfd);
+            }
         }
         teardown.completed = true;
     }
 
+    fn retire_wake_poll(&mut self, shared: &Shared, eventfd: RawFd) -> io::Result<()> {
+        let mut signalled = false;
+        let mut interrupts = 0usize;
+        while self.wake_poll_armed {
+            let completions = self.reap_completions();
+            for (user_data, result) in completions {
+                if user_data == WAKE_UP {
+                    self.wake_poll_armed = false;
+                    if result < 0 {
+                        return Err(io::Error::from_raw_os_error(-result));
+                    }
+                    return drain_eventfd(eventfd);
+                }
+            }
+            if !signalled {
+                // Signal the level-triggered eventfd so the armed PollAdd fires
+                // and retires before IORING_UNREGISTER_BUFFERS (Linux 5.10).
+                shared.wake();
+                signalled = true;
+            }
+            match self.submit_and_wait() {
+                Ok(_) => {
+                    if self.reap_completions_for_wake(eventfd)? {
+                        return Ok(());
+                    }
+                    // A non-waiting test hook returned without producing WAKE_UP.
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EINTR) => {
+                    interrupts += 1;
+                    if interrupts > MAX_EINTR_RETRIES {
+                        return Err(error);
+                    }
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn reap_completions_for_wake(&mut self, eventfd: RawFd) -> io::Result<bool> {
+        for (user_data, result) in self.reap_completions() {
+            if user_data == WAKE_UP {
+                self.wake_poll_armed = false;
+                if result < 0 {
+                    return Err(io::Error::from_raw_os_error(-result));
+                }
+                drain_eventfd(eventfd)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn run_worker(&mut self, shared: &Shared, requests: &mut Requests) -> io::Result<()> {
         if self.r_disabled {
-            self.ring.submitter().register_enable_rings()?;
+            retry_eintr(|| self.ring.submitter().register_enable_rings())?;
         }
         let eventfd = shared
             .eventfd
             .as_ref()
             .expect("the io_uring backend wakes through an eventfd")
             .as_raw_fd();
-        let mut armed = false;
         loop {
             let Requests {
                 free,
                 slots,
                 retries,
                 to_issue,
-                ..
+                outcomes,
             } = &mut *requests;
             let sq_space = {
                 let submission = self.ring.submission();
                 let avail = submission.capacity().saturating_sub(submission.len());
-                if armed {
+                if self.wake_poll_armed {
                     avail
                 } else {
                     avail.saturating_sub(1)
@@ -644,7 +730,7 @@ impl Ring {
             };
             let max_issue = free.len().min(sq_space);
             let mut cancelled = Vec::new();
-            let stop = {
+            let (closing, stop) = {
                 let mut queues = shared.queues.lock();
                 while to_issue.len() < max_issue {
                     let inflight = match retries.pop_front() {
@@ -670,54 +756,93 @@ impl Ring {
                     };
                     to_issue.push(inflight);
                 }
-                queues.closing()
+                let closing = queues.closing();
+                let stop = closing
                     && queues.drained()
                     && retries.is_empty()
                     && to_issue.is_empty()
-                    && free.len() == self.depth
+                    && free.len() == self.depth;
+                (closing, stop)
             };
             dispatch::report(cancelled);
             if stop {
+                if self.wake_poll_armed {
+                    self.retire_wake_poll(shared, eventfd)?;
+                }
                 return Ok(());
+            }
+            // Stage bounced writes via fault-safe memfd copy before pushing SQEs
+            // or consuming slots, so an EFAULT reports cleanly and unwinds stay
+            // consistent if a completion callback panics.
+            let mut staged_addresses = Vec::with_capacity(to_issue.len());
+            let mut staged = Vec::with_capacity(to_issue.len());
+            for inflight in to_issue.drain(..) {
+                let chunk = inflight.chunk;
+                let caller_address = chunk.address + inflight.done;
+                let remaining = chunk.len - inflight.done;
+                let slot = free[free.len() - 1 - staged.len()];
+                let address = if inflight.route.bounced() {
+                    let pool = self
+                        .buffers
+                        .bounce_pool
+                        .as_ref()
+                        .expect("bounce routes have a pool");
+                    assert!(remaining <= self.max_io_bytes);
+                    if chunk.direction == Direction::Write {
+                        if let Err(errno) = pool.copy_from_caller(
+                            slot * self.max_io_bytes,
+                            caller_address,
+                            remaining,
+                        ) {
+                            outcomes.push((chunk, Err(IoError::Os(errno))));
+                            continue;
+                        }
+                        #[cfg(test)]
+                        self.bounce_copies
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pool.address() + slot * self.max_io_bytes
+                } else {
+                    caller_address
+                };
+                staged.push(inflight);
+                staged_addresses.push((address, remaining));
+            }
+            *to_issue = staged;
+            if !outcomes.is_empty() {
+                let mut finished = Vec::new();
+                {
+                    let mut queues = shared.queues.lock();
+                    for (chunk, outcome) in outcomes.drain(..) {
+                        finished.extend(queues.finish(chunk, outcome));
+                    }
+                }
+                shared.work.notify_all();
+                dispatch::report(finished);
+                if to_issue.is_empty() && free.len() == self.depth {
+                    continue;
+                }
             }
             {
                 let mut submission = self.ring.submission();
-                if !armed && !submission.is_full() {
+                if !self.wake_poll_armed && !closing && !submission.is_full() {
                     // POLLIN is level-triggered. A producer that signals
-                    // after the queue check still wakes this poll.
+                    // after the queue check still wakes this poll. Never arm a
+                    // new wake poll after closing is observed: no further work
+                    // can arrive, and Linux 5.10 buffer unregistration waits
+                    // for pending ring requests including PollAdd.
                     let poll = opcode::PollAdd::new(types::Fd(eventfd), libc::POLLIN as _)
                         .build()
                         .user_data(WAKE_UP);
                     // SAFETY: Shared owns the fd and the poll has no write buffer.
                     unsafe { submission.push(&poll) }.expect("the ring has room for the wake-up");
-                    armed = true;
+                    self.wake_poll_armed = true;
                 }
-                for (&inflight, &slot) in to_issue.iter().zip(free.iter().rev()) {
-                    let chunk = inflight.chunk;
-                    let caller_address = chunk.address + inflight.done;
-                    let remaining = chunk.len - inflight.done;
-                    let address = if inflight.route.bounced() {
-                        let bounce_addr =
-                            bounce_slot_addr(&self.buffers.bounce_pool, slot, self.max_io_bytes);
-                        assert!(remaining <= self.max_io_bytes);
-                        if chunk.direction == Direction::Write {
-                            // SAFETY: the caller's piece stays mapped until close.
-                            // The destination is this request's bounce slot.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    caller_address as *const u8,
-                                    bounce_addr as *mut u8,
-                                    remaining,
-                                );
-                            }
-                            #[cfg(test)]
-                            self.bounce_copies
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        bounce_addr
-                    } else {
-                        caller_address
-                    };
+                for ((&inflight, &(address, remaining)), &slot) in to_issue
+                    .iter()
+                    .zip(staged_addresses.iter())
+                    .zip(free.iter().rev())
+                {
                     #[cfg(test)]
                     let (address, remaining) = match &mut self.request_range {
                         Some(range) => range(inflight, address, remaining),
@@ -749,7 +874,7 @@ impl Ring {
                 if user_data != WAKE_UP {
                     return true;
                 }
-                armed = false;
+                self.wake_poll_armed = false;
                 let wake = if result < 0 {
                     Err(io::Error::from_raw_os_error(-result))
                 } else {
@@ -778,7 +903,11 @@ impl Ring {
                     }
                     Err(IoError::Os(libc::EFAULT))
                         if inflight.route == PieceRoute::DirectUnfixed
-                            && is_range_mapped(inflight.chunk.address, inflight.chunk.len) =>
+                            && is_range_accessible(
+                                inflight.chunk.address,
+                                inflight.chunk.len,
+                                inflight.chunk.direction == Direction::Read,
+                            ) =>
                     {
                         match self.buffers.demote_to_bounce(
                             inflight.chunk.piece,
@@ -847,6 +976,7 @@ impl Ring {
             let mut reaped_data = false;
             for (user_data, result) in completions.drain(..) {
                 if user_data == WAKE_UP {
+                    self.wake_poll_armed = false;
                     continue;
                 }
                 let (slot, inflight) =
@@ -893,16 +1023,17 @@ impl Ring {
             return Err(IoError::Os(libc::EIO));
         }
         if n != 0 && inflight.route.bounced() && inflight.chunk.direction == Direction::Read {
-            let bounce_addr = bounce_slot_addr(&self.buffers.bounce_pool, slot, self.max_io_bytes);
-            // SAFETY: the kernel wrote these bytes to this slot, and the caller's
-            // piece remains mapped.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bounce_addr as *const u8,
-                    (inflight.chunk.address + inflight.done) as *mut u8,
-                    n,
-                );
-            }
+            let pool = self
+                .buffers
+                .bounce_pool
+                .as_ref()
+                .expect("bounce routes have a pool");
+            pool.copy_to_caller(
+                slot * self.max_io_bytes,
+                inflight.chunk.address + inflight.done,
+                n,
+            )
+            .map_err(IoError::Os)?;
             #[cfg(test)]
             self.bounce_copies
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1003,7 +1134,11 @@ mod tests {
     use super::*;
     use crate::{
         dispatch::Limits,
-        executor::{new_eventfd, CloseError, Executor, Io, Job, JobReport, SubmitError},
+        executor::{
+            new_eventfd, Backend, CloseError, Executor, ExecutorConfig, Io, Job, JobReport,
+            SubmitError,
+        },
+        memory::Memory,
     };
 
     const DEPTH: usize = 2;
@@ -1943,29 +2078,60 @@ mod tests {
 
     #[test]
     fn unmapped_efault_after_direct_success_propagates_without_bouncing() {
+        const HOLE: usize = 32 * 1024 * 1024;
+        struct PartialMapping {
+            base: *mut libc::c_void,
+            len: usize,
+        }
+        impl Drop for PartialMapping {
+            fn drop(&mut self) {
+                // SAFETY: unmaps only the remaining owned prefix.
+                unsafe { libc::munmap(self.base, self.len) };
+            }
+        }
+        // SAFETY: sysconf takes a constant and does not dereference a pointer.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let prefix = page_size.max(ALIGNMENT);
+        let total = prefix + HOLE;
+        // SAFETY: fresh anonymous mapping sized for OS page alignment plus a 32 MiB hole.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let mut mapping = PartialMapping { base, len: total };
+        // SAFETY: `base..base+prefix` is mapped and writable.
+        unsafe { std::ptr::write_bytes(base.cast::<u8>(), 0x5a, ALIGNMENT) };
+
         let scratch = ScratchFile::new("unmapped-after-direct");
         let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
-        let mut memory = Memory::map(2 * ALIGNMENT).unwrap();
-        memory.write_at(0, &vec![0x5au8; ALIGNMENT]);
-        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let pieces = Pieces::new(&[(base as usize, prefix + page_size)]).unwrap();
         let ring = unfixed_ring(&file, &pieces, false);
         let copies = ring.bounce_copies.clone();
         let worker = Worker::start(ring);
         let first_io = Io {
             file_offset: 0,
-            address: memory.address(),
+            address: base as usize,
             len: ALIGNMENT,
         };
         assert_eq!(worker.run(&pieces, Direction::Write, first_io), Ok(()));
         assert_eq!(copies.load(Ordering::Relaxed), 0);
-        // Unmap the second page after startup and verify EFAULT propagates
-        // without trying to bounce-copy an unmapped address.
-        let second_addr = memory.address() + ALIGNMENT;
-        // SAFETY: second_addr..second_addr+ALIGNMENT is the second half of `memory`.
+
+        // Unmap the 32 MiB suffix so parallel tests are unlikely to reclaim the VA.
+        let second_addr = base as usize + prefix;
+        // SAFETY: `second_addr..second_addr+HOLE` is the upper region owned by `mapping`.
         assert_eq!(
-            unsafe { libc::munmap(second_addr as *mut libc::c_void, ALIGNMENT) },
+            unsafe { libc::munmap(second_addr as *mut libc::c_void, HOLE) },
             0
         );
+        mapping.len = prefix;
+
         let second_io = Io {
             file_offset: 0,
             address: second_addr,
@@ -1976,8 +2142,6 @@ mod tests {
             Err(IoError::Os(libc::EFAULT))
         );
         assert_eq!(copies.load(Ordering::Relaxed), 0);
-        // Leak `memory` so Drop does not double-munmap the second page.
-        std::mem::forget(memory);
     }
 
     #[test]
@@ -2021,8 +2185,8 @@ mod tests {
     }
 
     #[test]
-    fn teardown_unregister_retries_eintr_and_accepts_enxio() {
-        for first_err in [libc::EINTR, libc::ENXIO] {
+    fn teardown_unregister_retries_eintr_accepts_enxio_and_bounds_eintr_retries() {
+        for (first_err, expected_calls) in [(libc::EINTR, 2usize), (libc::ENXIO, 1usize)] {
             let scratch = ScratchFile::new(&format!("teardown-unregister-{first_err}"));
             let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
             let memory = Memory::map(ALIGNMENT).unwrap();
@@ -2036,10 +2200,10 @@ mod tests {
                 })
                 .unwrap();
             let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
-            let mut calls = 0usize;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_cb = calls.clone();
             ring.unregister = Some(Box::new(move |_| {
-                calls += 1;
-                if calls == 1 {
+                if calls_cb.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err(io::Error::from_raw_os_error(first_err))
                 } else {
                     Ok(())
@@ -2049,10 +2213,40 @@ mod tests {
             let file_lifetime = spawn_ring(&executor, file, ring);
 
             assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
             assert!(!shared.unretired());
             assert!(ring_lifetime.upgrade().is_none());
             assert!(file_lifetime.upgrade().is_none());
         }
+
+        // Continuous EINTR must hit MAX_EINTR_RETRIES and degrade to Unretired
+        // instead of livelocking teardown.
+        let scratch = ScratchFile::new("teardown-unregister-eintr-cap");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring =
+            Ring::with_buffer_registration(&file, &pieces, DEPTH, MAX_IO_BYTES, |_, iovecs| {
+                if iovecs[0].iov_base as usize == memory.address() {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                Ok(())
+            })
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        ring.unregister = Some(Box::new(move |_| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        }));
+        let (executor, shared) = ring_executor(&file, &pieces);
+        spawn_ring(&executor, file, ring);
+        assert_eq!(
+            executor.close(Duration::from_secs(10)),
+            Err(CloseError::Unretired)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_EINTR_RETRIES + 1);
+        assert!(shared.unretired());
     }
 
     #[test]
@@ -2707,5 +2901,228 @@ mod tests {
             assert_eq!(report.queued, None);
         }
         assert_eq!(std::fs::read(&scratch.0).unwrap(), payload[..ALIGNMENT]);
+    }
+
+    #[test]
+    fn demote_to_bounce_reuses_existing_bounce_fixed_pool() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+        ];
+        // Piece 0 fails registration with EFAULT -> registers bounce pool as
+        // BounceFixed(0). Piece 1 falls back to DirectUnfixed on ENOMEM.
+        let mut buffers = Buffers::register(
+            &input,
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                if iovecs.iter().any(|iov| iov.iov_base == input[0].iov_base) {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                if iovecs.iter().any(|iov| iov.iov_base == input[1].iov_base) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            buffers.piece_routes,
+            [PieceRoute::BounceFixed(0), PieceRoute::DirectUnfixed]
+        );
+        let bounce_addr = buffers.bounce_pool.as_ref().unwrap().address();
+        buffers.demote_to_bounce(1, DEPTH, MAX_IO_BYTES).unwrap();
+        assert_eq!(
+            buffers.piece_routes,
+            [PieceRoute::BounceFixed(0), PieceRoute::BounceFixed(0)]
+        );
+        assert_eq!(buffers.bounce_pool.as_ref().unwrap().address(), bounce_addr);
+    }
+
+    #[test]
+    fn normal_close_retires_armed_wake_poll_before_unregister() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
+        let scratch = ScratchFile::new("close-retires-wake-poll");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let payload = vec![0x6du8; ALIGNMENT];
+        std::fs::write(&scratch.0, &payload).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let fixed = has_memlock(&[ALIGNMENT]);
+        let mut ring =
+            Ring::with_buffer_registration(&file, &pieces, 1, ALIGNMENT, |ring, iovecs| {
+                if !fixed {
+                    return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                }
+                // SAFETY: caller mapping stays valid until close completes.
+                unsafe { ring.submitter().register_buffers(iovecs) }
+            })
+            .unwrap();
+        let (executor, shared) = ring_executor(&file, &pieces);
+        let (started_tx, started) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let mut wait_calls = 0usize;
+        ring.wait = Some(Box::new(move |ring, _| {
+            wait_calls += 1;
+            if wait_calls == 1 {
+                // First submit submits both the armed wake PollAdd and the read SQE.
+                // Hold the worker until close() has closed the queues and woken eventfd,
+                // then reap ONLY the wake CQE first so the next loop runs while closing
+                // with the read still in flight, ensuring no second PollAdd is armed.
+                let n = ring.submit_and_wait(1)?;
+                started_tx.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+                return Ok(n);
+            }
+            ring.submit_and_wait(1)
+        }));
+        // Force reaping one CQE at a time so WAKE_UP and data CQE are processed
+        // on separate turns (reproducing the Linux 5.10 PollAdd re-arm hazard).
+        ring.completion_batch_size = 1;
+        let (done_tx, done) = mpsc::channel();
+        executor
+            .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                done_tx.send(report.outcome).unwrap();
+            })
+            .unwrap();
+        let file_lifetime = spawn_ring(&executor, file, ring);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let closer_shared = shared.clone();
+        let close_thread = thread::spawn(move || executor.close(Duration::from_secs(10)));
+        // Wait until close() has set queues.closing() and written to eventfd.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closer_shared.queues.lock().closing() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        assert_eq!(close_thread.join().unwrap(), Ok(()));
+        assert!(!shared.unretired());
+        assert!(file_lifetime.upgrade().is_none());
+        let mut actual = vec![0u8; ALIGNMENT];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, payload);
+
+        // Also exercise the race where `queues.close()` is observed before
+        // `eventfd` is signalled, leaving `wake_poll_armed == true` with
+        // eventfd == 0 at `stop`: `retire_wake_poll` must signal and reap
+        // WAKE_UP itself before `unregister_buffers()`.
+        let scratch2 = ScratchFile::new("close-retires-unsignalled-wake-poll");
+        let file2 = DiskFile::create(&scratch2.0, ALIGNMENT as u64).unwrap();
+        std::fs::write(&scratch2.0, &payload).unwrap();
+        let memory2 = Memory::map(ALIGNMENT).unwrap();
+        let pieces2 = Pieces::new(&[(memory2.address(), memory2.size())]).unwrap();
+        let mut ring2 =
+            Ring::with_buffer_registration(&file2, &pieces2, 1, ALIGNMENT, |ring, iovecs| {
+                if !fixed {
+                    return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                }
+                // SAFETY: caller mapping stays valid until close completes.
+                unsafe { ring.submitter().register_buffers(iovecs) }
+            })
+            .unwrap();
+        let (executor2, shared2) = ring_executor(&file2, &pieces2);
+        let close_shared2 = shared2.clone();
+        ring2.on_completion = Some(Box::new(move |_, _, _| {
+            // Mark queues closing without signalling eventfd, so the next loop
+            // reaches `stop == true` with `wake_poll_armed == true` and eventfd == 0.
+            let _ = close_shared2.queues.lock().close();
+        }));
+        let (done2_tx, done2) = mpsc::channel();
+        executor2
+            .submit(read_job(memory2.address(), 0, ALIGNMENT), move |report| {
+                done2_tx.send(report.outcome).unwrap();
+            })
+            .unwrap();
+        let file2_lifetime = spawn_ring(&executor2, file2, ring2);
+        assert_eq!(
+            done2.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        assert_eq!(executor2.close(Duration::from_secs(10)), Ok(()));
+        assert!(!shared2.unretired());
+        assert!(file2_lifetime.upgrade().is_none());
+    }
+
+    #[test]
+    fn real_mixed_rw_ro_vma_transfers_via_bounce_and_rejects_ro_read_with_efault() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
+        // SAFETY: sysconf takes a constant and does not dereference a pointer.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let scratch = ScratchFile::new("real-mixed-rw-ro-vma");
+        let file = DiskFile::create(&scratch.0, (2 * page_size) as u64).unwrap();
+        let mut memory = Memory::map(2 * page_size).unwrap();
+        let first_payload = vec![0x31u8; page_size];
+        let second_payload = vec![0x7eu8; page_size];
+        memory.write_at(0, &first_payload);
+        memory.write_at(page_size, &second_payload);
+        // Protect the second page as read-only: fixed registration hits real
+        // EFAULT on piece 0 and routes it to bounce, while DirectUnfixed reads
+        // into the read-only suffix also hit EFAULT.
+        // SAFETY: second page is owned by `memory`.
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    (memory.address() + page_size) as *mut libc::c_void,
+                    page_size,
+                    libc::PROT_READ,
+                )
+            },
+            0
+        );
+
+        let config = ExecutorConfig {
+            backend: Backend::IoUring,
+            queue_depth: 2,
+            write_queue_depth: 1,
+            max_io_bytes: 2 * page_size,
+            write_bytes_per_second: 1 << 30,
+        };
+        let executor = Executor::start(file, &[(memory.address(), memory.size())], config).unwrap();
+        let run_job = |job: Job| {
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(job, move |report| tx.send(report.outcome).unwrap())
+                .unwrap();
+            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+
+        // 1. Write spanning both the RW prefix and RO suffix succeeds via bounce.
+        assert_eq!(
+            run_job(Job {
+                direction: Direction::Write,
+                ios: vec![Io {
+                    file_offset: 0,
+                    address: memory.address(),
+                    len: 2 * page_size,
+                }],
+            }),
+            Ok(())
+        );
+        let disk = std::fs::read(&scratch.0).unwrap();
+        assert_eq!(&disk[..page_size], &first_payload);
+        assert_eq!(&disk[page_size..], &second_payload);
+
+        // 2. Read into the RW prefix succeeds and recovers the suffix data at offset page_size.
+        memory.write_at(0, &vec![0u8; page_size]);
+        assert_eq!(
+            run_job(read_job(memory.address(), page_size, page_size)),
+            Ok(())
+        );
+        let mut actual = vec![0u8; page_size];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, second_payload);
+
+        // 3. Read into the RO suffix MUST fail cleanly with EFAULT (never SIGSEGV).
+        assert_eq!(
+            run_job(read_job(memory.address() + page_size, 0, page_size)),
+            Err(IoError::Os(libc::EFAULT))
+        );
+        assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
     }
 }

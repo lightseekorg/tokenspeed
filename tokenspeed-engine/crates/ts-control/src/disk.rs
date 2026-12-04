@@ -273,6 +273,11 @@ impl DiskTier {
         let mut regions = vec![(host.base, host.len)];
         regions.extend(ring.iter().map(|ring| (ring.address(), ring.size())));
         let executor = Arc::new(Executor::start(file, &regions, settings.executor)?);
+        if let Some(ring) = &ring {
+            // Keep the peer staging ring mapped until shutdown confirms every
+            // worker exited and every kernel I/O retired.
+            executor.retain_until_retired(Arc::clone(ring));
+        }
         tracing::info!(
             file = %settings.file.display(),
             bytes = settings.file_bytes,
@@ -448,8 +453,14 @@ impl DiskTier {
         })
     }
 
+    /// Attach an ownership lease (for example the Python Host cache pool)
+    /// that stays alive until the Disk executor confirms shutdown retirement.
+    pub fn retain_until_retired(&self, lease: impl std::any::Any + Send + Sync + 'static) {
+        self.executor.retain_until_retired(lease);
+    }
+
     /// Cancel what is queued and wait for what runs to retire.
-    pub fn close(&mut self, timeout: Duration) -> Result<(), ts_disk::executor::CloseError> {
+    pub fn close(&mut self, timeout: Duration) -> Result<(), ts_disk::CloseError> {
         self.executor.close(timeout)
     }
 }

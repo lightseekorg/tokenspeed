@@ -701,12 +701,14 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The L3 tier: this rank's executor and the replica's agreement.
     l3: Option<Tier>,
     l3_metrics: Option<L3Metrics>,
+    /// Peer sharing drops before `disk` so its push workers release their
+    /// executor and staging-ring references before `DiskTier` closes.
+    peer: Option<Peer>,
     /// The Disk tier: this rank's executor and the replica's agreement.
     disk: Option<DiskTier>,
     disk_metrics: Option<DiskMetrics>,
     /// The shared L2 pool: this rank's client and the writes in flight there.
     shared_l2: Option<Pool>,
-    peer: Option<Peer>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
     /// Admissions waiting for their grammars to compile, in arrival order.

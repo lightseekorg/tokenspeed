@@ -21,7 +21,12 @@
 //! Page-aligned anonymous memory, mapped for the process: the staging a
 //! peer push reads disk blocks into before it sends them.
 
-use std::{io, ptr::NonNull};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    ptr::NonNull,
+};
 
 /// Whether Linux VMAs cover the entire range, regardless of access permissions.
 pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
@@ -47,6 +52,257 @@ pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
     // SAFETY: msync takes a virtual address and length, which need not be mapped.
     // With flags 0 it checks VMA coverage without accessing pages or syncing data.
     unsafe { libc::msync(page_start as *mut libc::c_void, aligned_len, 0) == 0 }
+}
+
+/// Whether Linux VMAs cover the entire range with the required CPU access
+/// permission (`r` always, plus `w` when `writable` is true).
+///
+/// Falls back to [`is_range_mapped`] if `/proc/self/maps` cannot be read;
+/// bounce transfers still perform fault-safe copies through [`BounceMemory`].
+pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) -> bool {
+    if len == 0 {
+        return false;
+    }
+    // SAFETY: sysconf takes a constant and does not dereference a pointer.
+    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .expect("sysconf(_SC_PAGESIZE)");
+    assert!(
+        page_size.is_power_of_two(),
+        "page size must be a power of two"
+    );
+    let page_mask = page_size - 1;
+    let page_start = address & !page_mask;
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let Some(aligned_end) = end.checked_add(page_mask).map(|end| end & !page_mask) else {
+        return false;
+    };
+    let Ok(maps) = File::open("/proc/self/maps") else {
+        return is_range_mapped(address, len);
+    };
+    let mut covered = page_start;
+    for line in BufReader::new(maps).lines() {
+        let Ok(line) = line else {
+            return is_range_mapped(address, len);
+        };
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some((vma_start, vma_end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(vma_start), Ok(vma_end)) = (
+            usize::from_str_radix(vma_start, 16),
+            usize::from_str_radix(vma_end, 16),
+        ) else {
+            continue;
+        };
+        if vma_end <= covered {
+            continue;
+        }
+        if vma_start > covered {
+            return false;
+        }
+        let perm_bytes = perms.as_bytes();
+        let has_read = perm_bytes.first() == Some(&b'r');
+        let has_write = perm_bytes.get(1) == Some(&b'w');
+        if !has_read || (writable && !has_write) {
+            return false;
+        }
+        covered = vma_end.min(aligned_end);
+        if covered == aligned_end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Page-aligned bounce storage backed by an anonymous `memfd` shared mapping.
+///
+/// Direct I/O (`O_DIRECT` / `io_uring` fixed buffers) targets the mapped
+/// address, while copies to and from caller addresses go through `pread` /
+/// `pwrite` on the backing `memfd`. Because the kernel copies via
+/// `copy_to_user` / `copy_from_user`, device-pinned `VM_PFNMAP`/`VM_IO`
+/// mappings remain supported while unmapped, read-only, `PROT_NONE`, or
+/// concurrently unmapped caller ranges return `EFAULT` instead of `SIGSEGV`.
+#[derive(Debug)]
+pub(crate) struct BounceMemory {
+    base: NonNull<u8>,
+    size: usize,
+    fd: OwnedFd,
+}
+
+// SAFETY: the mapping and memfd are owned by this value and only accessed on
+// disjoint slots by the owning worker.
+unsafe impl Send for BounceMemory {}
+// SAFETY: shared references only read immutable address/size metadata or issue
+// positioned pread/pwrite syscalls on disjoint offsets.
+unsafe impl Sync for BounceMemory {}
+
+impl BounceMemory {
+    pub(crate) fn map(size: usize) -> io::Result<Self> {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an empty bounce mapping",
+            ));
+        }
+        let off_size = libc::off_t::try_from(size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bounce mapping too large"))?;
+        // SAFETY: static NUL-terminated name with MFD_CLOEXEC.
+        let raw_fd = unsafe { libc::memfd_create(c"ts-disk-bounce".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a fresh descriptor just returned by memfd_create.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        loop {
+            // SAFETY: `fd` is owned and `off_size` is positive.
+            if unsafe { libc::ftruncate(fd.as_raw_fd(), off_size) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        // SAFETY: maps the memfd we just sized; MAP_SHARED shares the exact
+        // shmem page-cache pages between DMA/O_DIRECT and pread/pwrite copies.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: `base..base+size` is the mapping just created above.
+        unsafe {
+            let _ = libc::madvise(base, size, libc::MADV_NOHUGEPAGE);
+            if libc::madvise(base, size, libc::MADV_DONTFORK) != 0 {
+                tracing::warn!(
+                    error = %io::Error::last_os_error(),
+                    "madvise(MADV_DONTFORK) failed on disk bounce memory"
+                );
+            }
+        }
+        Ok(Self {
+            base: NonNull::new(base.cast()).expect("mmap returns a non-null mapping"),
+            size,
+            fd,
+        })
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.base.as_ptr() as usize
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Fault-safe copy from caller memory into this bounce pool at `offset`.
+    pub(crate) fn copy_from_caller(
+        &self,
+        offset: usize,
+        caller_address: usize,
+        len: usize,
+    ) -> Result<(), i32> {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.size),
+            "bounce write past the mapping"
+        );
+        let mut copied = 0;
+        while copied < len {
+            let file_off =
+                libc::off_t::try_from(offset + copied).expect("bounce offset fits off_t");
+            // SAFETY: `self.fd` is owned and `pwrite` accesses caller memory
+            // through kernel `copy_from_user`, returning EFAULT on invalid pages.
+            let written = unsafe {
+                libc::pwrite(
+                    self.fd.as_raw_fd(),
+                    (caller_address + copied) as *const libc::c_void,
+                    len - copied,
+                    file_off,
+                )
+            };
+            if written < 0 {
+                let errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return Err(errno);
+            }
+            if written == 0 {
+                return Err(libc::EFAULT);
+            }
+            copied += written as usize;
+        }
+        Ok(())
+    }
+
+    /// Fault-safe copy from this bounce pool at `offset` into caller memory.
+    pub(crate) fn copy_to_caller(
+        &self,
+        offset: usize,
+        caller_address: usize,
+        len: usize,
+    ) -> Result<(), i32> {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.size),
+            "bounce read past the mapping"
+        );
+        let mut copied = 0;
+        while copied < len {
+            let file_off =
+                libc::off_t::try_from(offset + copied).expect("bounce offset fits off_t");
+            // SAFETY: `self.fd` is owned and `pread` writes caller memory
+            // through kernel `copy_to_user`, returning EFAULT on invalid or
+            // read-only pages.
+            let read = unsafe {
+                libc::pread(
+                    self.fd.as_raw_fd(),
+                    (caller_address + copied) as *mut libc::c_void,
+                    len - copied,
+                    file_off,
+                )
+            };
+            if read < 0 {
+                let errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return Err(errno);
+            }
+            if read == 0 {
+                return Err(libc::EFAULT);
+            }
+            copied += read as usize;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BounceMemory {
+    fn drop(&mut self) {
+        // SAFETY: unmaps the mapping created in `map`; `self.fd` drops after.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast(), self.size);
+        }
+    }
 }
 
 /// An anonymous private mapping, unmapped on drop.

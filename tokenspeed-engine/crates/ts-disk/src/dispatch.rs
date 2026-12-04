@@ -27,6 +27,7 @@
 //! then take at most `write_depth` of the `depth` requests in flight.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
@@ -49,16 +50,25 @@ pub(crate) type Finished = Vec<(Done, JobReport)>;
 /// Deliver the whole batch before propagating a callback panic. Returns true
 /// if a panic was caught while the reporting thread was already unwinding.
 pub(crate) fn report(finished: Finished) -> bool {
+    report_with_on_panic(finished, || {})
+}
+
+/// Like [`report`], invoking `on_panic` as soon as each callback panic is
+/// caught so callers can record fault state before later callbacks run.
+pub(crate) fn report_with_on_panic(finished: Finished, mut on_panic: impl FnMut()) -> bool {
     let mut first_panic = None;
     for (done, report) in finished {
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| done(report))) {
+            on_panic();
             if first_panic.is_none() {
                 first_panic = Some(payload);
             } else {
-                tracing::error!(
-                    panic = panic_message(payload.as_ref()),
-                    "additional disk completion callback panicked"
-                );
+                log_error_contained(|| {
+                    tracing::error!(
+                        panic = panic_message(payload.as_ref()),
+                        "additional disk completion callback panicked"
+                    );
+                });
                 discard_panic(payload);
             }
         }
@@ -69,10 +79,12 @@ pub(crate) fn report(finished: Finished) -> bool {
     if !thread::panicking() {
         panic::resume_unwind(payload);
     }
-    tracing::error!(
-        panic = panic_message(payload.as_ref()),
-        "disk completion callback panicked while thread is already unwinding"
-    );
+    log_error_contained(|| {
+        tracing::error!(
+            panic = panic_message(payload.as_ref()),
+            "disk completion callback panicked while thread is already unwinding"
+        );
+    });
     discard_panic(payload);
     true
 }
@@ -87,11 +99,46 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
+/// Run diagnostic logging without allowing a panicking subscriber to unwind
+/// across panic-handling or teardown paths.
+pub(crate) fn log_error_contained(log: impl FnOnce()) {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(log)) {
+        forget_opaque_panic(payload);
+    }
+}
+
+/// Release standard string panic payloads while leaking arbitrary user payload
+/// types so teardown threads (such as the reaper) never run user destructors
+/// or install thread-local destructors.
+pub(crate) fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
+    match payload.downcast::<String>() {
+        Ok(msg) => drop(msg),
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(msg) => drop(msg),
+            Err(payload) => std::mem::forget(payload),
+        },
+    }
+}
+
 pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
     // A panic payload can have a destructor that panics as well.
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-        tracing::error!("disk panic payload panicked during Drop; leaking payload");
-        std::mem::forget(payload);
+    if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        let msg = if let Some(&s) = secondary.downcast_ref::<&'static str>() {
+            Cow::Borrowed(s)
+        } else if let Some(s) = secondary.downcast_ref::<String>() {
+            Cow::Owned(s.clone())
+        } else {
+            Cow::Borrowed("<non-string panic payload>")
+        };
+        // Forget opaque payloads before logging so a panicking subscriber
+        // cannot unwind and execute the secondary payload's Drop either.
+        forget_opaque_panic(secondary);
+        log_error_contained(|| {
+            tracing::error!(
+                panic = msg.as_ref(),
+                "disk panic payload panicked during Drop; leaking payload"
+            );
+        });
     }
 }
 
