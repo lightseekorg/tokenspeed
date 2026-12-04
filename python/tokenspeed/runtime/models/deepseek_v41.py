@@ -766,12 +766,18 @@ def _decode_all_reduce_rows() -> int:
     """Rows of the largest decode or verify forward: the batch bound times
     the verify width, which also bounds the DSpark draft's query rows."""
     args = global_server_args_dict
-    rows = max(
-        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
-    )
+    rows = _decode_requests()
     if args["speculative_algorithm"]:
         rows *= int(args["speculative_num_draft_tokens"])
     return rows
+
+
+def _decode_requests() -> int:
+    """Requests of the largest decode forward (``max_num_seqs`` per DP rank)."""
+    args = global_server_args_dict
+    return max(
+        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
+    )
 
 
 def _max_forward_tokens() -> int:
@@ -3947,14 +3953,9 @@ def _v41_greedy_exchange_sizes(local_vocab: int) -> tuple[int, int]:
     """
     from tokenspeed_kernel.ops.sampling.triton import dspark_block_candidate_tiles
 
-    args = global_server_args_dict
-    requests = max(
-        int(args["max_cudagraph_capture_size"] or 0),
-        int(args["max_num_seqs"] or 0),
-    )
-    verify_rows = requests * max(1, int(args["speculative_num_draft_tokens"] or 0))
+    requests = _decode_requests()
     tiles = dspark_block_candidate_tiles(local_vocab)
-    return verify_rows, (requests + requests % 2) * tiles * 8
+    return _decode_all_reduce_rows(), (requests + requests % 2) * tiles * 8
 
 
 class DeepseekV41ForCausalLM(BaseCausalLM):

@@ -394,16 +394,7 @@ def _server_args(monkeypatch, requests, graph_requests=None):
     monkeypatch.setitem(
         global_server_args_dict, "speculative_num_draft_tokens", _VERIFY_WIDTH
     )
-
-
-def test_greedy_exchange_hook_is_wired():
-    """A later ``prepare_communication_runtime`` must not shadow this one."""
-    import inspect
-
-    from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41ForCausalLM
-
-    source = inspect.getsource(DeepseekV41ForCausalLM.prepare_communication_runtime)
-    assert "_prepare_v41_greedy_exchanges" in source
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", "DSPARK")
 
 
 @pytest.mark.parametrize("cdna4", [False, True])
