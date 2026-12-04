@@ -123,7 +123,6 @@ public:
         }
         refresh(&node);
         if (recovery_index_) node.recovery = recovery_index_->Register(hash, node.num_tokens);
-        ++mutation_version_;
         return true;
     }
 
@@ -133,7 +132,6 @@ public:
         if (it == nodes_.end()) {
             return;
         }
-        ++mutation_version_;
         Node& node = it->second;
         const bool was_present = present(node);
         node.residency = residency;
@@ -318,21 +316,10 @@ public:
     }
     double Watermark() const { return watermark_; }
     double HostWatermark() const { return host_watermark_; }
-    void CommitHostWatermark(double value) {
-        if (value > host_watermark_) {
-            host_watermark_ = value;
-            ++mutation_version_;
-        }
-    }
-    void CommitWatermark(double watermark) {
-        if (watermark > watermark_) {
-            watermark_ = watermark;
-            ++mutation_version_;
-        }
-    }
+    void CommitHostWatermark(double value) { host_watermark_ = std::max(host_watermark_, value); }
+    void CommitWatermark(double watermark) { watermark_ = std::max(watermark_, watermark); }
     void Apply(const CheckpointUseEvent& event) noexcept {
         if (auto it = nodes_.find(event.hash); it != nodes_.end()) {
-            ++mutation_version_;
             if (gds_enabled_ && spdlog::should_log(spdlog::level::debug)) {
                 const auto cause = event.cause == CheckpointUseEvent::Cause::kLastRelease ? "last_release"
                                    : event.cause == CheckpointUseEvent::Cause::kPeerUse   ? "peer_use"
@@ -352,7 +339,6 @@ public:
 
     void Clear() {
         ++generation_;
-        ++mutation_version_;
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
@@ -369,7 +355,6 @@ public:
 
     std::int32_t LeafDistance() const { return leaf_distance_; }
     std::size_t Size() const { return nodes_.size(); }
-    std::uint64_t MutationVersion() const noexcept { return mutation_version_; }
     std::size_t PrefixSegments() const { return prefixes_.size(); }
     bool Contains(const ContentHash& hash) const { return nodes_.contains(hash); }
 
@@ -594,7 +579,6 @@ private:
         releasePrefix(node.full_prefix);
         nodes_.erase(it);
         refresh(parent);
-        ++mutation_version_;
     }
 
     // The segment of the last full page, and how many leading pages were
@@ -721,7 +705,6 @@ private:
     }
 
     std::uint64_t generation_{0};
-    std::uint64_t mutation_version_{0};
     bool gds_enabled_{false};
     RecoveryIndex* recovery_index_{nullptr};
     double watermark_{0};

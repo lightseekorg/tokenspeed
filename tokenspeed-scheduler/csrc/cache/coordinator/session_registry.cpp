@@ -60,10 +60,7 @@ void SessionRegistry::Access::release() noexcept {
 SessionCacheOwner SessionRegistry::acquireOwnerTag(const std::string& id, OwnerTags& tags) {
     auto& weak = tags[id];
     if (auto tag = weak.lock(); tag && !tag->ended) {
-        if (tag->demoted) {
-            tag->demoted = false;
-            ++mutation_version_;
-        }
+        tag->demoted = false;
         return tag;
     }
     auto tag = std::make_shared<SessionCacheTag>();
@@ -88,10 +85,7 @@ SessionRegistry::DemotedOwners SessionRegistry::demote(const std::vector<std::st
             tags.erase(it);
             continue;
         }
-        if (!tag->demoted) {
-            tag->demoted = true;
-            ++mutation_version_;
-        }
+        tag->demoted = true;
         tag->ended = tag->ended || ended;
         demoted.tags.insert(tag.get());
         demoted.owners.push_back(std::move(tag));

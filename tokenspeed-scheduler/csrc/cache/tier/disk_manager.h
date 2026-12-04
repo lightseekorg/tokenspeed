@@ -25,7 +25,6 @@
 #include <map>
 #include <optional>
 #include <span>
-#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -109,38 +108,6 @@ public:
     std::uint64_t DroppedCleanings() const { return dropped_cleanings_; }
 
 private:
-    struct HostStateFingerprint {
-        std::uint64_t host_pool_version{0};
-        std::uint64_t host_index_version{0};
-        std::uint64_t boundary_version{0};
-        std::uint64_t checkpoint_version{0};
-        std::uint64_t session_version{0};
-        std::uint64_t num_admissions{0};
-        std::uint64_t failed_reads{0};
-        std::uint64_t failed_writes{0};
-
-        bool operator==(const HostStateFingerprint&) const = default;
-    };
-
-    struct CleaningStateFingerprint {
-        HostStateFingerprint host;
-        std::uint64_t disk_pool_version{0};
-        std::uint64_t disk_index_version{0};
-        std::uint64_t device_pool_version{0};
-        std::uint64_t device_index_version{0};
-        std::uint64_t transfer_version{0};
-
-        bool operator==(const CleaningStateFingerprint&) const = default;
-    };
-
-    struct PeerUnpinVersions {
-        std::uint64_t host{0};
-        std::uint64_t disk{0};
-        std::uint64_t device{0};
-
-        bool operator==(const PeerUnpinVersions&) const = default;
-    };
-
     struct Ticket {
         struct Branch {
             std::size_t first_row{0};
@@ -191,20 +158,12 @@ private:
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
     bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
-    HostStateFingerprint hostStateFingerprint() const;
-    CleaningStateFingerprint cleaningStateFingerprint(const HostStateFingerprint& host_fp) const;
-    PeerUnpinVersions peerUnpinVersions() const;
-    void resetCleaningCaches();
 
     CacheCoordinator& coordinator_;
     const DiskConfig config_;
     std::map<std::uint64_t, Ticket> operations_;
     std::vector<DiskOperation> commands_;
     std::uint64_t next_id_{1};
-    std::uint64_t transfer_version_{0};
-    std::optional<CleaningStateFingerprint> idle_fingerprint_;
-    std::optional<CleaningStateFingerprint> placement_retry_fingerprint_;
-    std::unordered_set<ContentHash> unplaceable_tips_;
     std::uint64_t written_blocks_{0};
     std::uint64_t read_blocks_{0};
     std::uint64_t failed_reads_{0};

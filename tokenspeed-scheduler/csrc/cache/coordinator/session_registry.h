@@ -98,19 +98,17 @@ public:
     // The cache group ids with a tag on record, live or expired and not yet
     // swept (accounting only).
     std::size_t NumCacheGroupTags() const { return cache_group_tags_.size(); }
-    std::uint64_t MutationVersion() const noexcept { return mutation_version_; }
 
 private:
     using OwnerTags = std::unordered_map<std::string, std::weak_ptr<SessionCacheTag>>;
 
     SessionCacheOwner acquireOwnerTag(const std::string& id, OwnerTags& tags);
-    DemotedOwners demote(const std::vector<std::string>& ids, bool ended, OwnerTags& tags);
+    static DemotedOwners demote(const std::vector<std::string>& ids, bool ended, OwnerTags& tags);
 
     std::unordered_map<std::uint64_t, SessionCacheOwner> access_;
     OwnerTags session_tags_;
     OwnerTags cache_group_tags_;
     std::size_t tags_since_sweep_{0};
-    std::uint64_t mutation_version_{0};
 };
 
 // The handle a request holds for its access epoch's registration.

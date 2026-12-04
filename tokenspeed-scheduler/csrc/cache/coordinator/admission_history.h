@@ -47,7 +47,6 @@ public:
     std::uint64_t IssueAccessEpoch() { return ++next_access_epoch_; }
     // The newest epoch issued; 0 before any.
     std::uint64_t LatestAccessEpoch() const { return next_access_epoch_; }
-    std::uint64_t NumAdmissions() const noexcept { return num_admissions_; }
     // A new request's admission at `access_epoch`.
     void RecordAdmission(std::uint64_t access_epoch);
     // A resume from a checkpoint last used at `last_used_epoch`.

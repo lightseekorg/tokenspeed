@@ -418,14 +418,12 @@ public:
     }
 
     std::size_t Size() const { return nodes_.size(); }
-    std::uint64_t MutationVersion() const noexcept { return mutation_version_; }
 
     // The published tail boundaries. A tail's hint leaves with its node.
     const TailTable& Tails() const noexcept { return tails_; }
     // TailTable::Add: the tail the per-prior cap dropped, if any.
     std::optional<TailTable::Tail> RecordTail(const ContentHash& prior, std::int32_t tail_tokens,
                                               const ContentHash& hash) {
-        ++mutation_version_;
         return tails_.Add(prior, tail_tokens, hash);
     }
     bool TouchTail(const ContentHash& hash) { return tails_.Touch(hash); }
@@ -458,7 +456,6 @@ public:
     // and the queued candidates go too.
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
-        ++mutation_version_;
         tails_.Clear();
         dead_candidates_.clear();
     }
@@ -482,7 +479,6 @@ private:
     // duplicate membership into the tree's count. Returns whether a
     // checkpoint mark flipped.
     bool apply(const Hold& hold, std::int32_t delta) noexcept {
-        ++mutation_version_;
         Node& node = *hold.node_;
         if (hold.kind_ == Hold::Kind::kEntry && hold.tier_ == kDevice && !hold.state_ && !hold.paired_) {
             // A Device entry that is no State checkpoint and pairs with no
@@ -613,11 +609,9 @@ private:
             if (node.boundary_tokens == 0 && boundary_tokens > 0) {
                 node.boundary_tokens = boundary_tokens;
                 node.tail_tokens = tail_tokens;
-                ++mutation_version_;
             }
             return node;
         }
-        ++mutation_version_;
         if (!inserted) {
             // An existing root is about to acquire its known parent.
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : first_root_) = node.next_sibling;
@@ -715,7 +709,6 @@ private:
 
     // Takes a childless node nothing holds out of the tree, with its tail hint.
     void erase(Node& node) noexcept {
-        ++mutation_version_;
         FatalCheck(unheld(node) && node.first_child == nullptr && node.closed_pairs_ == 0 &&
                        !node.HasCheckpointBoundaryInSubtree(),
                    "only a childless node nothing holds leaves the tree");
@@ -772,7 +765,6 @@ private:
     Node* last_host_leaf_{nullptr};
     // How many nodes have HasHostKvDuplicate.
     std::int32_t host_kv_duplicates_{0};
-    std::uint64_t mutation_version_{0};
     TailTable tails_;
     std::deque<ContentHash> dead_candidates_;
 };

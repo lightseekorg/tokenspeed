@@ -31,13 +31,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -227,21 +225,16 @@ public:
         return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumEmptyLcmBlocks();
     }
     struct CleanReserveReport {
-        // True when Host empty whole parents plus legally reclaimable
-        // Disk-clean whole parents under the active policy already meet target.
+        // True when Host empty whole parents plus cleanly evictable
+        // Disk-backed whole parents already meet `target_parents`.
         bool meets_target{false};
         // True when Disk has no free capacity and every evictable Disk entry
-        // already backs a Disk-dependent counted clean-reserve Host parent (or
-        // a Device-covered Host entry with no non-Device-covered cleanable
-        // dirty Host candidate).
+        // already backs a counted clean-reserve Host parent.
         bool disk_saturated{false};
-        // Host LCM parent IDs currently counted as whole clean reserve parents
-        // whose reclaimability depends on Disk residency.
+        // Host LCM parent IDs currently counted as whole clean reserve parents.
         std::unordered_set<std::int32_t> counted_disk_clean_parents;
     };
-    using CleanableEntryFn = std::function<bool(const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&)>;
-    CleanReserveReport CleanReserveStatus(std::int32_t target_parents,
-                                          const CleanableEntryFn& is_cleanable_entry = {}) const;
+    CleanReserveReport CleanReserveStatus(std::int32_t target_parents) const;
     // Whether no Host entry is pinned, so ClearCache may drop them all.
     bool IsClearable() const;
     // The store candidates ClearDeviceCache dropped before any drain took
