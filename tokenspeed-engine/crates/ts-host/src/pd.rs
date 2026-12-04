@@ -139,13 +139,41 @@ impl Streams {
     }
 }
 
+trait RemotePrefillHandover: Send {
+    fn hand_over(self: Box<Self>) -> Result<(), String>;
+    fn fail(self: Box<Self>, reason: &str);
+}
+
+impl RemotePrefillHandover for PendingRemotePrefill {
+    fn hand_over(self: Box<Self>) -> Result<(), String> {
+        (*self).hand_over()
+    }
+
+    fn fail(self: Box<Self>, reason: &str) {
+        (*self).fail(reason)
+    }
+}
+
 enum HandoffJob {
     RemotePrefill {
-        pending: Box<PendingRemotePrefill>,
+        pending: Box<dyn RemotePrefillHandover>,
         fences: Vec<Py<PyAny>>,
         device: Option<(String, usize)>,
     },
     Flush(mpsc::Sender<()>),
+}
+
+fn parse_fence_device(
+    device_type: Option<String>,
+    device_index: Option<usize>,
+) -> PyResult<Option<(String, usize)>> {
+    match (device_type, device_index) {
+        (Some(kind), Some(index)) => Ok(Some((kind, index))),
+        (None, None) => Ok(None),
+        _ => Err(PyRuntimeError::new_err(
+            "device_type and device_index must be supplied together",
+        )),
+    }
 }
 
 struct HandoffWorker {
@@ -281,6 +309,7 @@ impl Outbox {
         device_index: Option<usize>,
     ) -> PyResult<()> {
         let fences = fences.unwrap_or_default();
+        let device = parse_fence_device(device_type, device_index)?;
         match self.streams()? {
             Streams::Prefill(outbox) => {
                 if !fences.is_empty() {
@@ -300,10 +329,6 @@ impl Outbox {
                         .detach(|| pending.hand_over())
                         .map_err(PyRuntimeError::new_err);
                 }
-                let device = match (device_type, device_index) {
-                    (Some(kind), Some(index)) => Some((kind, index)),
-                    _ => None,
-                };
                 let tx = self.handoff_sender().map_err(PyRuntimeError::new_err)?;
                 tx.send(HandoffJob::RemotePrefill {
                     pending: Box::new(pending),
@@ -554,16 +579,120 @@ pub fn start(
 mod tests {
     use super::*;
     use pyo3::ffi::c_str;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecordingHandover {
+        handed_over: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+    }
+
+    impl RemotePrefillHandover for RecordingHandover {
+        fn hand_over(self: Box<Self>) -> Result<(), String> {
+            self.handed_over.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn fail(self: Box<Self>, _reason: &str) {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
 
     #[test]
-    fn handoff_worker_processes_flush_barriers_in_order() {
-        let outbox = Outbox::new();
+    fn parse_fence_device_rejects_partial_pair() {
+        Python::initialize();
+        assert_eq!(
+            parse_fence_device(Some("cuda".to_owned()), Some(2)).unwrap(),
+            Some(("cuda".to_owned(), 2))
+        );
+        assert_eq!(parse_fence_device(None, None).unwrap(), None);
+        assert!(parse_fence_device(Some("cuda".to_owned()), None).is_err());
+        assert!(parse_fence_device(None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn handoff_worker_flush_waits_for_prior_remote_prefill_job() {
+        Python::initialize();
+        let (fence, started, release) = Python::attach(|py| -> PyResult<_> {
+            let locals = pyo3::types::PyDict::new(py);
+            py.run(
+                c_str!(
+                    "
+import threading
+
+class BlockingFence:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def synchronize(self):
+        self.started.set()
+        if not self.release.wait(5.0):
+            raise RuntimeError('blocking fence timed out')
+
+fence = BlockingFence()
+started = fence.started
+release = fence.release
+"
+                ),
+                Some(&locals),
+                Some(&locals),
+            )?;
+            Ok((
+                locals.get_item("fence")?.unwrap().unbind(),
+                locals.get_item("started")?.unwrap().unbind(),
+                locals.get_item("release")?.unwrap().unbind(),
+            ))
+        })
+        .unwrap();
+
+        let outbox = Arc::new(Outbox::new());
+        // Flushing before the worker has been started is a no-op.
         outbox.flush_handoff();
+
+        let handed_over = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
         let tx = outbox.handoff_sender().unwrap();
-        let (done_tx, done_rx) = mpsc::channel();
-        tx.send(HandoffJob::Flush(done_tx)).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        outbox.flush_handoff();
+        tx.send(HandoffJob::RemotePrefill {
+            pending: Box::new(RecordingHandover {
+                handed_over: Arc::clone(&handed_over),
+                failed: Arc::clone(&failed),
+            }),
+            fences: vec![fence],
+            device: None,
+        })
+        .unwrap();
+
+        // Wait until the worker thread enters `fence.synchronize()`.
+        let entered: bool = Python::attach(|py| {
+            started
+                .bind(py)
+                .call_method1("wait", (2.0,))?
+                .extract::<bool>()
+        })
+        .unwrap();
+        assert!(entered, "handoff worker never reached fence.synchronize()");
+
+        let (flush_done_tx, flush_done_rx) = mpsc::channel();
+        let flush_outbox = Arc::clone(&outbox);
+        let flusher = thread::spawn(move || {
+            flush_outbox.flush_handoff();
+            let _ = flush_done_tx.send(());
+        });
+
+        assert!(
+            matches!(
+                flush_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "flush_handoff returned while a prior RemotePrefill fence was still blocked"
+        );
+        assert!(!handed_over.load(Ordering::Acquire));
+
+        Python::attach(|py| release.bind(py).call_method0("set").map(|_| ())).unwrap();
+        flush_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        flusher.join().unwrap();
+        assert!(handed_over.load(Ordering::Acquire));
+        assert!(!failed.load(Ordering::Acquire));
     }
 
     #[test]
