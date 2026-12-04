@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.attention.dsv4 import (
-    torch_dsv4_selected_attention,
+from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    torch_dsv41_dense_attention,
 )
-from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
 
 def _reference(
@@ -35,7 +35,7 @@ def _reference(
     lens: torch.Tensor,
     sink: torch.Tensor,
 ) -> torch.Tensor:
-    return torch_dsv4_selected_attention(q, kv, slots, lens, sink, 512**-0.5)[0]
+    return torch_dsv41_dense_attention(q, kv, slots, lens, sink, 512**-0.5)[0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -51,7 +51,7 @@ def test_selected_attention_and_graph_replay(heads: int) -> None:
     output = torch.empty_like(q)
 
     def run():
-        return dsv4_prefill(
+        return dense_prefill(
             q,
             kv,
             selected,
@@ -104,7 +104,7 @@ def test_selected_attention_token_offsets_past_int32(wide_tensor: str) -> None:
         wide.fill_(float("nan"))
         output = wide
 
-    actual = dsv4_prefill(
+    actual = dense_prefill(
         q,
         kv,
         selected,

@@ -50,7 +50,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "prepare_dsv41_index_topk",
     "prepare_dsv41_selected_attention",
-    "prepare_dsv4_prefill",
+    "prepare_dsv41_dense_prefill",
 ]
 
 
@@ -366,7 +366,7 @@ def prefill_swa_indices(
     )
 
 
-def prepare_dsv4_prefill(
+def prepare_dsv41_dense_prefill(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
@@ -390,7 +390,7 @@ def prepare_dsv4_prefill(
     spec, _ = _select(
         request,
         platform,
-        "dsv4_prefill",
+        "dsv41_dense_prefill",
         {"q": torch.bfloat16, "kv": torch.bfloat16},
         {
             "num_q_heads": config.local_heads,
@@ -423,10 +423,10 @@ def prepare_dsv4_prefill(
     lens = torch.full((tokens,), width, dtype=torch.int32, device="cuda")
     out = torch.empty_like(q)
 
-    from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     def invoke() -> object:
-        return dsv4_prefill(
+        return dense_prefill(
             q=q,
             kv=kv,
             indices=indices,
