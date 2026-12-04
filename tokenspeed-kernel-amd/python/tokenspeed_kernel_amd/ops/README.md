@@ -3914,7 +3914,8 @@ whole row once.
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for the
-HC4 / H2560 / R320 stream at every row count. Decode batches (1 to 192 rows)
+HC4 / H2560 / R320 (Qwen3.8-Flash-Next) and HC4 / H2048 / R256
+(Qwen4-35B-A3B) streams at every row count. Decode batches (1 to 192 rows)
 run as two Gluon launches: a split-K down projection and an up projection
 whose epilogue applies the gate. Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
@@ -3924,10 +3925,10 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 10240
-  and `R` equal to 256 plus a power of two of at least 32. Returns the mixed
-  `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the input
-  dtype.
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 1024
+  and `R` equal to 256, or 256 plus a power of two of at least 32. Returns
+  the mixed `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the
+  input dtype.
 - Numerics follow the GEMM-plus-epilogue path: both projections accumulate in
   FP32 and are rounded to the input dtype before the scale/SiLU and the
   sigmoid gate, so only the accumulation order differs (at most one ulp).
