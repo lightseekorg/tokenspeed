@@ -35,7 +35,9 @@ __all__ = ["fuses_rope", "launch_gluon_dsv41_dense_prefill_gfx950"]
 
 def _use_sparse_prefill(q: torch.Tensor, indices: torch.Tensor) -> bool:
     # Compact H=64/128 helper does not skip -1 pads; width 128 uses the generic kernel.
-    return q.shape[1] in (64, 128) and indices.shape[1] > 128
+    # It also tiles the width by 32/64, so ragged widths (DSpark's 133) stay generic.
+    width = indices.shape[1]
+    return q.shape[1] in (64, 128) and width > 128 and width % 64 == 0
 
 
 def fuses_rope(q: torch.Tensor, indices: torch.Tensor) -> bool:
@@ -203,9 +205,10 @@ def gluon_dsv41_dense_prefill_gfx950(
     SPLIT_D: gl.constexpr = HEAD_DIM // NUM_WARPS
     SPLIT_H: gl.constexpr = BLOCK_H // NUM_WARPS
     INDEX_GROUP: gl.constexpr = 64 * NUM_WARPS
-    NUM_INDEX_TILES: gl.constexpr = SELECTED_WIDTH // TILE_K
+    # A ragged last tile (e.g. DSpark's 133 = 128 + 5) reads staged slots past
+    # SELECTED_WIDTH; the sanitize pass below turns those into _OOB_ROW.
+    NUM_INDEX_TILES: gl.constexpr = (SELECTED_WIDTH + TILE_K - 1) // TILE_K
     gl.static_assert(TILE_K == 32)
-    gl.static_assert(SELECTED_WIDTH % TILE_K == 0)
 
     # QK^T is batched over the channel split (batch dim = wave).
     mfma_score: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
@@ -651,8 +654,6 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
 
     kv_rows = kv.reshape(-1, 512)
     width = indices.shape[1]
-    if width % _TILE_K != 0:
-        raise ValueError(f"selected width must be a multiple of {_TILE_K}, got {width}")
     # Buffer offsets are 32-bit byte offsets, and _OOB_ROW must lie past kv.
     if kv_rows.shape[0] >= _OOB_ROW.value or q.numel() * q.element_size() >= 2**31:
         raise ValueError("q and kv must each be smaller than 2 GiB")
