@@ -951,7 +951,7 @@ fn paired_memory_ranks(
         .iter()
         .map(|listener| format!("127.0.0.1:{}", listener.port().unwrap()))
         .collect();
-    let ranks = listeners
+    listeners
         .into_iter()
         .zip(registrations)
         .enumerate()
@@ -1008,8 +1008,7 @@ fn paired_memory_ranks(
                 endpoint: name,
             }
         })
-        .collect::<Vec<_>>();
-    ranks
+        .collect()
 }
 
 fn peer_registration_case(registration_fails: bool) {
