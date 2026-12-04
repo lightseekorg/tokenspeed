@@ -289,6 +289,11 @@ def fuse_deep_gemm_mxfp4_mega_moe_shared_expert(
     return True
 
 
+def current_mega_moe_live_requests() -> torch.Tensor | None:
+    """Return the shared request pair, or None before its runtime owner exists."""
+    return _live_requests
+
+
 def mega_moe_live_requests(device: torch.device | str) -> torch.Tensor:
     """Return the int32 (live, padded) device pair every MegaMoE staging reads.
 

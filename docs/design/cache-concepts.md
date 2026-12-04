@@ -89,16 +89,53 @@ release that owner's slot. Underlying registrations and backing allocations
 must remain valid until the last access. Process death and address reuse
 across runtime instances require a device/registration isolation guarantee.
 
-For Disk-tier peer pushes, the holder coalesces consecutive strided slices
-targeting contiguous remote addresses inside the same reader registered memory
-region (for example, head-sharded sliding-window draft slices pushed from TP1
-to TP8) into its own already-registered staging memory before issuing the RDMA
-WRITE, without changing the wire protocol. Reader planning partitions push
-items by destination memory region so a coalesced WRITE never crosses adjacent
-reader registrations. `TOKENSPEED_PEER_PUSH_COALESCE` controls this kill switch
-on the holder (enabled by default; set to `0` or `false` to emit uncoalesced
-spans). It is read once per process via `OnceLock`, so toggling it requires a
-process restart.
+For Disk-tier peer pushes, the holder coalesces consecutive slices targeting
+contiguous remote addresses inside the same reader registered memory region
+(for example, head-sharded sliding-window draft slices pushed from TP1 to TP8).
+The holder first merges spans adjacent in both source and destination into
+one RDMA WRITE. These merges survive even when packing space is exhausted.
+Only fragmented runs are packed when using the slot's unused tail or a spare
+slot. When a block fits in a single batch (`batches.len() == 1`), in-place
+compaction moves all runs directly inside the slot if the source spans are
+ordered and non-overlapping; when a block spans multiple batches, each batch
+preserves the original read contents instead of compacting in place. Reader
+planning partitions push items by
+destination memory region so a coalesced WRITE stays inside one registration.
+Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
+to emit uncoalesced spans. Coalescing is enabled by default, and changes take
+effect on process restart.
+
+The holder submits block reads through `ts_disk::Executor::submit_batch`.
+It refills the per-push window whenever slots are available to keep the disk
+queue fed. On each poll turn, it caps the completed blocks processed before
+attempting a refill (including the first completed block) at
+`drain_cap = max(1, max_per_job / 2)` while more blocks remain, and also stops
+draining early once the available refill quota (`max_per_job - inflight`)
+reaches `drain_cap`. Each completed block may issue one synchronous RDMA WRITE
+batch per destination registration (using the same RDMA WRITE coalescing within
+each registration), so bounding completed blocks processed per turn keeps refills
+interleaved with writes while still forming batched read submissions whenever
+multiple completions arrive together. Each submission is bounded by the
+available staging slots.
+
+The holder checks cancellation and the job deadline before arming the acquired
+slots' reuse cutoffs and submitting the batch. The executor validates and splits
+the batch before taking the queue lock. Admission assigns contiguous job IDs and
+notifies the backend once. If the executor rejects the batch, the holder clears
+the cutoffs and releases the slots for immediate reuse. On completion it checks
+slot ownership before touching the bytes.
+
+The holder checks the same job deadline before each RDMA WRITE. A failed read,
+cancellation, or deadline expiry stops admitting new I/O: the holder cancels
+outstanding reads and drains their completions (reads already queued on the
+disk executor may still start until `executor.cancel()` runs). While draining,
+it polls every
+`DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
+executor breaks down with reads still in flight, the holder quarantines their
+staging slots. A final WRITE started before the deadline can finish after it and
+still land the push if all blocks land and the job is still live. A write with
+unknown retirement follows the same fencing rules whether it reads from the
+original slot, its tail, or a spare slot.
 
 After all reader members have retired their reads (or finished quarantining an
 unknown retirement), a missing RELEASE reply
