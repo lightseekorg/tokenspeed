@@ -294,9 +294,11 @@ class DFlash(BaseDrafter):
                 kind = "sparse" if self.records_sparse_draft_q else "dense"
                 raise ValueError(
                     f"{type(self).__name__} records a {kind} draft q that "
-                    f"{type(sampling_backend).__name__} does not read: use "
-                    "--sampling-backend triton for DFlash2, and flashinfer, "
-                    "flashinfer_full or sonic for a base DFLASH draft"
+                    f"{type(sampling_backend).__name__} does not read: a "
+                    "DFlash2 draft needs --sampling-backend triton without block "
+                    "verification; a base DFLASH draft or a Domino corrector "
+                    "needs flashinfer, flashinfer_full, sonic, or triton with "
+                    "--speculative-rejection-sample-method block"
                 )
         # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)

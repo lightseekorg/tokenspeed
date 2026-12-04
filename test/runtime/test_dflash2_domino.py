@@ -42,6 +42,8 @@ from tokenspeed.runtime.execution.drafter import dflash2_domino as domino_drafte
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.models import dflash2_domino as domino_model
 from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
 from tokenspeed.runtime.models.dflash2_domino import (
@@ -49,6 +51,10 @@ from tokenspeed.runtime.models.dflash2_domino import (
     DominoCorrector,
     domino_propose,
 )
+from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 _CUDA_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"
@@ -275,7 +281,9 @@ def _reference_scores(
     return scores
 
 
-def test_the_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
+def _eager_case() -> tuple:
+    """An FP32 corrector on the CPU, its embeddings, context, rollout inputs
+    and plan."""
     corrector, embed_proj = _random_corrector(0)
     bs, num_slots, pool, window = 3, 4, 7, _CORRECTOR["context_window"]
     torch.manual_seed(1)
@@ -304,6 +312,24 @@ def test_the_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
         candidate_ids=candidate_ids,
     )
     plan = corrector.plan(num_slots, embed_proj)
+    return corrector, embed_proj, embeddings, context, inputs, plan
+
+
+def _worst_pick(seen: list):
+    """A pick taking each row's lowest corrected score; ``seen`` gets every
+    slot's scores."""
+
+    def pick(slot, scores, candidate_ids):
+        assert slot == len(seen)
+        seen.append(scores.clone())
+        return candidate_ids.gather(1, scores.argmin(-1, keepdim=True))[:, 0]
+
+    return pick
+
+
+def test_the_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
+    corrector, embed_proj, embeddings, context, inputs, plan = _eager_case()
+    candidate_ids, base_scores = inputs["candidate_ids"], inputs["base_scores"]
     picks = domino_propose(plan, context=context, **inputs)
 
     is_candidate = candidate_ids[:, None, :] == picks[..., None]
@@ -325,6 +351,28 @@ def test_the_rollout_takes_the_best_corrected_candidate_of_every_slot() -> None:
     scrambled[1, :3] = 1e4 * torch.randn_like(scrambled[1, :3])
     scrambled[2] = 1e4 * torch.randn_like(scrambled[2])
     assert torch.equal(domino_propose(plan, context=scrambled, **inputs), picks)
+
+
+def test_the_rollout_follows_the_picks_it_is_handed() -> None:
+    corrector, embed_proj, embeddings, context, inputs, plan = _eager_case()
+    seen = []
+    picks = domino_propose(plan, context=context, **inputs, pick=_worst_pick(seen))
+
+    reference = _reference_scores(
+        corrector,
+        embed_proj,
+        embeddings=embeddings,
+        context=context,
+        picks=picks,
+        **{k: v for k, v in inputs.items() if k not in ("hidden_query", "token_table")},
+    )
+    # Each slot scores its candidates after the picks taken before it.
+    torch.testing.assert_close(
+        torch.stack(seen, 1).double(), reference, atol=1e-4, rtol=0
+    )
+    worst = inputs["candidate_ids"].gather(1, reference.argmin(-1))
+    assert torch.equal(picks, worst)
+    assert not torch.equal(picks, domino_propose(plan, context=context, **inputs))
 
 
 _FUSED_HIDDEN, _FUSED_EMB, _FUSED_VOCAB = 48, 32, 300
@@ -415,6 +463,29 @@ def test_the_fused_rollout_takes_the_best_corrected_candidate_of_every_slot() ->
     scrambled[2] = 1e4 * torch.randn_like(scrambled[2])
     inputs = {**case.inputs, "context": scrambled}
     assert torch.equal(domino_propose(case.plan, **inputs).cpu(), picks)
+
+
+@_CUDA_ONLY
+def test_the_fused_rollout_follows_the_picks_it_is_handed() -> None:
+    case = _fused_case(bs=3, num_slots=7, pool=64)
+    seen = []
+    eager = AssertionError("took the eager rollout")
+    with mock.patch.object(domino_model, "_domino_propose_eager", side_effect=eager):
+        picks = domino_propose(case.plan, **case.inputs, pick=_worst_pick(seen))
+    picks = picks.cpu()
+
+    reference = _reference_scores(
+        case.corrector,
+        case.embed_proj,
+        embeddings=case.embeddings,
+        picks=picks,
+        **case.reference,
+    )
+    # BF16 streams, rounded as the eager rollout rounds them, against FP64.
+    torch.testing.assert_close(
+        torch.stack(seen, 1).cpu().double(), reference, atol=5e-3, rtol=0
+    )
+    assert not torch.equal(picks, domino_propose(case.plan, **case.inputs).cpu())
 
 
 @_CUDA_ONLY
@@ -716,12 +787,12 @@ def test_the_drafter_lays_out_a_window_ring_per_slot() -> None:
     assert drafter.rollout_plan.blocks[0].qkv.shape == (7, _WIDTH, 3 * _WIDTH)
 
 
-@_CUDA_ONLY
-def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
-    device = torch.device("cuda")
+def _block_drafter(device: torch.device) -> DFlash2Domino:
+    """A drafter proposing four slots from an 8-candidate pool, for two
+    requests in pool slots 2 and 1 of 3."""
     corrector, embed_proj = _random_corrector(5)
     corrector, embed_proj = corrector.to(device), embed_proj.to(device)
-    bs, num_slots, request_slots = 2, 4, 3
+    num_slots, request_slots = 4, 3
     window = _CORRECTOR["context_window"]
     drafter = DFlash2Domino.__new__(DFlash2Domino)
     drafter.corrector = corrector
@@ -746,6 +817,15 @@ def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
         req_pool_indices_buf=torch.tensor([2, 1], device=device)
     )
     drafter.block_positions_buf = torch.tensor([[9], [6]], device=device)
+    drafter.draft_sampler = None
+    return drafter
+
+
+@_CUDA_ONLY
+def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
+    device = torch.device("cuda")
+    drafter = _block_drafter(device)
+    bs, num_slots = 2, 4
     draft_hidden = torch.randn(bs, num_slots + 1, _HIDDEN, device=device)
     block_ids = torch.randint(_VOCAB, (bs, num_slots + 1), device=device)
     out = torch.zeros(bs, num_slots + 1, dtype=torch.int32, device=device)
@@ -768,3 +848,121 @@ def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
         draft_hidden.clone(), block_ids.clone(), torch.zeros_like(out)
     )
     assert torch.equal(out, expected)
+
+
+def test_sampled_picks_refuse_a_verifier_that_reads_a_sparse_q() -> None:
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    backend = SimpleNamespace(
+        config=SimpleNamespace(enable_speculative_sampling=True),
+        reads_sparse_draft_q=lambda: True,
+    )
+    with pytest.raises(ValueError, match="rejection-sample-method block"):
+        drafter.bind_sampling_backend(backend)
+
+
+def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
+    """``_block_drafter`` bound to a Triton block verifier under speculative
+    sampling: pool slot 2 samples at temperature 0.7, slot 1 is greedy."""
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
+    drafter = _block_drafter(device)
+    bs, verify, request_slots = 2, 5, 3
+    backend = TritonSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=True,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=bs,
+            max_draft_tokens_per_req=verify,
+            max_req_pool_size=request_slots,
+            vocab_size=_VOCAB,
+            device=device,
+        )
+    )
+    states = RuntimeStates(
+        req_pool_size=request_slots,
+        input_vocab_size=_VOCAB,
+        vocab_size=_VOCAB,
+        output_length=verify,
+        device=device,
+    )
+    states.init_draft_probs(spec_num_tokens=verify, reject_threshold=2.0)
+    buffers = InputBuffers(bs, bs * verify, request_slots, device)
+    buffers.req_pool_indices_buf[:bs] = torch.tensor([2, 1], device=device)
+    buffers.state_write_req_pool_indices_buf[:bs] = torch.tensor([2, 1], device=device)
+    params = [SamplingParams(temperature=0.7, seed=7), SamplingParams(temperature=0)]
+    for p in params:
+        p.normalize(None)
+    backend.prepare_step([2, 1], [2, 1], params, verify)
+    drafter.runtime_states, drafter.input_buffers = states, buffers
+    drafter.spec_num_tokens, drafter.device = verify, device
+    drafter.logits_processor = SimpleNamespace(require_full_vocab_logits=lambda: None)
+    drafter.bind_sampling_backend(backend)
+    return drafter, states
+
+
+@_CUDA_ONLY
+def test_sampled_picks_record_their_q_over_the_pool(monkeypatch) -> None:
+    device = torch.device("cuda")
+    drafter, states = _sampling_drafter(monkeypatch, device)
+    drawn = []
+    propose = drafter.draft_sampler.propose
+
+    def recording(logits, *, step):
+        tokens = propose(logits, step=step)
+        drawn.append((logits.clone(), tokens.clone()))
+        return tokens
+
+    drafter.draft_sampler.propose = recording
+    bs, verify = 2, 5
+    draft_hidden = torch.randn(bs, verify, _HIDDEN, device=device)
+    block_ids = torch.randint(_VOCAB, (bs, verify), device=device)
+    out = torch.zeros(bs, verify, dtype=torch.int32, device=device)
+    drafter._sample_block(draft_hidden, block_ids, out)
+
+    candidate_ids, _ = drafter._candidate_pool(draft_hidden[:, 1:])
+    in_pool = torch.zeros(bs, _VOCAB, dtype=torch.bool, device=device)
+    in_pool.scatter_(1, candidate_ids, True)
+    assert len(drawn) == verify - 1
+    for step, (logits, tokens) in enumerate(drawn):
+        # A pick's logits are its corrected scores at the pool, -inf off it.
+        assert torch.equal(torch.isfinite(logits), in_pool)
+        assert torch.equal(out[:, step + 1], tokens.to(out.dtype))
+        q = states.draft_probs[:, step]
+        # Row 0 (slot 2) samples: q is softmax(scores / T), zero off the pool.
+        torch.testing.assert_close(q[2], torch.softmax(logits[0] / 0.7, dim=-1))
+        assert in_pool[0, tokens[0]]
+        # Row 1 (slot 1) is greedy: its best candidate, a point mass.
+        assert tokens[1] == logits[1].argmax()
+        assert torch.equal(q[1], F.one_hot(logits[1].argmax(), _VOCAB).float())
+
+
+@_CUDA_ONLY
+def test_the_sampled_block_proposal_replays_in_a_cuda_graph(monkeypatch) -> None:
+    device = torch.device("cuda")
+    drafter, states = _sampling_drafter(monkeypatch, device)
+    bs, verify = 2, 5
+    draft_hidden = torch.randn(bs, verify, _HIDDEN, device=device)
+    block_ids = torch.randint(_VOCAB, (bs, verify), device=device)
+    out = torch.zeros(bs, verify, dtype=torch.int32, device=device)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        drafter._sample_block(draft_hidden, block_ids, out)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        drafter._sample_block(draft_hidden, block_ids, out)
+
+    draft_hidden.copy_(torch.randn_like(draft_hidden))
+    block_ids.copy_(torch.randint_like(block_ids, _VOCAB))
+    graph.replay()
+    replayed = states.draft_probs.clone()
+    expected = drafter._sample_block(
+        draft_hidden.clone(), block_ids.clone(), torch.zeros_like(out)
+    )
+    assert torch.equal(out, expected)
+    assert torch.equal(states.draft_probs, replayed)

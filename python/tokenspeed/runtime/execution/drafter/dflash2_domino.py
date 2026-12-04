@@ -33,12 +33,17 @@ keeps:
   target-head logit at any of the block's slots, and every slot's logit at
   each.
 
-Proposals are greedy, so no draft q is recorded.
+A greedy request takes each slot's best corrected candidate. Under
+``--enable-speculative-sampling`` a sampling request draws each slot's pick
+from ``softmax(scores / T)`` over the pool through the shared proposal
+sampler, which records that q as a whole-vocabulary row, zero off the pool,
+for block verification.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -52,6 +57,9 @@ from tokenspeed.runtime.layers.logits_processor import should_apply_lm_head_quan
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
 from tokenspeed.runtime.models.dflash2_domino import domino_propose
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 # The candidates a block's slots choose among. The drafts' reference
 # acceptance lengths were measured with this pool.
@@ -118,6 +126,50 @@ class DFlash2Domino(DFlash):
         # The ring rows of the round's target rows, set before the round's
         # context write and consumed by it.
         self._window_locs: torch.Tensor | None = None
+        # Each sampled pick's logits over the whole vocabulary, -inf off the
+        # pool; allocated by bind_sampling_backend.
+        self._pick_logits: torch.Tensor | None = None
+
+    @override
+    def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
+        """Arm sampled picks under ``--enable-speculative-sampling``.
+
+        Raises:
+            ValueError: The verifier reads only a sparse q, or the dense q
+                would hold this rank's vocabulary columns instead of whole rows.
+        """
+        if (
+            sampling_backend.config.enable_speculative_sampling
+            and sampling_backend.reads_sparse_draft_q()
+        ):
+            raise ValueError(
+                "DFlash2Domino records a dense draft q: with --sampling-backend "
+                "triton, --enable-speculative-sampling needs "
+                "--speculative-rejection-sample-method block"
+            )
+        super().bind_sampling_backend(sampling_backend)
+        if self.draft_sampler is None:
+            return
+        draft_probs = self.runtime_states.draft_probs
+        if draft_probs.shape[2] != self.runtime_states.vocab_size:
+            raise ValueError(
+                "DFlash2Domino records q over whole vocabulary rows, not a shard"
+            )
+        self._pick_logits = torch.empty(
+            (self.input_buffers.max_bs, draft_probs.shape[2]),
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+    def _sampled_pick(
+        self, slot: int, scores: torch.Tensor, candidate_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Draw slot ``slot``'s tokens from ``softmax(scores / T)`` over the
+        pool (greedy rows take the best) and record that q for verify."""
+        logits = self._pick_logits[: scores.shape[0]]
+        logits.fill_(float("-inf"))
+        logits.scatter_(1, candidate_ids, scores)
+        return self.draft_sampler.propose(logits, step=slot)
 
     @override
     def prepare_communication(self) -> None:
@@ -373,5 +425,6 @@ class DFlash2Domino(DFlash):
             base_scores=base_scores,
             candidate_ids=candidate_ids,
             out=next_tokens[:, 1:],
+            pick=None if self.draft_sampler is None else self._sampled_pick,
         )
         return next_tokens

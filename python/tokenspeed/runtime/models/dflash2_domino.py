@@ -28,11 +28,12 @@ the backbone's hidden state for the slot. Both streams attend to the token
 stream of the slots up to theirs and to a window of projected target
 context. The hidden stream's final state corrects the target head's logits
 for the slot over a candidate pool the block shares, and the slot takes the
-best corrected candidate.
+best corrected candidate, or a sampling request's draw from them.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,6 +57,10 @@ from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel, _dflash2_config
 # The corrector's RoPE base; its positions are a slot's place in the block and
 # a context row's offset before it, so they stay small.
 _ROPE_BASE = 10000.0
+
+# ``pick(slot, scores, candidate_ids)``: a slot's ``[bs]`` token ids from its
+# ``[bs, pool]`` FP32 corrected scores over the ``[bs, pool]`` candidates.
+DominoPick = Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def _rope_tables(
@@ -323,12 +328,15 @@ def domino_propose(
     base_scores: torch.Tensor,
     candidate_ids: torch.Tensor,
     out: torch.Tensor | None = None,
+    pick: DominoPick | None = None,
 ) -> torch.Tensor:
-    """Propose ``[bs, slots]`` tokens greedily; slot 0 follows the anchor.
+    """Propose ``[bs, slots]`` tokens; slot 0 follows the anchor.
 
-    On a GPU, the rollout runs as kernels that fuse each projection with its
-    neighboring steps; they round as the eager path does but sum in another
-    order, so near-tied candidates may resolve differently.
+    Each slot takes its best corrected candidate unless ``pick`` chooses it;
+    either way the next slot follows the token taken. On a GPU, the rollout
+    runs as kernels that fuse each projection with its neighboring steps;
+    they round as the eager path does but sum in another order, so near-tied
+    candidates may resolve differently.
 
     Args:
         plan: The corrector's weights for this many slots.
@@ -345,6 +353,9 @@ def domino_propose(
             slot at the block's candidates.
         candidate_ids: ``[bs, pool]`` int64 candidate token ids.
         out: Optional ``[bs, slots]`` integer tensor to write the tokens to.
+        pick: Optional ``pick(slot, scores, candidate_ids)`` returning the
+            slot's ``[bs]`` token ids, one of each row's candidates, from its
+            ``[bs, pool]`` FP32 corrected ``scores``.
 
     Returns:
         ``[bs, slots]`` token ids: ``out`` if given, else int64.
@@ -360,6 +371,7 @@ def domino_propose(
         context_valid=context_valid,
         base_scores=base_scores,
         candidate_ids=candidate_ids,
+        pick=pick,
     )
     if hidden.is_cuda and _fused_steps_fit(plan, candidate_ids.shape[1]):
         if out is None:
@@ -396,6 +408,7 @@ def _domino_propose_fused(
     context_valid: torch.Tensor,
     base_scores: torch.Tensor,
     candidate_ids: torch.Tensor,
+    pick: DominoPick | None,
 ) -> torch.Tensor:
     """:func:`domino_propose` with each projection fused with its neighbors."""
     bs, num_slots, width = hidden_query.shape
@@ -444,14 +457,16 @@ def _domino_propose_fused(
         domino_score(
             correction, plan.head_out, candidate_ids, base_scores[:, i], scores
         )
-        domino_take_best(
-            scores,
-            candidate_ids,
-            out[:, i],
-            token_table,
-            hidden_query[:, i + 1] if i + 1 < num_slots else None,
-            streams,
-        )
+        next_query = hidden_query[:, i + 1] if i + 1 < num_slots else None
+        if pick is None:
+            domino_take_best(
+                scores, candidate_ids, out[:, i], token_table, next_query, streams
+            )
+            continue
+        tokens = pick(i, scores, candidate_ids).contiguous()
+        out[:, i].copy_(tokens)
+        if next_query is not None:
+            domino_start_streams(tokens, token_table, next_query, streams)
     return out
 
 
@@ -466,6 +481,7 @@ def _domino_propose_eager(
     context_valid: torch.Tensor,
     base_scores: torch.Tensor,
     candidate_ids: torch.Tensor,
+    pick: DominoPick | None,
 ) -> torch.Tensor:
     """:func:`domino_propose` one PyTorch op at a time; int64 tokens."""
     bs, num_slots = hidden_query.shape[:2]
@@ -504,7 +520,11 @@ def _domino_propose_eager(
         scores = torch.baddbmm(
             base_scores[:, i, :, None], candidate_out, correction[:, :, None]
         )[..., 0]
-        previous = candidate_ids.gather(1, scores.argmax(dim=-1, keepdim=True))[:, 0]
+        if pick is None:
+            best = scores.argmax(dim=-1, keepdim=True)
+            previous = candidate_ids.gather(1, best)[:, 0]
+        else:
+            previous = pick(i, scores, candidate_ids).to(torch.int64)
         picks.append(previous)
     return torch.stack(picks, dim=1)
 

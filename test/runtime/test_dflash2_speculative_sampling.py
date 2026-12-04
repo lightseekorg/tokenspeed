@@ -309,6 +309,17 @@ def test_dflash2_refuses_a_verifier_that_reads_no_sparse_q():
         _dflash2(_states()).bind_sampling_backend(FlashInferSamplingBackend(config))
 
 
+def test_dflash2_refuses_block_verification(monkeypatch):
+    # Block verification reads the dense q, so ServerArgs admits DFLASH with it
+    # for base and Domino drafts; a DFlash2 walk records only the sparse q.
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
+    backend = _triton_backend(enable_speculative_sampling=True)
+    with pytest.raises(ValueError, match="records a sparse draft q"):
+        _dflash2(_states()).bind_sampling_backend(backend)
+
+
 def _dflash2(states: RuntimeStates) -> DFlash2:
     """A DFlash2 with the fields bind_sampling_backend reads, as its
     constructor leaves them (no draft model here)."""
