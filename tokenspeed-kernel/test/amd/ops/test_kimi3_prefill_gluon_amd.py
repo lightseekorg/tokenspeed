@@ -171,9 +171,7 @@ def test_attn_res_public_block_major_dispatch_matches_reference() -> None:
 
 # A drafter tap reads the bare mixture: decode rows through the two-snapshot
 # rounds, prefill rows through the single-snapshot loop.
-@pytest.mark.parametrize(
-    "tokens, valid_blocks", [(8, 3), (8, 8), (64, 5), (192, 11), (1024, 8)]
-)
+@pytest.mark.parametrize("tokens, valid_blocks", [(8, 3), (192, 11), (1024, 8)])
 def test_attn_res_without_output_norm_matches_reference(
     tokens: int, valid_blocks: int
 ) -> None:

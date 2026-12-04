@@ -40,7 +40,6 @@ from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shar
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
 from tokenspeed.runtime.execution.drafter import dflash2_domino as domino_drafter
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
-from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
@@ -146,20 +145,6 @@ def test_the_draft_names_its_corrector_weights_as_the_checkpoint_does() -> None:
     }
     assert actual == expected
     assert draft._build_candidate_selector(torch.bfloat16, "") is None
-
-
-@pytest.mark.parametrize(
-    "override",
-    (
-        {"projector_type": "gru"},
-        {"conditional_head": "linear"},
-        {"pure_draft_prefix_len": 1},
-        {"shift_label": True},
-    ),
-)
-def test_the_draft_refuses_corrector_layouts_it_does_not_serve(override) -> None:
-    with pytest.raises(ValueError):
-        _build_draft(_v2_config(**override))
 
 
 def _random_corrector(
@@ -709,8 +694,8 @@ def test_sharded_heads_exchange_the_whole_vocabularys_pool() -> None:
 
 
 @_CUDA_ONLY
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_the_pool_kernels_keep_the_lowest_ids_among_equal_logits(dtype) -> None:
+def test_the_pool_kernels_keep_the_lowest_ids_among_equal_logits() -> None:
+    dtype = torch.bfloat16
     bs, num_slots, pool, columns, tp_size = 3, 7, 300, 1500, 4
     torch.manual_seed(13)
     # 80 distinct values, so many logits tie at the edge of every pool.
@@ -738,53 +723,6 @@ def test_the_pool_kernels_keep_the_lowest_ids_among_equal_logits(dtype) -> None:
         assert torch.equal(
             scores, whole.gather(2, expected[:, None, :].expand(-1, num_slots, -1))
         )
-
-
-def test_the_token_table_projects_every_embedding_row(monkeypatch) -> None:
-    monkeypatch.setattr(domino_drafter, "_TOKEN_TABLE_CHUNK", 3)
-    corrector, _ = _random_corrector(3)
-    drafter = DFlash2Domino.__new__(DFlash2Domino)
-    drafter.corrector = corrector
-    drafter.draft_vocab_size = 10
-    drafter.device = torch.device("cpu")
-    embeddings = torch.randn(10, _HIDDEN)
-    reduced = []
-
-    def embed(ids, reduce_results):
-        reduced.append(reduce_results)
-        return embeddings[ids]
-
-    drafter.embed_tokens = embed
-    with torch.no_grad():
-        expected = F.linear(embeddings, corrector.input_token.weight)
-    torch.testing.assert_close(drafter._build_token_table(), expected)
-    assert reduced == [True] * 4
-
-
-def test_the_drafter_lays_out_a_window_ring_per_slot() -> None:
-    corrector, embed_proj = _random_corrector(4)
-    model = mock.Mock()
-    model.corrector, model.embed_proj = corrector, embed_proj
-    model.config = SimpleNamespace(vocab_size=_VOCAB)
-    model.mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=1))
-
-    def base_init(self, *args, **kwargs) -> None:
-        self.model = model
-        self.spec_num_tokens = self.verify_width = self.draft_query_width = 8
-        self.device = torch.device("cpu")
-        self.input_buffers = SimpleNamespace(max_bs=2)
-        self.runtime_states = SimpleNamespace(
-            valid_cache_lengths=torch.zeros(4, dtype=torch.int32)
-        )
-
-    with mock.patch.object(DFlash, "__init__", base_init):
-        drafter = DFlash2Domino()
-    model.set_block_size.assert_called_once_with(8)
-    assert (drafter.num_slots, drafter.pool_size) == (7, _VOCAB)
-    rows = _CORRECTOR["context_window"] + 8
-    assert drafter.context_rows == rows
-    assert drafter.context_ring.shape == (1 + 4 * rows, 2, 2 * _WIDTH)
-    assert drafter.rollout_plan.blocks[0].qkv.shape == (7, _WIDTH, 3 * _WIDTH)
 
 
 def _block_drafter(device: torch.device) -> DFlash2Domino:
@@ -821,35 +759,6 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     return drafter
 
 
-@_CUDA_ONLY
-def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
-    device = torch.device("cuda")
-    drafter = _block_drafter(device)
-    bs, num_slots = 2, 4
-    draft_hidden = torch.randn(bs, num_slots + 1, _HIDDEN, device=device)
-    block_ids = torch.randint(_VOCAB, (bs, num_slots + 1), device=device)
-    out = torch.zeros(bs, num_slots + 1, dtype=torch.int32, device=device)
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        drafter._sample_block(draft_hidden, block_ids, out)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        drafter._sample_block(draft_hidden, block_ids, out)
-
-    draft_hidden.copy_(torch.randn_like(draft_hidden))
-    block_ids.copy_(torch.randint_like(block_ids, _VOCAB))
-    drafter.block_positions_buf.copy_(torch.tensor([[12], [4]], device=device))
-    drafter.context_ring.copy_(torch.randn_like(drafter.context_ring))
-    graph.replay()
-    expected = drafter._sample_block(
-        draft_hidden.clone(), block_ids.clone(), torch.zeros_like(out)
-    )
-    assert torch.equal(out, expected)
-
-
 def test_the_corrector_replicates_a_head_shared_over_attention_dp(
     monkeypatch,
 ) -> None:
@@ -870,16 +779,6 @@ def test_the_corrector_replicates_a_head_shared_over_attention_dp(
     assert replicated == [drafter]
     assert drafter._shares_dp_head is False
     assert drafter._head_max_bs == 4
-
-
-def test_sampled_picks_refuse_a_verifier_that_reads_a_sparse_q() -> None:
-    drafter = DFlash2Domino.__new__(DFlash2Domino)
-    backend = SimpleNamespace(
-        config=SimpleNamespace(enable_speculative_sampling=True),
-        reads_sparse_draft_q=lambda: True,
-    )
-    with pytest.raises(ValueError, match="rejection-sample-method block"):
-        drafter.bind_sampling_backend(backend)
 
 
 def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:

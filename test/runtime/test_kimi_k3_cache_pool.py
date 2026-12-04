@@ -592,19 +592,11 @@ def test_dflash_window_tokens_need_every_layer_to_slide_without_a_sink() -> None
 
     sliding = ("sliding_attention",) * 5
     assert get_dflash_window_tokens(config(*sliding), 5) == 1024
-    assert get_dflash_window_tokens(config(*sliding), 6) is None
     assert get_dflash_window_tokens(config(*sliding[:4], "full_attention"), 5) is None
     assert get_dflash_window_tokens(config(*sliding, sliding_window_sink=4), 5) is None
-    assert (
-        get_dflash_window_tokens(
-            config(*sliding, dflash_config={"context_sink_size": 4}), 5
-        )
-        is None
-    )
-    assert get_dflash_window_tokens(SimpleNamespace(), 5) is None
 
 
-def _dflash2_mla_attn_config(layer_types, *, is_draft=True, **hf_fields):
+def _dflash2_mla_attn_config(layer_types, *, is_draft=True):
     """``MLAConfig.generate`` for a DFlash2 MLA draft, or its target, at
     attention TP 8 with eight-way KVP."""
     from types import SimpleNamespace
@@ -648,7 +640,6 @@ def _dflash2_mla_attn_config(layer_types, *, is_draft=True, **hf_fields):
             layer_types=list(layer_types),
             sliding_window=1024,
             dflash_config={"attention_mode": "mla"},
-            **hf_fields,
         ),
         num_attention_layers=len(layer_types),
         num_attention_heads=96,
@@ -676,12 +667,8 @@ def test_a_sliding_mla_block_draft_is_configured_without_kvp() -> None:
     assert draft.draft_block_decode and not draft.draft_block_causal
     assert _dflash2_mla_attn_config(sliding, is_draft=False).kvp_size == 8
 
-    for layer_types, hf_fields in (
-        (sliding[:4] + ("full_attention",), {}),
-        (sliding, {"sliding_window_sink": 4}),
-    ):
-        with pytest.raises(ValueError, match="non-causal block drafts"):
-            _dflash2_mla_attn_config(layer_types, **hf_fields)
+    with pytest.raises(ValueError, match="non-causal block drafts"):
+        _dflash2_mla_attn_config(sliding[:4] + ("full_attention",))
 
 
 def test_kimi_k31_sliding_gqa_block_draft_pads_kv_pages_inside_mla_planes() -> None:

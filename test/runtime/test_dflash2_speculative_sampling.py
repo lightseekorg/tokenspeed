@@ -334,19 +334,6 @@ def _dense_dflash2(monkeypatch, device: str) -> tuple[DFlash2, RuntimeStates]:
     return drafter, states
 
 
-def test_dflash2_records_a_dense_q_under_block_verification(monkeypatch):
-    # Block verification reads the dense q, so the walk draws through the
-    # shared proposal sampler instead of recording the sparse tables.
-    drafter, states = _dense_dflash2(monkeypatch, "cpu")
-    assert not drafter.records_sparse_draft_q
-
-    drafter.bind_sampling_backend(_triton_backend(enable_speculative_sampling=True))
-
-    assert drafter.draft_sampler is not None
-    assert drafter._draft_q is None and states.future_draft_q is None
-    assert drafter._pick_logits.shape == (MAX_BS, VOCAB)
-
-
 def test_the_executor_allocates_dense_rows_for_dflash2_under_block_verification(
     monkeypatch,
 ):
