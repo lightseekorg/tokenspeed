@@ -921,19 +921,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         else:
             return g_raw
 
-    def _fuses_producers(
-        self, heads: int, head_dim: int, draft_token_num: int, batch_size: int
-    ) -> bool:
-        """Query ``KdaFusesProducersMemo`` for whether the active verify kernel fuses conv and gate producers."""
-        return self._verify_fused_producers(
-            self.dtype,
-            recurrent_layout=self.kda_recurrent_layout,
-            num_heads=heads,
-            head_dim=head_dim,
-            draft_token_num=draft_token_num,
-            batch_size=batch_size,
-        )
-
     @override
     def tree_support(self) -> TreeSupport:
         blocker = "the fused KDA verify kernel follows a chain; no draft trees yet"
@@ -972,7 +959,14 @@ class KdaAttnBackend(CapacityPrefillBackend):
         split = self._verify_split_producers and not (
             g_raw is None
             and bias is None
-            and self._fuses_producers(heads, head_v_dim, draft_token_num, batch_size)
+            and self._verify_fused_producers(
+                self.dtype,
+                recurrent_layout=self.kda_recurrent_layout,
+                num_heads=heads,
+                head_dim=head_v_dim,
+                draft_token_num=draft_token_num,
+                batch_size=batch_size,
+            )
         )
         live_indices = self.forward_metadata.state_out_blocks_by_group[
             self._state_group_for(layer_id)

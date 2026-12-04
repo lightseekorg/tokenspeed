@@ -414,15 +414,6 @@ class KdaPreconvRing:
         # the storage facts above always describe their own tensors.
         return (type(self), (self.rows, self.heads))
 
-    def __setstate__(self, state) -> None:
-        # Only a ring pickled before __reduce__ existed restores through
-        # here, with just its fields; rebuild the storage facts from them.
-        if isinstance(state, tuple):
-            state = {**(state[0] or {}), **(state[1] or {})}
-        object.__setattr__(self, "rows", state["rows"])
-        object.__setattr__(self, "heads", state["heads"])
-        self.__post_init__()
-
     def check_separate_storage(self, *tensors: torch.Tensor | None) -> None:
         """Raise ``ValueError`` if ``self.rows`` shares backing storage with any given tensor."""
         bounds = self._storage_bounds

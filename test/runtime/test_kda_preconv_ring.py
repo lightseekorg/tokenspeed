@@ -1407,16 +1407,15 @@ def test_backend_fuses_producers_tracks_overrides_and_trait_edits():
     try:
         harness = _Harness(draft_tokens=1, seed=3401)
         backend = harness.backend
-        args = (harness.H, D, 1, 1)
-        base = backend._fuses_producers(*args)
-        assert base == kda_fused_paged_verify_fuses_producers(
-            backend.dtype,
+        kw = dict(
             recurrent_layout=backend.kda_recurrent_layout,
             num_heads=harness.H,
             head_dim=D,
             draft_token_num=1,
             batch_size=1,
         )
+        base = backend._verify_fused_producers(backend.dtype, **kw)
+        assert base == kda_fused_paged_verify_fuses_producers(backend.dtype, **kw)
         traits = {
             "retained_history": frozenset({True}),
             "split_producers": frozenset({True}),
@@ -1433,10 +1432,10 @@ def test_backend_fuses_producers_tracks_overrides_and_trait_edits():
         with kernel_override(
             "attention", "kda_fused_paged_verify", "stand_in_backend_route"
         ):
-            assert backend._fuses_producers(*args) is False
+            assert backend._verify_fused_producers(backend.dtype, **kw) is False
             traits["split_producers"] = frozenset({False})
-            assert backend._fuses_producers(*args) is True
-        assert backend._fuses_producers(*args) == base
+            assert backend._verify_fused_producers(backend.dtype, **kw) is True
+        assert backend._verify_fused_producers(backend.dtype, **kw) == base
     finally:
         selection.set_selection_policy(policy)
         registry.restore(saved)

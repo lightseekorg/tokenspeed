@@ -2399,43 +2399,20 @@ def _dispatch_split(operands, validated):
     return conv, out
 
 
-def test_a_ring_pickled_before_its_storage_facts_existed_restores_them(monkeypatch):
-    """Unpickling a legacy two-field KdaPreconvRing restores its storage validation metadata."""
+def test_preconv_ring_pickle_and_copy_rebuild_storage_bounds():
+    """Unpickling or deepcopying a KdaPreconvRing recomputes storage bounds for its own tensors."""
+    import copy
     import pickle
 
     rows = torch.zeros(2, 4, 768, dtype=torch.bfloat16)
     heads = torch.tensor([3, 3], dtype=torch.int32)
-    # The earlier class pickled through object's default reduction: the
-    # class, then its instance dictionary, which held just the two fields.
-    earlier = object.__new__(kda.KdaPreconvRing)
-    earlier.__dict__.update(rows=rows, heads=heads)
-    with monkeypatch.context() as patch:
-        patch.delattr(kda.KdaPreconvRing, "__reduce__")
-        payloads = [
-            pickle.dumps(earlier, protocol=protocol)
-            for protocol in (2, pickle.HIGHEST_PROTOCOL)
-        ]
-    current = kda.KdaPreconvRing(rows, heads)
-    for payload in payloads:
-        restored = pickle.loads(payload)
-        assert isinstance(restored, kda.KdaPreconvRing)
-        assert restored._storage_bounds is not None
-        assert restored._heads_overlap is False
-        assert restored._separate_history is None
-        assert restored.window == current.window == 1
+    ring = kda.KdaPreconvRing(rows, heads)
+    for restored in (pickle.loads(pickle.dumps(ring)), copy.deepcopy(ring)):
+        assert restored.window == 1
+        assert restored._storage_bounds != ring._storage_bounds
         with pytest.raises(ValueError, match="storage separate"):
             restored.check_verify_storage(restored.rows[0, 1])
-        with pytest.raises(ValueError, match="storage separate"):
-            restored.check_separate_storage(restored.rows.flatten()[:0])
-        restored.check_verify_storage(torch.zeros(4), torch.empty(0))
-    # The same state handed to __setstate__ directly, as pickle does.
-    legacy = object.__new__(kda.KdaPreconvRing)
-    ring_heads = rows.flatten()[:2].view(torch.int32)
-    legacy.__setstate__({"rows": rows, "heads": ring_heads})
-    assert legacy._storage_bounds == current._storage_bounds
-    assert legacy._heads_overlap is True
-    with pytest.raises(ValueError, match="storage separate"):
-        legacy.check_verify_storage()
+        restored.check_verify_storage(rows[0, 1])
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
