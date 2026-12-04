@@ -1585,6 +1585,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         return torch.randn(24, 4 * hidden, device="cuda") * 0.03
 
     class Layer(SimpleNamespace):
+        _attention_sublayer = DeepseekV41DecoderLayer._attention_sublayer
         _forward_ffn = DeepseekV41DecoderLayer._forward_ffn
         _ffn_context = DeepseekV41DecoderLayer._ffn_context
 

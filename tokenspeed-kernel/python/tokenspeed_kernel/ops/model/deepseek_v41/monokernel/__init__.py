@@ -51,7 +51,9 @@ class FusedFfnLayer:
 
     Attributes:
         decode: The selected launch kernel.
-        compile: The selected compile-only kernel (same arguments).
+        compile: The selected compile-only kernel. It takes the packed
+            weights, the row count, the device and the rank, not decode's
+            arguments.
         weights: The kernel's packed operands (opaque to the caller).
         scratch_pairs: int64 mailbox pairs the widest launch needs, on the
             TP group's symmetric heap. One buffer serves every layer.
