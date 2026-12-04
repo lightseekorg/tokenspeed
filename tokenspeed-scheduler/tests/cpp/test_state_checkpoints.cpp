@@ -3910,7 +3910,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnIdenticalResendResumesAtTheSupers
 // so that prompt loads it back from there.
 TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim) {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
-    device_pages_ = 18;
+    device_pages_ = 17;
     for (const auto policy :
          {SchedulerConfig::HostWritePolicy::kWriteBack, SchedulerConfig::HostWritePolicy::kWriteThrough}) {
         SCOPED_TRACE(static_cast<int>(policy));
@@ -3964,7 +3964,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim)
 // still takes the Device's copy as h's reclaim, and o and h still resume on
 // the Device, but the same prompt as h no longer resumes at 22.
 TEST_P(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnExtends) {
-    device_pages_ = 18;
+    device_pages_ = 17;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> o = MakeTokens(22, 3000);
@@ -4370,7 +4370,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputOfATwoChunkTurnIs
 // is no tail and stays.)
 TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHitterFinishes) {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
-    device_pages_ = 18;
+    device_pages_ = 17;
     for (const bool resend_finishes : {false, true}) {
         SCOPED_TRACE(resend_finishes);
         Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -5119,25 +5119,25 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
             pinned[id][group] = handoff.remote_decode->BlockTables().at(group).at(0);
         }
         AckWriteBacks(handoff);
-        const std::vector<std::int32_t> s1_written_back{9, 30, 10, 16, 29, 60, 59, 58, 57};
+        const std::vector<std::int32_t> s1_written_back{8, 24, 9, 10, 23, 22, 21, 44, 43};
         EXPECT_EQ(written_back, std::string(id) == "a" ? std::vector<std::int32_t>{} : s1_written_back)
             << "b's prefill writes s1 back";
     }
     EXPECT_EQ(pinned["a"]["full"], (std::vector<std::int32_t>{1, 2, 3, 4, 41, 42}));
-    EXPECT_EQ(pinned["b"]["full"], (std::vector<std::int32_t>{25, 26, 27, 28, 61, 62}));
+    EXPECT_EQ(pinned["b"]["full"], (std::vector<std::int32_t>{43, 44, 63, 64, 25, 26}));
     EXPECT_EQ(scheduler_->PdTransferSize(), 2u);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 3);
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 4);
 
     ExecutionEvent failed;
     failed.With(pd::FailedEvent{"a"});
     scheduler_->Advance(std::move(failed));
     SendAbortEvent("b");
     EXPECT_EQ(scheduler_->PdTransferSize(), 2u) << "both ended, their transfers still stopping";
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 3) << "the pages wait for the transport";
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 4) << "the pages wait for the transport";
     SendTransferStopped("a");
     SendTransferStopped("b");
     EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 9) << "each frees its three State parents";
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 10) << "each frees its three State parents";
 
     for (const auto& [id, start] : {std::pair{"f1", 1000}, std::pair{"f2", 2000}}) {
         Submit(RequestWithTokens(id, MakeTokens(4, start)));
@@ -5153,25 +5153,22 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
     ASSERT_EQ(store.op_ids.size(), 1u);
     EXPECT_EQ(store.source_pinned, std::vector<bool>{false});
     EXPECT_EQ(store.group_ids[0], (std::vector<std::uint32_t>{1, 0, 2, 3, 0, 0, 0, 0, 0}));
-    EXPECT_EQ(store.src_pages[0], (std::vector<std::int32_t>{17, 10, 6, 5, 9, 72, 71, 70, 69}))
+    EXPECT_EQ(store.src_pages[0], (std::vector<std::int32_t>{4, 62, 2, 18, 61, 60, 59, 58, 57}))
         << "s2: its three checkpoints and six KV blocks";
     // Every State block is a parent of its own, so a page id names the
-    // parent whichever group takes it; full packs four blocks per parent.
+    // parent whichever State group takes it.
     std::set<std::int32_t> state_zeroed;
     for (const std::string& group : {"state0", "state1", "state2"}) {
         state_zeroed.insert(plan.pages_to_zero.at(group).begin(), plan.pages_to_zero.at(group).end());
     }
-    std::set<std::int32_t> zeroed_parents = state_zeroed;
-    for (const std::int32_t page : plan.pages_to_zero.at("full")) {
-        zeroed_parents.insert((page - 1) / 4 + 1);
-    }
-    EXPECT_EQ(state_zeroed, (std::set<std::int32_t>{2, 3, 4, 5, 6, 8, 9, 12, 13, 14, 17, 18}));
-    EXPECT_EQ(plan.pages_to_zero.at("full"), (std::vector<std::int32_t>{57, 58, 37, 38}))
-        << "f1 and f2 each open a fresh KV parent rather than packing into a's and b's cached parents";
+    EXPECT_EQ(state_zeroed, (std::set<std::int32_t>{2, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 17}));
+    EXPECT_EQ(plan.pages_to_zero.at("full"), (std::vector<std::int32_t>{42, 26, 61, 62}))
+        << "the KV blocks after a's and b's prompts, then the LIFO free slots beside s2's evicted parent";
     for (const std::string& id : {"a", "b"}) {
+        EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("full"), pinned[id]["full"].back()), 1) << id;
         for (const std::string& group : {"state0", "state1", "state2"}) {
             EXPECT_EQ(pinned[id][group].at(0), 0) << id << " " << group;
-            EXPECT_TRUE(zeroed_parents.contains(pinned[id][group].at(1))) << id << " " << group;
+            EXPECT_TRUE(state_zeroed.contains(pinned[id][group].at(1))) << id << " " << group;
         }
     }
     EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][0])) << "s2's group-1 checkpoint";
@@ -6143,6 +6140,7 @@ protected:
         cfg.decode_input_tokens = 1;
         cfg.overlap_schedule_depth = 0;
         cfg.role = Role::kFused;
+        cfg.block_placement_policy = BlockPlacementPolicy::kRequestAware;
         cfg.cache_groups.push_back(CacheGroupConfig{
             .group_id = "full",
             .block_granularity = kP,
@@ -6796,6 +6794,12 @@ TEST_F(HybridFullAndStateRequestAwareSuite, GroupUsesParentAffinityPredicateCove
         MakeCoordinator(specs, /*prefix_granularity=*/kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
                         /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    EXPECT_EQ(coordinator.PlacementPolicy(), BlockPlacementPolicy::kHoleFirst);
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        EXPECT_FALSE(coordinator.Store().GroupUsesParentAffinity(i)) << "default hole-first group index " << i;
+    }
+    coordinator.ConfigureBlockPlacement(BlockPlacementPolicy::kRequestAware);
+    EXPECT_EQ(coordinator.PlacementPolicy(), BlockPlacementPolicy::kRequestAware);
     const std::array<bool, 15> expected{
         false, true, true, false, false, false, true, false, true, false, true, false, true, false, true,
     };
@@ -7227,6 +7231,191 @@ TEST_F(HybridFullAndStateRequestAwareSuite, HighPackingAndSmallWindowRestoreStay
               (std::set<std::int32_t>{bg_wide_parent}));
     EXPECT_EQ(ParentsOf(NonZeroRowOf(*resumed, "small_swa", "victim"), kSmallSwaPacking),
               (std::set<std::int32_t>{bg_swa_parent}));
+}
+
+TEST_F(HybridFullAndStateRequestAwareSuite, BlockPlacementPolicyDefaultsToHoleFirstAndValidatesEnum) {
+    // Default SchedulerConfig uses hole-first placement; request-aware
+    // placement is opt-in, and invalid enum values are rejected at both
+    // SchedulerConfig::Validate() and CacheCoordinator::ConfigureBlockPlacement.
+    const SchedulerConfig defaults{};
+    EXPECT_EQ(defaults.block_placement_policy, BlockPlacementPolicy::kHoleFirst);
+
+    SchedulerConfig bad = MakeHybridConfig(/*total_lcm_pages=*/32, /*full_packing=*/6, /*full_shards=*/1,
+                                           /*disable_prefix_cache=*/true, /*enable_host_and_snapshot=*/false);
+    bad.block_placement_policy = static_cast<BlockPlacementPolicy>(99);
+    EXPECT_THROW(bad.Validate(), std::invalid_argument);
+    EXPECT_THROW((void)Scheduler(bad), std::invalid_argument);
+
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 6, .block_granularity = kP},
+    };
+    BlockPool pool(/*num_lcm_blocks=*/4, {6});
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, /*prefix_granularity=*/kP, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
+                        /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    EXPECT_THROW(coordinator.ConfigureBlockPlacement(static_cast<BlockPlacementPolicy>(99)), std::invalid_argument);
+
+    // Compare default hole-first against opt-in request-aware on the same
+    // two-request hybrid workload (packing 6, 2 blocks per request).
+    for (const BlockPlacementPolicy policy : {BlockPlacementPolicy::kHoleFirst, BlockPlacementPolicy::kRequestAware}) {
+        SCOPED_TRACE(policy == BlockPlacementPolicy::kHoleFirst ? "hole-first" : "request-aware");
+        config_ = MakeHybridConfig(/*total_lcm_pages=*/32, /*full_packing=*/6, /*full_shards=*/1,
+                                   /*disable_prefix_cache=*/true, /*enable_host_and_snapshot=*/false);
+        config_.block_placement_policy = policy;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+
+        Submit(RequestSpec{.request_id = "r1", .tokens = MakeTokens(kP, 1000), .max_new_tokens = 4});
+        Submit(RequestSpec{.request_id = "r2", .tokens = MakeTokens(kP, 2000), .max_new_tokens = 4});
+        const ExecutionPlan p1 = PlanOnce();
+        const ForwardBatch* b1 = FindForwardBatch(p1);
+        ASSERT_NE(b1, nullptr);
+        const std::set<std::int32_t> r1_parents = ParentsOf(NonZeroRowOf(*b1, "full", "r1"), /*packing=*/6);
+        const std::set<std::int32_t> r2_parents = ParentsOf(NonZeroRowOf(*b1, "full", "r2"), /*packing=*/6);
+        ASSERT_EQ(r1_parents.size(), 1u);
+        ASSERT_EQ(r2_parents.size(), 1u);
+
+        const std::int32_t empty_before_finish = scheduler_->EmptyLcmBlocks();
+        if (policy == BlockPlacementPolicy::kHoleFirst) {
+            EXPECT_EQ(r1_parents, r2_parents) << "hole-first shares one partial full parent across r1 and r2";
+        } else {
+            EXPECT_NE(r1_parents, r2_parents) << "request-aware isolates r1 and r2 onto disjoint full parents";
+        }
+
+        ExecutionEvent done;
+        done.With(forward::ExtendResult{.request_id = "r1", .tokens = {5001}});
+        done.With(forward::Finish{.request_id = "r1"});
+        done.With(forward::ExtendResult{.request_id = "r2", .tokens = {5002}});
+        scheduler_->Advance(done);
+        // Finishing r1 frees its 6 State parents (3 groups * 2 slots); only
+        // request-aware also reclaims r1's dedicated full-attention parent.
+        const std::int32_t expected_reclaimed = policy == BlockPlacementPolicy::kRequestAware ? 7 : 6;
+        EXPECT_EQ(scheduler_->EmptyLcmBlocks() - empty_before_finish, expected_reclaimed);
+    }
+}
+
+TEST_F(HybridFullAndStateRequestAwareSuite, HoleFirstPolicyKeepsRestoreCompactWhileRequestAwareIsolates) {
+    // Compare default kHoleFirst against opt-in kRequestAware on retraction
+    // restore: with packing 12 (leaving free holes in bg's partial parent even
+    // while victim's published retraction pages sit beside bg), kHoleFirst
+    // restores victim back into bg's partial parent while kRequestAware opens
+    // a dedicated parent for victim.
+    constexpr std::int32_t kTotalLcmPages = 40;
+    constexpr std::int32_t kFullPacking = 12;
+    for (const BlockPlacementPolicy policy : {BlockPlacementPolicy::kHoleFirst, BlockPlacementPolicy::kRequestAware}) {
+        SCOPED_TRACE(policy == BlockPlacementPolicy::kHoleFirst ? "hole-first" : "request-aware");
+        config_ = MakeHybridConfig(kTotalLcmPages, kFullPacking, /*full_shards=*/1, /*disable_prefix_cache=*/true,
+                                   /*enable_host_and_snapshot=*/true);
+        config_.block_placement_policy = policy;
+        config_.disable_l2_cache = true;
+        config_.host_allocator.total_pages = 0;
+        config_ = WithHostPackingFromDevice(config_);
+        config_.debug_force_retraction_interval = 4;
+        config_.debug_force_retraction_max_per_request = 1;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+
+        Submit(RequestSpec{.request_id = "victim", .tokens = MakeTokens(2 * kP, 5000), .max_new_tokens = 0});
+        std::int32_t tok = 96001;
+        LandBatch(PlanOnce(), tok);  // victim prefill
+
+        Submit(RequestSpec{.request_id = "bg", .tokens = MakeTokens(2 * kP, 100), .max_new_tokens = 0});
+        const ExecutionPlan p2 = PlanOnce();  // bg prefill
+        const ForwardBatch* bg_batch = FindForwardBatch(p2);
+        ASSERT_NE(bg_batch, nullptr);
+        const std::set<std::int32_t> bg_parents = ParentsOf(NonZeroRowOf(*bg_batch, "full", "bg"), kFullPacking);
+        ASSERT_EQ(bg_parents.size(), 1u);
+        const std::int32_t bg_parent = *bg_parents.begin();
+        LandBatch(p2, tok);
+
+        LandBatch(PlanOnce(), tok);  // decode
+
+        const ExecutionPlan p4 = PlanOnce();  // retract victim
+        ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+        AckImageStores(p4);
+        LandBatch(p4, tok);
+
+        const ExecutionPlan p5 = PlanOnce();  // restore victim
+        ASSERT_NE(FindRestore(p5), nullptr);
+        AckRestores(p5);
+        LandBatch(p5, tok);
+
+        const ExecutionPlan p6 = PlanOnce();  // victim resumes
+        const ForwardBatch* resumed = FindForwardBatch(p6);
+        ASSERT_NE(resumed, nullptr);
+        const std::set<std::int32_t> resumed_parents =
+            ParentsOf(NonZeroRowOf(*resumed, "full", "victim"), kFullPacking);
+        if (policy == BlockPlacementPolicy::kHoleFirst) {
+            EXPECT_EQ(resumed_parents, (std::set<std::int32_t>{bg_parent}))
+                << "hole-first restore packs victim into bg's partial parent";
+        } else {
+            EXPECT_FALSE(resumed_parents.contains(bg_parent))
+                << "request-aware restore isolates victim from bg's parent";
+        }
+    }
+}
+
+TEST_F(HybridFullAndStateRequestAwareSuite, LoneRequestCompactionCompletesUnderRequestAware) {
+    // Regression guard: enabling BlockPlacementPolicy::kRequestAware preserves
+    // the MaxSingleRequestTokens lone-request compaction backstop when cached
+    // holes still fragment a lone request's admission.
+    constexpr std::int32_t kCompactP = 8;
+    SchedulerConfig cfg{};
+    cfg.prefix_granularity = kCompactP;
+    cfg.max_scheduled_tokens = 64;
+    cfg.max_batch_size = 64;
+    cfg.max_resident_requests = 64;
+    cfg.decode_input_tokens = 1;
+    cfg.device_allocator.total_pages = 29;
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.disable_l2_cache = true;
+    cfg.block_placement_policy = BlockPlacementPolicy::kRequestAware;
+    cfg.cache_groups = {
+        CacheGroupConfig{.group_id = "full_attention",
+                         .block_granularity = kCompactP,
+                         .total_pages = 29 * 2,
+                         .cache_blocks_per_lcm_block = 2,
+                         .attn_kind = AttnKind::kFull},
+        CacheGroupConfig{.group_id = "sliding",
+                         .block_granularity = kCompactP,
+                         .total_pages = 29,
+                         .cache_blocks_per_lcm_block = 1,
+                         .attn_kind = AttnKind::kSlidingWindow,
+                         .sliding_window_tokens = 64},
+    };
+    scheduler_ = std::make_unique<Scheduler>(cfg);
+    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 128);
+
+    std::vector<RequestSpec> seeds;
+    for (std::int32_t i = 0; i < 8; ++i) {
+        seeds.push_back(RequestSpec{
+            .request_id = "a" + std::to_string(i), .tokens = MakeTokens(kCompactP, 100 + 50 * i), .max_new_tokens = 1});
+    }
+    scheduler_->SubmitRequests(seeds);
+    const ExecutionPlan seed_plan = PlanOnce();
+    const ForwardBatch* seed_batch = FindForwardBatch(seed_plan);
+    ASSERT_NE(seed_batch, nullptr);
+    ExecutionEvent seed_done;
+    for (std::size_t i = 0; i < seed_batch->request_ids.size(); ++i) {
+        seed_done.With(forward::ExtendResult{.request_id = seed_batch->request_ids[i],
+                                             .tokens = {static_cast<std::int32_t>(7000 + i)}});
+        seed_done.With(forward::Finish{.request_id = seed_batch->request_ids[i]});
+    }
+    scheduler_->Advance(seed_done);
+
+    Submit(RequestSpec{.request_id = "R", .tokens = MakeTokens(126, 3000), .max_new_tokens = 1});
+    const ExecutionPlan first = PlanOnce();
+    ASSERT_EQ(FindForwardBatch(first)->request_ids, (std::vector<std::string>{"R"}));
+    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 0u);
+    {
+        ExecutionEvent chunk_done;
+        chunk_done.With(forward::ExtendResult{.request_id = "R", .tokens = {}});
+        scheduler_->Advance(chunk_done);
+    }
+
+    const ExecutionPlan second = PlanOnce();
+    ASSERT_EQ(FindForwardBatch(second)->request_ids, (std::vector<std::string>{"R"}));
+    EXPECT_EQ(FindForwardBatch(second)->extend_prefix_lens, (std::vector<std::int32_t>{64}));
+    EXPECT_EQ(scheduler_->GetHostCacheStats().lone_compactions, 1u);
 }
 
 }  // namespace tokenspeed::test

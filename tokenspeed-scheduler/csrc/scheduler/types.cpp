@@ -108,6 +108,13 @@ void SchedulerConfig::Validate() const {
                 throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
         }
     }
+    switch (block_placement_policy) {
+        case BlockPlacementPolicy::kRequestAware:
+        case BlockPlacementPolicy::kHoleFirst:
+            break;
+        default:
+            throw std::invalid_argument("Scheduler: block_placement_policy must be request-aware or hole-first");
+    }
     if (max_kv_page_num < 0) {
         throw std::invalid_argument("Scheduler: max_kv_page_num must be >= 0");
     }

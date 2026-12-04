@@ -133,6 +133,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
               ? std::make_unique<PeerHostLandings>(coordinator_, config_.peer_config->max_host_landing_blocks)
               : nullptr} {
     coordinator_.ConfigureEviction(config_.ResolveEvictionConfig());
+    coordinator_.ConfigureBlockPlacement(config_.block_placement_policy);
     if (!prefill_policy_) throw std::invalid_argument("Scheduler: prefill policy must not be null");
     // config_.Validate() already ran; the body only derives state from it.
     if (shared_l2_proxy_) {

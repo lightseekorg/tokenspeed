@@ -52,6 +52,16 @@ enum class CacheBoundaryKind { kChunk, kEndpoint };
 enum class CacheTier { kDevice, kHost, kDisk };
 inline constexpr std::size_t kNumCacheTiers = 3;
 
+// Device physical placement policy for eligible packed non-State cache groups:
+//   kHoleFirst     bypasses ParentAffinity and fills the densest compatible
+//                  partial parent before opening an empty parent (default).
+//   kRequestAware  opt-in: prefers the request's private tail parent and opens
+//                  an empty parent ahead of existing holes while empty parents
+//                  remain above the admission reserve.
+// Host L2, snapshot pools, State groups, packing == 1 groups, wider packing,
+// and small-window sliding groups always stay hole-first under both policies.
+enum class BlockPlacementPolicy : std::uint8_t { kHoleFirst, kRequestAware };
+
 // Physical releases since pool construction, independent of cache identity.
 // Dropping one reference does not release a slot until its last owner leaves.
 struct CacheReleaseStats {

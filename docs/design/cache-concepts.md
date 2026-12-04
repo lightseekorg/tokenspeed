@@ -214,13 +214,17 @@ use; geometry is immutable once fixed). Free-slot counts and bucket indexes
 update together on every occupancy transition, and a parent with zero occupants
 is unbound and returned to the global empty-parent FIFO.
 
-For packed non-State Device groups whose virtual packing
-(`physical_packing * shard_count`) lies in `(1, 64]`, admission and restore
-apply **request-aware placement** (`ParentAffinity`) so concurrent requests do
-not interleave private pages across the same LCM parents and block whole-parent
-reclamation when a request finishes. Preferred-parent selection derives affinity
-from the request's private tail without extra per-request state and never picks
-shared or cached prefix parents. Each allocation step tries:
+Device placement defaults to hole-first
+(`SchedulerConfig::block_placement_policy = BlockPlacementPolicy::kHoleFirst`),
+filling the densest compatible partial parent before opening an empty FIFO
+parent.
+
+Opting into `BlockPlacementPolicy::kRequestAware` enables **request-aware
+placement** (`ParentAffinity`) for packed non-State Device groups with virtual
+packing (`physical_packing * shard_count`) in `(1, 64]`, keeping concurrent
+requests' private pages off shared LCM parents for whole-parent reclamation.
+Affinity is derived from the request's private tail without extra per-request
+state and never picks shared or cached prefix parents. Each step tries:
 
 * **Preferred parent** — a free slot in the request's current private parent,
   preserving KV-parallel bucket balance.
@@ -232,11 +236,12 @@ shared or cached prefix parents. Each allocation step tries:
   cached prefix blocks.
 
 `State` groups, `packing == 1` groups, and compact Host/snapshot tiers always
-bypass affinity and stay hole-first. As a placement heuristic, wider virtual
-packing groups and small-window `sliding_window` groups whose steady-state
-single-request retention (`ceil((W - 1) / G) + 1 + sink blocks`, at
-`decode_input_tokens = 1`) cannot fill one parent also stay hole-first so
-concurrent requests do not each pin a nearly empty parent.
+bypass affinity and stay hole-first under both policies. Under
+`kRequestAware`, wider virtual packing groups and small-window `sliding_window`
+groups whose steady-state single-request retention
+(`ceil((W - 1) / G) + 1 + sink blocks`, at `decode_input_tokens = 1`) cannot
+fill one parent also stay hole-first so concurrent requests do not each pin a
+nearly empty parent.
 
 An allocated block never moves, with one exception: a lone request's compaction
 (`LoneRequestAdmission::Compact`, `scheduler.md` §1.4) gathers the

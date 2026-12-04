@@ -774,3 +774,69 @@ def test_final_chunk_is_never_shorter_than_the_replay_window() -> None:
     assert list(chunk2.extend_replay_lens) == [0]
     assert list(chunk2.input_lengths) == [16]
     assert list(chunk2.input_ids) == tokens[54:70]
+
+
+def test_block_placement_policy_defaults_to_hole_first_and_opts_into_request_aware() -> (
+    None
+):
+    default_cfg = ts.SchedulerConfig()
+    assert (
+        default_cfg.block_placement_policy
+        == ts.SchedulerConfig.BlockPlacementPolicy.HoleFirst
+    )
+
+    def run_two_requests(
+        policy: ts.SchedulerConfig.BlockPlacementPolicy,
+    ) -> tuple[set[int], set[int]]:
+        packing = 6
+        cfg = ts.SchedulerConfig()
+        cfg.prefix_granularity = 16
+        cfg.max_scheduled_tokens = 256
+        cfg.max_batch_size = 8
+        cfg.max_resident_requests = 8
+        cfg.decode_input_tokens = 1
+        cfg.num_device_pages = 33
+        cfg.num_snapshot_pages = 1
+        cfg.disable_l2_cache = True
+        cfg.disable_prefix_cache = True
+        cfg.block_placement_policy = policy
+        cfg.cache_groups = [
+            ts.CacheGroupConfig(
+                group_id="full",
+                block_granularity=16,
+                total_pages=33 * packing,
+                cache_blocks_per_lcm_block=packing,
+                attn_kind=ts.AttnKind.Full,
+            ),
+            ts.CacheGroupConfig(
+                group_id="state",
+                block_granularity=0,
+                total_pages=33,
+                cache_blocks_per_lcm_block=1,
+                attn_kind=ts.AttnKind.State,
+            ),
+        ]
+        scheduler = ts.Scheduler(cfg)
+        scheduler.submit_requests(
+            [_spec("r1", list(range(1, 17))), _spec("r2", list(range(101, 117)))]
+        )
+        op = _find_forward_op(scheduler.next_execution_plan())
+        assert op is not None
+        assert list(op.request_ids) == ["r1", "r2"]
+        full_tables = dict(op.block_tables)["full"]
+        r1_parents = {(page - 1) // packing + 1 for page in full_tables[0] if page > 0}
+        r2_parents = {(page - 1) // packing + 1 for page in full_tables[1] if page > 0}
+        return r1_parents, r2_parents
+
+    hole_r1, hole_r2 = run_two_requests(
+        ts.SchedulerConfig.BlockPlacementPolicy.HoleFirst
+    )
+    assert len(hole_r1) == 1
+    assert hole_r1 == hole_r2
+
+    ra_r1, ra_r2 = run_two_requests(
+        ts.SchedulerConfig.BlockPlacementPolicy.RequestAware
+    )
+    assert len(ra_r1) == 1
+    assert len(ra_r2) == 1
+    assert ra_r1.isdisjoint(ra_r2)
