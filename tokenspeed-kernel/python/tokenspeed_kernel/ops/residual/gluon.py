@@ -23,7 +23,8 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
+from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.residual.cute_fused import gated_residual_workspace_region
 from tokenspeed_kernel.ops.residual.triton import (
     _launch_projection_epilogue,
     _mhc_mixes_impl,
@@ -309,11 +310,9 @@ if current_platform().is_amd:
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
-        MAX_ROWS as _HC_MIX_MAX_ROWS,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
         launch_gluon_hyperconnection_mix_gfx950,
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
+        supports_gluon_hyperconnection_mix_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         launch_gluon_mhc_apply_pre_gfx950,
@@ -477,7 +476,9 @@ if current_platform().is_amd:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Mix through the split-K decode launches or the prefill up projection.
 
-        Up to ``MAX_ROWS`` rows run the split-K down projection and the gated
+        Batches the split-K pair serves (``supports_gluon_hyperconnection_mix_gfx950``:
+        up to 256 rows, fewer when the down launch would pass its workgroup
+        bound) run the split-K down projection and the gated
         up projection. Larger batches, where the weights are no longer the
         dominant traffic, keep the down projection a GEMM with its scale/SiLU
         epilogue and fuse the up projection with the gated branch sum, so the
@@ -488,7 +489,9 @@ if current_platform().is_amd:
         """
         del weights_independent
         rows = normalized.shape[0]
-        if rows <= _HC_MIX_MAX_ROWS:
+        if supports_gluon_hyperconnection_mix_gfx950(
+            rows, hc_count, hidden_size, lowrank
+        ):
             return launch_gluon_hyperconnection_mix_gfx950(
                 normalized,
                 projection_weight,
@@ -498,9 +501,11 @@ if current_platform().is_amd:
                 lowrank,
                 projection_rows,
                 projection_scale,
+                gated_residual_workspace_region,
             )
         # Model loading aligns the GEMM output width; drop only the padding.
-        projected = F.linear(normalized, projection_weight)[:, :projection_rows]
+        # The projection is a plain dense GEMM: the GEMM family selects it.
+        projected = mm(normalized, projection_weight)[:, :projection_rows]
         activated, inject = _launch_projection_epilogue(
             projected, lowrank, hc_count, projection_scale
         )

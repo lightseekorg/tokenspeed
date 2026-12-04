@@ -35,6 +35,7 @@
     "gfx950/qwen38_flash/gemm.json",
     "gfx950/qwen38_flash/qsa.json",
     "gfx950/qwen38_flash/gdn.json",
+    "gfx950/qwen4/residual.json",
     "gfx950/qwen4/gemm.json",
     "gfx950/muse_spark/gemm.json",
     "gfx950/muse_spark/attention.json",
