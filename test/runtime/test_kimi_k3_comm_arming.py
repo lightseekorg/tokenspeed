@@ -876,3 +876,29 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(
+    "rows, served", [(73, False), (74, True), (512, True), (513, False)]
+)
+def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served):
+    """One launch replaces BT and the mix from BT's payload threshold to the mailboxes' rows."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    junction = Mock(max_rows=512, return_value="hidden")
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    prefix = torch.empty_like(partial)
+    blocks = torch.empty((3, rows, 7168), dtype=torch.bfloat16)
+    weights = (Mock(), Mock(), Mock())
+    mixed = K3AttnComm.junction_mix(
+        partial, 0, prefix, blocks, 2, weights, eps=1e-6, out_norm_eps=1e-6
+    )
+    assert (mixed is not None) == served
+    if served:
+        assert mixed == (prefix, "hidden")
+        args = junction.call_args.args
+        assert args[2] is prefix and args[3] is True and args[5] == 2
+        assert args[4].shape == (2, rows, 7168)
+    else:
+        junction.assert_not_called()
