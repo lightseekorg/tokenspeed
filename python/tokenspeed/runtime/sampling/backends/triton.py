@@ -1380,13 +1380,17 @@ class TritonSamplingBackend(SamplingBackend):
         candidates: torch.Tensor,
         tree: TreeVerifyBatch,
         *,
+        q_rows: torch.Tensor,
         path: torch.Tensor,
         predict: torch.Tensor,
         accept_length: torch.Tensor,
     ) -> None:
         """Rejection-sampling verify of a sampled draft tree
         (``TreeRejectionSampler``) against this route's p', with uniforms
-        keyed by the request's seed and each node's position."""
+        keyed by the request's seed and each node's position. ``q_rows``
+        (int64 ``[bs]``) are the requests' rows of the draft q tables: the
+        tree kernels read them as int64, unlike the int32 pool indices the
+        pool kernels take."""
         if (
             self._tree_sampler is None
             or self._tree_coins is None
@@ -1420,7 +1424,7 @@ class TritonSamplingBackend(SamplingBackend):
             logits,
             candidates,
             tree,
-            req_pool_indices,
+            q_rows,
             top_ks,
             coins=coins,
             final_coins=final_coins,
@@ -1510,6 +1514,7 @@ class TritonSamplingBackend(SamplingBackend):
                 offsets_pool,
                 candidates,
                 tree,
+                q_rows=sampling_info.req_pool_indices[:bs],
                 path=accept_index,
                 predict=predict,
                 accept_length=accept_length,
