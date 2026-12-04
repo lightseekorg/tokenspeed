@@ -986,10 +986,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             fork = self._verify_producer_forks[layer_id]
             with fork.scope(enable=True) as producer_fork:
                 with producer_fork.branch():
-                    # The preflight required f_a_out[:rows] to have two or
-                    # more dimensions, so [:rows] slices a leading axis and
-                    # the projection's rows are those of the f_a_out[:rows]
-                    # it checked, never a cut of the channels.
                     g_raw = self._kda_gate(g_raw, f_a_out, f_b_weight)[:rows]
                 conv_qkv = kda_verify_conv_update(
                     verify_rows,

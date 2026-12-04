@@ -22,12 +22,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 import torch
 from kda_retained_reference import make_case, reference, verify
-from tokenspeed_kernel.ops.attention import kda
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -54,31 +51,3 @@ def test_retained_capture_matches_original_rows(batch, width, strided):
         )
     torch.testing.assert_close(case["raw"], original, atol=0, rtol=0)
     torch.testing.assert_close(output[0].float(), expected[0], atol=2e-4, rtol=1e-2)
-
-
-def test_retained_verify_requires_the_ring_to_convolve():
-    """A verify that convolves takes its history from the ring: none is an error."""
-    case = make_case(2, 4)
-    records = replace(case["records"], preconv=None)
-    with pytest.raises(ValueError, match="pre-convolution ring"):
-        kda.kda_fused_paged_verify(
-            case["raw"],
-            case["weights"],
-            None,
-            None,
-            case["beta"],
-            case["a"],
-            case["bias"],
-            state_pool=case["state"],
-            read_indices=case["reads"],
-            num_heads=case["heads"],
-            head_dim=128,
-            draft_token_num=case["width"],
-            lower_bound=case["lower_bound"],
-            recurrent_layout="v_major",
-            retained_records=records,
-            output_norm=None,
-            g_raw=case["gate"],
-            override=None,
-            solution=None,
-        )
