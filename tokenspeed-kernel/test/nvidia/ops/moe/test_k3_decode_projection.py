@@ -163,8 +163,11 @@ def test_warp_split_k_is_exact_on_small_integers(integer_projection, rows):
 
 @pytest.mark.parametrize("rows", (17, 32, 64))
 def test_cluster_split_k_is_exact_on_small_integers(integer_projection, rows):
-    """The cluster split-K is exact on small integers too: a K split read twice
-    or not at all, a dropped peer partial or a second rounding changes it."""
+    """The cluster split-K is exact on small integers.
+
+    A K split read twice or not at all, a dropped peer partial or a second
+    rounding changes the result.
+    """
     weight = integer_projection.weight
     x = _integers(rows, HIDDEN, seed=200 + rows)
     out = x.new_empty(rows, weight.shape[0])
@@ -248,8 +251,12 @@ def test_every_weight_the_warp_split_k_takes_gets_a_valid_tactic():
 
 
 def test_split_tactic_fills_the_sms_with_one_token_tile():
-    """64-row weight tiles, one token tile, the deepest K split in {4, 2, 1}
-    whose grid fits the SMs, and the deepest ring beside the split's mailbox."""
+    """Split tactics fill the SMs with one token tile.
+
+    They take 64-row weight tiles, one token tile, the deepest K split in
+    {4, 2, 1} whose grid fits the SMs, and the deepest ring beside the split's
+    mailbox.
+    """
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
         split_tactic,
     )
