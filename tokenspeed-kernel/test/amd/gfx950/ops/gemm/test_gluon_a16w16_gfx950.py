@@ -761,6 +761,72 @@ def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
         assert not bool(counters.any())
 
 
+# (N, K, rows, kernel mm selects): the Qwen4-35B-A3B TP1 dense projections
+# at single, draft (one a request) and verify (four a request) rows. The
+# row-CTA GEMV takes single rows, the decode GEMV 2-16 rows, the decode GEMM
+# the router's derived buckets, the direct-to-LDS GEMM the projections' row
+# ranges in _DIRECT_ROWS, the register-staged GEMM those in _REGTILE_ROWS, the
+# weight-streaming GEMM the LM head's 5-64 rows, the o_proj's and MTP fc's 17-32
+# rows, the indexer's 17-73 rows and the MTP shared expert's 17-64; hipBLASLt
+# keeps the rest.
+_QWEN4_SELECTION = [
+    (12352, 2048, 1, "gluon_rowcta_bf16_gemv_gfx950"),
+    (12352, 2048, 16, "gluon_gemv_a16w16_gfx950"),
+    (12352, 2048, 32, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 129, "gluon_mm_a16w16_direct_gfx950"),
+    (12352, 2048, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 192, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 249, "gluon_mm_a16w16_direct_gfx950"),
+    (9216, 2048, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (10240, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
+    (10240, 2048, 200, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 4096, 8, "gluon_gemv_a16w16_gfx950"),
+    (2048, 4096, 17, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 4096, 32, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 4096, 33, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 4096, 128, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 4096, 208, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 2048, 24, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 2048, 64, "gluon_mm_a16w16_regtile_gfx950"),
+    (2048, 2048, 256, "gluon_mm_a16w16_direct_gfx950"),
+    (2048, 2048, 1024, "gluon_mm_a16w16_direct_gfx950"),
+    (640, 2048, 64, "gluon_mm_a16w16_stream_gfx950"),
+    (640, 2048, 73, "gluon_mm_a16w16_stream_gfx950"),
+    (640, 2048, 74, "gluon_mm_a16w16_direct_gfx950"),
+    (640, 2048, 128, "gluon_mm_a16w16_direct_gfx950"),
+    (256, 2048, 4, "gluon_gemv_a16w16_gfx950"),
+    (256, 2048, 256, "gluon_mm_a16w16_decode_gfx950"),
+    (248320, 2048, 1, "gluon_rowcta_bf16_gemv_gfx950"),
+    (248320, 2048, 4, "gluon_gemv_a16w16_gfx950"),
+    (248320, 2048, 5, "gluon_mm_a16w16_stream_gfx950"),
+    (248320, 2048, 32, "gluon_mm_a16w16_stream_gfx950"),
+    (248320, 2048, 128, "gluon_mm_a16w16_quad_gfx950"),
+    (248320, 2048, 140, "torch_decode_gemv"),
+    (1024, 2048, 1, "gluon_gemv_a16w16_gfx950"),
+    (1024, 2048, 16, "gluon_gemv_a16w16_gfx950"),
+    (1024, 2048, 17, "gluon_mm_a16w16_stream_gfx950"),
+    (2048, 512, 16, "gluon_gemv_a16w16_gfx950"),
+    (2048, 512, 17, "gluon_mm_a16w16_stream_gfx950"),
+]
+
+
+@pytest.mark.parametrize("n,k,m,kernel", _QWEN4_SELECTION)
+def test_qwen4_projections_select_by_row_count(n: int, k: int, m: int, kernel: str):
+    """mm selects by the row count alone, and its result is the selected
+    kernel's: one BF16 rounding of the FP32 product."""
+    name = _select_mv(
+        m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
+    ).__name__
+    assert name == kernel
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    assert _use_mv(a, b, None) is (kernel != "torch_decode_gemv")
+    torch.testing.assert_close(
+        mm(a, b), _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+    )
+
+
 def test_qwen4_decode_row_count_does_not_recompile() -> None:
     # The router's four derived buckets (17-32, 33-64, 65-128, 129-256 rows).
     torch.manual_seed(0)

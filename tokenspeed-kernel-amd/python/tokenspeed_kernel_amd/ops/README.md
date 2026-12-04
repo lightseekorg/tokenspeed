@@ -340,7 +340,373 @@ counters or reduce kernel.
   hipBLASLt on the GDN in_proj or attention QKV at 64-320 rows: with 40 KB of
   direct-to-LDS loads per 64-wide K step, the loads' cost adds to the MFMA
   time instead of overlapping it whatever the pipeline depth (3-7 stages), and
-  the texture data unit is busy about 68% of the kernel.
+  the texture data unit is busy about 68% of the kernel. These measurements
+  predate non-temporal weight loads: without the `nt` bit a whole-GPU
+  direct-to-LDS stream stops near 4.2 TB/s, with it the copies stream at
+  5.8-5.9 TB/s like register loads, and the direct-to-LDS GEMM below runs the
+  in_proj at 128 rows in 17 us instead of 28 us, as fast as hipBLASLt's.
+
+### gfx950 register-staged BF16 GEMM
+
+`gluon_mm_a16w16_regtile_gfx950` (`gemm/fp16/regtile.py`) computes `A @ B.T`
+in one launch of whole-K output tiles whose operands reach LDS through
+registers instead of direct-to-LDS copies.
+
+#### Contract
+
+- `A` is a contiguous `[M, K]` BF16 activation, `B` a contiguous `[N, K]` BF16
+  weight, the output a contiguous `[M, N]` BF16 tensor, all on one GPU and
+  each at a 16-byte aligned address; `N % 8 == 0` and `K` a multiple of 64,
+  at least 128. The launcher refuses other tensors.
+- Selection (`gemm.mv`) takes it only for the `(N, K)` row ranges in
+  `_REGTILE_ROWS`, each faster than hipBLASLt at every row count timed inside
+  it in cold-cache graph replay on MI350X (Qwen4-35B-A3B TP1: GDN out_proj
+  / attention o_proj 2048 x 4096 and MTP fc 2048 x 2048 at 33-128; the
+  direct-to-LDS GEMM below took their other rows, and the GDN in_proj's,
+  attention QKV's and PLE KV's 129/193-256 with its rotated K order). The
+  table's comments give
+  the ratios and the rows where hipBLASLt stays faster. Direct calls take any
+  `M`.
+- M is a runtime argument and no pointer is specialized: one binary per
+  weight shape and tile config (`_config` derives it from `M`, `N`, `K` and
+  the CU count, at most a handful per weight).
+  `warm_gluon_mm_a16w16_regtile` compiles the configs a weight's measured
+  rows use during startup warmup.
+- A row's bits depend only on that row and the weight: every output
+  accumulates its K tiles in order, whatever the tile config.
+
+#### Algorithm
+
+- Tiles are derived, not tabulated. A program streams both operand tiles of
+  its whole K range, so a launch takes about `ceil(programs / CUs) x
+  (BLOCK_M + BLOCK_N)` tile sides: `_tile` takes the side lengths (32, 64 or
+  128) that minimise it, larger tiles then taller tiles breaking ties. That
+  gives at most one program per CU and no wider a tile than needed: 32 x 32
+  for a 2048-wide weight up to 128 rows (256 programs), 64 x 32 above, 128 x
+  64 at 65-128 rows and 128 x 128 above 128 rows of a 12352-wide one. The
+  four waves are 2 x 2; `BLOCK_K` is 128 while one stage (both operand tiles)
+  stays within 32 KB, else 64; `DEPTH` is the deepest prefetch that divides
+  the K tiles within 64 KB of operands in registers ahead of the LDS tile
+  (more measured no faster, less exposes the load latency); accumulators move
+  to AGPRs from a 128 x 128 tile. Program `pid` (after the XCD remap) takes
+  row tile `pid % cdiv(M, BLOCK_M)`
+  of column tile `pid // cdiv(M, BLOCK_M)`, so the row tiles of a weight tile
+  meet it in one XCD's L2.
+- Loads: every lane loads 16 contiguous bytes of a row (row-contiguous,
+  128-byte rows of a K tile), `DEPTH` K tiles ahead, weight loads streaming
+  (`.cg`). Each K tile is written to a padded double-buffered LDS tile (the
+  weight stored `[BLOCK_N, BLOCK_K]` with the B operand helper layout's bases
+  swapped, read through a permuted view) and read back in the MFMA operand
+  layouts.
+- Iteration for K tile `t`: the `16x16x32` MFMAs of tile `t` run from
+  registers while tile `t + 1` moves from registers into the other LDS buffer
+  and tile `t + 1 + DEPTH` is requested into the freed registers; one barrier,
+  then tile `t + 1` is read back. The last iterations reload the last K tile
+  into a buffer nothing reads. The MFMA scheduler (`schedule_hint`) interleaves.
+- Why registers: it was built when a whole-GPU direct-to-LDS weight stream
+  measured near 4.2 TB/s at any pipeline depth (the pipelined GEMM's 128 x 128
+  tiles on the GDN in_proj at 256 rows: 30.5 us) and `.cg` register loads at
+  5.9 TB/s (23.6 us there). That gap was the cache policy, not the path:
+  those copies had no `nt` bit, and with it direct-to-LDS copies stream at
+  5.8-5.9 TB/s once a CU keeps 24-32 KB of them in flight (MI350X, 1 GB BF16
+  stream; 16 KB a CU reaches 5.0-5.5, 8 KB 3.3). Register-staged and
+  direct-to-LDS tiles now differ by schedule, not bandwidth.
+- The epilogue converts the FP32 tile to BF16 and stores rows of 8
+  contiguous outputs, 16 bytes a lane. Rows past M and columns past N clamp
+  their loads onto the last valid one and are masked from the store.
+
+### gfx950 direct-to-LDS BF16 GEMM
+
+`gluon_mm_a16w16_direct_gfx950` (`gemm/fp16/direct.py`) computes `A @ B.T` in
+one launch of whole-K output tiles whose operands go global -> LDS without
+VGPR staging, in the schedule of the tuned hipBLASLt (Tensile) kernels for
+these shapes.
+
+#### Contract
+
+- `A` is a contiguous `[M, K]` BF16 activation, `B` a contiguous `[N, K]` BF16
+  weight, the output a contiguous `[M, N]` BF16 tensor, all on one GPU and
+  each at a 16-byte aligned address; `N % 8 == 0` and `K` a multiple of 64,
+  at least 256. The launcher refuses other tensors.
+- Selection (`gemm.mv`) takes it only for the `(N, K)` row ranges in
+  `_DIRECT_ROWS`, each faster than hipBLASLt (default and TunableOp-tuned) and
+  the solution the rows had before at every row count timed inside it, in
+  cold-cache graph replay on MI350X over three or four weight placements,
+  or ties it within the noise of its own solution jumps (Qwen4-35B-A3B TP1:
+  GDN in_proj 12352 x 2048 at 17-256 rows, attention QKV 9216 x 2048 at
+  17-441, PLE KV 10240 x 2048 at 17-377, GDN out_proj / attention o_proj
+  2048 x 4096 at 129-1024, MTP fc 2048 x 2048 at 129-1024 (the draft
+  extend's 16 rows a request and a short prompt's four residual streams),
+  QSA indexer 640 x 2048 at 74-1152 and 1217-1665, MoE router 256 x 2048 at
+  257-1280). Each range
+  also fixes whether the K order is rotated (`ROTATE_K`: in_proj 129-256,
+  QKV 193-441, PLE KV 193-377). The table's comments give the ratios and the
+  rows where hipBLASLt stays faster. Direct calls take any `M`
+  (unmeasured shapes and row counts use the plain K order).
+- M is a runtime argument and no pointer is specialized: one binary per
+  weight shape and tile config (`_config` derives it from `M`, `N`, `K` and
+  the CU count). `warm_gluon_mm_a16w16_direct` compiles the configs a
+  weight's measured rows use during startup warmup.
+- Within one measured row range a row's bits depend only on that row and the
+  weight: every output accumulates its 32-deep K steps in one order whatever
+  the tile config (in K order, or with `ROTATE_K` starting at K offset
+  `(column // 256) * 128 mod K` and wrapping), so rows match bitwise across
+  row counts and tile configs of the range. Rows of a rotated range differ
+  from the plain order by FP32 summation order only (both are one BF16
+  rounding of the FP32 product, within `rtol 2**-8` of the FP64 product).
+- Bases advance once per program in int64; descriptor bounds and tile
+  offsets are int32 bytes, which the kernel asserts per tile config.
+
+#### Algorithm
+
+- What the oracle does. hipBLASLt's tuned kernel for 128 rows of the GDN
+  in_proj (`MT64x128x128_MIWT4_2_WG16_16_1`, `DirectToLds`, `PrefetchGlobalRead
+  2`, `PrefetchLocalRead 1`) gives each of 193 workgroups 64 weight rows x 128
+  activation rows over all of K, four waves each owning 32 activation rows of
+  all 64 weight rows. A 128-deep K iteration issues 12 `buffer_load_dwordx4
+  ... lds` (4 weight loads with the `nt` bit, 8 activation loads), 24
+  `ds_read_b128` and 32 MFMAs a wave, 7 waits and 2 barriers. Two LDS buffers:
+  once every wave has read the last 32-deep K step of tile `t`
+  (`lgkmcnt(0)`, barrier), tile `t + 2` refills tile `t`'s buffer; then it
+  waits for tile `t + 1` (`vmcnt(12)`, barrier) and reads its first K step
+  between the last MFMAs of tile `t`. Load addresses are scalar: a
+  per-iteration descriptor base advance and per-row scalar offsets.
+- How this kernel expresses it. The same tile and wave split (`warps_per_cta`
+  4 x 1 for a tile twice as tall as wide, else 2 x 2); loads are
+  `buffer.load_to_shared` through descriptors built once per program, the K
+  advance being the instruction's scalar offset (`soffset`), so the per-lane
+  offsets are loop invariant; the weight loads carry
+  `CachePolicy(nontemporal=True)`. `NUM_STAGES` buffers in the oracle's order
+  (two for a 128 x 64 tile; three while three fit 96 KB); local prefetch
+  is explicit: each 32-deep K step's operands are read from LDS before the
+  MFMAs of the previous step, across K tiles too; the MFMA scheduler hint
+  interleaves them. The compiled loop of the in_proj tile has the oracle's
+  counts (12 / 24 / 32 / 7 / 2), 4 VALU and 39 SALU (oracle 2 and 35), 136
+  VGPRs and no spills.
+- The non-temporal weight hint is the measured difference: without it the
+  weight stream evicts the activation that every column tile re-reads from
+  L2, and the same loop takes 28 us instead of 17 us at 128 rows.
+- Tiles are derived, as for the register-staged GEMM: `_tile` takes the side
+  lengths (32 to 256, at most 256 accumulators a lane) minimising, in order,
+  rounds of programs x the rows and columns a program reads (rows past M are
+  outside the activation's descriptor and read nothing), the row tiles, and
+  the accumulator rows past M; then larger and taller tiles. That gives the
+  tuned hipBLASLt tiles: 128 x 64 (rows x columns) at 65-128 rows of a
+  9216-12352-wide weight, 64 x 128 at 129-192, 64 x 32 at 129-256 rows of a
+  2048-wide one, 128 x 128 at 129-256 rows of the in_proj (two row tiles of
+  97 programs). Only launches of one round of programs win.
+- Rows past M and columns past N read zero through the descriptors' bounds
+  and are masked from the store. The epilogue stores rows of 8 contiguous
+  outputs, 16 bytes a lane, after an XCD remap that keeps a column tile's row
+  tiles on one L2.
+- What limits it (in-kernel `s_memtime` timestamps and ablations, MI350X):
+  not the MFMAs (one wave per SIMD keeps the pipe 99.6% busy from registers)
+  nor LDS reads, but each CU's vector-memory path. Buffer loads go through
+  the address path at 64 B/clk per CU even for rows outside the descriptor
+  (size-0 descriptors still cost it), and a CU keeps at most 32 KB of loads
+  in flight (TCP), so a CU streams ~15 B/clk from HBM latency and ~50 B/clk
+  from L2. At 256 rows of the in_proj (128 x 128 tiles) the loop takes 43k
+  cycles with traffic, 39k with only the traffic (no MFMA, no LDS reads) and
+  34k with only the address path, LDS and MFMAs (16k of MFMA).
+  Consequences: a tile's rows past M still cost (`_tile` counts every row at
+  5/6 of a real one, which moves in_proj 129-192 from 256 x 64 tiles, 24 us,
+  to 128 x 128, 21 us); and `ROTATE_K` spreads the column tiles that share an
+  activation row tile over its K range: unrotated they all read one K slice
+  at once from the same few L2 channels (27 vs 47-51 B/clk per CU in a
+  stream benchmark). Rotation pays with two row tiles of 128 x 128 (0.92-0.96x
+  at in_proj 176-256, 0.95-0.99x at QKV and PLE KV 193-256, ties hipBLASLt
+  at in_proj 129-175) and measured
+  within noise on one-row-tile configs, which keep the plain order.
+
+### gfx950 weight-streaming BF16 GEMM
+
+`gluon_mm_a16w16_stream_gfx950` (`gemm/fp16/stream.py`) computes `A @ B.T`
+for a few rows: against a wide weight read once (an LM head), or against a
+weight small enough to stay in the last-level cache that 16-row tiles re-read
+(GDN out_proj / attention o_proj, MTP fc).
+
+#### Contract
+
+- `A` is a contiguous `[M, K]` BF16 activation, `B` a contiguous `[N, K]` BF16
+  weight, the output a contiguous `[M, N]` BF16 tensor, each 16-byte aligned;
+  `N % 8 == 0`, `K` a multiple of 64 times the waves (4, or 8 for a weight of
+  at most 64 MB), and a 16-row tile must fit the register budget
+  (`16 * K / waves` activation values a wave, at most 1 KB a lane).
+- Selection (`gemm.mv`) takes it for the `(N, K)` row ranges in
+  `_STREAM_ROWS`: the Qwen4-35B-A3B LM head (248320 x 2048) at 5-64 rows,
+  0.93-0.97x hipBLASLt at 28-64 and 0.97-1.01x at 5-27 in cold-cache graph
+  replay over four weight placements (the table's comments give the
+  neighbours), the GDN out_proj / attention o_proj (2048 x 4096) and MTP fc
+  (2048 x 2048) at 17-32 rows, 0.57-0.69x, the QSA indexer projection
+  (640 x 2048) at 17-73 rows, 0.79-0.91x the decode GEMM that had them and
+  0.94-0.99x hipBLASLt at 65-73, and the MTP draft layer's shared expert
+  (BF16 checkpoint; gate|up 1024 x 2048 and down 2048 x 512) at 17-64 rows,
+  0.66-0.8x. Direct calls take any `M`; rows beyond the largest
+  row tile that fits take further row tiles.
+- M is a runtime argument and no pointer is specialized: one binary per weight
+  shape and launch shape: the row tile (16, 32, 64 rows) of a big weight, the
+  count of 16-row tiles in powers of two (it sets the program count) of a
+  cached one. `warm_gluon_mm_a16w16_stream` compiles the binaries a weight's
+  measured rows use during startup warmup.
+- A row's bits depend only on that row and the weight.
+
+#### Algorithm
+
+- One persistent program per CU (fewer when N has fewer 16-column slabs)
+  owns a contiguous range of slabs, `cdiv(N, 16) / CUs` of them, and streams
+  each slab's `16 x K` weight from HBM once. A weight of at most 64 MB stays in
+  the 256 MB last-level cache after its first read, so its launch is 8 waves a
+  program, 16-row tiles and `CUs / (16-row tiles in powers of two)` programs a
+  row tile, one program per CU over all the row tiles (the same shape as the
+  256 workgroups of 16 x 16 to 32 x 64 tiles hipBLASLt's tuned solutions pick
+  for these weights); the row tiles' repeated weight reads hit the cache.
+- The activation stays in registers for the whole launch. The waves (4 or 8)
+  split every `waves x 128`-wide K iteration into 128-wide slices (64 when K is
+  no multiple of that); the slice is the
+  batch dimension of a batched `16x16x32` MFMA, so wave `w` keeps only its
+  share of `A` (`BLOCK_M * K / waves` values, 256 VGPRs at 64 rows, 4 waves and
+  K = 2048) and runs its own MFMA chain. One cross-wave sum per slab adds the
+  K partials in a fixed order.
+- The weight streams through registers in row-contiguous loads (16 bytes a
+  lane, 256 contiguous bytes of a row per 16 lanes), one slab ahead of the
+  MFMAs, and reaches the operand layout through a wave-local LDS
+  conversion. Measured on the 1 GB LM head, all with the `nt` bit (`.cg`):
+  row-contiguous register loads stream at up to 5.8-6.0 TB/s, loads in the
+  MFMA operand layout (16 rows x 64 bytes an instruction) at 5.0-5.4 TB/s,
+  direct-to-LDS copies at 5.8-5.9 TB/s; without the hint every path stops
+  near 4.2 TB/s. One slab (64 KB a CU) in flight beat two (128 KB).
+- Each slab's BF16 result waits in LDS and a program writes all of them at
+  its end. gfx9 counts loads and stores in one `vmcnt`, so a store inside the
+  stream makes the compiler wait for every outstanding weight load once per
+  slab; staging the outputs measured 2-13% faster than storing each slab
+  (the larger gains at 32-64 rows).
+  Output columns past N clamp their weight loads onto the last row and are
+  masked from the store.
+
+### gfx950 4-wave quadrant BF16 GEMM
+
+`gluon_mm_a16w16_quad_gfx950` (`gemm/fp16/quad.py`) computes `A @ B.T` in
+`BLOCK_M x BLOCK_N` tiles (128 or 256 each way), one tile per program, with
+the tutorial's 4-wave quadrant schedule. It serves an LM head in one row tile
+and a few hundred rows of wide projections whose half tiles fill one round
+of the CUs.
+
+#### Contract
+
+- `A` is a contiguous `[M, K]` BF16 activation, `B` a contiguous `[N, K]`
+  BF16 weight, the output a contiguous `[M, N]` BF16 tensor, each 16-byte
+  aligned; `N % 8 == 0`, `K` a multiple of 128 of at least 256, `128 x N`
+  and `512 x K` inside int32. The launcher refuses other tensors.
+- Selection (`gemm.mv`, `prefers_gluon_mm_a16w16_quad_gfx950`, `_config`):
+  - wide weights in `_WIDE_SHAPES` (the Qwen4 LM head, 248320 x 2048), one
+    row tile (128 rows up to 128, else 256) more than 9/16 full: 73-128 and
+    145-256 rows, a 256-column tile, non-temporal weight copies. Audit
+    harness (cold weights rotated over 2 GB, graph replay, a 50% duty spin as
+    in decode, two placements): 0.97-0.99x hipBLASLt at
+    100-128 rows, 0.94-1.00x at 148-256 (hipBLASLt 275-326 us, this kernel
+    270-311), 0.98-1.04x at 73-96; 132-144 rows (a 256-row tile half empty)
+    measured 1.04-1.05x and stay off; the direct-to-LDS GEMM it replaces at
+    145-192 was 1.00-1.08x. The Qwen3.8-Flash-Next LM head (248320 x 2560)
+    measured mixed (0.95-1.04x) and keeps hipBLASLt.
+  - projections in `_ROUND_SHAPES` (Qwen4 GDN in_proj, attention QKV, PLE
+    KV) where a 128 x 256 or 256 x 128 tile keeps at least 3/4 of the CUs
+    busy in one round and every row tile is more than 2/3 full (the one with
+    more tiles; on a tie 128 x 256): in_proj 342-640 rows (0.85-0.98x
+    hipBLASLt at 352-576, 1.02-1.05x at 608-640), QKV 513-896 (0.83-0.99x,
+    1.00-1.01x at 704 and 896), PLE KV 513-768 (0.79-0.98x); every row the
+    rule rejects that was timed (in_proj 289-320 and 672, QKV 512, 928 and
+    1024, PLE KV 512 and 800) is slower than hipBLASLt with these tiles.
+- M is a runtime argument; one binary per tile config, which
+  `warm_gluon_mm_a16w16_quad` compiles during warmup.
+- A row's bits depend only on that row and the weight: every tile runs each
+  output through the same K order in the same MFMA chain, and rows past M are
+  zeros. Error against an FP64 reference is the FP32 sum's final BF16
+  rounding (max |d| 0.031 at the LM head's scale, as torch's own FP32
+  product rounded to BF16).
+- Tile bases advance in int64 (weight and output tests past 2**31 bytes);
+  tile-local offsets are int32.
+
+#### Algorithm
+
+- One tile per program over all of K, programs spread over the XCDs. The
+  tutorial's 4-wave quadrant schedule (`intra_wave/a16w16` v8/v9): four
+  operand halves in separate double-buffered LDS allocations filled by
+  direct-to-LDS copies two 64-deep K steps ahead, the loop unrolled by two,
+  `wait_group(5)` after each quadrant's MFMAs, FP32 accumulators pinned to
+  AGPRs, `schedule_hint="mfma-schedule"`; 384 / 444 VGPRs+AGPRs at 128 / 256
+  rows of the 256-column tile, no spills.
+- Rows past M and columns past N are masked copies that fetch nothing and
+  leave zeros in LDS.
+- Why these choices (MI350X, in-kernel `s_memtime` / `s_memrealtime`
+  timestamps): MFMA-dense GEMMs run power-capped. The 8-wave ping-pong
+  (largem's schedule) issues MFMAs in 96-97% of the loop's cycles, but the
+  shader clock drops to 1.2-1.45 GHz (2.1 GHz unloaded); the LM head at 256
+  rows streams its weight at 1.18 GHz (1.65 GHz with the weight read from
+  L2 instead of HBM). With one wave per SIMD (half the LDS operand bytes of
+  the 8-wave `[2, 4]` split) the clock runs ~10% higher (1621 vs 1451 MHz at
+  in_proj 8192 rows) at 89% of MFMA cycles; zero-filled rows instead of
+  clamped copies of the last row lower the MFMA power (160 rows: 271.8 vs
+  291.6 us). In one round the 4-wave tile is MFMA-cycle bound less often
+  than 8-wave half tiles, which are per-CU ingest bound (48 KB per 1024 MFMA
+  cycles against the 32 KB in-flight cap at L2 latency: 70-73% of MFMA
+  cycles). Not kept: the 8-wave ping-pong tile on the LM head
+  (1.00-1.10x), a persistent 8-wave version over balanced column ranges
+  (128 rows 240 us: its MFMA time adds to the latency-bound weight stream,
+  60 vs 42 us per tile), a three-deep LDS ring (slower: the in-flight cap,
+  not the ring, bounds the stream), and 32x32x16 MFMAs (lower clock, 89% of
+  cycles).
+
+### gfx950 narrow split-K BF16 GEMM
+
+`gluon_mm_a16w16_narrow_gfx950` (`gemm/fp16/narrow.py`) computes `A @ B.T`
+for a weight of a few hundred rows and a long K (the hyper-connection
+down/inject projection, `264 x 8192`), where the activation is the traffic,
+as a split-K launch and `gluon_mm_a16w16_narrow_reduce_gfx950`.
+
+#### Contract
+
+- `A` is a contiguous `[M, K]` BF16 activation at a 16-byte aligned address,
+  `B` a contiguous `[N, K]` BF16 weight with `32 <= N <= 288` that splits
+  into a power of two plus a remainder of at most 32, `N % 8 == 0`, and `K` a
+  multiple of 2048, at least 4096; the output a contiguous `[M, N]` BF16
+  tensor. The launcher refuses other tensors.
+- Selection (`gemm.mm`) takes it for the `(N, K)` row ranges in
+  `_NARROW_ROWS`: the 264 x 8192 projection at 6144-8192 rows (the 8192-row
+  prefill chunk), 0.91-0.92x hipBLASLt (71.6 / 75.3 / 82.8 us at 6144 / 7168
+  / 8192 rows against 78.8 / 82.2 / 90.2, default and tuned alike, both
+  counting their split-K reductions), and in the server, back to back on one
+  GPU over two runs, 70.9 + 9.1 us against hipBLASLt's `MT272x192x64` +
+  `PostGSU8` 81.4 + 12.3 us per call at 8192 rows (1.1 ms less per
+  8192-row prefill chunk, 81 calls). The hyper-connection mix reaches it
+  through `gemm.mm` for more than 256 rows.
+- The FP32 partials, `SPLIT_K x M x (N_MAIN + N_TAIL)`, are a tensor
+  allocated per call (37.7 MB at 8192 rows), no persistent workspace.
+- M is a runtime argument of both launches: one binary pair per weight
+  shape, which `warm_gluon_mm_a16w16_narrow` compiles during warmup.
+- `SPLIT_K` (K / 2048) and the order inside a chunk are fixed per weight
+  shape, and the reduction adds the chunks in order and rounds once, so a
+  row's bits depend only on that row and the weight.
+- Row-tile and partial bases advance in int64; tile offsets are int32.
+
+#### Algorithm
+
+- Program `pid` computes 128 rows over all N columns (264 as a 256-wide and
+  a 32-wide accumulator fed by one activation tile; the padded LDS layout
+  has no 16-wide operand) for K chunk `pid % SPLIT_K`, so each activation
+  element is read once from HBM and the chunk's weight (1.1 MB) from L2 by
+  every row tile. At 8192 rows that is 64 row tiles x 4 chunks = 256
+  programs, one round.
+- Separate LDS rings: the activation three 64-deep K tiles ahead, the
+  weight two, one commit group per operand per K tile in an order that lets
+  one wait cover both.
+- What limits it: the compute skeleton. With no memory traffic at all the
+  main launch takes 49 us at 8192 rows against 17.6 us of MFMA (72 MFMAs,
+  26-40 `ds_read_b128` and two barriers per K tile per wave, one wave per
+  SIMD); with traffic 72 us, plus 9 us of reduction. Waves 2 x 2 instead
+  of 4 x 1, eight waves (spills), a single ring, and deeper activation rings
+  measured the same or slower. Off one round of programs (9216-14336 rows:
+  1.25-1.75 rounds; 5120 rows and fewer) and at 32768 rows hipBLASLt is
+  faster, so those rows keep it.
 
 ### gfx950 single- and few-row BF16 GEMV
 
