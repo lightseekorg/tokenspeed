@@ -1293,7 +1293,7 @@ The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
 
 ```bash
 ts serve \
-    --model /path/to/Qwen4-35B-A3B-FP8 \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
     --trust-remote-code \
     --tensor-parallel-size 1 \
     --quantization fp8 \
@@ -1307,7 +1307,7 @@ ts serve \
 
 ```bash
 ts serve \
-    --model /path/to/Qwen4-35B-A3B \
+    --model Qwen/Qwen4-35B-A3B \
     --trust-remote-code \
     --tensor-parallel-size 1 \
     --moe-backend flashinfer_cutlass \
