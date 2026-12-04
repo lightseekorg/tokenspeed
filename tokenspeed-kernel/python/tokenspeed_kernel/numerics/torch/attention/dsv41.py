@@ -577,8 +577,8 @@ def torch_dsv41_dense_attention(
         scale: Logit scale.
 
     Returns:
-        ``(out [tokens, heads, dim]`` in ``q``'s dtype, FP32 ``lse [tokens,
-        heads])``.
+        A tuple (out, lse). out has shape [tokens, heads, dim] and the dtype of
+        q. lse has shape [tokens, heads] and dtype FP32.
     """
     rows = kv.reshape(-1, q.shape[-1])
     out = torch.zeros_like(q)
