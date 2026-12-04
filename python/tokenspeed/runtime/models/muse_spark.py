@@ -328,6 +328,138 @@ class _DenseFp8Weight:
         )
 
 
+# --dense-fp8-prefill: owned-row counts per rank whose GEMM binaries the FP8
+# prefill copies compile at startup. Two FP8 GEMMs serve them by row count.
+# The Triton row-wise GEMM's tile follows the row count up to 128 rows, then
+# stays fixed; each binary also differs in whether the row count is a
+# multiple of 16. The copies take at least 2048 extend tokens over at most 8
+# ranks, so more than 128 rows: one count of each alignment class. On gfx950
+# the Gluon per-channel GEMM takes over from a per-shape row count of at most
+# 4096 (its measured table); from 256 rows it compiles one binary per weight
+# shape, which 8192 rows reach for every projection.
+_PREFILL_FP8_WARM_ROWS = (256, 257, 8192)
+
+
+# --dense-fp8-prefill: a projection takes its FP8 copy only for GEMMs of at
+# least 2048 rows, so the flag changes the numerics of large prefills only and
+# smaller prefills keep BF16. The attention projections (Q/K/V/gate and the
+# gathered output) count the extend's tokens, since the owners project every
+# token of the extend through the whole weight; the pre- and post-expert
+# projections count this rank's own rows.
+_PREFILL_FP8_MIN_TOKENS = 2048
+_PREFILL_FP8_MIN_RANK_ROWS = 2048
+
+
+def _attention_fp8_prefill(
+    owned_global_rows: int | None, forward_mode: ForwardMode
+) -> bool:
+    """Whether the attention projections of a decoder layer's owned rows take
+    the FP8 prefill copies: a prefill forward (``_fp8_prefill_projections``)
+    of at least ``_PREFILL_FP8_MIN_TOKENS`` tokens on the owned-row layout."""
+    return (
+        owned_global_rows is not None
+        and owned_global_rows >= _PREFILL_FP8_MIN_TOKENS
+        and _fp8_prefill_projections(forward_mode)
+    )
+
+
+def _expert_fp8_prefill(rank_rows: int, forward_mode: ForwardMode) -> bool:
+    """Whether the pre- and post-expert projections of this rank's
+    ``rank_rows`` owned rows take the FP8 prefill copies: a prefill forward
+    (``_fp8_prefill_projections``) with at least ``_PREFILL_FP8_MIN_RANK_ROWS``
+    rows on this rank."""
+    return rank_rows >= _PREFILL_FP8_MIN_RANK_ROWS and _fp8_prefill_projections(
+        forward_mode
+    )
+
+
+def _fp8_prefill_projections(forward_mode: ForwardMode) -> bool:
+    """Whether this forward's owned rows take the FP8 prefill copies
+    (--dense-fp8-prefill): prefill (extend) forwards only. Decode and verify
+    forwards also take the owned-row layout at large batches; they stay BF16.
+    Mixed forwards never run (MuseSparkDecoderLayer.forward raises)."""
+    return (
+        global_server_args_dict["dense_fp8_prefill"] != "none"
+        and forward_mode.is_extend()
+    )
+
+
+class _PrefillFp8Weight:
+    """A projection's FP8 copy for owned-row prefill GEMMs (--dense-fp8-prefill).
+
+    Holds an FP8 E4M3 copy of the projection's whole ``[N, K]`` weight with one
+    FP32 scale per output channel, made after loading, and projects the owned
+    rows of prefill forwards (``_fp8_prefill_projections``) through it with
+    per-row FP8 activations, accumulating in FP32 with one BF16 rounding.
+    """
+
+    def __init__(self, name: str, enabled: bool) -> None:
+        self.name = name
+        self.enabled = enabled
+        self.weight: torch.Tensor | None = None
+        self.scale: torch.Tensor | None = None
+
+    def check(self, weight: torch.Tensor) -> None:
+        """Refuse, when enabled, a BF16 ``[N, K]`` weight no FP8 GEMM serves at
+        either end of the owned-row range. Makes no copy."""
+        if not self.enabled:
+            return
+        n, k = weight.shape
+        probe_weight = torch.empty(
+            (n, k), dtype=torch.float8_e4m3fn, device=weight.device
+        )
+        probe_scale = torch.ones(n, dtype=torch.float32, device=weight.device)
+        for rows in (*_PREFILL_FP8_WARM_ROWS, MUSE_OWNED_ROWS_LIMIT_TOKENS):
+            codes, scales = _row_fp8_probe(rows, k, weight.device)
+            if not mm_has_kernel_with_features(
+                codes,
+                probe_weight.t(),
+                A_scales=scales,
+                B_scales=probe_scale,
+                out_dtype=torch.bfloat16,
+                quant="fp8",
+                features=frozenset(),
+            ):
+                raise ValueError(
+                    f"--dense-fp8-prefill: no FP8 GEMM serves the {self.name} "
+                    f"projection [{n}, {k}] at {rows} rows"
+                )
+
+    def prepare(self, weight: torch.Tensor) -> int:
+        """Convert the loaded BF16 ``[N, K]`` weight when enabled, after
+        ``check``, compile the GEMM, and return the copy's bytes."""
+        if not self.enabled:
+            return 0
+        self.check(weight)
+        self.weight, self.scale = prepare_fp8_channel_weight(weight)
+        with kernel_warmup(enabled=True):
+            for rows in _PREFILL_FP8_WARM_ROWS:
+                self.project(weight.new_zeros(rows, weight.shape[1]), None)
+        return (
+            self.weight.numel() * self.weight.element_size()
+            + self.scale.numel() * self.scale.element_size()
+        )
+
+    def applies(self) -> bool:
+        """Whether the copy exists; callers ask ``_fp8_prefill_projections``
+        for the forward."""
+        return self.weight is not None
+
+    def project(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+        """``x @ weight^T`` in BF16 through per-row FP8 ``x``, into ``out``
+        when given."""
+        rows, scales = _quantize_rows_fp8(x)
+        return mm(
+            rows,
+            self.weight.t(),
+            A_scales=scales,
+            B_scales=self.scale,
+            out=out,
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+        )
+
+
 _gather_workspaces: dict[tuple[torch.device, torch.dtype, int, int], torch.Tensor] = {}
 
 
@@ -547,6 +679,18 @@ class _MuseGatheredLinear(ColumnParallelLinear):
             )
         self.iris_state: MuseIrisState | None = None
 
+        # The whole weight's FP8 copy for owned-row prefill (--dense-fp8-prefill),
+        # beside the BF16 weight, which decode keeps reading.
+        self.prefill_fp8 = _PrefillFp8Weight(
+            prefix.rsplit(".", 1)[-1],
+            global_server_args_dict["dense_fp8_prefill"] != "none" and replicated,
+        )
+
+    def prepare_prefill_fp8_weight(self) -> int:
+        """Make the whole weight's FP8 copy (--dense-fp8-prefill); returns its
+        bytes."""
+        return self.prefill_fp8.prepare(self.weight.data)
+
     def _project(
         self,
         x: torch.Tensor,
@@ -675,12 +819,19 @@ class _MuseGatheredLinear(ColumnParallelLinear):
             return owned
         return gathered
 
-    def forward_owned_rows(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        """Project complete owned rows through an already replicated weight."""
+    def forward_owned_rows(
+        self, x: torch.Tensor, out: torch.Tensor, fp8_prefill: bool
+    ) -> torch.Tensor:
+        """Project complete owned rows through an already replicated weight.
+
+        ``fp8_prefill``: this is a prefill forward taking the FP8 prefill copy
+        (``_fp8_prefill_projections``)."""
         assert self.weight.shape == (self.output_size, self.input_size)
         assert self.bias is None and isinstance(
             self.quant_method, UnquantizedLinearMethod
         )
+        if fp8_prefill and self.prefill_fp8.applies():
+            return self.prefill_fp8.project(x, out)
         if _gemm_dispatch_required():
             return self._project(x, self.weight, out)
         return torch.mm(x, self.weight.T, out=out)
@@ -878,10 +1029,44 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
             _DENSE_FP8_QKV_MIN_ROWS,
             _DENSE_FP8_MAX_ROWS,
         )
+        # The replicated weight's FP8 copy for owned-row prefill
+        # (--dense-fp8-prefill). Once it exists the replicated BF16 weight is
+        # replaced by this rank's own BF16 rows (local_bf16), the only ones
+        # decode reads.
+        self.prefill_fp8 = _PrefillFp8Weight(
+            "qkv_proj",
+            global_server_args_dict["dense_fp8_prefill"] != "none"
+            and self.replicate_for_owned_rows,
+        )
+        self.local_bf16: torch.Tensor | None = None
 
     def prepare_fp8_weight(self) -> None:
         """Make the local weight's FP8 copy from the loaded weight."""
         self.dense_fp8.prepare(self._local_weight().data)
+
+    def prepare_prefill_fp8_weight(self) -> int:
+        """Make the replicated weight's FP8 copy (--dense-fp8-prefill) and
+        replace the replicated BF16 weight by this rank's BF16 rows; returns
+        the net bytes this adds (negative: it frees more than it makes)."""
+        if not self.prefill_fp8.enabled:
+            return 0
+        replicated = self.weight.data
+        fp8_bytes = self.prefill_fp8.prepare(replicated)
+        self.local_bf16 = self._local_weight().data.clone()
+        self.weight.data = replicated.new_empty(0)
+        return (
+            fp8_bytes
+            + self.local_bf16.numel() * self.local_bf16.element_size()
+            - replicated.numel() * replicated.element_size()
+        )
+
+    def projects_owned_rows(self, global_rows: int, forward_mode: ForwardMode) -> bool:
+        """Whether this forward's owned rows can project in place: through the
+        replicated BF16 weight, or, once --dense-fp8-prefill replaced it,
+        through the FP8 copy (``_attention_fp8_prefill``)."""
+        return self.local_bf16 is None or _attention_fp8_prefill(
+            global_rows, forward_mode
+        )
 
     def forward_rows(
         self,
@@ -898,6 +1083,8 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
     def _local_weight(self) -> torch.Tensor:
         if not self.replicate_for_owned_rows:
             return self.weight
+        if self.local_bf16 is not None:
+            return self.local_bf16
         width = 2 * self.q_shard + 2 * self.kv_shard
         return self.weight[self.tp_rank * width : (self.tp_rank + 1) * width]
 
@@ -913,11 +1100,14 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
         )
 
     def project_owned_rows(
-        self, inputs: torch.Tensor, global_rows: int
+        self, inputs: torch.Tensor, global_rows: int, fp8_prefill: bool
     ) -> torch.Tensor:
-        """Borrow symmetric Q/K/V/gate output until all peer reads finish."""
+        """Borrow symmetric Q/K/V/gate output until all peer reads finish.
+
+        ``fp8_prefill``: this is a prefill forward taking the FP8 prefill
+        copy (``_fp8_prefill_projections``)."""
         assert self.replicate_for_owned_rows
-        assert inputs.dtype == self.weight.dtype == torch.bfloat16
+        assert inputs.dtype == torch.bfloat16
         assert inputs.is_contiguous()
         local_rows = (global_rows + self.tp_size - 1) // self.tp_size
         assert inputs.shape == (local_rows, self.input_size)
@@ -929,7 +1119,17 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
         target_start = output.data_ptr()
         target_end = target_start + output.numel() * output.element_size()
         assert source_end <= target_start or target_end <= source_start
-        if _gemm_dispatch_required():
+        if fp8_prefill and self.prefill_fp8.applies():
+            self.prefill_fp8.project(inputs, output)
+        elif self.local_bf16 is not None:
+            # --dense-fp8-prefill replaced the replicated BF16 weight; only
+            # prefill forwards project owned rows in place (projects_owned_rows).
+            raise RuntimeError(
+                "qkv_proj: owned rows of a forward that is not a prefill reached "
+                "the in-place projection after --dense-fp8-prefill replaced its "
+                "replicated BF16 weight"
+            )
+        elif _gemm_dispatch_required():
             output.copy_(self.quant_method.apply(self, inputs, None))
         else:
             torch.mm(inputs, self.weight.T, out=output)
@@ -1198,6 +1398,15 @@ class MuseSparkAttention(nn.Module):
         # projection of its own (prepare_owned_output_weight).
         self.owned_heads_to_owners = _owned_heads_to_owners(self.o_proj)
         self.owned_output_proj: ReplicatedLinear | None = None
+        # The gathered output projection's FP8 copy (--dense-fp8-prefill),
+        # beside the BF16 weight: project_owned_heads takes it only on extends
+        # that take FP8 (_attention_fp8_prefill); smaller extends keep the BF16
+        # weight and so the flag-off bits.
+        self.owned_output_fp8 = _PrefillFp8Weight(
+            "o_proj",
+            global_server_args_dict["dense_fp8_prefill"] != "none"
+            and self.owned_heads_to_owners,
+        )
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -1260,7 +1469,11 @@ class MuseSparkAttention(nn.Module):
         # prepares), never on the NVIDIA gathered rows.
         gathered = owned_global_rows is not None and self.owned_projections is not None
         if owned_global_rows is not None and not gathered:
-            projected = self.qkv_proj.project_owned_rows(normalized, owned_global_rows)
+            projected = self.qkv_proj.project_owned_rows(
+                normalized,
+                owned_global_rows,
+                _attention_fp8_prefill(owned_global_rows, ctx.forward_mode),
+            )
             iris = self.iris_state
             assert iris is not None
         if (
@@ -1371,7 +1584,9 @@ class MuseSparkAttention(nn.Module):
             )
         return self._project(output) if project else (output, None, 1)
 
-    def project_owned_heads(self, heads: torch.Tensor, rows: int) -> torch.Tensor:
+    def project_owned_heads(
+        self, heads: torch.Tensor, rows: int, fp8_prefill: bool
+    ) -> torch.Tensor:
         """Project this rank's gated heads of all rows on the token owners.
 
         The heads [rows, heads * head_dim] go to the token owners (an
@@ -1380,13 +1595,33 @@ class MuseSparkAttention(nn.Module):
         reduce-scatter (``--owned-attention-output all-to-all``); a
         summation-order change. Returns this rank's owned rows [ceil(rows /
         tp_size), hidden_size].
+
+        ``fp8_prefill``: this forward takes the FP8 prefill copy
+        (``_attention_fp8_prefill``); other forwards project through the BF16
+        weight, which the copy sits beside.
         """
         # The decoder calls this only where _heads_to_owners_applies found the
         # gathered weight and the layer's Iris state, which is this module's.
         gathered = self.iris_state.all_to_all_heads_to_owners(
             heads.reshape(rows, -1), rows
         )
+        if fp8_prefill and self.owned_output_fp8.applies():
+            return self.owned_output_fp8.project(gathered, None)
         return self.owned_output_proj(gathered)[0]
+
+    def prepare_owned_output_fp8_weight(self) -> int:
+        """Make the gathered output projection's FP8 copy (--dense-fp8-prefill)
+        beside its BF16 weight, which owned-row extends below the FP8
+        threshold keep projecting through, so their bits match the flag off;
+        returns the copy's bytes."""
+        if not self.owned_output_fp8.enabled:
+            return 0
+        if self.owned_output_proj is None:
+            # prepare_owned_output_weight runs first (post_quant_warmup).
+            raise RuntimeError(
+                "--dense-fp8-prefill: the gathered output projection is not prepared"
+            )
+        return self.owned_output_fp8.prepare(self.owned_output_proj.weight.data)
 
     def prepare_owned_output_weight(self) -> None:
         """Gather the whole output projection for ``project_owned_heads``.
@@ -2440,8 +2675,12 @@ class MuseSparkMoE(nn.Module):
         project: bool,
         *,
         payload: str,
+        fp8_prefill: bool,
     ) -> tuple[torch.Tensor, int | None]:
         """Route BF16 ``hidden_states`` (router reads the FP32 ``router_input``) through the experts.
+
+        ``fp8_prefill``: this rank's owned rows take the pre- and post-expert
+        FP8 prefill copies (``_expert_fp8_prefill``).
 
         The returned projection may defer its gather to the residual boundary.
         Without ``project`` the combined expert rows are returned unprojected
@@ -2480,7 +2719,7 @@ class MuseSparkMoE(nn.Module):
                         (local_rows, self.pre_expert_proj.output_size)
                     )
                     compressed = self.pre_expert_proj.forward_owned_rows(
-                        hidden_states, output
+                        hidden_states, output, fp8_prefill
                     )
                     if (
                         self.expert_quant_kind == "mxfp4"
@@ -2588,7 +2827,10 @@ class MuseSparkMoE(nn.Module):
             output = iris.acquire_owned_post_expert_output(
                 owned_global_rows, self.post_expert_proj.output_size
             )
-            return self.post_expert_proj.forward_owned_rows(combined, output), None
+            return (
+                self.post_expert_proj.forward_owned_rows(combined, output, fp8_prefill),
+                None,
+            )
         return self.post_expert_proj.forward_with_mailbox(
             combined,
             boundary_gathers_mailbox(
@@ -2950,6 +3192,9 @@ class MuseSparkDecoderLayer(nn.Module):
             owned_qkvg = iris is None or (
                 self.comm_manager.layer_id > 0
                 and owned_global_rows >= MUSE_OWNED_QKVG_MIN_TOKENS
+                and self.self_attn.qkv_proj.projects_owned_rows(
+                    owned_global_rows, ctx.forward_mode
+                )
             )
         else:
             if ctx.forward_mode.is_mixed():
@@ -3005,7 +3250,9 @@ class MuseSparkDecoderLayer(nn.Module):
             )
             if heads_to_owners:
                 attention_output = self.self_attn.project_owned_heads(
-                    attention_output, owned_global_rows
+                    attention_output,
+                    owned_global_rows,
+                    _attention_fp8_prefill(owned_global_rows, ctx.forward_mode),
                 )
             elif owned_global_rows is not None and iris is not None:
                 attention_output = iris.reduce_scatter_owned_rows(
@@ -3140,6 +3387,10 @@ class MuseSparkDecoderLayer(nn.Module):
                 owned_global_rows,
                 project=not project_in_boundary,
                 payload=_collective_payload(ctx.forward_mode),
+                # Owned rows: mlp_input holds this rank's ceil(rows / tp) rows,
+                # the same count on every rank, so the ranks agree.
+                fp8_prefill=owned_global_rows is not None
+                and _expert_fp8_prefill(mlp_input.shape[0], ctx.forward_mode),
             )
         if project_in_boundary:
             hidden_states, next_attention_input = (
@@ -4231,6 +4482,94 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             dp_lm_head_tp=dp_lm_head_tp,
         )
 
+    def _prepare_prefill_fp8(self) -> None:
+        """Make each layer's FP8 prefill copies (--dense-fp8-prefill) after
+        refusing what they cannot serve, then log the net memory per
+        projection."""
+        value = global_server_args_dict["dense_fp8_prefill"]
+        if self.model.config.decode_monokernel:
+            # The TP8 decode monokernels read the replicated BF16 QKV weight
+            # the FP8 copy replaces.
+            raise ValueError(
+                f"--dense-fp8-prefill {value} cannot run with decode monokernels"
+            )
+        layers = self.model.layers
+        if self.model.owned_projections is not None or not any(
+            layer.self_attn.qkv_proj.replicate_for_owned_rows for layer in layers
+        ):
+            # Only Iris owned rows (gfx950, TP4 / TP8 in one node) read the copies.
+            raise ValueError(
+                f"--dense-fp8-prefill {value} needs Muse Spark's Iris owned-row "
+                "prefill, which this server does not run"
+            )
+        # The rule: every projection owned-row prefill runs takes the copy.
+        # Q/K/V/gate where it projects owned rows in place, i.e. where its
+        # weight is replicated (replicate_for_owned_rows: past layer 0 only;
+        # layer 0's rows reach attention through the input norm's gather, in
+        # BF16); the output projection on the token owners, whose gathered
+        # weight --owned-attention-output all-to-all prepares (so
+        # reduce-scatter is refused); the pre- and post-expert projections on
+        # every layer.
+        missing = [
+            f"layer {index} {name}"
+            for index, layer in enumerate(layers)
+            for name, enabled, expected in (
+                (
+                    "qkv_proj",
+                    layer.self_attn.qkv_proj.prefill_fp8.enabled,
+                    layer.self_attn.qkv_proj.replicate_for_owned_rows,
+                ),
+                (
+                    "o_proj",
+                    layer.self_attn.owned_output_fp8.enabled
+                    and layer.self_attn.owned_output_proj is not None,
+                    True,
+                ),
+                ("pre_expert", layer.mlp.pre_expert_proj.prefill_fp8.enabled, True),
+                ("post_expert", layer.mlp.post_expert_proj.prefill_fp8.enabled, True),
+            )
+            if enabled != expected
+        ]
+        if missing:
+            raise ValueError(
+                f"--dense-fp8-prefill {value}: these projections cannot take "
+                f"their owned-row FP8 copy: {', '.join(missing)} (the output "
+                "projection needs --owned-attention-output all-to-all; the pre- "
+                "and post-expert projections replicated weights)"
+            )
+        # Every refusal comes before the first copy.
+        for layer in layers:
+            layer.self_attn.qkv_proj.prefill_fp8.check(
+                layer.self_attn.qkv_proj.weight.data
+            )
+            layer.mlp.pre_expert_proj.prefill_fp8.check(
+                layer.mlp.pre_expert_proj.weight.data
+            )
+            layer.mlp.post_expert_proj.prefill_fp8.check(
+                layer.mlp.post_expert_proj.weight.data
+            )
+        net = {"qkv_proj": 0, "o_proj": 0, "pre_expert": 0, "post_expert": 0}
+        for layer in layers:
+            net["qkv_proj"] += layer.self_attn.qkv_proj.prepare_prefill_fp8_weight()
+            net["o_proj"] += layer.self_attn.prepare_owned_output_fp8_weight()
+            net["pre_expert"] += layer.mlp.pre_expert_proj.prepare_prefill_fp8_weight()
+            net[
+                "post_expert"
+            ] += layer.mlp.post_expert_proj.prepare_prefill_fp8_weight()
+        qkv_layers = sum(
+            layer.self_attn.qkv_proj.prefill_fp8.applies() for layer in layers
+        )
+        logger.info(
+            f"--dense-fp8-prefill {value}: owned-row prefill FP8 copies for "
+            f"Q/K/V/gate in {qkv_layers} layers and the output, pre- and "
+            f"post-expert projections in all {len(layers)} layers; net memory "
+            "this rank "
+            + ", ".join(
+                f"{name} {bytes_ / 2**30:+.2f} GiB" for name, bytes_ in net.items()
+            )
+            + f", total {sum(net.values()) / 2**30:+.2f} GiB"
+        )
+
     def _log_dense_fp8_memory(self) -> None:
         """Log, once a rank, the QKV projection's FP8 window, how many layers
         hold its FP8 copy, and the persistent memory those copies take."""
@@ -4308,6 +4647,10 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         if global_server_args_dict["dense_fp8_small_m"] != "none":
             # Its FP8 weight copies are made once, after loading.
             raise RuntimeError("live weight updates do not support --dense-fp8-small-m")
+        if global_server_args_dict["dense_fp8_prefill"] != "none":
+            # Its FP8 copies are made once, after loading, and the Q/K/V/gate
+            # copy replaces the BF16 weight a reload would write.
+            raise RuntimeError("live weight updates do not support --dense-fp8-prefill")
         super().begin_weight_update()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -4427,6 +4770,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 layer.self_attn.qkv_proj.prepare_fp8_weight()
             self._warm_dense_fp8_boundaries()
             self._log_dense_fp8_memory()
+        if global_server_args_dict["dense_fp8_prefill"] != "none":
+            self._prepare_prefill_fp8()
         if self.model.config.decode_monokernel:
             if fp8_value != "none":
                 logger.info(

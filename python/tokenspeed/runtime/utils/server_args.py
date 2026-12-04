@@ -306,8 +306,9 @@ def draft_quantization_refusal(
 
 
 def dense_fp8_small_m_refusal(architectures: list[str]) -> str | None:
-    """Why ``--dense-fp8-small-m`` cannot serve a checkpoint of
-    ``architectures``, or None when one of them runs its FP8 projections."""
+    """Why ``--dense-fp8-small-m`` or ``--dense-fp8-prefill`` cannot serve a
+    checkpoint of ``architectures``, or None when one of them runs its FP8
+    projections."""
     if any(a in DENSE_FP8_SMALL_M_ARCHITECTURES for a in architectures):
         return None
     return (
@@ -956,6 +957,11 @@ class ServerArgs:
     owned_attention_output: str = "reduce-scatter"
     # Muse Spark's dense FP8 projections on gfx950 (docs/configuration/server.md).
     dense_fp8_small_m: str = "none"
+    # Muse Spark's FP8 owned-row prefill projections on gfx950
+    # (docs/configuration/server.md): "attn-and-pooling" runs the Q/K/V/gate,
+    # attention output, pre-expert and post-expert projections of owned-row
+    # prefill (extend) forwards as FP8 GEMMs; "none" keeps BF16.
+    dense_fp8_prefill: str = "none"
     # Trainer-operation-order switches (docs/design/numerics.md,
     # alignment.trainer). Each keeps the engine's own form by default and is
     # folded to the trainer's form by --numerics rl-bitwise.
@@ -1433,6 +1439,12 @@ class ServerArgs:
             if refusal is not None:
                 raise ValueError(
                     f"--dense-fp8-small-m {self.dense_fp8_small_m}: {refusal}"
+                )
+        if self.dense_fp8_prefill != "none" and architectures is not None:
+            refusal = dense_fp8_small_m_refusal(architectures)
+            if refusal is not None:
+                raise ValueError(
+                    f"--dense-fp8-prefill {self.dense_fp8_prefill}: {refusal}"
                 )
         self._beam_checkpoint = (
             None if architectures is None else "BeamForCausalLM" in architectures
@@ -2779,6 +2791,21 @@ class ServerArgs:
             self.dense_fp8_small_m,
             ("none", "qkv"),
         )
+        _require_choice(
+            "--dense-fp8-prefill",
+            self.dense_fp8_prefill,
+            ("none", "attn-and-pooling"),
+        )
+        if self.dense_fp8_prefill != "none" and (
+            self.numerics in BITWISE_ENVELOPES or self.batch_invariant_collectives
+        ):
+            # Only owned-row prefill forwards project in FP8; a prompt's bits
+            # depend on whether its round takes the owned-row layout.
+            raise ValueError(
+                f"--dense-fp8-prefill {self.dense_fp8_prefill} is not "
+                f"batch-invariant: it cannot run under --numerics {self.numerics} "
+                f"or --batch-invariant-collectives"
+            )
         if self.dense_fp8_small_m != "none" and (
             self.numerics in BITWISE_ENVELOPES or self.batch_invariant_collectives
         ):
@@ -3454,6 +3481,13 @@ class ServerArgs:
                 raise ValueError(
                     "Weight discard currently requires running without EPLB"
                 )
+            if self.dense_fp8_prefill != "none":
+                raise ValueError(
+                    f"--dense-fp8-prefill {self.dense_fp8_prefill} cannot run "
+                    "with --weight-memory-policy discard: its FP8 weight copies "
+                    "are made once after loading, and no weight update rebuilds "
+                    "them after a discard"
+                )
             if self.dense_fp8_small_m != "none":
                 # The FP8 weight copies are made once, after loading, and a
                 # weight update refuses to start with them; discarding them
@@ -3525,6 +3559,12 @@ class ServerArgs:
                     "the draft's quantized weights are made once at startup, "
                     "and no weight update rebuilds them"
                 )
+        if self.dense_fp8_prefill != "none":
+            raise ValueError(
+                f"--dense-fp8-prefill {self.dense_fp8_prefill} cannot run with "
+                "--model-update-config: its FP8 weight copies are made once "
+                "after loading, and no weight update rebuilds them"
+            )
         if self.dense_fp8_small_m != "none":
             # Every weight update refuses to start while the FP8 copies exist
             # (MuseSparkForConditionalGeneration.begin_weight_update).
@@ -6422,6 +6462,19 @@ class ServerArgs:
             "projection at 33-128 rows as an FP8 GEMM (qkv); prompt K / V "
             "stays BF16. Startup refuses what it cannot serve. A numerics "
             "change, refused under --numerics rl-bitwise and "
+            "--batch-invariant-collectives. none keeps BF16.",
+        )
+        parser.add_argument(
+            "--dense-fp8-prefill",
+            type=str,
+            default=ServerArgs.dense_fp8_prefill,
+            choices=["none", "attn-and-pooling"],
+            help="Muse Spark on gfx950: run owned-row prefill (extend) "
+            "forwards' Q/K/V/gate, attention output, pre-expert and post-expert "
+            "projections as FP8 GEMMs (per-row FP8 activations, per-channel FP8 "
+            "weights made after loading); decode and verify forwards never take "
+            "them. Startup refuses what it cannot serve. A numerics change, "
+            "refused under --numerics rl-bitwise and "
             "--batch-invariant-collectives. none keeps BF16.",
         )
         parser.add_argument(

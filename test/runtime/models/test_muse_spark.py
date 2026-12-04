@@ -619,6 +619,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         None,
         project=True,
         payload="bf16",
+        fp8_prefill=False,
     )
     assert sentinel is None
 
@@ -1237,7 +1238,7 @@ def test_owned_attention_stores_prepared_rows_once(
     local_rows = (rows + world_size - 1) // world_size
     local = torch.empty(local_rows, 8192, dtype=torch.bfloat16, device="cuda")
     attention.qkv_proj = SimpleNamespace(
-        project_owned_rows=lambda value, global_rows: value,
+        project_owned_rows=lambda value, global_rows, fp8_prefill: value,
         tp_group=tuple(range(world_size)),
     )
     attention._project = (
@@ -1397,6 +1398,279 @@ def test_qkv_fp8_projection_takes_its_row_window_and_the_producer_copy(
         # Its numerics: the skinny FP8 GEMM's and the row code's own tests.
         given = layer.forward_rows(x[:rows], module._quantize_rows_fp8(x[:rows]))
         assert torch.equal(given, projected)
+
+
+@pytest.mark.parametrize(
+    ("value", "mode", "expected"),
+    [
+        ("attn-and-pooling", "EXTEND", True),
+        ("attn-and-pooling", "DECODE", False),
+        ("attn-and-pooling", "MIXED", False),
+        ("attn-and-pooling", "IDLE", False),
+        ("none", "EXTEND", False),
+    ],
+)
+def test_fp8_prefill_copies_serve_prefill_forwards_only(
+    monkeypatch: pytest.MonkeyPatch, value: str, mode: str, expected: bool
+) -> None:
+    """--dense-fp8-prefill's copies serve prefill (extend) forwards only:
+    decode and verify forwards, which take the owned-row layout too at large
+    batches, keep the BF16 projections."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_prefill", value)
+    assert module._fp8_prefill_projections(ForwardMode[mode]) is expected
+
+
+@pytest.mark.parametrize(
+    ("global_rows", "mode", "expected"),
+    [
+        (2047, "EXTEND", False),
+        (2048, "EXTEND", True),
+        (24576, "EXTEND", True),
+        (2048, "DECODE", False),
+        (None, "EXTEND", False),
+    ],
+)
+def test_attention_fp8_prefill_starts_at_2048_extend_tokens(
+    monkeypatch: pytest.MonkeyPatch, global_rows: int | None, mode: str, expected: bool
+) -> None:
+    """--dense-fp8-prefill's Q/K/V/gate and output copies take owned rows of
+    prefill forwards of at least 2048 tokens; smaller extends stay BF16."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    monkeypatch.setitem(
+        module.global_server_args_dict, "dense_fp8_prefill", "attn-and-pooling"
+    )
+    assert module._attention_fp8_prefill(global_rows, ForwardMode[mode]) is expected
+
+
+@pytest.mark.parametrize(
+    ("rank_rows", "mode", "expected"),
+    [
+        (2047, "EXTEND", False),
+        (2048, "EXTEND", True),
+        (2048, "DECODE", False),
+    ],
+)
+def test_expert_fp8_prefill_starts_at_2048_rank_rows(
+    monkeypatch: pytest.MonkeyPatch, rank_rows: int, mode: str, expected: bool
+) -> None:
+    """--dense-fp8-prefill's pre- and post-expert copies take a prefill
+    forward's owned rows only when this rank holds at least 2048 of them."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    monkeypatch.setitem(
+        module.global_server_args_dict, "dense_fp8_prefill", "attn-and-pooling"
+    )
+    assert module._expert_fp8_prefill(rank_rows, ForwardMode[mode]) is expected
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the FP8 prefill copies are gfx950-only"
+)
+def test_qkv_prefill_fp8_copy_replaces_the_replicated_weight(
+    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--dense-fp8-prefill replaces the replicated BF16 QKV weight by its FP8
+    copy plus this rank's BF16 rows: decode projections keep their bits, owned
+    rows project in place only in prefill forwards, and the copy's product is
+    the per-row x per-channel FP8 product of the replicated weight."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    monkeypatch.setitem(
+        module.global_server_args_dict, "dense_fp8_prefill", "attn-and-pooling"
+    )
+    with torch.device("cuda"):
+        layer = QKVOGateParallelLinear(
+            hidden_size=8192,
+            head_size=64,
+            total_num_heads=128,
+            total_num_kv_heads=16,
+            quant_config=None,
+            prefix="qkv_proj",
+            tp_rank=1,
+            tp_size=4,
+            tp_group=(0, 1, 2, 3),
+            replicate_for_owned_rows=True,
+        )
+    layer.weight.data.copy_(torch.randn_like(layer.weight) * 0.02)
+    replicated = layer.weight.data.clone()
+    x = torch.randn(193, 8192, device="cuda").bfloat16()
+    decode_before = layer(x)[0].clone()
+    assert layer.projects_owned_rows(2048, ForwardMode.DECODE)
+    net = layer.prepare_prefill_fp8_weight()
+    # The FP8 copy (1 byte a value) and this rank's BF16 quarter replace the
+    # replicated BF16 weight (2 bytes a value).
+    assert net < 0
+    assert layer.weight.numel() == 0
+    assert torch.equal(layer(x)[0], decode_before)
+    assert not layer.projects_owned_rows(2048, ForwardMode.DECODE)
+    # Extends below 2048 tokens keep the BF16 gathered path.
+    assert not layer.projects_owned_rows(2047, ForwardMode.EXTEND)
+    assert layer.projects_owned_rows(2048, ForwardMode.EXTEND)
+    codes, row_scales = module._quantize_rows_fp8(x)
+    reference = (
+        (codes.float() * row_scales.view(-1, 1))
+        @ (layer.prefill_fp8.weight.float() * layer.prefill_fp8.scale.view(-1, 1)).T
+    ).bfloat16()
+    # Not stale: the copy is the replicated weight's conversion.
+    expected_codes, expected_scales = module.prepare_fp8_channel_weight(replicated)
+    assert torch.equal(
+        layer.prefill_fp8.weight.view(torch.uint8), expected_codes.view(torch.uint8)
+    )
+    assert torch.equal(layer.prefill_fp8.scale, expected_scales)
+    projected = layer.prefill_fp8.project(x, None)
+    torch.testing.assert_close(projected, reference, atol=2**-10, rtol=2**-7)
+    # The size of the FP8 error against the BF16 product, logged, not
+    # asserted: the accuracy runs judge it.
+    exact = x.float() @ replicated.float().T
+    error = (projected.float() - exact).norm() / exact.norm()
+    print(f"qkv_proj: one FP8 projection vs BF16 relative error {error:.4f}")
+
+
+@requires_gpu
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the FP8 prefill copies are gfx950-only"
+)
+@pytest.mark.parametrize("output", ["all-to-all", "reduce-scatter"])
+def test_dense_fp8_prefill_startup_on_a_real_tp4_model(
+    bf16_default_dtype, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    """--dense-fp8-prefill's startup preparation on a whole TP4 decoder stack:
+    layer 0's Q/K/V/gate stays BF16 (its owned rows never project in place),
+    every later layer's Q/K/V/gate and every layer's pre- and post-expert
+    projection get an FP8 copy equal to the live weight's conversion; without
+    --owned-attention-output all-to-all the output projection cannot take its
+    copy, so startup refuses before any copy is made."""
+    from tokenspeed_kernel.ops.gemm import prepare_fp8_channel_weight
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    monkeypatch.setattr(
+        module.process_group_manager, "get_device_process_group", lambda group: None
+    )
+    monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "none")
+    monkeypatch.setitem(
+        module.global_server_args_dict, "dense_fp8_prefill", "attn-and-pooling"
+    )
+    monkeypatch.setitem(
+        module.global_server_args_dict, "owned_attention_output", output
+    )
+    # Muse Spark's attention and pooling shapes (the gathered projections
+    # replicate only [8192 -> 4096] and back), with a few small experts.
+    vision_hidden_size = 32
+    config = MuseSparkConfig(
+        text_config={
+            **_text_config(3),
+            "hidden_size": 8192,
+            "head_dim": 64,
+            "num_attention_heads": 128,
+            "num_key_value_heads": 16,
+            "moe_hidden_size": 4096,
+            "moe_intermediate_size": 64,
+        },
+        vision_config=_vision_config(1, vision_hidden_size),
+        audio_config=_audio_config(256),
+        image_token_id=200,
+        video_token_id=201,
+        audio_token_id=202,
+        out_hidden_size=vision_hidden_size * 4,
+        projector_hidden_size=64,
+        projector_hidden_act="gelu",
+    )
+    ranks = 4
+    mapping = Mapping(
+        rank=1,
+        world_size=ranks,
+        attn_tp_size=ranks,
+        attn_dp_size=1,
+        dense_tp_size=ranks,
+        dense_dp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=ranks,
+        moe_dp_size=1,
+        vision_tp_size=1,
+        vision_dp_size=ranks,
+        linear_attn_tp_size=ranks,
+        pp_size=1,
+        pp_layer_partition=None,
+        nprocs_per_node=ranks,
+        nnodes=1,
+        base_gpu_id=0,
+        gpu_id_step=1,
+    )
+    with torch.device("cuda"):
+        model = MuseSparkForConditionalGeneration(
+            config,
+            mapping,
+            None,
+            is_multimodal_active=False,
+            mm_attention_backend=None,
+        )
+    layers = model.model.layers
+    for layer in layers:
+        for linear in (
+            layer.self_attn.qkv_proj,
+            layer.mlp.pre_expert_proj,
+            layer.mlp.post_expert_proj,
+        ):
+            linear.weight.data.normal_(0, 0.02)
+    assert not layers[0].self_attn.qkv_proj.replicate_for_owned_rows
+    if output == "reduce-scatter":
+        with pytest.raises(ValueError, match="layer 0 o_proj"):
+            model._prepare_prefill_fp8()
+        assert all(
+            fp8.weight is None
+            for layer in layers
+            for fp8 in (
+                layer.self_attn.qkv_proj.prefill_fp8,
+                layer.mlp.pre_expert_proj.prefill_fp8,
+                layer.mlp.post_expert_proj.prefill_fp8,
+            )
+        )
+        return
+    from tokenspeed.runtime.layers.linear import ReplicatedLinear
+
+    # The gathered output projection prepare_owned_output_weight builds (it
+    # all-gathers the shards; here one rank stands in with the whole weight).
+    gathered = []
+    for layer in layers:
+        with torch.device("cuda"):
+            projection = ReplicatedLinear(
+                input_size=8192,
+                output_size=8192,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                prefix="o_proj.owned",
+            )
+        projection.weight.data.normal_(0, 0.02)
+        layer.self_attn.owned_output_proj = projection
+        gathered.append(projection.weight.data.clone())
+    replicated = [layer.self_attn.qkv_proj.weight.data.clone() for layer in layers]
+    model._prepare_prefill_fp8()
+    assert layers[0].self_attn.qkv_proj.prefill_fp8.weight is None
+    assert layers[0].self_attn.qkv_proj.local_bf16 is None
+    for index, layer in enumerate(layers):
+        copies = [
+            (layer.mlp.pre_expert_proj.prefill_fp8, layer.mlp.pre_expert_proj.weight),
+            (layer.mlp.post_expert_proj.prefill_fp8, layer.mlp.post_expert_proj.weight),
+        ]
+        if index > 0:
+            qkv = layer.self_attn.qkv_proj
+            assert qkv.local_bf16 is not None and qkv.weight.numel() == 0
+            copies.append((qkv.prefill_fp8, replicated[index]))
+        # The output projection's copy sits beside its gathered BF16 weight,
+        # which extends below the FP8 threshold keep projecting through.
+        assert torch.equal(layer.self_attn.owned_output_proj.weight, gathered[index])
+        copies.append((layer.self_attn.owned_output_fp8, gathered[index]))
+        for fp8, weight in copies:
+            # Not stale: the copy is the live weight's conversion.
+            codes, scales = prepare_fp8_channel_weight(weight.data)
+            assert torch.equal(fp8.weight.view(torch.uint8), codes.view(torch.uint8))
+            assert torch.equal(fp8.scale, scales)
 
 
 @requires_gpu
@@ -2389,7 +2663,7 @@ def test_replicated_pool_preserves_column_projection_after_reload(
                 torch.testing.assert_close(pre_expert(x), reference(x), atol=0, rtol=0)
             owned = inputs[1][:5].contiguous()
             output = torch.empty((5, 4096), device="cuda", dtype=torch.bfloat16)
-            actual = pre_expert.forward_owned_rows(owned, output)
+            actual = pre_expert.forward_owned_rows(owned, output, False)
             torch.testing.assert_close(
                 actual, torch.mm(owned, loaded.T), atol=0, rtol=0
             )

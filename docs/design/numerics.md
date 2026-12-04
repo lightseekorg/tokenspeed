@@ -47,6 +47,34 @@ reads, so prompt K / V stays BF16. Muse Spark decides this with one predicate
 of the forward mode (`_fp8_projections`), and mixed prefill / decode rounds
 never reach it: `MuseSparkDecoderLayer.forward` raises on them.
 
+`--dense-fp8-prefill` is the prefill counterpart, and it does change prompt
+K / V: owned-row prefill forwards project Q/K/V/gate, the attention output and
+the pre- / post-expert projections in FP8. Its predicate
+(`_fp8_prefill_projections`) admits prefill forwards only. Decode and verify
+forwards take the owned-row layout too at large batches, so the predicate is a
+property of the forward, never of the layout. Q/K/V/gate takes FP8 from
+layer 1 on: layer 0's owned rows reach attention through the input norm's
+gather and its BF16 projection; the output, pre- and post-expert projections
+take it in every layer, and startup refuses a layer that cannot. It is
+refused with the same envelopes, because a prompt's bits then depend on
+whether its round takes the owned-row layout.
+
+The copies take only large GEMMs, at least 2048 rows: the attention
+projections, which project every token of the extend on its owner, from
+extends of 2048 tokens; the pre- and post-expert projections, which project
+this rank's rows, once a rank holds 2048 of them: owned-row extends of at
+least 8189 tokens at TP4. With expert TP, owned rows stop at 8192 tokens, so at
+TP8 (1024 rows a rank) the pre- and post-expert copies never apply; there they
+need expert parallelism and chunks of at least 16384 tokens.
+
+Below 2048 rows, every forward is bit-identical to the flag off: the gathered
+output weight stays in BF16 beside its copy, so owned-row extends under 2048
+tokens keep the heads all-to-all through it, and the pre- and post-expert BF16
+weights stay too. The Q/K/V/gate copy does replace the replicated BF16 weight;
+smaller forwards, which never project owned rows in place, read a copy of this
+rank's BF16 rows of the same shape and layout. So the flag changes extends of
+2048 tokens and more, and what later attends to their K / V.
+
 ## The hierarchy
 
 ```

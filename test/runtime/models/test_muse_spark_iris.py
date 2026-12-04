@@ -226,6 +226,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
     from tokenspeed.runtime.models.muse_spark import (
         MUSE_OWNED_QKVG_MIN_TOKENS,
         QKVOGateParallelLinear,
+        _PrefillFp8Weight,
     )
 
     group = tuple(range(world_size))
@@ -337,7 +338,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         previous = state.reduce_outputs((generic,))[0]
         fused = reference = owned_heads = None
         if full.shape[0] >= MUSE_OWNED_QKVG_MIN_TOKENS:
-            projected = projection.project_owned_rows(local, full.shape[0])
+            projected = projection.project_owned_rows(local, full.shape[0], False)
             output = state.all_to_all_transpose_qkvg(
                 projected, full.shape[0], payload="bf16"
             )
@@ -362,7 +363,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
                 override=None,
             )
             reference = (prepared.q, prepared.k, prepared.v, gate)
-            projected = projection.project_owned_rows(local, full.shape[0])
+            projected = projection.project_owned_rows(local, full.shape[0], False)
             if rank == full.shape[0] % world_size:
                 torch.cuda._sleep(20000)
             fused = state.all_to_all_transpose_qkvg_norm_rope(
@@ -510,6 +511,8 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         )
     attention.owned_heads_to_owners = True
     attention.owned_output_proj = None
+    # The field MuseSparkAttention.__init__ declares (--dense-fp8-prefill off).
+    attention.owned_output_fp8 = _PrefillFp8Weight("o_proj", False)
     attention.iris_state = state
     weight = torch.zeros(8192, 8192, device=device)
     outputs = torch.arange(8192, device=device)
@@ -526,7 +529,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         partial = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
         torch.mm(heads, attention.o_proj.weight.T, out=partial)
         expected = state.reduce_scatter_owned_rows(partial, payload="bf16").clone()
-        actual = attention.project_owned_heads(heads, rows)
+        actual = attention.project_owned_heads(heads, rows, False)
         valid = max(0, min(actual.shape[0], rows - rank * actual.shape[0]))
         torch.testing.assert_close(
             actual[:valid].view(torch.int16),
@@ -534,6 +537,44 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             rtol=0,
             atol=0,
         )
+
+    # --dense-fp8-prefill makes the output projection's FP8 copy beside its
+    # gathered BF16 weight: an owned-row extend one token below the FP8
+    # threshold still takes the heads all-to-all with the flag-off bits, and
+    # one at the threshold takes the copy. Random weight and heads, so an FP8
+    # rounding would change the rows.
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.models import muse_spark as module
+
+    torch.manual_seed(17)
+    attention.owned_output_proj.weight.data.normal_(0, 0.02)
+    flag_off = {}
+    cases = {}
+    for rows in (module._PREFILL_FP8_MIN_TOKENS - 1, module._PREFILL_FP8_MIN_TOKENS):
+        torch.manual_seed(rows + rank)
+        cases[rows] = torch.randn(rows, 8192 // world_size, device=device).bfloat16()
+        flag_off[rows] = attention.project_owned_heads(cases[rows], rows, False).clone()
+    module.global_server_args_dict["dense_fp8_prefill"] = "attn-and-pooling"
+    try:
+        attention.owned_output_fp8 = _PrefillFp8Weight("o_proj", True)
+        bf16_weight = attention.owned_output_proj.weight.data.clone()
+        attention.prepare_owned_output_fp8_weight()
+        assert torch.equal(attention.owned_output_proj.weight.data, bf16_weight)
+        for rows, heads in cases.items():
+            fp8_prefill = module._attention_fp8_prefill(rows, ForwardMode.EXTEND)
+            assert fp8_prefill is (rows >= module._PREFILL_FP8_MIN_TOKENS)
+            assert module._heads_to_owners_applies(
+                rows, state, ForwardMode.EXTEND, attention
+            )
+            actual = attention.project_owned_heads(heads, rows, fp8_prefill)
+            valid = max(0, min(actual.shape[0], rows - rank * actual.shape[0]))
+            if fp8_prefill:
+                assert not torch.equal(actual[:valid], flag_off[rows][:valid])
+            else:
+                assert torch.equal(actual[:valid], flag_off[rows][:valid])
+    finally:
+        # The flag must not leak into a later check of this process.
+        module.global_server_args_dict["dense_fp8_prefill"] = "none"
     torch.cuda.synchronize()
     dist.barrier()
 
@@ -704,16 +745,10 @@ def _muse_tp_routes_worker(rank, world_size, device):
         dist.barrier()
 
 
-def _muse_tp_owned_forward_worker(
-    rank, world_size, device, *, quantized: bool, down_columns: bool
-):
-    """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
-
-    MXFP4 experts at expert TP8 build the column-split down copy. With
-    ``down_columns`` the owned rows take it (assembled from every rank's down
-    shard) and must agree with the full-row path within BF16 rounding; without
-    it the test drops the copy to check the full-row path.
-    """
+def _muse_tp_moe(rank, world_size, device, *, quantized: bool, down_columns: bool):
+    """A one-layer MuseSparkMoE at attention and expert TP ``world_size`` on
+    random weights. MXFP4 experts build the column-split down copy;
+    ``down_columns`` keeps it (assembled from every rank's down shard)."""
     from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
     from tokenspeed.runtime.distributed import process_group_manager as pgm
     from tokenspeed.runtime.distributed.comm_backend.registry import (
@@ -821,6 +856,22 @@ def _muse_tp_owned_forward_worker(
         moe.experts.w2_weight.normal_(0, 0.02)
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
+    return moe
+
+
+def _muse_tp_owned_forward_worker(
+    rank, world_size, device, *, quantized: bool, down_columns: bool
+):
+    """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
+
+    MXFP4 experts at expert TP8 build the column-split down copy. With
+    ``down_columns`` the owned rows take it (assembled from every rank's down
+    shard) and must agree with the full-row path within BF16 rounding; without
+    it the test drops the copy to check the full-row path.
+    """
+    moe = _muse_tp_moe(
+        rank, world_size, device, quantized=quantized, down_columns=down_columns
+    )
     _, state = _prepare_muse_backend(world_size, None, moe, expert_tp_size=world_size)
     for rows in (192, 193, 1029):
         local_rows = (rows + world_size - 1) // world_size
@@ -832,12 +883,26 @@ def _muse_tp_owned_forward_worker(
             local = torch.zeros(local_rows, 8192, device=device)
             local[:valid].copy_(full[first : first + valid])
             expected_rows, _ = moe(
-                full, full.float(), rows, rows, None, project=True, payload="bf16"
+                full,
+                full.float(),
+                rows,
+                rows,
+                None,
+                project=True,
+                payload="bf16",
+                fp8_prefill=False,
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
             actual, _ = moe(
-                local, local.float(), rows, rows, rows, project=True, payload="bf16"
+                local,
+                local.float(),
+                rows,
+                rows,
+                rows,
+                project=True,
+                payload="bf16",
+                fp8_prefill=False,
             )
             actual = actual.clone()
             # Post projection borrows the generic producer; retain it before reuse.
@@ -856,12 +921,165 @@ def _muse_tp_owned_forward_worker(
                         moe._route_and_quantize_inputs(rows_in, router_in) is not None
                     )
                     decode, _ = moe(
-                        rows_in, router_in, small, small, None, True, payload="bf16"
+                        rows_in,
+                        router_in,
+                        small,
+                        small,
+                        None,
+                        True,
+                        payload="bf16",
+                        fp8_prefill=False,
                     )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
                     )
         dist.barrier()
+
+
+def _muse_prefill_fp8_owned_worker(
+    rank, world_size, device, *, rank_rows_boundary: bool
+):
+    from tokenspeed.runtime.models import muse_spark as module
+
+    try:
+        _muse_prefill_fp8_owned_check(rank, world_size, device, rank_rows_boundary)
+    finally:
+        # The flag must not leak into a later check of this process.
+        module.global_server_args_dict["dense_fp8_prefill"] = "none"
+
+
+def _muse_prefill_fp8_owned_check(rank, world_size, device, rank_rows_boundary):
+    """--dense-fp8-prefill: with the pre- and post-expert FP8 prefill copies
+    the flag makes, owned rows of a decode forward (decode and verify take the
+    owned-row layout at >= 192 rows) and of a prefill forward with fewer than
+    2048 rows on this rank give the BF16 bits of a model without the copies;
+    a prefill forward with 2048 rows on this rank takes the FP8 copies. The
+    choice is the decoder layer's own (_expert_fp8_prefill).
+
+    ``rank_rows_boundary`` checks 2047 and 2048 rows on every rank; otherwise
+    192, 1029 and the most owned rows the model admits with expert TP
+    (MUSE_OWNED_ROUTE_MAX_TOKENS)."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.models import muse_spark as module
+
+    module.global_server_args_dict["dense_fp8_prefill"] = "none"
+    moe = _muse_tp_moe(
+        rank,
+        world_size,
+        device,
+        quantized=False,
+        down_columns=False,
+    )
+    # With expert TP the model keeps owned rows to MUSE_OWNED_ROUTE_MAX_TOKENS.
+    _, state = _prepare_muse_backend(
+        world_size,
+        None,
+        moe,
+        expert_tp_size=world_size,
+        max_num_tokens=module.MUSE_OWNED_ROUTE_MAX_TOKENS,
+    )
+    # Dense pool / unpool weights, so an FP8 rounding of either changes the rows.
+    torch.manual_seed(5)
+    for projection in (moe.pre_expert_proj, moe.post_expert_proj):
+        projection.weight.normal_(0, 0.02)
+
+    def owned(rows, local, fp8_prefill):
+        result, _ = moe(
+            local,
+            local.float(),
+            rows,
+            rows,
+            rows,
+            project=True,
+            payload="bf16",
+            fp8_prefill=fp8_prefill,
+        )
+        result = result.clone()
+        state.all_reduce.producer.data.fill_(torch.nan)
+        return result
+
+    cases = []
+    min_rank_rows = module._PREFILL_FP8_MIN_RANK_ROWS
+    if rank_rows_boundary:
+        row_counts = ((min_rank_rows - 1) * world_size, min_rank_rows * world_size)
+    else:
+        row_counts = (192, 1029, module.MUSE_OWNED_ROUTE_MAX_TOKENS)
+    for rows in row_counts:
+        assert state.can_use_owned_rows(rows)
+        local_rows = (rows + world_size - 1) // world_size
+        first = rank * local_rows
+        valid = min(local_rows, rows - first)
+        torch.manual_seed(rows)
+        full = torch.randn(rows, 8192, device=device)
+        local = torch.zeros(local_rows, 8192, device=device)
+        local[:valid].copy_(full[first : first + valid])
+        cases.append((rows, local_rows, local, valid, owned(rows, local, False)))
+    # The flag's copies: the same projections built with the flag on take
+    # the BF16 weights and make their FP8 copies the way _prepare_prefill_fp8 does.
+    module.global_server_args_dict["dense_fp8_prefill"] = "attn-and-pooling"
+    with_flag = _muse_tp_moe(
+        rank,
+        world_size,
+        device,
+        quantized=False,
+        down_columns=False,
+    )
+    for projection, source in (
+        (with_flag.pre_expert_proj, moe.pre_expert_proj),
+        (with_flag.post_expert_proj, moe.post_expert_proj),
+    ):
+        assert projection.prefill_fp8.enabled
+        projection.prefill_fp8.check(source.weight.data)
+        projection.prefill_fp8.prepare(source.weight.data)
+        source.prefill_fp8 = projection.prefill_fp8
+    module.global_server_args_dict["dense_fp8_prefill"] = "attn-and-pooling"
+    for rows, local_rows, local, valid, bf16 in cases:
+        decode = module._expert_fp8_prefill(local_rows, ForwardMode.DECODE)
+        assert not decode
+        assert torch.equal(owned(rows, local, decode), bf16)
+        prefill = module._expert_fp8_prefill(local_rows, ForwardMode.EXTEND)
+        assert prefill is (local_rows >= min_rank_rows)
+        fp8 = owned(rows, local, prefill)
+        if not prefill:
+            assert torch.equal(fp8, bf16)
+            continue
+        assert not torch.equal(fp8[:valid], bf16[:valid])
+        # The size of the FP8 error against BF16, logged, not asserted: the
+        # accuracy runs judge it.
+        error = (fp8[:valid].float() - bf16[:valid].float()).norm() / bf16[
+            :valid
+        ].float().norm()
+        print(
+            f"rank {rank} rows {rows}: FP8 vs BF16 owned-row MoE output relative error {error:.4f}"
+        )
+    # Each FP8 prefill copy against its exact-FP8 reference: the same per-row
+    # codes and per-channel weight codes multiplied in FP32, one BF16 rounding.
+    torch.manual_seed(11 + rank)
+    for projection in (moe.pre_expert_proj, moe.post_expert_proj):
+        x = torch.randn(97, projection.input_size, device=device).bfloat16()
+        out = torch.empty(
+            97, projection.output_size, device=device, dtype=torch.bfloat16
+        )
+        actual = projection.forward_owned_rows(x, out, True)
+        codes, row_scales = module._quantize_rows_fp8(x)
+        fp8 = projection.prefill_fp8
+        # Not stale: the copy is the live weight's conversion.
+        live_codes, live_scales = module.prepare_fp8_channel_weight(
+            projection.weight.data
+        )
+        assert torch.equal(fp8.weight.view(torch.uint8), live_codes.view(torch.uint8))
+        assert torch.equal(fp8.scale, live_scales)
+        reference = (
+            (codes.float() * row_scales.view(-1, 1))
+            @ (fp8.weight.float() * fp8.scale.view(-1, 1)).T
+        ).bfloat16()
+        torch.testing.assert_close(actual, reference, atol=2**-10, rtol=2**-7)
+        exact = x.float() @ projection.weight.float().T
+        single = (actual.float() - exact).norm() / exact.norm()
+        print(
+            f"rank {rank} {projection.prefix}: one FP8 projection vs BF16 relative error {single:.4f}"
+        )
+    dist.barrier()
 
 
 def _int8_block16_round_trip(x):
@@ -1030,7 +1248,7 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         tap = state.all_gather_owned_stream_bf16(
             stream[first : first + local_rows].contiguous(), rows
         )
-        projected = projection.project_owned_rows(local_hidden, rows)
+        projected = projection.project_owned_rows(local_hidden, rows, False)
         qkvg = state.all_to_all_transpose_qkvg(projected, rows, payload="bf16")
         torch.cuda.synchronize()
         if rows == cap:
@@ -1057,7 +1275,7 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         )
         # The fused QKVG all-to-all copies V and the gate unchanged: they equal
         # the plain all-to-all's V and gate columns bit for bit.
-        projected = projection.project_owned_rows(local_hidden, rows)
+        projected = projection.project_owned_rows(local_hidden, rows, False)
         empty_cache = torch.empty((1, 0), device=device, dtype=torch.float32)
         positions = torch.arange(rows, device=device, dtype=torch.int64)
         _, _, fused_v, fused_gate = state.all_to_all_transpose_qkvg_norm_rope(
@@ -1661,6 +1879,11 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
             "nccl",
             id="tp_owned_forward",
         ),
+        pytest.param(
+            partial(_muse_prefill_fp8_owned_worker, rank_rows_boundary=False),
+            "nccl",
+            id="prefill_fp8_owned_rows",
+        ),
     ],
 )
 @pytest.mark.parametrize("world_size", [4, 8])
@@ -1669,6 +1892,35 @@ def test_muse_runtime_collective_replay(check, backend, world_size):
     _spawn_and_collect(
         _communication_worker,
         (world_size, _get_open_port(), check, backend),
+        world_size,
+    )
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_muse_prefill_fp8_owned_rank_rows(world_size):
+    """The pre- and post-expert FP8 prefill copies on both sides of their
+    2048-rows-a-rank threshold (_muse_prefill_fp8_owned_check)."""
+    from tokenspeed.runtime.models.muse_spark import (
+        _PREFILL_FP8_MIN_RANK_ROWS,
+        MUSE_OWNED_ROUTE_MAX_TOKENS,
+    )
+
+    if _PREFILL_FP8_MIN_RANK_ROWS * world_size > MUSE_OWNED_ROUTE_MAX_TOKENS:
+        pytest.skip(
+            f"with expert TP, owned rows stop at {MUSE_OWNED_ROUTE_MAX_TOKENS} "
+            f"tokens, {MUSE_OWNED_ROUTE_MAX_TOKENS // world_size} a rank at "
+            f"{world_size} ranks: below the {_PREFILL_FP8_MIN_RANK_ROWS}-row "
+            "threshold, so no forward reaches the copies"
+        )
+    _skip_if_unsupported(world_size, "Muse prefill FP8 owned rank rows")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            world_size,
+            _get_open_port(),
+            partial(_muse_prefill_fp8_owned_worker, rank_rows_boundary=True),
+            "nccl",
+        ),
         world_size,
     )
 
@@ -1690,3 +1942,29 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
         ),
         8,
     )
+
+
+@pytest.mark.parametrize(
+    "n,k", [(18432, 8192), (8192, 8192), (8192, 4096), (4096, 8192)]
+)
+def test_prefill_fp8_copy_warmup_covers_prefill_row_counts(n, k):
+    """--dense-fp8-prefill's startup warm-up compiles every FP8 GEMM binary
+    its prefill row counts reach, for each Muse projection shape: the Triton
+    row-wise GEMM below the Gluon table's row count and the Gluon per-channel
+    GEMM from it, so serving compiles nothing."""
+    from tokenspeed_kernel.ops.gemm._triton.fp8 import scaled_mm_kernel
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import gluon_mm_mxfp8_gfx950
+
+    from tokenspeed.runtime.models import muse_spark as module
+
+    torch.manual_seed(n + k)
+    weight = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+    copy = module._PrefillFp8Weight("probe", True)
+    copy.prepare(weight)
+    with assert_no_triton_compile(scaled_mm_kernel, gluon_mm_mxfp8_gfx950):
+        for rows in (2048, 2049, 4096, 6143, 8192):
+            x = torch.randn(rows, k, device="cuda").bfloat16()
+            reference = (x @ weight.t()).float()
+            error = (copy.project(x, None).float() - reference).norm()
+            # Per-row x per-channel E4M3 rounding: ~3.75e-2 of the product.
+            assert error <= 0.05 * reference.norm(), (rows, error)

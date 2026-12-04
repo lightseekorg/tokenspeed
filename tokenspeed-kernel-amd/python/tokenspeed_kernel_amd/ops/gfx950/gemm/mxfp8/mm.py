@@ -2554,14 +2554,21 @@ def _launch_pipeline_fp32_or_native(
 FP8_CHANNEL_MIN_M = 256
 # (N, K) -> fewest rows from which the per-channel GEMM measured faster than
 # the Triton row-wise GEMM (MI355X graph replay, cold weights; both after the
-# same token quantizer), the Qwen3.8-Flash-Next TP1 projections. Below each
-# bound the Triton GEMM is faster: the narrower the output, the more rows the
-# 256-row tiles need before they keep the CUs busy.
+# same token quantizer), the Qwen3.8-Flash-Next TP1 projections and the Muse
+# Spark TP4 prefill projections (--dense-fp8-prefill; measured from 2048
+# rows). Below each bound the Triton GEMM is faster or was not measured: the
+# narrower the output, the more rows the 256-row tiles need before they keep
+# the CUs busy.
 FP8_CHANNEL_PREFERRED_MIN_M: dict[tuple[int, int], int] = {
     (16480, 2560): 512,
     (13312, 2560): 1024,
     (2560, 6144): 4096,
     (640, 2560): 16384,
+    # Muse Spark Q/K/V/gate, attention output, post- and pre-expert.
+    (18432, 8192): 2048,
+    (8192, 8192): 2048,
+    (8192, 4096): 2048,
+    (4096, 8192): 4096,
 }
 
 

@@ -628,7 +628,8 @@ activation row (the token quantizer's) and per weight output channel.
 - `gemm.mm` selects it for an FP8 call with row and channel scales (the
   online-quantized calls of `mm(quant="fp8")` included) at the weight shapes
   and row counts of `FP8_CHANNEL_PREFERRED_MIN_M`, where it measured faster
-  than the Triton row-wise GEMM.
+  than the Triton row-wise GEMM (Qwen3.8-Flash-Next TP1 projections and Muse
+  Spark TP4 dense FP8 prefill projections).
 
 #### Algorithm
 
