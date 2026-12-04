@@ -132,29 +132,27 @@ fn is_range_accessible_in_reader(
     Some(false)
 }
 
-/// Page-aligned bounce storage backed by an anonymous `memfd` shared mapping.
+/// Maximum number of contiguous `memfd` shards used when a finite soft
+/// `RLIMIT_FSIZE` cap is smaller than the requested bounce pool.
+const MAX_BOUNCE_SHARDS: usize = 64;
+
+/// Page-aligned bounce storage backed by one or more contiguous `memfd`
+/// `MAP_SHARED` mappings.
 ///
 /// Direct I/O (`O_DIRECT` / `io_uring` fixed buffers) targets the mapped
 /// address, while copies to and from caller addresses go through `pread` /
-/// `pwrite` on the backing `memfd`. Because the kernel copies via
+/// `pwrite` on the backing `memfd`(s). Because the kernel copies via
 /// `copy_to_user` / `copy_from_user`, device-pinned `VM_PFNMAP`/`VM_IO`
 /// mappings remain supported while unmapped, insufficient-permission,
 /// `PROT_NONE`, or concurrently unmapped caller ranges return `EFAULT` instead
 /// of `SIGSEGV`. The syscalls operate on whichever mapping occupies the caller
 /// address at syscall time without retaining VMA identity from
 /// `/proc/self/maps`; callers must still keep registered regions stably mapped
-/// until retirement.
-const MAX_BOUNCE_SHARDS: usize = 64;
-
-/// A contiguous `memfd`-backed `MAP_SHARED` bounce mapping.
-///
-/// The mapped address stays compatible with `O_DIRECT` / `io_uring` DMA, while
-/// copies to/from caller buffers go through `pread`/`pwrite` on the backing
-/// `memfd`(s) so invalid or concurrently unmapped caller pages fail with
-/// `EFAULT` instead of raising `SIGSEGV`. When a soft `RLIMIT_FSIZE` cap is
-/// smaller than `size`, the mapping is transparently sharded across multiple
-/// page-aligned `memfd` files mapped contiguously so `ftruncate` never exceeds
-/// the soft limit or triggers `SIGXFSZ`.
+/// until retirement. When a soft `RLIMIT_FSIZE` cap is smaller than `size`, the
+/// mapping is transparently sharded across up to [`MAX_BOUNCE_SHARDS`]
+/// page-aligned `memfd` files mapped contiguously, and `ftruncate` blocks
+/// synchronous `SIGXFSZ` on the allocating thread so live limit changes still
+/// fail cleanly with `EFBIG`.
 #[derive(Debug)]
 pub(crate) struct BounceMemory {
     base: NonNull<u8>,
@@ -186,6 +184,74 @@ impl Drop for MmapGuard {
     }
 }
 
+/// Temporarily blocks `SIGXFSZ` on the calling thread while `ftruncate` runs
+/// so a concurrent drop in the process-wide `RLIMIT_FSIZE` returns `EFBIG`
+/// cleanly instead of terminating the process with the default signal action.
+struct BlockSigxfsz {
+    old_mask: libc::sigset_t,
+    was_blocked: bool,
+}
+
+impl BlockSigxfsz {
+    fn enter() -> io::Result<Self> {
+        // SAFETY: `sigset_t` is POD and initialized immediately via `sigemptyset`.
+        let mut block: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        // SAFETY: initializes `block` to contain only `SIGXFSZ`.
+        unsafe {
+            libc::sigemptyset(&mut block);
+            libc::sigaddset(&mut block, libc::SIGXFSZ);
+        }
+        // SAFETY: blocks `SIGXFSZ` on the current thread only and saves the prior mask.
+        let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old_mask) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        // SAFETY: `old_mask` was initialized by `pthread_sigmask` above.
+        let was_blocked = unsafe { libc::sigismember(&old_mask, libc::SIGXFSZ) == 1 };
+        Ok(Self {
+            old_mask,
+            was_blocked,
+        })
+    }
+
+    fn drain_if_unblocked(&self) {
+        if self.was_blocked {
+            return;
+        }
+        // SAFETY: `sigset_t` is POD and initialized via `sigemptyset`.
+        let mut wait_set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: non-blocking `sigtimedwait` drains the synchronous
+        // thread-directed `SIGXFSZ` queued by our failed `ftruncate` before
+        // `Drop` restores the thread's original signal mask.
+        unsafe {
+            libc::sigemptyset(&mut wait_set);
+            libc::sigaddset(&mut wait_set, libc::SIGXFSZ);
+            for _ in 0..64 {
+                if libc::sigtimedwait(&wait_set, std::ptr::null_mut(), &zero) >= 0 {
+                    break;
+                }
+                if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BlockSigxfsz {
+    fn drop(&mut self) {
+        // SAFETY: restores the exact thread signal mask recorded by `enter`.
+        unsafe {
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, std::ptr::null_mut());
+        }
+    }
+}
+
 fn create_memfd_sized(size: usize) -> io::Result<OwnedFd> {
     let off_size = libc::off_t::try_from(size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bounce mapping too large"))?;
@@ -196,6 +262,7 @@ fn create_memfd_sized(size: usize) -> io::Result<OwnedFd> {
     }
     // SAFETY: `raw_fd` is a fresh descriptor just returned by memfd_create.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let sig_guard = BlockSigxfsz::enter()?;
     loop {
         // SAFETY: `fd` is owned and `off_size` is positive.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), off_size) } == 0 {
@@ -205,24 +272,34 @@ fn create_memfd_sized(size: usize) -> io::Result<OwnedFd> {
         if error.raw_os_error() == Some(libc::EINTR) {
             continue;
         }
+        if error.raw_os_error() == Some(libc::EFBIG) {
+            sig_guard.drain_if_unblocked();
+        }
         return Err(error);
     }
     Ok(fd)
 }
 
-fn soft_fsize_limit() -> Option<u64> {
+fn soft_fsize_limit() -> io::Result<Option<u64>> {
     let mut limit = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
     };
     // SAFETY: `limit` is valid writable storage for getrlimit.
-    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } == 0
-        && limit.rlim_cur != libc::RLIM_INFINITY
-    {
-        #[allow(clippy::useless_conversion)]
-        return u64::try_from(limit.rlim_cur).ok();
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    None
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return Ok(None);
+    }
+    #[allow(clippy::useless_conversion)]
+    let bytes = u64::try_from(limit.rlim_cur).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RLIMIT_FSIZE soft limit exceeds u64 range",
+        )
+    })?;
+    Ok(Some(bytes))
 }
 
 impl BounceMemory {
@@ -233,7 +310,7 @@ impl BounceMemory {
                 "an empty bounce mapping",
             ));
         }
-        let fsize_limit = soft_fsize_limit();
+        let fsize_limit = soft_fsize_limit()?;
         let (base, shard_size, fds) = if fsize_limit
             .is_none_or(|limit| u64::try_from(size).is_ok_and(|bytes| bytes <= limit))
         {
@@ -736,15 +813,20 @@ mod tests {
             0
         );
 
-        // 1. Soft limit smaller than one page returns EFBIG cleanly without SIGXFSZ.
+        // 1. Soft limit smaller than one page returns EFBIG cleanly without SIGXFSZ,
+        //    both through BounceMemory::map and when create_memfd_sized hits ftruncate
+        //    directly (simulating a concurrent RLIMIT_FSIZE drop after getrlimit).
         let tiny = libc::rlimit {
             rlim_cur: 0,
             rlim_max: original.rlim_max,
         };
         // SAFETY: isolated subprocess.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &tiny) }, 0);
+        assert_eq!(super::soft_fsize_limit().unwrap(), Some(0));
         let err = super::BounceMemory::map(page_size).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
+        let direct_err = super::create_memfd_sized(page_size).unwrap_err();
+        assert_eq!(direct_err.raw_os_error(), Some(libc::EFBIG));
 
         // 2. Soft limit of 2 pages shards a 4-page BounceMemory cleanly across 2 memfds
         //    and copies across the shard boundary without SIGXFSZ.

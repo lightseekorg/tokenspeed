@@ -575,8 +575,11 @@ mod tests {
         assert!(actual[payload.len()..].iter().all(|&byte| byte == sentinel));
     }
 
+    static BOUNCE_LOG_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn direct_progress_before_efault_is_preserved_on_a_short_bounced_read() {
+        let _log_guard = BOUNCE_LOG_TESTS.lock();
         let scratch = ScratchFile::new("efault-short-suffix");
         let payload = [vec![0x31; ALIGNMENT], vec![0x67; ALIGNMENT]].concat();
         let file = DiskFile::create(&scratch.0, payload.len() as u64).unwrap();
@@ -699,6 +702,7 @@ mod tests {
 
     #[test]
     fn mid_piece_mapped_efault_after_direct_success_demotes_to_bounce() {
+        let _log_guard = BOUNCE_LOG_TESTS.lock();
         let scratch = ScratchFile::new("mid-piece-efault");
         let len = ALIGNMENT;
         let file = DiskFile::create(&scratch.0, (2 * len) as u64).unwrap();
@@ -983,7 +987,10 @@ mod tests {
 
     #[test]
     fn psync_bounce_demotion_survives_panicking_warn_subscriber() {
-        struct PanicOnWarnSubscriber;
+        let _log_guard = BOUNCE_LOG_TESTS.lock();
+        struct PanicOnWarnSubscriber {
+            saw_warn: Arc<AtomicBool>,
+        }
         impl tracing::Subscriber for PanicOnWarnSubscriber {
             fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
                 true
@@ -996,6 +1003,7 @@ mod tests {
             }
             fn event(&self, event: &tracing::Event<'_>) {
                 if *event.metadata().level() == tracing::Level::WARN {
+                    self.saw_warn.store(true, Ordering::SeqCst);
                     panic!("tracing warn subscriber panicked");
                 }
             }
@@ -1018,18 +1026,28 @@ mod tests {
             len: ALIGNMENT,
             piece: 0,
         };
-        // Reset the one-shot log flag to guarantee the warn path executes.
+        let saw_warn = Arc::new(AtomicBool::new(false));
+        // Reset the one-shot log flag under BOUNCE_LOG_TESTS to guarantee the warn path executes.
         LOGGED_BOUNCE_FALLBACK.store(false, Ordering::SeqCst);
-        let result = tracing::subscriber::with_default(PanicOnWarnSubscriber, || {
-            transfer(
-                file.raw_fd(),
-                chunk,
-                &mut bounce,
-                &mut states,
-                ALIGNMENT,
-                |_, _| Err(io::Error::from_raw_os_error(libc::EFAULT)),
-            )
-        });
+        let result = tracing::subscriber::with_default(
+            PanicOnWarnSubscriber {
+                saw_warn: saw_warn.clone(),
+            },
+            || {
+                transfer(
+                    file.raw_fd(),
+                    chunk,
+                    &mut bounce,
+                    &mut states,
+                    ALIGNMENT,
+                    |_, _| Err(io::Error::from_raw_os_error(libc::EFAULT)),
+                )
+            },
+        );
+        assert!(
+            saw_warn.load(Ordering::SeqCst),
+            "bounce demotion must emit a WARN event under PanicOnWarnSubscriber"
+        );
         assert_eq!(result, Ok(()));
         assert_eq!(states, [PieceIoState::Bounce]);
         let mut actual = vec![0u8; ALIGNMENT];

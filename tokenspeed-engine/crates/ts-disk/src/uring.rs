@@ -50,6 +50,22 @@ const MAX_TRANSIENT_RETRIES: u8 = 16;
 /// syscalls so continuous signals cannot livelock startup or `Executor::close`.
 const MAX_EINTR_RETRIES: usize = 64;
 
+/// Bounded wait interval while a wake poll is armed so a fatal producer-side
+/// `eventfd` write failure is observed without stalling indefinitely.
+const WAKE_CHECK_TIMEOUT_MS: i32 = 50;
+const WAKE_CHECK_TIMEOUT_NS: u32 = 50_000_000;
+
+/// Whether a worker-side `IORING_REGISTER_ENABLE_RINGS` failure indicates a
+/// kernel or seccomp policy that permits `io_uring_setup` / `io_uring_enter`
+/// without `io_uring_register`, so startup should fall back to an already
+/// enabled ring.
+pub(crate) fn is_enable_fallback(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::ENOSYS | libc::EINVAL)
+    )
+}
+
 /// Linux `ioprio` encoding (`class << 13 | level`): foreground reads run at
 /// best-effort level 0, background cleaning writes at best-effort level 7
 /// (lowest best-effort priority, avoiding idle-class starvation under BFQ /
@@ -531,6 +547,12 @@ pub(crate) struct Ring {
     unregister: Option<Box<TestUnregister>>,
     #[cfg(test)]
     wake_signal: Option<Box<TestWakeSignal>>,
+    #[cfg(test)]
+    enable: Option<Box<TestEnable>>,
+    #[cfg(test)]
+    wait_once: bool,
+    #[cfg(test)]
+    completion_batch_limit: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[cfg(test)]
@@ -548,6 +570,14 @@ type TestUnregister = dyn FnMut(&IoUring) -> io::Result<()> + Send;
 #[cfg(test)]
 type TestWakeSignal = dyn FnMut(&Shared) -> io::Result<()> + Send;
 
+#[cfg(test)]
+type TestEnable = dyn FnMut(&IoUring) -> io::Result<()> + Send;
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_ENABLE_ERROR: std::cell::RefCell<Option<i32>> = const { std::cell::RefCell::new(None) };
+}
+
 struct RingTeardown<'a> {
     ring: Option<Ring>,
     requests: Requests,
@@ -555,11 +585,18 @@ struct RingTeardown<'a> {
     completed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedSqe {
+    WakePoll,
+    Data(usize),
+}
+
 struct Requests {
     free: Vec<usize>,
     slots: Vec<Option<InFlight>>,
     retries: VecDeque<InFlight>,
     to_issue: Vec<InFlight>,
+    staged_sqes: VecDeque<StagedSqe>,
     outcomes: Vec<(Chunk, Result<(), IoError>)>,
     reaped: VecDeque<(u64, i32)>,
     active_completion: Option<(usize, InFlight)>,
@@ -585,6 +622,26 @@ impl Requests {
             .map(|inflight| inflight.chunk);
         shared.stop_admission_on_breakdown(unsubmitted)
     }
+
+    /// Reclaim any SQEs that were pushed to the submission queue but not yet
+    /// consumed by the kernel, moving their data chunks back to `to_issue` so
+    /// breakdown cancels them instead of submitting them during drain.
+    fn reclaim_unconsumed_sqes(&mut self, wake_poll_armed: &mut bool) {
+        for sqe in self.staged_sqes.drain(..) {
+            match sqe {
+                StagedSqe::WakePoll => {
+                    *wake_poll_armed = false;
+                }
+                StagedSqe::Data(slot) => {
+                    if let Some(inflight) = self.slots[slot].take() {
+                        self.to_issue.push(inflight);
+                        self.free.push(slot);
+                    }
+                }
+            }
+        }
+    }
+
     fn reclaim_reaped(&mut self, wake_poll_armed: &mut bool) {
         if let Some((slot, inflight)) = self.active_completion.take() {
             self.outcomes
@@ -613,9 +670,13 @@ impl Drop for RingTeardown<'_> {
             return;
         };
         if !self.completed {
-            // Reclaim any already-reaped CQEs (including the one currently
-            // being processed) so their slots return to `free` and their jobs
-            // finish with a defined failure rather than appearing unretired.
+            // Reclaim any unconsumed SQEs and already-reaped CQEs (including
+            // the one currently being processed) so unconsumed SQEs are
+            // cancelled without reaching the kernel and reaped slots return to
+            // `free` with a defined failure rather than appearing unretired.
+            ring.sync_consumed_sqes(&mut self.requests);
+            self.requests
+                .reclaim_unconsumed_sqes(&mut ring.wake_poll_armed);
             self.requests.reclaim_reaped(&mut ring.wake_poll_armed);
             let finished = self.requests.break_down(self.shared);
             if let Some(extra) = dispatch::report_catching(finished) {
@@ -719,11 +780,13 @@ impl Drop for Ring {
                         // The kernel may still hold the registered bounce pool.
                         std::mem::forget(self.buffers.bounce_pool.take());
                     } else {
-                        // No SQEs were ever submitted to this ring (for example,
-                        // startup rollback after worker spawn failure). Closing
-                        // the ring fd releases its fixed-buffer registration
-                        // synchronously before `self.buffers` drops the bounce
-                        // mapping and memfd.
+                        // Zero SQEs were ever submitted to this ring (for
+                        // example, startup rollback after worker spawn or ring
+                        // activation failure). Explicit `unregister_buffers` is
+                        // the synchronous unpin point; when it fails here,
+                        // close the ring fd before dropping the bounce VMA and
+                        // memfd so the kernel's page pins hold the backing
+                        // shmem pages until deferred io_uring teardown finishes.
                         drop(self.ring.take());
                     }
                     dispatch::log_error_contained(|| {
@@ -739,26 +802,34 @@ impl Drop for Ring {
     }
 }
 
-fn build_ring(entries: u32) -> io::Result<(IoUring, bool)> {
-    // Linux >= 6.1: bind single-issuer ownership when `Ring::run` activates on
-    // its dedicated worker thread, avoiding cross-thread kernel ring locks.
-    match IoUring::builder()
-        .setup_single_issuer()
-        .setup_defer_taskrun()
-        .setup_r_disabled()
-        .build(entries)
-    {
-        Ok(ring) => return Ok((ring, true)),
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
-        Err(error) => return Err(error),
-    }
-    // Linux 5.19..6.0 fallback: cooperative task_work without IPI interrupts.
+fn build_ring_enabled(entries: u32) -> io::Result<(IoUring, bool)> {
+    // Linux 5.19..6.0 (or policy fallback when R_DISABLED activation is
+    // denied): cooperative task_work without IPI interrupts.
     match IoUring::builder().setup_coop_taskrun().build(entries) {
         Ok(ring) => return Ok((ring, false)),
         Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
         Err(error) => return Err(error),
     }
     Ok((IoUring::new(entries)?, false))
+}
+
+fn build_ring(entries: u32, allow_r_disabled: bool) -> io::Result<(IoUring, bool)> {
+    if allow_r_disabled {
+        // Linux >= 6.1: bind single-issuer ownership when `Ring::run_with_ready`
+        // activates on its dedicated worker thread, avoiding cross-thread
+        // kernel ring locks.
+        match IoUring::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .setup_r_disabled()
+            .build(entries)
+        {
+            Ok(ring) => return Ok((ring, true)),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    build_ring_enabled(entries)
 }
 
 impl Ring {
@@ -768,14 +839,49 @@ impl Ring {
         depth: usize,
         max_io_bytes: usize,
     ) -> io::Result<Self> {
-        Self::with_buffer_registration(file, pieces, depth, max_io_bytes, |ring, iovecs| {
-            // SAFETY: the caller keeps its pieces mapped until close succeeds.
-            // The ring owns the bounce pool and drops it after tearing down
-            // the ring. If data SQEs are still outstanding it keeps both.
-            unsafe { ring.submitter().register_buffers(iovecs) }
-        })
+        Self::with_buffer_ops_mode(
+            file,
+            pieces,
+            depth,
+            max_io_bytes,
+            true,
+            |ring, iovecs| {
+                // SAFETY: the caller keeps its pieces mapped until close succeeds.
+                // The ring owns the bounce pool and drops it after tearing down
+                // the ring. If data SQEs are still outstanding it keeps both.
+                unsafe { ring.submitter().register_buffers(iovecs) }
+            },
+            |ring| ring.submitter().unregister_buffers(),
+        )
     }
 
+    pub(crate) fn new_enabled(
+        file: &DiskFile,
+        pieces: &Pieces,
+        depth: usize,
+        max_io_bytes: usize,
+    ) -> io::Result<Self> {
+        Self::with_buffer_ops_mode(
+            file,
+            pieces,
+            depth,
+            max_io_bytes,
+            false,
+            |ring, iovecs| {
+                // SAFETY: the caller keeps its pieces mapped until close succeeds.
+                // The ring owns the bounce pool and drops it after tearing down
+                // the ring. If data SQEs are still outstanding it keeps both.
+                unsafe { ring.submitter().register_buffers(iovecs) }
+            },
+            |ring| ring.submitter().unregister_buffers(),
+        )
+    }
+
+    pub(crate) fn is_r_disabled(&self) -> bool {
+        self.r_disabled
+    }
+
+    #[cfg(test)]
     fn with_buffer_registration(
         file: &DiskFile,
         pieces: &Pieces,
@@ -788,17 +894,40 @@ impl Ring {
         })
     }
 
+    #[cfg(test)]
     fn with_buffer_ops(
         file: &DiskFile,
         pieces: &Pieces,
         depth: usize,
         max_io_bytes: usize,
+        register: impl FnMut(&IoUring, &[libc::iovec]) -> io::Result<()>,
+        unregister: impl FnMut(&IoUring) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::with_buffer_ops_mode(
+            file,
+            pieces,
+            depth,
+            max_io_bytes,
+            true,
+            register,
+            unregister,
+        )
+    }
+
+    fn with_buffer_ops_mode(
+        file: &DiskFile,
+        pieces: &Pieces,
+        depth: usize,
+        max_io_bytes: usize,
+        allow_r_disabled: bool,
         mut register: impl FnMut(&IoUring, &[libc::iovec]) -> io::Result<()>,
         mut unregister: impl FnMut(&IoUring) -> io::Result<()>,
     ) -> io::Result<Self> {
         /// Owns the never-submitted startup ring and bounce pool in drop order:
-        /// `ring` closes first so any trial fixed-buffer registration is
-        /// released synchronously before `bounce_pool` unmaps its memfd(s).
+        /// zero SQEs have been submitted, explicit `unregister_buffers` is the
+        /// synchronous unpin point, and closing `ring` before unmapping
+        /// `bounce_pool` ensures any retained page pins keep the backing shmem
+        /// pages alive until deferred io_uring teardown completes.
         struct StartupRing {
             ring: Option<IoUring>,
             bounce_pool: Option<BounceMemory>,
@@ -807,7 +936,18 @@ impl Ring {
         // One entry beyond the data requests for the armed wake-up poll.
         let entries = u32::try_from((depth + 1).next_power_of_two())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let (ring, r_disabled) = build_ring(entries)?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (ring, mut r_disabled) = build_ring(entries, allow_r_disabled)?;
+        #[cfg(test)]
+        let forced_enable = if allow_r_disabled {
+            FORCE_ENABLE_ERROR.with(|slot| slot.borrow_mut().take())
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if forced_enable.is_some() {
+            r_disabled = true;
+        }
         let mut startup = StartupRing {
             ring: Some(ring),
             bounce_pool: None,
@@ -853,11 +993,29 @@ impl Ring {
             unregister: None,
             #[cfg(test)]
             wake_signal: None,
+            #[cfg(test)]
+            enable: forced_enable.map(|errno| {
+                Box::new(move |_: &IoUring| Err(io::Error::from_raw_os_error(errno)))
+                    as Box<TestEnable>
+            }),
+            #[cfg(test)]
+            wait_once: false,
+            #[cfg(test)]
+            completion_batch_limit: None,
         })
     }
 
     fn raw_ring(&self) -> &IoUring {
         self.ring.as_ref().expect("ring open")
+    }
+
+    fn enable_ring(&mut self) -> io::Result<()> {
+        let ring = self.ring.as_ref().expect("ring open");
+        #[cfg(test)]
+        if let Some(enable) = &mut self.enable {
+            return retry_eintr(|| enable(ring));
+        }
+        retry_eintr(|| ring.submitter().register_enable_rings())
     }
 
     fn unregister_buffers(&mut self) -> io::Result<()> {
@@ -879,6 +1037,56 @@ impl Ring {
         shared.try_wake()
     }
 
+    fn sync_consumed_sqes(&mut self, requests: &mut Requests) {
+        let remaining = self.ring.as_mut().expect("ring open").submission().len();
+        let consumed = requests.staged_sqes.len().saturating_sub(remaining);
+        requests.staged_sqes.drain(..consumed);
+    }
+
+    pub(crate) fn run_with_ready(
+        mut self,
+        shared: &Shared,
+        ready: Option<std::sync::mpsc::SyncSender<io::Result<()>>>,
+    ) {
+        if self.r_disabled {
+            match self.enable_ring() {
+                Ok(()) => {
+                    self.r_disabled = false;
+                    if let Some(ready) = ready {
+                        let _ = ready.send(Ok(()));
+                    }
+                }
+                Err(error) => {
+                    let raw = error.raw_os_error();
+                    let kind = error.kind();
+                    // Zero SQEs have been submitted; drop the ring cleanly
+                    // before notifying startup so fallback/rollback observes
+                    // released ring and bounce resources.
+                    drop(self);
+                    if let Some(ready) = ready {
+                        let forwarded = raw.map_or_else(
+                            || io::Error::new(kind, "enabling io_uring failed"),
+                            io::Error::from_raw_os_error,
+                        );
+                        let _ = ready.send(Err(forwarded));
+                    } else {
+                        dispatch::log_error_contained(|| {
+                            tracing::error!(%error, "enabling io_uring failed");
+                        });
+                        let finished = shared.break_down([], []);
+                        if let Some(payload) = dispatch::report_catching(finished) {
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
+                    return;
+                }
+            }
+        } else if let Some(ready) = ready {
+            let _ = ready.send(Ok(()));
+        }
+        self.run(shared);
+    }
+
     pub(crate) fn run(self, shared: &Shared) {
         let depth = self.depth;
         let callback_panic = {
@@ -889,6 +1097,7 @@ impl Ring {
                     slots: vec![None; depth],
                     retries: VecDeque::with_capacity(depth),
                     to_issue: Vec::with_capacity(depth),
+                    staged_sqes: VecDeque::with_capacity(depth + 1),
                     outcomes: Vec::with_capacity(depth),
                     reaped: VecDeque::with_capacity(depth + 1),
                     active_completion: None,
@@ -903,6 +1112,10 @@ impl Ring {
                     dispatch::log_error_contained(|| {
                         tracing::error!(%error, "io_uring broke down");
                     });
+                    ring.sync_consumed_sqes(&mut teardown.requests);
+                    teardown
+                        .requests
+                        .reclaim_unconsumed_sqes(&mut ring.wake_poll_armed);
                     dispatch::report_catching(teardown.requests.break_down(shared))
                 }
             };
@@ -934,15 +1147,11 @@ impl Ring {
                 }
                 signalled = true;
             }
-            match self.submit_and_wait() {
+            match self.wait_for_completions() {
                 Ok(submitted) => {
                     if self.reap_completions_for_wake(eventfd)? {
                         return Ok(());
                     }
-                    // On Linux, io_uring_enter(to_submit > 0) returns
-                    // Ok(submitted) with 0 CQEs if io_cqring_wait is interrupted
-                    // by a signal or on partial submit. Retry up to the bound;
-                    // Ok(0) with 0 CQEs comes from a non-waiting test hook.
                     if submitted > 0 && retries < MAX_EINTR_RETRIES {
                         retries += 1;
                         continue;
@@ -981,7 +1190,8 @@ impl Ring {
         requests: &mut Requests,
     ) -> io::Result<Option<Box<dyn std::any::Any + Send>>> {
         if self.r_disabled {
-            retry_eintr(|| self.raw_ring().submitter().register_enable_rings())?;
+            self.enable_ring()?;
+            self.r_disabled = false;
         }
         let eventfd = shared
             .eventfd
@@ -989,11 +1199,20 @@ impl Ring {
             .expect("the io_uring backend wakes through an eventfd")
             .as_raw_fd();
         loop {
+            if shared.wake_failed() {
+                return self.handle_wake_breakdown(
+                    shared,
+                    requests,
+                    Vec::new(),
+                    shared.wake_failure_error(),
+                );
+            }
             let Requests {
                 free,
                 slots,
                 retries,
                 to_issue,
+                staged_sqes,
                 outcomes,
                 ..
             } = &mut *requests;
@@ -1048,6 +1267,7 @@ impl Ring {
                 ));
             }
             if stop {
+                requests.reclaim_unconsumed_sqes(&mut self.wake_poll_armed);
                 if self.wake_poll_armed {
                     self.retire_wake_poll(shared, eventfd)?;
                 }
@@ -1112,7 +1332,7 @@ impl Ring {
                         self.drain_on_callback_panic(shared, requests, payload),
                     ));
                 }
-                if to_issue.is_empty() && free.len() == self.depth {
+                if to_issue.is_empty() {
                     continue;
                 }
             }
@@ -1129,6 +1349,7 @@ impl Ring {
                         .user_data(WAKE_UP);
                     // SAFETY: Shared owns the fd and the poll has no write buffer.
                     unsafe { submission.push(&poll) }.expect("the ring has room for the wake-up");
+                    staged_sqes.push_back(StagedSqe::WakePoll);
                     self.wake_poll_armed = true;
                     self.has_submitted = true;
                 }
@@ -1141,19 +1362,26 @@ impl Ring {
                     // SAFETY: the chunk (or bounce slot) stays mapped; its slot
                     // keeps it until it completes.
                     unsafe { submission.push(&req) }.expect("the ring has an entry for every slot");
+                    staged_sqes.push_back(StagedSqe::Data(slot));
                     self.has_submitted = true;
                 }
             }
-            // Without SQPOLL, the kernel can't see these SQEs until we enter.
-            // Until then, teardown can retire every chunk staged in to_issue.
+            // Without SQPOLL, the kernel can't see these SQEs until we enter;
+            // `staged_sqes` tracks which entries are still unconsumed so a
+            // breakdown after a partial submit cancels them without issuing.
             for inflight in to_issue.drain(..) {
                 let slot = free.pop().expect("free slot reserved for to_issue");
                 slots[slot] = Some(inflight);
             }
             self.has_submitted = true;
-            if let Err(error) = self.submit_and_wait() {
-                // Interrupted, or the completion queue is full: reap first.
-                if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) {
+            let wait_result = self.submit_and_wait(self.wake_poll_armed);
+            self.sync_consumed_sqes(requests);
+            if let Err(error) = wait_result {
+                // Interrupted, CQ busy, or bounded wake-check timeout: reap first.
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINTR | libc::EBUSY | libc::ETIME)
+                ) {
                     return Err(error);
                 }
             }
@@ -1178,42 +1406,12 @@ impl Ring {
                 }
                 false
             });
+            if wake_error.is_none() && shared.wake_failed() {
+                wake_error = Some(shared.wake_failure_error());
+            }
             if let Some(error) = wake_error {
                 let pending: Vec<_> = requests.reaped.drain(..).collect();
-                // Publish backend breakdown and close admission before waiting
-                // on in-flight data CQEs so new submissions immediately fail
-                // with Closed while already-issued chunks retain their results.
-                let cancelled = requests.stop_admission_on_breakdown(shared);
-                let mut callback_panic = dispatch::report_catching(cancelled);
-                self.drain_inflight(shared, requests, pending);
-                let mut drained = Vec::new();
-                if !requests.outcomes.is_empty() {
-                    let mut queues = shared.queues.lock();
-                    for (chunk, outcome) in requests.outcomes.drain(..) {
-                        drained.extend(queues.finish(chunk, outcome));
-                    }
-                }
-                shared.work.notify_all();
-                if let Some(extra) = dispatch::report_catching(drained) {
-                    if callback_panic.is_none() {
-                        callback_panic = Some(extra);
-                    } else {
-                        dispatch::log_error_contained(|| {
-                            tracing::error!(
-                                panic = dispatch::panic_message(extra.as_ref()),
-                                "additional disk completion callback panicked while draining after wake failure"
-                            );
-                        });
-                        dispatch::forget_opaque_panic(extra);
-                    }
-                }
-                if let Some(payload) = callback_panic {
-                    dispatch::log_error_contained(|| {
-                        tracing::error!(%error, "io_uring broke down");
-                    });
-                    return Ok(Some(payload));
-                }
-                return Err(error);
+                return self.handle_wake_breakdown(shared, requests, pending, error);
             }
             while let Some((user_data, result)) = requests.reaped.pop_front() {
                 let (slot, mut inflight) =
@@ -1279,14 +1477,64 @@ impl Ring {
         }
     }
 
+    fn handle_wake_breakdown(
+        &mut self,
+        shared: &Shared,
+        requests: &mut Requests,
+        pending: Vec<(u64, i32)>,
+        error: io::Error,
+    ) -> io::Result<Option<Box<dyn std::any::Any + Send>>> {
+        // Reclaim any SQEs the kernel has not consumed yet so they cancel
+        // cleanly and are never submitted while draining already-consumed I/O.
+        requests.reclaim_unconsumed_sqes(&mut self.wake_poll_armed);
+        // Publish backend breakdown and close admission before waiting on
+        // already-consumed data CQEs so new submissions immediately fail with
+        // Closed while already-issued chunks retain their results.
+        let cancelled = requests.stop_admission_on_breakdown(shared);
+        let mut callback_panic = dispatch::report_catching(cancelled);
+        self.drain_inflight(shared, requests, pending);
+        let mut drained = Vec::new();
+        if !requests.outcomes.is_empty() {
+            let mut queues = shared.queues.lock();
+            for (chunk, outcome) in requests.outcomes.drain(..) {
+                drained.extend(queues.finish(chunk, outcome));
+            }
+        }
+        shared.work.notify_all();
+        if let Some(extra) = dispatch::report_catching(drained) {
+            if callback_panic.is_none() {
+                callback_panic = Some(extra);
+            } else {
+                dispatch::log_error_contained(|| {
+                    tracing::error!(
+                        panic = dispatch::panic_message(extra.as_ref()),
+                        "additional disk completion callback panicked while draining after wake failure"
+                    );
+                });
+                dispatch::forget_opaque_panic(extra);
+            }
+        }
+        if let Some(payload) = callback_panic {
+            dispatch::log_error_contained(|| {
+                tracing::error!(%error, "io_uring broke down");
+            });
+            return Ok(Some(payload));
+        }
+        Err(error)
+    }
+
     fn drain_on_callback_panic(
         &mut self,
         shared: &Shared,
         requests: &mut Requests,
         first_panic: Box<dyn std::any::Any + Send>,
     ) -> Box<dyn std::any::Any + Send> {
+        // Reclaim unconsumed SQEs before closing admission and draining so
+        // staged requests that the kernel never consumed are cancelled instead
+        // of submitted during drain.
+        requests.reclaim_unconsumed_sqes(&mut self.wake_poll_armed);
         // Close admission and cancel queued/unsubmitted work first, then drain
-        // any already-submitted kernel data SQEs so healthy sibling requests
+        // any already-consumed kernel data SQEs so healthy sibling requests
         // complete and the ring/file/leases can retire cleanly.
         let cancelled = requests.break_down(shared);
         if let Some(extra) = dispatch::report_catching(cancelled) {
@@ -1335,7 +1583,7 @@ impl Ring {
             if requests.reaped.is_empty() {
                 requests.reaped.extend(self.reap_completions());
                 if requests.reaped.is_empty() {
-                    match self.submit_and_wait() {
+                    match self.wait_for_completions() {
                         Ok(n) => submitted = n,
                         Err(error) => match error.raw_os_error() {
                             Some(libc::EINTR | libc::EBUSY) => {
@@ -1435,19 +1683,87 @@ impl Ring {
     fn reap_completions(&mut self) -> Vec<(u64, i32)> {
         let completions = self.ring.as_mut().expect("ring open").completion();
         #[cfg(test)]
-        let completions = completions.take(self.completion_batch_size);
+        let limit = self
+            .completion_batch_limit
+            .as_ref()
+            .map_or(self.completion_batch_size, |limit| {
+                limit.load(std::sync::atomic::Ordering::Acquire)
+            });
+        #[cfg(test)]
+        let completions = completions.take(limit);
         completions
             .map(|completion| (completion.user_data(), completion.result()))
             .collect()
     }
 
-    fn submit_and_wait(&mut self) -> io::Result<usize> {
+    fn submit_and_wait(&mut self, bounded: bool) -> io::Result<usize> {
+        #[cfg(test)]
+        {
+            if self.wait_once {
+                if let Some(mut wait) = self.wait.take() {
+                    let ring = self.ring.as_ref().expect("ring open");
+                    return wait(ring, &mut self.completion_batch_size);
+                }
+            }
+            if let Some(wait) = &mut self.wait {
+                let ring = self.ring.as_ref().expect("ring open");
+                return wait(ring, &mut self.completion_batch_size);
+            }
+        }
         let ring = self.ring.as_ref().expect("ring open");
+        if !bounded {
+            return ring.submit_and_wait(1);
+        }
+        if ring.params().is_feature_ext_arg() {
+            let ts = types::Timespec::new().nsec(WAKE_CHECK_TIMEOUT_NS);
+            let args = types::SubmitArgs::new().timespec(&ts);
+            return ring.submitter().submit_with_args(1, &args);
+        }
+        // Linux <= 5.10 lacks IORING_FEAT_EXT_ARG (and never uses COOP_TASKRUN
+        // or DEFER_TASKRUN): submit staged SQEs non-blockingly and bound the
+        // wait via poll(2) on the ring fd when no CQE is ready yet.
+        let submitted = ring.submit()?;
+        if !self
+            .ring
+            .as_mut()
+            .expect("ring open")
+            .completion()
+            .is_empty()
+        {
+            return Ok(submitted);
+        }
+        let ring_fd = self.raw_ring().as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd: ring_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid 1-element pollfd for this owned ring fd.
+        let polled = unsafe { libc::poll(&mut pfd, 1, WAKE_CHECK_TIMEOUT_MS) };
+        if polled < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(submitted)
+    }
+
+    fn wait_for_completions(&mut self) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(wait) = &mut self.wait {
+            let ring = self.ring.as_ref().expect("ring open");
             return wait(ring, &mut self.completion_batch_size);
         }
-        ring.submit_and_wait(1)
+        let ring = self.ring.as_ref().expect("ring open");
+        // SAFETY: passing to_submit=0 with GETEVENTS waits strictly for
+        // completions of already-consumed SQEs without submitting any
+        // unconsumed entries left in the SQ ring.
+        unsafe {
+            ring.submitter().enter::<libc::sigset_t>(
+                0,
+                1,
+                io_uring::EnterFlags::GETEVENTS.bits(),
+                None,
+            )
+        }
     }
 }
 
@@ -2326,7 +2642,7 @@ mod tests {
             };
             // SAFETY: isolated subprocess; safe to adjust the soft limit here.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
-            let Ok((probe_ring, _)) = build_ring(entries) else {
+            let Ok((probe_ring, _)) = build_ring(entries, true) else {
                 continue;
             };
             // SAFETY: `probe_mem` stays mapped across register/unregister.
@@ -3283,22 +3599,19 @@ mod tests {
         let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
         let mut ring = unfixed_ring(&file, &pieces, true);
         let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
-        ring.completion_batch_size = 1;
+        let batch_limit = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        ring.completion_batch_limit = Some(batch_limit.clone());
         let first_panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_wait = first_panicked.clone();
         ring.wait = Some(Box::new(move |ring, _| {
             if fail_wait.load(std::sync::atomic::Ordering::SeqCst) {
-                // Fail draining the second in-flight SQE after callback 0 panics.
+                // Fail draining the second already-consumed SQE after callback 0 panics.
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
-            // Submit only PollAdd + the first data SQE so the second data SQE
-            // remains staged in the SQ (no second CQE in the CQ yet), making
-            // drain_inflight deterministically hit our injected EIO above.
-            // SAFETY: 2 SQEs (PollAdd + read 0) were staged in the SQ.
-            unsafe {
-                ring.submitter()
-                    .enter::<()>(2, 1, io_uring::EnterFlags::GETEVENTS.bits(), None)
-            }
+            // Submit all staged SQEs (PollAdd + both reads) so read 1 is truly
+            // consumed by the kernel while `batch_limit` withholds its CQE until
+            // `drain_inflight` enters our injected EIO branch above.
+            ring.submit_and_wait(1)
         }));
         let (executor, shared) = ring_executor(&file, &pieces);
         let lease = Arc::new(());
@@ -3308,10 +3621,12 @@ mod tests {
         for offset in [0, ALIGNMENT] {
             let callback_tx = callback_tx.clone();
             let first_panicked = first_panicked.clone();
+            let batch_limit = batch_limit.clone();
             executor
                 .submit(
                     read_job(memory.address() + offset, offset, ALIGNMENT),
                     move |report| {
+                        batch_limit.store(0, std::sync::atomic::Ordering::Release);
                         first_panicked.store(true, std::sync::atomic::Ordering::SeqCst);
                         callback_tx.send(report.outcome).unwrap();
                         panic!("injected completion callback panic");
@@ -3709,13 +4024,21 @@ mod tests {
             unregister_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }));
-        // Fail every submit_and_wait on an idle ring after PollAdd is staged so
-        // no WAKE_UP CQE can ever appear and retire_wake_poll fails with
+        // Submit PollAdd to the kernel on the first wait while withholding CQE
+        // visibility so PollAdd remains unretired across breakdown's wake, and
+        // fail every subsequent enter with EIO so retire_wake_poll fails with
         // wake_poll_armed == true on both Linux 5.10 and Linux 6.1+.
-        ring.wait = Some(Box::new(|_, _| {
+        ring.completion_batch_size = 0;
+        let mut waits = 0usize;
+        ring.wait = Some(Box::new(move |ring, _| {
+            waits += 1;
+            if waits == 1 {
+                let _ = ring.submit();
+            }
             Err(io::Error::from_raw_os_error(libc::EIO))
         }));
         let (executor, shared) = ring_executor(&file, &pieces);
+        drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
         let file_lifetime = spawn_ring(&executor, file, ring);
         wait_for_breakdown(&shared);
         assert_eq!(
@@ -3787,76 +4110,152 @@ mod tests {
         let _fixed = FIXED_BUFFER_TESTS.lock();
         // SAFETY: sysconf takes a constant and does not dereference a pointer.
         let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let scratch = ScratchFile::new("real-mixed-rw-ro-vma");
-        let file = DiskFile::create(&scratch.0, (2 * page_size) as u64).unwrap();
-        let mut memory = Memory::map(2 * page_size).unwrap();
         let first_payload = vec![0x31u8; page_size];
         let second_payload = vec![0x7eu8; page_size];
-        memory.write_at(0, &first_payload);
-        memory.write_at(page_size, &second_payload);
-        // Protect the second page as read-only: fixed registration hits real
-        // EFAULT on piece 0 and routes it to bounce, while DirectUnfixed reads
-        // into the read-only suffix also hit EFAULT.
-        // SAFETY: second page is owned by `memory`.
-        assert_eq!(
-            unsafe {
-                libc::mprotect(
-                    (memory.address() + page_size) as *mut libc::c_void,
-                    page_size,
-                    libc::PROT_READ,
-                )
-            },
-            0
-        );
 
-        let config = ExecutorConfig {
-            backend: Backend::IoUring,
-            queue_depth: 2,
-            write_queue_depth: 1,
-            max_io_bytes: 2 * page_size,
-            write_bytes_per_second: 1 << 30,
+        let make_mixed_memory = || {
+            let mut memory = Memory::map(2 * page_size).unwrap();
+            memory.write_at(0, &first_payload);
+            memory.write_at(page_size, &second_payload);
+            // SAFETY: second page is owned by `memory`.
+            assert_eq!(
+                unsafe {
+                    libc::mprotect(
+                        (memory.address() + page_size) as *mut libc::c_void,
+                        page_size,
+                        libc::PROT_READ,
+                    )
+                },
+                0
+            );
+            memory
         };
-        let executor = Executor::start(file, &[(memory.address(), memory.size())], config).unwrap();
-        let run_job = |job: Job| {
-            let (tx, rx) = mpsc::channel();
+
+        let verify_transfers = |file: DiskFile,
+                                scratch_path: &std::path::Path,
+                                mut memory: Memory,
+                                pieces: Pieces,
+                                ring: Ring,
+                                expect_bounced: bool| {
+            let bounce_copies = ring.bounce_copies.clone();
+            if expect_bounced {
+                assert!(
+                    ring.buffers.piece_routes[0].bounced(),
+                    "mixed RW/RO piece must route via bounce, got {:?}",
+                    ring.buffers.piece_routes[0]
+                );
+            }
+            let shared = Arc::new(Shared::new(
+                Limits {
+                    depth: 2,
+                    write_depth: 1,
+                },
+                Some(new_eventfd().unwrap()),
+            ));
+            let executor = Executor::new(shared.clone(), pieces, file.size(), 2 * page_size);
             executor
-                .submit(job, move |report| tx.send(report.outcome).unwrap())
+                .spawn("ts-disk-pacer-test".to_owned(), move |shared| {
+                    dispatch::pace(shared, 1 << 30, 2 * page_size);
+                })
                 .unwrap();
-            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            let file_lifetime = spawn_ring(&executor, file, ring);
+            let run_job = |job: Job| {
+                let (tx, rx) = mpsc::channel();
+                executor
+                    .submit(job, move |report| tx.send(report.outcome).unwrap())
+                    .unwrap();
+                rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            };
+
+            // 1. Write spanning both the RW prefix and RO suffix succeeds.
+            assert_eq!(
+                run_job(Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: memory.address(),
+                        len: 2 * page_size,
+                    }],
+                }),
+                Ok(())
+            );
+            let disk = std::fs::read(scratch_path).unwrap();
+            assert_eq!(&disk[..page_size], &first_payload);
+            assert_eq!(&disk[page_size..], &second_payload);
+            if expect_bounced {
+                assert_eq!(bounce_copies.load(Ordering::Relaxed), 1);
+            }
+
+            // 2. Read into the RW prefix succeeds and recovers suffix data at offset page_size.
+            memory.write_at(0, &vec![0u8; page_size]);
+            assert_eq!(
+                run_job(read_job(memory.address(), page_size, page_size)),
+                Ok(())
+            );
+            let mut actual = vec![0u8; page_size];
+            memory.read_at(0, &mut actual);
+            assert_eq!(actual, second_payload);
+            if expect_bounced {
+                assert_eq!(bounce_copies.load(Ordering::Relaxed), 2);
+            }
+
+            // 3. Read into the RO suffix MUST fail cleanly with EFAULT (never SIGSEGV).
+            assert_eq!(
+                run_job(read_job(memory.address() + page_size, 0, page_size)),
+                Err(IoError::Os(libc::EFAULT))
+            );
+            if expect_bounced {
+                assert_eq!(bounce_copies.load(Ordering::Relaxed), 2);
+            }
+            assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
         };
 
-        // 1. Write spanning both the RW prefix and RO suffix succeeds via bounce.
-        assert_eq!(
-            run_job(Job {
-                direction: Direction::Write,
-                ios: vec![Io {
-                    file_offset: 0,
-                    address: memory.address(),
-                    len: 2 * page_size,
-                }],
-            }),
-            Ok(())
-        );
-        let disk = std::fs::read(&scratch.0).unwrap();
-        assert_eq!(&disk[..page_size], &first_payload);
-        assert_eq!(&disk[page_size..], &second_payload);
+        // 1. Deterministic bounce-transfer coverage: piece 0 routes via bounce
+        //    regardless of host RLIMIT_MEMLOCK or io_uring_register policy, and
+        //    we verify both the selected route and exact bounce_copies counts.
+        {
+            let scratch = ScratchFile::new("deterministic-mixed-rw-ro-bounce");
+            let file = DiskFile::create(&scratch.0, (2 * page_size) as u64).unwrap();
+            let memory = make_mixed_memory();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let piece_addr = memory.address();
+            let ring =
+                Ring::with_buffer_registration(&file, &pieces, 2, 2 * page_size, |_, iovecs| {
+                    if iovecs[0].iov_base as usize == piece_addr {
+                        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                    }
+                    Err(io::Error::from_raw_os_error(libc::ENOMEM))
+                })
+                .unwrap();
+            verify_transfers(file, &scratch.0, memory, pieces, ring, true);
+        }
 
-        // 2. Read into the RW prefix succeeds and recovers the suffix data at offset page_size.
-        memory.write_at(0, &vec![0u8; page_size]);
-        assert_eq!(
-            run_job(read_job(memory.address(), page_size, page_size)),
-            Ok(())
-        );
-        let mut actual = vec![0u8; page_size];
-        memory.read_at(0, &mut actual);
-        assert_eq!(actual, second_payload);
-
-        // 3. Read into the RO suffix MUST fail cleanly with EFAULT (never SIGSEGV).
-        assert_eq!(
-            run_job(read_job(memory.address() + page_size, 0, page_size)),
-            Err(IoError::Os(libc::EFAULT))
-        );
-        assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+        // 2. Real kernel registration probe on the mixed RW/RO VMA: verify that
+        //    when the host can register a 1-page RW buffer, the real kernel
+        //    rejects the mixed RW/RO piece with EFAULT and selects a bounce route.
+        {
+            let scratch = ScratchFile::new("real-mixed-rw-ro-vma");
+            let file = DiskFile::create(&scratch.0, (2 * page_size) as u64).unwrap();
+            let memory = make_mixed_memory();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let single_rw_supported = {
+                let probe_ring = IoUring::new(2).unwrap();
+                let iov = libc::iovec {
+                    iov_base: memory.address() as *mut libc::c_void,
+                    iov_len: page_size,
+                };
+                // SAFETY: `memory` stays mapped for the duration of the probe.
+                let ok = unsafe { probe_ring.submitter().register_buffers(&[iov]) }.is_ok();
+                if ok {
+                    let _ = probe_ring.submitter().unregister_buffers();
+                }
+                ok
+            };
+            let ring = Ring::new(&file, &pieces, 2, 2 * page_size).unwrap();
+            verify_transfers(file, &scratch.0, memory, pieces, ring, single_rw_supported);
+        }
     }
 
     #[test]
@@ -3879,17 +4278,15 @@ mod tests {
         })
         .unwrap();
         let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+        // Submit all 4 staged SQEs (PollAdd + 3 reads) on wait #1, reaping 2
+        // data CQEs in the first batch while leaving read 2 already consumed in
+        // the kernel to be drained by drain_on_callback_panic.
+        ring.completion_batch_size = 2;
         let mut waits = 0usize;
         ring.wait = Some(Box::new(move |ring, _| {
             waits += 1;
             if waits == 1 {
-                // Submit only PollAdd + reads 0 and 1, keeping read 2 staged in
-                // the SQ so it cannot complete until drain_on_callback_panic runs.
-                // SAFETY: 4 SQEs (PollAdd + 3 reads) were staged in the SQ.
-                return unsafe {
-                    ring.submitter()
-                        .enter::<()>(3, 2, io_uring::EnterFlags::GETEVENTS.bits(), None)
-                };
+                return ring.submit_and_wait(2);
             }
             ring.submit_and_wait(1)
         }));
@@ -4133,21 +4530,15 @@ mod tests {
             })
             .unwrap();
             let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+            ring.completion_batch_size = 2;
             let mut waits = 0usize;
             ring.wait = Some(Box::new(move |ring, _| {
                 waits += 1;
                 if waits == 1 {
-                    // Submit PollAdd + 2 reads so 2 CQEs are reaped together
-                    // while read 2 remains staged in the SQ.
-                    // SAFETY: 4 SQEs (PollAdd + 3 reads) were staged in the SQ.
-                    return unsafe {
-                        ring.submitter().enter::<()>(
-                            3,
-                            2,
-                            io_uring::EnterFlags::GETEVENTS.bits(),
-                            None,
-                        )
-                    };
+                    // Submit all 4 staged SQEs (PollAdd + 3 reads) and reap 2
+                    // CQEs together while read 2 remains consumed in the kernel
+                    // for RingTeardown::drop to drain.
+                    return ring.submit_and_wait(2);
                 }
                 ring.submit_and_wait(1)
             }));
@@ -4228,12 +4619,14 @@ mod tests {
             .expect("EFAULT piece allocates bounce pool")
             .lifetime();
         ring.unregister = Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
-        // Simulate startup rollback before `Ring::run` (zero SQEs ever submitted).
+        // Simulate startup rollback before `Ring::run` (zero SQEs ever submitted):
+        // Ring closes its fd before dropping BounceMemory's VMA and memfd; any
+        // deferred kernel page pins survive until io_uring context teardown.
         drop(ring);
         drop(file);
         assert!(
             bounce_lifetime.upgrade().is_none(),
-            "startup rollback must drop the bounce mapping and memfd even when explicit unregister fails"
+            "startup rollback must release the BounceMemory object even when explicit unregister fails"
         );
         assert!(
             file_lifetime.upgrade().is_none(),
@@ -4257,18 +4650,24 @@ mod tests {
             Ok(())
         }));
         let mut waits = 0usize;
-        ring.wait = Some(Box::new(move |_ring, _| {
+        ring.wait = Some(Box::new(move |ring, _| {
             waits += 1;
             if waits == 1 {
-                // Leave PollAdd staged in the SQ (not yet completed in the CQ)
-                // and break down so retire_wake_poll must call signal_wake.
+                // Submit PollAdd into the kernel so it is genuinely armed,
+                // then break down so retire_wake_poll must call signal_wake.
+                let _ = ring.submit();
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
-            panic!("retire_wake_poll must not block in submit_and_wait after wake signal fails");
+            panic!(
+                "retire_wake_poll must not block in wait_for_completions after wake signal fails"
+            );
         }));
         ring.wake_signal = Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
         let (executor, shared) = ring_executor(&file, &pieces);
         drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+        // Fail eventfd writes on Shared too so break_down()'s wake cannot
+        // prematurely fire the armed PollAdd before retire_wake_poll runs.
+        shared.set_fail_wake_errno(libc::EPERM);
         let file_lifetime = spawn_ring(&executor, file, ring);
         wait_for_breakdown(&shared);
         let started = Instant::now();
@@ -4306,20 +4705,30 @@ mod tests {
                 let call = wait_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
                 match call {
                     1 => {
-                        // Leave PollAdd unsubmitted in the SQ and break down.
+                        // Submit PollAdd to the kernel and suppress CQE reaping
+                        // across breakdown so retire_wake_poll enters wait #2.
+                        *completion_batch_size = 0;
+                        let _ = ring.submit();
                         Err(io::Error::from_raw_os_error(libc::EIO))
                     }
                     2 => {
-                        // First retire_wake_poll enter submits PollAdd and returns
-                        // Ok(1) while suppressing CQE visibility so the retry
-                        // branch must run and reach wait #3.
+                        // First retire_wake_poll enter returns Ok(1) while
+                        // suppressing CQE visibility so the retry branch must
+                        // run and reach wait #3.
                         *completion_batch_size = 0;
-                        let submitted = ring.submit()?;
-                        Ok(submitted.max(1))
+                        Ok(1)
                     }
                     _ => {
                         *completion_batch_size = usize::MAX;
-                        ring.submit_and_wait(1)
+                        // SAFETY: completion-only wait for the already-consumed PollAdd.
+                        unsafe {
+                            ring.submitter().enter::<libc::sigset_t>(
+                                0,
+                                1,
+                                io_uring::EnterFlags::GETEVENTS.bits(),
+                                None,
+                            )
+                        }
                     }
                 }
             }));
@@ -4339,42 +4748,42 @@ mod tests {
             assert!(file_lifetime.upgrade().is_none());
         }
 
-        // 2. drain_inflight retries when submit_and_wait returns Ok(1) with 0 CQEs.
+        // 2. drain_inflight retries when wait_for_completions returns Ok(1) with 0 CQEs.
         {
             let scratch = ScratchFile::new("drain-inflight-submitted-retry");
             let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
             let memory = Memory::map(2 * ALIGNMENT).unwrap();
             let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
             let mut ring = unfixed_ring(&file, &pieces, false);
-            ring.completion_batch_size = 1;
+            let batch_limit = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            ring.completion_batch_limit = Some(batch_limit.clone());
             let wait_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let wait_calls_hook = wait_calls.clone();
-            ring.wait = Some(Box::new(move |ring, completion_batch_size| {
+            let wait_limit = batch_limit.clone();
+            ring.wait = Some(Box::new(move |ring, _| {
                 let call = wait_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
                 match call {
                     1 => {
-                        // Submit only PollAdd + read 0; leave read 1 in the SQ.
-                        // SAFETY: 3 SQEs (PollAdd + 2 reads) were staged.
+                        // Submit all 3 staged SQEs (PollAdd + 2 reads) and reap 1 CQE.
+                        ring.submit_and_wait(1)
+                    }
+                    2 => {
+                        // First drain_inflight enter returns Ok(1) while
+                        // batch_limit == 0 suppresses CQE visibility so the
+                        // retry branch must run and reach wait #3.
+                        Ok(1)
+                    }
+                    _ => {
+                        wait_limit.store(usize::MAX, Ordering::Release);
+                        // SAFETY: completion-only wait for the already-consumed read 1.
                         unsafe {
-                            ring.submitter().enter::<()>(
-                                2,
+                            ring.submitter().enter::<libc::sigset_t>(
+                                0,
                                 1,
                                 io_uring::EnterFlags::GETEVENTS.bits(),
                                 None,
                             )
                         }
-                    }
-                    2 => {
-                        // First drain_inflight call submits read 1 and returns
-                        // Ok(1) while suppressing CQE visibility so the retry
-                        // branch must run and reach wait #3.
-                        *completion_batch_size = 0;
-                        let submitted = ring.submit()?;
-                        Ok(submitted.max(1))
-                    }
-                    _ => {
-                        *completion_batch_size = usize::MAX;
-                        ring.submit_and_wait(1)
                     }
                 }
             }));
@@ -4384,11 +4793,15 @@ mod tests {
             for offset in [0, ALIGNMENT] {
                 let tx = tx.clone();
                 let first = first.clone();
+                let batch_limit = batch_limit.clone();
                 executor
                     .submit(
                         read_job(memory.address() + offset, offset, ALIGNMENT),
                         move |report| {
                             let is_first = !first.swap(true, Ordering::SeqCst);
+                            if is_first {
+                                batch_limit.store(0, Ordering::Release);
+                            }
                             tx.send((is_first, report.outcome)).unwrap();
                             if is_first {
                                 panic!("trigger drain_inflight retry");
@@ -4615,6 +5028,320 @@ mod tests {
             assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
             assert!(unregister_failed.get());
             assert!(!saw_register_after_unregister_err.get());
+        }
+    }
+
+    #[test]
+    fn start_waits_for_ring_activation_falls_back_on_eperm_and_aborts_on_fatal_error() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
+        let config = ExecutorConfig {
+            backend: Backend::IoUring,
+            queue_depth: 2,
+            write_queue_depth: 1,
+            max_io_bytes: ALIGNMENT,
+            write_bytes_per_second: 1 << 30,
+        };
+
+        // 1. EPERM on IORING_REGISTER_ENABLE_RINGS falls back cleanly to an
+        //    already-enabled ring and serves real I/O before start returns.
+        {
+            let scratch = ScratchFile::new("start-enable-eperm-fallback");
+            let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+            let mut memory = Memory::map(ALIGNMENT).unwrap();
+            let payload = vec![0xa7; ALIGNMENT];
+            memory.write_at(0, &payload);
+            FORCE_ENABLE_ERROR.with(|slot| *slot.borrow_mut() = Some(libc::EPERM));
+            let executor = Executor::start(file, &[(memory.address(), memory.size())], config)
+                .expect("EPERM enable failure must fall back to an enabled ring");
+            assert!(
+                FORCE_ENABLE_ERROR.with(|slot| slot.borrow().is_none()),
+                "first ring must consume the injected EPERM activation error"
+            );
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: memory.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| tx.send(report.outcome).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+            assert_eq!(std::fs::read(&scratch.0).unwrap(), payload);
+            assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+        }
+
+        // 2. Fatal non-fallback error (EIO) on ring activation fails
+        //    Executor::start synchronously and rolls back already-started threads.
+        {
+            let scratch = ScratchFile::new("start-enable-fatal-error");
+            let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            FORCE_ENABLE_ERROR.with(|slot| *slot.borrow_mut() = Some(libc::EIO));
+            let err = Executor::start(file, &[(memory.address(), memory.size())], config)
+                .err()
+                .expect("fatal enable failure must fail Executor::start");
+            match err {
+                crate::StartError::Ring(io_err) => {
+                    assert_eq!(io_err.raw_os_error(), Some(libc::EIO))
+                }
+                other => panic!("expected StartError::Ring(EIO), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn producer_wake_failure_closes_admission_and_wakes_idle_worker_for_submit_and_close() {
+        let timeout = Duration::from_secs(5);
+
+        // 1. Idle armed worker: submit hits wake failure -> immediately marks
+        //    broken & rejects subsequent submits with Closed, and the worker
+        //    observes the fault on its bounded wait to cancel the accepted job.
+        {
+            let scratch = ScratchFile::new("producer-wake-fail-submit");
+            let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let ring = unfixed_ring(&file, &pieces, false);
+            let (executor, shared) = ring_executor(&file, &pieces);
+            let file_lifetime = spawn_ring(&executor, file, ring);
+
+            // Run one probe read so the worker is running and then enters its
+            // idle bounded wait with PollAdd armed.
+            let (probe_tx, probe_rx) = mpsc::channel();
+            executor
+                .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                    probe_tx.send(report.outcome).unwrap();
+                })
+                .unwrap();
+            assert_eq!(probe_rx.recv_timeout(timeout).unwrap(), Ok(()));
+            thread::sleep(Duration::from_millis(20));
+
+            shared.set_fail_wake_errno(libc::EIO);
+            let (job1_tx, job1_rx) = mpsc::channel();
+            let _ = executor
+                .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                    job1_tx.send(report.outcome).unwrap();
+                })
+                .unwrap();
+            assert!(executor.broken());
+            assert_eq!(
+                executor.submit(read_job(memory.address(), 0, ALIGNMENT), |_| {}),
+                Err(SubmitError::Closed)
+            );
+            assert_eq!(
+                job1_rx.recv_timeout(timeout).unwrap(),
+                Err(IoError::Cancelled)
+            );
+            let err = executor.close(timeout).unwrap_err();
+            assert_eq!(err, CloseError::BackendBreakdown);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
+        }
+
+        // 2. Idle armed worker: close hits wake failure -> bounded wait lets
+        //    the worker exit promptly instead of stalling close until timeout.
+        {
+            let scratch = ScratchFile::new("producer-wake-fail-close");
+            let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let ring = unfixed_ring(&file, &pieces, false);
+            let (executor, shared) = ring_executor(&file, &pieces);
+            let file_lifetime = spawn_ring(&executor, file, ring);
+
+            let (probe_tx, probe_rx) = mpsc::channel();
+            executor
+                .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                    probe_tx.send(report.outcome).unwrap();
+                })
+                .unwrap();
+            assert_eq!(probe_rx.recv_timeout(timeout).unwrap(), Ok(()));
+            thread::sleep(Duration::from_millis(20));
+
+            shared.set_fail_wake_errno(libc::EIO);
+            let started = Instant::now();
+            let err = executor.close(timeout).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(err, CloseError::BackendBreakdown);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn partial_submit_breakdown_cancels_unconsumed_write_without_touching_disk() {
+        let timeout = Duration::from_secs(10);
+
+        // 1. Callback panic after partial submit: PollAdd + read 0 + read 1 are
+        //    consumed by the kernel while a staged WRITE SQE remains unconsumed
+        //    in the SQ ring. Draining read 1 and retiring PollAdd via real
+        //    completion-only waits must NEVER submit the unconsumed write.
+        {
+            let scratch = ScratchFile::new("partial-submit-panic-unconsumed-write");
+            let file = DiskFile::create(&scratch.0, (3 * ALIGNMENT) as u64).unwrap();
+            std::fs::write(&scratch.0, vec![0u8; 3 * ALIGNMENT]).unwrap();
+            let mut memory = Memory::map(3 * ALIGNMENT).unwrap();
+            memory.write_at(2 * ALIGNMENT, &vec![0xdd; ALIGNMENT]);
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring = Ring::with_buffer_registration(&file, &pieces, 3, ALIGNMENT, |_, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOMEM))
+            })
+            .unwrap();
+            ring.completion_batch_size = 1;
+            ring.wait_once = true;
+            ring.wait = Some(Box::new(move |ring, _| {
+                // Consume PollAdd + read 0 + read 1 (3 SQEs), leaving write 2
+                // unconsumed in the SQ ring. After this single hook runs,
+                // wait_once clears `ring.wait` so drain_inflight and
+                // retire_wake_poll use production wait_for_completions(to_submit=0).
+                // SAFETY: 4 SQEs (PollAdd + 2 reads + 1 write) were staged.
+                unsafe {
+                    ring.submitter()
+                        .enter::<()>(3, 1, io_uring::EnterFlags::GETEVENTS.bits(), None)
+                }
+            }));
+            let shared = Arc::new(Shared::new(
+                Limits {
+                    depth: 3,
+                    write_depth: 1,
+                },
+                Some(new_eventfd().unwrap()),
+            ));
+            let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
+            let (read_done_tx, read_done_rx) = mpsc::channel();
+            let (write_done_tx, write_done_rx) = mpsc::channel();
+            let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for idx in 0..2 {
+                let tx = read_done_tx.clone();
+                let panicked = panicked.clone();
+                executor
+                    .submit(
+                        read_job(
+                            memory.address() + idx * ALIGNMENT,
+                            idx * ALIGNMENT,
+                            ALIGNMENT,
+                        ),
+                        move |report| {
+                            let should_panic = !panicked.swap(true, Ordering::SeqCst);
+                            tx.send((should_panic, report.outcome)).unwrap();
+                            if should_panic {
+                                panic!("callback panic after partial submit");
+                            }
+                        },
+                    )
+                    .unwrap();
+            }
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: (2 * ALIGNMENT) as u64,
+                            address: memory.address() + 2 * ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| write_done_tx.send(report.outcome).unwrap(),
+                )
+                .unwrap();
+            shared.queues.lock().release_write();
+            drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+            let file_lifetime = spawn_ring(&executor, file, ring);
+
+            let r1 = read_done_rx.recv_timeout(timeout).unwrap();
+            let r2 = read_done_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(r1.1, Ok(()));
+            assert_eq!(r2.1, Err(IoError::Cancelled));
+            assert_eq!(
+                write_done_rx.recv_timeout(timeout).unwrap(),
+                Err(IoError::Cancelled)
+            );
+            let err = executor.close(timeout).unwrap_err();
+            assert_eq!(err, CloseError::WorkerPanic);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
+            let disk = std::fs::read(&scratch.0).unwrap();
+            assert!(
+                disk[2 * ALIGNMENT..].iter().all(|&b| b == 0),
+                "unconsumed write SQE must never reach disk during panic drain"
+            );
+        }
+
+        // 2. Wake breakdown after partial submit: PollAdd + read 0 are consumed
+        //    while write 1 stays unconsumed in the SQ ring. Draining read 0
+        //    must keep read 0's Ok(()) result, cancel write 1, and leave disk
+        //    bytes at write 1's offset untouched.
+        {
+            let scratch = ScratchFile::new("partial-submit-wake-unconsumed-write");
+            let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+            std::fs::write(&scratch.0, vec![0u8; 2 * ALIGNMENT]).unwrap();
+            let mut memory = Memory::map(2 * ALIGNMENT).unwrap();
+            memory.write_at(ALIGNMENT, &vec![0xee; ALIGNMENT]);
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring = unfixed_ring(&file, &pieces, false);
+            ring.injected_completion = Some((WAKE_UP, -libc::EIO));
+            ring.wait_once = true;
+            ring.wait = Some(Box::new(move |ring, _| {
+                // Consume only PollAdd + read 0 (2 SQEs), leaving write 1 unconsumed.
+                // SAFETY: 3 SQEs (PollAdd + 1 read + 1 write) were staged.
+                unsafe { ring.submitter().enter::<()>(2, 0, 0, None) }
+            }));
+            let shared = Arc::new(Shared::new(
+                Limits {
+                    depth: 2,
+                    write_depth: 1,
+                },
+                Some(new_eventfd().unwrap()),
+            ));
+            let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
+            let (read_tx, read_rx) = mpsc::channel();
+            let (write_tx, write_rx) = mpsc::channel();
+            executor
+                .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                    read_tx.send(report.outcome).unwrap();
+                })
+                .unwrap();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: ALIGNMENT as u64,
+                            address: memory.address() + ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| write_tx.send(report.outcome).unwrap(),
+                )
+                .unwrap();
+            shared.queues.lock().release_write();
+            drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+            let file_lifetime = spawn_ring(&executor, file, ring);
+
+            assert_eq!(read_rx.recv_timeout(timeout).unwrap(), Ok(()));
+            assert_eq!(
+                write_rx.recv_timeout(timeout).unwrap(),
+                Err(IoError::Cancelled)
+            );
+            let err = executor.close(timeout).unwrap_err();
+            assert_eq!(err, CloseError::BackendBreakdown);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
+            let disk = std::fs::read(&scratch.0).unwrap();
+            assert!(
+                disk[ALIGNMENT..].iter().all(|&b| b == 0),
+                "unconsumed write SQE must never reach disk during wake breakdown drain"
+            );
         }
     }
 }

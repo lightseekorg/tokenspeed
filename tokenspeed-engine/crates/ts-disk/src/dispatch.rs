@@ -31,7 +31,7 @@ use std::{
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     panic::{self, AssertUnwindSafe},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -190,6 +190,7 @@ pub(crate) struct Queues {
     inflight_bytes: u64,
     next_job: u64,
     closing: bool,
+    closed_for_drain: bool,
     broken: bool,
     stats: Stats,
 }
@@ -306,15 +307,15 @@ impl Queues {
     }
 
     /// Refuse new jobs and cancel every queued chunk; what is in flight
-    /// still retires. Idempotent once queues are already closing (for example
-    /// after `stop_admission_on_breakdown` closed admission before draining
-    /// already-issued chunks, so a concurrent `close` does not overwrite their
-    /// completion outcomes).
+    /// still retires. Idempotent once queues have already been drained by
+    /// `close` or `stop_admission_on_breakdown` (so a concurrent `close` does
+    /// not overwrite already-issued chunks' completion outcomes).
     pub(crate) fn close(&mut self) -> Finished {
-        if self.closing {
+        if self.closed_for_drain {
             return Vec::new();
         }
         self.closing = true;
+        self.closed_for_drain = true;
         self.reads.clear();
         self.writes.clear();
         self.backlog.clear();
@@ -339,6 +340,14 @@ impl Queues {
         self.close()
     }
 
+    /// Stop admitting or issuing new work after producer-side wake signalling
+    /// failed, leaving queued jobs intact for the worker or a concurrent
+    /// `close` to cancel and deliver callbacks for.
+    fn mark_wake_failed(&mut self) {
+        self.broken = true;
+        self.closing = true;
+    }
+
     /// Publish backend breakdown and stop admitting or queuing new work before
     /// draining already-submitted in-flight chunks. Jobs that still have queued
     /// chunks are cancelled; jobs whose chunks are already entirely in flight
@@ -346,6 +355,7 @@ impl Queues {
     fn stop_admission_on_breakdown(&mut self) -> Finished {
         self.broken = true;
         self.closing = true;
+        self.closed_for_drain = true;
         self.reads.clear();
         self.writes.clear();
         self.backlog.clear();
@@ -461,6 +471,12 @@ pub(crate) struct Shared {
     pub(crate) eventfd: Option<OwnedFd>,
     /// Set once the executor can no longer prove kernel I/O retired.
     unretired: AtomicBool,
+    /// Set once producer-side eventfd signalling fails fatally.
+    wake_failed: AtomicBool,
+    /// First raw OS errno observed by producer-side wake failure (0 if none).
+    wake_error: AtomicI32,
+    #[cfg(test)]
+    fail_wake_errno: AtomicI32,
 }
 
 impl Shared {
@@ -471,6 +487,10 @@ impl Shared {
             limits,
             eventfd,
             unretired: AtomicBool::new(false),
+            wake_failed: AtomicBool::new(false),
+            wake_error: AtomicI32::new(0),
+            #[cfg(test)]
+            fail_wake_errno: AtomicI32::new(0),
         }
     }
 
@@ -487,7 +507,7 @@ impl Shared {
         finished.extend(queues.break_down());
         // The worker can still retire chunks that no kernel request owns.
         for chunk in unsubmitted {
-            finished.extend(queues.finish(chunk, Ok(())));
+            finished.extend(queues.finish(chunk, Err(IoError::Cancelled)));
         }
         drop(queues);
         self.wake();
@@ -516,18 +536,56 @@ impl Shared {
         self.unretired.load(Ordering::Acquire)
     }
 
+    pub(crate) fn wake_failed(&self) -> bool {
+        self.wake_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wake_failure_error(&self) -> io::Error {
+        let errno = self.wake_error.load(Ordering::Acquire);
+        io::Error::from_raw_os_error(if errno == 0 { libc::EIO } else { errno })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_wake_errno(&self, errno: i32) {
+        self.fail_wake_errno.store(errno, Ordering::Release);
+    }
+
+    fn record_wake_failure(&self, error: &io::Error) {
+        let errno = error.raw_os_error().unwrap_or(libc::EIO);
+        let _ = self
+            .wake_error
+            .compare_exchange(0, errno, Ordering::AcqRel, Ordering::Acquire);
+        self.wake_failed.store(true, Ordering::Release);
+        {
+            let mut queues = self.queues.lock();
+            queues.mark_wake_failed();
+        }
+        self.work.notify_all();
+    }
+
     /// Tell every thread the queues changed, returning any fatal eventfd error.
     pub(crate) fn try_wake(&self) -> io::Result<()> {
         self.work.notify_all();
         if let Some(eventfd) = &self.eventfd {
+            #[cfg(test)]
+            {
+                let errno = self.fail_wake_errno.load(Ordering::Acquire);
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+            }
             notify_eventfd(eventfd.as_raw_fd())?;
         }
         Ok(())
     }
 
-    /// Tell every thread the queues changed.
+    /// Tell every thread the queues changed. If producer-side eventfd
+    /// signalling fails fatally, immediately close queue admission and publish
+    /// breakdown so no further jobs are accepted and the worker can observe the
+    /// fault on its bounded wait.
     pub(crate) fn wake(&self) {
         if let Err(error) = self.try_wake() {
+            self.record_wake_failure(&error);
             log_error_contained(|| {
                 tracing::error!(%error, "signalling the disk executor eventfd failed");
             });

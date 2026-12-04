@@ -134,8 +134,12 @@ explicitly.
   non-fixed `O_DIRECT`. Bounce I/O also uses non-fixed requests when its pool is
   ineligible, unselected, or exceeds 1 GiB. Transient `EINTR` on buffer
   registration or unregistration is retried up to a bounded limit; other
-  registration errors stop startup. The ring uses an ordinary file descriptor
-  and a dedicated submission thread without SQPOLL.
+  registration errors stop startup. `Executor::start` waits for the worker to
+  activate an `R_DISABLED` ring before returning; if `IORING_REGISTER_ENABLE_RINGS`
+  is rejected by policy (`EPERM`, `ENOSYS`, or `EINVAL`), startup falls back to
+  an already-enabled ring and reestablishes its routes, and otherwise rolls back
+  with `StartError::Ring`. The ring uses an ordinary file descriptor and a
+  dedicated submission thread without SQPOLL.
 - **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
   policy refuses io_uring.
 
@@ -190,30 +194,46 @@ attached via `Executor::retain_until_retired` (such as the peer staging ring and
 Host pool reference) are released. Caught worker and callback panics are logged
 in unwind-contained guards, and opaque caught, secondary, or already-unwinding
 panic payloads are forgotten rather than running arbitrary user destructors on
-worker or shutdown paths. A completion callback panic on the `io_uring` worker closes
-admission, cancels queued work, and drains any already-submitted in-flight data
-SQEs (delivering their completions) before retiring the wake poll, unregistering
-fixed buffers, and reporting `CloseError::WorkerPanic` if all I/O and teardown
-steps retire cleanly, or `CloseError::Unretired` if sibling draining, wake-poll
-retirement, or buffer unregistration fails. After a wake poll fails, the
-io_uring worker reaps available data completions without issuing new work or
-retries. Once closing is observed, the io_uring worker stops arming new wake
-polls and retires any armed wake poll before unregistering fixed buffers
-(preventing Linux 5.10 `IORING_UNREGISTER_BUFFERS` stalls); if signaling or
-reaping an armed wake poll fails and the poll cannot be proven retired, ring
-teardown skips unregistration and marks `CloseError::Unretired`. Ring teardown
-unregisters fixed buffers when registration succeeded (retrying `EINTR` up to a
-bounded limit and treating `ENXIO` as already unregistered). If unregistering
-fails or data requests remain unretired, the ring, its bounce pool, and the
-backing file descriptor stay alive for the life of the process and `close`
-returns `CloseError::Unretired` (or `CloseError::ReaperFailed` if the reaper
-thread could not start), retaining attached memory leases for the life of the
-process. Attached memory leases released on clean or drained-fault shutdown are
-dropped individually under unwind containment so a panicking lease destructor
-cannot abort an unwinding `Executor::drop`. If `Executor::start` fails after
-spawning earlier threads, it joins those threads directly on the calling thread
-without spawning a reaper, and rolls back any never-submitted ring by closing
-the ring before releasing its bounce pool and file. Active psync workers hold
+worker or shutdown paths. On `io_uring`, SQEs consumed by the kernel are
+tracked separately from SQEs staged in the submission queue: on wake failure
+or callback panic, any unconsumed SQEs are reclaimed and cancelled without
+reaching the kernel, and subsequent draining and wake-poll retirement use
+completion-only waits (`to_submit = 0`). A completion callback panic on the
+`io_uring` worker closes admission, cancels queued and unconsumed work, and
+drains any already-consumed in-flight data SQEs (delivering their completions)
+before retiring the wake poll, unregistering fixed buffers, and reporting
+`CloseError::WorkerPanic` if all I/O and teardown steps retire cleanly, or
+`CloseError::Unretired` if sibling draining, wake-poll retirement, or buffer
+unregistration fails. Producer-side `eventfd` signalling failure immediately
+publishes breakdown and closes admission, while the worker bounds armed
+wake-poll waits so it observes the fault without stalling. After a wake
+failure, the io_uring worker cancels queued/unconsumed work and reaps
+already-consumed data completions without issuing new work or retries. Once
+closing is observed, the io_uring worker stops arming new wake polls and
+retires any already-consumed armed wake poll before unregistering fixed
+buffers (preventing Linux 5.10 `IORING_UNREGISTER_BUFFERS` stalls); if
+signaling or reaping an armed wake poll fails and the poll cannot be proven
+retired, ring teardown skips unregistration and marks `CloseError::Unretired`.
+Ring teardown unregisters fixed buffers when registration succeeded (retrying
+`EINTR` up to a bounded limit and treating `ENXIO` as already unregistered).
+If unregistering fails or data requests remain unretired, the ring, its bounce
+pool, and the backing file descriptor stay alive for the life of the process
+and `close` returns `CloseError::Unretired` (or `CloseError::ReaperFailed` if
+the reaper thread could not start), retaining attached memory leases for the
+life of the process. Attached memory leases released on clean or drained-fault
+shutdown are dropped individually under unwind containment so a panicking
+lease destructor cannot abort an unwinding `Executor::drop`; if
+`Executor::drop` encounters a retryable shutdown outcome (`TimedOut`,
+`CalledFromWorker`, or `CalledFromCallback`), leases stay in shared lifecycle
+state so the reaper or final callback guard releases them once safe retirement
+completes (or retains them permanently if retirement ends in `Unretired`). The
+reaper publishes terminal shutdown before emitting worker-panic diagnostics so
+a reentrant tracing subscriber calling `close` never stalls on the reaper. If
+`Executor::start` fails after spawning earlier threads, it joins those threads
+directly on the calling thread without spawning a reaper; on a never-submitted
+startup ring (zero SQEs submitted), explicit `unregister_buffers` is the
+synchronous unpin point, and closing the ring precedes releasing its bounce
+pool VMA and file so any kernel page pins survive until deferred teardown. Active psync workers hold
 their bounce buffers until their transfers return. Callers pass buffer addresses
 as integers and keep the registered regions mapped until `close` returns
 `Ok(())` or an error with `is_memory_safe_to_unmap() == true`, or for the life
