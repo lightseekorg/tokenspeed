@@ -880,8 +880,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
     def _gate_weight_fragments(self, f_b, head: Int32, warp: Int32, lane: Int32):
         """This lane's f_b A fragments for ``_project_gate_on_tensor_cores``.
 
-        Per 16-key half of the warp's keys and 16-rank step s: ranks
-        [16 s + 4 (l % 4), + 4) of keys l / 4 and l / 4 + 8, as packed BF16 words.
+        Per 16-key half of the warp's keys and 16-rank step s: the four ranks
+        from 16 s + 4 (l % 4) of keys l / 4 and l / 4 + 8, as packed BF16 words.
         """
         weights = []
         for half in cutlass.range_constexpr(2):
@@ -908,8 +908,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
     ):
         """Addresses of this lane's f_a B fragments for ``_project_gate_on_tensor_cores``.
 
-        Per eight-token column block and 16-rank step s: ranks
-        [16 s + 4 (l % 4), + 4) of token l / 4, as four BF16 values.
+        Per eight-token column block and 16-rank step s: the four ranks from
+        16 s + 4 (l % 4) of token l / 4, as four BF16 values.
         """
         inputs = []
         for block in cutlass.range_constexpr((self.window + 7) // 8):
@@ -1076,7 +1076,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
 
         Keys are the MMA rows and tokens its columns: warp w takes keys
         [32 w, 32 w + 32) as two 16-key tiles over the 128 ranks. Lane l holds
-        ranks [16 s + 4 (l % 4), + 4) of each 16-rank step s for f_b keys l / 4
+        the four ranks from 16 s + 4 (l % 4) of each 16-rank step s for f_b keys l / 4
         and l / 4 + 8 (``gate_weights``) and for f_a token l / 4
         (``gate_inputs``), so A and B pair the same ranks. The FP32 sums round
         to BF16 as the split GEMMs do.
