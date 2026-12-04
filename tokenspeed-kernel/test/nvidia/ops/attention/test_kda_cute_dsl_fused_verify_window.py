@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tests for CuTe DSL fused multi-token KDA verify window kernel over retained records and preconv ring."""
+"""Tests for CuTe DSL fused multi-token KDA verify window kernel over retained records and QKV ring."""
 
 from __future__ import annotations
 

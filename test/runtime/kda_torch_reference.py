@@ -263,7 +263,7 @@ def kda_torch_reference(
 
 
 def kda_logical_conv(backend, layer, pages, slots):
-    """Return active conv taps from the slot's preconv ring when seeded, else its page."""
+    """Return active conv taps from the slot's QKV ring when seeded, else its page."""
     scalar = isinstance(pages, Integral)
     page_ids = [int(pages)] if scalar else pages
     slot_ids = [int(slots)] if scalar else slots

@@ -601,7 +601,7 @@ def _history_capacity(parameters: Mapping[str, Any], window: int) -> int:
 def _retained_benchmark_layer(
     common, window, capacity, generator, reads, live, slots, replay, verified, heads
 ):
-    """Build one layer of retained KDA benchmark state, preconv ring, and active slots."""
+    """Build one layer of retained KDA benchmark state, QKV ring, and active slots."""
     from tokenspeed_kernel.ops.attention import kda as kda_ops
 
     profile = common["profile"]

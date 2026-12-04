@@ -1554,7 +1554,7 @@ def launch_gluon_kda_retained_verify_gfx950(
     lower_bound,
     output_norm=None,
 ):
-    """Launch the gfx950 Gluon fused KDA verify kernel with retained records and preconv ring."""
+    """Launch the gfx950 Gluon fused KDA verify kernel with retained records and QKV ring."""
     validate_kda_retained_verify(
         mixed_qkv,
         qkv_ring,

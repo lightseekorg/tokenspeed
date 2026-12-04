@@ -268,7 +268,7 @@ def _case(
 
             def verify_with_norm(**inputs):
                 retained = KdaRetainedRecords(
-                    qkv_ring=inputs.pop("preconv"),
+                    qkv_ring=inputs.pop("qkv_ring"),
                     history=inputs.pop("retained_history"),
                     query_start_loc=inputs.pop("query_start_loc"),
                 )
@@ -295,7 +295,7 @@ def _case(
                 inputs["query_start_loc"],
                 draft_token_num=width,
                 conv=conv,
-                qkv_ring=inputs["preconv"],
+                qkv_ring=inputs["qkv_ring"],
             )
             return verified(**inputs)
 

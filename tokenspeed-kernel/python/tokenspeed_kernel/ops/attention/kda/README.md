@@ -58,8 +58,7 @@ mod R` using the prepare-snapshotted `KdaQkvRing.heads` and compile-time
 history and never write any ring row (the window kernel redirects padding tap
 loads to immutable conv weights and discards them to avoid predication
 overhead). Split verify runs the conv producer with the ring, then calls verify
-with `preconv=None`. All entry points reject rings aliasing verify inputs,
-outputs, or checkpoints before launch.
+with `qkv_ring=None`.
 
 With a verify window T and a history capacity C, a count H is fitting when
 `0 <= H <= C - T`, overflowing when `C - T < H <= C` and invalid when `H < 0`

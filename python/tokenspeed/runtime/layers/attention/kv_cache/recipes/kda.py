@@ -145,7 +145,7 @@ def kda_execution_slot_bytes(
     *,
     draft_token_num: int,
 ) -> int:
-    """Return per-execution-slot retained record, preconv ring, and retained-slot-state bytes."""
+    """Return per-execution-slot retained record, QKV ring, and retained-slot-state bytes."""
     linear = config.component(LinearAttnConfig)
     heads, value_dim, key_dim = linear.temporal_state_shape
     layers = _kda_layer_count(groups)
@@ -171,7 +171,7 @@ def kda_verify_workspace_bytes(
     *,
     draft_token_num: int,
 ) -> int:
-    """Return retained-history workspace bytes: per-execution-slot records, preconv rings,
+    """Return retained-history workspace bytes: per-execution-slot records, QKV rings,
     and retained slot state over all slots, plus commit descriptors and prepared round state.
     """
     from tokenspeed_kernel.ops.attention.kda import (
