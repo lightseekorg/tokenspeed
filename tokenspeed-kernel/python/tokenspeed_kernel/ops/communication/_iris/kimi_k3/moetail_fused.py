@@ -28,14 +28,16 @@ first ``rows * (K + N) / 512`` workgroups meanwhile each all-reduce one
 ProducerLamport's protocol, so tile epochs stay in step with every other
 Lamport collective. Then:
 
-- a routed tile swaps its sum of squares with the row's other routed tiles,
-  normalizes its elements and stores them in the projection's operand layout;
+- a routed tile stores its elements times the norm weight in the
+  projection's operand layout;
 - a shared tile stores its reduced rows.
 
-Each tile publishes a flag tagged with the call. A workgroup polls the flags
-of the tiles it reads, projects from LDS with WMMA and adds the prefix and
-shared rows. Workgroups count calls privately, and every one runs once per
-call, so all agree on the tag without synchronizing.
+Each tile then publishes a flag: the call's tag and the tile's sum of
+squares. A workgroup polls the flags of the tiles it reads and projects
+from LDS with WMMA. RMSNorm's per-row factor commutes with the projection,
+so the workgroup scales each row by the factor from that row's flags, then
+adds the prefix and shared rows. Workgroups count calls privately, and every
+one runs once per call, so all agree on the tag without synchronizing.
 """
 
 import functools
@@ -140,31 +142,23 @@ def _wait_peer_tiles(
 
 
 @gluon.jit
-def _tags(words, TAG_SHIFT: gl.constexpr):
-    if TAG_SHIFT:
-        return (words >> TAG_SHIFT).to(gl.int32)
-    else:
-        return words
+def _all_tagged(flags, need, call):
+    tags = (flags >> 32).to(gl.int32)
+    return gl.min(gl.min(gl.where(need, (tags - call >= 0).to(gl.int32), 1), 1), 0)
 
 
 @gluon.jit
-def _poll_tags(
-    ptr, need, call, failures, TAG_SHIFT: gl.constexpr, TIMEOUT: gl.constexpr
-):
-    """Wait until every needed word at ``ptr`` carries ``call`` or a later tag
-    in its bits from TAG_SHIFT up; return the last words read."""
+def _poll_flags(ptr, need, call, failures, TIMEOUT: gl.constexpr):
+    """Wait until every needed 2-D flag at ``ptr`` carries ``call`` or a later
+    tag in its high word; return the flags."""
     got = gl.load(ptr, mask=need, other=0, cache_modifier=".cg", volatile=True)
-    ready = gl.min(
-        gl.where(need, (_tags(got, TAG_SHIFT) - call >= 0).to(gl.int32), 1), 0
-    )
+    ready = _all_tagged(got, need, call)
     if ready == 0:
         start = _now()
         tries = 0
         while ready == 0:
             got = gl.load(ptr, mask=need, other=0, cache_modifier=".cg", volatile=True)
-            ready = gl.min(
-                gl.where(need, (_tags(got, TAG_SHIFT) - call >= 0).to(gl.int32), 1), 0
-            )
+            ready = _all_tagged(got, need, call)
             if TIMEOUT > 0:
                 tries += 1
                 if (ready == 0) & (tries >= 64):
@@ -184,13 +178,11 @@ def _k3moe_fused_reduce_tile(
     norm_weight,
     windows,
     shared_rows,
-    pairs,
     flags,
     failures,
     b_desc,
     b_smem,
     call,
-    eps,
     M: gl.constexpr,
     K: gl.constexpr,
     N: gl.constexpr,
@@ -202,7 +194,7 @@ def _k3moe_fused_reduce_tile(
     BLOCK_K: gl.constexpr,
     TIMEOUT: gl.constexpr,
 ):
-    """All-reduce this program's tile, then normalize or store it and flag it."""
+    """All-reduce this program's tile, store it for the projection and flag it."""
     tile = gl.program_id(0)
     ROUTED: gl.constexpr = K // 512
     layout: gl.constexpr = gl.BlockedLayout(
@@ -261,43 +253,29 @@ def _k3moe_fused_reduce_tile(
             accumulator += term.to(gl.float32)
     value = accumulator.to(gl.bfloat16)
 
+    x = value.to(gl.float32)
     if routed:
-        x = value.to(gl.float32)
-        part = gl.sum(gl.sum(x * x, 1), 0)
-        pair = (call.to(gl.int64) << 32) | (
-            part.to(gl.int32, bitcast=True).to(gl.int64) & 0xFFFFFFFF
-        )
-        lanes = _lanes()
-        gl.store(
-            pairs + row * 8 + block + lanes * 0,
-            gl.zeros_like(lanes).to(gl.int64) + pair,
-            mask=lanes == 0,
-            cache_modifier=".cg",
-        )
-        slots = gl.arange(0, 8, gl.BlockedLayout([1], [32], [gl.num_warps()], [0]))
-        live = slots < ROUTED
-        got = _poll_tags(pairs + row * 8 + slots, live, call, failures, 32, TIMEOUT)
-        parts = gl.where(
-            live, (got & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True), 0.0
-        )
-        scale = gl.rsqrt(gl.sum(parts, 0) / K + eps)
         # Window ``block`` holds K tiles 2 * block (rows 0-7) and the next (rows 8-15).
         destination = (block * 16 + (element // 256) * 8 + row) * 256 + element % 256
         gl.store(
-            windows + destination,
-            (x * scale * gamma).to(gl.bfloat16),
-            cache_modifier=".cg",
+            windows + destination, (x * gamma).to(gl.bfloat16), cache_modifier=".cg"
         )
     else:
         gl.store(
             shared_rows + row * N + block * 512 + element, value, cache_modifier=".cg"
         )
+    # Consumers scale each projected row by its RMSNorm factor, so the flag
+    # carries the tile's sum of squares instead of a second exchange round.
+    squares = gl.sum(gl.sum(x * x, 1), 0)
+    flag = (call.to(gl.int64) << 32) | (
+        squares.to(gl.int32, bitcast=True).to(gl.int64) & 0xFFFFFFFF
+    )
     wait_stores()
     gl.barrier()
     lanes = _lanes()
     gl.store(
         flags + tile + lanes * 0,
-        lanes * 0 + call,
+        gl.zeros_like(lanes).to(gl.int64) + flag,
         mask=lanes == 0,
         cache_modifier=".cg",
     )
@@ -332,7 +310,6 @@ def iris_k3moe_fused_tail(
     out,
     windows,
     shared_rows,
-    pairs,
     flags,
     counts,
     failures,
@@ -356,13 +333,13 @@ def iris_k3moe_fused_tail(
     ``payload`` (routed ``[M, K]`` rows, then shared ``[M, N]`` rows). The
     launch has ``N / BLOCK_N`` programs and every one must be resident at
     once: the first ``M * (K + N) / 512`` reduce a Lamport tile each. The
-    norm matches rmsnorm up to the FP32 order of the sum of squares; rows
-    round once, after both additions.
+    projection reads the norm-weighted rows and scales each by its RMSNorm
+    factor in FP32; rows round once, after both additions.
     """
     gl.static_assert(gl.num_warps() == 2 and BLOCK_K == 256)
     gl.static_assert(K % 512 == 0 and N % 512 == 0 and (K // BLOCK_K) % 2 == 0)
     gl.static_assert(M * (K + N) // 512 <= N // BLOCK_N, "a program per tile")
-    gl.static_assert(M * (K // 512) + M <= 64, "a lane per tile read")
+    gl.static_assert(M <= 8 and K // 512 < 8, "a flag slot per tile read")
     pid = gl.program_id(0)
     TILES: gl.constexpr = M * (K + N) // 512
     ROUTED: gl.constexpr = K // 512
@@ -417,13 +394,11 @@ def iris_k3moe_fused_tail(
             norm_weight,
             windows,
             shared_rows,
-            pairs,
             flags,
             failures,
             b_desc,
             b_smem,
             call,
-            eps,
             M,
             K,
             N,
@@ -449,15 +424,27 @@ def iris_k3moe_fused_tail(
         other=0.0,
     )
 
-    # One lane per tile read: every routed tile, then each row's shared tile
-    # holding these columns.
-    lanes = _lanes()
+    # One flag per tile read, a row per decode row: its routed tiles, then its
+    # shared tile holding these columns.
+    poll: gl.constexpr = gl.BlockedLayout([1, 1], [4, 8], [gl.num_warps(), 1], [1, 0])
+    row = gl.arange(0, 8, gl.SliceLayout(1, poll))[:, None]
+    slot = gl.arange(0, 8, gl.SliceLayout(0, poll))[None, :]
     read = gl.where(
-        lanes < M * ROUTED,
-        lanes,
-        M * ROUTED + (lanes - M * ROUTED) * (N // 512) + (pid * BLOCK_N) // 512,
+        slot < ROUTED,
+        row * ROUTED + slot,
+        M * ROUTED + row * (N // 512) + (pid * BLOCK_N) // 512,
     )
-    _poll_tags(flags + read, lanes < M * ROUTED + M, call, failures, 0, TIMEOUT)
+    seen = _poll_flags(
+        flags + read, (row < M) & (slot <= ROUTED), call, failures, TIMEOUT
+    )
+    squares = gl.where(
+        slot < ROUTED,
+        (seen & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True),
+        0.0,
+    )
+    scale = gl.convert_layout(
+        gl.rsqrt(gl.sum(squares, 1) / K + eps), gl.SliceLayout(1, out8)
+    )
 
     # TDM reads through L2, so no load can hit a stale line in this CU.
     a_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
@@ -516,8 +503,13 @@ def iris_k3moe_fused_tail(
         1
     ).slice(8, 8, 0).load(layout=out8)
     shared = pb_smem.load(layout=out8)
-    result = (projected + addend.to(gl.float32) + shared.to(gl.float32)).to(gl.bfloat16)
-    gl.store(out + tile_m[:, None] * N + tile_n[None, :], result, mask=out_mask)
+    result = projected * scale[:, None] + addend.to(gl.float32) + shared.to(gl.float32)
+    gl.store(
+        out + tile_m[:, None] * N + tile_n[None, :],
+        result.to(gl.bfloat16),
+        mask=out_mask,
+    )
+    lanes = _lanes()
     gl.store(counts + pid + lanes * 0, lanes * 0 + call, mask=lanes == 0)
 
 
@@ -535,9 +527,8 @@ class K3FusedTail:
             device=device,
         )
         self.shared_rows = torch.zeros((rows, n), dtype=torch.bfloat16, device=device)
-        self.pairs = torch.zeros(rows * 8, dtype=torch.int64, device=device)
         self.flags = torch.zeros(
-            rows * (k + n) // _TILE, dtype=torch.int32, device=device
+            rows * (k + n) // _TILE, dtype=torch.int64, device=device
         )
         self.counts = torch.zeros(
             n // K3_FUSED_TAIL_BLOCK_N, dtype=torch.int32, device=device
@@ -590,7 +581,6 @@ class K3FusedTail:
             out,
             self.windows,
             self.shared_rows,
-            self.pairs,
             self.flags,
             self.counts,
             self.failures,
