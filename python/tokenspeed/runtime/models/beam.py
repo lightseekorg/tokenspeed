@@ -1248,7 +1248,7 @@ class BeamCommManager(CommManager):
         # the generic helper would add it before those coefficients apply.
         return norm.forward_unfused(hidden_states, residual)
 
-    def use_all_reduce_norm_fusion(self) -> bool:
+    def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
         # The output norm must run after the TP reduction and before the scaled
         # add; the standard fused reduce/add/norm changes that order.
         return False
