@@ -103,7 +103,7 @@ Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false` (case-insensitive)
 to emit uncoalesced spans. Coalescing is enabled by default, and changes take
 effect on process restart.
 
-The holder submits block reads through `ts_disk::Executor::submit_batch_if`.
+The holder submits block reads through `ts_disk::Executor::submit_batch`.
 It refills the per-push window whenever slots are available to keep the disk
 queue fed. On each poll turn, it caps the completed blocks processed before
 attempting a refill (including the first completed block) at
@@ -117,31 +117,21 @@ multiple completions arrive together. Each submission is bounded by the
 available staging slots.
 
 The holder checks cancellation and the job deadline before arming the acquired
-slots' reuse cutoffs, and passes a structured `ts_disk::IssueGate` carrying
-that cancellation flag and deadline to `submit_batch_if`. The executor evaluates
-the gate atomically under the queue lock at admission, write-pacing release,
-chunk claim, and retry checks. If cancellation or deadline expiry occurs while
-a sibling read is still queued, remaining queued chunks are discarded without
-entering the kernel and the job reports `IoError::Cancelled` once already-claimed
-chunks retire (an I/O error on a claimed chunk takes precedence). Admission
-assigns contiguous job IDs and notifies the backend once. If the executor
-rejects or aborts the batch, the holder clears the cutoffs and releases the
-slots for immediate reuse. On completion it checks slot ownership before
-touching the bytes.
+slots' reuse cutoffs and submitting the batch. The executor validates and splits
+the batch before taking the queue lock. Admission assigns contiguous job IDs and
+notifies the backend once. If the executor rejects the batch, the holder clears
+the cutoffs and releases the slots for immediate reuse. On completion it checks
+slot ownership before touching the bytes.
 
 The holder checks the same job deadline before each RDMA WRITE. A failed read,
-cancellation, or deadline expiry stops new holder submissions and writes: the
-holder cancels outstanding reads and drains their completions. On a failed read
-(which flips local `ok` without tripping the `submit_batch_if` gate), queued
-sibling reads can still be claimed until their per-job cancellation reaches the
-executor; cancellation and deadline expiry already stop queued siblings at claim
-time via the gate. While draining, it polls every `DISK_READ_POLL_INTERVAL`
-(50 ms) and checks `executor.broken()`; if the disk executor breaks down with
-reads still in flight, the holder quarantines their staging slots. A final WRITE
-started before the deadline can finish after it and still land the push if all
-blocks land and the job is still live. A write with unknown retirement follows
-the same fencing rules whether it reads from the original slot, its tail, or a
-spare slot.
+cancellation, or deadline expiry stops new I/O: the holder cancels outstanding
+reads and drains their completions. While draining, it polls every
+`DISK_READ_POLL_INTERVAL` (50 ms) and checks `executor.broken()`; if the disk
+executor breaks down with reads still in flight, the holder quarantines their
+staging slots. A final WRITE started before the deadline can finish after it and
+still land the push if all blocks land and the job is still live. A write with
+unknown retirement follows the same fencing rules whether it reads from the
+original slot, its tail, or a spare slot.
 
 After all reader members have retired their reads (or finished quarantining an
 unknown retirement), a missing RELEASE reply

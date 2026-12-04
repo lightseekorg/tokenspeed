@@ -433,7 +433,7 @@ struct Slots {
     pool: Mutex<SlotPool>,
     returned: Condvar,
     #[cfg(test)]
-    clock: Option<ts_disk::IssueClock>,
+    clock: Option<Arc<Mutex<Instant>>>,
 }
 
 struct SlotPool {
@@ -480,18 +480,9 @@ impl Slots {
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(clock) = &self.clock {
-            return clock.now();
+            return *clock.lock();
         }
         Instant::now()
-    }
-
-    fn issue_gate(&self, cancelled: Arc<AtomicBool>, deadline: Instant) -> ts_disk::IssueGate {
-        let gate = ts_disk::IssueGate::cancel_flag(cancelled);
-        #[cfg(test)]
-        if let Some(clock) = &self.clock {
-            return gate.with_clock_deadline(clock.clone(), deadline);
-        }
-        gate.with_deadline(deadline)
     }
 
     fn has_available_slots(&self) -> bool {
@@ -861,7 +852,7 @@ type ReadCompletionHook = Arc<dyn Fn(usize, JobReport) + Send + Sync>;
 struct Running {
     offer: Option<(u64, u64)>,
     revoked_at: std::sync::OnceLock<Instant>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: AtomicBool,
     #[cfg(test)]
     /// Reports the number of blocks written and reads admitted before each poll.
     read_poll: Option<mpsc::Sender<(usize, usize)>>,
@@ -871,8 +862,6 @@ struct Running {
     after_read_completion: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
     reads_cancelled: Option<mpsc::Sender<()>>,
-    #[cfg(test)]
-    before_wave_submit: Option<Arc<dyn Fn() + Send + Sync>>,
     /// State machine preventing lost `Cancelled`/`Unknown` ACKs when Cancel races finish.
     ack: Mutex<CancelAck>,
 }
@@ -882,7 +871,7 @@ impl Running {
         Self {
             offer,
             revoked_at: Default::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: AtomicBool::new(false),
             #[cfg(test)]
             read_poll: None,
             #[cfg(test)]
@@ -891,8 +880,6 @@ impl Running {
             after_read_completion: None,
             #[cfg(test)]
             reads_cancelled: None,
-            #[cfg(test)]
-            before_wave_submit: None,
             ack: Mutex::new(CancelAck::Pending(None)),
         }
     }
@@ -1793,20 +1780,7 @@ impl HolderState {
                             )
                         })
                         .collect();
-                    #[cfg(test)]
-                    if let Some(before_wave_submit) = &job.before_wave_submit {
-                        before_wave_submit();
-                    }
-                    let gate = self.slots.issue_gate(job.cancelled.clone(), deadline);
-                    match self.source.executor.submit_batch_if(jobs, gate) {
-                        Ok(ids) if ids.is_empty() => {
-                            // Stopped between wave preparation and queue lock:
-                            // no reads were admitted, so release slots now.
-                            for slot_guard in &wave {
-                                slot_guard.set_cutoff(None);
-                            }
-                            ok = false;
-                        }
+                    match self.source.executor.submit_batch(jobs) {
                         Ok(ids) => {
                             debug_assert_eq!(ids.len(), wave.len());
                             next_block += ids.len();
@@ -5202,7 +5176,7 @@ mod tests {
             let expected = seed_disk(&state, 8192);
             let start = Instant::now();
             let deadline = start + Duration::from_secs(5);
-            let clock = ts_disk::IssueClock::new(start);
+            let clock = Arc::new(Mutex::new(start));
             let mut job = Running::new(None);
             state.slots.clock = Some(clock.clone());
             let mut release_worker_tx = None;
@@ -5228,8 +5202,9 @@ mod tests {
                 ring,
                 after_write: Some(Box::new(move || {
                     {
-                        assert!(clock.now() < deadline);
-                        clock.set(deadline + Duration::from_nanos(1));
+                        let mut now = clock.lock();
+                        assert!(*now < deadline);
+                        *now = deadline + Duration::from_nanos(1);
                     }
                     if max_per_job == 2 {
                         let state = writer_state.get().unwrap().upgrade().unwrap();
@@ -5676,154 +5651,6 @@ mod tests {
     }
 
     #[test]
-    fn deadline_crossing_before_wave_admission_releases_slots_without_submitting() {
-        let (mut state, _ring, _temp) = coalescing_state(4096, 4);
-        seed_disk(&state, 4096);
-        let before_stats = state.source.executor.stats();
-        let start = Instant::now();
-        let clock = ts_disk::IssueClock::new(start);
-        state.slots.clock = Some(clock.clone());
-        let deadline = start + Duration::from_secs(5);
-        let items = [full_block_push_item(1)];
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let hook_ran_cb = hook_ran.clone();
-        let clock_cb = clock.clone();
-        let mut job = Running::new(None);
-        // Advance the virtual clock past `deadline` right before `submit_batch_if`
-        // enters the queue lock so admission deterministically sees an expired wave.
-        job.before_wave_submit = Some(Arc::new(move || {
-            hook_ran_cb.store(true, Ordering::SeqCst);
-            clock_cb.set(deadline + Duration::from_millis(1));
-        }));
-        let outcome = state.run("expired-before-wave", deadline, &items, &job);
-        assert!(hook_ran.load(Ordering::SeqCst));
-        assert_eq!(outcome, RunOutcome::RetiredFailed);
-        assert_eq!(state.source.executor.stats(), before_stats);
-        assert_all_slots_reusable(&state.slots);
-        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
-    }
-
-    #[test]
-    fn deadline_crossing_during_write_prevents_queued_sibling_read_from_issuing() {
-        let (mut state, ring, temp) = coalescing_state(4096, 4);
-        // Use a single-slot disk queue (`queue_depth = 1`) with wave size 2 so
-        // block 0 runs first while sibling block 1 sits queued in the executor.
-        let file = ts_disk::DiskFile::create(&temp.0, 2 * 4096).unwrap();
-        let single_depth = Arc::new(
-            ts_disk::Executor::start(
-                file,
-                &[(state.source.ring.address(), state.source.ring.size())],
-                ts_disk::ExecutorConfig {
-                    backend: ts_disk::Backend::Psync,
-                    queue_depth: 1,
-                    write_queue_depth: 1,
-                    max_io_bytes: 4096,
-                    write_bytes_per_second: 1 << 30,
-                },
-            )
-            .unwrap(),
-        );
-        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
-        state.source.executor = single_depth;
-        seed_disk(&state, 2 * 4096);
-        state.slots.max_per_job = 2;
-
-        let start = Instant::now();
-        let clock = ts_disk::IssueClock::new(start);
-        state.slots.clock = Some(clock.clone());
-        let deadline = start + Duration::from_secs(5);
-
-        // Exercise the interleaving where the holder is inside `writer.write`
-        // when the deadline expires and the single disk worker then claims
-        // queued sibling block 1: park the worker at the end of block 0's read
-        // completion callback until `writer.write` advances the virtual clock
-        // past `deadline`, then release the worker so it checks block 1's gate.
-        let (writer_entered_tx, writer_entered) = mpsc::channel();
-        let (release_worker_tx, release_worker) = mpsc::channel();
-        struct GatedWriter {
-            ring: usize,
-            clock: ts_disk::IssueClock,
-            deadline: Instant,
-            entered: Mutex<Option<mpsc::Sender<()>>>,
-            release_worker: Mutex<Option<mpsc::Sender<()>>>,
-            sibling_done: Mutex<Option<mpsc::Receiver<(usize, ts_disk::JobReport)>>>,
-            calls: Mutex<Vec<Vec<(u64, u64, u64)>>>,
-        }
-        impl PageWriter for GatedWriter {
-            fn write(&self, _session: &str, spans: &Spans) -> Result<(), String> {
-                let recorded = spans
-                    .sources
-                    .iter()
-                    .zip(&spans.destinations)
-                    .zip(&spans.lengths)
-                    .map(|((&src, &dst), &len)| (src - self.ring as u64, dst, len))
-                    .collect();
-                self.calls.lock().push(recorded);
-                if let Some(tx) = self.entered.lock().take() {
-                    let _ = tx.send(());
-                }
-                // Expire the deadline while the holder is still inside writer.write
-                // (before it can reach its cancellation loop), then release the
-                // disk worker so it attempts to claim queued sibling block 1.
-                self.clock.set(self.deadline + Duration::from_millis(1));
-                if let Some(tx) = self.release_worker.lock().take() {
-                    let _ = tx.send(());
-                }
-                // Wait for sibling block 1 to retire from the executor queue
-                // while we are STILL inside writer.write (proving the executor's
-                // issue-claim gate cancelled it without holder.cancel()).
-                if let Some(rx) = self.sibling_done.lock().take() {
-                    let (idx, report) = rx.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
-                    assert_eq!(idx, 1);
-                    assert_eq!(report.outcome, Err(ts_disk::IoError::Cancelled));
-                    assert_eq!(report.queued, None);
-                }
-                Ok(())
-            }
-        }
-        let (sibling_tx, sibling_rx) = mpsc::channel();
-        let writer = Arc::new(GatedWriter {
-            ring: ring.address(),
-            clock,
-            deadline,
-            entered: Mutex::new(Some(writer_entered_tx)),
-            release_worker: Mutex::new(Some(release_worker_tx)),
-            sibling_done: Mutex::new(Some(sibling_rx)),
-            calls: Mutex::new(Vec::new()),
-        });
-        state.source.writer = writer.clone();
-
-        let mut job = Running::new(None);
-        let writer_entered = Mutex::new(writer_entered);
-        let release_worker = Mutex::new(release_worker);
-        job.before_read_completion = Some(Arc::new(move |index, report| {
-            if index == 1 {
-                let _ = sibling_tx.send((index, report));
-            }
-        }));
-        job.after_read_completion = Some(Arc::new(move |index| {
-            if index == 0 {
-                // Keep the single psync worker parked after delivering block 0's
-                // completion until the holder is inside `writer.write` and has
-                // expired the deadline.
-                let _ = writer_entered.lock().recv_timeout(DISK_TEST_TIMEOUT);
-                let _ = release_worker.lock().recv_timeout(DISK_TEST_TIMEOUT);
-            }
-        }));
-
-        let items = [full_block_push_item(1), full_block_push_item(2)];
-        let outcome = state.run("expired-during-write", deadline, &items, &job);
-        assert_eq!(outcome, RunOutcome::RetiredFailed);
-        assert_eq!(writer.calls.lock().len(), 1);
-        let stats = state.source.executor.stats();
-        assert_eq!(stats.read_jobs, 1);
-        assert_eq!(stats.read_bytes, 4096);
-        assert_eq!(stats.cancelled_jobs, 1);
-        assert_all_slots_reusable(&state.slots);
-        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
-    }
-
-    #[test]
     fn failed_read_wave_retires_its_issued_sibling_and_returns_all_slots() {
         let (mut state, ring, temp) = coalescing_state(4096, 4);
         state.slots.max_per_job = 2;
@@ -5890,7 +5717,7 @@ mod tests {
     fn issued_read_holds_slot_until_deadline_plus_bound() {
         let (mut state, _, _temp) = coalescing_state(4096, 1);
         let now = Instant::now();
-        let clock = ts_disk::IssueClock::new(now);
+        let clock = Arc::new(Mutex::new(now));
         state.slots.clock = Some(clock.clone());
         let deadline = now + Duration::from_secs(5);
         let cutoff = deadline + state.slots.bound;
@@ -5908,16 +5735,16 @@ mod tests {
             assert_eq!(held.index, 0);
             assert!(held.report.queued.is_some());
             assert_eq!(held.report.outcome, Ok(()));
-            clock.set(deadline + Duration::from_nanos(1));
+            *clock.lock() = deadline + Duration::from_nanos(1);
             cancelled.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
             // The holder drains admitted reads after cancellation. This callback
             // still owns the completion, so the holder has yet to retire its slot.
             assert!(!push.is_finished());
             assert!(state.slots.try_take().is_none());
-            clock.set(cutoff - Duration::from_nanos(1));
+            *clock.lock() = cutoff - Duration::from_nanos(1);
             assert!(state.slots.try_take().is_none());
 
-            clock.set(cutoff);
+            *clock.lock() = cutoff;
             let replacement = state.slots.try_take().expect("slot reclaimed at cutoff");
             assert_eq!(replacement.index(), 0);
             // The replacement guard holds ownership without touching the buffer.

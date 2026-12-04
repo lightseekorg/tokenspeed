@@ -47,7 +47,6 @@ pub mod memory;
 mod psync;
 mod uring;
 
-pub use dispatch::{IssueClock, IssueGate};
 pub use executor::{
     Backend, Direction, Executor, ExecutorConfig, Io, IoError, Job, JobId, JobReport, Pressure,
     StartError, Stats, SubmitError,
