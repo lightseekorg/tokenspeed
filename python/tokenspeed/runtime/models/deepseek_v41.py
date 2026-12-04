@@ -2135,6 +2135,11 @@ class DeepseekV41Attention(nn.Module):
                         swa_rope_cache=swa_rope_cache,
                         swa_norm_weight=swa_norm_weight,
                         swa_norm_eps=self.kv_norm.variance_epsilon,
+                        # The gfx950 attention takes the real heads: padding
+                        # would only add heads of zeros to its work.
+                        heads_out=(
+                            self.n_local_heads if current_platform().is_cdna4 else None
+                        ),
                     )
                 swa_written = padded is not None
                 q = (
