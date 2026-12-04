@@ -628,6 +628,14 @@ def _apply_block_spec_widths(
             allow_shorter=resolve_architecture(hf_config)
             != "DeepseekV41ForCausalLMDSpark",
         )
+        num_steps = int(server_args.speculative_num_steps)
+        trained_steps, _ = resolve_block_widths(algorithm, block_size)
+        if num_steps > trained_steps:
+            logger.warning(
+                f"{algorithm} drafts {num_steps} tokens per block, past the "
+                f"{trained_steps} its checkpoint was trained at; acceptance past "
+                "the trained block depends on the draft."
+            )
         return block_size
     num_steps, num_draft_tokens = resolve_block_widths(algorithm, block_size)
     server_args.speculative_num_steps = num_steps
