@@ -179,6 +179,13 @@ pub enum Role {
     Encoder,
 }
 
+struct EngineConfig {
+    index: u16,
+    dp_rank: i64,
+    dp_size: i64,
+    role: Role,
+}
+
 /// [`start`] as `role`.
 pub fn start_as(
     handshake_address: &str,
@@ -195,10 +202,12 @@ pub fn start_as(
     let task = tokio::spawn(async move {
         run(
             handshake_address,
-            index,
-            dp_rank,
-            dp_size,
-            role,
+            EngineConfig {
+                index,
+                dp_rank,
+                dp_size,
+                role,
+            },
             received_tx,
             commands_rx,
             reply_gate,
@@ -215,14 +224,17 @@ pub fn start_as(
 
 async fn run(
     handshake_address: String,
-    index: u16,
-    dp_rank: i64,
-    dp_size: i64,
-    role: Role,
+    config: EngineConfig,
     received: mpsc::UnboundedSender<EngineRequest>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     control_replies: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
+    let EngineConfig {
+        index,
+        dp_rank,
+        dp_size,
+        role,
+    } = config;
     let mut handshake = DealerSocket::with_options(options(index));
     handshake.connect(&handshake_address).await.unwrap();
     let hello = ReadyMessage {

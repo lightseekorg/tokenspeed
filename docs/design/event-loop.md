@@ -1986,9 +1986,9 @@ sentinel an engine sends as it shuts down, a failure of the client's own
 output socket, a control send failure, or the client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
-[control cancellation](../../tokenspeed-engine/README.md#control-cancellation)).
-The reason is published to a
-supervisor that waits on it, so a worker is withdrawn when the group is gone
+[control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
+The reason is published to a supervisor that waits on it, so a worker is
+withdrawn when the group is gone
 rather than when a request next fails. The sentinel leaves when the rank
 drops its transport, before the cache release that can take seconds.
 
