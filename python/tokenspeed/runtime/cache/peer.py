@@ -369,6 +369,29 @@ class PeerSharingSettings:
     source_role: str = ""
 
 
+def remappable_peer_state_abi(
+    recipe_abi: dict | None, *, ordinary_layout: str | None, paired_weights: bool
+) -> dict:
+    """Bind ordinary target KV to one layout; a custom recipe owns its state ABI."""
+    abi = dict(recipe_abi or {})
+    draft = abi.pop("draft", None)
+    if not abi and ordinary_layout:
+        abi["same_layout"] = ordinary_layout
+    if not abi:
+        raise ValueError("Peer memory saver requires a versioned cache state ABI")
+    if paired_weights:
+        checkpoint = draft.get("checkpoint") if isinstance(draft, dict) else None
+        # The recipe identifies the weights it actually loaded and owns the
+        # encoding of that immutable identity and its layout fields.
+        if not isinstance(checkpoint, str) or not checkpoint.strip() or len(draft) < 2:
+            raise ValueError(
+                "Peer memory saver requires the loaded draft checkpoint and layout"
+            )
+        abi["draft"] = draft
+    abi["requires_explicit_peer_read_retirement"] = True
+    return abi
+
+
 def peer_semantic_id(
     model_namespace: str,
     revision: str | None,

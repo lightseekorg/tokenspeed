@@ -2508,12 +2508,16 @@ or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
 
-With `--enable-memory-saver`, the supported configuration is Ascend Prefill
-or Decode with a single member per replica (attention TP1/KVP1), Device
-landing and local cache tiers. It uses a model recipe with a transferable
-cache ABI, DFlash draft retention, target weight discard and an explicit
-weight version with the WeightStore updater. After releasing Peer KV, call
-`resume_scheduler` after restoring all memory regions on both P/D endpoints.
+With `--enable-memory-saver`, an Ascend unified, Prefill or Decode worker
+can share KV with single-member replicas (attention TP1/KVP1), Device landing,
+local cache tiers and an explicit immutable weight version. Ordinary target-only
+KV uses the same-layout namespace. Custom state needs a recipe ABI. When a
+DFlash draft is loaded, the recipe must identify its retained weights and layout.
+With CPU-backed target weights, a same-checkpoint sleep preserves KV. A disk
+checkpoint change requires released KV, a complete, flushed load with an explicit version,
+and registration of the resolved checkpoint after restore. WeightStore loads must name their committed version. A dummy target uses a private
+peer namespace until its first complete WeightStore load commits.
+After restoring all regions call `resume_scheduler` on the participating workers.
 Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
 ### Local Disk tier

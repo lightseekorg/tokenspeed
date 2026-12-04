@@ -414,12 +414,15 @@ transfer engine per rank with the Device arena and any Host L2 pool registered,
 and the replica's members exchange their geometries over the rank mesh before
 serving.
 
-### WeightStore maintenance on Ascend
+### Peer KV maintenance on Ascend
 
-The initial memory-saver configuration is a single-member Ascend P/D replica
-using Device Peer with local cache tiers, target discard and an explicitly
-versioned WeightStore checkpoint. The model recipe must identify a transferable
-state ABI and the retained DFlash draft. All ranks in the memory domain must
+Single-member Ascend replicas can remap Device Peer KV in unified and P/D
+serving. A CPU-backed target can restore its existing KV at the same version.
+A discarded target needs its full weight reload before KV admission resumes.
+Ordinary target-only KV is scoped to identical layouts. A custom state recipe
+must supply a transferable ABI and identify any retained draft. Disk-backed
+peers bind the identity to the selected checkpoint and explicit version.
+All ranks in the memory domain must
 agree on the memory transition protocol and on remappable Peer participation.
 
 A KV release closes discovery, new reader attempts and new pins. Granted
@@ -431,7 +434,7 @@ while the old hard pins are retained. A failed handoff after deregistration
 keeps the affected peers closed until they register a new layout.
 
 Every rank in the memory domain must unregister Peer memory before any rank
-unmaps KV. After a flushed WeightStore load commits, each rank restores and
+unmaps KV. After a flushed weight load commits, each rank restores and
 synchronizes its arena before registering the active layout with a fresh
 Mooncake session. If the transport returns a retired address, the rank retries
 with a bounded number of attempts. Discovery continues on the original logical
