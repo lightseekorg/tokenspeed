@@ -1079,7 +1079,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         ranks [16 s + 4 (l % 4), + 4) of each 16-rank step s for f_b keys l / 4
         and l / 4 + 8 (``gate_weights``) and for f_a token l / 4
         (``gate_inputs``), so A and B pair the same ranks. The FP32 sums round
-        to BF16 as the split GEMM's do.
+        to BF16 as the split GEMMs do.
         """
         K = self.key_dim
         W = self.window
