@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
 from tokenspeed_kernel.ops.moe import _bf16_routes_moe_apply, _bf16_routes_moe_warmup
 from tokenspeed_kernel.ops.moe._triton.bf16 import (
@@ -54,9 +55,6 @@ from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
     minimax_biased_grouped_topk,
 )
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe_impl
-from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (
-    triton_mxfp8_quantize_routing,
-)
 from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (
     triton_sigmoid_bias_topk_routing,
 )
@@ -1102,4 +1100,9 @@ register_kernel(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
     priority=Priority.PERFORMANT,
-)(triton_mxfp8_quantize_routing)
+)(
+    ImportRef(
+        "tokenspeed_kernel.ops.moe._triton.mxfp8_routing",
+        "triton_mxfp8_quantize_routing",
+    )
+)
