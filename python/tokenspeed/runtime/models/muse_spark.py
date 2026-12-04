@@ -4210,16 +4210,25 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         return self.model.embed_tokens
 
     def resolve_logits_processor(self, config: MuseSparkConfig) -> LogitsProcessor:
+        """The processor over the head's group.
+
+        Under attention DP the head is replicated and read over the attention
+        TP group, where DP sampling splits its rows, unless
+        ``--lm-head-tp-size`` vocab-shards it over the LM-head group.
+        """
+        mapping = self.mapping
+        dp_lm_head_tp = mapping.attn.has_dp and mapping.lm_head.has_tp
+        head = mapping.lm_head if dp_lm_head_tp else mapping.attn
         return LogitsProcessor(
             config,
-            skip_all_gather=self.mapping.attn.has_dp,
+            skip_all_gather=mapping.attn.has_dp,
             do_argmax=False,
             logit_scale=config.output_multiplier,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
-            attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=dp_lm_head_tp,
         )
 
     def _log_dense_fp8_memory(self) -> None:

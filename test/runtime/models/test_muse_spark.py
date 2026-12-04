@@ -2163,6 +2163,85 @@ def test_gathered_projection_reads_a_square_weight_as_out_by_in(
     torch.testing.assert_close(result, x @ linear.weight.t(), atol=2**-8, rtol=2**-7)
 
 
+def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
+    """One of two ``mp.spawn`` ranks checking Muse's logits under attention DP.
+
+    Attention DP 2 with ``--lm-head-tp-size 2`` on CPU over gloo: each rank's
+    rows must come back with logits over the whole vocabulary.
+    """
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    # Attention DP 2 with --lm-head-tp-size 2: one vocab-sharded head, distinct rows.
+    mapping = Mapping(
+        rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2, lm_head_tp_size=2
+    )
+    process_group_manager.init_distributed(
+        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+    )
+    group = mapping.lm_head.tp_group
+    process_group_manager.init_process_group(group, backend="gloo")
+    process_group_manager.register_process_group(
+        "nccl", group, process_group_manager.get_process_group("gloo", group)
+    )
+    global_server_args_dict.update(
+        logprob_order="torch",
+        numerics="auto",
+        mapping=mapping,
+        force_deterministic_rsag=True,
+    )
+    config = _tiny_config()
+    # The softcap is a GPU kernel; this CPU layout check leaves it out.
+    config.final_logit_softcapping = 0.0
+    owner = _stub(MuseSparkForConditionalGeneration)
+    owner.mapping = mapping
+    head = owner.resolve_lm_head(config, None, "")
+    processor = owner.resolve_logits_processor(config)
+    table = torch.randn(
+        config.vocab_size,
+        config.hidden_size,
+        generator=torch.Generator().manual_seed(0),
+    )
+    shard = head.shard_indices
+    start, end = shard.org_vocab_start_index, shard.org_vocab_end_index
+    with torch.no_grad():
+        head.weight.zero_()
+        head.weight[: end - start].copy_(table[start:end])
+    counts = [3, 2]
+    hidden = torch.randn(
+        counts[rank],
+        config.hidden_size,
+        generator=torch.Generator().manual_seed(1 + rank),
+    )
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.DECODE,
+        query_shard=None,
+        all_decode_or_idle=True,
+        global_num_tokens=counts,
+    )
+
+    logits = processor._get_logits(hidden, head, metadata, require_full_vocab=True)
+
+    torch.testing.assert_close(
+        logits[:, : config.vocab_size],
+        hidden @ table.T * config.output_multiplier,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    dist.destroy_process_group()
+
+
+def test_lm_head_tp_under_attention_dp_returns_the_whole_vocabulary() -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    mp.spawn(_lm_head_tp_under_attention_dp_worker, args=(port,), nprocs=2, join=True)
+
+
 def _gathered_mxfp4_workspace_worker(
     rank: int, port: int, world_size: int, enable_lamport: bool
 ) -> None:
