@@ -314,12 +314,12 @@ def _config(M: int, N: int, K: int, cus: int) -> _RegtileConfig:
 # have holes. Qwen4-35B-A3B TP1; the ratios are to torch.mm.
 #
 # A later re-timing with cold weights (no cache-clear writes) confirmed the
-# 65-128 row ratios; o_proj 49-64 rows are 1.07-1.13x hipBLASLt and 36-48 tie
-# it. They stay here: no other registered kernel takes them faster.
+# 65-128 row ratios.
 _REGTILE_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
-    # GDN out_proj and attention o_proj: 0.64-0.89x at 33-128 (the stream
-    # GEMM takes 17-32, the direct-to-LDS GEMM 129-256).
-    (2048, 4096): ((33, 128),),
+    # GDN out_proj and attention o_proj: 0.64-0.89x at 65-128 (the decode
+    # GEMM's measured config takes 17-64: 8.3-8.8 us against 9.9-11.5 us
+    # here at 33-64; the direct-to-LDS GEMM takes 129-256).
+    (2048, 4096): ((65, 128),),
     # MTP fc: 0.51-0.90x at 33-128 (the stream GEMM takes 17-32, the
     # direct-to-LDS GEMM 129-256).
     (2048, 2048): ((33, 128),),

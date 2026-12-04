@@ -185,6 +185,44 @@ def test_mix_matches_gemm_epilogue_path(shape, rows, inject, projection_scale, p
     torch.testing.assert_close(mixed.double(), exact_mixed, rtol=3e-2, atol=3e-2)
 
 
+# Qwen4-35B-A3B: hidden 2048 (8192 wide, eight 1024-deep splits), rank 256.
+@pytest.mark.parametrize("rows", [1, 16, 17, 32, 33, 64, 192, 193])
+def test_mix_matches_gemm_epilogue_path_at_qwen4_35b_shape(rows):
+    hidden_size, lowrank = 2048, 256
+    wide = HC_COUNT * hidden_size
+    projection_rows = lowrank + HC_COUNT
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(
+            torch.bfloat16
+        )
+
+    normalized = randn(rows, wide)
+    projection = pad_gated_residual_projection_weight(
+        randn(projection_rows, wide, scale=0.01), projection_rows=projection_rows
+    )
+    up = randn(wide, lowrank, scale=0.01)
+
+    def mix(override):
+        return gated_residual_mix(
+            normalized,
+            projection,
+            up,
+            HC_COUNT,
+            hidden_size,
+            lowrank,
+            projection_rows=projection_rows,
+            weights_independent=True,
+            override=override,
+        )
+
+    mixed, inject = mix("gluon_hyperconnection_mix_gfx950")
+    ref_mixed, ref_inject = mix("triton_hyperconnection_mix")
+    torch.testing.assert_close(mixed, ref_mixed, rtol=8e-3, atol=4e-3)
+    torch.testing.assert_close(inject, ref_inject, rtol=8e-3, atol=1e-3)
+
+
 @pytest.mark.parametrize("shape", REGISTERED_SHAPES)
 def test_mix_dispatch_and_float16(shape):
     projection_rows = shape[1] + HC_COUNT
@@ -264,12 +302,21 @@ def test_mix_workspace_from_small_batch_serves_largest_bucket(monkeypatch, shape
 
 
 # The rank is a power-of-two head (at most 256) plus an optional power-of-two
-# tail; each must fill at least one 32-deep MFMA K step. Cases: tails of 16
-# (largest rejected), 32 (smallest accepted) and a full extra 256 step; a
-# single head below 256 with and without a tail; a rank below one K step.
+# tail; each must fill at least one 32-deep MFMA K step. Cases: no tail
+# (Qwen4-35B-A3B's 256), tails of 16 (largest rejected), 32 (smallest
+# accepted) and a full extra 256 step; a single head below 256 with and
+# without a tail; a rank below one K step.
 @pytest.mark.parametrize(
     "lowrank,supported",
-    [(272, False), (288, True), (512, True), (128, True), (160, True), (16, False)],
+    [
+        (256, True),
+        (272, False),
+        (288, True),
+        (512, True),
+        (128, True),
+        (160, True),
+        (16, False),
+    ],
 )
 def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
     hidden_size = H2048_R256[0]

@@ -452,10 +452,8 @@ if current_platform().is_amd:
             {torch.bfloat16, torch.float16},
         ),
         traits={
-            # Measured shapes (H2560/R320, H2048/R256 and their cross
-            # products are tested); the launchers accept any
-            # ``supports_gluon_hyperconnection_mix_gfx950`` shape.
             "hc_count": frozenset({4}),
+            # Qwen3.8-Flash-Next and Qwen4-35B-A3B.
             "hidden_size": frozenset({2048, 2560}),
             "lowrank": frozenset({256, 320}),
             "contiguous": frozenset({True}),

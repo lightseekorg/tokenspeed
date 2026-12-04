@@ -327,13 +327,13 @@ _STREAM_ROWS: dict[tuple[int, int], tuple[int, int]] = {
     # at 28-64 rows over four weight placements each; 0.91-0.96x at 5-27 rows
     # (three placements at 5, 6, 7, 8, 10, 12, 14, 16, 20, 24 and 27).
     (248320, 2048): (5, 64),
-    # GDN out_proj and attention o_proj, 16 MB weight: 0.57-0.66x at 17-32 rows
-    # (1.16x and slower from 33).
-    (2048, 4096): (17, 32),
+    # GDN out_proj and attention o_proj (2048 x 4096) have no rows here: the
+    # decode GEMM's measured config is faster at 17-32 rows (7.3-7.5 us
+    # against 9.1-9.5 us).
     # MTP fc, 8 MB weight: 0.67-0.69x at 17-32 rows.
     (2048, 2048): (17, 32),
     # QSA indexer projection, 2.6 MB weight: 0.79-0.91x the decode GEMM at
-    # 17-64 rows (hipBLASLt is faster from 80); 0.94-0.99x hipBLASLt at 65-73
+    # 17-64 rows (4.7-5.1 us against 5.2-5.6 us for its measured config) (hipBLASLt is faster from 80); 0.94-0.99x hipBLASLt at 65-73
     # rows (four placements at every row; from 74 the stream GEMM is up to 8%
     # slower and the direct-to-LDS GEMM ties hipBLASLt).
     (640, 2048): (17, 73),
