@@ -182,7 +182,8 @@ def _assert_tuples_close(actual, expected) -> None:
 
 
 # ---------------------------------------------------------------------------
-# One case per PDL-patched kernel: (real tensor to race, run(raced) -> tuple).
+# Representative subset of PDL-enabled kernels:
+# (real tensor to race, run(raced) -> tuple).
 # run() launches only the kernel under test, so nothing separates the producer
 # from it.
 # ---------------------------------------------------------------------------
