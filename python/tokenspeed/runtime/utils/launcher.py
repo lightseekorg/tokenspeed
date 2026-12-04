@@ -22,14 +22,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import psutil
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.distributed.mapping import Mapping
 
 SLURM_STEP_NUM_NODES = "SLURM_STEP_NUM_NODES"
 SLURM_NODEID = "SLURM_NODEID"
@@ -444,3 +450,34 @@ def detect_topology(env: dict[str, str] | None = None) -> LauncherTopology | Non
         dist_init_port=DIST_INIT_DEFAULT_PORT,
         source="Slurm",
     )
+
+
+def prepare_worker_start_context(
+    device: str,
+    mapping: Mapping,
+    worker_count: int,
+    configure_subprocess: Callable[[], contextlib.AbstractContextManager],
+) -> Callable[[Mapping], contextlib.AbstractContextManager]:
+    """Return the subprocess context for a worker's rank mapping."""
+    from tokenspeed.runtime.utils.env import envs
+
+    if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
+        return lambda _: configure_subprocess()
+
+    # CPU affinity is a launch policy, so it uses the platform API directly.
+    from tokenspeed_kernel.platform import prepare_npu_worker_cpu_affinity
+
+    device_ids = tuple(
+        mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
+    )
+    bind_cpu = prepare_npu_worker_cpu_affinity(
+        device_ids, envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get()
+    )
+
+    @contextlib.contextmanager
+    def start_context(rank_mapping: Mapping):
+        # The native host and its new threads inherit the spawning thread's mask.
+        with bind_cpu(rank_mapping.gpu_id), configure_subprocess():
+            yield
+
+    return start_context

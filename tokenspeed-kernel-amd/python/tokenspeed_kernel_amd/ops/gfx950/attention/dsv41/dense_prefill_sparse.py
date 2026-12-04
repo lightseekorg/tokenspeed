@@ -25,7 +25,7 @@ https://github.com/ROCm/aiter/pull/3456
 
 This version adds TokenSpeed's selected-attention ABI, topk_lens support,
 model-scale masking/addressing fixes, and the BLOCK_K=32 specialization used for
-validated DeepSeek-V4 prefill shapes: B=1, D=512, H in {64, 128}, topk>=128.
+validated DeepSeek-V4.1 prefill shapes: B=1, D=512, H in {64, 128}, topk>=128.
 """
 
 from __future__ import annotations
@@ -39,13 +39,13 @@ from tokenspeed_kernel_amd._triton import (
     triton,
 )
 
-__all__ = ["gluon_dsv4_sparse_prefill_gfx950"]
+__all__ = ["gluon_dsv41_dense_prefill_sparse_gfx950"]
 
 
 # Production H64/D512 sparse-attention path builds on the ROCm/AITER PR #3456
 # pipeline (MIT) with TokenSpeed ABI, lens, masking, and BLOCK_K=32 support.
 @gluon.jit
-def gluon_dsv4_prefill_sparse_k64_gfx950(
+def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     q,
     kv,
     o,
@@ -435,7 +435,7 @@ def gluon_dsv4_prefill_sparse_k64_gfx950(
 
 
 @gluon.jit
-def gluon_dsv4_prefill_sparse_k32_gfx950(
+def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     q,
     kv,
     o,
@@ -807,7 +807,7 @@ def _select_block_k(num_queries: int, num_heads: int) -> int:
     return 32 if num_ctas > 256 else 64
 
 
-def gluon_dsv4_sparse_prefill_gfx950(
+def gluon_dsv41_dense_prefill_sparse_gfx950(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
@@ -818,9 +818,9 @@ def gluon_dsv4_sparse_prefill_gfx950(
     block_k: int | None = None,
     assume_compact_indices: bool = True,
 ) -> torch.Tensor:
-    """Launch the moved H64/D512 sparse-attention kernel for DeepSeek V4.
+    """Launch the moved H64/D512 sparse-attention kernel for DeepSeek V4.1.
 
-    This internal AMD implementation uses the public ``dsv4_prefill`` selected
+    This internal AMD implementation uses the public ``dsv41_dense_prefill`` selected
     attention ABI: ``q`` is ``[tokens, heads, 512]``, ``kv`` is reshapeable to
     rows of 512 values, ``indices`` is ``[tokens, selected_width]``, and
     ``lens`` is ``[tokens]``.
@@ -854,9 +854,9 @@ def gluon_dsv4_sparse_prefill_gfx950(
     num_xcds = 8
     grid = (num_xcds, triton.cdiv(h, 64), triton.cdiv(s, num_xcds))
     kernel = (
-        gluon_dsv4_prefill_sparse_k64_gfx950
+        gluon_dsv41_dense_prefill_sparse_k64_gfx950
         if block_k == 64
-        else gluon_dsv4_prefill_sparse_k32_gfx950
+        else gluon_dsv41_dense_prefill_sparse_k32_gfx950
     )
     kernel[grid](
         q4,

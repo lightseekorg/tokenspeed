@@ -452,8 +452,9 @@ if current_platform().is_amd:
         ),
         traits={
             "hc_count": frozenset({4}),
-            "hidden_size": frozenset({2560}),
-            "lowrank": frozenset({320}),
+            # Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+            "hidden_size": frozenset({2048, 2560}),
+            "lowrank": frozenset({256, 320}),
             "contiguous": frozenset({True}),
             "deterministic": frozenset({False, True}),
             "weights_independent": frozenset({False, True}),

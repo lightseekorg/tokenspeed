@@ -1167,7 +1167,7 @@ def test_attention_leaves_norm_rope_and_kv_write_to_the_prologue(
     ctx = _forward_context(mode, 3)
     normalized = torch.randn(3, attention.hidden_size)
     rows = attention.qkv_proj(normalized)[0]
-    attention(positions, normalized, None, ctx, None, True)
+    attention(positions, normalized, None, ctx, None, None)
     q, k, v, positions_arg, ctx_arg = attention.attn.call_args.args
     q_end, kv_end = attention.q_size, attention.q_size + attention.kv_size
     assert torch.equal(q, rows[:, :q_end])
@@ -1177,16 +1177,19 @@ def test_attention_leaves_norm_rope_and_kv_write_to_the_prologue(
 
 
 @requires_gpu
-@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("heads_to_owners", [False, True])
 @pytest.mark.parametrize("with_rope", [False, True])
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_owned_attention_stores_prepared_rows_once(
-    monkeypatch: pytest.MonkeyPatch, with_rope: bool, world_size: int, project: bool
+    monkeypatch: pytest.MonkeyPatch,
+    with_rope: bool,
+    world_size: int,
+    heads_to_owners: bool,
 ) -> None:
     """Prepared receiver outputs pass through the real prologue's cache store,
     preserving prefix slots and reaching attention without another head norm.
-    Without ``project`` the gated heads come back for the token owners'
-    output projection."""
+    Heads sent to the token owners skip the gate exchange: the owners gate
+    them with the gate columns they kept."""
     from tokenspeed_kernel.ops.attention.prologue import HeadKVCache
 
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -1241,23 +1244,35 @@ def test_owned_attention_stores_prepared_rows_once(
         tp_group=tuple(range(world_size)),
     )
     attention._project = (
-        (lambda value: (value, None, 1))
-        if project
-        else (lambda value: pytest.fail("heads for the owners were projected"))
+        (lambda value: pytest.fail("heads for the owners were projected"))
+        if heads_to_owners
+        else (lambda value: (value, None, 1))
     )
     attention.owned_projections = None
+    local_gate = torch.randn(local_rows, 8192, dtype=torch.bfloat16, device="cuda")
+    gated = []
 
+    def transpose(*args, payload, gate):
+        assert gate is not heads_to_owners
+        return prepared_q, prepared_k, prepared_v, (gate_rows if gate else None)
+
+    def heads_to_owner_rows(heads, global_rows):
+        # Stands in for the exchange: any owned-row layout of the heads.
+        assert global_rows == rows
+        return torch.cat([heads[:local_rows]] * world_size, dim=1)
+
+    def gate_heads(value, gate, *args, out=None):
+        gated.append((gate, out))
+        return value
+
+    gate_rows = gate
     attention.iris_state = SimpleNamespace(
-        all_to_all_transpose_qkvg_norm_rope=lambda *args, payload: (
-            prepared_q,
-            prepared_k,
-            prepared_v,
-            gate,
-        )
+        all_to_all_transpose_qkvg_norm_rope=transpose,
+        owned_gate_columns=lambda projected, global_rows: local_gate,
+        all_to_all_heads_to_owners=heads_to_owner_rows,
     )
-    monkeypatch.setattr(
-        module, "weightless_rmsnorm_gated_sigmoid", lambda value, *args: value
-    )
+    attention.owned_output_proj = lambda value: (value,)
+    monkeypatch.setattr(module, "weightless_rmsnorm_gated_sigmoid", gate_heads)
     monkeypatch.setattr(module, "pdl_enabled", lambda: False)
     k_cache = torch.full(
         (rows + 3, kv_heads, head_dim), 17, dtype=torch.bfloat16, device="cuda"
@@ -1289,9 +1304,25 @@ def test_owned_attention_stores_prepared_rows_once(
             dtype=torch.bfloat16, kv_write_target=write_target
         ),
     )
-    output, sentinel, ranks = attention(positions, local, None, ctx, rows, project)
+    output, sentinel, ranks = attention(
+        positions, local, None, ctx, rows, rows if heads_to_owners else None
+    )
     assert sentinel is None and ranks == 1
-    assert torch.equal(output, prepared_q)
+    if heads_to_owners:
+        # The owner gates each rank's heads with its own gate columns.
+        assert torch.equal(
+            output, torch.cat([prepared_q[:local_rows]] * world_size, dim=1)
+        )
+        assert len(gated) == 1
+        gate_rows_used, destination = gated[0]
+        assert torch.equal(gate_rows_used, local_gate.view(-1, attention.q_size))
+        # The gated rows overwrite the borrowed gate buffer, not new storage.
+        assert destination.data_ptr() == local_gate.data_ptr()
+        assert destination.shape == gate_rows_used.shape
+    else:
+        assert torch.equal(output, prepared_q)
+        assert len(gated) == 1
+        assert torch.equal(gated[0][0], gate) and gated[0][1] is None
     assert len(write_targets) == 1
     assert torch.equal(k_cache[3:].flatten(1), prepared_k)
     assert torch.equal(v_cache[3:].flatten(1), prepared_v)
@@ -1448,7 +1479,7 @@ def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
     assert not torch.equal(fp8, bf16)
     expected = fp8 if mode == "DECODE" else bf16
     ctx = _forward_context(mode, rows)
-    attention(torch.arange(rows, device="cuda"), normalized, None, ctx, None, True)
+    attention(torch.arange(rows, device="cuda"), normalized, None, ctx, None, None)
     q, k, v, _, _ = attention.attn.call_args.args
     q_end, kv_end = attention.q_size, attention.q_size + attention.kv_size
     assert torch.equal(q, expected[:, :q_end])
@@ -2161,6 +2192,85 @@ def test_gathered_projection_reads_a_square_weight_as_out_by_in(
     result = linear._project(x, linear.weight, None)
 
     torch.testing.assert_close(result, x @ linear.weight.t(), atol=2**-8, rtol=2**-7)
+
+
+def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
+    """One of two ``mp.spawn`` ranks checking Muse's logits under attention DP.
+
+    Attention DP 2 with ``--lm-head-tp-size 2`` on CPU over gloo: each rank's
+    rows must come back with logits over the whole vocabulary.
+    """
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    # Attention DP 2 with --lm-head-tp-size 2: one vocab-sharded head, distinct rows.
+    mapping = Mapping(
+        rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2, lm_head_tp_size=2
+    )
+    process_group_manager.init_distributed(
+        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+    )
+    group = mapping.lm_head.tp_group
+    process_group_manager.init_process_group(group, backend="gloo")
+    process_group_manager.register_process_group(
+        "nccl", group, process_group_manager.get_process_group("gloo", group)
+    )
+    global_server_args_dict.update(
+        logprob_order="torch",
+        numerics="auto",
+        mapping=mapping,
+        force_deterministic_rsag=True,
+    )
+    config = _tiny_config()
+    # The softcap is a GPU kernel; this CPU layout check leaves it out.
+    config.final_logit_softcapping = 0.0
+    owner = _stub(MuseSparkForConditionalGeneration)
+    owner.mapping = mapping
+    head = owner.resolve_lm_head(config, None, "")
+    processor = owner.resolve_logits_processor(config)
+    table = torch.randn(
+        config.vocab_size,
+        config.hidden_size,
+        generator=torch.Generator().manual_seed(0),
+    )
+    shard = head.shard_indices
+    start, end = shard.org_vocab_start_index, shard.org_vocab_end_index
+    with torch.no_grad():
+        head.weight.zero_()
+        head.weight[: end - start].copy_(table[start:end])
+    counts = [3, 2]
+    hidden = torch.randn(
+        counts[rank],
+        config.hidden_size,
+        generator=torch.Generator().manual_seed(1 + rank),
+    )
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.DECODE,
+        query_shard=None,
+        all_decode_or_idle=True,
+        global_num_tokens=counts,
+    )
+
+    logits = processor._get_logits(hidden, head, metadata, require_full_vocab=True)
+
+    torch.testing.assert_close(
+        logits[:, : config.vocab_size],
+        hidden @ table.T * config.output_multiplier,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    dist.destroy_process_group()
+
+
+def test_lm_head_tp_under_attention_dp_returns_the_whole_vocabulary() -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    mp.spawn(_lm_head_tp_under_attention_dp_worker, args=(port,), nprocs=2, join=True)
 
 
 def _gathered_mxfp4_workspace_worker(

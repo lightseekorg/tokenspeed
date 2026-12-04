@@ -266,7 +266,11 @@ def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
         q_len_per_req=_Q_LEN,
         index_k_cache=plane,
         seq_lens_2d=seq_lens_2d,
-        plan=dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d, solution="deep_gemm"),
+        plan=dsa_plan(
+            page_size=_PAGE,
+            seq_lens_2d=seq_lens_2d.view(-1, _Q_LEN),
+            solution="deep_gemm",
+        ),
         solution="deep_gemm",
         slot_order="selection",
         logits_dtype=torch.float32,
@@ -1080,7 +1084,9 @@ def _k31_dsa_layer(records: list):
             output,
             *,
             prefill_topk,
+            output_gate=None,
         ):
+            assert output_gate is None
             self.records.append(prefill_topk)
             output.copy_(q)
             return output

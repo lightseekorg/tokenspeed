@@ -510,7 +510,8 @@ def test_mla_forward_takes_precomputed_qkv_a_and_projects_only_the_gate():
     assert norm["input_kv_a"].data_ptr() == precomputed[:, 8:].data_ptr()
     latent = attention._sparse_attention.call_args.args[3]
     assert latent.data_ptr() == precomputed[:, 8:].data_ptr() and latent.shape == (4, 6)
-    assert attention._gate_project_output.call_args.args[1] is gate
+    assert attention._sparse_attention.call_args.args[6] is gate
+    assert attention._gate_project_output.call_args.args[1] is None
     with pytest.raises(ValueError, match="plain BF16"):
         kimi_k31.KimiK31SparseMLAAttention.forward(
             attention,
