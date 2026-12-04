@@ -303,10 +303,12 @@ def test_adaptive_route_geometry_graph(small_case):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = run(plans[0], banks[0], x, ids, weights)
-    for sizes, tile_rows in (
-        ([448] * 8, 256),
-        ([384] * 6 + [640] * 2, 192),
-        ([448] * 8, 256),
+    for sizes in (
+        [448] * 8,
+        [384] * 6 + [640] * 2,
+        [192] + [480] * 6 + [512],
+        [0] * 7 + [3584],
+        [448] * 8,
     ):
         route_ids = torch.repeat_interleave(torch.arange(8), torch.tensor(sizes))
         ids.copy_(route_ids.reshape(2, -1).T)
@@ -319,7 +321,7 @@ def test_adaptive_route_geometry_graph(small_case):
                 for shard in range(8)
             ]
         )
-        _, _, count, tiles, _, _, fc2_tiles, _ = sort_routes(
+        gather, _, count, tiles, _, _, fc2_tiles, _ = sort_routes(
             ids,
             8,
             counts,
@@ -328,12 +330,21 @@ def test_adaptive_route_geometry_graph(small_case):
             fc2_tile_rows=256,
             adaptive_tiles=True,
         )
-        padded = sum((size + tile_rows - 1) // tile_rows * tile_rows for size in sizes)
-        assert count[0].item() == padded
-        assert count[4].item() == tile_rows
-        assert tiles[0 if tile_rows == 192 else 4].item() == padded // tile_rows
-        assert tiles[4 if tile_rows == 192 else 0].item() == 0
-        assert_equivalent(tiles[[0, 4]], fc2_tiles[[0, 4]])
+        padded192 = [(size + 191) // 192 * 192 for size in sizes]
+        padded256 = [(size + 255) // 256 * 256 for size in sizes]
+        narrow_rows = sum(a for a, b in zip(padded192, padded256) if a < b)
+        wide_rows = sum(b for a, b in zip(padded192, padded256) if a >= b)
+        wide_start = (narrow_rows + 383) // 384 * 384
+        assert count[0].item() == wide_start + wide_rows
+        assert count[4].item() == wide_start
+        assert tiles[[0, 4, 8, 12]].tolist() == [
+            narrow_rows // 192,
+            wide_rows // 256,
+            0,
+            wide_start,
+        ]
+        assert_equivalent(tiles[[0, 4, 8, 12]], fc2_tiles[[0, 4, 8, 12]])
+        assert torch.all(gather[narrow_rows:wide_start] == -1)
 
 
 @pytest.mark.parametrize("intermediate", [128, 1024])
@@ -1034,6 +1045,74 @@ def test_fc2_large_input_offset(k, route_tile_rows):
     torch.testing.assert_close(
         output[:128], torch.full_like(output[:128], k), atol=0, rtol=0
     )
+
+
+@pytest.mark.parametrize("fused_situ", [False, True])
+def test_grouped_gemm_large_output_offset(fused_situ):
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import grouped_gemm
+
+    rows, hidden, width = 256, 128, 128
+    output_start = (2**31 // width // 128 + 1) * 128
+    output_rows = output_start + rows
+    dtype = torch.float8_e4m3fn if fused_situ else torch.bfloat16
+    if torch.cuda.mem_get_info()[0] < output_rows * width * dtype.itemsize + 2**30:
+        pytest.skip("insufficient memory for a sparse far-end output probe")
+    a = torch.ones((rows, hidden), dtype=torch.float8_e4m3fn, device="cuda")
+    sf_a = torch.full((rows, hidden // 32), 127, dtype=torch.uint8, device="cuda")
+    n = 2 * width if fused_situ else width
+    weight = torch.full((1, n, hidden // 2), 0x22, dtype=torch.uint8, device="cuda")
+    sf_b = torch.full((1, n, hidden // 32), 127, dtype=torch.uint8, device="cuda")
+    expert_ids = torch.zeros(1, dtype=torch.int32, device="cuda")
+    tile_count = torch.ones_like(expert_ids)
+    input_rows = torch.zeros_like(expert_ids)
+    gather = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    expected = torch.empty((rows, width), dtype=dtype, device="cuda")
+    expected_sf = torch.empty_like(sf_a) if fused_situ else None
+    output = torch.empty((output_rows, width), dtype=dtype, device="cuda")
+    output_sf = (
+        torch.empty((output_rows, width // 32), dtype=torch.uint8, device="cuda")
+        if fused_situ
+        else None
+    )
+    output[:1].view(torch.uint8).fill_(0x55)
+    output[output_start:].view(torch.uint8).fill_(0x55)
+
+    def launch(result, scales, row_offset):
+        grouped_gemm(
+            a,
+            sf_a,
+            weight,
+            sf_b,
+            expert_ids,
+            tile_count,
+            result,
+            enable_pdl=False,
+            situ=(4.0, 25.0) if fused_situ else None,
+            output_scales=scales,
+            gather_indices=gather,
+            route_input_rows=input_rows,
+            swap_ab=True,
+            route_tile_rows=rows,
+            output_row_offset=row_offset,
+        )
+
+    launch(expected, expected_sf, None)
+    launch(
+        output,
+        output_sf,
+        torch.tensor([output_start], dtype=torch.int32, device="cuda"),
+    )
+    torch.testing.assert_close(
+        output[output_start:].view(torch.uint8),
+        expected.view(torch.uint8),
+        atol=0,
+        rtol=0,
+    )
+    assert torch.all(output[:1].view(torch.uint8) == 0x55)
+    if fused_situ:
+        torch.testing.assert_close(
+            output_sf[output_start:], expected_sf, atol=0, rtol=0
+        )
 
 
 @pytest.mark.parametrize("source_at_end", [False, True])
