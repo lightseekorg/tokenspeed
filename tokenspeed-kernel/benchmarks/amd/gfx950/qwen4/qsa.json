@@ -1,0 +1,377 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "qwen4_tp1"
+  },
+  "cases": [
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-verify-ctx90k-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            1,
+            8
+          ],
+          "dtype": "bfloat16",
+          "q_len": 4,
+          "context_tokens": 90000,
+          "kv_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5850
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-verify-ctx90k-fp8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            16,
+            32,
+            64
+          ],
+          "dtype": "bfloat16",
+          "q_len": 4,
+          "context_tokens": 90000,
+          "kv_dtype": "float8_e4m3fn"
+        },
+        "cold_cache": true,
+        "seed": 5851
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-draft-ctx90k-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            1,
+            8
+          ],
+          "dtype": "bfloat16",
+          "q_len": 1,
+          "context_tokens": 90000,
+          "kv_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5852
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-draft-ctx90k-fp8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            16,
+            32,
+            64
+          ],
+          "dtype": "bfloat16",
+          "q_len": 1,
+          "context_tokens": 90000,
+          "kv_dtype": "float8_e4m3fn"
+        },
+        "cold_cache": true,
+        "seed": 5853
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-verify-ctx1500-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            8,
+            32,
+            64
+          ],
+          "dtype": "bfloat16",
+          "q_len": 4,
+          "context_tokens": 1500,
+          "kv_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5850
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-verify-ctx1500-fp8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            64
+          ],
+          "dtype": "bfloat16",
+          "q_len": 4,
+          "context_tokens": 1500,
+          "kv_dtype": "float8_e4m3fn"
+        },
+        "cold_cache": true,
+        "seed": 5850
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-draft-ctx1500-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            8,
+            64
+          ],
+          "dtype": "bfloat16",
+          "q_len": 1,
+          "context_tokens": 1500,
+          "kv_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5850
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-draft-ctx1500-fp8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "decode",
+          "batch": [
+            64
+          ],
+          "dtype": "bfloat16",
+          "q_len": 1,
+          "context_tokens": 1500,
+          "kv_dtype": "float8_e4m3fn"
+        },
+        "cold_cache": true,
+        "seed": 5850
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-4x1k-ctx90k-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 4,
+          "extend_tokens": 1024,
+          "context_tokens": 90000,
+          "dtype": "bfloat16",
+          "kv_dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5854
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-chunk8k-ctx8k-adjacent-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 1,
+          "extend_tokens": 8192,
+          "context_tokens": 8192,
+          "dtype": "bfloat16",
+          "kv_dtype": "bfloat16",
+          "selection": "adjacent"
+        },
+        "cold_cache": true,
+        "seed": 5855
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-chunk8k-ctx20k-adjacent-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 1,
+          "extend_tokens": 8192,
+          "context_tokens": 20480,
+          "dtype": "bfloat16",
+          "kv_dtype": "bfloat16",
+          "selection": "adjacent"
+        },
+        "cold_cache": true,
+        "seed": 5856
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-chunk8k-ctx36k-adjacent-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 1,
+          "extend_tokens": 8192,
+          "context_tokens": 36864,
+          "dtype": "bfloat16",
+          "kv_dtype": "bfloat16",
+          "selection": "adjacent"
+        },
+        "cold_cache": true,
+        "seed": 5857
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-chunk8k-ctx60k-adjacent-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 1,
+          "extend_tokens": 8192,
+          "context_tokens": 61440,
+          "dtype": "bfloat16",
+          "kv_dtype": "bfloat16",
+          "selection": "adjacent"
+        },
+        "cold_cache": true,
+        "seed": 5858
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-chunk8k-ctx20k-adjacent-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 1,
+          "extend_tokens": 8192,
+          "context_tokens": 20480,
+          "dtype": "bfloat16",
+          "kv_dtype": "float8_e4m3fn",
+          "selection": "adjacent"
+        },
+        "cold_cache": true,
+        "seed": 5859
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "qwen4.attention.qsa_sparse_attention/tp1-prefill-32x500-adjacent-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "qsa_sparse_attention",
+        "parameters": {
+          "phase": "prefill",
+          "batch": 32,
+          "extend_tokens": 500,
+          "context_tokens": 500,
+          "dtype": "bfloat16",
+          "kv_dtype": "bfloat16",
+          "selection": "adjacent"
+        },
+        "cold_cache": true,
+        "seed": 5860
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    }
+  ]
+}
