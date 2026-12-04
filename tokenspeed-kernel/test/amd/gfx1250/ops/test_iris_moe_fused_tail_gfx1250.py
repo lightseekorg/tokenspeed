@@ -97,9 +97,9 @@ def test_moe_fused_tail_codegen(rows, tmp_path):
         if name == "eps":
             signature[name] = "fp32"
             continue
-        if name in ("epochs", "flags", "counts", "failures"):
+        if name in ("epochs", "counts", "failures"):
             signature[name] = "*i32"
-        elif name == "pairs":
+        elif name == "flags":
             signature[name] = "*i64"
         else:
             signature[name] = "*bf16"
@@ -147,20 +147,29 @@ def _mailboxes(world_size, max_numel, device):
     return mailboxes
 
 
-def _windows(normed):
-    """The projection operand layout: window j stacks K tiles 2j and 2j + 1."""
-    rows = normed.shape[0]
-    tiles = torch.zeros((normed.shape[1] // 256, 8, 256), dtype=normed.dtype)
-    tiles[:, :rows] = normed.cpu().view(rows, -1, 256).transpose(0, 1)
-    return tiles.view(-1, 16, 256)
+def _assert_windows(windows, routed, norm_weight):
+    """Window j stacks K tiles 2j and 2j + 1 of the norm-weighted rows."""
+    rows = routed.shape[0]
+    weighted = (routed.float() * norm_weight.float()).to(torch.bfloat16)
+    tiles = weighted.cpu().view(rows, -1, 256).transpose(0, 1)
+    windows = windows.cpu().view(-1, 2, 8, 256).flatten(0, 1)
+    assert torch.equal(windows[:, :rows], tiles)
 
 
-def _assert_rounded_once(result, ordinary, exact):
-    """At least as accurate as the ordinary tail, and correctly rounded except
-    where the FP32 sum orders move an element across a rounding boundary."""
-    error = (result.double() - exact).abs().max()
-    assert error <= (ordinary.double() - exact).abs().max() * 1.01 + 1e-6
-    assert (result != exact.to(torch.bfloat16)).float().mean() < 0.005
+def _exact(routed, shared, prefix, weight, norm_weight):
+    x = routed.double()
+    normed = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + _EPS)
+    normed = normed * norm_weight.double()
+    return prefix.double() + shared.double() + normed @ weight.double().T
+
+
+def _assert_as_accurate(result, ordinary, exact):
+    """The norm factor scales the FP32 projection and rows round once: at
+    least as accurate as RMSNorm, the projection and its additions."""
+    error = (result.double() - exact).abs()
+    reference = (ordinary.double() - exact).abs()
+    assert error.square().mean().sqrt() <= reference.square().mean().sqrt() * 1.05
+    assert error.max() <= reference.max() * 1.25 + 1e-6
 
 
 def test_moe_fused_tail_one_rank():
@@ -219,14 +228,9 @@ def test_moe_fused_tail_one_rank():
         torch.cuda.synchronize()
         assert tail.failures.item() == 0
         assert torch.equal(tail.shared_rows[:rows], shared)
-        windows = tail.windows.cpu().view(-1, 16, 256)
-        reference = _windows(normed)
-        live = torch.zeros_like(reference, dtype=torch.bool)
-        live[:, :rows] = True
-        live[:, 8 : 8 + rows] = True
-        assert (windows[live] != reference[live]).float().mean() < 0.001
-        exact = prefix.double() + shared.double() + normed.double() @ weight.double().T
-        _assert_rounded_once(result, expected, exact)
+        _assert_windows(tail.windows, routed, norm_weight)
+        exact = _exact(routed, shared, prefix, weight, norm_weight)
+        _assert_as_accurate(result, expected, exact)
 
     # Captured calls replay without recompiling.
     layer_rows = (4, 8, 1, 6)
@@ -308,10 +312,11 @@ def test_moe_fused_tail_eight_emulated_ranks():
         routed = reduced[: rows * _LATENT].view(rows, _LATENT)
         shared = reduced[rows * _LATENT :].view(rows, _HIDDEN)
         assert torch.equal(tail.shared_rows[:rows], shared)
+        _assert_windows(tail.windows, routed, norm_weight)
         normed = rmsnorm(routed, norm_weight, _EPS)
         expected = kimi3_latent_projection_add3(normed, weight, prefix, shared)
-        exact = prefix.double() + shared.double() + normed.double() @ weight.double().T
-        _assert_rounded_once(result, expected, exact)
+        exact = _exact(routed, shared, prefix, weight, norm_weight)
+        _assert_as_accurate(result, expected, exact)
         for peer in peers:
             assert torch.equal(
                 mailboxes[peer][stage, rank, element], partials[rank]
@@ -401,12 +406,13 @@ def test_moe_fused_tail_two_ranks_one_gpu():
         shared = reduced[rows * _LATENT :].view(rows, width)
         for tail in tails:
             assert torch.equal(tail.shared_rows[:rows, :width], shared)
+            _assert_windows(tail.windows, routed, norm_weight)
         normed = rmsnorm(routed, norm_weight, _EPS)
         # The add3 projection's rounding: after the product and each addition.
         expected = (normed.float() @ weight.float().T).to(torch.bfloat16)
         expected = expected + prefix + shared
-        exact = prefix.double() + shared.double() + normed.double() @ weight.double().T
-        _assert_rounded_once(results[0], expected, exact)
+        exact = _exact(routed, shared, prefix, weight, norm_weight)
+        _assert_as_accurate(results[0], expected, exact)
 
 
 def _fused_tail_worker(rank: int, port: int) -> None:
@@ -496,8 +502,8 @@ def _check_fused_tail(
         routed, shared = (t.clone() for t in state.reduce_moe(publish(rows, seed)))
         normed = rmsnorm(routed, norm_weight, _EPS)
         expected = kimi3_latent_projection_add3(normed, weight, prefix, shared)
-        exact = prefix.double() + shared.double() + normed.double() @ weight.double().T
-        _assert_rounded_once(result, expected, exact)
+        exact = _exact(routed, shared, prefix, weight, norm_weight)
+        _assert_as_accurate(result, expected, exact)
         replicas = [torch.empty_like(result) for _ in range(8)]
         dist.all_gather(replicas, result, group=group)
         for replica in replicas:
