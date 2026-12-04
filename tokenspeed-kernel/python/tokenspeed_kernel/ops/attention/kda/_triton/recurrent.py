@@ -68,14 +68,9 @@ def fused_kda_verify_conv_update_kernel(
     # The ring keeps the 3 inputs before each request's window: R = T + 3.
     R: tl.constexpr = T + 3
     T_TILES: tl.constexpr = (T + BLOCK_T - 1) // BLOCK_T
-    # One program covers up to BLOCK_T tokens of a request for one channel
-    # block (the whole window for typical decode T <= 16), so metadata loads
-    # once and every tap load issues before the first store (GB300, Kimi-K3
-    # TP8 rank, T 4, batch 64: 165 us a round faster than a program per
-    # token). Larger windows fold token tiles into grid dim 0 so BLOCK_T *
-    # BLOCK_C stays within Triton's element limit without hitting CUDA's
-    # grid.z limit; history and candidate ring rows are disjoint, so
-    # concurrent token tiles do not alias.
+    # One program covers up to BLOCK_T tokens per (request, channel block) so metadata
+    # loads once and tap reads issue before candidate stores; larger windows tile along
+    # grid dim 0 (history and candidate ring rows are disjoint).
     if T_TILES == 1:
         i_n = tl.program_id(0).to(tl.int64)
         o_t = tl.arange(0, BLOCK_T)
@@ -118,11 +113,8 @@ def fused_kda_verify_conv_update_kernel(
         i_window = o_t + i_w
         from_raw = (i_window >= 3)[:, None]
         i_raw = i_window - 3
-        # Tap i_window < 3 is ring row (head - 3 + i_window) mod R. The row
-        # index stays below R, so its INT32 math cannot wrap; it is widened
-        # before the row stride multiplies it, since the product grows with
-        # the ring's row pitch. (INT64 row math measured 40 us a round slower
-        # at a batch of 64 with T = 4.)
+        # Tap i_window < 3 lies at (head - 3 + i_window) mod R; keep modulo math in
+        # INT32 (row < R) and widen to INT64 only when multiplying by the row stride.
         i_past = head + i_raw
         i_past = tl.where(i_past < 0, i_past + R, i_past)
         b_state = tl.load(

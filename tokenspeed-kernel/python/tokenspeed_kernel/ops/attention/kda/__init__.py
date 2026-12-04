@@ -408,7 +408,7 @@ def _split_verify_beta(
 
 @dataclass(frozen=True)
 class KdaRetainedRecords:
-    """Per-layer retained decode operands: optional ``qkv_ring`` ring (``None`` when split
+    """Per-layer retained decode operands: optional ``qkv_ring`` (``None`` when split
     conv already ran), ``history``, and packed ``query_start_loc``.
     """
 
@@ -640,7 +640,7 @@ def kda_fused_paged_verify(
     conv_qkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused KDA speculative verify over paged state (and optional retained history/ring).
-    When ``retained_records`` is given, reads history from ``qkv_ring`` ring and writes
+    When ``retained_records`` is given, reads history from ``qkv_ring`` and writes
     candidates without modifying cache pages or replay state.
     """
     if (
@@ -923,7 +923,7 @@ def kda_verify_conv_update(
     bias: torch.Tensor | None = None,
     recurrent_layout: str,
 ) -> torch.Tensor:
-    """Split verify convolution producer: reads 3 taps from ``qkv_ring`` ring, computes
+    """Split verify convolution producer: reads 3 taps from ``qkv_ring``, computes
     causal depthwise conv1d + SiLU, and writes raw candidate rows back to the ring.
     """
     signature = _attention_format_signature(

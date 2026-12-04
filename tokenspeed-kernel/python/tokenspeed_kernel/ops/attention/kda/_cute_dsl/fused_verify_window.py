@@ -238,21 +238,11 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self.enable_pdl = enable_pdl
         self.heads = heads
         self.width = heads * DIM
-        # A ring whose rows of a slot are contiguous (the runtime's layout)
-        # compiles their pitch, 3 P channels, in 32-row tiles and in 64-row
-        # tiles that copy their records: a row offset then stays below
-        # R * 3 P, so INT32 math cannot wrap, and no runtime stride feeds the
-        # tap addresses (GB300, Kimi-K3 TP8 rank, T 4: batch-1 and batch-4
-        # rounds 5 to 6 us faster). Other tiles and row pitches take an
-        # INT64 runtime stride: compiled, a 64-row tile that loads its
-        # records itself made a batch-16 round 28 us slower.
+        # Compile contiguous row pitch as an INT32 constant when enabled to avoid
+        # INT64 stride math on tap/ring addresses (row < R = W + 3 cannot overflow).
         self.row_pitch = 3 * self.width if compile_row_pitch else None
-        # 64- and 128-row tiles stage their ring rows in shared memory and
-        # write them in 16-byte copies after the gate projection's barrier:
-        # whole lines per copy, instead of 2-byte stores per thread and token
-        # (a batch-16 T 4 round 2% faster on GB300). 32-row tiles store per
-        # thread; staged, a batch-1 round was 0.5% slower. Candidate t's
-        # 3 VT inputs lie at ``token_ring + t * 3 VT``.
+        # Stage raw QKV ring rows in SMEM for 64/128-row tiles so stores coalesce into
+        # 16-byte writes after the barrier; candidate t sits at ``token_ring + t * 3 * VT``.
         self.stage_ring = value_tile_rows >= 64
         if self.stage_ring:
             self.token_ring = _round_up(self.token_elems, 64)
@@ -534,18 +524,9 @@ class FusedVerifyWindow(RecoverSsmVerify):
         channels = []
         tap_words = []
         past_values = []
-        # The slot's ring keeps the 3 inputs before the window at rows
-        # (head - 3 + i) mod R, R = W + 3, and takes candidate t at row
-        # (head + t) mod R. The row index stays below R, so its INT32 math
-        # cannot wrap (``_ring_row_offset`` scales it).
-        # Padding rows see a zero history, as the split producer's do, and
-        # touch no ring: their tap loads read channel c of this layer's
-        # convolution weights (4 * channels BF16 values, which no launch
-        # writes while it verifies) at row pitch 0, and the values are
-        # discarded. So a padding row never reads a live request's rows
-        # (slot 0 included) or an empty ring. The loads themselves stay
-        # plain: in this kernel predicated loads measured 10 to 35 us a
-        # round slower.
+        # Slot ring layout: 3 prior taps at (head - 3 + i) mod R, candidate t at (head + t) mod R.
+        # Padding rows redirect tap loads to read-only conv_weights at stride 0 (discarded)
+        # rather than predicating, so they never touch live slots or an empty ring.
         R = W + CONV_TAPS - 1
         has_history = live
         history = qkv_ring + slot * qkv_ring_slot_stride
@@ -1468,6 +1449,7 @@ def fused_verify_window(
         query_start_loc.dtype,
         state_indices.dtype,
         _smem_floor(ctas, mixed_qkv.device),
+        # Compile row pitch only where register pressure allows (32-row or copy-records 64-row).
         qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2]
         and (value_tile_rows == 32 or copy_records),
         copy_records,

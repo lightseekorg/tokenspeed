@@ -216,10 +216,8 @@ class FusedVerifyStep:
         self.fp32_checkpoint = fp32_checkpoint
         self.packed_history = packed_history
         self.width = heads * THREADS
-        # A ring whose rows of a slot are contiguous (the runtime's layout)
-        # compiles their pitch, 3 P channels: a row offset then stays below
-        # QKV_RING_ROWS * 3 P, so INT32 math cannot wrap, and no runtime stride
-        # feeds the tap addresses. Other row pitches are INT64 runtime values.
+        # Compile contiguous row pitch as an INT32 constant to avoid INT64 stride math
+        # on tap/ring addresses (row < QKV_RING_ROWS cannot overflow).
         self.row_pitch = 3 * self.width if contiguous_rows else None
         # Checkpoint, convolution and gate vectors, reduction partials and copy barriers.
         self.smem_bytes = 4 * (THREADS * THREADS + 4 * THREADS + 4 * WARPS) + 128
@@ -586,18 +584,9 @@ class FusedVerifyStep:
                 q_taps = _ldg_bf16x4((conv_weights + q_channel * CONV_TAPS).toint())
                 k_taps = _ldg_bf16x4((conv_weights + k_channel * CONV_TAPS).toint())
                 v_taps = _ldg_bf16x4((conv_weights + v_channel * CONV_TAPS).toint())
-                # The slot's ring: the 3 previous inputs are rows
-                # (head - 3 + i) mod QKV_RING_ROWS. The row index stays below
-                # QKV_RING_ROWS, so its INT32 math cannot wrap; the row pitch is
-                # compiled for contiguous rows, else an INT64 runtime stride
-                # (``_ring_row_offset``). Only a live request touches
-                # its slot: padding rows read a zero history and write no row,
-                # so they never reach a live request's rows (slot 0 included)
-                # or an empty ring. The loads are predicated rather than under
-                # a branch on the request-uniform ``live``, which would split
-                # them from the weight and row loads into dependent memory
-                # round trips. A live head already lies in the ring; the clamp
-                # keeps any head's addresses inside the slot.
+                # Slot ring layout: 3 prior taps at (head - 3 + i) mod QKV_RING_ROWS.
+                # Predicated loads keep tap fetches pipelined with weight loads while
+                # preventing padding rows from touching live slots; clamping bounds any head.
                 history = qkv_ring + Int64(slot) * qkv_ring_slot_stride
                 first_row = cutlass.min(
                     cutlass.max(qkv_ring_head, Int32(0)), Int32(QKV_RING_ROWS - 1)
