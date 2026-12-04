@@ -381,8 +381,11 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
 def test_fused_window_serves_small_batches_and_whole_head_tiles(
     window, batch, heads, fused
 ):
-    """Windows of 2 to 16 tokens fuse up to 16 requests; past that only those
-    whose batch gets whole-head tiles do."""
+    """Fused-window selection by batch, window and head count.
+
+    Windows of 2 to 16 tokens fuse up to 16 requests; past that only those
+    whose batch gets whole-head tiles do.
+    """
     assert (
         kda_fused_paged_verify_fuses_producers(
             torch.bfloat16,
