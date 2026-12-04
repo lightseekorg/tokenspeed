@@ -179,16 +179,18 @@ def multimem_view(rows: int, width: int, group_name: str) -> torch.Tensor | None
     return buf[:rows]
 
 
-def multimem_all_reduce_staged(view: torch.Tensor, group_name: str) -> torch.Tensor:
-    """In-switch (ld_reduce) sum all-reduce of a staged view, in place.
+def multimem_multicast_address(view: torch.Tensor, group_name: str) -> int:
+    """The multicast address of a staged view's first element.
+
+    A kernel that loads it with ``multimem.ld_reduce`` sums every rank's copy
+    in the switch, as ``multimem_all_reduce_staged`` does.
 
     Args:
-        view: A view from ``multimem_stage`` or ``multimem_view``; every rank
-            must call with its own view of the same shape, in lockstep.
+        view: A view from ``multimem_stage`` or ``multimem_view``.
         group_name: The same group name the view was taken with.
 
     Returns:
-        The reduced view (same storage as the input).
+        The address, valid until the staging buffer is replaced.
 
     Raises:
         RuntimeError: ``view`` is not a contiguous view of the current staging
@@ -205,8 +207,27 @@ def multimem_all_reduce_staged(view: torch.Tensor, group_name: str) -> torch.Ten
             "multimem_all_reduce_staged takes a contiguous view of the current "
             "staging buffer"
         )
+    return handle.multicast_ptr + view.data_ptr() - buf.data_ptr()
+
+
+def multimem_all_reduce_staged(view: torch.Tensor, group_name: str) -> torch.Tensor:
+    """In-switch (ld_reduce) sum all-reduce of a staged view, in place.
+
+    Args:
+        view: A view from ``multimem_stage`` or ``multimem_view``; every rank
+            must call with its own view of the same shape, in lockstep.
+        group_name: The same group name the view was taken with.
+
+    Returns:
+        The reduced view (same storage as the input).
+
+    Raises:
+        RuntimeError: ``view`` is not a contiguous view of the current staging
+            buffer (a tensor of its own, or a view of a buffer since replaced).
+    """
+    handle = _HANDLES[(view.device.index, view.shape[1], group_name)]
     nvidia_multimem_all_reduce(
-        handle.multicast_ptr + view.data_ptr() - buf.data_ptr(),
+        multimem_multicast_address(view, group_name),
         handle.signal_pad_ptrs_dev,
         handle.signal_pad_size,
         view.numel(),
@@ -221,5 +242,6 @@ __all__ = [
     "multimem_prealloc",
     "multimem_stage",
     "multimem_view",
+    "multimem_multicast_address",
     "multimem_all_reduce_staged",
 ]
