@@ -440,7 +440,6 @@ class AttnResRowJunction:
             out_norm_weight,
             int(num_blocks),
             float(rms_eps),
-            pdl_enabled(),
         )
         return self.hidden[: partial.shape[0]]
 
@@ -463,6 +462,5 @@ class AttnResRowJunction:
             self.flag_peers,
             self.flag_ctas,
             self.rank,
-            pdl_enabled(),
         )
         return self.gathered[:rows]

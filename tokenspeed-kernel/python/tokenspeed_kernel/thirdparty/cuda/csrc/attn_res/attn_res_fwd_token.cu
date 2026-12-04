@@ -1439,7 +1439,6 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
   };
 
   arm();
-  cudaGridDependencySynchronize();
   cudaTriggerProgrammaticLaunchCompletion();
   // The local sources load while the ranks meet.
   if (static_cast<int>(blockIdx.x) < rows) stage(blockIdx.x);
@@ -1497,7 +1496,6 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_gather_kernel(
     const uint4* __restrict__ owned, long long gathered_multicast,
     const long long* __restrict__ flag_peers, int rank, int first_row, int rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
-  cudaGridDependencySynchronize();
   cudaTriggerProgrammaticLaunchCompletion();
   rank_barrier<false>(flag_peers, rank);
   __syncthreads();
@@ -1518,9 +1516,8 @@ struct RowsJunction {
 
   static auto kernel() { return attn_res_rows_junction_kernel<N, HAS_DELTA>; }
 
-  // Launches ``a.ctas`` CTAs on the current device ``dev``.
-  static cudaError_t launch(const RowsJunctionArgs& a, int dev, cudaStream_t stream,
-                            bool enable_pdl) {
+  // Launches ``a.ctas`` CTAs on the current device ``dev``, after all earlier work on ``stream``.
+  static cudaError_t launch(const RowsJunctionArgs& a, int dev, cudaStream_t stream) {
     static bool allowed[64] = {};
     if (!(dev >= 0 && dev < 64 && allowed[dev])) {
       const cudaError_t status =
@@ -1535,11 +1532,6 @@ struct RowsJunction {
     config.blockDim = dim3(JUNCTION_THREADS, 1, 1);
     config.dynamicSmemBytes = SMEM_BYTES;
     config.stream = stream;
-    cudaLaunchAttribute attrs[1];
-    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attrs[0].val.programmaticStreamSerializationAllowed = 1;
-    config.attrs = attrs;
-    config.numAttrs = enable_pdl ? 1 : 0;
     return cudaLaunchKernelEx(&config, kernel(), a.partial_multicast, a.hidden_multicast,
                               a.flag_peers, a.column_peers, a.rank, a.first_row, a.rows,
                               a.block_residual, a.layer_residual, a.res_weight, a.rms_weight,
@@ -1588,26 +1580,21 @@ cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delt
 }
 
 cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool has_delta,
-                                       int dev, cudaStream_t stream, bool enable_pdl) {
+                                       int dev, cudaStream_t stream) {
   cudaError_t status = cudaErrorInvalidValue;
   attn_res_token::with_junction<attn_res_token::RowsJunction>(N, has_delta, [&](auto variant) {
-    status = decltype(variant)::launch(args, dev, stream, enable_pdl);
+    status = decltype(variant)::launch(args, dev, stream);
   });
   return status;
 }
 
 cudaError_t run_rows_gather(const bf16_t* owned, long long gathered_multicast,
                             const long long* flag_peers, int rank, int first_row, int rows,
-                            int ctas, cudaStream_t stream, bool enable_pdl) {
+                            int ctas, cudaStream_t stream) {
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(ctas, 1, 1);
   config.blockDim = dim3(attn_res_token::JUNCTION_THREADS, 1, 1);
   config.stream = stream;
-  cudaLaunchAttribute attrs[1];
-  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = 1;
-  config.attrs = attrs;
-  config.numAttrs = enable_pdl ? 1 : 0;
   return cudaLaunchKernelEx(&config, attn_res_token::rows_gather_kernel,
                             reinterpret_cast<const uint4*>(owned), gathered_multicast, flag_peers,
                             rank, first_row, rows);

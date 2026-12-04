@@ -85,11 +85,11 @@ struct RowsJunctionArgs {
   float rms_eps;
 };
 
-// Launches on the current device ``dev``; the sum is a delta for ``layer_residual`` with ``has_delta``.
+// Launches on the current device ``dev`` without PDL, so peers store into this rank's buffers only after its earlier kernels.
 cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool has_delta,
-                                       int dev, cudaStream_t stream, bool enable_pdl);
+                                       int dev, cudaStream_t stream);
 
 // Multicasts this rank's ``rows`` rows at ``first_row`` into every rank's copy, with the row junction's barrier.
 cudaError_t run_rows_gather(const bf16_t* owned, long long gathered_multicast,
                             const long long* flag_peers, int rank, int first_row, int rows,
-                            int ctas, cudaStream_t stream, bool enable_pdl);
+                            int ctas, cudaStream_t stream);

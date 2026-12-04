@@ -322,8 +322,7 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
                             Optional<TensorView> column_peers, int64_t rank,
                             TensorView layer_residual, bool has_delta, TensorView block_residual,
                             TensorView res_weight, TensorView rms_weight,
-                            TensorView out_norm_weight, int64_t num_blocks, double rms_eps,
-                            bool enable_pdl) {
+                            TensorView out_norm_weight, int64_t num_blocks, double rms_eps) {
   cudaSetDevice(partial.device().device_id);
   const int64_t T = partial.size(0);
   const int N = static_cast<int>(num_blocks) + 1;
@@ -386,8 +385,8 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
       7168,
       static_cast<int>(T * 7168),
       static_cast<float>(rms_eps)};
-  const cudaError_t status = run_attn_res_rows_junction(args, N, has_delta, dev,
-                                                        get_stream(partial.device()), enable_pdl);
+  const cudaError_t status =
+      run_attn_res_rows_junction(args, N, has_delta, dev, get_stream(partial.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "attn_res_rows_junction: launch failed: " << cudaGetErrorString(status);
 }
@@ -395,7 +394,7 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
 // Every rank's owned rows of a T-row tensor, multicast into ``gathered`` with the row junction's flags.
 void attn_res_rows_gather(TensorView owned, TensorView gathered, int64_t gathered_multicast,
                           int64_t rows_total, TensorView flag_peers, int64_t flag_ctas,
-                          int64_t rank, bool enable_pdl) {
+                          int64_t rank) {
   cudaSetDevice(owned.device().device_id);
   const int64_t T = rows_total;
   TVM_FFI_ICHECK(T >= 1 && gathered.ndim() == 2 && gathered.size(0) >= T &&
@@ -421,7 +420,7 @@ void attn_res_rows_gather(TensorView owned, TensorView gathered, int64_t gathere
       reinterpret_cast<const bf16_t*>(owned.data_ptr()), static_cast<long long>(gathered_multicast),
       reinterpret_cast<const long long*>(flag_peers.data_ptr()), static_cast<int>(rank),
       static_cast<int>(first_row), static_cast<int>(rows), static_cast<int>(ctas),
-      get_stream(owned.device()), enable_pdl);
+      get_stream(owned.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "attn_res_rows_gather: launch failed: " << cudaGetErrorString(status);
 }

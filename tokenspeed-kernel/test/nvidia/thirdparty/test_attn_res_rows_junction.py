@@ -70,7 +70,9 @@ def group():
     owns = not dist.is_initialized()
     if owns:
         dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=20))
-    supported = torch.tensor([int(multimem_available())], dtype=torch.int32, device=device)
+    supported = torch.tensor(
+        [int(multimem_available())], dtype=torch.int32, device=device
+    )
     dist.all_reduce(supported, op=dist.ReduceOp.MIN)
     if not supported.item():
         pytest.skip("multimem is unavailable on some rank")
@@ -148,7 +150,9 @@ def test_row_junction_keeps_the_bits_of_the_all_reduce_and_attn_res(
     )
     first, count = AttnResRowJunction.owned_rows(rows, dist.get_rank())
     width = H // AttnResRowJunction.RANKS
-    expected_columns = residual[:, dist.get_rank() * width : (dist.get_rank() + 1) * width]
+    expected_columns = residual[
+        :, dist.get_rank() * width : (dist.get_rank() + 1) * width
+    ]
     for scatter in (True, False):
         junction.columns.fill_(0)
         layer = (
@@ -171,7 +175,9 @@ def test_row_junction_keeps_the_bits_of_the_all_reduce_and_attn_res(
         torch.cuda.synchronize()
         dist.barrier()
         what = f"{rows} rows, {sources} sources, delta {has_delta}, spread {spread}, scatter {scatter}"
-        _agree(_same_bits(layer, residual[first : first + count]), f"residual at {what}")
+        _agree(
+            _same_bits(layer, residual[first : first + count]), f"residual at {what}"
+        )
         _agree(_same_bits(hidden, mixed), f"mix at {what}")
         columns = junction.columns[:rows]
         _agree(
