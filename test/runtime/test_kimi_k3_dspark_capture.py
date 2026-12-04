@@ -258,8 +258,13 @@ def test_dspark_set_cache_pool_clears_k3_latent_planes(monkeypatch) -> None:
 
     drafter = DSpark.__new__(DSpark)
     drafter.model = model
-    monkeypatch.setattr(DFlash, "set_cache_pool", lambda self, pool: None)
+    forwarded: list[object] = []
+    monkeypatch.setattr(
+        DFlash, "set_cache_pool", lambda self, pool: forwarded.append(pool)
+    )
 
-    drafter.set_cache_pool(None)
+    sentinel_pool = object()
+    drafter.set_cache_pool(sentinel_pool)
     assert model._latent_planes is None
     assert model._latent_planes_key is None
+    assert forwarded == [sentinel_pool]

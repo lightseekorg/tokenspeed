@@ -59,6 +59,7 @@ from tokenspeed.runtime.models.dflash2_domino import domino_propose
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 # The candidates a block's slots choose among. The corrector only proposes
@@ -129,6 +130,12 @@ class DFlash2Domino(DFlash):
         # Each sampled pick's logits over the whole vocabulary, -inf off the
         # pool; allocated by bind_sampling_backend.
         self._pick_logits: torch.Tensor | None = None
+
+    @override
+    def set_cache_pool(self, token_to_kv_pool: CachePool | None) -> None:
+        """Drop cached MLA draft plane pointers before rebinding the pool."""
+        self.model.clear_latent_planes()
+        super().set_cache_pool(token_to_kv_pool)
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:

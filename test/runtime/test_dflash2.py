@@ -1659,14 +1659,25 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
             untouched = ref_buf[:, 0, 0] == sentinel
             assert torch.all(fused_buf[untouched] == sentinel)
 
-        # Rebinding the cache pool through DFlash2 drops cached plane pointers.
+        # Rebinding the cache pool through DFlash2 or DFlash2Domino drops
+        # cached plane pointers and forwards the replacement pool to DFlash.
+        from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+
         assert model._latent_planes is not None
-        drafter = DFlash2.__new__(DFlash2)
-        drafter.model = model
-        monkeypatch.setattr(DFlash, "set_cache_pool", lambda self, pool: None)
-        drafter.set_cache_pool(None)
-        assert model._latent_planes is None
-        assert model._latent_planes_key is None
+        forwarded: list[object] = []
+        monkeypatch.setattr(
+            DFlash, "set_cache_pool", lambda self, pool: forwarded.append(pool)
+        )
+        for drafter_cls in (DFlash2, DFlash2Domino):
+            model._latent_planes = object()
+            model._latent_planes_key = ("sentinel",)
+            drafter = drafter_cls.__new__(drafter_cls)
+            drafter.model = model
+            sentinel_pool = object()
+            drafter.set_cache_pool(sentinel_pool)
+            assert model._latent_planes is None
+            assert model._latent_planes_key is None
+            assert forwarded[-1] is sentinel_pool
     finally:
         torch.set_default_dtype(prev_dtype)
 
