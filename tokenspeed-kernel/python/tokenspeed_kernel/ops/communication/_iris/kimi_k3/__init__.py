@@ -312,6 +312,21 @@ class K3IrisState:
             if self.lamport is not None
             else None
         )
+        # CDNA5's decode MoE tail reduces through the generic all-reduce's mailbox.
+        self.fused_tail = None
+        if (
+            current_platform().is_cdna5
+            and all_reduce.world_size == 8
+            and all_reduce.producer is not None
+            and all_reduce.lamport is not None
+        ):
+            from tokenspeed_kernel.ops.communication._iris.kimi_k3.moetail_fused import (
+                K3FusedTail,
+            )
+
+            self.fused_tail = K3FusedTail(
+                all_reduce.lamport, all_reduce.device, k=_K3_LATENT, n=_K3_HIDDEN
+            )
 
     def _lamport_moe_shapes(self, shapes: tuple[tuple[int, ...], ...]) -> bool:
         return (
@@ -547,6 +562,70 @@ class K3IrisState:
             NUM_STAGES=lamport.NUM_STAGES,
             PEER_SIGNAL_STORE_CACHE=iris_arch_policy().peer_signal_store,
             num_warps=lamport.NUM_SUBGROUPS,
+        )
+
+    def can_moe_fused_tail(
+        self,
+        outputs: tuple[torch.Tensor, ...],
+        prefix: torch.Tensor,
+        projection_weight: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+    ) -> bool:
+        """Whether ``moe_fused_tail`` serves these routed and shared partials."""
+        if (
+            self.fused_tail is None
+            or len(outputs) != 2
+            or norm_weight is None
+            or not self.all_reduce.owns_outputs(outputs)
+        ):
+            return False
+        routed, shared = outputs
+        rows = routed.shape[0] if routed.ndim == 2 else 0
+        return (
+            self.fused_tail.can_run(rows)
+            and routed.shape == (rows, _K3_LATENT)
+            and shared.shape == prefix.shape == (rows, _K3_HIDDEN)
+            and projection_weight.shape == (_K3_HIDDEN, _K3_LATENT)
+            and projection_weight.is_contiguous()
+            and norm_weight.shape == (_K3_LATENT,)
+            and norm_weight.is_contiguous()
+            and all(
+                t.dtype == torch.bfloat16 and t.device == self.all_reduce.device
+                for t in (prefix, projection_weight, norm_weight)
+            )
+            and prefix.stride(-1) == 1
+        )
+
+    def moe_fused_tail(
+        self,
+        outputs: tuple[torch.Tensor, ...],
+        prefix: torch.Tensor,
+        projection_weight: torch.Tensor,
+        *,
+        norm_weight: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        """Return ``prefix + rmsnorm(routed) @ projection_weight.T + shared`` for decode rows.
+
+        ``outputs`` are this rank's routed and shared partials in the producer
+        buffer; ``routed`` and ``shared`` are their sums over ranks. Collective:
+        every rank makes the same call, in place of ``reduce_moe``.
+        """
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            iris_arch_policy,
+        )
+
+        assert self.can_moe_fused_tail(outputs, prefix, projection_weight, norm_weight)
+        if eps <= 0.0:
+            raise ValueError("The fused MoE tail needs a positive RMSNorm epsilon")
+        return self.fused_tail.run(
+            self.all_reduce.producer.data,
+            outputs[0].shape[0],
+            prefix,
+            projection_weight,
+            norm_weight,
+            eps,
+            peer_signal_store=iris_arch_policy().peer_signal_store,
         )
 
     def can_moe_gather_tail(
