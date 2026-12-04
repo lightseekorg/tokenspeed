@@ -312,7 +312,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # layer has read them. A verify round applies the count only within
         # [0, capacity - window]; past that its prepare folds the records.
         self._replay_state: torch.Tensor | None = None
-        # The count column of _replay_state, as the records' readers take it.
+        # Non-owning view into column 0 of _replay_state (_replay_state[:, :1],
+        # stride=(2, 1)), not a separate allocation. Sharing one [slots, 2]
+        # buffer with ring_state (column 1) keeps both fields paired so commit,
+        # fold, and slot reset update or clear them together; this alias exposes
+        # the count column to KdaRetainedHistory readers.
         self._replay_length: torch.Tensor | None = None
         # INT32 [max_bs, 2]: the prepare's per-row snapshot of the applied
         # count and the ring row of the first candidate, which the round's
