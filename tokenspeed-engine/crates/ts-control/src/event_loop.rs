@@ -655,6 +655,10 @@ pub struct Subsystems {
     /// on the executors' reports every round, and flushes delete the tier's
     /// namespace. `None` without the tier.
     pub l3: Option<ts_l3::Executor>,
+    /// With peer prefix sharing, this rank's part of it: started over the
+    /// loop's scheduler, which its endpoint serves between rounds. `None`
+    /// without. Declared before `disk` to match [`EventLoop`] drop order.
+    pub peer: Option<Peer>,
     /// With the Disk tier (`docs/rfcs/0006-disk-tier.md`), this rank's
     /// executor and file: the replica agrees on what the executors finished
     /// every round. `None` without the tier, which excludes L3.
@@ -664,10 +668,6 @@ pub struct Subsystems {
     /// With a shared L2 pool as the Host tier, this rank's client of the
     /// pool's owner. `None` without one.
     pub shared_l2: Option<Box<dyn PoolClient + Send>>,
-    /// With peer prefix sharing, this rank's part of it: started over the
-    /// loop's scheduler, which its endpoint serves between rounds. `None`
-    /// without.
-    pub peer: Option<Peer>,
 }
 
 /// Fences issued through the forward queue, and the prefix every replica

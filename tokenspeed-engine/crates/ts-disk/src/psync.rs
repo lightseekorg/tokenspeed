@@ -45,11 +45,11 @@ static LOGGED_BOUNCE_FALLBACK: AtomicBool = AtomicBool::new(false);
 /// - `Direct`: try raw `pread`/`pwrite`. If `O_DIRECT` returns `EFAULT` on a
 ///   mapped range (e.g. device-pinned `VM_PFNMAP`/`VM_IO` host memory or a
 ///   mid-piece VMA boundary), demote the piece to `Bounce` and retry the
-///   remaining suffix through the worker's anonymous mmap bounce buffer. An
-///   `EFAULT` on an unmapped range propagates `IoError::Os(EFAULT)` without
-///   touching the caller address.
+///   remaining suffix through the worker's `memfd`-backed bounce buffer
+///   (`BounceMemory`). An `EFAULT` on an unmapped range propagates
+///   `IoError::Os(EFAULT)` without touching the caller address.
 /// - `Bounce`: stage subsequent chunks for this piece through the worker's
-///   anonymous mmap bounce buffer.
+///   `memfd`-backed bounce buffer (`BounceMemory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PieceIoState {
     Direct,

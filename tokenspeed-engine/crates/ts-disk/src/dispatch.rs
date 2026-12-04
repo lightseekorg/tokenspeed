@@ -27,7 +27,6 @@
 //! then take at most `write_depth` of the `depth` requests in flight.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
@@ -56,7 +55,7 @@ pub(crate) fn report(finished: Finished) -> bool {
 /// Like [`report`], invoking `on_panic` as soon as each callback panic is
 /// caught so callers can record fault state before later callbacks run.
 pub(crate) fn report_with_on_panic(finished: Finished, on_panic: impl FnMut()) -> bool {
-    let Some(payload) = report_catching_with_on_panic(finished, on_panic) else {
+    let Some(payload) = report_catching_with_on_panic(finished, on_panic, discard_panic) else {
         return false;
     };
     if !thread::panicking() {
@@ -74,14 +73,17 @@ pub(crate) fn report_with_on_panic(finished: Finished, on_panic: impl FnMut()) -
 
 /// Deliver every callback in `finished` without unwinding, returning the first
 /// caught panic payload (if any) so callers can drain in-flight kernel I/O
-/// before resuming the unwind.
+/// before resuming the unwind. Secondary panic payloads are forgotten via
+/// [`forget_opaque_panic`] rather than running arbitrary user destructors on
+/// the worker thread before sibling I/O retires.
 pub(crate) fn report_catching(finished: Finished) -> Option<Box<dyn std::any::Any + Send>> {
-    report_catching_with_on_panic(finished, || {})
+    report_catching_with_on_panic(finished, || {}, forget_opaque_panic)
 }
 
 fn report_catching_with_on_panic(
     finished: Finished,
     mut on_panic: impl FnMut(),
+    mut dispose_secondary: impl FnMut(Box<dyn std::any::Any + Send>),
 ) -> Option<Box<dyn std::any::Any + Send>> {
     let mut first_panic = None;
     for (done, report) in finished {
@@ -96,7 +98,7 @@ fn report_catching_with_on_panic(
                         "additional disk completion callback panicked"
                     );
                 });
-                discard_panic(payload);
+                dispose_secondary(payload);
             }
         }
     }
@@ -135,17 +137,16 @@ pub(crate) fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
 }
 
 pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
-    // A panic payload can have a destructor that panics as well.
+    // Caller-side disposal: run Drop inside catch_unwind so a panicking
+    // destructor cannot double-panic, and forget any secondary opaque payload.
     if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         let msg = if let Some(&s) = secondary.downcast_ref::<&'static str>() {
-            Cow::Borrowed(s)
+            std::borrow::Cow::Borrowed(s)
         } else if let Some(s) = secondary.downcast_ref::<String>() {
-            Cow::Owned(s.clone())
+            std::borrow::Cow::Owned(s.clone())
         } else {
-            Cow::Borrowed("<non-string panic payload>")
+            std::borrow::Cow::Borrowed("<non-string panic payload>")
         };
-        // Forget opaque payloads before logging so a panicking subscriber
-        // cannot unwind and execute the secondary payload's Drop either.
         forget_opaque_panic(secondary);
         log_error_contained(|| {
             tracing::error!(
@@ -490,21 +491,30 @@ impl Shared {
         self.unretired.load(Ordering::Acquire)
     }
 
-    /// Tell every thread the queues changed.
-    pub(crate) fn wake(&self) {
+    /// Tell every thread the queues changed, returning any fatal eventfd error.
+    pub(crate) fn try_wake(&self) -> io::Result<()> {
         self.work.notify_all();
         if let Some(eventfd) = &self.eventfd {
-            if let Err(error) = notify_eventfd(eventfd.as_raw_fd()) {
-                log_error_contained(|| {
-                    tracing::error!(%error, "signalling the disk executor eventfd failed");
-                });
-            }
+            notify_eventfd(eventfd.as_raw_fd())?;
+        }
+        Ok(())
+    }
+
+    /// Tell every thread the queues changed.
+    pub(crate) fn wake(&self) {
+        if let Err(error) = self.try_wake() {
+            log_error_contained(|| {
+                tracing::error!(%error, "signalling the disk executor eventfd failed");
+            });
         }
     }
 }
 
+const MAX_EVENTFD_EINTR_RETRIES: usize = 64;
+
 fn notify_eventfd(fd: RawFd) -> io::Result<()> {
     let one = 1u64.to_ne_bytes();
+    let mut eintr_retries = 0usize;
     loop {
         // SAFETY: the fd is owned by Shared and the stack array holds eight bytes.
         let written = unsafe { libc::write(fd, one.as_ptr().cast(), one.len()) };
@@ -517,7 +527,10 @@ fn notify_eventfd(fd: RawFd) -> io::Result<()> {
             io::Error::new(io::ErrorKind::InvalidData, "short eventfd transfer")
         };
         match error.kind() {
-            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::Interrupted if eintr_retries < MAX_EVENTFD_EINTR_RETRIES => {
+                eintr_retries += 1;
+                continue;
+            }
             // A saturated counter already has a wake-up pending.
             io::ErrorKind::WouldBlock => return Ok(()),
             _ => return Err(error),

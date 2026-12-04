@@ -203,36 +203,48 @@ impl Buffers {
                         iov_len: pool.size(),
                     },
                 });
-            let bounce_buffer = match bounce_buffer {
-                Some(candidate) if !candidates.is_empty() => {
-                    let eligible = match bounce_eligible {
-                        Some(eligible) => eligible,
-                        None => {
-                            let probe = probe_piece(
-                                candidate.buffer,
-                                candidate.buffer.iov_len,
-                                &mut register,
-                                &mut unregister,
-                            )?;
-                            let eligible = matches!(
-                                probe,
-                                PieceProbe::ConfirmedDirect | PieceProbe::FirstPage
-                            );
-                            bounce_eligible = Some(eligible);
-                            eligible
-                        }
-                    };
+            let bounce_buffer = match (bounce_buffer, bounce_eligible) {
+                (_, Some(false)) => None,
+                (Some(candidate), None) if !candidates.is_empty() => {
+                    let probe = probe_piece(
+                        candidate.buffer,
+                        candidate.buffer.iov_len,
+                        &mut register,
+                        &mut unregister,
+                    )?;
+                    let eligible =
+                        matches!(probe, PieceProbe::ConfirmedDirect | PieceProbe::FirstPage);
+                    bounce_eligible = Some(eligible);
                     eligible.then_some(candidate)
                 }
-                other => other,
+                (other, _) => other,
             };
-            let skip_full_registration = candidates.len() == buffers.len()
-                && bounce_buffer.is_none()
-                && is_unfixed_fallback_errno(error.raw_os_error());
+            let has_partial_probes = !full_probed && probes.contains(&PieceProbe::FirstPage);
+            let same_as_bulk = candidates.len() == buffers.len() && bounce_buffer.is_none();
+            if same_as_bulk
+                && has_partial_probes
+                && is_mapping_eligibility_errno(error.raw_os_error())
+            {
+                // Bulk registration failed with an error that can identify an
+                // unsupported VMA beyond a piece's first page. Probe partially
+                // checked pieces in full before size-ordered prefix search so
+                // an ineligible smaller piece cannot exclude larger valid ones.
+                for (&buffer, probe) in buffers.iter().zip(&mut probes) {
+                    if *probe == PieceProbe::FirstPage {
+                        *probe =
+                            probe_piece(buffer, buffer.iov_len, &mut register, &mut unregister)?;
+                    }
+                }
+                full_probed = true;
+                continue;
+            }
+            let skip_full_registration =
+                same_as_bulk && is_unfixed_fallback_errno(error.raw_os_error());
             candidates.extend(bounce_buffer);
             match register_candidates(
                 &mut candidates,
                 skip_full_registration,
+                has_partial_probes,
                 &mut register,
                 &mut unregister,
             ) {
@@ -240,8 +252,18 @@ impl Buffers {
                     candidates.truncate(count);
                     break candidates;
                 }
-                Err(error) if error.raw_os_error() == Some(libc::EFAULT) && !full_probed => {
-                    // A first-page probe can miss a mapping boundary within a piece.
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EFAULT)
+                        && candidates.len() == 1
+                        && candidates[0].piece_index.is_none() =>
+                {
+                    break Vec::new();
+                }
+                Err(error)
+                    if has_partial_probes && is_mapping_eligibility_errno(error.raw_os_error()) =>
+                {
+                    // A first-page probe can miss a mapping boundary or
+                    // unsupported VMA within a piece.
                     for (&buffer, probe) in buffers.iter().zip(&mut probes) {
                         if *probe == PieceProbe::FirstPage {
                             *probe = probe_piece(
@@ -277,14 +299,16 @@ impl Buffers {
         }
         let bounce_fixed = matches!(bounce_route, PieceRoute::BounceFixed(_));
         let fixed_count = fixed.len() - usize::from(bounce_fixed);
-        tracing::warn!(
-            %error,
-            fixed = fixed_count,
-            direct_unfixed = buffers.len() - fixed_count - bounce_count,
-            bounce_fixed = if bounce_fixed { bounce_count } else { 0 },
-            bounce_unfixed = if bounce_fixed { 0 } else { bounce_count },
-            "io_uring buffer routes after bulk registration failed"
-        );
+        dispatch::log_error_contained(|| {
+            tracing::warn!(
+                %error,
+                fixed = fixed_count,
+                direct_unfixed = buffers.len() - fixed_count - bounce_count,
+                bounce_fixed = if bounce_fixed { bounce_count } else { 0 },
+                bounce_unfixed = if bounce_fixed { 0 } else { bounce_count },
+                "io_uring buffer routes after bulk registration failed"
+            );
+        });
         Ok(Self {
             piece_routes,
             bounce_pool,
@@ -307,10 +331,12 @@ impl Buffers {
             self.bounce_pool = Some(map_bounce_pool(depth, max_io_bytes)?);
         }
         *route = self.bounce_route;
-        tracing::warn!(
-            piece,
-            "io_uring O_DIRECT hit EFAULT; staging piece through bounce buffer"
-        );
+        dispatch::log_error_contained(|| {
+            tracing::warn!(
+                piece,
+                "io_uring O_DIRECT hit EFAULT; staging piece through bounce buffer"
+            );
+        });
         Ok(())
     }
 }
@@ -336,6 +362,13 @@ fn is_unfixed_fallback_errno(errno: Option<i32>) -> bool {
     matches!(
         errno,
         Some(libc::ENOMEM | libc::EINVAL | libc::E2BIG | libc::EPERM | libc::EOPNOTSUPP)
+    )
+}
+
+fn is_mapping_eligibility_errno(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(libc::EFAULT | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM)
     )
 }
 
@@ -376,12 +409,17 @@ fn probe_piece(
 fn register_candidates(
     candidates: &mut [FixedCandidate],
     skip_full_registration: bool,
+    probe_on_mapping_error: bool,
     register: &mut impl FnMut(&[libc::iovec]) -> io::Result<()>,
     unregister: &mut impl FnMut() -> io::Result<()>,
 ) -> io::Result<usize> {
     if candidates.is_empty() {
         return Ok(0);
     }
+    let treat_as_capacity_fallback = |errno: Option<i32>| {
+        is_unfixed_fallback_errno(errno)
+            && !(probe_on_mapping_error && is_mapping_eligibility_errno(errno))
+    };
     let mut try_register = |selected: &[FixedCandidate]| {
         let mut canonical = selected.to_vec();
         canonical.sort_unstable_by_key(|candidate| candidate.piece_index.unwrap_or(usize::MAX));
@@ -391,7 +429,7 @@ fn register_candidates(
     if !skip_full_registration {
         match try_register(candidates) {
             Ok(()) => return Ok(candidates.len()),
-            Err(error) if is_unfixed_fallback_errno(error.raw_os_error()) => {}
+            Err(error) if treat_as_capacity_fallback(error.raw_os_error()) => {}
             Err(error) => return Err(error),
         }
     }
@@ -408,7 +446,7 @@ fn register_candidates(
                 unregister()?;
                 lo = mid + 1;
             }
-            Err(error) if is_unfixed_fallback_errno(error.raw_os_error()) => hi = mid - 1,
+            Err(error) if treat_as_capacity_fallback(error.raw_os_error()) => hi = mid - 1,
             Err(error) => return Err(error),
         }
     }
@@ -416,7 +454,7 @@ fn register_candidates(
     while best > 0 {
         match try_register(&candidates[..best]) {
             Ok(()) => break,
-            Err(error) if is_unfixed_fallback_errno(error.raw_os_error()) => best -= 1,
+            Err(error) if treat_as_capacity_fallback(error.raw_os_error()) => best -= 1,
             Err(error) => return Err(error),
         }
     }
@@ -425,13 +463,14 @@ fn register_candidates(
 
 pub(crate) struct Ring {
     // Drop the ring before its registered bounce pool.
-    ring: IoUring,
+    ring: Option<IoUring>,
     fd: RawFd,
     depth: usize,
     max_io_bytes: usize,
     buffers: Buffers,
     r_disabled: bool,
     wake_poll_armed: bool,
+    has_submitted: bool,
     #[cfg(test)]
     bounce_copies: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -446,6 +485,8 @@ pub(crate) struct Ring {
     injected_completion: Option<(u64, i32)>,
     #[cfg(test)]
     unregister: Option<Box<TestUnregister>>,
+    #[cfg(test)]
+    wake_signal: Option<Box<TestWakeSignal>>,
 }
 
 #[cfg(test)]
@@ -460,6 +501,9 @@ type TestWait = dyn FnMut(&IoUring, &mut usize) -> io::Result<usize> + Send;
 #[cfg(test)]
 type TestUnregister = dyn FnMut(&IoUring) -> io::Result<()> + Send;
 
+#[cfg(test)]
+type TestWakeSignal = dyn FnMut(&Shared) -> io::Result<()> + Send;
+
 struct RingTeardown<'a> {
     ring: Option<Ring>,
     requests: Requests,
@@ -473,6 +517,8 @@ struct Requests {
     retries: VecDeque<InFlight>,
     to_issue: Vec<InFlight>,
     outcomes: Vec<(Chunk, Result<(), IoError>)>,
+    reaped: VecDeque<(u64, i32)>,
+    active_completion: Option<(usize, InFlight)>,
 }
 
 impl Requests {
@@ -486,17 +532,80 @@ impl Requests {
             .map(|inflight| inflight.chunk);
         shared.break_down(self.outcomes.drain(..), unsubmitted)
     }
+    fn reclaim_reaped(&mut self, wake_poll_armed: &mut bool) {
+        if let Some((slot, inflight)) = self.active_completion.take() {
+            self.outcomes
+                .push((inflight.chunk, Err(IoError::Os(libc::EIO))));
+            self.free.push(slot);
+        }
+        for (user_data, _result) in self.reaped.drain(..) {
+            if user_data == WAKE_UP {
+                *wake_poll_armed = false;
+                continue;
+            }
+            if let Ok(slot) = usize::try_from(user_data) {
+                if let Some(inflight) = self.slots.get_mut(slot).and_then(Option::take) {
+                    self.outcomes
+                        .push((inflight.chunk, Err(IoError::Os(libc::EIO))));
+                    self.free.push(slot);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for RingTeardown<'_> {
     fn drop(&mut self) {
-        if !self.completed {
-            let finished = self.requests.break_down(self.shared);
-            dispatch::report(finished);
-        }
         let Some(mut ring) = self.ring.take() else {
             return;
         };
+        if !self.completed {
+            // Reclaim any already-reaped CQEs (including the one currently
+            // being processed) so their slots return to `free` and their jobs
+            // finish with a defined failure rather than appearing unretired.
+            self.requests.reclaim_reaped(&mut ring.wake_poll_armed);
+            let finished = self.requests.break_down(self.shared);
+            if let Some(extra) = dispatch::report_catching(finished) {
+                dispatch::log_error_contained(|| {
+                    tracing::error!(
+                        panic = dispatch::panic_message(extra.as_ref()),
+                        "disk cancellation callback panicked during ring teardown"
+                    );
+                });
+                dispatch::forget_opaque_panic(extra);
+            }
+            if self.requests.free.len() < ring.depth {
+                if let Err(extra) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ring.drain_inflight(self.shared, &mut self.requests, Vec::new());
+                })) {
+                    dispatch::log_error_contained(|| {
+                        tracing::error!(
+                            panic = dispatch::panic_message(extra.as_ref()),
+                            "draining in-flight io_uring requests panicked during teardown"
+                        );
+                    });
+                    dispatch::forget_opaque_panic(extra);
+                    self.requests.reclaim_reaped(&mut ring.wake_poll_armed);
+                }
+                let mut drained = Vec::new();
+                if !self.requests.outcomes.is_empty() {
+                    let mut queues = self.shared.queues.lock();
+                    for (chunk, outcome) in self.requests.outcomes.drain(..) {
+                        drained.extend(queues.finish(chunk, outcome));
+                    }
+                }
+                self.shared.work.notify_all();
+                if let Some(extra) = dispatch::report_catching(drained) {
+                    dispatch::log_error_contained(|| {
+                        tracing::error!(
+                            panic = dispatch::panic_message(extra.as_ref()),
+                            "disk completion callback panicked during ring teardown drain"
+                        );
+                    });
+                    dispatch::forget_opaque_panic(extra);
+                }
+            }
+        }
         if self.requests.free.len() < ring.depth {
             // Data SQEs may still reference the caller's memory or the bounce
             // pool. Keep the ring and its buffers alive even during unwinding.
@@ -553,8 +662,17 @@ impl Drop for Ring {
                 Ok(()) => {}
                 Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
                 Err(error) => {
-                    // The kernel may still hold the registered bounce pool.
-                    std::mem::forget(self.buffers.bounce_pool.take());
+                    if self.has_submitted {
+                        // The kernel may still hold the registered bounce pool.
+                        std::mem::forget(self.buffers.bounce_pool.take());
+                    } else {
+                        // No SQEs were ever submitted to this ring (for example,
+                        // startup rollback after worker spawn failure). Closing
+                        // the ring fd releases its fixed-buffer registration
+                        // synchronously before `self.buffers` drops the bounce
+                        // mapping and memfd.
+                        drop(self.ring.take());
+                    }
                     dispatch::log_error_contained(|| {
                         tracing::error!(
                             %error,
@@ -631,13 +749,14 @@ impl Ring {
             || ring.submitter().unregister_buffers(),
         )?;
         Ok(Self {
-            ring,
+            ring: Some(ring),
             fd: file.raw_fd(),
             depth,
             max_io_bytes,
             buffers,
             r_disabled,
             wake_poll_armed: false,
+            has_submitted: false,
             #[cfg(test)]
             bounce_copies: Default::default(),
             #[cfg(test)]
@@ -652,15 +771,32 @@ impl Ring {
             injected_completion: None,
             #[cfg(test)]
             unregister: None,
+            #[cfg(test)]
+            wake_signal: None,
         })
     }
 
+    fn raw_ring(&self) -> &IoUring {
+        self.ring.as_ref().expect("ring open")
+    }
+
     fn unregister_buffers(&mut self) -> io::Result<()> {
+        let Some(ring) = self.ring.as_ref() else {
+            return Ok(());
+        };
         #[cfg(test)]
         if let Some(mut unregister) = self.unregister.take() {
-            return retry_eintr(|| unregister(&self.ring));
+            return retry_eintr(|| unregister(ring));
         }
-        retry_eintr(|| self.ring.submitter().unregister_buffers())
+        retry_eintr(|| ring.submitter().unregister_buffers())
+    }
+
+    fn signal_wake(&mut self, shared: &Shared) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(wake_signal) = &mut self.wake_signal {
+            return wake_signal(shared);
+        }
+        shared.try_wake()
     }
 
     pub(crate) fn run(self, shared: &Shared) {
@@ -674,6 +810,8 @@ impl Ring {
                     retries: VecDeque::with_capacity(depth),
                     to_issue: Vec::with_capacity(depth),
                     outcomes: Vec::with_capacity(depth),
+                    reaped: VecDeque::with_capacity(depth + 1),
+                    active_completion: None,
                 },
                 shared,
                 completed: false,
@@ -706,15 +844,29 @@ impl Ring {
             if !signalled {
                 // Signal the level-triggered eventfd so the armed PollAdd fires
                 // and retires before IORING_UNREGISTER_BUFFERS (Linux 5.10).
-                shared.wake();
-                signalled = true;
-            }
-            match self.submit_and_wait() {
-                Ok(_) => {
+                // If signalling fails, reap any already-posted CQE once and
+                // return the error instead of blocking indefinitely in enter.
+                if let Err(error) = self.signal_wake(shared) {
                     if self.reap_completions_for_wake(eventfd)? {
                         return Ok(());
                     }
-                    // A non-waiting test hook returned without producing WAKE_UP.
+                    return Err(error);
+                }
+                signalled = true;
+            }
+            match self.submit_and_wait() {
+                Ok(submitted) => {
+                    if self.reap_completions_for_wake(eventfd)? {
+                        return Ok(());
+                    }
+                    // On Linux, io_uring_enter(to_submit > 0) returns
+                    // Ok(submitted) with 0 CQEs if io_cqring_wait is interrupted
+                    // by a signal or on partial submit. Retry up to the bound;
+                    // Ok(0) with 0 CQEs comes from a non-waiting test hook.
+                    if submitted > 0 && retries < MAX_EINTR_RETRIES {
+                        retries += 1;
+                        continue;
+                    }
                     return Err(io::Error::from_raw_os_error(libc::EIO));
                 }
                 Err(error) if matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) => {
@@ -749,7 +901,7 @@ impl Ring {
         requests: &mut Requests,
     ) -> io::Result<Option<Box<dyn std::any::Any + Send>>> {
         if self.r_disabled {
-            retry_eintr(|| self.ring.submitter().register_enable_rings())?;
+            retry_eintr(|| self.raw_ring().submitter().register_enable_rings())?;
         }
         let eventfd = shared
             .eventfd
@@ -763,9 +915,10 @@ impl Ring {
                 retries,
                 to_issue,
                 outcomes,
+                ..
             } = &mut *requests;
             let sq_space = {
-                let submission = self.ring.submission();
+                let submission = self.ring.as_mut().expect("ring open").submission();
                 let avail = submission.capacity().saturating_sub(submission.len());
                 if self.wake_poll_armed {
                     avail
@@ -884,7 +1037,7 @@ impl Ring {
                 }
             }
             {
-                let mut submission = self.ring.submission();
+                let mut submission = self.ring.as_mut().expect("ring open").submission();
                 if !self.wake_poll_armed && !closing && !submission.is_full() {
                     // POLLIN is level-triggered. A producer that signals
                     // after the queue check still wakes this poll. Never arm a
@@ -897,6 +1050,7 @@ impl Ring {
                     // SAFETY: Shared owns the fd and the poll has no write buffer.
                     unsafe { submission.push(&poll) }.expect("the ring has room for the wake-up");
                     self.wake_poll_armed = true;
+                    self.has_submitted = true;
                 }
                 for ((&inflight, &(address, remaining)), &slot) in to_issue
                     .iter()
@@ -907,6 +1061,7 @@ impl Ring {
                     // SAFETY: the chunk (or bounce slot) stays mapped; its slot
                     // keeps it until it completes.
                     unsafe { submission.push(&req) }.expect("the ring has an entry for every slot");
+                    self.has_submitted = true;
                 }
             }
             // Without SQPOLL, the kernel can't see these SQEs until we enter.
@@ -915,17 +1070,18 @@ impl Ring {
                 let slot = free.pop().expect("free slot reserved for to_issue");
                 slots[slot] = Some(inflight);
             }
+            self.has_submitted = true;
             if let Err(error) = self.submit_and_wait() {
                 // Interrupted, or the completion queue is full: reap first.
                 if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) {
                     return Err(error);
                 }
             }
-            let mut completions = self.reap_completions();
+            requests.reaped.extend(self.reap_completions());
             #[cfg(test)]
-            completions.extend(self.injected_completion.take());
+            requests.reaped.extend(self.injected_completion.take());
             let mut wake_error = None;
-            completions.retain(|&(user_data, result)| {
+            requests.reaped.retain(|&(user_data, result)| {
                 if user_data != WAKE_UP {
                     return true;
                 }
@@ -943,10 +1099,11 @@ impl Ring {
                 false
             });
             if let Some(error) = wake_error {
-                self.drain_inflight(shared, requests, completions);
+                let pending: Vec<_> = requests.reaped.drain(..).collect();
+                self.drain_inflight(shared, requests, pending);
                 return Err(error);
             }
-            for (user_data, result) in completions {
+            while let Some((user_data, result)) = requests.reaped.pop_front() {
                 let (slot, mut inflight) =
                     self.take_data_completion(shared, requests, user_data, result);
                 let outcome = match self.data_outcome(slot, inflight, result) {
@@ -986,6 +1143,7 @@ impl Ring {
                     }
                     outcome => Some(outcome),
                 };
+                let _ = requests.active_completion.take();
                 requests.free.push(slot);
                 if let Some(outcome) = outcome {
                     requests.outcomes.push((inflight.chunk, outcome));
@@ -1053,18 +1211,21 @@ impl Ring {
         &mut self,
         shared: &Shared,
         requests: &mut Requests,
-        mut completions: Vec<(u64, i32)>,
+        completions: Vec<(u64, i32)>,
     ) {
         // Data already in the ring can complete independently of the wake poll
         // or a sibling callback panic. Leave pending retries for break_down.
+        requests.reaped.extend(completions);
         let mut retries = 0usize;
         while requests.free.len() < self.depth {
             let mut interrupted = false;
-            if completions.is_empty() {
-                completions = self.reap_completions();
-                if completions.is_empty() {
-                    if let Err(error) = self.submit_and_wait() {
-                        match error.raw_os_error() {
+            let mut submitted = 0usize;
+            if requests.reaped.is_empty() {
+                requests.reaped.extend(self.reap_completions());
+                if requests.reaped.is_empty() {
+                    match self.submit_and_wait() {
+                        Ok(n) => submitted = n,
+                        Err(error) => match error.raw_os_error() {
                             Some(libc::EINTR | libc::EBUSY) => {
                                 retries += 1;
                                 if retries > MAX_EINTR_RETRIES {
@@ -1073,13 +1234,13 @@ impl Ring {
                                 interrupted = true;
                             }
                             _ => break,
-                        }
+                        },
                     }
-                    completions = self.reap_completions();
+                    requests.reaped.extend(self.reap_completions());
                 }
             }
             let mut reaped_any = false;
-            for (user_data, result) in completions.drain(..) {
+            while let Some((user_data, result)) = requests.reaped.pop_front() {
                 reaped_any = true;
                 if user_data == WAKE_UP {
                     self.wake_poll_armed = false;
@@ -1088,11 +1249,14 @@ impl Ring {
                 let (slot, inflight) =
                     self.take_data_completion(shared, requests, user_data, result);
                 let outcome = self.data_outcome(slot, inflight, result);
+                let _ = requests.active_completion.take();
                 requests.outcomes.push((inflight.chunk, outcome));
                 requests.free.push(slot);
             }
             if reaped_any {
                 retries = 0;
+            } else if submitted > 0 && retries < MAX_EINTR_RETRIES {
+                retries += 1;
             } else if !interrupted {
                 break;
             }
@@ -1110,6 +1274,9 @@ impl Ring {
         let inflight = requests.slots[slot]
             .take()
             .expect("a completion of an issued request");
+        // Track the taken slot on `requests` before invoking any hook or
+        // outcome helper so an unwind cannot lose it.
+        requests.active_completion = Some((slot, inflight));
         #[cfg(test)]
         if let Some(on_completion) = &mut self.on_completion {
             on_completion(_shared, inflight, _result);
@@ -1154,7 +1321,7 @@ impl Ring {
     }
 
     fn reap_completions(&mut self) -> Vec<(u64, i32)> {
-        let completions = self.ring.completion();
+        let completions = self.ring.as_mut().expect("ring open").completion();
         #[cfg(test)]
         let completions = completions.take(self.completion_batch_size);
         completions
@@ -1163,11 +1330,12 @@ impl Ring {
     }
 
     fn submit_and_wait(&mut self) -> io::Result<usize> {
+        let ring = self.ring.as_ref().expect("ring open");
         #[cfg(test)]
         if let Some(wait) = &mut self.wait {
-            return wait(&self.ring, &mut self.completion_batch_size);
+            return wait(ring, &mut self.completion_batch_size);
         }
-        self.ring.submit_and_wait(1)
+        ring.submit_and_wait(1)
     }
 }
 
@@ -1271,6 +1439,40 @@ mod tests {
             0
         );
         limit.rlim_cur >= bytes as libc::rlim_t
+    }
+
+    fn kernel_supports_fixed_bounce(depth: usize, max_io_bytes: usize) -> bool {
+        let Ok(ring) = IoUring::new(2) else {
+            return false;
+        };
+        let Ok(pool) = map_bounce_pool(depth, max_io_bytes) else {
+            return false;
+        };
+        let iovec = libc::iovec {
+            iov_base: pool.address() as *mut libc::c_void,
+            iov_len: pool.size(),
+        };
+        // SAFETY: `pool` stays mapped until unregistered or `ring` drops.
+        let ok = unsafe { ring.submitter().register_buffers(&[iovec]) }.is_ok();
+        if ok {
+            let _ = retry_eintr(|| ring.submitter().unregister_buffers());
+        }
+        ok
+    }
+
+    fn has_cap_ipc_lock() -> bool {
+        const CAP_IPC_LOCK_BIT: u32 = 14;
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        for line in status.lines() {
+            if let Some(hex) = line.strip_prefix("CapEff:") {
+                if let Ok(mask) = u64::from_str_radix(hex.trim(), 16) {
+                    return (mask & (1u64 << CAP_IPC_LOCK_BIT)) != 0;
+                }
+            }
+        }
+        false
     }
 
     struct ScratchFile(PathBuf);
@@ -1808,6 +2010,13 @@ mod tests {
         if fixed && !has_memlock(&[PIECE_LEN, DEPTH * MAX_IO_BYTES]) {
             return;
         }
+        let bounce_fixed_supported =
+            bounced.fixed_index().is_some() && kernel_supports_fixed_bounce(DEPTH, MAX_IO_BYTES);
+        let expected_bounced = if bounced.fixed_index().is_some() && !bounce_fixed_supported {
+            PieceRoute::BounceUnfixed
+        } else {
+            bounced
+        };
         let scratch = ScratchFile::new(name);
         let file = DiskFile::create(&scratch.0, (2 * PIECE_LEN) as u64).unwrap();
         let mut staging = Memory::map(PIECE_LEN).unwrap();
@@ -1826,7 +2035,10 @@ mod tests {
                     return Err(io::Error::from_raw_os_error(libc::EFAULT));
                 }
                 if !fixed
-                    || (matches!(direct, PieceRoute::DirectUnfixed) && iovecs.len() == 2)
+                    || (matches!(direct, PieceRoute::DirectUnfixed)
+                        && iovecs.iter().any(|iov| {
+                            iov.iov_base as usize == staging.address() && iov.iov_len > ALIGNMENT
+                        }))
                     || (matches!(bounced, PieceRoute::BounceUnfixed)
                         && iovecs[0].iov_len == DEPTH * MAX_IO_BYTES)
                 {
@@ -1841,7 +2053,7 @@ mod tests {
             let expected = if start == staging.address() {
                 direct
             } else {
-                bounced
+                expected_bounced
             };
             assert_eq!(ring.buffers.piece_routes[index], expected);
         }
@@ -1929,18 +2141,39 @@ mod tests {
 
     #[test]
     fn real_memlock_subset_uses_fixed_and_unfixed_io_in_either_order() {
-        let _fixed = FIXED_BUFFER_TESTS.lock();
+        // Mutating RLIMIT_MEMLOCK affects the entire process; run in an
+        // isolated subprocess so concurrent tests (including executor startup
+        // tests) never observe the lowered soft limit. Hold FIXED_BUFFER_TESTS
+        // in the parent across the subprocess run because Linux accounts
+        // RLIMIT_MEMLOCK per UID across concurrent io_uring registrations.
+        const SUBPROCESS_ENV: &str = "TS_DISK_RUN_MEMLOCK_SUBPROCESS";
+        if std::env::var_os(SUBPROCESS_ENV).is_none() {
+            let _fixed = FIXED_BUFFER_TESTS.lock();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "uring::tests::real_memlock_subset_uses_fixed_and_unfixed_io_in_either_order",
+                    "--nocapture",
+                ])
+                .env(SUBPROCESS_ENV, "1")
+                .output()
+                .expect("spawn isolated memlock test subprocess");
+            assert!(
+                output.status.success(),
+                "isolated memlock test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        if has_cap_ipc_lock() {
+            // CAP_IPC_LOCK bypasses RLIMIT_MEMLOCK enforcement in Linux.
+            return;
+        }
         // SAFETY: sysconf takes a constant and does not dereference a pointer.
         let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
         if !has_memlock(&[page_size]) {
             return;
-        }
-        struct RestoreMemlock(libc::rlimit);
-        impl Drop for RestoreMemlock {
-            fn drop(&mut self) {
-                // SAFETY: restore the original soft limit with the hard limit unchanged.
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &self.0) }, 0);
-            }
         }
         let mut original = libc::rlimit {
             rlim_cur: 0,
@@ -1951,12 +2184,11 @@ mod tests {
             unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut original) },
             0
         );
-        let _restore = RestoreMemlock(original);
         let limit = libc::rlimit {
             rlim_cur: page_size as libc::rlim_t,
             rlim_max: original.rlim_max,
         };
-        // SAFETY: set only the soft limit while holding the fixed registration test lock.
+        // SAFETY: isolated subprocess; safe to lower the soft limit here.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
 
         let scratch = ScratchFile::new("memlock-subset");
@@ -2502,6 +2734,7 @@ mod tests {
         let memory = Memory::map(ALIGNMENT).unwrap();
         let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
         let fixed = has_memlock(&[ALIGNMENT]);
+        let bounce_fixed_supported = fixed && kernel_supports_fixed_bounce(1, ALIGNMENT);
         let mut ring =
             Ring::with_buffer_registration(&file, &pieces, 1, ALIGNMENT, |ring, iovecs| {
                 if iovecs[0].iov_base as usize == memory.address() {
@@ -2514,6 +2747,8 @@ mod tests {
                 unsafe { ring.submitter().register_buffers(iovecs) }
             })
             .unwrap();
+        let registered = ring.buffers.registered_fixed;
+        assert_eq!(registered, bounce_fixed_supported);
         let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
         let (unregistered_tx, unregistered) = mpsc::channel();
         ring.unregister = Some(Box::new(move |ring| {
@@ -2540,7 +2775,7 @@ mod tests {
         let err = executor.close(Duration::from_secs(10)).unwrap_err();
         assert_eq!(err, CloseError::BackendBreakdown);
         assert!(err.is_memory_safe_to_unmap());
-        if fixed {
+        if registered {
             assert!(unregistered.try_recv().unwrap());
         } else {
             assert_eq!(
@@ -2890,9 +3125,19 @@ mod tests {
                 // Fail draining the second in-flight SQE after callback 0 panics.
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
-            ring.submit_and_wait(1)
+            // Submit only PollAdd + the first data SQE so the second data SQE
+            // remains staged in the SQ (no second CQE in the CQ yet), making
+            // drain_inflight deterministically hit our injected EIO above.
+            // SAFETY: 2 SQEs (PollAdd + read 0) were staged in the SQ.
+            unsafe {
+                ring.submitter()
+                    .enter::<()>(2, 1, io_uring::EnterFlags::GETEVENTS.bits(), None)
+            }
         }));
         let (executor, shared) = ring_executor(&file, &pieces);
+        let lease = Arc::new(());
+        let lease_lifetime = Arc::downgrade(&lease);
+        executor.retain_until_retired(lease);
         let (callback_tx, callback) = mpsc::channel();
         for offset in [0, ALIGNMENT] {
             let callback_tx = callback_tx.clone();
@@ -2914,24 +3159,14 @@ mod tests {
             callback.recv_timeout(Duration::from_secs(10)).unwrap(),
             Ok(())
         );
-        // Drain fails with EIO whenever the second CQE had not landed in the
-        // first wait's CQ; if both CQEs were already ready, reap_completions()
-        // drains the second SQE without calling wait again and retires cleanly.
         let err = executor.close(Duration::from_secs(10)).unwrap_err();
-        assert!(matches!(
-            err,
-            CloseError::Unretired | CloseError::WorkerPanic
-        ));
-        if err == CloseError::Unretired {
-            assert!(shared.unretired());
-            assert!(ring_lifetime.upgrade().is_some());
-            assert!(file_lifetime.upgrade().is_some());
-            std::mem::forget(memory);
-        } else {
-            assert!(!shared.unretired());
-            assert!(ring_lifetime.upgrade().is_none());
-            assert!(file_lifetime.upgrade().is_none());
-        }
+        assert_eq!(err, CloseError::Unretired);
+        assert!(!err.is_memory_safe_to_unmap());
+        assert!(shared.unretired());
+        assert!(ring_lifetime.upgrade().is_some());
+        assert!(file_lifetime.upgrade().is_some());
+        assert!(lease_lifetime.upgrade().is_some());
+        std::mem::forget(memory);
     }
 
     #[test]
@@ -3456,5 +3691,540 @@ mod tests {
             Err(IoError::Os(libc::EFAULT))
         );
         assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+    }
+
+    #[test]
+    fn secondary_blocking_panic_payload_does_not_deadlock_sibling_retirement() {
+        struct BlockingDrop {
+            wait_for_sibling: mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.wait_for_sibling.recv();
+            }
+        }
+
+        let scratch = ScratchFile::new("secondary-blocking-panic");
+        let file = DiskFile::create(&scratch.0, (3 * ALIGNMENT) as u64).unwrap();
+        let memory = Memory::map(3 * ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = Ring::with_buffer_registration(&file, &pieces, 3, ALIGNMENT, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::ENOMEM))
+        })
+        .unwrap();
+        let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+        let mut waits = 0usize;
+        ring.wait = Some(Box::new(move |ring, _| {
+            waits += 1;
+            if waits == 1 {
+                // Submit only PollAdd + reads 0 and 1, keeping read 2 staged in
+                // the SQ so it cannot complete until drain_on_callback_panic runs.
+                // SAFETY: 4 SQEs (PollAdd + 3 reads) were staged in the SQ.
+                return unsafe {
+                    ring.submitter()
+                        .enter::<()>(3, 2, io_uring::EnterFlags::GETEVENTS.bits(), None)
+                };
+            }
+            ring.submit_and_wait(1)
+        }));
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 3,
+                write_depth: 1,
+            },
+            Some(new_eventfd().unwrap()),
+        ));
+        let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
+        let (sibling_tx, sibling_rx) = mpsc::channel();
+        let (third_done_tx, third_done_rx) = mpsc::channel();
+        let sibling_rx = parking_lot::Mutex::new(Some(sibling_rx));
+        let first_panic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for idx in 0..2 {
+            let first_panic = first_panic.clone();
+            let rx_slot = if idx == 1 {
+                sibling_rx.lock().take()
+            } else {
+                None
+            };
+            executor
+                .submit(
+                    read_job(
+                        memory.address() + idx * ALIGNMENT,
+                        idx * ALIGNMENT,
+                        ALIGNMENT,
+                    ),
+                    move |_| {
+                        if first_panic.swap(true, Ordering::SeqCst) {
+                            if let Some(wait_for_sibling) = rx_slot {
+                                std::panic::panic_any(BlockingDrop { wait_for_sibling });
+                            }
+                            panic!("second panic");
+                        }
+                        if let Some(wait_for_sibling) = rx_slot {
+                            // Even if read 1 runs first, still exercise opaque payload.
+                            std::panic::panic_any(BlockingDrop { wait_for_sibling });
+                        }
+                        panic!("first panic");
+                    },
+                )
+                .unwrap();
+        }
+        executor
+            .submit(
+                read_job(memory.address() + 2 * ALIGNMENT, 2 * ALIGNMENT, ALIGNMENT),
+                move |report| {
+                    let _ = sibling_tx.send(());
+                    third_done_tx.send(report.outcome).unwrap();
+                },
+            )
+            .unwrap();
+        drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+        let file_lifetime = spawn_ring(&executor, file, ring);
+
+        // Read 2 must be drained and report even though both read 0 and read 1
+        // panicked in the same batch with a BlockingDrop payload.
+        assert_eq!(
+            third_done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
+        assert!(!shared.unretired());
+        assert!(ring_lifetime.upgrade().is_none());
+        assert!(file_lifetime.upgrade().is_none());
+    }
+
+    #[test]
+    fn smaller_eopnotsupp_piece_does_not_exclude_larger_pinnable_piece() {
+        let small_bad = test_iovec(ALIGNMENT, 2 * ALIGNMENT);
+        let large_good = test_iovec(16 * ALIGNMENT, 4 * ALIGNMENT);
+        let buffers = Buffers::register(
+            &[small_bad, large_good],
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                // First-page probe of small_bad succeeds; full-piece registration
+                // rejects its later page with EOPNOTSUPP.
+                if iovecs
+                    .iter()
+                    .any(|iov| iov.iov_base == small_bad.iov_base && iov.iov_len > ALIGNMENT)
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            buffers.piece_routes,
+            [PieceRoute::DirectUnfixed, PieceRoute::Fixed(0)]
+        );
+        assert!(buffers.registered_fixed);
+        assert!(buffers.bounce_pool.is_none());
+    }
+
+    #[test]
+    fn bounce_eligibility_and_lone_bounce_efault_degrade_when_candidates_empty() {
+        // 1. All pieces EFAULT + bounce pool EFAULT -> BounceUnfixed (not startup error).
+        let input = [test_iovec(ALIGNMENT, PIECE_LEN)];
+        let buffers = Buffers::register(
+            &input,
+            DEPTH,
+            MAX_IO_BYTES,
+            |_| Err(io::Error::from_raw_os_error(libc::EFAULT)),
+            || panic!("no registration succeeded"),
+        )
+        .unwrap();
+        assert_eq!(buffers.piece_routes, [PieceRoute::BounceUnfixed]);
+        assert!(!buffers.registered_fixed);
+        assert!(buffers.bounce_pool.is_some());
+
+        // 2. Prior bounce_eligible == Some(false) must not be retried when
+        //    iteration 2 ends up with zero direct candidates.
+        let p0 = test_iovec(ALIGNMENT, PIECE_LEN);
+        let p1 = test_iovec(16 * ALIGNMENT, PIECE_LEN);
+        let mut bounce_attempts = 0usize;
+        let buffers = Buffers::register(
+            &[p0, p1],
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                if iovecs.iter().any(|iov| {
+                    iov.iov_base == p1.iov_base
+                        || (iov.iov_base == p0.iov_base && iov.iov_len > ALIGNMENT)
+                }) {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                if iovecs
+                    .iter()
+                    .any(|iov| iov.iov_base != p0.iov_base && iov.iov_base != p1.iov_base)
+                {
+                    bounce_attempts += 1;
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(bounce_attempts, 1);
+        assert_eq!(
+            buffers.piece_routes,
+            [PieceRoute::BounceUnfixed, PieceRoute::BounceUnfixed]
+        );
+        assert!(!buffers.registered_fixed);
+    }
+
+    #[test]
+    fn demotion_tracing_panic_and_mid_batch_unwind_retire_reaped_and_inflight_cqes() {
+        struct PanicOnWarnSubscriber;
+        impl tracing::Subscriber for PanicOnWarnSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    panic!("injected tracing warn panic");
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        // 1. Tracing subscriber panicking during demote_to_bounce is contained
+        //    so both the demoted request and its sibling CQE complete cleanly.
+        {
+            let scratch = ScratchFile::new("demote-tracing-panic");
+            let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+            let memory = Memory::map(2 * ALIGNMENT).unwrap();
+            let expected = vec![0x5au8; 2 * ALIGNMENT];
+            std::fs::write(&scratch.0, &expected).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring = unfixed_ring(&file, &pieces, false);
+            let mut injected = false;
+            ring.request_range = Some(Box::new(move |inflight, address, len| {
+                if !injected && inflight.chunk.file_offset == 0 && !inflight.route.bounced() {
+                    injected = true;
+                    // Force a real O_DIRECT EFAULT on an accessible range by
+                    // passing an unmapped address for the first unfixed attempt.
+                    (0, len)
+                } else {
+                    (address, len)
+                }
+            }));
+            let (executor, shared) = ring_executor(&file, &pieces);
+            let (tx, rx) = mpsc::channel();
+            for offset in [0, ALIGNMENT] {
+                let tx = tx.clone();
+                executor
+                    .submit(
+                        read_job(memory.address() + offset, offset, ALIGNMENT),
+                        move |report| tx.send((offset, report.outcome)).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let file = Arc::new(file);
+            executor
+                .spawn("ts-disk-uring-panic-subscriber".to_owned(), move |shared| {
+                    let _file = file;
+                    tracing::subscriber::with_default(PanicOnWarnSubscriber, || {
+                        ring.run(shared);
+                    });
+                })
+                .unwrap();
+            let mut results = [
+                rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ];
+            results.sort_by_key(|(off, _)| *off);
+            assert_eq!(results, [(0, Ok(())), (ALIGNMENT, Ok(()))]);
+            let mut actual = vec![0u8; 2 * ALIGNMENT];
+            memory.read_at(0, &mut actual);
+            assert_eq!(actual, expected);
+            assert_eq!(executor.close(Duration::from_secs(10)), Ok(()));
+            assert!(!shared.unretired());
+        }
+
+        // 2. Even if an unwind happens mid-batch during CQE processing while a
+        //    sibling CQE is already reaped and a 3rd SQE is still in the ring,
+        //    RingTeardown finishes all reaped chunks and drains the 3rd SQE.
+        {
+            let scratch = ScratchFile::new("mid-batch-unwind");
+            let file = DiskFile::create(&scratch.0, (3 * ALIGNMENT) as u64).unwrap();
+            let memory = Memory::map(3 * ALIGNMENT).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring = Ring::with_buffer_registration(&file, &pieces, 3, ALIGNMENT, |_, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOMEM))
+            })
+            .unwrap();
+            let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+            let mut waits = 0usize;
+            ring.wait = Some(Box::new(move |ring, _| {
+                waits += 1;
+                if waits == 1 {
+                    // Submit PollAdd + 2 reads so 2 CQEs are reaped together
+                    // while read 2 remains staged in the SQ.
+                    // SAFETY: 4 SQEs (PollAdd + 3 reads) were staged in the SQ.
+                    return unsafe {
+                        ring.submitter().enter::<()>(
+                            3,
+                            2,
+                            io_uring::EnterFlags::GETEVENTS.bits(),
+                            None,
+                        )
+                    };
+                }
+                ring.submit_and_wait(1)
+            }));
+            let panicked_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let p = panicked_once.clone();
+            ring.on_completion = Some(Box::new(move |_, _, _| {
+                if !p.swap(true, Ordering::SeqCst) {
+                    panic!("injected mid-batch CQE processing panic");
+                }
+            }));
+            let shared = Arc::new(Shared::new(
+                Limits {
+                    depth: 3,
+                    write_depth: 1,
+                },
+                Some(new_eventfd().unwrap()),
+            ));
+            let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
+            let (tx, rx) = mpsc::channel();
+            for idx in 0..3 {
+                let tx = tx.clone();
+                executor
+                    .submit(
+                        read_job(
+                            memory.address() + idx * ALIGNMENT,
+                            idx * ALIGNMENT,
+                            ALIGNMENT,
+                        ),
+                        move |report| tx.send((idx, report.outcome)).unwrap(),
+                    )
+                    .unwrap();
+            }
+            drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+            let file_lifetime = spawn_ring(&executor, file, ring);
+            let mut reported = Vec::new();
+            for _ in 0..3 {
+                reported.push(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+            }
+            reported.sort_by_key(|(idx, _)| *idx);
+            assert_eq!(reported.len(), 3);
+            assert!(reported.iter().all(|(_, outcome)| outcome.is_err()));
+            let err = executor.close(Duration::from_secs(10)).unwrap_err();
+            assert_eq!(err, CloseError::WorkerPanic);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(!shared.unretired());
+            assert!(ring_lifetime.upgrade().is_none());
+            assert!(file_lifetime.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn startup_rollback_releases_bounce_mapping_and_file_when_unregister_fails() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
+        let scratch = ScratchFile::new("startup-rollback-bounce-drop");
+        let file = Arc::new(DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap());
+        let file_lifetime = Arc::downgrade(&file);
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let real_bounce = has_memlock(&[ALIGNMENT]) && kernel_supports_fixed_bounce(1, ALIGNMENT);
+        let mut ring =
+            Ring::with_buffer_registration(&file, &pieces, 1, ALIGNMENT, |ring, iovecs| {
+                if iovecs[0].iov_base as usize == memory.address() {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                if real_bounce {
+                    // SAFETY: ring drops before bounce pool on startup rollback.
+                    unsafe { ring.submitter().register_buffers(iovecs) }
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert!(ring.buffers.registered_fixed);
+        let bounce_lifetime = ring
+            .buffers
+            .bounce_pool
+            .as_ref()
+            .expect("EFAULT piece allocates bounce pool")
+            .lifetime();
+        ring.unregister = Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
+        // Simulate startup rollback before `Ring::run` (zero SQEs ever submitted).
+        drop(ring);
+        drop(file);
+        assert!(
+            bounce_lifetime.upgrade().is_none(),
+            "startup rollback must drop the bounce mapping and memfd even when explicit unregister fails"
+        );
+        assert!(
+            file_lifetime.upgrade().is_none(),
+            "startup rollback must release the DiskFile handle"
+        );
+    }
+
+    #[test]
+    fn retire_wake_poll_signal_failure_skips_unregister_and_marks_unretired() {
+        let scratch = ScratchFile::new("retire-wake-signal-fail");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring =
+            Ring::with_buffer_registration(&file, &pieces, 1, ALIGNMENT, |_, _| Ok(())).unwrap();
+        let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+        let unregistered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let u = unregistered.clone();
+        ring.unregister = Some(Box::new(move |_| {
+            u.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        let mut waits = 0usize;
+        ring.wait = Some(Box::new(move |_ring, _| {
+            waits += 1;
+            if waits == 1 {
+                // Leave PollAdd staged in the SQ (not yet completed in the CQ)
+                // and break down so retire_wake_poll must call signal_wake.
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            panic!("retire_wake_poll must not block in submit_and_wait after wake signal fails");
+        }));
+        ring.wake_signal = Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
+        let (executor, shared) = ring_executor(&file, &pieces);
+        drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+        let file_lifetime = spawn_ring(&executor, file, ring);
+        wait_for_breakdown(&shared);
+        let started = Instant::now();
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(err, CloseError::Unretired);
+        assert!(!err.is_memory_safe_to_unmap());
+        assert!(!unregistered.load(Ordering::SeqCst));
+        assert!(shared.unretired());
+        assert!(ring_lifetime.upgrade().is_some());
+        assert!(file_lifetime.upgrade().is_some());
+        std::mem::forget(memory);
+    }
+
+    #[test]
+    fn retire_wake_poll_and_drain_inflight_retry_on_submitted_without_cqe() {
+        // 1. retire_wake_poll retries when submit_and_wait returns Ok(1) with 0 CQEs.
+        {
+            let scratch = ScratchFile::new("retire-wake-submitted-retry");
+            let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+            let memory = Memory::map(ALIGNMENT).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring =
+                Ring::with_buffer_registration(&file, &pieces, 1, ALIGNMENT, |_, _| Ok(()))
+                    .unwrap();
+            let unregistered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let u = unregistered.clone();
+            ring.unregister = Some(Box::new(move |_| {
+                u.store(true, Ordering::SeqCst);
+                Ok(())
+            }));
+            let mut waits = 0usize;
+            ring.wait = Some(Box::new(move |ring, _| {
+                waits += 1;
+                match waits {
+                    1 => {
+                        // Leave PollAdd unsubmitted in the SQ and break down.
+                        Err(io::Error::from_raw_os_error(libc::EIO))
+                    }
+                    2 => {
+                        // First retire_wake_poll enter submits PollAdd and
+                        // returns Ok(1) without waiting (like EINTR in wait).
+                        let submitted = ring.submit()?;
+                        Ok(submitted.max(1))
+                    }
+                    _ => ring.submit_and_wait(1),
+                }
+            }));
+            let (executor, shared) = ring_executor(&file, &pieces);
+            drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+            let file_lifetime = spawn_ring(&executor, file, ring);
+            wait_for_breakdown(&shared);
+            let err = executor.close(Duration::from_secs(10)).unwrap_err();
+            assert_eq!(err, CloseError::BackendBreakdown);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(unregistered.load(Ordering::SeqCst));
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
+        }
+
+        // 2. drain_inflight retries when submit_and_wait returns Ok(1) with 0 CQEs.
+        {
+            let scratch = ScratchFile::new("drain-inflight-submitted-retry");
+            let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+            let memory = Memory::map(2 * ALIGNMENT).unwrap();
+            let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+            let mut ring = unfixed_ring(&file, &pieces, false);
+            ring.completion_batch_size = 1;
+            let mut waits = 0usize;
+            ring.wait = Some(Box::new(move |ring, _| {
+                waits += 1;
+                match waits {
+                    1 => {
+                        // Submit only PollAdd + read 0; leave read 1 in the SQ.
+                        // SAFETY: 3 SQEs (PollAdd + 2 reads) were staged.
+                        unsafe {
+                            ring.submitter().enter::<()>(
+                                2,
+                                1,
+                                io_uring::EnterFlags::GETEVENTS.bits(),
+                                None,
+                            )
+                        }
+                    }
+                    2 => {
+                        // First drain_inflight call submits read 1 and returns
+                        // Ok(1) without waiting for its CQE.
+                        let submitted = ring.submit()?;
+                        Ok(submitted.max(1))
+                    }
+                    _ => ring.submit_and_wait(1),
+                }
+            }));
+            let (executor, shared) = ring_executor(&file, &pieces);
+            let (tx, rx) = mpsc::channel();
+            let first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for offset in [0, ALIGNMENT] {
+                let tx = tx.clone();
+                let first = first.clone();
+                executor
+                    .submit(
+                        read_job(memory.address() + offset, offset, ALIGNMENT),
+                        move |report| {
+                            let is_first = !first.swap(true, Ordering::SeqCst);
+                            tx.send((is_first, report.outcome)).unwrap();
+                            if is_first {
+                                panic!("trigger drain_inflight retry");
+                            }
+                        },
+                    )
+                    .unwrap();
+            }
+            drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+            let file_lifetime = spawn_ring(&executor, file, ring);
+            let a = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let b = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(a.1, Ok(()));
+            assert_eq!(b.1, Err(IoError::Cancelled));
+            let err = executor.close(Duration::from_secs(10)).unwrap_err();
+            assert_eq!(err, CloseError::WorkerPanic);
+            assert!(err.is_memory_safe_to_unmap());
+            assert!(!shared.unretired());
+            assert!(file_lifetime.upgrade().is_none());
+        }
     }
 }

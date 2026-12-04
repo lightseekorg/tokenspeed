@@ -119,35 +119,41 @@ explicitly.
   bounce pool is probed independently so kernels that reject file-backed
   `MAP_SHARED` fixed-buffer registration (such as Linux 5.10) route bounce I/O
   through non-fixed requests without excluding direct pieces from fixed
-  registration. If combined registration of the remaining candidates and an
-  eligible bounce pool returns `EFAULT`, the executor probes the partially
-  checked pieces in full to detect mapping boundaries beyond the first page. A
-  probe that returns `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or `EOPNOTSUPP`
-  leaves its piece out of fixed registration. If combined registration returns
-  any of those five errors, the executor searches for the largest prefix the
-  kernel accepts, ordered by ascending buffer size. The shared bounce pool wins
-  size ties, and direct pieces of equal size are ordered by piece index. Fixed
-  indices follow piece order with the bounce pool last if selected. Other direct
-  pieces use non-fixed `O_DIRECT`. Bounce I/O also uses non-fixed requests when
-  its pool is ineligible, unselected, or exceeds 1 GiB. Transient `EINTR` on
-  buffer registration or unregistration is retried up to a bounded limit; other
+  registration. If combined registration fails with a mapping-eligibility error
+  (`EFAULT`, `EOPNOTSUPP`, `EINVAL`, or `EPERM`) while partially checked
+  pieces remain, the executor probes those pieces in full to detect mapping
+  boundaries or unsupported VMAs beyond the first page and excludes individually
+  ineligible pieces before searching the remaining set. A probe that returns
+  `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or `EOPNOTSUPP` leaves its piece out of
+  fixed registration. If combined registration still hits a registration limit
+  or policy fallback (`ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or `EOPNOTSUPP`),
+  the executor searches for the largest prefix the kernel accepts, ordered by
+  ascending buffer size. The shared bounce pool wins size ties, and direct
+  pieces of equal size are ordered by piece index. Fixed indices follow piece
+  order with the bounce pool last if selected. Other direct pieces use
+  non-fixed `O_DIRECT`. Bounce I/O also uses non-fixed requests when its pool is
+  ineligible, unselected, or exceeds 1 GiB. Transient `EINTR` on buffer
+  registration or unregistration is retried up to a bounded limit; other
   registration errors stop startup. The ring uses an ordinary file descriptor
   and a dedicated submission thread without SQPOLL.
 - **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
   policy refuses io_uring.
 
-Fixed-buffer `io_uring` transfers operate on pages pinned at registration under
-the caller's mapping-stability contract (registered pieces must stay mapped with
-stable permissions until `close` confirms retirement). For non-fixed direct I/O
-on either backend, if `O_DIRECT` returns `EFAULT` on a CPU-accessible range (for
-example, device-pinned memory or a mid-piece VMA boundary), the backend checks
-VMA coverage and direction permissions, allocates a `memfd`-backed bounce pool
-on demand if needed, switches the piece to bounce I/O, and retries from the
-completed offset. Bounce transfers copy to and from caller addresses through
-kernel `pread`/`pwrite` on the shared `memfd` backing the bounce pool so
-invalid, read-only, `PROT_NONE`, or concurrently unmapped caller ranges
-propagate `IoError::Os(EFAULT)` on non-fixed direct and bounce routes without
-`SIGSEGV`.
+All routes rely on the caller's mapping-stability contract: registered pieces
+must stay mapped with stable permissions until `close` confirms retirement.
+Fixed-buffer `io_uring` transfers operate on pages pinned at registration. For
+non-fixed direct I/O on either backend, if `O_DIRECT` returns `EFAULT` on a
+CPU-accessible range (for example, device-pinned memory or a mid-piece VMA
+boundary), the backend checks VMA coverage and direction permissions (`w` for
+reads, `r` for writes) via a point-in-time `/proc/self/maps` snapshot (falling
+back to coverage-only `msync` if `/proc/self/maps` cannot be read), allocates a
+`memfd`-backed bounce pool on demand if needed, switches the piece to bounce
+I/O, and retries from the completed offset. Bounce transfers copy to and from
+caller addresses through kernel `pread`/`pwrite` on the shared `memfd` backing
+the bounce pool so invalid, insufficient-permission, `PROT_NONE`, or
+concurrently unmapped caller ranges propagate `IoError::Os(EFAULT)` without
+`SIGSEGV`; those syscalls contain access faults against whichever mapping is
+present at syscall time without checking VMA identity across the snapshot.
 
 Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
 priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
@@ -159,7 +165,9 @@ neither backend can stop a request the kernel already has, so a job's blocks
 stay held until it reports. Cancellation drops queued chunks, and io_uring
 skips further attempts once an issued request completes. If `cancel` retires
 the job immediately, it runs the completion callback synchronously on the
-calling thread.
+calling thread; if that callback panics, `cancel` records
+`CloseError::CallbackPanic` and propagates the panic to a non-unwinding caller
+(or logs and forgets an opaque payload if the thread is already unwinding).
 
 `Executor::close(timeout)` immediately closes queue admission and cancels
 queued work. The first closer delivers callbacks for jobs it cancels
@@ -180,33 +188,39 @@ drained fault (`BackendBreakdown`, `WorkerPanic`, or `CallbackPanic`) for which
 `CloseError::is_memory_safe_to_unmap()` is true, and memory ownership leases
 attached via `Executor::retain_until_retired` (such as the peer staging ring and
 Host pool reference) are released. Caught worker and callback panics are logged
-in unwind-contained guards before being discarded or forgotten. A completion callback panic on the `io_uring` worker closes admission, cancels
-queued work, and drains any already-submitted in-flight data SQEs (delivering
-their completions) before retiring the wake poll, unregistering fixed buffers,
-and reporting `CloseError::WorkerPanic`. After a wake poll fails, the io_uring
-worker reaps available data completions without issuing new work or retries.
-Once closing is observed, the io_uring worker stops arming new wake polls and
-retires any armed wake poll before unregistering fixed buffers (preventing Linux
-5.10 `IORING_UNREGISTER_BUFFERS` stalls); if an armed wake poll cannot be proven
-retired, ring teardown skips unregistration and marks `CloseError::Unretired`.
-Ring teardown unregisters fixed buffers when registration succeeded (retrying
-`EINTR` up to a bounded limit and treating `ENXIO` as already unregistered). If
-unregistering fails or data requests remain unretired, the ring, its bounce
-pool, and the backing file descriptor stay alive for the life of the process and
-`close` returns `CloseError::Unretired` (or `CloseError::ReaperFailed` if the
-reaper thread could not start), retaining attached memory leases for the life of
-the process. Attached memory leases released on clean or drained-fault shutdown
-are dropped individually under unwind containment so a panicking lease
-destructor cannot abort an unwinding `Executor::drop`. If `Executor::start` fails after spawning earlier threads, it joins
-those threads directly on the calling thread without spawning a reaper. Active
-psync workers hold their bounce buffers until their transfers return. Callers
-pass buffer addresses as integers and keep the registered regions mapped until
-`close` returns `Ok(())` or an error with `is_memory_safe_to_unmap() == true`,
-or for the life of the process otherwise. From submission until the job's
-completion callback runs or shutdown confirms retirement, a disk read requires a
-writable buffer with exclusive access for the executor. A disk write requires
-readable memory whose contents stay unchanged and can be shared with other
-readers.
+in unwind-contained guards, and opaque secondary or already-unwinding panic
+payloads are forgotten rather than running arbitrary user destructors on worker
+or shutdown paths. A completion callback panic on the `io_uring` worker closes
+admission, cancels queued work, and drains any already-submitted in-flight data
+SQEs (delivering their completions) before retiring the wake poll, unregistering
+fixed buffers, and reporting `CloseError::WorkerPanic` if all I/O and teardown
+steps retire cleanly, or `CloseError::Unretired` if sibling draining, wake-poll
+retirement, or buffer unregistration fails. After a wake poll fails, the
+io_uring worker reaps available data completions without issuing new work or
+retries. Once closing is observed, the io_uring worker stops arming new wake
+polls and retires any armed wake poll before unregistering fixed buffers
+(preventing Linux 5.10 `IORING_UNREGISTER_BUFFERS` stalls); if signaling or
+reaping an armed wake poll fails and the poll cannot be proven retired, ring
+teardown skips unregistration and marks `CloseError::Unretired`. Ring teardown
+unregisters fixed buffers when registration succeeded (retrying `EINTR` up to a
+bounded limit and treating `ENXIO` as already unregistered). If unregistering
+fails or data requests remain unretired, the ring, its bounce pool, and the
+backing file descriptor stay alive for the life of the process and `close`
+returns `CloseError::Unretired` (or `CloseError::ReaperFailed` if the reaper
+thread could not start), retaining attached memory leases for the life of the
+process. Attached memory leases released on clean or drained-fault shutdown are
+dropped individually under unwind containment so a panicking lease destructor
+cannot abort an unwinding `Executor::drop`. If `Executor::start` fails after
+spawning earlier threads, it joins those threads directly on the calling thread
+without spawning a reaper, and rolls back any never-submitted ring by closing
+the ring before releasing its bounce pool and file. Active psync workers hold
+their bounce buffers until their transfers return. Callers pass buffer addresses
+as integers and keep the registered regions mapped until `close` returns
+`Ok(())` or an error with `is_memory_safe_to_unmap() == true`, or for the life
+of the process otherwise. From submission until the job's completion callback
+runs or shutdown confirms retirement, a disk read requires a writable buffer
+with exclusive access for the executor. A disk write requires readable memory
+whose contents stay unchanged and can be shared with other readers.
 
 ### Cleaning
 

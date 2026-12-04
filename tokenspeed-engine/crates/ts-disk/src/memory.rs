@@ -54,11 +54,14 @@ pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
     unsafe { libc::msync(page_start as *mut libc::c_void, aligned_len, 0) == 0 }
 }
 
-/// Whether Linux VMAs cover the entire range with the required CPU access
-/// permission (`r` always, plus `w` when `writable` is true).
+/// Whether Linux VMAs currently cover the entire range with the required CPU
+/// access permission (`w` when `writable` is true for disk reads, or `r` when
+/// `writable` is false for disk writes).
 ///
-/// Falls back to [`is_range_mapped`] if `/proc/self/maps` cannot be read;
-/// bounce transfers still perform fault-safe copies through [`BounceMemory`].
+/// This is a point-in-time snapshot; callers must keep registered regions
+/// mapped with stable permissions until retirement. Falls back to coverage-only
+/// [`is_range_mapped`] if `/proc/self/maps` cannot be read; bounce transfers
+/// still perform fault-safe copies through [`BounceMemory`].
 pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) -> bool {
     if len == 0 {
         return false;
@@ -81,10 +84,20 @@ pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) ->
     let Ok(maps) = File::open("/proc/self/maps") else {
         return is_range_mapped(address, len);
     };
+    is_range_accessible_in_reader(BufReader::new(maps), page_start, aligned_end, writable)
+        .unwrap_or_else(|| is_range_mapped(address, len))
+}
+
+fn is_range_accessible_in_reader(
+    reader: impl BufRead,
+    page_start: usize,
+    aligned_end: usize,
+    writable: bool,
+) -> Option<bool> {
     let mut covered = page_start;
-    for line in BufReader::new(maps).lines() {
+    for line in reader.lines() {
         let Ok(line) = line else {
-            return is_range_mapped(address, len);
+            return None;
         };
         let mut fields = line.split_whitespace();
         let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
@@ -103,20 +116,20 @@ pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) ->
             continue;
         }
         if vma_start > covered {
-            return false;
+            return Some(false);
         }
         let perm_bytes = perms.as_bytes();
         let has_read = perm_bytes.first() == Some(&b'r');
         let has_write = perm_bytes.get(1) == Some(&b'w');
-        if !has_read || (writable && !has_write) {
-            return false;
+        if if writable { !has_write } else { !has_read } {
+            return Some(false);
         }
         covered = vma_end.min(aligned_end);
         if covered == aligned_end {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// Page-aligned bounce storage backed by an anonymous `memfd` shared mapping.
@@ -125,13 +138,19 @@ pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) ->
 /// address, while copies to and from caller addresses go through `pread` /
 /// `pwrite` on the backing `memfd`. Because the kernel copies via
 /// `copy_to_user` / `copy_from_user`, device-pinned `VM_PFNMAP`/`VM_IO`
-/// mappings remain supported while unmapped, read-only, `PROT_NONE`, or
-/// concurrently unmapped caller ranges return `EFAULT` instead of `SIGSEGV`.
+/// mappings remain supported while unmapped, insufficient-permission,
+/// `PROT_NONE`, or concurrently unmapped caller ranges return `EFAULT` instead
+/// of `SIGSEGV`. The syscalls operate on whichever mapping occupies the caller
+/// address at syscall time without retaining VMA identity from
+/// `/proc/self/maps`; callers must still keep registered regions stably mapped
+/// until retirement.
 #[derive(Debug)]
 pub(crate) struct BounceMemory {
     base: NonNull<u8>,
     size: usize,
     fd: OwnedFd,
+    #[cfg(test)]
+    lifetime: std::sync::Arc<()>,
 }
 
 // SAFETY: the mapping and memfd are owned by this value and only accessed on
@@ -189,17 +208,27 @@ impl BounceMemory {
         unsafe {
             let _ = libc::madvise(base, size, libc::MADV_NOHUGEPAGE);
             if libc::madvise(base, size, libc::MADV_DONTFORK) != 0 {
-                tracing::warn!(
-                    error = %io::Error::last_os_error(),
-                    "madvise(MADV_DONTFORK) failed on disk bounce memory"
-                );
+                let error = io::Error::last_os_error();
+                crate::dispatch::log_error_contained(|| {
+                    tracing::warn!(
+                        %error,
+                        "madvise(MADV_DONTFORK) failed on disk bounce memory"
+                    );
+                });
             }
         }
         Ok(Self {
             base: NonNull::new(base.cast()).expect("mmap returns a non-null mapping"),
             size,
             fd,
+            #[cfg(test)]
+            lifetime: std::sync::Arc::new(()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.lifetime)
     }
 
     pub(crate) fn address(&self) -> usize {
@@ -509,5 +538,50 @@ mod tests {
         mem.move_within(100, 200, 0);
         mem.read_at(100, &mut out);
         assert_eq!(out, pattern);
+    }
+
+    #[test]
+    fn range_accessibility_checks_direction_permissions_and_adjacent_vmas() {
+        use super::is_range_accessible_in_reader;
+        use std::io::Cursor;
+
+        let maps = "\
+00001000-00002000 -w-p 00000000 00:00 0\n\
+00002000-00003000 rw-p 00000000 00:00 0\n\
+00003000-00004000 r--p 00000000 00:00 0\n\
+00004000-00005000 ---p 00000000 00:00 0\n\
+00006000-00007000 rw-p 00000000 00:00 0\n";
+
+        let check = |start, end, writable| {
+            is_range_accessible_in_reader(Cursor::new(maps), start, end, writable).unwrap()
+        };
+
+        // Write-only VMA: valid for disk Read (writable=true), invalid for disk Write.
+        assert!(check(0x1000, 0x2000, true));
+        assert!(!check(0x1000, 0x2000, false));
+
+        // Adjacent -w-p + rw-p: valid for disk Read across boundary, invalid for disk Write.
+        assert!(check(0x1000, 0x3000, true));
+        assert!(!check(0x1000, 0x3000, false));
+
+        // Read-only VMA: valid for disk Write (writable=false), invalid for disk Read.
+        assert!(!check(0x3000, 0x4000, true));
+        assert!(check(0x3000, 0x4000, false));
+
+        // Adjacent rw-p + r--p: valid for disk Write across boundary, invalid for disk Read.
+        assert!(!check(0x2000, 0x4000, true));
+        assert!(check(0x2000, 0x4000, false));
+
+        // PROT_NONE VMA: invalid for both directions.
+        assert!(!check(0x4000, 0x5000, true));
+        assert!(!check(0x4000, 0x5000, false));
+
+        // Gap between 0x5000 and 0x6000: invalid for both directions.
+        assert!(!check(0x2000, 0x7000, false));
+        assert!(!check(0x5000, 0x7000, true));
+
+        // Isolated rw-p VMA: valid for both directions.
+        assert!(check(0x6000, 0x7000, true));
+        assert!(check(0x6000, 0x7000, false));
     }
 }

@@ -724,7 +724,7 @@ impl Executor {
                 // Declare `_guard` before `finished` so callbacks drop before
                 // `active_callbacks` reaches zero, even on unwind.
                 let mut _guard = None;
-                let finished = {
+                let (finished, reaper_error) = {
                     let finished = self.shared.queues.lock().close();
                     state.shutdown = Shutdown::Closing;
                     if !finished.is_empty() {
@@ -735,11 +735,16 @@ impl Executor {
                             thread: current,
                         });
                     }
-                    self.start_reaper(&mut state);
-                    finished
+                    let reaper_error = self.start_reaper(&mut state);
+                    (finished, reaper_error)
                 };
                 drop(state);
                 self.shared.wake();
+                if let Some(error) = reaper_error {
+                    dispatch::log_error_contained(|| {
+                        tracing::error!(%error, "starting the disk thread reaper failed");
+                    });
+                }
                 if !finished.is_empty() {
                     let record_panic = || {
                         let mut state = self.lifecycle.state.lock();
@@ -810,7 +815,7 @@ impl Executor {
         }
     }
 
-    fn start_reaper(&self, state: &mut LifecycleState) {
+    fn start_reaper(&self, state: &mut LifecycleState) -> Option<io::Error> {
         if state.threads.is_empty() {
             let queues = self.shared.queues.lock();
             let abandoned = queues.has_inflight();
@@ -823,7 +828,7 @@ impl Executor {
                 state.failure.get_or_insert(CloseError::BackendBreakdown);
             }
             state.shutdown = Shutdown::Closed;
-            return;
+            return None;
         }
         let lifecycle = self.lifecycle.clone();
         let shared = self.shared.clone();
@@ -882,14 +887,14 @@ impl Executor {
         #[cfg(not(test))]
         let result = spawn();
         if let Err(error) = result {
-            dispatch::log_error_contained(|| {
-                tracing::error!(%error, "starting the disk thread reaper failed");
-            });
             if state.failure != Some(CloseError::Unretired) {
                 state.failure = Some(CloseError::ReaperFailed);
             }
             state.shutdown = Shutdown::ReaperFailed;
+            self.lifecycle.changed.notify_all();
+            return Some(error);
         }
+        None
     }
 
     #[cfg(test)]
@@ -1982,6 +1987,52 @@ mod tests {
         assert!(
             sibling_weak.upgrade().is_none(),
             "sibling leases must still drop even if an earlier lease destructor panics"
+        );
+    }
+
+    #[test]
+    fn reaper_spawn_failure_logs_outside_lifecycle_lock_allowing_reentrant_close() {
+        struct ReentrantCloseSubscriber {
+            executor: Arc<Executor>,
+            nested_result: Mutex<Option<Result<(), CloseError>>>,
+        }
+        impl tracing::Subscriber for ReentrantCloseSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {
+                let mut slot = self.nested_result.lock();
+                if slot.is_none() {
+                    *slot = Some(self.executor.close(Duration::ZERO));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let (executor, _) = executor_with_worker(|shared| {
+            dispatch::pace(shared, ALIGNMENT as u64, ALIGNMENT);
+        });
+        let executor = Arc::new(executor);
+        executor.lifecycle.state.lock().reaper_spawn_error =
+            Some(io::Error::from_raw_os_error(libc::EAGAIN));
+        let subscriber = Arc::new(ReentrantCloseSubscriber {
+            executor: executor.clone(),
+            nested_result: Mutex::new(None),
+        });
+        let outer = tracing::subscriber::with_default(subscriber.clone(), || {
+            executor.close(Duration::from_secs(5))
+        });
+        assert_eq!(outer, Err(CloseError::ReaperFailed));
+        assert_eq!(
+            *subscriber.nested_result.lock(),
+            Some(Err(CloseError::ReaperFailed))
         );
     }
 }
