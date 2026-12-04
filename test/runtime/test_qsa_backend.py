@@ -82,7 +82,8 @@ def test_qsa_sparse_attends_the_prewritten_cache(monkeypatch, forward_name):
 
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
 def test_qsa_dense_falls_through_to_mha(monkeypatch, forward_name):
-    backend = object.__new__(QSAAttnBackend)
+    config = _qsa_config(max_bs=1, is_draft=False, device="cpu")
+    backend = QSAAttnBackend(config, config.component(MHAConfig), kernel_page_size=64)
     dense = Mock(return_value=object())
     monkeypatch.setattr(MHAAttnBackend, forward_name, dense)
     args = tuple(object() for _ in range(6))

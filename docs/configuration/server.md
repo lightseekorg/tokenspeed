@@ -22,6 +22,10 @@ For a compact compatibility table, see
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
 
+When constructing `ServerArgs` or `ModelConfig` in Python, remote code is
+disabled by default. Pass `trust_remote_code=True` to allow custom code from
+the model repository.
+
 Safetensors checkpoints only need read permission. The loader does not create
 shared writable mappings of source shards. Models that need shared writable
 host storage must own separate working storage.
@@ -91,7 +95,7 @@ its request partition is invalidated before another PD owner uses it.
 | Parameter | Purpose |
 | --- | --- |
 | `--dtype` | Model weight and activation dtype. `auto` follows model metadata. |
-| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. |
+| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. `nvfp4` stores packed E2M1 payloads with one E4M3 scale per 16 `head_dim` elements (no global scale) for Qwen4-Exp QSA attention. FlatKV stores scales inline by default. `--no-qwen4-exp-flat-kv` uses separate scale planes. Prefill, decode and verify use FlashInfer PrimTS on SM100/SM103 for 256-wide heads and compatible logical top-k metadata, and FlashInfer's default `qsa_sparse_paged_attention` on SM90 for inline-scale 256-wide FlatKV when `flashinfer.sparse` exposes it. Other FP4 QSA calls use Triton. The indexer's compressed keys stay BF16. FP4 KV and `--decode-monokernel` are incompatible. |
 | `--kv-cache-quant-method` | KV cache quantization method. |
 | `--mamba-ssm-dtype` | Stored linear-attention recurrent state dtype (GDN and KDA): `float32` (default) or `bfloat16`. Scans still accumulate in FP32; `bfloat16` halves state memory. |
 | `--enable-deferred-gdn-state` | Defer accepted recurrent replay to the next GDN layer's WY state read. Off by default. NVIDIA BF16 state, K128/V128 chain MTP3/T4 with value-head counts divisible by four and one pipeline stage; convolution commits immediately. Stopped rows and distinct source/destination state blocks commit immediately; unsupported forwards first materialize pending rows. Reserves a second batch payload bank (about 291 MiB at batch 128 and 36 GDN layers) plus small slot metadata. See [the execution contract](../design/unified_path.md#deferred-gdn-accepted-state). |
@@ -573,6 +577,13 @@ use one task in environments with tight thread or virtual-memory limits.
 These options affect all PyTorch pinned allocations, including the snapshot
 pool. They do not bind CPUs or memory to NUMA nodes.
 
+On NVIDIA, TokenSpeed binds the Host L2 and snapshot pools to the host NUMA
+node the GPU reports (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`; this needs libnuma).
+Binding reclaims that node's page cache, such as checkpoint files just read,
+instead of placing pages on another node, where the GPU's write-through stores
+run several times slower and stall its other kernels meanwhile. Pages that
+PyTorch's parallel registration threads touch keep those threads' policy.
+
 The L2 buffer uses a 4 KiB-aligned view when the Disk tier requires direct I/O
 alignment, or on NVIDIA with the native allocator and registration enabled.
 Its alignment padding is included in the Host memory budget. Both ratio and
@@ -736,7 +747,7 @@ for the online variant.
 | `--drafter-attention-backend` | Attention backend for the speculative decoding drafter model; accepts the same names as `--attention-backend`. |
 | `--enable-qsa-prefill-bf16-scratch` | Opt-in for QSA sparse-attention models (Qwen4-Exp) with `--kv-cache-dtype fp8_e4m3` (or `fp8`) on SM100 to SM107. A target prefill call of at least 2048 query rows copies the FP8 KV pages it can read into a BF16 scratch and attends there with the CuTe QSA kernel's BF16 path instead of the FP8 prefill kernel (by default the native FP8 CuTe prefill kernel on SM107 with 12 query heads per KV head and FlashInfer FA2 otherwise, or the CuTe kernel's FP8 path under a kernel override); smaller or mixed calls, calls whose context exceeds the scratch or 128 cache tokens per query row, decode, verify and drafts keep the FP8 path, and the cache stays FP8. The scratch holds one maximum-length context plus one `--chunked-prefill-size` chunk of pages, with that chunk's remapped slots and attention output; it is reserved from the KV cache budget before the pool is sized, so the pool shrinks by its size (logged at startup). On SM107 with 24 query and 2 KV heads per rank, every such call of 2048 to `--chunked-prefill-size` rows instead reads the FP8 cache directly with the CuTe kernel's FP8 prefill tactic, producing output bitwise equal to the scratch path's output, and only the attention output is reserved; the context limits guard only the copy, so this also serves the longer contexts the scratch would leave to the FP8 prefill kernel. Startup fails for a model without QSA layers, another KV cache dtype (`mxfp8` included), `--chunked-prefill-size` below 2048 or disabled, or a GPU without the CuTe QSA kernel. The decode role, which runs no prefill, reserves no scratch. Part of the L3 storage identity when set. Off by default. |
 | `--enable-ple-hot-cache` | Cache rows from offloaded PLE tables in GPU memory. Off by default. Requires a Qwen4-Exp target with PLE layers and PLE offloading. Unsupported targets and cache geometry fail at startup. See [PLE hot cache](../recipes/models.md#optional-ple-hot-cache) for eligible formats, lookup sizes, and memory usage. |
-| `--qwen4-exp-flat-kv` / `--no-qwen4-exp-flat-kv` | Qwen4-Exp layout: target/draft KV, GDN, PLE and QSA share one physical plane. All GDN layers use one state group; PLE and QSA retain their own groups. Full-history tables translate scheduler blocks to contiguous atom pages; state and recent windows retain explicit strides. Requires PP=1, uniform per-view K/V heads and non-MXFP8 KV. On by default; use `--no-qwen4-exp-flat-kv` for the plane-based layout. L3 identity follows the actual cache layout. |
+| `--qwen4-exp-flat-kv` / `--no-qwen4-exp-flat-kv` | Qwen4-Exp target and draft KV, GDN, PLE and QSA share one physical plane per pipeline stage. All GDN layers use one state group. PLE and QSA retain their own groups. Full-history tables translate scheduler blocks to contiguous atom pages. State and recent windows retain explicit strides. Requires uniform per-view K/V heads and excludes MXFP8 KV. On by default. Use `--no-qwen4-exp-flat-kv` for the plane-based layout. L3 identity follows the actual cache layout. |
 | `--moe-backend` | MoE backend. |
 | `--moe-cutlass-fused-finalize` / `--no-moe-cutlass-fused-finalize` | GEMM2 atomic expert combine for unquantized FP16/BF16 MoE on `flashinfer_cutlass`, for both target and draft models. On by default and forced off by `--numerics rl-bitwise`. The fused reduction order is nondeterministic. |
 | `--moe-mxfp4-fp8-activation` | Opt-in: run MXFP4 routed experts with FP8 activations. On Hopper this is the FlashInfer cutlass W4A8 MoE (faster than the default W4A16 kernel, a few percent of extra error on expert outputs). Applies to every MXFP4 expert layer, target and draft; startup fails where the selected MoE backend has no FP8-activation kernel for a layer, when a model's routed experts are not MXFP4, when the model pins another activation precision (Kimi-K3 on Hopper Marlin), or when the layer's SwiGLU is unclamped (the W4A8 FC2 scale relies on the clamp). |
@@ -2508,8 +2519,7 @@ fields. Once the Decode worker evicts those pages, it cannot serve them.
 
 Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
-`--query-context-parallel-size > 1` and `--enable-memory-saver` (releasing
-Device KV memory invalidates registered Mooncake MRs). KV-page sharding
+`--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
 RDMA devices come from `--disaggregation-ib-device`. Replicas read
 each other within one namespace when their configured model and draft revisions,
@@ -2519,6 +2529,14 @@ startup, rank 0 warns if the version is left at its default and any loaded targe
 or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
+
+With `--enable-memory-saver`, the supported configuration is Ascend Prefill
+or Decode with a single member per replica (attention TP1/KVP1), Device
+landing and local cache tiers. It uses a model recipe with a transferable
+cache ABI, DFlash draft retention, target weight discard and an explicit
+weight version with the WeightStore updater. After releasing Peer KV, call
+`resume_scheduler` after restoring all memory regions on both P/D endpoints.
+Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
 ### Local Disk tier
 

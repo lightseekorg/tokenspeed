@@ -1252,6 +1252,30 @@ def test_mla_project_value_amd_batches(
     torch.testing.assert_close(out, expected, atol=0.125, rtol=0.05)
 
 
+@pytest.mark.parametrize("heads", [8, 16])
+def test_mla_project_value_amd_projects_token_major_rows_in_place(
+    device: str, heads: int
+) -> None:
+    """GLM-5.3's value heads (256 wide, which no registered kernel serves)
+    project a prefill chunk's token-major latents straight into the
+    token-major output through the batched GEMM's strided views."""
+    if not platform.is_amd:
+        pytest.skip("the strided batched-GEMM projection is AMD's")
+    torch.manual_seed(91 + heads)
+    tokens = 777
+    attention = torch.randn(tokens, heads, 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(heads, 512, 256, device=device, dtype=torch.bfloat16) / 16
+    out = torch.empty(tokens, heads * 256, device=device, dtype=torch.bfloat16)
+    expected = torch.einsum("bhl,hlv->bhv", attention.float(), weight.float())
+
+    returned = mla_project_value(attention, weight, out=out)
+
+    assert returned.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(
+        out.float().view(tokens, heads, 256), expected, rtol=2**-7, atol=2**-7
+    )
+
+
 def test_mla_project_value_nvidia_fallback_writes_projection_directly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

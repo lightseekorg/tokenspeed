@@ -21,14 +21,20 @@
 """Pinned Host buffers with PyTorch or explicit chunked CUDA registration."""
 
 import ctypes
+import ctypes.util
 import logging
 import mmap
 import os
 import stat
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
+
+_MPOL_BIND = 2
+# Node mask width passed to the memory-policy calls; covers any host's node ids.
+_NODE_MASK_BITS = 1024
 
 # Keep mappings alive if CUDA refuses to release their registrations.
 _failed_registrations: list[mmap.mmap] = []
@@ -46,13 +52,20 @@ def host_register_enabled() -> bool:
 
 
 def allocate_host_buffer(
-    nbytes: int, *, align: bool, register_chunk_bytes: int, serialize: bool
+    nbytes: int,
+    *,
+    align: bool,
+    register_chunk_bytes: int,
+    serialize: bool,
+    numa_node: int | None,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
     Zero chunk bytes use PyTorch's current policy. Positive chunk bytes use
     a dedicated page-aligned mapping whose Tensor storage owns registration.
     Chunked buffers must be used on the allocating worker's CUDA device.
+    ``numa_node`` binds the pages this thread pins to that host NUMA node;
+    None keeps the thread's memory policy.
     """
     import torch
 
@@ -67,15 +80,58 @@ def allocate_host_buffer(
             raise ValueError("Chunked Host registration requires NVIDIA CUDA")
         if register_chunk_bytes % mmap.PAGESIZE:
             raise ValueError("Host registration chunks must be OS-page aligned")
-        backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
-        backing.register(register_chunk_bytes, serialize=serialize)
+        with pages_on_node(numa_node):
+            backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
+            backing.register(register_chunk_bytes, serialize=serialize)
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
-    backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
+    with pages_on_node(numa_node):
+        backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
     if not align:
         return backing
     offset = (-backing.data_ptr()) % HOST_BUFFER_ALIGNMENT_BYTES
     return backing[offset : offset + nbytes]
+
+
+@contextmanager
+def pages_on_node(numa_node: int | None) -> Iterator[None]:
+    """Bind the pages this thread allocates to ``numa_node``, then restore its policy.
+
+    Binding, unlike preferring, reclaims the node's page cache instead of
+    spilling to a remote node, which a GPU on this node writes several times
+    slower and which stalls its other kernels meanwhile. None keeps the policy.
+    """
+    if numa_node is None:
+        yield
+        return
+    library = ctypes.util.find_library("numa")
+    if library is None:
+        raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
+    numa = ctypes.CDLL(library, use_errno=True)
+    numa.get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    numa.set_mempolicy.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    # The kernel reads and writes maxnode - 1 bits of a mask.
+    maxnode = _NODE_MASK_BITS + 1
+    mode = ctypes.c_int()
+    saved = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
+    if numa.get_mempolicy(ctypes.byref(mode), saved, maxnode, None, 0):
+        raise OSError(ctypes.get_errno(), "get_mempolicy failed")
+    bound = (ctypes.c_ulong * len(saved))()
+    bound[numa_node // word_bits] = 1 << (numa_node % word_bits)
+    if numa.set_mempolicy(_MPOL_BIND, bound, maxnode):
+        raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
+    try:
+        yield
+    finally:
+        if numa.set_mempolicy(mode.value, saved, maxnode):
+            raise OSError(ctypes.get_errno(), "restoring the memory policy failed")
 
 
 def registered_host_bytes(nbytes: int) -> int:

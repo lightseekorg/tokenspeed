@@ -18,18 +18,29 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen4-Exp text and multimodal configuration definitions."""
+"""Runtime configurations for Qwen4-Exp and Qwen4 MoE."""
 
 from __future__ import annotations
 
 import torch
+from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.qwen3_5_config import (
     Qwen3_5Config,
     Qwen3_5TextConfig,
     Qwen3_5VisionConfig,
 )
+from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+
+QWEN4_MULTIMODAL_ARCHITECTURES = frozenset(
+    {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+)
+QWEN4_ARCHITECTURES = QWEN4_MULTIMODAL_ARCHITECTURES | {
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForCausalLMNextN",
+    "Qwen4MoeForCausalLM",
+}
 
 
 class Qwen4ExpVisionConfig(Qwen3_5VisionConfig):
@@ -107,9 +118,7 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
         self.make_ngram_vocab_size_divisible_by = int(
             make_ngram_vocab_size_divisible_by
         )
-        self._qwen4_exp_layer_types = (
-            list(layer_types) if layer_types is not None else None
-        )
+        self.layer_types = layer_types
         # Whether the model builds its decoder layers from the decode
         # monokernel classes. ModelConfig sets it from --decode-monokernel;
         # checkpoints do not hold it.
@@ -142,7 +151,14 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
     def layer_types(self, value: list[str] | None) -> None:
         # Qwen3_5BaseTextConfig assigns this name during parent construction;
         # retain the serialized list without shadowing the normalized property.
-        self._qwen4_exp_layer_types = list(value) if value is not None else None
+        self._qwen4_exp_layer_types = (
+            [
+                FULL_ATTENTION if layer_type == "indexed_attention" else layer_type
+                for layer_type in value
+            ]
+            if value is not None
+            else None
+        )
 
     @property
     def short_conv_layer_ids(self) -> list[int]:
@@ -213,8 +229,152 @@ class Qwen4ExpConfig(Qwen3_5Config):
         )
 
 
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    """Qwen4 MoE decoder metadata used by the Qwen4-Exp runtime."""
+
+    model_type = "qwen4_moe_text"
+
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 248320,
+        num_hidden_layers: int = 40,
+        num_experts: int = 512,
+        full_attention_interval: int = 4,
+        rope_parameters: dict | None = None,
+        rope_scaling: dict | None = None,
+        rope_theta: float = 10_000.0,
+        partial_rotary_factor: float = 1.0,
+        ple_layer_ids: list[int] | None = None,
+        seed: int = 1234,
+        split_ngram_parts: int = 512,
+        indexer_n_heads: int | None = None,
+        indexer_kv_heads: int | None = None,
+        indexer_head_dim: int | None = None,
+        indexer_budget: int | None = None,
+        indexer_compress_ratio: int | None = None,
+        output_gate_type: str | None = None,
+        **kwargs,
+    ) -> None:
+        kwargs.pop("model_type", None)
+        if kwargs.get("layer_types") is None and full_attention_interval <= 0:
+            raise ValueError("Qwen4 MoE requires a positive full_attention_interval.")
+        rope = dict(rope_scaling or rope_parameters or {})
+        super().__init__(
+            vocab_size=vocab_size,
+            num_hidden_layers=num_hidden_layers,
+            num_experts=num_experts,
+            full_attention_interval=full_attention_interval,
+            rope_parameters=rope,
+            rope_theta=rope.get("rope_theta", rope_theta),
+            # The shared config standardizes RoPE using this scalar. Keep the
+            # checkpoint's nested value when it supplies both forms.
+            partial_rotary_factor=rope.get(
+                "partial_rotary_factor", partial_rotary_factor
+            ),
+            ple_layer_ids=sorted(set(ple_layer_ids or [])),
+            **kwargs,
+        )
+        self.seed = seed
+        self.split_ngram_parts = split_ngram_parts
+        self.indexer_n_heads = indexer_n_heads
+        self.indexer_kv_heads = indexer_kv_heads
+        self.indexer_head_dim = indexer_head_dim
+        self.indexer_budget = indexer_budget
+        self.indexer_compress_ratio = indexer_compress_ratio
+        self.output_gate_type = output_gate_type
+        if not num_experts or not 0 < self.num_experts_per_tok <= num_experts:
+            raise ValueError(
+                "Qwen4 MoE requires num_experts > 0 and "
+                "0 < num_experts_per_tok <= num_experts."
+            )
+        if len(self.layer_types) != num_hidden_layers:
+            raise ValueError("Qwen4 MoE requires one layer type per decoder layer.")
+
+
+class Qwen4MoeVisionConfig(Qwen3VLVisionConfig):
+    model_type = "qwen4_moe_vision"
+    attribute_map = {"num_attention_heads": "num_heads", "num_hidden_layers": "depth"}
+    default_rope_type = "axial"
+
+    def __init__(
+        self,
+        *,
+        deepstack_visual_indexes: list[int] | None = None,
+        rope_parameters: dict | None = None,
+        rope_scaling: dict | None = None,
+        rope_theta: float = 10_000.0,
+        **kwargs,
+    ) -> None:
+        kwargs.pop("model_type", None)
+        super().__init__(
+            deepstack_visual_indexes=list(deepstack_visual_indexes or []), **kwargs
+        )
+        # Older Transformers releases cannot standardize axial vision RoPE.
+        rope = dict(rope_scaling or rope_parameters or {})
+        rope_type = rope.get("rope_type", rope.get("type", "default"))
+        rope["rope_type"] = (
+            self.default_rope_type if rope_type == "default" else rope_type
+        )
+        rope.setdefault("rope_theta", rope_theta)
+        self.rope_parameters = rope
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+    sub_configs = {
+        "vision_config": Qwen4MoeVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+    def __init__(self, text_config=None, vision_config=None, **kwargs) -> None:
+        if isinstance(text_config, dict) and "split_ngram_parts" in kwargs:
+            text_config = {
+                "split_ngram_parts": kwargs["split_ngram_parts"],
+                **text_config,
+            }
+        super().__init__(text_config=text_config, vision_config=vision_config, **kwargs)
+
+
+QWEN4_MOE_CONFIGS = {
+    Qwen4MoeConfig.model_type: Qwen4MoeConfig,
+    Qwen4MoeTextConfig.model_type: Qwen4MoeTextConfig,
+}
+
+QWEN4_MOE_ARCHITECTURE_CONFIGS = {
+    "Qwen4MoeForConditionalGeneration": Qwen4MoeConfig,
+    "Qwen4MoeForCausalLM": Qwen4MoeTextConfig,
+}
+
+
+def qwen4_moe_runtime_config(
+    config: PretrainedConfig, raw_config: dict
+) -> PretrainedConfig:
+    """Keep parsed Hugging Face values and add TokenSpeed's runtime properties."""
+    config_class = QWEN4_MOE_CONFIGS.get(
+        raw_config.get("model_type", config.model_type)
+    )
+    if config_class is None or isinstance(config, config_class):
+        return config
+
+    values = raw_config | config.to_dict()
+    if config_class is Qwen4MoeConfig:
+        # Preserve checkpoint-only fields such as PLE storage and quantization.
+        for name in ("text_config", "vision_config"):
+            values[name] = (raw_config.get(name) or {}) | (values.get(name) or {})
+        # A native parser may supply a nested default for this legacy field.
+        if "split_ngram_parts" in raw_config and "split_ngram_parts" not in (
+            raw_config.get("text_config") or {}
+        ):
+            values["text_config"]["split_ngram_parts"] = raw_config["split_ngram_parts"]
+    return config_class.from_dict(values)
+
+
 __all__ = [
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",
     "Qwen4ExpVisionConfig",
+    "Qwen4MoeConfig",
+    "Qwen4MoeTextConfig",
+    "Qwen4MoeVisionConfig",
 ]

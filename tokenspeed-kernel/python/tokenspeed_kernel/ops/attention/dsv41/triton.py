@@ -3020,10 +3020,18 @@ def pack_index_queries(values):
     return data, scales
 
 
+# Absorption tiles of the fused index-K write (mla_query_absorb_folds).
 _ABSORB_BLOCK_M = 16
 _ABSORB_BLOCK_N = 16
 # Larger batches absorb with the standalone bmm.
 _ABSORB_MAX_TOKENS = 64
+# Absorption tiles of the absorbing MLA prologue (mla_absorb_rope_set_kv_buffer)
+# and the rows it takes: 32x64 tiles beat 16x16 ones, and the standalone bmm
+# then prologue up to 1024 rows, with the same bytes; at 2048 the bmm is
+# faster.
+_ABSORB_PROLOGUE_BLOCK_M = 32
+_ABSORB_PROLOGUE_BLOCK_N = 64
+_ABSORB_PROLOGUE_MAX_TOKENS = 1024
 
 
 def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
@@ -3204,6 +3212,310 @@ def index_k_layernorm_scatter_and_pack_query(
             num_warps=1,
         )
     return data, scales
+
+
+@triton.jit
+def _absorb_query_rows(
+    A,
+    W,
+    O,
+    tile,
+    num_tokens,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    W2: tl.constexpr,
+    O0: tl.constexpr,
+    O1: tl.constexpr,
+    HEADS: tl.constexpr,
+    K_LO: tl.constexpr,
+    K_HI: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Output tile ``tile`` of ``O[t, h] = A[t, h] @ W[h]`` for ``W`` of any
+    strides (``W1`` along N, ``W2`` along K): one MFMA chain over K in order,
+    the leading power of two ``K_LO`` then the rest ``K_HI`` (192 = 128 + 64),
+    rounded to ``A``'s dtype before ``O``'s store converts it."""
+    blocks: tl.constexpr = N // BLOCK_N
+    m = tile // (HEADS * blocks) * BLOCK_M + tl.arange(0, BLOCK_M)
+    h = tile // blocks % HEADS
+    n = tile % blocks * BLOCK_N + tl.arange(0, BLOCK_N)
+    rows = m[:, None] < num_tokens
+    a_row = A + m[:, None].to(tl.int64) * A0 + h * A1
+    w_col = W + h * W0 + n[None, :] * W1
+    k = tl.arange(0, K_LO)
+    a = tl.load(a_row + k[None, :], mask=rows, other=0.0)
+    acc = tl.dot(a, tl.load(w_col + k[:, None] * W2))
+    if K_HI > 0:
+        k_hi = K_LO + tl.arange(0, K_HI)
+        a_hi = tl.load(a_row + k_hi[None, :], mask=rows, other=0.0)
+        acc = tl.dot(a_hi, tl.load(w_col + k_hi[:, None] * W2), acc)
+    tl.store(
+        O + m[:, None].to(tl.int64) * O0 + h * O1 + n[None, :],
+        acc.to(A.dtype.element_ty),
+        mask=rows,
+    )
+
+
+def _mla_absorb_rope_launch_metadata(grid, kernel, args):
+    """The absorption's rows and weight, the query's RoPE part, and the
+    latent rows read and written once each."""
+    tokens, heads = args["num_tokens"], args["num_q_heads"]
+    k = args["ABSORB_K_LO"] + args["ABSORB_K_HI"]
+    n, rope = args["ABSORB_N"], args["rope_dim"]
+    a_size = args["A"].element_size()
+    out_size = args["O"].element_size()
+    latent = args["nope_dim"] + rope
+    return {
+        "name": kernel.name,
+        "flops": 2 * tokens * heads * k * n,
+        "bytes": tokens * heads * k * a_size
+        + heads * k * n * args["W"].element_size()
+        + tokens * heads * (n + rope) * out_size
+        + tokens * heads * rope * a_size
+        + tokens * latent * (a_size + args["kv_buffer_ptr"].element_size()),
+    }
+
+
+@triton.jit(
+    launch_metadata=_mla_absorb_rope_launch_metadata,
+    do_not_specialize=["num_tokens"],
+)
+def _mla_absorb_rope_set_kv_buffer_kernel(
+    q_rope_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    q_out_rope_ptr,
+    kv_buffer_ptr,
+    loc_ptr,
+    cos_sin_cache_ptr,
+    positions_ptr,
+    q_nope_ptr,
+    num_tokens,
+    write_mask_ptr,
+    loc_stride: tl.constexpr,
+    q_rope_stride_t: tl.constexpr,
+    q_rope_stride_h: tl.constexpr,
+    k_nope_stride_t: tl.constexpr,
+    k_rope_stride_t: tl.constexpr,
+    q_out_rope_stride_t: tl.constexpr,
+    q_out_rope_stride_h: tl.constexpr,
+    kv_buffer_stride_t,
+    kv_buffer_stride_p,
+    PAGE_SIZE: tl.constexpr,
+    cos_sin_stride_p: tl.constexpr,
+    q_nope_stride_t: tl.constexpr,
+    q_nope_stride_h: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    nope_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    A,
+    W,
+    O,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    W2: tl.constexpr,
+    O0: tl.constexpr,
+    O1: tl.constexpr,
+    NOPE_BLOCK: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    ASSEMBLE_FULL_QUERY: tl.constexpr,
+    APPLY_ROPE: tl.constexpr,
+    INDEX_INT64: tl.constexpr,
+    SANITIZE: tl.constexpr,
+    MAX_FINITE: tl.constexpr,
+    ABSORB_K_LO: tl.constexpr,
+    ABSORB_K_HI: tl.constexpr,
+    ABSORB_N: tl.constexpr,
+    ABSORB_BLOCK_M: tl.constexpr,
+    ABSORB_BLOCK_N: tl.constexpr,
+):
+    """One program each: first the absorbed query's tiles
+    (:func:`_absorb_query_rows`), then a token's
+    ``_mla_rope_set_kv_buffer_kernel`` query head (its RoPE part) or latent
+    row."""
+    pid = tl.program_id(0)
+    tiles = (
+        tl.cdiv(num_tokens, ABSORB_BLOCK_M) * num_q_heads * (ABSORB_N // ABSORB_BLOCK_N)
+    )
+    if pid < tiles:
+        _absorb_query_rows(
+            A,
+            W,
+            O,
+            pid,
+            num_tokens,
+            A0,
+            A1,
+            W0,
+            W1,
+            W2,
+            O0,
+            O1,
+            num_q_heads,
+            ABSORB_K_LO,
+            ABSORB_K_HI,
+            ABSORB_N,
+            ABSORB_BLOCK_M,
+            ABSORB_BLOCK_N,
+        )
+        return
+    pid -= tiles
+    token_idx = pid // (num_q_heads + 1)
+    if INDEX_INT64:
+        token_idx = token_idx.to(tl.int64)
+    _mla_rope_set_kv_buffer_token(
+        token_idx,
+        (pid % (num_q_heads + 1)).to(tl.int64),
+        _mla_rope_set_kv_buffer_lanes(
+            nope_dim, rope_dim, NOPE_BLOCK, HALF_BLOCK, IS_NEOX
+        ),
+        q_rope_ptr,
+        k_nope_ptr,
+        k_rope_ptr,
+        q_out_rope_ptr,
+        kv_buffer_ptr,
+        loc_ptr,
+        cos_sin_cache_ptr,
+        positions_ptr,
+        q_nope_ptr,
+        write_mask_ptr,
+        loc_stride,
+        q_rope_stride_t,
+        q_rope_stride_h,
+        k_nope_stride_t,
+        k_rope_stride_t,
+        q_out_rope_stride_t,
+        q_out_rope_stride_h,
+        kv_buffer_stride_t,
+        kv_buffer_stride_p,
+        PAGE_SIZE,
+        cos_sin_stride_p,
+        q_nope_stride_t,
+        q_nope_stride_h,
+        num_q_heads,
+        nope_dim,
+        rope_dim,
+        IS_NEOX,
+        ASSEMBLE_FULL_QUERY,
+        APPLY_ROPE,
+        SANITIZE,
+        MAX_FINITE,
+    )
+
+
+def mla_absorb_prologue_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
+    """Whether :func:`mla_absorb_rope_set_kv_buffer` absorbs ``q_nope``
+    with ``w_kc`` in its launch: decode-sized BF16 rows on gfx950 (up to
+    ``_ABSORB_PROLOGUE_MAX_TOKENS``), a K of 64, 128, 192 or 256 and an N in
+    whole 64-column tiles; ``w_kc`` may take any strides.
+
+    The absorption sums each output as one MFMA chain over K in order, which
+    a GEMM library need not do: the absorbed query may differ from a
+    standalone ``bmm``'s by one BF16 step, so bitwise numerics (an
+    ``absorption_kernel_plan``) keep the standalone launches.
+
+    Args:
+        q_nope: ``[tokens, heads, K]`` BF16 query part with unit inner stride.
+        w_kc: ``[heads, K, N]`` BF16 absorption weight.
+    """
+    if q_nope.ndim != 3 or w_kc.ndim != 3:
+        return False
+    tokens, heads, k = q_nope.shape
+    return (
+        current_platform().is_cdna4
+        and 0 < tokens <= _ABSORB_PROLOGUE_MAX_TOKENS
+        and q_nope.dtype == w_kc.dtype == torch.bfloat16
+        and w_kc.shape[:2] == (heads, k)
+        and k in (64, 128, 192, 256)
+        and w_kc.shape[2] % _ABSORB_PROLOGUE_BLOCK_N == 0
+        and q_nope.stride(2) == 1
+    )
+
+
+def mla_absorb_rope_set_kv_buffer(
+    launch: MLARopeSetKVBufferLaunch,
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """:func:`apply_rope_mla_set_kv_buffer_triton`'s query RoPE part and
+    latent write, plus the query absorption ``out = bmm(q_nope.transpose(0,
+    1), w_kc).transpose(0, 1)`` rounded to ``q_nope``'s dtype before
+    ``out``'s store converts it, in one launch.
+
+    The RoPE part and the latent rows are the bytes
+    ``apply_rope_mla_set_kv_buffer_triton`` writes: the same per-token
+    function under the same compile options. The absorbed part is as
+    :func:`mla_absorb_prologue_folds` describes.
+
+    Args:
+        launch: ``mla_rope_set_kv_buffer_args`` of the write, whose
+            ``q_rope_out`` is the query's RoPE part and which assembles no
+            NoPE part (``q_nope=None``).
+        q_nope: ``[tokens, heads, K]`` BF16 rows, where
+            :func:`mla_absorb_prologue_folds` holds.
+        w_kc: ``[heads, K, N]`` BF16 absorption weight.
+        out: ``[tokens, heads, N]`` absorbed part of the query (unit inner
+            stride), usually its leading channels.
+    """
+    if launch.constexprs["ASSEMBLE_FULL_QUERY"]:
+        raise ValueError("the absorbing write takes the query's RoPE part only")
+    if not mla_absorb_prologue_folds(q_nope, w_kc):
+        raise ValueError(
+            "the absorbing MLA write needs rows where mla_absorb_prologue_folds holds"
+        )
+    tokens, heads, k = q_nope.shape
+    n = w_kc.shape[2]
+    if (
+        tokens != launch.num_tokens
+        or heads != launch.num_q_heads
+        or out.shape != (tokens, heads, n)
+        or out.stride(2) != 1
+    ):
+        raise ValueError(
+            f"absorbing {tuple(q_nope.shape)} by {tuple(w_kc.shape)} into "
+            f"{tuple(out.shape)} does not match the write's {launch.num_tokens} "
+            f"tokens and {launch.num_q_heads} heads"
+        )
+    tiles = (
+        triton.cdiv(tokens, _ABSORB_PROLOGUE_BLOCK_M)
+        * heads
+        * (n // _ABSORB_PROLOGUE_BLOCK_N)
+    )
+    kernel_launcher(
+        _mla_absorb_rope_set_kv_buffer_kernel, (tiles + tokens * (heads + 1),)
+    )(
+        *launch.args,
+        q_nope,
+        w_kc,
+        out,
+        q_nope.stride(0),
+        q_nope.stride(1),
+        w_kc.stride(0),
+        w_kc.stride(2),
+        w_kc.stride(1),
+        out.stride(0),
+        out.stride(1),
+        **launch.constexprs,
+        # K as its leading power of two and the rest (192 = 128 + 64).
+        ABSORB_K_LO=1 << (k.bit_length() - 1),
+        ABSORB_K_HI=k - (1 << (k.bit_length() - 1)),
+        ABSORB_N=n,
+        ABSORB_BLOCK_M=_ABSORB_PROLOGUE_BLOCK_M,
+        ABSORB_BLOCK_N=_ABSORB_PROLOGUE_BLOCK_N,
+        matrix_instr_nonkdim=16,
+        num_warps=4,
+        # The RoPE rows compile as apply_rope_mla_set_kv_buffer_triton's do:
+        # scalar rotations, each FMA folded with its store conversion.
+        llvm_cl_opts="vectorize-slp=false",
+    )
 
 
 @triton.jit(
