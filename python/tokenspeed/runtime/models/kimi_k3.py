@@ -3530,6 +3530,36 @@ class KimiLinearMoE(nn.Module):
             output = self.iris_state.moe_tail(*tail_args, **tail_kwargs)
             if output is not None:
                 return output
+        if (
+            outputs is not None
+            and lane is None
+            and not gather_tail
+            and not slot_rows
+            and not prefix_is_sharded
+            and shared_reduced is None
+            and self.iris_state is not None
+            and not up_proj.narrowed
+            and up_proj.solution == "auto"
+            and norm is not None
+            and all(
+                partial.shape == output.shape
+                and partial.data_ptr() == output.data_ptr()
+                for partial, output in zip(
+                    (routed, shared_partial), outputs, strict=True
+                )
+            )
+            and self.iris_state.can_moe_fused_tail(
+                outputs, prefix_sum, up_proj.weight, norm.weight
+            )
+        ):
+            # CDNA5 decode: reduce, normalize and project in one launch.
+            return self.iris_state.moe_fused_tail(
+                outputs,
+                prefix_sum,
+                up_proj.weight,
+                norm_weight=norm.weight,
+                eps=norm.variance_epsilon,
+            )
         if shared_reduced is not None:
             # The ordinary reduction reuses the scratch the side stream fills.
             self.iris_state.join_moe_shared(shared_reduced, shared_partial)
