@@ -38,6 +38,44 @@ CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's 
 
 ## Streaming block selection
 
+On PPU 1.5, HGCC can fuse BF16 or FP8 E4M3 block scoring and candidate
+collection for four 128-wide query heads, one key head and top-512. The
+32-key bulk load requires a page size divisible by 32. FP8 collection loads
+64 keys per panel when both the page size and key-pool capacity are multiples
+of 64. The final physical page may be partial.
+Uniform and ragged request runs share K within 32-query tiles. Ragged groups
+start at tile boundaries or ownership changes, using the existing request IDs
+without a separate grouping buffer; sampling, collection and repair use the
+same boundaries. For a one-row page table, the native PPU kernel infers the
+full request width when the caller omits the hint. Portable Triton streaming
+uses one query per group in this case.
+Explicit `stream` can use this kernel for one query
+and a workspace holding just one row: 64 bytes per 256 columns (rounded up),
+8 bytes per candidate for at least 1,024 candidates, and 8 bytes for counters
+and threshold. The output is separate. Automatic dispatch estimates the benefit
+from score volume, query-tile utilization and K reuse across a request.
+For PPU top-512 prefill in `auto` mode, when physical slots are materialized
+after selection, the 32 MiB streaming budget can grow up to the smaller of
+the logits budget and the slot matrix size. This lets more queries from
+each request share a scoring pass.
+The fused scorer reuses each query tile across eight sampling intervals and
+prefetches the next key tile while collecting candidates for the current tile.
+One thread block per row selects the final candidates. Rows whose candidate
+count cannot certify top-512 still use exact recovery.
+Automatic dispatch warms the HGCC module only for compatible inputs. If the module cannot
+be built or loaded, `auto` keeps the score-tile or logits path within the
+workspace budget, or uses portable streaming. Restart the worker to retry
+the build after repairing the toolchain. Explicit `stream` reports a load
+failure for an otherwise eligible fused call. Kernel execution errors propagate.
+
+The other BF16/FP16 top-512 streaming path materializes FP32 scores in a
+reusable row tile. If neither implementation fits the workspace, the portable
+streaming kernel selects blocks without allocating a global score buffer.
+
+On PPU, the Triton scorer can share key tiles within each request.
+The group size must divide the request width. Ragged runs with no known
+width use one query per group. Warmup covers all selectable group sizes.
+
 On gfx950 the Gluon streaming registration scores and selects row chunks that
 fit `max_partial_bytes` with the gfx950 logits kernels, so both paths select
 the same blocks there (see the gfx950 QSA indexer section of

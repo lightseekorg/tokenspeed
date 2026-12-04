@@ -93,6 +93,16 @@ def _warmup_uses_cute_dsl(
     return solution in (None, "cute_dsl")
 
 
+def _kv_aligned_16(cache: torch.Tensor) -> bool:
+    return (
+        cache.stride(-1) == 1
+        and cache.data_ptr() % 16 == 0
+        and all(
+            stride * cache.element_size() % 16 == 0 for stride in cache.stride()[:-1]
+        )
+    )
+
+
 def select_qsa_sparse_attention_kernel(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -181,15 +191,7 @@ def select_qsa_sparse_attention_kernel(
             q, k_cache, v_cache, k_scale, v_scale, sparse_metadata, scale=scale
         ),
         "unscaled_kv": not fp4_kv and k_scale is None and v_scale is None,
-        "kv_aligned_16": all(
-            cache.stride(-1) == 1
-            and cache.data_ptr() % 16 == 0
-            and all(
-                stride * cache.element_size() % 16 == 0
-                for stride in cache.stride()[:-1]
-            )
-            for cache in (k_cache, v_cache)
-        ),
+        "kv_aligned_16": _kv_aligned_16(k_cache) and _kv_aligned_16(v_cache),
         "supported_tma_gather_layout": supported_tma_gather_layout,
         "supported_fp8_prefill_layout": not fp4_kv
         and max_seqlen_q is None
@@ -292,8 +294,6 @@ def qsa_sparse_attention(
     GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
     SM100/SM103 D256 FP4 KV uses PrimTS with compatible logical metadata and
     cache strides. The portable Triton kernel reads FP4 KV over physical slots.
-    PPU uses the SDK's FlashAttention QSA for supported 256-wide heads. Its
-    FP8-cache path also rounds Q to E4M3FN with unit scale.
     Selection preserves prefill versus decode before adapting ragged inputs to
     independent one-token query rows.
     """
@@ -690,6 +690,26 @@ def qsa_block_scores(
         columns are unspecified; selectors must receive ``complete_blocks``.
     """
 
+    traits = {"num_heads": query.shape[1], "head_dim": query.shape[2]}
+    if query.dtype == torch.float8_e4m3fn and PPU_QSA_CAPABILITY.satisfied_by(
+        current_platform()
+    ):
+        from tokenspeed_kernel_ppu.ops.attention.qsa.topk import can_use_grouped_scores
+
+        traits["ppu_grouped_scores"] = (
+            solution in (None, "ppu")
+            and resolve_kernel_override("attention", "qsa_block_scores", override)
+            in (None, "ppu", "ppu_qsa_block_scores")
+            and can_use_grouped_scores(
+                query,
+                key_cache,
+                page_table,
+                request_indices,
+                complete_blocks,
+                page_size=page_size,
+                queries_per_request=queries_per_request,
+            )
+        )
     kernel = select_kernel(
         "attention",
         "qsa_block_scores",
@@ -697,11 +717,15 @@ def qsa_block_scores(
             query=dense_tensor_format(query.dtype),
             key_cache=dense_tensor_format(key_cache.dtype),
         ),
-        traits={"num_heads": query.shape[1], "head_dim": query.shape[2]},
+        traits=traits,
         solution=solution,
         override=override,
         features=frozenset({"logits"}),
     )
+    if kernel.name == "ppu_qsa_block_scores" and not traits.get("ppu_grouped_scores"):
+        raise ValueError(
+            "PPU QSA grouped scores require a compatible FP8 query and key layout"
+        )
     return kernel(
         query,
         key_cache,
@@ -783,7 +807,7 @@ def qsa_block_topk_stream(
     override: str | None,
     solution: str | None,
 ) -> torch.Tensor:
-    """Score and select each row's top-k QSA blocks without materializing scores.
+    """Score and select each row's top-k QSA blocks within the scratch budget.
 
     Args:
         query: Index queries shaped ``[rows, heads, head_dim]``.
@@ -794,7 +818,7 @@ def qsa_block_topk_stream(
         page_size: Compressed rows per page.
         block_topk: Blocks selected per row.
         queries_per_request: Uniform request-run width or None for ragged rows.
-        max_partial_bytes: Memory budget for partial top-k buffers.
+        max_partial_bytes: Memory budget for score tiles or partial top-k buffers.
         enable_pdl: Use programmatic dependent launch where supported.
         override: Optional registered kernel name.
         solution: Optional kernel solution.
@@ -804,6 +828,39 @@ def qsa_block_topk_stream(
         invalid entries are ``-1``.
     """
 
+    return _qsa_block_topk_stream(
+        query,
+        key_cache,
+        page_table,
+        request_indices,
+        complete_blocks,
+        page_size=page_size,
+        block_topk=block_topk,
+        queries_per_request=queries_per_request,
+        max_partial_bytes=max_partial_bytes,
+        enable_pdl=enable_pdl,
+        override=override,
+        solution=solution,
+        native_prefill=None,
+    )
+
+
+def _qsa_block_topk_stream(
+    query,
+    key_cache,
+    page_table,
+    request_indices,
+    complete_blocks,
+    *,
+    page_size,
+    block_topk,
+    queries_per_request,
+    max_partial_bytes,
+    enable_pdl,
+    override,
+    solution,
+    native_prefill,
+):
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_qwen4_exp_qsa_block_topk,
     )
@@ -838,6 +895,35 @@ def qsa_block_topk_stream(
             max_partial_bytes=max_partial_bytes,
             enable_pdl=enable_pdl,
         )
+    traits = {
+        "num_q_heads": query.shape[1],
+        "head_dim": query.shape[2],
+        "page_size": page_size,
+        "block_topk": block_topk,
+        "supported_layout": supported_layout,
+    }
+    if current_platform().is_ppu:
+        from tokenspeed_kernel_ppu.ops.attention.qsa.topk import can_use_prefill_topk
+
+        # Explicit streaming has no auto decision. Reuse the auto decision
+        # when present, including a failed optional native build.
+        if native_prefill is None:
+            native_prefill = PPU_QSA_CAPABILITY.satisfied_by(
+                current_platform()
+            ) and can_use_prefill_topk(
+                query,
+                key_cache,
+                page_table,
+                request_indices,
+                complete_blocks,
+                page_size=page_size,
+                block_topk=block_topk,
+                max_partial_bytes=max_partial_bytes,
+            )
+        score_row_bytes = page_table.shape[1] * page_size * 4
+        traits["ppu_stream_fits"] = (
+            native_prefill or 0 < score_row_bytes <= max_partial_bytes
+        )
     kernel = select_kernel(
         "attention",
         "qsa_block_topk_stream",
@@ -845,17 +931,18 @@ def qsa_block_topk_stream(
             query=dense_tensor_format(query.dtype),
             key_cache=dense_tensor_format(key_cache.dtype),
         ),
-        traits={
-            "num_q_heads": query.shape[1],
-            "head_dim": query.shape[2],
-            "page_size": page_size,
-            "block_topk": block_topk,
-            "supported_layout": supported_layout,
-        },
+        traits=traits,
         solution=solution,
         override=override,
         features=frozenset({"stream"}),
     )
+    kwargs = {}
+    if kernel.name == "ppu_qsa_block_topk_stream":
+        if not traits.get("ppu_stream_fits") or block_topk != 512:
+            raise ValueError(
+                "PPU QSA streaming requires top-512 and workspace for at least one row"
+            )
+        kwargs["use_native_prefill"] = native_prefill
     return kernel(
         query,
         key_cache,
@@ -867,6 +954,7 @@ def qsa_block_topk_stream(
         queries_per_request=queries_per_request,
         max_partial_bytes=max_partial_bytes,
         enable_pdl=enable_pdl,
+        **kwargs,
     )
 
 
@@ -1104,14 +1192,15 @@ def qwen4_exp_qsa_block_topk(
             ``None`` for ragged/mixed runs. A positive width must divide rows;
             callers guarantee one owner per run. Each row keeps its frontier.
         max_partial_bytes: Global scratch budget for streaming selection,
-            excluding the output. Grouped CuTe streaming needs no scratch.
+            excluding the output. A streaming provider may hold a tile of
+            FP32 scores. Grouped CuTe streaming needs no scratch.
         max_logits_bytes: Score-matrix budget for ``auto``. Exceeding it
             selects streaming regardless of query size.
         live_page_counts: Optional compressed-cache page count per live request,
             excluding graph padding. Complete four-query SM107 verification can
             use these for selector policy; other layouts retain shape routing.
         path: ``"logits"`` materializes FP32 scores then radix-selects;
-            ``"stream"`` fuses scoring and selection. ``"auto"`` uses the
+            ``"stream"`` scores and selects within the scratch budget. ``"auto"`` uses the
             query-row count, table capacity and supported layout, independently
             of prefill/decode. Explicit paths bypass the logits budget.
         enable_pdl: Explicit programmatic dependent launch ordering.
@@ -1158,6 +1247,7 @@ def qwen4_exp_qsa_block_topk(
             (rows, block_topk), -1, dtype=torch.int32, device=query.device
         )
 
+    native_prefill = None
     if path == "auto":
         plan = qwen4_exp_qsa_block_topk_auto_plan(
             rows=rows,
@@ -1187,6 +1277,38 @@ def qwen4_exp_qsa_block_topk(
         plan = replace(plan, supported_layout=supported_layout)
         # Host spans complement shape routing without reading device frontiers.
         path = plan.path(live_page_counts)
+        if PPU_QSA_CAPABILITY.satisfied_by(current_platform()):
+            from tokenspeed_kernel_ppu.ops.attention.qsa.topk import auto_prefill_topk
+
+            stream_override = resolve_kernel_override(
+                "attention", "qsa_block_topk_stream", override
+            )
+            stream_allowed = (
+                stream_override in ("ppu", "ppu_qsa_block_topk_stream")
+                if stream_override is not None
+                else solution in (None, "ppu")
+            )
+            native_prefill = False
+            if stream_allowed:
+                # Let an explicit scorer or selector see logits whenever they fit.
+                native_prefill = all(
+                    resolve_kernel_override("attention", mode, None) is None
+                    for mode in ("qsa_block_scores", "qsa_block_topk_select")
+                ) and auto_prefill_topk(
+                    query,
+                    key_cache,
+                    page_table,
+                    request_indices,
+                    complete_blocks,
+                    page_size=page_size,
+                    block_topk=block_topk,
+                    queries_per_request=queries_per_request,
+                    max_partial_bytes=max_partial_bytes,
+                    fits_logits=plan.fits_logits,
+                    warming_up=is_warming_up(),
+                )
+                if native_prefill:
+                    path = "stream"
         # A logits startup must still prepare later stream calls. Stream calls
         # share the warmup in qsa_block_topk_stream below.
         if (
@@ -1236,7 +1358,7 @@ def qwen4_exp_qsa_block_topk(
             solution=solution,
             override=override,
         )
-    return qsa_block_topk_stream(
+    return _qsa_block_topk_stream(
         query,
         key_cache,
         page_table,
@@ -1249,6 +1371,7 @@ def qwen4_exp_qsa_block_topk(
         enable_pdl=enable_pdl,
         solution=solution,
         override=override,
+        native_prefill=native_prefill,
     )
 
 
@@ -1261,7 +1384,7 @@ import tokenspeed_kernel.ops.attention.qsa.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.flashinfer_sparse  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.qsa.ppu  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.qsa.ppu import PPU_QSA_CAPABILITY  # noqa: E402
 
 # isort: on
 

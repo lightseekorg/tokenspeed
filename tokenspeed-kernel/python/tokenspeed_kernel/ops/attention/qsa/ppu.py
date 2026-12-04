@@ -23,10 +23,12 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
+    current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -139,3 +141,166 @@ def ppu_flash_attention_qsa(
         v_descale=v_descale,
         num_splits=sparse_decode_splits(q, k_cache, width),
     )
+
+
+register_kernel(
+    "attention",
+    "qsa_block_topk_select",
+    name="ppu_qsa_block_topk_select",
+    solution="ppu",
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=frozenset({format_signature(logits=dense_tensor_format(torch.float32))}),
+    traits={"topk": frozenset({512})},
+    priority=Priority.SPECIALIZED,
+    features=frozenset({"logits"}),
+)(
+    ImportRef(
+        "tokenspeed_kernel_ppu.ops.attention.qsa.topk", "ppu_qsa_block_topk_select"
+    )
+)
+
+
+@register_kernel(
+    "attention",
+    "qsa_block_scores",
+    name="ppu_qsa_block_scores",
+    solution="ppu",
+    capability=PPU_QSA_CAPABILITY,
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(torch.float8_e4m3fn),
+                key_cache=dense_tensor_format(torch.float8_e4m3fn),
+            )
+        }
+    ),
+    traits={"ppu_grouped_scores": frozenset({True})},
+    priority=Priority.SPECIALIZED,
+    features=frozenset({"logits"}),
+)
+def ppu_qsa_block_scores(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    queries_per_request: int,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Score grouped FP8 queries on the current stream, retaining FP32 logits."""
+    from tokenspeed_kernel_ppu.ops.attention.qsa import topk as ppu_topk
+
+    platform = current_platform()
+    scores = query.new_empty(
+        (query.shape[0], page_table.shape[1] * page_size), dtype=torch.float32
+    )
+    if is_warming_up():
+        # Later single-row and ragged batches still use the Triton scorer.
+        from tokenspeed_kernel.ops.attention.qsa.triton import score_qsa_blocks_into
+
+        score_qsa_blocks_into(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            scores,
+            page_size=page_size,
+            queries_per_request=queries_per_request,
+            enable_pdl=enable_pdl,
+        )
+    with torch.cuda.device(query.device):
+        ppu_topk.load_prefill_topk(query.device, query.dtype).block_scores(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size,
+            queries_per_request,
+            platform.sm_count * platform.max_threads_per_sm,
+            scores,
+        )
+    return scores
+
+
+@register_kernel(
+    "attention",
+    "qsa_block_topk_stream",
+    name="ppu_qsa_block_topk_stream",
+    solution="ppu",
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(dtype), key_cache=dense_tensor_format(dtype)
+            )
+            for dtype in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+        }
+    ),
+    traits={"block_topk": frozenset({512}), "ppu_stream_fits": frozenset({True})},
+    priority=Priority.SPECIALIZED,
+    features=frozenset({"stream"}),
+)
+def ppu_qsa_block_topk_stream(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+    enable_pdl: bool,
+    use_native_prefill: bool,
+) -> torch.Tensor:
+    """Select logical blocks in row tiles. See ``qsa_block_topk_stream`` for arguments and returns."""
+    from tokenspeed_kernel.ops.attention.qsa.triton import score_qsa_blocks_into
+    from tokenspeed_kernel_ppu.ops.attention.qsa import topk as ppu_topk
+
+    rows = query.shape[0]
+    cols = page_table.shape[1] * page_size
+    selected = query.new_empty((rows, block_topk), dtype=torch.int32)
+    if rows == 0 or cols == 0:
+        return selected.fill_(-1)
+    if use_native_prefill:
+        ppu_topk.fused_prefill_into(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            selected,
+            page_size,
+            queries_per_request,
+            max_partial_bytes,
+        )
+        return selected
+    tile_rows = min(rows, max_partial_bytes // (cols * 4))
+    if tile_rows < 1:
+        raise ValueError("PPU QSA selection requires scratch for one FP32 score row")
+    # Keep every score group within one request even when scratch splits a run.
+    run, _ = ppu_topk.score_query_groups(query, tile_rows, cols, queries_per_request)
+    tile_rows -= tile_rows % run
+    scores = query.new_empty((tile_rows, cols), dtype=torch.float32)
+    for start in range(0, rows, tile_rows):
+        end = min(start + tile_rows, rows)
+        tile = scores[: end - start]
+        lengths = complete_blocks[start:end]
+        score_qsa_blocks_into(
+            query[start:end],
+            key_cache,
+            page_table,
+            request_indices[start:end],
+            lengths,
+            tile,
+            page_size=page_size,
+            queries_per_request=run,
+            enable_pdl=enable_pdl,
+        )
+        ppu_topk.select_blocks_into(tile, lengths, selected[start:end])
+    return selected
