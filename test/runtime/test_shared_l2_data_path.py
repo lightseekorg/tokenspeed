@@ -727,6 +727,7 @@ def test_a_pool_rank_runs_no_other_host_cache_op(ranks):
             prefix_cache_evict_policy="lru",
             prefix_cache_gds_prefill_cost=None,
             prefix_cache_gds_disk_block_costs=(),
+            evict_host_tail_checkpoints_first=False,
             num_device_pages=32,
             max_scheduled_tokens=64,
             max_batch_size=8,

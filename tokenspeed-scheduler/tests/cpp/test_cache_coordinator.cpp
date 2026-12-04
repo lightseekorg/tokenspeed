@@ -10737,6 +10737,42 @@ protected:
     const std::vector<std::int32_t> zero_buckets_{0, 0, 0};
 };
 
+class HostTailCheckpointEvictionTest : public HostSegmentPlanTest, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(HostTailCheckpointEvictionTest, ChoosesTheOldestEligibleCheckpointInItsClass) {
+    auto policy = PrefixCacheEvictionConfig::Lru();
+    policy.evict_host_tail_checkpoints_first = GetParam();
+    coordinator_.ConfigureEviction(policy);
+
+    WriteBack(MakeTokens(4 * kP));
+    const std::string aligned = hashes_.back();
+    const std::string pinned = WriteBack(MakeTokens(4 * kP + 2, 100))->hash.ToString();
+    const CacheBlockRef state_pin = coordinator_.Store().AcquireHostCachedBlock(Key(pinned, 2));
+    const std::string older_tail = WriteBack(MakeTokens(4 * kP + 2, 200))->hash.ToString();
+    const std::string newer_tail = WriteBack(MakeTokens(4 * kP + 2, 300))->hash.ToString();
+    const std::string duplicate = CheckpointOnHost(400, state_group_ids_, /*device_keeps_checkpoint=*/true);
+    HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
+
+    const std::array segments{HostSegmentRows{.first_row = 0, .past_end_row = state_group_ids_.size()}};
+    const auto first = coordinator_.Host().AcquireHostSegments(state_group_ids_, zero_buckets_, segments);
+    ASSERT_EQ(first.stats.allocated, state_group_ids_.size());
+    for (const auto group : state_group_ids_) {
+        EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(duplicate, group)));
+        EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(older_tail, group)));
+        EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(aligned, group)));
+    }
+    const auto batch = coordinator_.Host().AcquireHostSegments(state_group_ids_, zero_buckets_, segments);
+    ASSERT_EQ(batch.stats.allocated, state_group_ids_.size());
+    for (const auto group : state_group_ids_) {
+        EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(aligned, group)), GetParam());
+        EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(older_tail, group)), !GetParam());
+        EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(pinned, group)));
+        EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(newer_tail, group)));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(TailFirstOffAndOn, HostTailCheckpointEvictionTest, ::testing::Bool());
+
 class HostKvDuplicateReclaimTest : public HostSegmentPlanTest {
 protected:
     void PublishKvCopiesAndHostOnlyCheckpoints() {

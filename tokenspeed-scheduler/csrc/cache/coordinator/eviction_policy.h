@@ -110,8 +110,12 @@ struct PrefixCacheEvictionConfig {
     // Per physical Host/Disk block, in the same units as prefill_cost.
     // Empty means there is no Disk read-cost model.
     std::vector<double> disk_block_costs;
+    bool evict_host_tail_checkpoints_first{false};
 
     void Validate() const {
+        if (evict_host_tail_checkpoints_first && policy != Policy::kLru) {
+            throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires LRU");
+        }
         if (policy == Policy::kGds && prefill_cost) {
             prefill_cost->Validate();
             for (double cost : disk_block_costs)

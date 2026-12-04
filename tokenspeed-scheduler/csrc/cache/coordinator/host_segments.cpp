@@ -611,7 +611,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // Clean Host-only cache -- every Host entry its victim takes is on the
     // Disk too -- goes after every Device-covered copy and before any dirty
     // entry (docs/rfcs/0006-disk-tier.md, Invariant 3).
-    enum class VictimClass : std::uint8_t { kDead, kCoveredByDevice, kDemoted, kClean, kHostOnly };
+    enum class VictimClass : std::uint8_t { kDead, kCoveredByDevice, kDemoted, kClean, kHostTailCheckpoint, kHostOnly };
     // Nodes ranked clean whose victim turned out to take a dirty Host entry
     // (one under them, or a page above): they rank as dirty Host-only cache.
     std::pmr::unordered_set<const BoundaryTree::Node*> takes_dirty{&scratch};
@@ -739,6 +739,11 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                     [&](const HostEntry& entry) { return taken.contains(entry.location) || entry.on_disk; })) {
                 candidate.victim_class = VictimClass::kClean;
                 candidate.reason = &CacheEvictor::HostEvictionStats::clean;
+            } else if (store_.EvictionConfig().evict_host_tail_checkpoints_first &&
+                       candidate.victim_class == VictimClass::kHostOnly && node.tail_tokens > 0 &&
+                       num_checkpoint_entries > 0) {
+                // An exact tail serves only continuations of its partial page.
+                candidate.victim_class = VictimClass::kHostTailCheckpoint;
             }
         }
         candidates.push(candidate);

@@ -141,6 +141,10 @@ def test_misuse_is_refused():
     with pytest.raises(ValueError, match="checkpoint_retention_requests"):
         ts.SharedL2Pool(cfg, 8, 0)
     cfg = config()
+    cfg.evict_host_tail_checkpoints_first = True
+    with pytest.raises(ValueError, match="local write-back Host cache"):
+        ts.SharedL2Pool(cfg, 8, 0)
+    cfg = config()
     cfg.host_group_packing = []
     with pytest.raises(ValueError, match="Host packing"):
         ts.SharedL2Pool(cfg, 8, 0)
