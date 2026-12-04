@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# Loader for the packed Blackwell Attention-Residual forward kernel. The
+# Loader for the packed Blackwell Attention-Residual forward kernels. The
 # compiled ``.so`` exports ``attn_res_fwd`` via tvm_ffi.
 import functools
 from pathlib import Path
@@ -96,3 +96,57 @@ def attn_res_fwd_packed(
     entry = "attn_res_fwd" + ("_out_norm" if out_norm_weight is not None else "")
     getattr(module, entry)(*args)
     return output
+
+
+def attn_res_fwd_packed_on(
+    token_cluster: int,
+    layer_residual: torch.Tensor,
+    block_residual: torch.Tensor,
+    res_weight: torch.Tensor,
+    rms_weight: torch.Tensor,
+    rms_eps: float,
+    out_norm_weight: torch.Tensor | None,
+    delta: torch.Tensor | None,
+    num_blocks: int,
+) -> torch.Tensor:
+    """:func:`attn_res_fwd_packed` on an explicit kernel, for tests and benchmarks.
+
+    Args:
+        token_cluster: 0 runs NVIDIA's online v2; 1, 2 or 4 the token-parallel
+            kernel with that many CTAs per token. Both give identical bits.
+        Others: as :func:`attn_res_fwd_packed`.
+
+    Returns:
+        bf16 ``[T, B, H]`` mixed residual.
+    """
+    output = torch.empty_like(layer_residual)
+    _load_attn_res_module().attn_res_fwd_on(
+        layer_residual,
+        delta,
+        block_residual,
+        res_weight,
+        rms_weight,
+        out_norm_weight,
+        output,
+        int(num_blocks),
+        float(rms_eps),
+        pdl_enabled(),
+        int(token_cluster),
+    )
+    return output
+
+
+def attn_res_fwd_plan(
+    tokens: int, num_blocks: int, has_delta: bool, has_out_norm: bool, device: int
+) -> int:
+    """The kernel :func:`attn_res_fwd_packed` runs: 0 for online v2, else the
+    token-parallel kernel's CTAs per token."""
+    return int(
+        _load_attn_res_module().attn_res_fwd_plan(
+            int(tokens),
+            int(num_blocks),
+            bool(has_delta),
+            bool(has_out_norm),
+            int(device),
+        )
+    )
