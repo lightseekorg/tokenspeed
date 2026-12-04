@@ -6517,15 +6517,16 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
     }
 }
 
-TEST_F(StateSingleSlotSuite, PeerRetainedInputCheckpointsReleasedOldestFirstBeforeFailingAdmission) {
+TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFailedAdmission) {
     // Two decoding residents r1 (older access_epoch) and r2 (newer), each with
     // a 22-token prompt and an optional retained_input_checkpoint at 20 (3
     // State blocks each). By the time r3 arrives on the mixed batch, r1 (8 KV
     // + 3 live + 3 retained = 14) and r2 (7 KV + 3 live + 3 retained = 13)
     // occupy 27 of 29 usable blocks (2 free). r3 (4 tokens, max_new=1 -> 2 KV
-    // + 3 live State = 5 blocks > 2 free) needs 3 blocks: the scheduler drops
-    // ONLY r1's (oldest) optional hold and evicts r1's checkpoint (3 blocks ->
-    // 2 + 3 = 5), keeping r2's checkpoint intact on Device.
+    // + 3 live State = 5 blocks > 2 free) needs 3 blocks: the retry admission
+    // unpins both peer holds, evicts r1's (oldest) checkpoint (3 blocks ->
+    // 2 + 3 = 5) and admits r3; the guard restores r2's surviving hold, while
+    // r1's is lost with its checkpoint.
     config_ = MakeTightConfig(/*total_pages=*/30, Role::kFused, /*max_batch_size=*/3, /*in_forward=*/true);
     config_.enable_mixed_prefill_decode = true;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -6568,7 +6569,7 @@ TEST_F(StateSingleSlotSuite, PeerRetainedInputCheckpointsReleasedOldestFirstBefo
     const ForwardBatch* mb = FindForwardBatch(mixed);
     ASSERT_NE(mb, nullptr);
     EXPECT_NE(std::ranges::find(mb->request_ids, "r3"), mb->request_ids.end()) << "r3 admitted";
-    EXPECT_EQ(HeldOutsideTables(), 3) << "only the oldest peer's (r1's) optional hold was dropped";
+    EXPECT_EQ(HeldOutsideTables(), 3) << "r2's hold was restored; only r1's was lost";
     EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 3u)
         << "only r1's checkpoint at 20 was evicted";
     AckWriteBacks(mixed);
