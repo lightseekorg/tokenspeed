@@ -71,6 +71,7 @@ import torch
 
 __all__ = [
     "TUNED_CONFIG_DIR",
+    "default_hipblaslt_tuned_file",
     "find_hipblaslt_tuned_file",
     "hipblaslt_file_validators",
     "hipblaslt_online_tuning",
@@ -131,6 +132,34 @@ def find_hipblaslt_tuned_file(arch_name: str) -> str | None:
     if len(stamped) > 1:
         raise ValueError(f"several committed tuned files for {arch_name}: {stamped}")
     return stamped[0] if stamped else None
+
+
+def default_hipblaslt_tuned_file(arch_name: str) -> str:
+    """Where tuning writes by default for a GPU architecture.
+
+    Args:
+        arch_name: ``gcnArchName`` of the GPU's properties, such as
+            ``gfx950:sramecc+:xnack-``.
+
+    Returns:
+        The committed file stamped with ``arch_name``, or else a new
+        ``gcn_arch=<base architecture>.csv`` in ``TUNED_CONFIG_DIR``.
+
+    Raises:
+        ValueError: No file is stamped with ``arch_name`` but the new file's
+            name is taken, by the file of another variant of the same base
+            architecture (such as ``xnack+`` against ``xnack-``).
+    """
+    path = find_hipblaslt_tuned_file(arch_name)
+    if path is not None:
+        return path
+    path = os.path.join(TUNED_CONFIG_DIR, f"gcn_arch={arch_name.split(':')[0]}.csv")
+    if os.path.exists(path):
+        raise ValueError(
+            f"{path} belongs to another variant of {arch_name}; pass a path "
+            "to tune this one"
+        )
+    return path
 
 
 def _current_arch_name() -> str:
@@ -293,10 +322,8 @@ def tune_hipblaslt_solutions(
         rows: Activation row counts ``m`` to tune, such as the token counts
             of captured verify or decode graphs.
         dtype: Activation and weight dtype.
-        path: Output TunableOp results CSV. Defaults to the committed file of
-            the current GPU's architecture (``find_hipblaslt_tuned_file``),
-            or a new ``gcn_arch=<architecture>.csv`` in ``TUNED_CONFIG_DIR``
-            when none is committed. An existing file must carry the running
+        path: Output TunableOp results CSV. Defaults to
+            ``default_hipblaslt_tuned_file`` of the current GPU. An existing file must carry the running
             stack's stamp; its GEMMs are kept and not re-timed, and the new
             ones are added. Deleting it re-tunes all of its GEMMs.
         cold_bytes: Rotating buffer size in bytes.
@@ -307,14 +334,11 @@ def tune_hipblaslt_solutions(
 
     Raises:
         ValueError: ``path`` exists and was made for another stack or cannot
-            be read, or ``path`` is omitted and several committed files carry
-            the current GPU's architecture stamp.
+            be read, or ``path`` is omitted and no default can be chosen
+            (``default_hipblaslt_tuned_file``).
     """
     if path is None:
-        arch_name = _current_arch_name()
-        path = find_hipblaslt_tuned_file(arch_name) or os.path.join(
-            TUNED_CONFIG_DIR, f"gcn_arch={arch_name.split(':')[0]}.csv"
-        )
+        path = default_hipblaslt_tuned_file(_current_arch_name())
     tunable = torch.cuda.tunable
     tunable.tuning_enable(False)
     tunable.record_untuned_enable(False)

@@ -131,6 +131,22 @@ def test_several_files_of_one_architecture_raise(tmp_path):
         tuning.find_hipblaslt_tuned_file(_GFX950)
 
 
+def test_default_tuning_file_of_an_architecture(tmp_path):
+    _write_stamped(tmp_path / "gcn_arch=gfx950.csv", _GFX950)
+    with patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)):
+        # The committed file of the architecture is extended.
+        assert tuning.default_hipblaslt_tuned_file(_GFX950) == str(
+            tmp_path / "gcn_arch=gfx950.csv"
+        )
+        # An architecture without a file gets a new one named after it.
+        assert tuning.default_hipblaslt_tuned_file("gfx1250:sramecc+") == str(
+            tmp_path / "gcn_arch=gfx1250.csv"
+        )
+        # Another variant of gfx950 must not take over gfx950's file.
+        with pytest.raises(ValueError, match="another variant"):
+            tuning.default_hipblaslt_tuned_file("gfx950:sramecc-:xnack+")
+
+
 def test_unreadable_committed_file_is_skipped_loudly(tmp_path, caplog):
     # A directory named like a tuned file cannot be read as one.
     (tmp_path / "gcn_arch=broken.csv").mkdir()
