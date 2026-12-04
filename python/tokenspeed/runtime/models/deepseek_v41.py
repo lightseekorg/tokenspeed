@@ -214,7 +214,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
@@ -2520,6 +2520,14 @@ class DeepseekV41DecoderLayer(nn.Module):
             add_prefix("ffn", prefix),
             aux_stream=aux_stream,
         )
+        # The FFN seam may hand the shared expert its FP8 input on CDNA4;
+        # MegaMoE and Petit quantize inside their own launches. See _ffn_input.
+        self.ffn_seam_fp8 = (
+            envs.TOKENSPEED_DEEPSEEK_V41_FFN_SEAM_FP8.get()
+            and current_platform().is_cdna4
+            and self.ffn.shared_experts is not None
+            and not self.ffn.owns_ep_communication
+        )
         self.comm_manager = CommManager(
             mapping=mapping,
             layer_id=layer_id,
@@ -2605,7 +2613,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                     captured = hidden_states[:, 0, :] if capture_input else None
                     return hidden_states, pre_mix, None, captured
             self._forward_ffn(
-                hidden_states[:, 0, :], image_mask, ctx, defer_reduce=False
+                hidden_states[:, 0, :],
+                image_mask,
+                ctx,
+                defer_reduce=False,
+                hidden_fp8=None,
             )
             captured = hidden_states[:, 0, :] if capture_input else None
             return hidden_states, pre_mix, None, captured
@@ -2638,6 +2650,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                     None if image_mask is None else image_mask[:0],
                     ctx,
                     defer_reduce=False,
+                    hidden_fp8=None,
                 )
             return residual[:0], pre_mix[:0], None, captured
         decode_hc = ctx.forward_mode.is_decode()
@@ -2759,8 +2772,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefer_overlap=decode_hc and can_overlap,
             quantize_fp8=False,
         )
+        ffn_fp8 = None
         if x is None:
-            x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
+            x, ffn_fp8 = self._ffn_input(residual, attn_pre)
         ffn_overlap = (
             can_overlap
             and ffn_mixes is None
@@ -2795,7 +2809,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                         self.hc_eps,
                         self.hc_sinkhorn_iters,
                     )
-            x = self._forward_ffn(x, image_mask, ctx, defer_reduce=defer_moe)
+            x = self._forward_ffn(
+                x, image_mask, ctx, defer_reduce=defer_moe, hidden_fp8=ffn_fp8
+            )
             ffn_pre, post, comb = ffn_mixes
             if ffn_overlap:
                 for tensor in (ffn_pre, post, comb):
@@ -2825,11 +2841,42 @@ class DeepseekV41DecoderLayer(nn.Module):
             collective_global_num_tokens=None,
         )
 
-    def _forward_ffn(self, x, image_mask, ctx, *, defer_reduce: bool):
+    def _ffn_input(
+        self, residual: torch.Tensor, pre: torch.Tensor
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """FFN input, plus the shared expert's group-32 FP8 input when the seam emits it.
+
+        On CDNA4 one gfx kernel collapses, normalizes and quantizes, rounding
+        like the shared expert's own quantizer, so its gate/up GEMM reads the
+        same codes without a separate quantization launch. The routed experts
+        and the router keep reading the BF16 rows.
+        """
+        if not (
+            self.ffn_seam_fp8
+            and isinstance(
+                self.ffn.shared_experts.gate_up_proj.quant_method,
+                _ReferenceFp8LinearMethod,
+            )
+        ):
+            return _v41_hc_input(residual, pre, self.ffn_norm), None
+        x, codes, scales = _v41_hc_input_fp8(residual, pre, self.ffn_norm)
+        return x, None if codes is None else (codes, scales)
+
+    def _forward_ffn(
+        self,
+        x,
+        image_mask,
+        ctx,
+        *,
+        defer_reduce: bool,
+        hidden_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+    ):
         """MoE output after its communication.
 
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
         group is left to the caller; admission guarantees one is required.
+        hidden_fp8 holds x's group-32 FP8 codes and scales for the shared
+        expert, or None.
         """
         ctx = self._ffn_context(ctx)
         # Fused EP returns this rank's rows, including an empty tensor on idle
@@ -2839,6 +2886,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 raise ValueError(
                     "Expert-owned communication cannot defer its reduction"
                 )
+            if hidden_fp8 is not None:
+                raise ValueError("Expert-owned communication quantizes its own input")
             counts = self.comm_manager.moe_tp_ep_group_scattered_num_tokens(ctx)
             return self.ffn(
                 x,
@@ -2866,8 +2915,14 @@ class DeepseekV41DecoderLayer(nn.Module):
             # Local None means text-only rows, not that every peer is text-only.
             # Keep the gathered mask: another DP rank may contribute image rows.
             image_mask = packed[:, width].bool()
+            # The codes cover only the local rows; the shared expert then
+            # quantizes the gathered rows itself.
+            hidden_fp8 = None
         else:
+            local = x
             x = self.comm_manager.pre_mlp_comm(x, ctx)
+            if x is not local:
+                hidden_fp8 = None
         total, maximum = self.comm_manager.get_num_tokens(ctx)
         all_reduced = self.comm_manager.moe_output_all_reduced(ctx)
         target = None
@@ -2877,7 +2932,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 tuple(x.shape), x, self.comm_manager.mapping.moe.tp_ep_group
             )
         x = self.ffn(
-            x, image_mask, total, maximum, ctx=None, comm_manager=None, out=target
+            x,
+            image_mask,
+            total,
+            maximum,
+            ctx=None,
+            comm_manager=None,
+            out=target,
+            hidden_fp8=hidden_fp8,
         )
         if defer_reduce and all_reduced:
             return x
