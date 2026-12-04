@@ -58,6 +58,7 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
 )
 from tokenspeed_kernel.ops.attention.dsv41._metadata import index_logit_rows
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group_slots
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -88,6 +89,7 @@ __all__ = [
     "index_query_rope_weights",
     "index_query_rope_quant",
     "dense_prefill",
+    "dense_prefill_max_kv_rows",
     "selected_attention",
     "selected_attention_fp8",
     "allocate_fp8_output",
@@ -858,6 +860,26 @@ def index_score(
         process_group,
         out,
     )
+
+
+def dense_prefill_max_kv_rows() -> int | None:
+    """Return the most ``kv`` rows one ``dense_prefill`` call accepts here.
+
+    Callers that pack several requests into one dense workspace start another
+    call before this bound.
+
+    Returns:
+        The gfx950 kernels' row bound (their 32-bit buffer offsets reach 2 GiB
+        of 1 KiB rows), or None where the backends address ``kv`` with 64-bit
+        offsets and bound no row count.
+    """
+    if current_platform().is_cdna4:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+            DSV41_DENSE_PREFILL_MAX_KV_ROWS,
+        )
+
+        return DSV41_DENSE_PREFILL_MAX_KV_ROWS
+    return None
 
 
 def prefill_indexer_batching_supported(index_row_bytes: int) -> bool:

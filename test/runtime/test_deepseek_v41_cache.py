@@ -38,7 +38,9 @@ from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
+    V41PrefillRequestPlan,
     V41PrefillSpan,
+    V41SWAQueryPlan,
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import DeepseekV41Config
@@ -62,6 +64,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
 )
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_layer_mapping,
+    v41_prefill_kv_workspace_rows,
     v41_table_widths,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -2796,6 +2799,122 @@ def test_batched_prefill_attention_matches_per_request_batches(monkeypatch):
     for got, want in zip(together, separate, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
     torch.cuda.synchronize()
+
+
+def test_prefill_kv_workspace_rows_stay_within_the_attention_bound():
+    owners, _ = v41_layer_mapping(RATIOS, OWNERS, SOURCES, 20)
+    # Owner 20 has ratio 1: a worst-case request needs its whole context, a
+    # full SWA window and every step query row.
+    request = 512 + 128 + 514
+    assert v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, None) == 4 * request
+    # A bound above four requests leaves the workspace unchanged.
+    assert (
+        v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, 4 * request)
+        == 4 * request
+    )
+    # A lower bound caps it; a request still fits.
+    assert (
+        v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, 2 * request + 1)
+        == 2 * request + 1
+    )
+    assert v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, request) == request
+    # One request above the bound cannot be served: refuse at startup instead
+    # of failing in the attention kernel.
+    with pytest.raises(ValueError, match="attention KV rows"):
+        v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, request - 1)
+
+
+def _long_prefill_plan(cached, new):
+    """A prefill step whose requests reuse long cached prefixes.
+
+    Each request has a 127-row old SWA prefix and ``new`` step rows; its owner
+    history covers every cached and step position.
+    """
+    plans, start = [], 0
+    for request, (hit, count) in enumerate(zip(cached, new, strict=True)):
+        plans.append(
+            V41PrefillRequestPlan(
+                request,
+                slice(start, start + count),
+                hit + count - 1,
+                torch.zeros(127, dtype=torch.int64),
+                torch.full((count, 128), -1, dtype=torch.int32),
+                {},
+            )
+        )
+        start += count
+    empty = torch.empty(0, dtype=torch.int64)
+    return V41SWAQueryPlan(empty, empty, tuple(plans), empty)
+
+
+@dataclass
+class _MemorySaverArena:
+    memory_saver_adapter: object
+
+
+class _ArenaOnlyPool:
+    """The one pool field the prefill layout reads: its arena's memory saver."""
+
+    def __init__(self):
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
+        self.arena = _MemorySaverArena(
+            TorchMemorySaverAdapter.create(enable=False, device="cpu")
+        )
+
+
+def test_prefill_layout_splits_batches_at_the_attention_kernel_bound(monkeypatch):
+    bound = dsv41.dense_prefill_max_kv_rows()
+    if bound is None:
+        pytest.skip("this platform's prefill attention bounds no KV row count")
+    # The serving shape that crashed gfx950: 1M context, 8192-token chunks.
+    config = _config("cpu")
+    spec = replace(config.component(DeepseekV41Config), max_query_tokens=8192)
+    config = replace(config, context_len=1 << 20, components=(spec,))
+    backend = DeepseekV41AttentionBackend(config, spec)
+    uncapped = 4 * ((1 << 20) + 128 + 8192)
+    assert uncapped > bound
+    assert backend._prefill_kv_rows == bound
+    # The layout allocates its batches in the pool arena's memory-saver region;
+    # this test builds no KV pool, so it lends the backend a disabled adapter.
+    monkeypatch.setattr(backend, "cache_pool", _ArenaOnlyPool())
+    monkeypatch.setattr(
+        backend,
+        "_prefill_global_history",
+        lambda request, owner, mode: torch.empty(0, dtype=torch.int64),
+    )
+    owner = 20  # ratio 1: one history row per cached or step token
+
+    def layout(plan, rows):
+        backend._prefill_kv_rows = rows
+        backend._prefill_layouts.clear()
+        return backend._prefill_layout(plan, owner, ForwardMode.EXTEND)
+
+    def grouping(result):
+        return [
+            (batch.kv_rows, [r.request for r, _, _ in batch.histories])
+            for batch in result.batches
+        ]
+
+    # Seven requests, 2,616,832 cached and 8,192 new tokens: one batch would
+    # pack 2,634,105 rows, above the bound.
+    new = (2048,) + (1024,) * 6
+    cached = (600_000, 500_000, 450_000, 400_000, 300_000, 200_000, 166_832)
+    crash = _long_prefill_plan(cached, new)
+    assert grouping(layout(crash, uncapped)) == [(2_634_105, list(range(7)))]
+    split = layout(crash, bound)
+    assert grouping(split) == [(1_960_748, [0, 1, 2, 3]), (673_357, [4, 5, 6])]
+    assert all(batch.kv_rows <= bound for batch in split.batches)
+    assert [batch.query_rows for batch in split.batches] == [
+        slice(0, 5120),
+        slice(5120, 8192),
+    ]
+    # A step within the bound keeps its single batch.
+    fits = _long_prefill_plan(cached[:4], new[:4])
+    assert grouping(layout(fits, bound)) == grouping(layout(fits, uncapped))
+    assert grouping(layout(fits, bound)) == [(1_960_748, [0, 1, 2, 3])]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

@@ -30,7 +30,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse impor
     gluon_dsv41_dense_prefill_sparse_gfx950,
 )
 
-__all__ = ["launch_gluon_dsv41_dense_prefill_gfx950"]
+__all__ = ["DSV41_DENSE_PREFILL_MAX_KV_ROWS", "launch_gluon_dsv41_dense_prefill_gfx950"]
 
 
 def _use_sparse_prefill(q: torch.Tensor, indices: torch.Tensor) -> bool:
@@ -43,9 +43,13 @@ _BLOCK_H = 16
 _TILE_K = 32
 _NUM_WARPS = 4
 _NUM_XCDS = 8
-# A row whose byte offset (2^21 rows x 1 KiB = 2^31) lies past every buffer
-# range: buffer loads from it return zeros.
-_OOB_ROW = gl.constexpr(1 << 21)
+# Most rows of one call's kv. Both kernels address kv rows (512 BF16 = 1 KiB)
+# with 32-bit buffer byte offsets, so every row must start below 2^31 bytes.
+# Callers that pack several requests into one kv split their calls at it.
+DSV41_DENSE_PREFILL_MAX_KV_ROWS = (1 << 21) - 1
+# The first row past that bound: its byte offset (2^21 x 1 KiB = 2^31) lies
+# past every buffer range, so buffer loads from it return zeros.
+_OOB_ROW = gl.constexpr(DSV41_DENSE_PREFILL_MAX_KV_ROWS + 1)
 
 
 def _prefill_launch_metadata(grid, kernel, args):
@@ -464,6 +468,14 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         output.zero_()
         return output
 
+    kv_rows = kv.reshape(-1, 512)
+    # Buffer offsets are 32-bit byte offsets, and _OOB_ROW must lie past kv.
+    if kv_rows.shape[0] > DSV41_DENSE_PREFILL_MAX_KV_ROWS:
+        raise ValueError(
+            f"kv has {kv_rows.shape[0]} rows; 32-bit buffer offsets reach "
+            f"at most {DSV41_DENSE_PREFILL_MAX_KV_ROWS}"
+        )
+
     if _use_sparse_prefill(q, indices):
         return gluon_dsv41_dense_prefill_sparse_gfx950(
             q=q,
@@ -475,13 +487,12 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
             out=output,
         )
 
-    kv_rows = kv.reshape(-1, 512)
     width = indices.shape[1]
     if width % _TILE_K != 0:
         raise ValueError(f"selected width must be a multiple of {_TILE_K}, got {width}")
-    # Buffer offsets are 32-bit byte offsets, and _OOB_ROW must lie past kv.
-    if kv_rows.shape[0] >= _OOB_ROW.value or q.numel() * q.element_size() >= 2**31:
-        raise ValueError("q and kv must each be smaller than 2 GiB")
+    # q is addressed with the same 32-bit buffer byte offsets.
+    if q.numel() * q.element_size() >= 2**31:
+        raise ValueError("q must be smaller than 2 GiB")
     grid = (q.shape[0], triton.cdiv(q.shape[1], _BLOCK_H))
     gluon_dsv41_dense_prefill_gfx950[grid](
         q,

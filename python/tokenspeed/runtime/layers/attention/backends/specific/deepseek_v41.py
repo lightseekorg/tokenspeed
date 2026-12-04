@@ -50,6 +50,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill_max_kv_rows
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.workspace import retain_for_capture
 
@@ -485,12 +486,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._in_model_forward = False
         # Batched prefill attention packs requests' owner histories and SWA
         # keys into this persistent workspace; requests beyond it start
-        # another batch. Sized by v41_prefill_kv_workspace_rows.
+        # another batch. Sized by v41_prefill_kv_workspace_rows, within the
+        # rows one attention call accepts.
         self._prefill_kv_rows = v41_prefill_kv_workspace_rows(
             config.context_len,
             spec.max_query_tokens,
             spec.kv_owners,
             spec.compress_ratios,
+            dense_prefill_max_kv_rows(),
         )
         self._prefill_kv: torch.Tensor | None = None
         # Batch addressing per (SWA plan, owner); cleared with the SWA plans.
@@ -2578,8 +2581,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         Requests fill a batch in plan order, each taking its owner history and
         its SWA keys (old prefix plus step rows); one that does not fit starts
-        the next batch. The workspace holds several worst-case requests, so any
-        one request fits. Layers sharing the plan and owner reuse the result.
+        the next batch. The workspace holds at least one worst-case request and
+        at most the rows one attention call accepts, so any one request fits
+        and no batch exceeds the kernel. Layers sharing the plan and owner
+        reuse the result.
         """
         key = (id(plan), owner)
         layout = self._prefill_layouts.get(key)

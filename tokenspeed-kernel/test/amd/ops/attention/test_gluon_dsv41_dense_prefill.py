@@ -207,6 +207,83 @@ def test_gluon_dsv41_dense_prefill_registered_widths(width: int) -> None:
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill row bound")
+@pytest.mark.parametrize("heads", [16, 64])
+def test_gluon_dsv41_dense_prefill_kv_row_bound(heads: int) -> None:
+    """Both gfx950 kernels (generic H=16, compact H=64) read the last row a
+    bounded kv may hold, and reject one row more.
+
+    Batched V4.1 prefill packs requests into one kv up to this bound. The
+    compact H=64/128 kernel assumes compact indices: every position below
+    ``lens`` is a valid row and it does not skip -1 pads. So each call keeps
+    its -1 pads at or past ``lens``, the contract both kernels accept.
+    """
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        DSV41_DENSE_PREFILL_MAX_KV_ROWS,
+    )
+
+    bound = dsv41.dense_prefill_max_kv_rows()
+    assert bound == DSV41_DENSE_PREFILL_MAX_KV_ROWS
+    torch.manual_seed(23)
+    device = torch.device("cuda:0")
+    tokens, width = 3, 640
+    first = bound - width
+    kv = torch.zeros((bound + 1, 512), dtype=torch.bfloat16, device=device)
+    kv[first:bound] = torch.randn((width, 512), dtype=torch.bfloat16, device=device)
+    q = torch.randn((tokens, heads, 512), dtype=torch.bfloat16, device=device)
+    sink = torch.linspace(-2, 2, heads, dtype=torch.float32, device=device)
+    scale = 512**-0.5
+    # Only the last row the bound allows; the -1 pads lie past lens.
+    indices = torch.full((tokens, width), -1, dtype=torch.int32, device=device)
+    indices[:, 0] = bound - 1
+    lens = torch.ones((tokens,), dtype=torch.int32, device=device)
+    actual = dsv41.dense_prefill(
+        q,
+        kv[:bound],
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
+    expected = _reference(q, kv[bound - 1 :], indices.clamp_max(0), lens, sink, scale)
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+    # The full width of the top rows, ending at the last row the bound allows.
+    rows = torch.arange(first, bound, dtype=torch.int32, device=device)
+    full = rows.expand(tokens, width).contiguous()
+    full_lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    actual = dsv41.dense_prefill(
+        q,
+        kv[:bound],
+        full,
+        full_lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
+    expected = _reference(q, kv[first:bound], full - first, full_lens, sink, scale)
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+    with pytest.raises(ValueError, match="32-bit buffer offsets"):
+        dsv41.dense_prefill(
+            q,
+            kv,
+            indices,
+            lens,
+            sink,
+            scale,
+            out=None,
+            lse=None,
+            override=None,
+            solution=None,
+        )
+
+
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dsv41_dense_prefill gluon")
 @pytest.mark.parametrize("requests", [1, 16])
 def test_gluon_dsv41_dense_prefill_dspark_window(requests: int) -> None:

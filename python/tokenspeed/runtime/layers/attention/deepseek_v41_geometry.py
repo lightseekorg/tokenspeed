@@ -48,7 +48,8 @@ V41_WINDOW_SIZE = 128
 # Shared caller/recipe bound for native prefill query and output scratch.
 V41_PREFILL_QUERY_TILE = 2048
 V41_TAIL_ROWS = 2
-# Worst-case requests whose KV the batched prefill attention workspace holds.
+# Worst-case requests whose KV the batched prefill attention workspace holds,
+# unless the attention kernel's row bound caps it first.
 V41_PREFILL_KV_WORKSPACE_REQUESTS = 4
 
 # (physical rows per page, raw tokens per row). Table columns remain absolute
@@ -230,25 +231,42 @@ def v41_prefill_kv_workspace_rows(
     max_query_tokens: int,
     kv_owners: tuple[int, ...],
     compress_ratios: tuple[int, ...],
+    max_rows: int | None,
 ) -> int:
     """Return BF16 512-wide rows of the batched prefill attention workspace.
 
     A worst-case request needs its owner history (context_len // ratio rows at
     the smallest owner ratio), a full SWA window and every step query row. The
-    workspace holds V41_PREFILL_KV_WORKSPACE_REQUESTS such requests, so any one
-    request fits a batch.
+    workspace holds V41_PREFILL_KV_WORKSPACE_REQUESTS such requests, capped at
+    the attention kernel's row bound. Batches never exceed the workspace, so
+    the cap splits a step's requests into more attention calls, and any one
+    request still fits a batch.
 
     Args:
         context_len: Maximum raw-token context length.
         max_query_tokens: Maximum query rows in one forward.
         kv_owners: Per-layer KV owner, -1 for SWA-only layers.
         compress_ratios: Per-layer compression ratio.
+        max_rows: Most KV rows one prefill attention call accepts
+            (``dense_prefill_max_kv_rows()``), or None if unbounded.
 
     Returns:
         Row capacity.
+
+    Raises:
+        ValueError: One worst-case request exceeds max_rows.
     """
     ratios = [compress_ratios[owner] for owner in set(kv_owners) if owner >= 0]
     history = context_len // min(ratios) if ratios else 0
-    return V41_PREFILL_KV_WORKSPACE_REQUESTS * (
-        history + V41_WINDOW_SIZE + max_query_tokens
-    )
+    request_rows = history + V41_WINDOW_SIZE + max_query_tokens
+    rows = V41_PREFILL_KV_WORKSPACE_REQUESTS * request_rows
+    if max_rows is None:
+        return rows
+    if request_rows > max_rows:
+        raise ValueError(
+            f"A V4.1 prefill request needs up to {request_rows} attention KV "
+            f"rows (context {context_len}, {max_query_tokens} query tokens), "
+            f"above the {max_rows} one attention call accepts; lower the "
+            "context length or the chunked prefill size"
+        )
+    return min(rows, max_rows)
