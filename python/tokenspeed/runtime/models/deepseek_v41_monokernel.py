@@ -48,6 +48,8 @@ from tokenspeed.runtime.distributed.process_group_manager import (
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.models.monokernel import MonokernelState
+from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 # Iris uses Gluon dtypes unavailable on Ascend. Model discovery imports this
 # module even when the serving model does not use decode monokernels.
@@ -160,16 +162,22 @@ class DeepseekV41Monokernel:
         self.bases = iris_group.bases
         hidden = self.model.config.hidden_size
         rows = max(self.rows)
-        self.outputs = [
-            (
-                torch.zeros(rows, 4, hidden, dtype=torch.bfloat16, device=device),
-                torch.zeros(rows, 4, dtype=torch.float32, device=device),
-                torch.zeros(rows, 4, dtype=torch.float32, device=device),
-                torch.zeros(rows, 4, 4, dtype=torch.float32, device=device),
-                torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
-            )
-            for _ in self.layers
-        ]
+        saver = TorchMemorySaverAdapter.create(
+            enable=device.type == "cuda"
+            and global_server_args_dict["enable_memory_saver"],
+            device=device.type,
+        )
+        with saver.named_region("runtime_states"):
+            self.outputs = [
+                (
+                    torch.zeros(rows, 4, hidden, dtype=torch.bfloat16, device=device),
+                    torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                    torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                    torch.zeros(rows, 4, 4, dtype=torch.float32, device=device),
+                    torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
+                )
+                for _ in self.layers
+            ]
         # A launch waits on its peers and a cold compile can outlast the
         # poll bound: every rank compiles every binary, then the ranks meet.
         for r in self.rows:

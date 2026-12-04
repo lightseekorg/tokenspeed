@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,7 +31,9 @@ from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
-try:
+# Only an absent AMD package skips the registration; an import error inside
+# an installed one propagates.
+if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     from tokenspeed_kernel_amd._extern import extern_compile_options
     from tokenspeed_kernel_amd._triton import compile_ahead
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
@@ -43,11 +46,7 @@ try:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         layer as _dsv41_layer,
     )
-except ImportError:
-    _dsv41_layer = None
 
-
-if _dsv41_layer is not None:
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
         max_arch_version=ArchVersion(9, 5),
