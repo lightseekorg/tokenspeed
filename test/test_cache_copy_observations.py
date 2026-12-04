@@ -707,7 +707,11 @@ def test_host_data_plane_drains_completed_cpu_observations(executor_factory):
         def __init__(self):
             self.device = torch.device("cpu")
 
-    handle = DeviceHandle(ModelBoundary(), host_cache_executor=executor)
+    handle = DeviceHandle(
+        ModelBoundary(),
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     args = ServerArgs(model="fixture")
     args.mapping.rank = 0
     plane = HostDataPlane(
@@ -740,7 +744,7 @@ def test_host_data_plane_drains_completed_cpu_observations(executor_factory):
     events, dropped = plane.poll_cache_observations()
     assert dropped == 0 and len(events) == 1 and events[0]["admission_id"] == 17
     assert plane.poll_cache_observations() == ([], 0)
-    empty = DeviceHandle(ModelBoundary())
+    empty = DeviceHandle(ModelBoundary(), fence_l2_transfers_before_forward=False)
     assert empty.poll_cache_observations() == ([], 0)
 
 
