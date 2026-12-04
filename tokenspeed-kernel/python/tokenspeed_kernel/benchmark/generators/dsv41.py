@@ -547,6 +547,9 @@ def prepare_dsv41_index_topk(
         torch.empty((tokens,), dtype=torch.int32, device="cuda"),
     )
 
+    # Kernels that resolve slots themselves take a trailing slots argument.
+    slots = (None,) if True in spec.traits.get("supports_selection_slots", ()) else ()
+
     def invoke() -> object:
         from tokenspeed_kernel.ops.attention.dsv41 import new_index_metadata
 
@@ -570,7 +573,8 @@ def prepare_dsv41_index_topk(
             _SCORE_CHUNK_SIZE,
             None,
             out,
-            index_metadata=metadata,
+            metadata,
+            *slots,
         )
 
     return PreparedBenchmark(

@@ -55,6 +55,11 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out.
+    _GFX950_INDEX_TRAITS = {
+        **_INDEX_TRAITS,
+        "supports_selection_slots": frozenset({True}),
+    }
 
     @register_kernel(
         "attention",
@@ -129,7 +134,7 @@ if current_platform().is_amd:
             vendors=frozenset({"amd"}),
         ),
         signatures=_SIGNATURES,
-        traits=_INDEX_TRAITS,
+        traits=_GFX950_INDEX_TRAITS,
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_index_topk_gfx950(*args, **kwargs):
@@ -224,4 +229,5 @@ if current_platform().is_amd:
             launch_logits=launch_gfx1250_logits,
             select_rows=select_rows_gfx1250,
             select_blocks=index_block_select,
+            legacy_tiles=True,
         )

@@ -4763,6 +4763,14 @@ def _global_slots_kernel(
 def global_slots(rows, positions, requests, table, ratio, pages):
     """Map selected logical rows, applying per-query causality and page bounds."""
     out = torch.empty(rows.shape, device=rows.device, dtype=torch.int32)
+    write_global_slots(rows, positions, requests, table, ratio, pages, out)
+    return out
+
+
+def write_global_slots(rows, positions, requests, table, ratio, pages, out):
+    """global_slots into a caller-owned contiguous int32 out shaped like rows."""
+    if out.shape != rows.shape or out.dtype != torch.int32 or not out.is_contiguous():
+        raise ValueError("out must be contiguous int32 shaped like rows")
     if rows.numel():
         _global_slots_kernel[(triton.cdiv(rows.numel(), 256),)](
             rows,
@@ -4781,7 +4789,6 @@ def global_slots(rows, positions, requests, table, ratio, pages):
             pages,
             BLOCK=256,
         )
-    return out
 
 
 @triton.jit(
