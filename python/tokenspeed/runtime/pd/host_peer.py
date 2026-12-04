@@ -27,13 +27,13 @@ the data plane knows: the rank's cache transfer contract and arena, built
 once into the settings the host starts its peer from, and the device fences
 a plan's remote stream waits on.
 
-``DeviceHandle`` calls ``execute(op)`` with the plan's remote stream once its
-device prerequisites are met -- on a Prefill rank behind the drafter's
-pending round, whose KV goes out too; on a Decode rank behind the plan's page
-zeroing, as the Prefill ranks' writes are not ordered with the device's --
-and the host then plans and sends the stream (``outbox.remote_stream_ready``).
-The outbox is an object the host provides; a sleep releases the cache's
-transfer registration through it and a wake restores it.
+On a Prefill rank, completed prompts' remote decodes publish directly from the
+control thread through ``TransferPeer::send_remote_decode`` once their result
+fence lands. On a Decode rank, ``DeviceHandle`` calls ``execute(op)`` once the
+plan's page zeroing and landing fences are met, and the host then plans and
+sends the receive (``outbox.remote_stream_ready``). The outbox is an object the
+host provides; a sleep releases the cache's transfer registration through it
+and a wake restores it.
 """
 
 from __future__ import annotations
@@ -208,13 +208,6 @@ class _HostPeer:
         self.role_settings = role_settings
         self._outbox = outbox
 
-    def execute(self, op) -> None:
-        """The plan's remote stream ``op`` may go out: the host plans and
-        sends it from the plan it staged. Runs on the forward thread, inside
-        the plan's execution."""
-        del op  # The host reads the stream off the plan itself.
-        self._outbox.remote_stream_ready()
-
     def release_cache_registration(self) -> None:
         """A sleep releases the cache: the host deregisters it from its
         transfer engine before the memory saver unmaps it (refused while a
@@ -267,9 +260,16 @@ class HostPrefillPeer(_HostPeer):
 
 
 class HostDecodePeer(_HostPeer):
-    """A Decode rank's peer: its settings."""
+    """A Decode rank's peer: its settings and forward-thread receive hand-off."""
 
     mode = "decode"
+
+    def execute(self, op) -> None:
+        """The plan's remote prefill ``op`` may go out: destination preparation
+        is complete and the host hands over the staged receive. Runs on the
+        forward thread, inside the plan's execution."""
+        del op  # The host reads the stream off the plan itself.
+        self._outbox.remote_stream_ready()
 
 
 def build_host_peer(

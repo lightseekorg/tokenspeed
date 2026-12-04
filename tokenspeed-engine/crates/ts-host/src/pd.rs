@@ -21,76 +21,38 @@
 //! The PD transfer peer of a disaggregated rank (`ts_pd`), started from the
 //! settings the data plane's peer object carries (`pd/host_peer.py`).
 //!
-//! The forward thread stages each plan's remote stream before it hands the
-//! plan to the data plane ([`Streams`]); the data plane hands the stream
-//! over through [`Outbox`] once its device prerequisites are met (the
-//! drafter's pending round on a Prefill rank, the page zeroing on a Decode
-//! rank), and the peer plans and sends it. Nothing in the peer calls into
-//! Python.
+//! Completed prefill sources publish directly from the control thread through
+//! [`TransferPeer::send_remote_decode`]; their result fence covers target KV,
+//! drafter KV, and bootstrap candidates. The forward thread arms layerwise
+//! Prefill chunks and deferred page holds, and on a Decode rank stages each
+//! receive before handing it over through [`Outbox`] once destination
+//! preparation is complete. Nothing in the peer calls into Python.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyBytes};
-use ts_control::output::Role;
+use ts_control::{batch_rows, output::Role};
 use ts_pd::{
     epd::receiver::{PoolRegion, ReceiverConfig},
-    layout::{
-        contract::Contract,
-        manifest::{BlockTable, BlockTables},
-    },
-    BatchRows, DecodeConfig, DecodeOutbox, DecodePeer, EmbeddingReceiver, Layerwise, PeerConfig,
+    layout::contract::Contract,
+    DecodeConfig, DecodeOutbox, DecodePeer, EmbeddingReceiver, Layerwise, PeerConfig,
     PrefillConfig, PrefillLayout, PrefillOutbox, PrefillPeer, TransferPeer,
 };
-use ts_scheduler::{ExecutionPlan, TransferBatchView};
+use ts_scheduler::ExecutionPlan;
 
 /// The forward thread's face of the peer.
 #[derive(Clone)]
 pub enum Streams {
-    /// A Prefill rank's: remote decodes and layerwise chunks.
+    /// A Prefill rank's: layerwise chunks, deferred page holds, and
+    /// registration lifecycle.
     Prefill(PrefillOutbox),
     /// A Decode rank's: remote prefills.
     Decode(DecodeOutbox),
 }
 
-/// A plan's batch as the peer reads it.
-fn rows(view: TransferBatchView) -> BatchRows {
-    let spec_candidate_ids = view
-        .spec_candidate_offsets
-        .windows(2)
-        .map(|bounds| view.spec_candidate_ids[bounds[0]..bounds[1]].to_vec())
-        .collect();
-    let tables: BlockTables = view
-        .block_tables
-        .into_iter()
-        .map(|table| {
-            let blocks = table.blocks.into_iter().map(i64::from).collect();
-            (
-                table.group_id,
-                BlockTable {
-                    columns: table.columns,
-                    blocks,
-                },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    BatchRows {
-        request_ids: view.request_ids,
-        request_pool_indices: view.request_pool_indices,
-        input_lengths: view.input_lengths,
-        prefill_lengths: view.prefill_lengths,
-        extend_prefix_lens: view.extend_prefix_lens,
-        state_prefix_cached: view.state_prefix_cached,
-        decode_input_ids: view.decode_input_ids,
-        spec_candidate_ids,
-        num_extends: view.num_extends,
-        tables,
-    }
-}
-
 impl Streams {
-    /// Before the data plane runs `plan`: stage its remote stream and, on a
-    /// layerwise Prefill rank whose round launches a forward, arm the
-    /// forward's chunks.
+    /// Before the data plane runs `plan`: stage a Decode receive or arm a
+    /// layerwise Prefill forward's chunks and deferred page holds.
     pub fn before_execute(
         &self,
         plan: &ExecutionPlan,
@@ -100,29 +62,26 @@ impl Streams {
             Streams::Prefill(outbox) => {
                 if launches_forward && outbox.streams_layerwise() {
                     if let Some(forward) = plan.forward_transfer() {
-                        outbox.arm_layerwise(&rows(forward))?;
+                        outbox.arm_layerwise(&batch_rows(forward))?;
                     }
                 }
                 if launches_forward && outbox.defers_allocation() {
                     outbox.mark_pages_held(&plan.completed_prompts());
                 }
-                if let Some(remote_decode) = plan.remote_decode_transfer() {
-                    outbox.stage_remote_decode(rows(remote_decode))?;
-                }
             }
             Streams::Decode(outbox) => {
                 if let Some(remote_prefill) = plan.remote_prefill_transfer() {
-                    outbox.stage_remote_prefill(rows(remote_prefill))?;
+                    outbox.stage_remote_prefill(batch_rows(remote_prefill))?;
                 }
             }
         }
         Ok(())
     }
 
-    /// After the data plane ran the plan: it handed the remote stream over.
+    /// A Decode receive must have left the data plane after preparation.
     pub fn after_execute(&self) -> Result<(), String> {
         let pending = match self {
-            Streams::Prefill(outbox) => outbox.remote_decode_pending(),
+            Streams::Prefill(_) => false,
             Streams::Decode(outbox) => outbox.remote_prefill_pending(),
         };
         if pending {
@@ -156,11 +115,13 @@ impl Outbox {
 
 #[pymethods]
 impl Outbox {
-    /// The plan's remote stream may go out: its device prerequisites are
-    /// met. The forward thread runs this, inside the plan's execution.
+    /// A Decode plan's remote prefill may go out: destination preparation is
+    /// complete. The forward thread runs this, inside the plan's execution.
     fn remote_stream_ready(&self) -> PyResult<()> {
         match self.streams()? {
-            Streams::Prefill(outbox) => outbox.hand_over_remote_decode(),
+            Streams::Prefill(_) => {
+                Err("prefill remote decodes are published on the control thread".to_owned())
+            }
             Streams::Decode(outbox) => outbox.hand_over_remote_prefill(),
         }
         .map_err(PyRuntimeError::new_err)
