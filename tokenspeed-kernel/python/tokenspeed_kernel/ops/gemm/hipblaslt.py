@@ -20,14 +20,13 @@
 
 """Offline-tuned BLAS solutions (TunableOp) for dense GEMMs on ROCm.
 
-The runtime entry point. The committed tuned files (in ``_hipblaslt/configs/``:
-one architecture file per GPU architecture, and device files that add rows
-for one GPU model), loading, the stack checks and the tuning tool live in
-``tokenspeed_kernel.ops.gemm._hipblaslt.tuning``; this module makes the calls
-no-ops on non-ROCm builds.
+The runtime entry point. The committed tuned files (in ``_hipblaslt/configs/``,
+one per GPU architecture), loading, the stack checks and the tuning tool live
+in ``tokenspeed_kernel.ops.gemm._hipblaslt.tuning``; this module makes the
+calls no-ops on non-ROCm builds.
 
 With ``TOKENSPEED_HIPBLASLT_AUTOTUNE=1`` (off by default), serving also tunes
-the GEMMs of its warmup decode steps that the loaded files do not list,
+the GEMMs of its warmup decode steps that the loaded file does not list,
 before graph capture, and keeps the picks in the process
 (``hipblaslt_online_tuning``).
 """
@@ -62,13 +61,12 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
 
     Args:
         path: TunableOp results CSV made on the same software stack and GPU
-            architecture. When omitted, the committed files of the current
-            GPU (its architecture file, then its device file) are loaded, at
-            most once per process; on a non-ROCm build or a GPU without a
-            file this is a no-op.
+            architecture. When omitted, the committed file of the current
+            GPU's architecture is loaded, at most once per process; on a
+            non-ROCm build or an architecture without a file this is a no-op.
 
     Returns:
-        Whether any file was loaded. False on a non-ROCm build or when the
+        Whether the file was loaded. False on a non-ROCm build or when the
         implementation rejects every file.
     """
     if path is None:
