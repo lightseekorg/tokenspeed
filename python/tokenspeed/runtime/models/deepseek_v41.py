@@ -2100,6 +2100,7 @@ class DeepseekV41Attention(nn.Module):
                 and mode.is_decode()
                 and self.head_dim == 512
                 and self.n_local_heads != self.n_kernel_heads
+                and backend.pads_decode_query_heads
             ):
                 q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
             elif not fused_decode and q.shape[0]:
