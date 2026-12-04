@@ -1325,7 +1325,7 @@ def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> No
     assert torch.equal(norm, expected_norm)
 
 
-def _mla_dflash2_config(
+def _mla_dflash2_context_config(
     *,
     num_layers: int = 2,
     hidden_size: int = 128,
@@ -1534,7 +1534,7 @@ def test_dflash2_mla_post_load_stacks_and_fused_write_matches_per_layer(
     )
     from tokenspeed.runtime.models import mla_context_writer
 
-    config = _mla_dflash2_config()
+    config = _mla_dflash2_context_config()
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
@@ -1698,7 +1698,7 @@ def _check_dflash2_mla_fused_context_write_cuda_and_zero_occupancy() -> None:
 
     device = torch.device("cuda")
     # Real MLA geometry: set_mla_kv_buffer_triton needs kv_lora_rank % 256.
-    config = _mla_dflash2_config(kv_lora_rank=512, qk_rope_head_dim=64)
+    config = _mla_dflash2_context_config(kv_lora_rank=512, qk_rope_head_dim=64)
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
@@ -1833,7 +1833,7 @@ def _check_dflash2_mla_fused_context_write_memory_saver() -> None:
 
     device = torch.device("cuda")
     # Real MLA geometry: set_mla_kv_buffer_triton needs kv_lora_rank % 256.
-    config = _mla_dflash2_config(kv_lora_rank=512, qk_rope_head_dim=64)
+    config = _mla_dflash2_context_config(kv_lora_rank=512, qk_rope_head_dim=64)
     prev_dtype = torch.get_default_dtype()
     prev_saver = global_server_args_dict["enable_memory_saver"]
     global_server_args_dict["enable_memory_saver"] = True

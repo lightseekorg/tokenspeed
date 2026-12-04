@@ -359,7 +359,10 @@ def test_mixed_round_never_skips_draft_even_if_mid_chunk_flag_is_set(
     monkeypatch.setattr(
         DSpark,
         "draft",
-        lambda self, current: (events.append("eager"), drafter.next_tokens_buf[:2])[1],
+        lambda self, current, *, base_ctx=None: (
+            events.append("eager"),
+            drafter.next_tokens_buf[:2],
+        )[1],
     )
     output_tokens = torch.tensor([11, 12, 13, 14, 15], dtype=torch.int32)
 
