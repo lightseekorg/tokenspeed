@@ -2007,8 +2007,13 @@ L3 store (the flush would delete its shared namespace) and a shared L2 pool
 
 ## Frontend load reports
 
-After the round's scheduler mutations and releases, the replica's frontend owner
-publishes its current request and cache load. Token outputs carry that snapshot;
+Running and waiting counts are disjoint: running excludes the scheduler's
+waiting queue, so their sum is the output processor's live request count.
+After ingress and shared-L2 lookups, the replica's frontend owner publishes its
+current request and cache load before planning can wait for a forward. This lets
+routing replace full-prompt dispatch estimates with cache-adjusted pending work
+while the device runs. After the round's scheduler mutations and releases,
+token outputs carry the updated snapshot;
 a changed snapshot is also sent in an empty output batch. Client cancellation
 can reap the final request without producing a final token, so reporting only
 nonempty outputs would leave routing and drain checks with a stale running
