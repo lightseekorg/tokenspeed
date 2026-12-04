@@ -61,7 +61,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     dims,
     moe_input,
-    seam,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
@@ -247,12 +246,8 @@ def up_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.cons
     dot_b: gl.constexpr = layouts[2]
     a_scale_l: gl.constexpr = layouts[3]
     b_scale_l: gl.constexpr = layouts[4]
-    am = gl.arange(0, M_DUP, gl.SliceLayout(1, dot_a))[:, None]
-    ak = gl.arange(0, KP, gl.SliceLayout(0, dot_a))[None, :]
     bk = gl.arange(0, KP, gl.SliceLayout(1, dot_b))[:, None]
     bn = gl.arange(0, UP_N, gl.SliceLayout(0, dot_b))[None, :]
-    asm = gl.arange(0, M_DUP, gl.SliceLayout(1, a_scale_l))[:, None]
-    ask = gl.arange(0, KS, gl.SliceLayout(0, a_scale_l))[None, :]
     bsn = gl.arange(0, UP_N, gl.SliceLayout(1, b_scale_l))[:, None]
     bsk = gl.arange(0, KS, gl.SliceLayout(0, b_scale_l))[None, :]
     n_cols = nb * UP_N + bn
@@ -379,12 +374,8 @@ def down_stage(
     dot_b: gl.constexpr = layouts[2]
     a_scale_l: gl.constexpr = layouts[3]
     b_scale_l: gl.constexpr = layouts[4]
-    am = gl.arange(0, M_DUP, gl.SliceLayout(1, dot_a))[:, None]
-    ak = gl.arange(0, KP, gl.SliceLayout(0, dot_a))[None, :]
     bk = gl.arange(0, KP, gl.SliceLayout(1, dot_b))[:, None]
     bn = gl.arange(0, DOWN_N, gl.SliceLayout(0, dot_b))[None, :]
-    asm = gl.arange(0, M_DUP, gl.SliceLayout(1, a_scale_l))[:, None]
-    ask = gl.arange(0, KS, gl.SliceLayout(0, a_scale_l))[None, :]
     bsn = gl.arange(0, DOWN_N, gl.SliceLayout(1, b_scale_l))[:, None]
     bsk = gl.arange(0, KS, gl.SliceLayout(0, b_scale_l))[None, :]
     n_cols = cb * DOWN_N + bn

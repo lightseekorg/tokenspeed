@@ -155,7 +155,6 @@ def _stage_groups(
     NW: gl.constexpr = gl.num_warps()
     l3: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 4], [NW, 1, 1], [2, 1, 0])
     g3 = gl.arange(0, GP, gl.SliceLayout(1, gl.SliceLayout(2, l3)))[:, None, None]
-    m3 = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, l3)))[None, :, None]
     j3 = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, l3)))[None, None, :]
     rb = gl.convert_layout(row_byte, gl.SliceLayout(0, gl.SliceLayout(2, l3)))[
         None, :, None
@@ -298,8 +297,6 @@ def sha_stage(mb, task, INTER: gl.constexpr, STAGE: gl.constexpr):
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     gl_: gl.constexpr = moe_input._group_layout(gl.num_warps())
-    r = gl.arange(0, RP, gl.SliceLayout(1, gl_))
-    c = task * ACT_COLUMNS + gl.arange(0, ACT_COLUMNS, gl.SliceLayout(0, gl_))
     # Every split's gate and up partials of the rows in one poll: [RP, 16
     # (split, gate / up; 10 used), 32 columns].
     pl: gl.constexpr = gl.BlockedLayout(

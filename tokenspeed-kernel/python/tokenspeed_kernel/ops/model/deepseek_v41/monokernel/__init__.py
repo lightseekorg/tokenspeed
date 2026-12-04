@@ -94,6 +94,11 @@ def prepare_deepseek_v41_ffn(
             * ``constants``: the model constants the kernel bakes in, checked
               against them.
         world: Ranks of the tensor-parallel group.
+
+    Returns:
+        The packed layer: the selected decode and compile-only kernels, the
+        packed weights, the int64 mailbox pairs (``scratch_pairs``) its
+        widest launch needs and ``max_rows``, the most rows a launch serves.
     """
     prepare = _select("deepseek_v41_ffn_prepare", max_rows)
     weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)
@@ -174,9 +179,17 @@ def deepseek_v41_ffn_decode(
 def deepseek_v41_ffn_compile(
     layer: FusedFfnLayer, rows: int, device: torch.device, rank: int
 ) -> None:
-    """Compile rank ``rank``'s launch of ``rows`` rows without running it,
-    so every rank holds its binary before the first launch that waits on the
-    others."""
+    """Compile a launch without running it, so every rank holds its binary
+    before the first launch that waits on the others.
+
+    Args:
+        layer: A packed layer from :func:`prepare_deepseek_v41_ffn`; every
+            layer shares its binaries.
+        rows: The launch's token rows (at most ``layer.max_rows``).
+        device: The device to compile for.
+        rank: This rank in the tensor-parallel group (the rank is part of the
+            binary).
+    """
     layer.compile(weights=layer.weights, rows=rows, device=device, rank=rank)
 
 

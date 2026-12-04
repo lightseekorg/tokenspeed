@@ -190,8 +190,6 @@ def xq_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     hi = (yw & -65536).to(gl.float32, bitcast=True)
     y = gl.convert_layout(gl.reshape(gl.join(lo, hi), [G, 32]), gl_)
     x = ((y * rs[:, None]) * w).to(gl.bfloat16).to(gl.float32)
-    live = gr < R
-    row_word = 2 * mb.row_offset(gr)
     # BF16 x: 16 words a group.
     pairs: gl.constexpr = gl.BlockedLayout(
         [1, 1, 2], [16, 4, 1], [gl.num_warps(), 1, 1], [2, 1, 0]
