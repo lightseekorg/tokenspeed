@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
     KdaRetainedRecords,
     kda_fused_paged_verify,
     kda_fused_paged_verify_fuses_producers,
+    kda_verify_conv_update,
 )
 from tokenspeed_kernel.ops.attention.kda._cute_dsl import (  # noqa: E402
     fused_verify_window as window_kernel,
@@ -848,11 +849,18 @@ def test_only_grids_of_one_cta_per_sm_copy_records_on_64_row_tiles():
     assert not copies(capacity=1024)
 
 
-@pytest.mark.parametrize("batch", [5, 9])
-def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
+@pytest.mark.parametrize(
+    ("batch", "window", "override"),
+    [
+        (5, 1, "cute_dsl_kda_fused_paged_verify_step"),
+        (5, 4, "cute_dsl_kda_fused_paged_verify_window"),
+        (9, 4, "cute_dsl_kda_fused_paged_verify_window"),
+    ],
+)
+def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch, window, override):
     """Padding rows sharing live slot 0 read zero history and leave slot 0 and padding rings untouched."""
-    window, capacity = 4, 9
-    x = _inputs(batch, window, seed=233 + batch)
+    capacity = window + 5
+    x = _inputs(batch, window, seed=233 + batch + window)
     runs = []
     for fused in (False, True):
         records, buffers = _records(x, capacity=capacity)
@@ -873,11 +881,11 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
                 x,
                 records,
                 None,
-                override="cute_dsl_kda_fused_paged_verify_window",
+                override=override,
                 prepare=False,
             )
         else:
-            conv_qkv = fused_kda_verify_conv_update(
+            conv_qkv = kda_verify_conv_update(
                 x["mixed_qkv"],
                 x["conv_weights"],
                 x["state_indices"],
@@ -889,6 +897,8 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
                 head_dim=DIM,
                 draft_token_num=window,
                 query_start_loc=x["query_start_loc"],
+                recurrent_layout="v_major",
+                bias=None,
             )
             out = _verify(
                 x,
@@ -905,4 +915,7 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch):
     assert torch.equal(ring[0, :3, : 3 * WIDTH].T, x["conv_states"][page, : 3 * WIDTH])
     assert torch.equal(ring[0, 3 : 3 + window, : 3 * WIDTH], x["mixed_qkv"][:window])
     assert (ring[1:4] == ORIGINAL_FILL).all()
+    assert torch.equal(
+        ring[4, 3 : 3 + window, : 3 * WIDTH], x["mixed_qkv"][4 * window : 5 * window]
+    )
     assert (out[0, window : 4 * window] == 0).all()
