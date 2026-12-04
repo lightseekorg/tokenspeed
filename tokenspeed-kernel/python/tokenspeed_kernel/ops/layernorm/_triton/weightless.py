@@ -279,6 +279,8 @@ def triton_weightless_rmsnorm_gated_sigmoid(
     head_dim: int,
     eps: float,
     enable_pdl: bool,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Triton kernel of :func:`tokenspeed_kernel.ops.layernorm.weightless_rmsnorm_gated_sigmoid`."""
     if num_heads <= 0 or head_dim <= 0:
@@ -291,7 +293,16 @@ def triton_weightless_rmsnorm_gated_sigmoid(
         raise ValueError("x and gate must be GPU tensors")
     if not x.is_contiguous() or gate.stride(1) != 1:
         raise ValueError("x must be contiguous and gate must have unit inner stride")
-    output = torch.empty_like(x)
+    if out is not None and (
+        out.shape != x.shape
+        or out.dtype != x.dtype
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be a contiguous tensor like x")
+    # One program reads its token's x and gate rows whole before storing, so
+    # out may alias either.
+    output = torch.empty_like(x) if out is None else out
     if x.shape[0] == 0:
         return output
     block_h = triton.next_power_of_2(num_heads)

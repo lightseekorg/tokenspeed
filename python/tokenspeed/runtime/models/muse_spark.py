@@ -1416,7 +1416,8 @@ class MuseSparkAttention(nn.Module):
         if gate is None:
             return self.owned_output_proj(gathered)[0], None, 1
         # One row per rank's heads: the same per-head tiles, so the same bits,
-        # as gating on the head ranks.
+        # as gating on the head ranks. The gated rows overwrite the gate's
+        # borrowed buffer (acquire_owned_gate) instead of new storage.
         local_width = self.num_heads * self.head_dim
         gated = weightless_rmsnorm_gated_sigmoid(
             gathered.view(-1, local_width),
@@ -1425,6 +1426,7 @@ class MuseSparkAttention(nn.Module):
             self.head_dim,
             self.rms_norm_eps,
             pdl_enabled(),
+            out=gate.view(-1, local_width),
         )
         return self.owned_output_proj(gated.view_as(gathered))[0], None, 1
 
@@ -3980,6 +3982,9 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                     f"no owned-row layout for forwards of up to {max_num_tokens} tokens"
                 )
             )
+        if heads_to_owners:
+            # Before the KV cache is sized: the owners' gate rows reuse it.
+            state.prepare_owned_gate()
         self.model.iris_state = state
         # Startup might not reduce any payload in the two-shot pull's window.
         state.warmup_reduce_outputs()

@@ -1261,8 +1261,8 @@ def test_owned_attention_stores_prepared_rows_once(
         assert global_rows == rows
         return torch.cat([heads[:local_rows]] * world_size, dim=1)
 
-    def gate_heads(value, gate, *args):
-        gated.append(gate)
+    def gate_heads(value, gate, *args, out=None):
+        gated.append((gate, out))
         return value
 
     gate_rows = gate
@@ -1314,10 +1314,15 @@ def test_owned_attention_stores_prepared_rows_once(
             output, torch.cat([prepared_q[:local_rows]] * world_size, dim=1)
         )
         assert len(gated) == 1
-        assert torch.equal(gated[0], local_gate.view(-1, attention.q_size))
+        gate_rows_used, destination = gated[0]
+        assert torch.equal(gate_rows_used, local_gate.view(-1, attention.q_size))
+        # The gated rows overwrite the borrowed gate buffer, not new storage.
+        assert destination.data_ptr() == local_gate.data_ptr()
+        assert destination.shape == gate_rows_used.shape
     else:
         assert torch.equal(output, prepared_q)
-        assert len(gated) == 1 and torch.equal(gated[0], gate)
+        assert len(gated) == 1
+        assert torch.equal(gated[0][0], gate) and gated[0][1] is None
     assert len(write_targets) == 1
     assert torch.equal(k_cache[3:].flatten(1), prepared_k)
     assert torch.equal(v_cache[3:].flatten(1), prepared_v)

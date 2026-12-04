@@ -243,6 +243,18 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             replicate_for_owned_rows=True,
         )
     group, state = _prepare_muse_backend(world_size, projection, None, expert_tp_size=1)
+    # The owners' gate buffer: sized once from the owned-row limit, and every
+    # acquisition (every layer, every row count) reuses its storage.
+    state.prepare_owned_gate()
+    storage = state.owned_gate
+    limit = state.all_reduce.producer_direct_max_numel // 8192
+    assert storage.shape == ((limit + world_size - 1) // world_size, 8192)
+    small, large = state.acquire_owned_gate(2048), state.acquire_owned_gate(8191)
+    assert small.data_ptr() == large.data_ptr() == storage.data_ptr()
+    assert small.shape[0] == 2048 // world_size
+    assert large.shape[0] == (8191 + world_size - 1) // world_size
+    state.prepare_owned_gate()
+    assert state.owned_gate is storage
     full_weights = {}
     expected_columns = []
     for index, (name, width) in enumerate(
@@ -368,6 +380,9 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         if full.shape[0] >= MUSE_OWNED_QKVG_MIN_TOKENS:
             projected = projection.project_owned_rows(local, full.shape[0])
             owner_gate = state.owned_gate_columns(projected, full.shape[0])
+            # The next call reuses the gate buffer; keep these bits.
+            assert owner_gate.data_ptr() == state.owned_gate.data_ptr()
+            owner_gate = owner_gate.clone()
             output = state.all_to_all_transpose_qkvg(
                 projected, full.shape[0], payload="bf16", gate=True
             )

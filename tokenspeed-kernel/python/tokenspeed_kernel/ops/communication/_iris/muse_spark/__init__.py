@@ -401,6 +401,10 @@ class MuseIrisState:
             if int8_payloads and self.row_boundary_supported
             else (None, None, None)
         )
+        # The token owners' gate columns for the attention heads they gate
+        # themselves (owned_gate_columns); prepared on request because only
+        # --owned-attention-output all-to-all uses it (prepare_owned_gate).
+        self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
         # Expert TP8 completes routes on token owners, normalizes there and
@@ -670,6 +674,32 @@ class MuseIrisState:
         )
         return output
 
+    def prepare_owned_gate(self) -> None:
+        """Allocate the token owners' gate buffer once, for every row count
+        the owned-row layout serves.
+
+        Called while the model prepares its collectives, before the KV cache
+        is sized, so each layer's gate reuses this storage instead of
+        allocating its own: [ceil(owned-row limit / world_size), 8192] BF16.
+        """
+        if self.owned_gate is not None:
+            return
+        max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
+        self.owned_gate = torch.empty(
+            (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
+            dtype=torch.bfloat16,
+            device=self.all_reduce.device,
+        )
+
+    def acquire_owned_gate(self, rows: int) -> torch.Tensor:
+        """Borrow the token owners' gate rows, [ceil(rows / world_size), 8192].
+
+        A view of the buffer ``prepare_owned_gate`` allocated; every layer
+        reuses it, so consume it before the next layer's attention.
+        """
+        assert self.owned_gate is not None and self.can_use_owned_rows(rows)
+        return self.owned_gate[: triton.cdiv(rows, self.world_size)]
+
     def owned_gate_columns(self, tensor: torch.Tensor, rows: int) -> torch.Tensor:
         """Copy this rank's owned rows of every rank's gate out of the QKVG
         projection, for the owner to gate the heads ``all_to_all_heads_to_owners``
@@ -677,18 +707,14 @@ class MuseIrisState:
 
         tensor is the producer-direct QKVG projection the transposes read
         (``acquire_owned_qkvg_output``); the copy outlives the producer's
-        reuse. Returns [ceil(rows / world_size), 8192], rank r's gate at
-        columns r * 8192 / world_size like the returned heads, zero padding
-        rows (their heads are zero too).
+        reuse. Returns the ``acquire_owned_gate`` view [ceil(rows /
+        world_size), 8192], rank r's gate at columns r * 8192 / world_size
+        like the returned heads, zero padding rows (their heads are zero too).
         """
         local_rows = triton.cdiv(rows, self.world_size)
         assert tensor.shape == (local_rows, 18432) and tensor.is_contiguous()
         bundles = tensor.view(local_rows, self.world_size, 18432 // self.world_size)
-        gate = torch.empty(
-            (local_rows, _MUSE_BOUNDARY_WIDTH),
-            dtype=tensor.dtype,
-            device=tensor.device,
-        )
+        gate = self.acquire_owned_gate(rows)
         gate.view(local_rows, self.world_size, -1).copy_(
             bundles[:, :, 10240 // self.world_size :]
         )
