@@ -92,7 +92,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         _require(fn.dtype == torch.float32 and fn.shape == (24, 4 * H), "hc_fn")
         _require(scale.dtype == torch.float32 and scale.shape == (3,), "hc_scale")
         _require(base.dtype == torch.float32 and base.shape == (24,), "hc_base")
-        _require(norm.dtype == torch.bfloat16, "norm")
+        _require(norm.dtype == torch.bfloat16 and norm.shape == (H,), "norm")
         _require(gate.dtype == torch.bfloat16 and gate.shape == (E, H), "router")
         _require(bias.dtype == torch.float32 and bias.shape == (E,), "router bias")
         _require(
