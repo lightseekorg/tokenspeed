@@ -516,7 +516,10 @@ impl Executor {
             drop(queues);
             return Err(SubmitError::Closed);
         }
-        if should_issue.as_ref().is_some_and(|gate| !gate()) {
+        if should_issue
+            .as_ref()
+            .is_some_and(|gate| !dispatch::eval_gate(gate))
+        {
             drop(queues);
             return Ok(Vec::new());
         }
@@ -651,6 +654,7 @@ mod tests {
     use crate::Memory;
     use parking_lot::Condvar;
     use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     // Drive the real queues explicitly so wake counts and cancellation do not
     // depend on a backend thread winning a race with the test.
@@ -1348,5 +1352,301 @@ mod tests {
         assert!(Pieces::new(&[(4096, 8192), (8192, 4096)]).is_err());
         assert!(Pieces::new(&[(4097, 4096)]).is_err());
         assert!(Pieces::new(&[(4096, 0)]).is_err());
+    }
+
+    struct CloseOnDrop<'a>(&'a Executor);
+
+    impl Drop for CloseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.close(Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn panicking_cancellation_callback_does_not_strand_following_live_read() {
+        for backend in [Backend::Psync, Backend::IoUring] {
+            let scratch = batch_file(&format!("panic-cancel-{backend:?}"));
+            let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+            let mem = Memory::map(2 * ALIGNMENT).unwrap();
+            let executor = Executor::start(
+                file,
+                &[(mem.address(), mem.size())],
+                ExecutorConfig {
+                    backend,
+                    queue_depth: 1,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap();
+            let _guard = CloseOnDrop(&executor);
+            let gate = Arc::new(AtomicBool::new(true));
+            let (first_started_tx, first_started) = mpsc::channel();
+            let (release_first_tx, release_first) = mpsc::channel();
+            let release_first = Mutex::new(release_first);
+            // Occupy the single worker so expired job A and live job B both queue.
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: mem.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |_| {
+                        first_started_tx.send(()).unwrap();
+                        let _ = release_first.lock().recv();
+                    },
+                )
+                .unwrap();
+            first_started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Queue gated job A whose cancellation callback panics once the gate flips.
+            let g = gate.clone();
+            let ids = executor
+                .submit_batch_if(
+                    [(
+                        Job {
+                            direction: Direction::Read,
+                            ios: vec![Io {
+                                file_offset: 0,
+                                address: mem.address(),
+                                len: ALIGNMENT,
+                            }],
+                        },
+                        move |report: JobReport| {
+                            assert_eq!(report.outcome, Err(IoError::Cancelled));
+                            panic!("injected cancellation callback panic");
+                        },
+                    )],
+                    move || g.load(Ordering::Acquire),
+                )
+                .unwrap();
+            assert_eq!(ids.len(), 1);
+            // Queue live job B immediately behind A.
+            let (live_tx, live_rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: ALIGNMENT as u64,
+                            address: mem.address() + ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| live_tx.send(report.outcome).unwrap(),
+                )
+                .unwrap();
+            // Flip A's gate closed before releasing the worker so next_or_cancel
+            // retires A (panicking callback) and claims B in the same iteration.
+            gate.store(false, Ordering::Release);
+            release_first_tx.send(()).unwrap();
+
+            assert_eq!(
+                live_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(())
+            );
+            let pressure = executor.pressure();
+            assert_eq!(pressure.jobs, 0);
+            assert_eq!(pressure.inflight_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn gate_drop_reentering_executor_and_panicking_gate_do_not_deadlock_or_strand() {
+        let scratch = batch_file("gate-drop-and-panic");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let mem = Memory::map(ALIGNMENT).unwrap();
+        let executor = Arc::new(
+            Executor::start(
+                file,
+                &[(mem.address(), mem.size())],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth: 1,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap(),
+        );
+
+        // 1. Gate capture's Drop calls `executor.stats()` when the final Arc drops.
+        struct StatsOnDrop {
+            exec: std::sync::Weak<Executor>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for StatsOnDrop {
+            fn drop(&mut self) {
+                if let Some(exec) = self.exec.upgrade() {
+                    let _ = exec.stats();
+                }
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = StatsOnDrop {
+            exec: Arc::downgrade(&executor),
+            dropped: dropped.clone(),
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        executor
+            .submit_batch_if(
+                [(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: mem.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| done_tx.send(report.outcome).unwrap(),
+                )],
+                move || {
+                    let _ = &guard;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(())
+        );
+        // Poll briefly for report() to drop the gate right after done().
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dropped.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "gate destructor did not run");
+            std::thread::yield_now();
+        }
+
+        // 2. Gate predicate that panics on issue claim cancels its job without
+        //    stranding the executor or blocking a subsequent live read.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let (panic_job_tx, panic_job_rx) = mpsc::channel();
+        executor
+            .submit_batch_if(
+                [(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: mem.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| panic_job_tx.send(report.outcome).unwrap(),
+                )],
+                move || {
+                    if c.fetch_add(1, Ordering::AcqRel) == 0 {
+                        true // pass admission
+                    } else {
+                        panic!("injected gate panic at claim time");
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            panic_job_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        let (ok_tx, ok_rx) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: mem.address(),
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report| ok_tx.send(report.outcome).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(ok_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        assert_eq!(executor.pressure().jobs, 0);
+        executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn expired_gated_write_does_not_spend_pacer_budget_for_live_write() {
+        let scratch = batch_file("gated-write-pacer");
+        let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+        let mem = Memory::map(2 * ALIGNMENT).unwrap();
+        // Burst is 4 KiB and refill rate is 1 B/s: spending burst on the
+        // expired write would stall the live write for ~4,096 seconds.
+        let executor = Executor::start(
+            file,
+            &[(mem.address(), mem.size())],
+            ExecutorConfig {
+                backend: Backend::Psync,
+                queue_depth: 1,
+                write_queue_depth: 1,
+                max_io_bytes: ALIGNMENT,
+                write_bytes_per_second: 1,
+            },
+        )
+        .unwrap();
+        let _guard = CloseOnDrop(&executor);
+        let gate = Arc::new(AtomicBool::new(true));
+        let g = gate.clone();
+        let (expired_tx, expired_rx) = mpsc::channel();
+        let (live_tx, live_rx) = mpsc::channel();
+        // Flip the gate immediately after admission passes (before the pacer
+        // or worker issues it) using a one-shot pass on the first evaluation.
+        let first_eval = Arc::new(AtomicBool::new(true));
+        let f = first_eval.clone();
+        executor
+            .submit_batch_if(
+                [(
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: mem.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| expired_tx.send(report.outcome).unwrap(),
+                )],
+                move || {
+                    if f.swap(false, Ordering::AcqRel) {
+                        true
+                    } else {
+                        g.load(Ordering::Acquire)
+                    }
+                },
+            )
+            .unwrap();
+        gate.store(false, Ordering::Release);
+        assert_eq!(
+            expired_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        // Live write must immediately use the preserved/refunded 4 KiB burst.
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: ALIGNMENT as u64,
+                        address: mem.address() + ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report| live_tx.send(report.outcome).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            live_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(())
+        );
     }
 }

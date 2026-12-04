@@ -276,7 +276,7 @@ impl Ring {
             let max_issue = free.len().min(sq_space);
             to_issue.clear();
             let mut cancelled = Vec::new();
-            let stop = {
+            let (stop, refunded_writes) = {
                 let mut queues = shared.queues.lock();
                 while to_issue.len() < max_issue {
                     let inflight = match retries.pop_front() {
@@ -299,14 +299,17 @@ impl Ring {
                     };
                     to_issue.push(inflight);
                 }
-                queues.closing()
+                let stop = queues.closing()
                     && queues.drained()
                     && retries.is_empty()
                     && to_issue.is_empty()
-                    && free.len() == self.depth
+                    && free.len() == self.depth;
+                (stop, queues.has_refunded_write_bytes())
             };
-            if !cancelled.is_empty() {
+            if !cancelled.is_empty() || refunded_writes {
                 shared.work.notify_all();
+            }
+            if !cancelled.is_empty() {
                 dispatch::report(cancelled);
             }
             if stop {

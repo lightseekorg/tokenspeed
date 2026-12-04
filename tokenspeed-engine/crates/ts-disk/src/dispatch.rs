@@ -29,6 +29,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     os::fd::{AsRawFd, OwnedFd},
+    panic::{self, AssertUnwindSafe},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -45,12 +46,59 @@ pub(crate) type Done = Box<dyn FnOnce(JobReport) + Send>;
 /// remaining queued chunks without issuing them to the kernel.
 pub(crate) type IssueGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Jobs that ended under the lock, reported after it is released.
-pub(crate) type Finished = Vec<(Done, JobReport)>;
+/// Retired job handed out of the queue lock so its callback and any attached
+/// issue gate always run and drop outside the lock.
+pub(crate) struct RetiredJob {
+    pub(crate) done: Done,
+    pub(crate) report: JobReport,
+    gate: Option<IssueGate>,
+}
 
+/// Jobs that ended under the lock, reported after it is released.
+pub(crate) type Finished = Vec<RetiredJob>;
+
+fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
+    match payload.downcast::<String>() {
+        Ok(msg) => drop(msg),
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(msg) => drop(msg),
+            Err(payload) => std::mem::forget(payload),
+        },
+    }
+}
+
+/// Evaluate a user-supplied issue gate while isolating panics so a panicking
+/// predicate never strands queue accounting or poisons the executor mutex.
+pub(crate) fn eval_gate(gate: &IssueGate) -> bool {
+    match panic::catch_unwind(AssertUnwindSafe(|| gate())) {
+        Ok(keep) => keep,
+        Err(payload) => {
+            forget_opaque_panic(payload);
+            false
+        }
+    }
+}
+
+/// Deliver every callback and drop every retired issue gate outside the queue
+/// lock, isolating panics per job so a failing cancellation or completion
+/// callback never drops later reports or strands already-claimed live work.
 pub(crate) fn report(finished: Finished) {
-    for (done, report) in finished {
-        done(report);
+    for retired in finished {
+        let RetiredJob { done, report, gate } = retired;
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| done(report))) {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                tracing::error!("disk completion callback panicked");
+            }));
+            forget_opaque_panic(payload);
+        }
+        if let Some(gate) = gate {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(gate))) {
+                let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                    tracing::error!("disk job issue gate destructor panicked");
+                }));
+                forget_opaque_panic(payload);
+            }
+        }
     }
 }
 
@@ -107,6 +155,7 @@ pub(crate) struct Queues {
     inflight_reads: usize,
     inflight_writes: usize,
     inflight_bytes: u64,
+    refunded_write_bytes: u64,
     next_job: u64,
     closing: bool,
     broken: bool,
@@ -186,10 +235,12 @@ impl Queues {
             return None;
         }
         loop {
-            let chunk = match self.reads.pop_front() {
-                Some(chunk) => chunk,
-                None if self.inflight_writes < limits.write_depth => self.writes.pop_front()?,
-                None => return None,
+            let (from_reads, chunk) = if let Some(&chunk) = self.reads.front() {
+                (true, chunk)
+            } else if self.inflight_writes < limits.write_depth {
+                (false, *self.writes.front()?)
+            } else {
+                return None;
             };
             let stopped = self
                 .jobs
@@ -197,16 +248,31 @@ impl Queues {
                 .expect("a queued chunk's job")
                 .should_issue
                 .as_ref()
-                .is_some_and(|gate| !gate());
+                .is_some_and(|gate| !eval_gate(gate));
             if stopped {
+                if from_reads {
+                    self.reads.pop_front();
+                } else {
+                    self.writes.pop_front();
+                    self.refunded_write_bytes =
+                        self.refunded_write_bytes.saturating_add(chunk.len as u64);
+                }
                 let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
+                let remaining = entry.queued;
                 entry.cancelled = true;
                 entry.queued = 0;
-                self.drop_queued(chunk.job);
+                if remaining > 1 {
+                    self.drop_queued(chunk.job);
+                }
                 if let Some(done) = self.end_if_retired(chunk.job) {
                     cancelled.push(done);
                 }
                 continue;
+            }
+            if from_reads {
+                self.reads.pop_front();
+            } else {
+                self.writes.pop_front();
             }
             match chunk.direction {
                 Direction::Read => self.inflight_reads += 1,
@@ -225,7 +291,11 @@ impl Queues {
     /// has expired, so pending short/transient retries should not be re-issued.
     pub(crate) fn job_stopped(&self, job: u64) -> bool {
         self.jobs.get(&job).is_some_and(|entry| {
-            entry.cancelled || entry.should_issue.as_ref().is_some_and(|gate| !gate())
+            entry.cancelled
+                || entry
+                    .should_issue
+                    .as_ref()
+                    .is_some_and(|gate| !eval_gate(gate))
         })
     }
 
@@ -234,7 +304,7 @@ impl Queues {
         &mut self,
         chunk: Chunk,
         result: Result<(), IoError>,
-    ) -> Option<(Done, JobReport)> {
+    ) -> Option<RetiredJob> {
         match chunk.direction {
             Direction::Read => self.inflight_reads -= 1,
             Direction::Write => self.inflight_writes -= 1,
@@ -262,7 +332,7 @@ impl Queues {
     }
 
     /// Stop issuing `job`'s chunks; returns it if nothing of it is in flight.
-    pub(crate) fn cancel(&mut self, job: u64) -> Option<(Done, JobReport)> {
+    pub(crate) fn cancel(&mut self, job: u64) -> Option<RetiredJob> {
         let entry = self.jobs.get_mut(&job)?;
         entry.cancelled = true;
         if entry.queued > 0 {
@@ -302,9 +372,41 @@ impl Queues {
         self.reads.is_empty() && self.writes.is_empty() && self.backlog.is_empty()
     }
 
-    /// The size of the next write waiting for the byte budget.
-    pub(crate) fn backlog_front(&self) -> Option<usize> {
-        self.backlog.front().map(|chunk| chunk.len)
+    /// The size of the next live write waiting for the byte budget, discarding
+    /// any stopped gated writes at the backlog head without charging the pacer.
+    pub(crate) fn backlog_front_or_cancel(&mut self, cancelled: &mut Finished) -> Option<usize> {
+        loop {
+            let chunk = *self.backlog.front()?;
+            let stopped = self
+                .jobs
+                .get(&chunk.job)
+                .expect("a queued chunk's job")
+                .should_issue
+                .as_ref()
+                .is_some_and(|gate| !eval_gate(gate));
+            if !stopped {
+                return Some(chunk.len);
+            }
+            self.backlog.pop_front();
+            let entry = self.jobs.get_mut(&chunk.job).expect("a queued chunk's job");
+            let remaining = entry.queued;
+            entry.cancelled = true;
+            entry.queued = 0;
+            if remaining > 1 {
+                self.drop_queued(chunk.job);
+            }
+            if let Some(done) = self.end_if_retired(chunk.job) {
+                cancelled.push(done);
+            }
+        }
+    }
+
+    pub(crate) fn has_refunded_write_bytes(&self) -> bool {
+        self.refunded_write_bytes > 0
+    }
+
+    pub(crate) fn take_refunded_write_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.refunded_write_bytes)
     }
 
     /// Let the next write through the budget.
@@ -334,17 +436,26 @@ impl Queues {
     }
 
     fn drop_queued(&mut self, job: u64) {
-        for queue in [&mut self.reads, &mut self.writes, &mut self.backlog] {
-            queue.retain(|chunk| chunk.job != job);
-        }
+        self.reads.retain(|chunk| chunk.job != job);
+        self.writes.retain(|chunk| {
+            if chunk.job == job {
+                self.refunded_write_bytes =
+                    self.refunded_write_bytes.saturating_add(chunk.len as u64);
+                false
+            } else {
+                true
+            }
+        });
+        self.backlog.retain(|chunk| chunk.job != job);
     }
 
-    fn end_if_retired(&mut self, job: u64) -> Option<(Done, JobReport)> {
+    fn end_if_retired(&mut self, job: u64) -> Option<RetiredJob> {
         let entry = self.jobs.get(&job)?;
         if entry.queued > 0 || entry.inflight > 0 {
             return None;
         }
         let mut entry = self.jobs.remove(&job).expect("the job just found");
+        let gate = entry.should_issue.take();
         let outcome = entry.outcome();
         match &outcome {
             Ok(()) => match entry.direction {
@@ -367,7 +478,11 @@ impl Queues {
                 .map(|issued| issued.duration_since(entry.submitted_at)),
             elapsed: entry.submitted_at.elapsed(),
         };
-        Some((entry.done.take().expect("a job reports once"), report))
+        Some(RetiredJob {
+            done: entry.done.take().expect("a job reports once"),
+            report,
+            gate,
+        })
     }
 }
 
@@ -443,6 +558,11 @@ impl TokenBucket {
         }
         Err(Duration::from_secs_f64((bytes - self.tokens) / self.rate))
     }
+
+    /// Return budget reserved for a write chunk cancelled before entering the kernel.
+    fn refund(&mut self, bytes: u64) {
+        self.tokens = (self.tokens + bytes as f64).min(self.burst);
+    }
 }
 
 /// The pacer thread: moves writes from the backlog to the issue queue at
@@ -454,7 +574,20 @@ pub(crate) fn pace(shared: &Shared, rate: u64, max_chunk: usize) {
         if queues.closing() {
             return;
         }
-        let Some(bytes) = queues.backlog_front() else {
+        let refund = queues.take_refunded_write_bytes();
+        if refund > 0 {
+            bucket.refund(refund);
+        }
+        let mut cancelled = Vec::new();
+        let next = queues.backlog_front_or_cancel(&mut cancelled);
+        if !cancelled.is_empty() {
+            drop(queues);
+            shared.wake();
+            report(cancelled);
+            queues = shared.queues.lock();
+            continue;
+        }
+        let Some(bytes) = next else {
             shared.work.wait(&mut queues);
             continue;
         };
@@ -561,10 +694,10 @@ mod tests {
         assert!(queues.finish(first, Err(IoError::Os(libc::EIO))).is_none());
         // The third chunk is no longer issued: the job failed.
         assert_eq!(queues.next(LIMITS), None);
-        let (done, report) = queues
+        let retired = queues
             .finish(second, Err(IoError::Os(libc::ENOSPC)))
             .unwrap();
-        done(report);
+        report(vec![retired]);
         assert_eq!(*seen.lock(), vec![Err(IoError::Os(libc::EIO))]);
         assert_eq!(queues.stats().failed_jobs, 1);
     }
@@ -583,9 +716,12 @@ mod tests {
         let issued = queues.next(LIMITS).unwrap();
         assert!(queues.cancel(job).is_none());
         assert!(queues.drained());
-        let (_, report) = queues.finish(issued, Ok(())).unwrap();
-        assert_eq!(report.outcome, Err(IoError::Cancelled));
-        assert!(report.queued.is_some_and(|queued| queued <= report.elapsed));
+        let retired = queues.finish(issued, Ok(())).unwrap();
+        assert_eq!(retired.report.outcome, Err(IoError::Cancelled));
+        assert!(retired
+            .report
+            .queued
+            .is_some_and(|queued| queued <= retired.report.elapsed));
     }
 
     #[test]
@@ -601,9 +737,9 @@ mod tests {
         );
         let finished = queues.close();
         assert_eq!(finished.len(), 1);
-        assert_eq!(finished[0].1.outcome, Err(IoError::Cancelled));
+        assert_eq!(finished[0].report.outcome, Err(IoError::Cancelled));
         // Nothing of it reached the kernel.
-        assert_eq!(finished[0].1.queued, None);
+        assert_eq!(finished[0].report.queued, None);
         assert!(queues.closing() && queues.drained());
     }
 
@@ -616,5 +752,66 @@ mod tests {
         let wait = bucket.take(100, start).unwrap_err();
         assert!((wait.as_secs_f64() - 0.1).abs() < 1e-9);
         assert_eq!(bucket.take(100, start + Duration::from_millis(100)), Ok(()));
+        bucket.refund(100);
+        assert_eq!(bucket.take(100, start + Duration::from_millis(100)), Ok(()));
+    }
+
+    #[test]
+    fn stopped_gated_write_in_backlog_and_after_release_preserves_budget() {
+        let mut queues = Queues::default();
+        let now = Instant::now();
+        let gate_expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let g = gate_expired.clone();
+        let (done1, seen1) = recorder();
+        queues.admit_gated(
+            Direction::Write,
+            [chunk(Direction::Write, 4096)],
+            done1,
+            Some(Arc::new(move || {
+                !g.load(std::sync::atomic::Ordering::Acquire)
+            })),
+            now,
+        );
+        let (done2, seen2) = recorder();
+        queues.admit(
+            Direction::Write,
+            [chunk(Direction::Write, 4096)],
+            done2,
+            now,
+        );
+
+        // Backlog head is expired: cancelled without debiting the pacer.
+        let mut cancelled = Vec::new();
+        assert_eq!(queues.backlog_front_or_cancel(&mut cancelled), Some(4096));
+        assert_eq!(cancelled.len(), 1);
+        report(cancelled);
+        assert_eq!(*seen1.lock(), vec![Err(IoError::Cancelled)]);
+
+        // Now test post-release expiry refunding the debited bytes.
+        let gate_live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let g2 = gate_live.clone();
+        let (done3, seen3) = recorder();
+        queues.admit_gated(
+            Direction::Write,
+            [chunk(Direction::Write, 4096)],
+            done3,
+            Some(Arc::new(move || {
+                g2.load(std::sync::atomic::Ordering::Acquire)
+            })),
+            now,
+        );
+        queues.release_write(); // releases job 2
+        queues.release_write(); // releases job 3
+        let j2 = queues.next(LIMITS).unwrap();
+        report(queues.finish(j2, Ok(())).into_iter().collect());
+        assert_eq!(*seen2.lock(), vec![Ok(())]);
+        // Job 3 expires after release_write() before worker claims it.
+        gate_live.store(false, std::sync::atomic::Ordering::Release);
+        let mut cancelled2 = Vec::new();
+        assert_eq!(queues.next_or_cancel(LIMITS, &mut cancelled2), None);
+        assert_eq!(cancelled2.len(), 1);
+        assert_eq!(queues.take_refunded_write_bytes(), 4096);
+        report(cancelled2);
+        assert_eq!(*seen3.lock(), vec![Err(IoError::Cancelled)]);
     }
 }

@@ -5201,15 +5201,24 @@ mod tests {
             let clock = Arc::new(Mutex::new(start));
             let mut job = Running::new(None);
             state.slots.clock = Some(clock.clone());
+            let mut _release_worker_guard = None;
             if max_per_job == 2 {
                 let (retired, second_read) = mpsc::channel();
                 let second_read = Mutex::new(second_read);
+                let release_on_drop = retired.clone();
+                struct DisconnectOnDrop(Option<mpsc::Sender<()>>);
+                impl Drop for DisconnectOnDrop {
+                    fn drop(&mut self) {
+                        let _ = self.0.take();
+                    }
+                }
+                _release_worker_guard = Some(DisconnectOnDrop(Some(release_on_drop)));
                 job.after_read_completion = Some(Arc::new(move |index| {
                     if index == 0 {
-                        // Keep the only disk worker here after reporting the first
-                        // read. Cancelling the queued read reports it on the holder
-                        // thread. Bound the wait so a regression fails the test.
-                        let _ = second_read.lock().recv_timeout(Duration::from_secs(5));
+                        // Keep the only disk worker parked until the queued
+                        // second read retires or the channel disconnects on
+                        // failure cleanup, avoiding a wall-clock timeout race.
+                        let _ = second_read.lock().recv();
                     } else {
                         let _ = retired.send(());
                     }
@@ -5718,15 +5727,11 @@ mod tests {
         state.slots.clock = Some(clock.clone());
         let deadline = start + Duration::from_secs(5);
 
-        // Hold block 0's read completion callback until block 0's RDMA write is
-        // in progress? Even better: advance the virtual clock inside block 0's
-        // completion callback BEFORE the worker returns to `queues.next_or_cancel`,
-        // AND while the holder is in `writer.write` before reaching its cancel loop!
-        // To test the exact interleaving where the holder is inside `writer.write`
-        // when the deadline expires and the disk worker then claims block 1:
-        // Block the worker right at the end of block 0's completion callback until
-        // the holder enters `writer.write` and advances the virtual clock past
-        // `deadline`, then release the worker so it claims block 1 from the queue.
+        // Exercise the interleaving where the holder is inside `writer.write`
+        // when the deadline expires and the single disk worker then claims
+        // queued sibling block 1: park the worker at the end of block 0's read
+        // completion callback until `writer.write` advances the virtual clock
+        // past `deadline`, then release the worker so it checks block 1's gate.
         let (writer_entered_tx, writer_entered) = mpsc::channel();
         let (release_worker_tx, release_worker) = mpsc::channel();
         struct GatedWriter {

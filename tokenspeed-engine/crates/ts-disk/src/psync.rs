@@ -61,15 +61,17 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
     let mut bounce: Option<Memory> = None;
     let mut piece_states: Vec<PieceIoState> = Vec::new();
     loop {
-        let (chunk, cancelled) = {
+        let (chunk, cancelled, refunded_writes) = {
             let mut queues = shared.queues.lock();
             loop {
                 let mut cancelled = Vec::new();
                 if let Some(chunk) = queues.next_or_cancel(shared.limits, &mut cancelled) {
-                    break (Some(chunk), cancelled);
+                    let refunded = queues.has_refunded_write_bytes();
+                    break (Some(chunk), cancelled, refunded);
                 }
-                if !cancelled.is_empty() {
-                    break (None, cancelled);
+                let refunded = queues.has_refunded_write_bytes();
+                if !cancelled.is_empty() || refunded {
+                    break (None, cancelled, refunded);
                 }
                 if queues.closing() && queues.drained() {
                     return;
@@ -77,24 +79,28 @@ pub(crate) fn run(shared: &Shared, file: &DiskFile, max_io_bytes: usize) {
                 shared.work.wait(&mut queues);
             }
         };
-        if !cancelled.is_empty() {
+        if !cancelled.is_empty() || refunded_writes {
             shared.work.notify_all();
+        }
+        if !cancelled.is_empty() {
             dispatch::report(cancelled);
         }
         let Some(chunk) = chunk else {
             continue;
         };
+        let mut should_retry = || !shared.queues.lock().job_stopped(chunk.job);
         let result = transfer(
             file.raw_fd(),
             chunk,
             &mut bounce,
             &mut piece_states,
             max_io_bytes,
+            &mut should_retry,
         );
         let finished = shared.queues.lock().finish(chunk, result);
         shared.work.notify_all();
-        if let Some((done, report)) = finished {
-            done(report);
+        if let Some(retired) = finished {
+            dispatch::report(vec![retired]);
         }
     }
 }
@@ -105,18 +111,53 @@ fn transfer(
     bounce: &mut Option<Memory>,
     piece_states: &mut Vec<PieceIoState>,
     max_io_bytes: usize,
+    should_retry: &mut impl FnMut() -> bool,
+) -> Result<(), IoError> {
+    transfer_with_io(
+        fd,
+        chunk,
+        bounce,
+        piece_states,
+        max_io_bytes,
+        should_retry,
+        |fd, dir, addr, len, offset| {
+            // SAFETY: the chunk lies in memory the executor's caller keeps mapped
+            // (`Executor::start`); the file stays open while this thread runs.
+            let done = unsafe {
+                match dir {
+                    Direction::Read => libc::pread(fd, addr as *mut libc::c_void, len, offset),
+                    Direction::Write => libc::pwrite(fd, addr as *const libc::c_void, len, offset),
+                }
+            };
+            usize::try_from(done).map_err(|_| {
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO)
+            })
+        },
+    )
+}
+
+fn transfer_with_io(
+    fd: RawFd,
+    chunk: Chunk,
+    bounce: &mut Option<Memory>,
+    piece_states: &mut Vec<PieceIoState>,
+    max_io_bytes: usize,
+    should_retry: &mut impl FnMut() -> bool,
+    mut io_op: impl FnMut(RawFd, Direction, usize, usize, libc::off_t) -> Result<usize, i32>,
 ) -> Result<(), IoError> {
     let piece_idx = usize::from(chunk.buffer);
     if piece_idx >= piece_states.len() {
         piece_states.resize(piece_idx + 1, PieceIoState::Unknown);
     }
     match piece_states[piece_idx] {
-        PieceIoState::Direct => transfer_raw(fd, chunk),
+        PieceIoState::Direct => transfer_raw_with_io(fd, chunk, should_retry, &mut io_op),
         PieceIoState::Bounce => {
             let buf = ensure_bounce(bounce, max_io_bytes.max(chunk.len))?;
-            transfer_bounced(fd, chunk, buf)
+            transfer_bounced_with_io(fd, chunk, buf, should_retry, &mut io_op)
         }
-        PieceIoState::Unknown => match transfer_raw(fd, chunk) {
+        PieceIoState::Unknown => match transfer_raw_with_io(fd, chunk, should_retry, &mut io_op) {
             Ok(()) => {
                 piece_states[piece_idx] = PieceIoState::Direct;
                 Ok(())
@@ -136,7 +177,10 @@ fn transfer(
                     );
                 }
                 piece_states[piece_idx] = PieceIoState::Bounce;
-                transfer_bounced(fd, chunk, buf)
+                if !should_retry() {
+                    return Err(IoError::Cancelled);
+                }
+                transfer_bounced_with_io(fd, chunk, buf, should_retry, &mut io_op)
             }
             other => other,
         },
@@ -152,7 +196,13 @@ fn ensure_bounce(bounce: &mut Option<Memory>, min_bytes: usize) -> Result<&Memor
     Ok(bounce.as_ref().expect("just initialized"))
 }
 
-fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoError> {
+fn transfer_bounced_with_io(
+    fd: RawFd,
+    chunk: Chunk,
+    bounce: &Memory,
+    should_retry: &mut impl FnMut() -> bool,
+    io_op: &mut impl FnMut(RawFd, Direction, usize, usize, libc::off_t) -> Result<usize, i32>,
+) -> Result<(), IoError> {
     debug_assert!(chunk.len <= bounce.size());
     if chunk.direction == Direction::Write {
         // SAFETY: `Executor::start` requires every registered piece to stay
@@ -169,7 +219,7 @@ fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoEr
         address: bounce.address(),
         ..chunk
     };
-    transfer_raw(fd, bounce_chunk)?;
+    transfer_raw_with_io(fd, bounce_chunk, should_retry, io_op)?;
     if chunk.direction == Direction::Read {
         // SAFETY: `bounce` holds the bytes read from disk; `Executor::start`
         // requires every registered piece to stay CPU-writable until `close`.
@@ -184,43 +234,41 @@ fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &Memory) -> Result<(), IoEr
     Ok(())
 }
 
-fn transfer_raw(fd: RawFd, chunk: Chunk) -> Result<(), IoError> {
+fn transfer_raw_with_io(
+    fd: RawFd,
+    chunk: Chunk,
+    should_retry: &mut impl FnMut() -> bool,
+    io_op: &mut impl FnMut(RawFd, Direction, usize, usize, libc::off_t) -> Result<usize, i32>,
+) -> Result<(), IoError> {
     let base_offset = libc::off_t::try_from(chunk.file_offset).expect("files are below 2^63 bytes");
     let mut moved = 0usize;
     let mut retries = 0u8;
     while moved < chunk.len {
+        if (moved > 0 || retries > 0) && !should_retry() {
+            return Err(IoError::Cancelled);
+        }
         let remaining = chunk.len - moved;
         let offset = base_offset + moved as libc::off_t;
-        // SAFETY: the chunk lies in memory the executor's caller keeps mapped
-        // (`Executor::start`); the file stays open while this thread runs.
-        let done = unsafe {
-            match chunk.direction {
-                Direction::Read => libc::pread(
-                    fd,
-                    (chunk.address + moved) as *mut libc::c_void,
-                    remaining,
-                    offset,
-                ),
-                Direction::Write => libc::pwrite(
-                    fd,
-                    (chunk.address + moved) as *const libc::c_void,
-                    remaining,
-                    offset,
-                ),
-            }
-        };
-        let Ok(done) = usize::try_from(done) else {
-            let errno = io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if (errno == libc::EINTR || errno == libc::EAGAIN) && retries < MAX_TRANSIENT_RETRIES {
-                retries += 1;
-                if errno == libc::EAGAIN {
-                    thread::yield_now();
+        let done = match io_op(
+            fd,
+            chunk.direction,
+            chunk.address + moved,
+            remaining,
+            offset,
+        ) {
+            Ok(done) => done,
+            Err(errno) => {
+                if (errno == libc::EINTR || errno == libc::EAGAIN)
+                    && retries < MAX_TRANSIENT_RETRIES
+                {
+                    retries += 1;
+                    if errno == libc::EAGAIN {
+                        thread::yield_now();
+                    }
+                    continue;
                 }
-                continue;
+                return Err(IoError::Os(errno));
             }
-            return Err(IoError::Os(errno));
         };
         if done == 0 {
             return Err(IoError::Short {
@@ -288,7 +336,15 @@ mod tests {
             len,
             buffer: 0,
         };
-        transfer(file.raw_fd(), write_chunk, &mut bounce, &mut states, len).unwrap();
+        transfer(
+            file.raw_fd(),
+            write_chunk,
+            &mut bounce,
+            &mut states,
+            len,
+            &mut || true,
+        )
+        .unwrap();
         assert!(bounce.is_some());
 
         let read_chunk = Chunk {
@@ -299,7 +355,15 @@ mod tests {
             len,
             buffer: 0,
         };
-        transfer(file.raw_fd(), read_chunk, &mut bounce, &mut states, len).unwrap();
+        transfer(
+            file.raw_fd(),
+            read_chunk,
+            &mut bounce,
+            &mut states,
+            len,
+            &mut || true,
+        )
+        .unwrap();
         let mut out = vec![0u8; len];
         dst.read_at(0, &mut out);
         assert_eq!(out, pattern);
@@ -324,7 +388,15 @@ mod tests {
             len,
             buffer: 0,
         };
-        transfer(file.raw_fd(), ok_chunk, &mut bounce, &mut states, len).unwrap();
+        transfer(
+            file.raw_fd(),
+            ok_chunk,
+            &mut bounce,
+            &mut states,
+            len,
+            &mut || true,
+        )
+        .unwrap();
         assert_eq!(states, vec![PieceIoState::Direct]);
         assert!(bounce.is_none());
 
@@ -338,8 +410,94 @@ mod tests {
             len,
             buffer: 0,
         };
-        let err = transfer(file.raw_fd(), bad_chunk, &mut bounce, &mut states, len).unwrap_err();
+        let err = transfer(
+            file.raw_fd(),
+            bad_chunk,
+            &mut bounce,
+            &mut states,
+            len,
+            &mut || true,
+        )
+        .unwrap_err();
         assert_eq!(err, IoError::Os(libc::EFAULT));
         assert!(bounce.is_none());
+    }
+
+    #[test]
+    fn retry_cutoff_stops_after_aligned_short_read_eintr_and_first_efault() {
+        let mem = Memory::map(2 * ALIGNMENT).unwrap();
+        let chunk = Chunk {
+            job: 1,
+            direction: Direction::Read,
+            file_offset: 0,
+            address: mem.address(),
+            len: 2 * ALIGNMENT,
+            buffer: 0,
+        };
+
+        // 1. Aligned short read followed by cutoff -> no second syscall.
+        let mut calls = 0usize;
+        let mut bounce = None;
+        let mut states = vec![PieceIoState::Direct];
+        let open = std::cell::Cell::new(true);
+        let err = transfer_with_io(
+            -1,
+            chunk,
+            &mut bounce,
+            &mut states,
+            2 * ALIGNMENT,
+            &mut || open.get(),
+            |_, _, _, _, _| {
+                calls += 1;
+                open.set(false);
+                Ok(ALIGNMENT)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, IoError::Cancelled);
+        assert_eq!(calls, 1);
+
+        // 2. Transient EINTR followed by cutoff -> no retry syscall.
+        calls = 0;
+        open.set(true);
+        let err = transfer_with_io(
+            -1,
+            chunk,
+            &mut bounce,
+            &mut states,
+            2 * ALIGNMENT,
+            &mut || open.get(),
+            |_, _, _, _, _| {
+                calls += 1;
+                open.set(false);
+                Err(libc::EINTR)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, IoError::Cancelled);
+        assert_eq!(calls, 1);
+
+        // 3. First-access EFAULT followed by cutoff -> piece demotes to Bounce,
+        //    but no bounce syscall is issued after cutoff.
+        calls = 0;
+        open.set(true);
+        states[0] = PieceIoState::Unknown;
+        let err = transfer_with_io(
+            -1,
+            chunk,
+            &mut bounce,
+            &mut states,
+            2 * ALIGNMENT,
+            &mut || open.get(),
+            |_, _, _, _, _| {
+                calls += 1;
+                open.set(false);
+                Err(libc::EFAULT)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, IoError::Cancelled);
+        assert_eq!(calls, 1);
+        assert_eq!(states[0], PieceIoState::Bounce);
     }
 }
