@@ -79,6 +79,8 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+
 # Sampling backends whose verify runs a draft-prob chain kernel
 # (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
 # DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
@@ -3957,17 +3959,17 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
-        if self.short_prefill_aging not in ("bypass", "wait-rounds"):
+        if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
             raise ValueError(
                 f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
             )
         if (
-            self.short_prefill_aging == "wait-rounds"
+            self.short_prefill_aging != "bypass"
             and not self.enable_short_prefill_first
             and self.prefill_scheduling_policy != "short-prefill-first"
         ):
             raise ValueError(
-                "--short-prefill-aging wait-rounds requires short-prefill-first scheduling"
+                f"--short-prefill-aging {self.short_prefill_aging} requires short-prefill-first scheduling"
             )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
@@ -4451,12 +4453,13 @@ class ServerArgs:
         )
         parser.add_argument(
             "--short-prefill-aging",
-            choices=("bypass", "wait-rounds"),
+            choices=_SHORT_PREFILL_AGING_MODES,
             default=ServerArgs.short_prefill_aging,
             help="With short-prefill-first scheduling, bypass promotes the oldest "
             "prompt after eight later admissions. From its fourth eligible "
             "prefill round, wait-rounds ranks each waiting prompt at no more "
-            "than one chunk of work.",
+            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
             "--enable-mixed-batch",

@@ -195,7 +195,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
 
     nb::enum_<tokenspeed::ShortPrefillAging>(scheduler_config, "ShortPrefillAging")
         .value("Bypass", tokenspeed::ShortPrefillAging::kBypass)
-        .value("WaitRounds", tokenspeed::ShortPrefillAging::kWaitRounds);
+        .value("WaitRounds", tokenspeed::ShortPrefillAging::kWaitRounds)
+        .value("Disabled", tokenspeed::ShortPrefillAging::kDisabled);
     nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
         .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
         .value("ShortPrefillFirst", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirst);

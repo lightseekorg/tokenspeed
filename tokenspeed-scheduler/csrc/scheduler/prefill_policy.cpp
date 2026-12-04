@@ -148,7 +148,9 @@ public:
         // Stable ties and protected requests retain submission order. Age is
         // read after every successful first admission, including within a batch.
         auto selected = pending_.begin();
-        if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
+        if (context.Config().short_prefill_aging == ShortPrefillAging::kDisabled) {
+            selected = std::ranges::min_element(pending_, {}, &Candidate::remaining_tokens);
+        } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
             selected = std::ranges::min_element(
                 pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {
                     const auto age = prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
