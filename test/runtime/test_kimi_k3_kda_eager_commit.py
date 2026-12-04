@@ -151,26 +151,23 @@ class _Harness:
             self.backend.preallocate_verify_workspace(config.max_bs, self.width)
         self.layer_ids = list(self.backend._state_layer_ids())
         with saver.named_region("runtime_states"):
-            self.params = self._layer_params()
-
-    def _layer_params(self):
-        return {
-            layer_id: dict(
-                conv_weights=torch.randn(
-                    self.conv_dim, 4, device=DEV, dtype=torch.bfloat16
+            self.params = {
+                layer_id: dict(
+                    conv_weights=torch.randn(
+                        self.conv_dim, 4, device=DEV, dtype=torch.bfloat16
+                    )
+                    * 0.1,
+                    f_b_weight=torch.randn(
+                        self.key_dim, D_FA, device=DEV, dtype=torch.bfloat16
+                    )
+                    * 0.05,
+                    A_log=torch.randn(self.H, device=DEV, dtype=torch.float32) * 0.1,
+                    dt_bias=torch.randn(self.key_dim, device=DEV, dtype=torch.float32)
+                    * 0.1,
+                    lower_bound=_LOWER_BOUND,
                 )
-                * 0.1,
-                f_b_weight=torch.randn(
-                    self.key_dim, D_FA, device=DEV, dtype=torch.bfloat16
-                )
-                * 0.05,
-                A_log=torch.randn(self.H, device=DEV, dtype=torch.float32) * 0.1,
-                dt_bias=torch.randn(self.key_dim, device=DEV, dtype=torch.float32)
-                * 0.1,
-                lower_bound=_LOWER_BOUND,
-            )
-            for layer_id in self.layer_ids
-        }
+                for layer_id in self.layer_ids
+            }
 
     def inputs(self, bs, seed):
         generator = torch.Generator(device="cpu").manual_seed(seed)
