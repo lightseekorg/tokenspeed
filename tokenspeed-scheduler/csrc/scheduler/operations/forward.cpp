@@ -1990,7 +1990,7 @@ bool Scheduler::prefillAllowed(const Request& request, const PlanBuild& build) c
 // Count a prefill formation before the resident takes its chunk, even when
 // that chunk leaves no budget for newcomers. A closed gate does not age them.
 void Scheduler::ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates,
-                                   bool new_prompts_sealed) const {
+                                   bool new_prompts_sealed) {
     if (build.Full(config_.max_batch_size) || build.token_budget <= 0 || lone_requests_.ActedInPlan()) {
         return;
     }

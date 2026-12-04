@@ -977,8 +977,7 @@ private:
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
-    void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates,
-                            bool new_prompts_sealed) const;
+    void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     // Admits the waiting prompts whose holder answered with more than their
     // local hit, each as a landing (fsm::PrefillSource::kPeer) that rides
     // ExecutionPlan::peer_fetches beside the batch, taking no token budget
