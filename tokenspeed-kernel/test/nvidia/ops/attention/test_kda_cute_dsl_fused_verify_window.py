@@ -393,7 +393,7 @@ def _compile_buckets(window, *, packed):
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     buckets = {}
     for batch in range(1, 17):
-        rows = window_kernel._value_tile_rows(batch, HEADS, window, DIM)
+        rows = window_kernel._window_value_tile_rows(batch, HEADS, window, device)
         ctas = batch * HEADS * (DIM // rows)
         copies = packed and rows == 64 and ctas <= sms
         buckets.setdefault((rows, sms < ctas <= 2 * sms, copies), []).append(batch)
@@ -415,7 +415,9 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
         lambda *args: copy_records.append(args[-2]) or compile_kernel(*args),
     )
     buckets = _compile_buckets(8, packed=packed)
-    assert any(copies for *_, copies in buckets) == packed
+    # SM107 keeps 64-row tiles only past one CTA per SM, so no batch copies records there.
+    sm107 = torch.cuda.get_device_capability() == (10, 7)
+    assert any(copies for *_, copies in buckets) == (packed and not sm107)
 
     def fused(batch, seed, copies):
         x = _inputs(batch, 8, seed=seed)
@@ -496,7 +498,9 @@ def test_every_value_tile_gives_the_same_bits(batch, window, monkeypatch):
     norm = _output_norm(x, torch.bfloat16)
     results = []
     for rows in (32, 64, 128):
-        monkeypatch.setattr(window_kernel, "_value_tile_rows", lambda *_, n=rows: n)
+        monkeypatch.setattr(
+            window_kernel, "_window_value_tile_rows", lambda *_, n=rows: n
+        )
         results.append(_fused(x, window, norm))
     out, records = results[0]
     for other_out, other_records in results[1:]:
@@ -519,7 +523,9 @@ def test_accepted_history_gives_the_same_bits_in_every_value_tile(
     x = _inputs(batch, 4, seed=90 + batch + history_length)
     fused, split = [], []
     for rows in (32, 64, 128):
-        monkeypatch.setattr(window_kernel, "_value_tile_rows", lambda *_, n=rows: n)
+        monkeypatch.setattr(
+            window_kernel, "_window_value_tile_rows", lambda *_, n=rows: n
+        )
         monkeypatch.setattr(recoverssm_kernel, "_value_tile_rows", lambda *_, n=rows: n)
         fused.append(_fused(x, 16, history_length=history_length))
         split.append(_split(x, 16, history_length=history_length))
@@ -689,7 +695,7 @@ def test_record_copies_give_the_same_bits_as_register_loads(
     assert history_length <= capacity - window
     x = _inputs(4, window, seed=300 + window + history_length)
     x["state_pool"] = x["state_pool"].to(state_dtype)
-    assert window_kernel._value_tile_rows(4, HEADS, window, DIM) == 64
+    monkeypatch.setattr(window_kernel, "_window_value_tile_rows", lambda *_: 64)
     norm = _output_norm(x, torch.bfloat16)
     taken = []
 
@@ -723,7 +729,7 @@ def test_far_record_slots_past_int32_copy_like_near_ones(monkeypatch):
     far = 2**31 // stride + 1
     assert stride < 2**31 < far * stride
     x = _inputs(4, window, seed=320)
-    assert window_kernel._value_tile_rows(4, HEADS, window, DIM) == 64
+    monkeypatch.setattr(window_kernel, "_window_value_tile_rows", lambda *_: 64)
     taken = []
     monkeypatch.setattr(
         window_kernel, "_copies_records", lambda *_: taken.append(True) or True
@@ -761,7 +767,7 @@ def test_record_copies_read_none_of_an_overflowing_history(
     history_length = capacity if full else capacity - window + 1
     x = _inputs(4, window, seed=340 + window + history_length)
     x["state_pool"] = x["state_pool"].to(state_dtype)
-    assert window_kernel._value_tile_rows(4, HEADS, window, DIM) == 64
+    monkeypatch.setattr(window_kernel, "_window_value_tile_rows", lambda *_: 64)
     norm = _output_norm(x, torch.bfloat16)
     pool = x["state_pool"].clone()
     folded = pool.clone()

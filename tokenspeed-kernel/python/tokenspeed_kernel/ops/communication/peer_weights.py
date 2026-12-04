@@ -149,6 +149,16 @@ class PeerWeightStore(Protocol):
 
     def prefetch(self, layer: int) -> None: ...
 
+    def sibling(
+        self, *, partition: ExpertPartition, model_identity: str
+    ) -> PeerWeightStore:
+        """Create independent weight staging slots sharing this store's copy stream."""
+        ...
+
+    def wait_prefetch_submitted(self, layer: int) -> None:
+        """Order the next copy after this layer's submission; no GPU completion wait."""
+        ...
+
     def acquire(self, layer: int) -> None: ...
 
     def release(self, layer: int) -> None: ...

@@ -439,7 +439,11 @@ class DeepseekV3MoE(MoEBlock):
             experts,
             shared_experts,
             alt_stream,
-            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED,),
+            fusions=(
+                MoEBlockFusion.FINALIZE_ADD_SHARED,
+                MoEBlockFusion.ROUTER_TOPK,
+                MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+            ),
         )
 
 
@@ -1511,6 +1515,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The sparse prefill core over this rank's extend rows, then
         :meth:`project_attended_heads`: the sequence a DSA model's extend
@@ -1519,7 +1524,8 @@ class DeepseekV3AttentionMLA(nn.Module):
         query shard attends the gathered history and is joined by an empty
         shard too; under head TP the tokens-to-heads exchange; the local
         ``w_vc``). ``topk_slots`` / ``topk_lens`` / ``kv_seq_lens`` are the
-        backend's sparse-prefill arguments for ``Q``'s rows."""
+        backend's sparse-prefill arguments for ``Q``'s rows. ``output_gate``
+        optionally applies the raw sigmoid gate in the value projection."""
         attn_output = ctx.attn_backend.forward_sparse_prefill(
             q=Q,
             layer=self.attn_mqa,
@@ -1529,7 +1535,7 @@ class DeepseekV3AttentionMLA(nn.Module):
             topk_lens=topk_lens,
             max_seq_len=max_seq_len,
         )
-        return self.project_attended_heads(attn_output, ctx, output, gate=None)
+        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
 
     def project_attended_heads(
         self,

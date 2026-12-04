@@ -3214,10 +3214,10 @@ _KIMI3_SHAPES = {
     (KIMI3_HIDDEN_SIZE, KIMI3_LATENT_SIZE),
     (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE),
 }
-# Through the decode-verify rows one CDNA4 GEMM over the packed QKV/gate
-# weight beats two over its halves: hipBLASLt runs each half no faster than
+# Through the decode-verify rows one GEMM over the packed QKV/gate
+# weight beats two over its halves: cuBLAS and hipBLASLt run each half no faster than
 # the whole. Larger prefill keeps the split, which gathers only QKV rows.
-_KIMI3_MLA_CDNA4_FUSED_MAX_M = 512
+_KIMI3_MLA_FUSED_MAX_M = 512
 
 
 @dataclass(frozen=True)
@@ -3530,7 +3530,7 @@ def kimi3_mla_qkv_gate_projection(
     """Project K3 MLA QKV-a and gate rows with an architecture-selected schedule.
 
     ``packed`` is populated when communication should retain the fused row
-    layout. The split CDNA4 prefill schedule returns independent QKV and gate
+    layout. The split prefill schedule returns independent QKV and gate
     tensors so callers can communicate only the QKV rows.
     """
 
@@ -3591,8 +3591,7 @@ def kimi3_mla_qkv_gate_projection(
                 if gfx1250_largem
                 else (
                     "fused"
-                    if m <= 32
-                    or (Platform.get().is_cdna4 and m <= _KIMI3_MLA_CDNA4_FUSED_MAX_M)
+                    if m <= _KIMI3_MLA_FUSED_MAX_M
                     or _use_mv(hidden_states, weight, None)
                     else "split"
                 )
@@ -4315,7 +4314,8 @@ def kimi3_qkvfab_projection(
         weight_scale: f32 ``[N/128, 7168/128]`` block dequant multipliers
             (FP8 weights only).
         out: Optional contiguous BF16 output buffer shaped ``[M, N]``.
-        solution: ``"auto"`` selects the architecture-specific BF16 route;
+        solution: ``"auto"`` selects the architecture-specific BF16 route,
+            where decode rows may take the pinned TGV tile :func:`mm` takes;
             ``"triton_gemv"``, ``"gluon_wmma_gfx1250"``,
             ``"gluon_largem_gfx1250"``, ``"gluon_largem"`` (gfx950 prefill),
             and ``"torch"`` force one. (BF16 path only.)
@@ -4368,6 +4368,7 @@ def kimi3_qkvfab_projection(
     )
     if solution == "auto":
         autotune_bf16_gemm(hidden_states, weight)
+        warm_tgv_decode_gemm(hidden_states, weight)
         if (
             Platform.get().is_cdna5
             and hidden_states.is_cuda
@@ -4410,6 +4411,12 @@ def kimi3_qkvfab_projection(
         elif specialized or _use_mv(hidden_states, weight, None):
             # Let the registry pick per (M, N, K); unlisted shapes hit torch.mm.
             solution = "mv"
+        elif (
+            not is_serving()
+            and (tactic := flashinfer_tgv_decode_tactic(hidden_states, weight, out))
+            is not None
+        ):
+            return flashinfer_tgv_decode_gemm(hidden_states, weight, out, tactic)
         else:
             solution = "torch"
     if solution == "gluon_wmma_gfx1250":

@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -116,6 +117,59 @@ def test_qwen35_split_video_fast_path_matches_generic_positions():
 
     assert torch.equal(positions, expected_positions.squeeze(1))
     assert torch.equal(delta, expected_delta)
+
+
+@pytest.mark.parametrize("offsets", [None, [(2, 5), (8, 11)]])
+def test_qwen4_moe_split_video_positions(tmp_path, offsets):
+    from tokenspeed.runtime.utils.hf_transformers_utils import get_config
+
+    checkpoint_config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "indexer_n_heads": 16,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 256,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+        },
+        "vision_config": {"model_type": "qwen4_moe_vision", "spatial_merge_size": 2},
+    }
+    (tmp_path / "config.json").write_text(
+        json.dumps(checkpoint_config), encoding="utf-8"
+    )
+    config = get_config(str(tmp_path), trust_remote_code=False)
+    input_ids = [
+        10,
+        config.vision_start_token_id,
+        *([config.video_token_id] * 4),
+        11,
+        config.vision_start_token_id,
+        *([config.video_token_id] * 4),
+        12,
+    ]
+    item = MultimodalDataItem(
+        modality=Modality.VIDEO,
+        offsets=offsets,
+        model_specific_data={"video_grid_thw": torch.tensor([[2, 4, 4]])},
+    )
+
+    positions, delta = compute_mrope_positions(config, input_ids, [item])
+
+    assert torch.equal(
+        positions,
+        torch.tensor(
+            [
+                [0, 1, 2, 2, 2, 2, 4, 5, 6, 6, 6, 6, 8],
+                [0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8],
+                [0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 6, 7, 8],
+            ]
+        ),
+    )
+    assert torch.equal(delta, torch.tensor([[-4]]))
 
 
 def test_qwen35_timestamped_video_matches_token_type_positions():

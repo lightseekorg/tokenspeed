@@ -153,6 +153,7 @@ def _setup():
         layout,
         register_chunk_bytes=0,
         register_serialize=False,
+        numa_node=None,
         group_specs=(_spec("full", "full_history"), _spec("swa", "full_history")),
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
@@ -437,12 +438,49 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         ({"kvstore_storage_backend": "mooncake"}, "--kvstore-storage-backend"),
         ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size"),
         ({"query_context_parallel_size": 2}, "--query-context-parallel-size"),
-        ({"enable_memory_saver": True}, "--enable-memory-saver.*Mooncake MRs"),
+        ({"enable_memory_saver": True}, "Peer memory saver requires Ascend"),
     ],
 )
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
     with pytest.raises(ValueError, match=refused):
         _peer_args(**overrides).validate_peer_prefix_options()
+
+
+def _memory_peer_args(**overrides) -> ServerArgs:
+    return _peer_args(
+        **{
+            "device": "npu",
+            "disaggregation_mode": "prefill",
+            "enable_memory_saver": True,
+            "weight_memory_policy": "discard",
+            "model_update_config": '{"backend":"weight_store"}',
+            "speculative_algorithm": "DFLASH",
+            "model_update_draft_weights": "retain",
+            "weight_version": "1",
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_peer_memory_saver_admits_single_member_ascend_pd(role):
+    _memory_peer_args(disaggregation_mode=role).validate_peer_prefix_options()
+
+
+@pytest.mark.parametrize(
+    "overrides,condition",
+    [
+        ({"disaggregation_mode": "null"}, "a Prefill or Decode worker"),
+        ({"speculative_algorithm": None}, "DFlash speculation"),
+        ({"weight_memory_policy": "cpu_backup"}, "--weight-memory-policy discard"),
+        ({"model_update_config": None}, "--model-update-config"),
+        ({"weight_version": "default"}, "an explicit --weight-version"),
+    ],
+)
+def test_peer_memory_saver_reports_the_failed_requirement(overrides, condition):
+    with pytest.raises(ValueError) as error:
+        _memory_peer_args(**overrides).validate_peer_prefix_options()
+    assert str(error.value) == f"Peer memory saver requires {condition}"
 
 
 def test_attention_dp_replicas_share_one_public_port():

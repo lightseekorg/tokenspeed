@@ -150,6 +150,7 @@ class CudaPeerWeightStore:
         pool_page_bytes: int,
         copy_implementation: str,
         handle_type: str,
+        copy_stream: torch.cuda.Stream | None = None,
     ) -> None:
         if handle_type not in vmm.HANDLE_TYPES:
             raise ValueError(f"Unsupported peer weight handle type: {handle_type}")
@@ -174,7 +175,9 @@ class CudaPeerWeightStore:
         self.granularity = vmm.granularity(device.index, handle_type=handle_type)
         if pool_page_bytes <= 0 or pool_page_bytes % self.granularity:
             raise ValueError("Staging page size must be a multiple of VMM granularity")
-        self._stream = torch.cuda.Stream(device=device)
+        self._stream = (
+            torch.cuda.Stream(device=device) if copy_stream is None else copy_stream
+        )
         self._published = torch.cuda.Event()
         self._published.record(torch.cuda.current_stream(device))
         self._slots = [_Slot(0, 0, 0, None, None) for _ in range(2)]
@@ -639,6 +642,31 @@ class CudaPeerWeightStore:
             ready_value=slot.fetched,
         )
         slot.layer = layer
+
+    def sibling(
+        self, *, partition: ExpertPartition, model_identity: str
+    ) -> CudaPeerWeightStore:
+        """Create independent staging slots on this store's copy stream."""
+        return CudaPeerWeightStore(
+            partition=partition,
+            group=self.group,
+            device=self.device,
+            model_identity=model_identity,
+            pool_page_bytes=self.pool_page_bytes,
+            copy_implementation="simple",
+            handle_type=self.handle_type,
+            copy_stream=self._stream,
+        )
+
+    def wait_prefetch_submitted(self, layer: int) -> None:
+        """Wait for CPU submission, without waiting for copy completion on GPU."""
+        self._require_ready()
+        slot = self._slots[self._layers[layer].slot]
+        if slot.layer != layer:
+            raise RuntimeError(
+                "Submit the layer's prefetch before ordering later copies"
+            )
+        self._copy_engine.wait_submitted(slot.job)
 
     def acquire(self, layer: int) -> None:
         self._require_ready()

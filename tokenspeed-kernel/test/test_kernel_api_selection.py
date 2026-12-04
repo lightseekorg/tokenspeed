@@ -8104,19 +8104,27 @@ def test_attn_merge_state_routes_to_triton_on_cdna4(
         registry.clear_cache()
 
 
+# gfx950's cores declare the ``slot_order`` trait, so their adapters take the
+# choice (and consume it: the cores reduce slots in the order they arrive).
 @pytest.mark.parametrize(
-    ("entrypoint_name", "implementation_name", "forwards_warmup"),
+    ("entrypoint_name", "implementation_name", "forwards_warmup", "takes_slot_order"),
     [
-        ("gluon_dsa_prefill_gfx950", "_dsa_prefill_impl", True),
-        ("gluon_dsa_prefill_fp8_dense_gfx950", "_dsa_prefill_impl", True),
-        ("gluon_dsa_prefill_gfx1250", "_dsa_prefill_gfx1250_impl", False),
-        ("gluon_dsa_prefill_fp8_dense_gfx1250", "_dsa_prefill_gfx1250_impl", False),
+        ("gluon_dsa_prefill_gfx950", "_dsa_prefill_impl", True, True),
+        ("gluon_dsa_prefill_fp8_dense_gfx950", "_dsa_prefill_impl", True, True),
+        ("gluon_dsa_prefill_gfx1250", "_dsa_prefill_gfx1250_impl", False, False),
+        (
+            "gluon_dsa_prefill_fp8_dense_gfx1250",
+            "_dsa_prefill_gfx1250_impl",
+            False,
+            False,
+        ),
     ],
 )
 def test_gluon_dsa_prefill_adapters_drop_unused_kv_seq_lens(
     entrypoint_name: str,
     implementation_name: str,
     forwards_warmup: bool,
+    takes_slot_order: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entrypoint = getattr(_attention_gluon_dsa, entrypoint_name, None)
@@ -8137,7 +8145,8 @@ def test_gluon_dsa_prefill_adapters_drop_unused_kv_seq_lens(
     for warming_up in (False, True):
         forwarded.clear()
         with kernel_warmup(enabled=warming_up):
-            result = entrypoint(marker=marker, kv_seq_lens=object())
+            order = {"slot_order": "selection"} if takes_slot_order else {}
+            result = entrypoint(marker=marker, kv_seq_lens=object(), **order)
 
         assert result is expected
         # The gfx950 launcher prepares its split variants during warmup.

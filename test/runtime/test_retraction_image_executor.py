@@ -309,7 +309,7 @@ def _build(
         patch.object(
             executor_module,
             "allocate_blob_arena",
-            side_effect=lambda rows, nbytes: torch.zeros(
+            side_effect=lambda rows, nbytes, numa_node: torch.zeros(
                 rows, nbytes, dtype=torch.uint8
             ),
         ),
