@@ -136,10 +136,15 @@ def _restamp(src: str, dst, key: str, value: str) -> None:
     )
 
 
+def _gemm_rows(path) -> set[str]:
+    with open(path) as f:
+        return {line for line in f if not line.startswith("Validator,")}
+
+
 def test_tuning_extends_existing_file(tuned_file, tmp_path):
     path = tmp_path / "extended.csv"
     path.write_bytes(open(tuned_file, "rb").read())
-    before = {line for line in open(path) if not line.startswith("Validator,")}
+    before = _gemm_rows(path)
     count = tune_hipblaslt_solutions(
         shapes=[(N, K)],
         rows=[TUNED_M, UNTUNED_M],
@@ -148,7 +153,7 @@ def test_tuning_extends_existing_file(tuned_file, tmp_path):
         cold_bytes=64 * 2**20,
     )
     assert count == 2
-    after = {line for line in open(path) if not line.startswith("Validator,")}
+    after = _gemm_rows(path)
     # The listed GEMM keeps its entry, not re-timed; the new one is added.
     assert before < after
     assert any(f"tn_{N}_{UNTUNED_M}_{K}_" in line for line in after)
@@ -225,9 +230,7 @@ def test_tuning_extends_the_architecture_file_by_default(tuned_file, tmp_path):
     configs.mkdir()
     architecture_file = configs / "gcn_arch=test.csv"
     architecture_file.write_text(pathlib.Path(tuned_file).read_text())
-    before = {
-        line for line in open(architecture_file) if not line.startswith("Validator,")
-    }
+    before = _gemm_rows(architecture_file)
     # A fresh process: TunableOp results already in this one would be written too.
     _run_fresh_process(
         "import torch\n"
@@ -240,9 +243,7 @@ def test_tuning_extends_the_architecture_file_by_default(tuned_file, tmp_path):
         "assert written == 2, written\n",
         tmp_path,
     )
-    after = {
-        line for line in open(architecture_file) if not line.startswith("Validator,")
-    }
+    after = _gemm_rows(architecture_file)
     # The listed GEMM keeps its row, not re-timed; the new one is added.
     assert before < after and len(after) == 2
     assert list(configs.iterdir()) == [architecture_file]

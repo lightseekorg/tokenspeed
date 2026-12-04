@@ -246,7 +246,7 @@ the file's `GCN_ARCH_NAME` stamp. TunableOp checks solutions against the
 architecture and library builds stamped in a file, and the file is chosen by
 that stamp alone, never by `torch.cuda.get_device_name()`, which some drivers
 report as a generic `AMD Radeon Graphics`. Every GPU model of an architecture
-loads the same rows, so they agree with each other. A row may change result
+loads the same solution rows. A row may change result
 bits against the default solution, within BF16 rounding, but it must be
 correct on every GPU model of the architecture and not slower than the
 default on any of them.

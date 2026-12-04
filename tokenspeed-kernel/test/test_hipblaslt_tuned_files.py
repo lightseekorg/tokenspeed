@@ -143,7 +143,7 @@ def test_default_tuning_file_of_an_architecture(tmp_path):
             tmp_path / "gcn_arch=gfx1250.csv"
         )
         # Another variant of gfx950 must not take over gfx950's file.
-        with pytest.raises(ValueError, match="another variant"):
+        with pytest.raises(ValueError, match="is not stamped"):
             tuning.default_hipblaslt_tuned_file("gfx950:sramecc-:xnack+")
 
 

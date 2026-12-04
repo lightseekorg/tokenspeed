@@ -147,8 +147,8 @@ def default_hipblaslt_tuned_file(arch_name: str) -> str:
 
     Raises:
         ValueError: No file is stamped with ``arch_name`` but the new file's
-            name is taken, by the file of another variant of the same base
-            architecture (such as ``xnack+`` against ``xnack-``).
+            name is taken, for example by the file of another variant of the
+            same base architecture (``xnack+`` against ``xnack-``).
     """
     path = find_hipblaslt_tuned_file(arch_name)
     if path is not None:
@@ -156,8 +156,7 @@ def default_hipblaslt_tuned_file(arch_name: str) -> str:
     path = os.path.join(TUNED_CONFIG_DIR, f"gcn_arch={arch_name.split(':')[0]}.csv")
     if os.path.exists(path):
         raise ValueError(
-            f"{path} belongs to another variant of {arch_name}; pass a path "
-            "to tune this one"
+            f"{path} exists but is not stamped {arch_name}; pass another " "output path"
         )
     return path
 
