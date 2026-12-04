@@ -350,3 +350,41 @@ def test_peer_weights_accept_prefill_graph_or_eager_execution(graph_args):
         assert not args.enforce_eager
         assert not args.disable_prefill_graph
         assert args.prefill_graph_max_tokens == 8192
+
+
+def test_dense_weights_share_the_expert_storage_group():
+    args = prepare_server_args(
+        BASE
+        + [
+            "--dense-weight-sharing-size",
+            "16",
+            "--enforce-eager",
+            "--disable-prefill-graph",
+        ]
+    )
+    args.mapping.rank = 11
+    assert args.mapping.dense_weight_sharing_size == 16
+    assert args.mapping.moe_weight_group == tuple(range(16))
+    assert args.mapping.attn.tp_group == args.mapping.moe.tp_ep_group == (11,)
+    assert not args.mapping.requires_forward_coordination
+
+
+def test_dense_weights_reject_a_different_storage_group():
+    with pytest.raises(ValueError, match="same group size"):
+        prepare_server_args(
+            BASE
+            + [
+                "--dense-weight-sharing-size",
+                "8",
+                "--enforce-eager",
+                "--disable-prefill-graph",
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "execution", [[], ["--enforce-eager"], ["--disable-prefill-graph"]]
+)
+def test_dense_weights_require_eager_prefill(execution):
+    with pytest.raises(ValueError, match="eager prefill"):
+        prepare_server_args(BASE + ["--dense-weight-sharing-size", "16", *execution])

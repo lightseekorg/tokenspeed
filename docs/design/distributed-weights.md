@@ -52,6 +52,28 @@ cache. Reserved virtual addresses are not physical cache consumption.
 Unused startup allocator blocks are released before serving, including eager
 execution, so freed processed weights do not occupy runtime driver headroom.
 
+## Optional dense-weight sharing
+
+`--dense-weight-sharing-size` extends CUDA DWDP to processed dense weights.
+It must match `--moe-weight-sharing-size` and requires eager prefill
+(`--enforce-eager --disable-prefill-graph`). Omitting it keeps dense weights
+resident and preserves MoE-only DWDP.
+
+A model declares the eligible layers and processed non-parameter tensors.
+`DensePeerWeights` packs large non-expert weight storage, preserves aliases,
+strides and offsets, and binds stable views before cache sizing. Small weights
+and storage shared across layers remain replicated. Weight ownership does not
+change the worker's local execution groups.
+
+Dense and expert stores have separate staging slots and layer descriptors on
+the same copy stream. One worker submits both stores' jobs in FIFO order, so
+prefetch preserves layer lookahead without blocking the forward thread on a
+future layer's submission. Each acquire still waits for its own ready write to
+be submitted before enqueuing the GPU wait. Each dense layer releases its slot
+after its readers are enqueued; teardown drains each store's submissions before
+freeing its storage. CPU-backed sleep/wake releases and restores both stores;
+online updates retain the model owner's existing opt-in requirements.
+
 ## Forward ordering
 
 Weight operations belong on the data plane. The ordinary model forward primes
