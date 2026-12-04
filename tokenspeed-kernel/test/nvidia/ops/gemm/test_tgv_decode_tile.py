@@ -84,21 +84,21 @@ FLASHINFER_0_7_3_TACTICS = [
 ]
 
 
-def select(m, n, k=2560, *, sm_count=148, smem=SMEM_227K, l2=L2, pdl=True):
+def select(m, n, k=2560, *, sm_count=148, smem_bytes=SMEM_227K, l2_bytes=L2, pdl=True):
     return fi.select_tgv_decode_tile(
         m=m,
         n=n,
         k=k,
         weight_bytes=2 * n * k,
         sm_count=sm_count,
-        smem_bytes=smem,
-        l2_bytes=l2,
+        smem_bytes=smem_bytes,
+        l2_bytes=l2_bytes,
         pdl=pdl,
     )
 
 
 def sm107(m, n, k=2560, *, sm_count=212):
-    return select(m, n, k, sm_count=sm_count, smem=SMEM_327K)
+    return select(m, n, k, sm_count=sm_count, smem_bytes=SMEM_327K)
 
 
 def test_tiles_take_the_stages_shared_memory_holds():
@@ -127,23 +127,23 @@ def test_rows_above_the_joint_bound_up_to_512_are_routed(smem, sm_count, last):
         (fi.TGV_DECODE_MAX_M, last),
         (fi.TGV_DECODE_MAX_M + 1, None),
     ):
-        assert select(m, 512, sm_count=sm_count, smem=smem) == expected
+        assert select(m, 512, sm_count=sm_count, smem_bytes=smem) == expected
 
 
 @pytest.mark.parametrize("smem", [SMEM_227K, SMEM_327K])
 def test_k_from_2048_is_routed(smem):
     assert fi.TGV_DECODE_MIN_K == 2048
-    assert select(64, 512, 2047, smem=smem) is None
-    assert select(64, 512, 2048, smem=smem) == fi.tgv_decode_tiles(smem)[0]
+    assert select(64, 512, 2047, smem_bytes=smem) is None
+    assert select(64, 512, 2048, smem_bytes=smem) == fi.tgv_decode_tiles(smem)[0]
 
 
 def test_weights_up_to_the_l2_size_are_routed():
     # 6288 x 7168 takes 86 MiB, which a 126 MiB L2 holds.
     assert select(64, 6288, 7168) == TILE64
-    assert select(64, 6288, 7168, l2=2 * 6288 * 7168) == TILE64
-    assert select(64, 6288, 7168, l2=2 * 6288 * 7168 - 1) is None
-    assert select(64, 4096, 2048, l2=16 * MIB) == TILE32
-    assert select(64, 4096, 2048, l2=16 * MIB - 1) is None
+    assert select(64, 6288, 7168, l2_bytes=2 * 6288 * 7168) == TILE64
+    assert select(64, 6288, 7168, l2_bytes=2 * 6288 * 7168 - 1) is None
+    assert select(64, 4096, 2048, l2_bytes=16 * MIB) == TILE32
+    assert select(64, 4096, 2048, l2_bytes=16 * MIB - 1) is None
 
 
 @pytest.mark.parametrize(
@@ -154,9 +154,9 @@ def test_any_weight_rows_while_the_deepest_tile_stages_half_of_k(smem, staged_k)
     cluster is routed; beyond it, only weights of at least
     TGV_DECODE_MIN_ROWS_PER_SM rows per SM are."""
     assert staged_k in (3072, 4608)
-    assert select(48, 160, staged_k, smem=smem) == fi.tgv_decode_tiles(smem)[0]
-    assert select(48, 160, staged_k + 128, smem=smem) is None
-    assert select(48, 2048, staged_k + 128, smem=smem) is not None
+    assert select(48, 160, staged_k, smem_bytes=smem) == fi.tgv_decode_tiles(smem)[0]
+    assert select(48, 160, staged_k + 128, smem_bytes=smem) is None
+    assert select(48, 2048, staged_k + 128, smem_bytes=smem) is not None
 
 
 @pytest.mark.parametrize("sm_count", [148, 160, 212])
@@ -167,8 +167,8 @@ def test_any_weight_rows_while_the_deepest_tile_stages_half_of_k(smem, staged_k)
 def test_streaming_k_needs_ten_weight_rows_per_sm(sm_count, smem, k):
     assert fi.TGV_DECODE_MIN_ROWS_PER_SM == 10
     rows = fi.TGV_DECODE_MIN_ROWS_PER_SM * sm_count
-    assert select(33, rows - 1, k, sm_count=sm_count, smem=smem) is None
-    assert select(33, rows, k, sm_count=sm_count, smem=smem) is not None
+    assert select(33, rows - 1, k, sm_count=sm_count, smem_bytes=smem) is None
+    assert select(33, rows, k, sm_count=sm_count, smem_bytes=smem) is not None
 
 
 @pytest.mark.parametrize(
@@ -213,16 +213,16 @@ def test_staged_grids_fit_the_pipeline_budget(smem, sm_count, budget):
     # One 64-row activation tile over budget / 2 two-CTA clusters of weight.
     rows = 64 * budget
     tile64 = fi.tgv_decode_tiles(smem)[2]
-    assert select(64, rows, sm_count=sm_count, smem=smem) == tile64
-    assert select(64, rows + 64, sm_count=sm_count, smem=smem) is None
+    assert select(64, rows, sm_count=sm_count, smem_bytes=smem) == tile64
+    assert select(64, rows + 64, sm_count=sm_count, smem_bytes=smem) is None
 
 
 @pytest.mark.parametrize("sm_count", [148, 212])
 def test_the_128_row_tile_is_never_chosen_while_k_is_half_staged(sm_count):
     # 2560 weight rows at 200 rows: the 64-row tile needs 160 CTAs.
     smem = SMEM_327K if sm_count == 212 else SMEM_227K
-    assert select(200, 2560, 2560, sm_count=sm_count, smem=smem) is None
-    assert select(200, 2560, 2560 * 3, sm_count=sm_count, smem=smem) is not None
+    assert select(200, 2560, 2560, sm_count=sm_count, smem_bytes=smem) is None
+    assert select(200, 2560, 2560 * 3, sm_count=sm_count, smem_bytes=smem) is not None
 
 
 @pytest.mark.parametrize("smem", [SMEM_227K, SMEM_327K])
@@ -233,8 +233,8 @@ def test_without_pdl_no_tile_is_chosen(smem, m, n, k):
     """The tiles are pinned for the overlap PDL gives them; without it every
     GEMM, including ones routed under PDL, keeps cuBLASLt."""
     sm_count = 212 if smem == SMEM_327K else 148
-    assert select(m, n, k, sm_count=sm_count, smem=smem) is not None
-    assert select(m, n, k, sm_count=sm_count, smem=smem, pdl=False) is None
+    assert select(m, n, k, sm_count=sm_count, smem_bytes=smem) is not None
+    assert select(m, n, k, sm_count=sm_count, smem_bytes=smem, pdl=False) is None
 
 
 @pytest.mark.parametrize(
@@ -266,7 +266,7 @@ def test_first_tile_whose_grid_fits_in_one_wave(m, n, sm_count, expected):
     assert select(m, n, sm_count=sm_count) == expected
 
 
-def _today_on_sm100(m, n, k, sm_count):
+def _measured_sm100_window(m, n, k, sm_count):
     """The SM100/SM103 window this rule replaces."""
     if not (32 < m <= 512 and 2048 <= k <= 3072 and 2 * n * k <= 16 * MIB):
         return None
@@ -288,7 +288,7 @@ def test_sm100_keeps_every_decision_of_its_measured_window(sm_count):
         for n in (64, 160, 512, 640, 1000, 1344, 2560, 4096):
             for m in range(fi.TGV_DECODE_MIN_M, fi.TGV_DECODE_MAX_M + 2):
                 if 2 * n * k <= 16 * MIB:
-                    expected = _today_on_sm100(m, n, k, sm_count)
+                    expected = _measured_sm100_window(m, n, k, sm_count)
                     assert select(m, n, k, sm_count=sm_count) == expected
 
 
@@ -300,7 +300,7 @@ def test_tile_only_grows_with_rows(k, n, sm_count, smem):
     """The choice is a step function of M over the tiles, then None."""
     order = [*fi.tgv_decode_tiles(smem), None]
     steps = [
-        order.index(select(m, n, k, sm_count=sm_count, smem=smem))
+        order.index(select(m, n, k, sm_count=sm_count, smem_bytes=smem))
         for m in range(fi.TGV_DECODE_MIN_M + 1, fi.TGV_DECODE_MAX_M + 1)
     ]
     assert steps == sorted(steps)

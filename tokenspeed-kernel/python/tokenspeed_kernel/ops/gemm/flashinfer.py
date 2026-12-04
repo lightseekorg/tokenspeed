@@ -1234,7 +1234,7 @@ def resolve_tgv_tactics(
     Args:
         tactic_table: FI's TGV tactic table. Entry ``i`` describes tactic
             ``i`` as ``(cta_m, cta_n, num_ab_stage, use_2cta)``.
-        tiles: The pinned tiles, such as :func:`tgv_decode_tiles`'.
+        tiles: The pinned tiles, such as :func:`tgv_decode_tiles`.
 
     Returns:
         The tactic id of every tile of ``tiles``, or None when the table lacks
