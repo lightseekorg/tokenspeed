@@ -74,7 +74,6 @@ def prepare_deepseek_v41_ffn(
     max_rows: int, tensors: dict[str, Any], world: int
 ) -> FusedFfnLayer:
     """Pack a DeepSeek V4.1 decoder layer's FFN half for its monokernel.
-    Raises when no kernel serves this platform or the layer.
 
     Args:
         max_rows: The most token rows a decode step will launch it with.
@@ -99,6 +98,12 @@ def prepare_deepseek_v41_ffn(
         The packed layer: the selected decode and compile-only kernels, the
         packed weights, the int64 mailbox pairs (``scratch_pairs``) its
         widest launch needs and ``max_rows``, the most rows a launch serves.
+
+    Raises:
+        NoKernelFoundError: No registered kernel serves this platform or
+            max_rows.
+        ValueError: A weight's dtype, shape or layout, or a model constant,
+            is not the one the kernel supports.
     """
     prepare = _select("deepseek_v41_ffn_prepare", max_rows)
     weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)

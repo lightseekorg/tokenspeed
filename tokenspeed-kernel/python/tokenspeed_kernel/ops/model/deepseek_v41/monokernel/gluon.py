@@ -184,6 +184,20 @@ if _dsv41_layer is not None:
     def gluon_deepseek_v41_ffn_prepare_gfx950(
         tensors: dict[str, Any], max_rows: int, world: int
     ) -> tuple[_Weights, int]:
+        """Check and pack a layer's FFN weights for the gfx950 launch.
+
+        Args:
+            tensors: The layer's weights by role (see prepare_deepseek_v41_ffn).
+            max_rows: The most token rows a launch will serve.
+            world: Ranks of the tensor-parallel group.
+
+        Returns:
+            The packed weights (the weights are referenced, not copied) and
+            the int64 mailbox pairs the widest launch needs.
+
+        Raises:
+            ValueError: A weight or model constant does not match the kernel.
+        """
         weights = _pack(tensors, world)
         # Every row count lays the mailbox out alike; the widest needs the most.
         plan = _dsv41_layer.ffn_plan(weights.dims, max_rows, 1)
@@ -218,6 +232,13 @@ if _dsv41_layer is not None:
         bases: torch.Tensor,
         rank: int,
     ) -> None:
+        """Launch the FFN half of one layer for one decode step on this rank.
+
+        The arguments are those of deepseek_v41_ffn_decode, with the packed
+        weights in place of the layer. The launch writes residual_out,
+        pre_out, post_out, comb_out and out, and it exchanges partials with
+        the other ranks through scratch.
+        """
         plan = _dsv41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1)
         _dsv41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
             plan,
@@ -256,6 +277,17 @@ if _dsv41_layer is not None:
     def gluon_deepseek_v41_ffn_compile_gfx950(
         weights: _Weights, rows: int, device: torch.device, rank: int
     ) -> None:
+        """Compile the launch for rows token rows on rank without running it.
+
+        The kernel is compiled from placeholder tensors of the launch's
+        dtypes and shapes, so no device memory the launch uses is touched.
+
+        Args:
+            weights: The packed weights from the prepare entry point.
+            rows: The launch's token rows.
+            device: The device to compile for.
+            rank: This rank in the tensor-parallel group.
+        """
         H = weights.dims.hidden
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
         res = torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device)

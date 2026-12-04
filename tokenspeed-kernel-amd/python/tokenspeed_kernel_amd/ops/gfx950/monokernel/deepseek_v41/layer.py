@@ -165,6 +165,31 @@ def gluon_deepseek_v41_ffn_gfx950(
     RMS_EPS_C: gl.constexpr,
     HC_EPS_C: gl.constexpr,
 ):
+    """One rank's FFN launch: every CTA runs its tasks of each stage in
+    plan order, and the stages pass data through the mailbox.
+
+    Args:
+        scratch: int64 mailbox pairs on the group's symmetric heap. Peer
+            ranks write their partials into it; nothing clears it.
+        step: int32 [1] device step counter; with layer, it tags this
+            launch's mailbox flags.
+        layer: The layer slot of the launch tag.
+        bases: int64 [world] symmetric heap bases of the group.
+        parity: The peer regions' copy of this launch (0 or 1).
+        seam_ops, norm_ops, router_ops, shared_ops, expert_ops: The fields of
+            seam.SeamOps, moe_input.NormOps, router.RouterOps,
+            shared.SharedOps and experts.ExpertOps in order. The launch
+            writes the seam outputs (the streams after the attention post
+            and the FFN mixes) and the experts' output (the MoE output,
+            all-reduced).
+        trace_buf: None, or int64 [grid, trace.EVENTS, num_warps] stage
+            timestamps.
+        PLAN: The plan key (ffn_plan(...).key): the stages, their tasks
+            and the mailbox layout.
+        RANK: This rank in the group.
+        RMS_EPS_C: The RMSNorm epsilon.
+        HC_EPS_C: The mHC epsilon.
+    """
     D: gl.constexpr = schedule.dims(PLAN)
     H: gl.constexpr = D.hidden
     W: gl.constexpr = schedule.world(PLAN)
