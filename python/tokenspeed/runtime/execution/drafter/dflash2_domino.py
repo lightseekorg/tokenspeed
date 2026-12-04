@@ -172,6 +172,15 @@ class DFlash2Domino(DFlash):
         return self.draft_sampler.propose(logits, step=slot)
 
     @override
+    def _configure_target_head(self) -> None:
+        """The corrector scores the head's rows in ``_sample_block``, which the
+        shared-head path bypasses, so a head sharded over attention-DP ranks is
+        replicated, as for the DFlash2 selector."""
+        self._shares_dp_head = False
+        self._head_max_bs = int(self.input_buffers.max_bs)
+        self._replicate_head_over_attention_dp()
+
+    @override
     def prepare_communication(self) -> None:
         """The corrector exchanges its own candidate pool; no distributed argmax runs."""
 

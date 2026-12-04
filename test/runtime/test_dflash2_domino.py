@@ -850,6 +850,28 @@ def test_the_block_proposal_replays_in_a_cuda_graph() -> None:
     assert torch.equal(out, expected)
 
 
+def test_the_corrector_replicates_a_head_shared_over_attention_dp(
+    monkeypatch,
+) -> None:
+    # The shared-head path samples through the processor and would skip the
+    # corrector, so the drafter keeps a replicated head as DFlash2 does.
+    replicated = []
+    monkeypatch.setattr(
+        DFlash2Domino,
+        "_replicate_head_over_attention_dp",
+        lambda self: replicated.append(self),
+    )
+    drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter.input_buffers = SimpleNamespace(max_bs=4)
+    drafter.logits_processor = SimpleNamespace(dp_lm_head_tp=True, tp_size=8)
+
+    drafter._configure_target_head()
+
+    assert replicated == [drafter]
+    assert drafter._shares_dp_head is False
+    assert drafter._head_max_bs == 4
+
+
 def test_sampled_picks_refuse_a_verifier_that_reads_a_sparse_q() -> None:
     drafter = DFlash2Domino.__new__(DFlash2Domino)
     backend = SimpleNamespace(
