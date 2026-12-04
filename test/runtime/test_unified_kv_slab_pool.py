@@ -425,9 +425,11 @@ class TestMLAPoolAllocationHookTest:
 
 class TestStateCacheGroupPageCountTest:
     """The scheduler's capacity model over a state + full-history pair: a
-    state group's demand is two blocks per live request (the input checkpoint
-    and the live block), independent of how much history the requests hold,
-    how the chunk is cut or how deep the overlap runs.
+    state group's steady-state demand is one live block per live request,
+    independent of how much history the requests hold, how the chunk is cut
+    or how deep the overlap runs. Input-checkpoint blocks are transient: they
+    exist only while a checkpoint is published or a prefix hit is resumed, and
+    degrade to in-place evolution when no spare block is available.
     Needs the real package and the scheduler extension.
     """
 
