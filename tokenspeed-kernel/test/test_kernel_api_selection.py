@@ -49,10 +49,8 @@ import tokenspeed_kernel.ops.attention.dsa.cuda as _attention_cuda_dsa
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm as _attention_deep_gemm_dsa
 import tokenspeed_kernel.ops.attention.dsa.flashinfer as _attention_flashinfer_dsa
 import tokenspeed_kernel.ops.attention.dsa.gluon as _attention_gluon_dsa
-import tokenspeed_kernel.ops.attention.dsv4 as _attention_dsv4_pkg
-import tokenspeed_kernel.ops.attention.dsv4.cuda as _attention_cuda_dsv4
-import tokenspeed_kernel.ops.attention.dsv4.gluon as _attention_gluon_dsv4
 import tokenspeed_kernel.ops.attention.dsv41 as _attention_dsv41_pkg
+import tokenspeed_kernel.ops.attention.dsv41.flash_mla as _attention_flash_mla_dsv41
 import tokenspeed_kernel.ops.attention.dsv41.gluon as _attention_gluon_dsv41
 import tokenspeed_kernel.ops.attention.dsv41.triton as _attention_triton_dsv41
 import tokenspeed_kernel.ops.attention.gdn as _attention_gdn_pkg
@@ -114,7 +112,9 @@ import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
 import torch
 from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
-from tokenspeed_kernel.ops.attention.dsv4 import triton as _attention_triton_dsv4
+from tokenspeed_kernel.ops.attention.dsv41._triton import (
+    dense_prefill as _attention_triton_dsv41_dense,
+)
 from tokenspeed_kernel.ops.attention.gdn import GdnChunkPrefillResult
 from tokenspeed_kernel.ops.attention.gdn import triton as _attention_triton_gdn
 from tokenspeed_kernel.ops.attention.kda import KdaPrefillResult
@@ -155,7 +155,6 @@ from utils import is_amd
 
 _ATTENTION_GLUON_MODULES = [
     _attention_gluon_dsa,
-    _attention_gluon_dsv4,
     _attention_gluon_dsv41,
     _attention_gluon_kda,
     _attention_gluon_mha,
@@ -170,7 +169,7 @@ if _attention_gluon_kpool is not None:
 _RELOAD_MODULES = [
     # Attention registration modules.
     _attention_cuda_dsa,
-    _attention_cuda_dsv4,
+    _attention_flash_mla_dsv41,
     _attention_flashinfer_dsa,
     _attention_deep_gemm_dsa,
     _attention_deep_gemm_kpool,
@@ -187,7 +186,7 @@ _RELOAD_MODULES = [
     _attention_triton_kpool,
     _attention_triton_rel_mha,
     _attention_triton_merge_state,
-    _attention_triton_dsv4,
+    _attention_triton_dsv41_dense,
     _attention_triton_dsv41,
     _attention_triton_dsa,
     _attention_triton_gdn,
@@ -2062,40 +2061,48 @@ def _attention_dsa_decode() -> object:
     )
 
 
-def _attention_dsv4_selected(width: int, heads: int) -> object:
+def _attention_dsv41_dense_prefill(width: int, heads: int) -> object:
     q = torch.empty((1, heads, 512), dtype=torch.bfloat16)
     kv = torch.empty((width, 512), dtype=torch.bfloat16)
     indices = torch.arange(width, dtype=torch.int32).unsqueeze(0)
     lens = torch.tensor([width], dtype=torch.int32)
     attn_sink = torch.empty((heads,), dtype=torch.float32)
-    return _attention_dsv4_pkg.dsv4_prefill(
+    return _attention_dsv41_pkg.dense_prefill(
         q,
         kv,
         indices,
         lens,
         attn_sink,
         512**-0.5,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
 
 
-def _attention_dsv4_selected_short() -> object:
-    return _attention_dsv4_selected(128, 16)
+def _attention_dsv41_dense_prefill_short() -> object:
+    return _attention_dsv41_dense_prefill(128, 16)
 
 
-def _attention_dsv4_selected_h64() -> object:
-    return _attention_dsv4_selected(640, 64)
+def _attention_dsv41_dense_prefill_h64() -> object:
+    return _attention_dsv41_dense_prefill(640, 64)
 
 
-def _attention_dsv4_selected_i64() -> object:
+def _attention_dsv41_dense_prefill_i64() -> object:
     q = torch.empty((1, 16, 512), dtype=torch.bfloat16)
     kv = torch.empty((640, 512), dtype=torch.bfloat16)
-    return _attention_dsv4_pkg.dsv4_prefill(
+    return _attention_dsv41_pkg.dense_prefill(
         q,
         kv,
         torch.arange(640, dtype=torch.int32).unsqueeze(0),
         torch.tensor([640], dtype=torch.int64),
         torch.empty((16,), dtype=torch.float32),
         512**-0.5,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
 
 
@@ -6070,9 +6077,9 @@ _CASES = [
             _is_hopper_plus_with_flashmla_prefill,
             "hopper-plus",
             "attention",
-            "dsv4_prefill",
-            f"{solution}_dsv4_prefill",
-            partial(_attention_dsv4_selected, width=640, heads=heads),
+            "dsv41_dense_prefill",
+            f"{solution}_dsv41_dense_prefill",
+            partial(_attention_dsv41_dense_prefill, width=640, heads=heads),
             id_suffix=f"heads{heads}",
         )
         for heads, solution in (
@@ -6253,54 +6260,54 @@ _CASES = [
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx950",
-        partial(_attention_dsv4_selected, width=640, heads=16),
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx950",
+        partial(_attention_dsv41_dense_prefill, width=640, heads=16),
         id_suffix="width640",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx950",
-        _attention_dsv4_selected_h64,
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx950",
+        _attention_dsv41_dense_prefill_h64,
         id_suffix="width640-h64",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "triton_dsv4_prefill",
-        _attention_dsv4_selected_i64,
+        "dsv41_dense_prefill",
+        "triton_dsv41_dense_prefill",
+        _attention_dsv41_dense_prefill_i64,
         id_suffix="width640-int64-metadata",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx950",
-        _attention_dsv4_selected_short,
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx950",
+        _attention_dsv41_dense_prefill_short,
         id_suffix="width128",
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx1250",
-        partial(_attention_dsv4_selected, width=640, heads=16),
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx1250",
+        partial(_attention_dsv41_dense_prefill, width=640, heads=16),
         id_suffix="width640",
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx1250",
-        _attention_dsv4_selected_short,
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx1250",
+        _attention_dsv41_dense_prefill_short,
         id_suffix="width128",
     ),
     _case(
