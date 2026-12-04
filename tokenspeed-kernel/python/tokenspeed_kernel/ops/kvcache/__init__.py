@@ -23,6 +23,55 @@
 import torch
 
 
+def fp4_kv_head_dim(row_bytes: int, *, inline_scales: bool) -> int:
+    """Return the logical width of an E2M1 cache head from its storage width."""
+    if not inline_scales:
+        return row_bytes * 2
+    # Every 16 channels occupy eight payload bytes and one scale byte.
+    blocks, remainder = divmod(row_bytes, 9)
+    if remainder or not blocks:
+        raise ValueError("inline FP4 KV requires nine bytes per 16 channels")
+    return blocks * 16
+
+
+def valid_fp4_kv_layout(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_scale: torch.Tensor | float | None,
+    v_scale: torch.Tensor | float | None,
+    *,
+    head_dim: int,
+) -> bool:
+    """Check FP4 row metadata. Two absent scale planes select inline scales."""
+    if (
+        head_dim <= 0
+        or head_dim % 16
+        or k.ndim != 3
+        or v.shape != k.shape
+        or k.shape[1] <= 0
+        or any(
+            x.dtype != torch.uint8 or x.device != k.device or x.stride(-1) != 1
+            for x in (k, v)
+        )
+    ):
+        return False
+    payload_bytes, scale_bytes = head_dim // 2, head_dim // 16
+    if k_scale is None and v_scale is None:
+        return k.shape[-1] == payload_bytes + scale_bytes
+    return (
+        k.shape[-1] == payload_bytes
+        and k.shape[0] % 4 == 0
+        and all(
+            isinstance(x, torch.Tensor)
+            and x.shape == (*k.shape[:2], scale_bytes)
+            and x.dtype == torch.uint8
+            and x.device == k.device
+            and x.stride(-1) == 1
+            for x in (k_scale, v_scale)
+        )
+    )
+
+
 def zero_byte_ranges(
     backing: torch.Tensor, ranges: list[tuple[int, int]], *, device: str | torch.device
 ) -> None:

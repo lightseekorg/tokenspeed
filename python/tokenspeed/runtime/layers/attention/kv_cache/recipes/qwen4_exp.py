@@ -88,6 +88,35 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
 
     family = "qwen4_exp"
 
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if self.attn_config.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            self._validate_fp4_kv()
+
+    def _validate_fp4_kv(self) -> None:
+        """FP4 KV reads through the QSA sparse kernel on every side that stores it."""
+        if not self._qsa_target_layers:
+            raise ValueError(
+                "--kv-cache-dtype nvfp4 requires Qwen4-Exp QSA attention layers"
+            )
+        if self.attn_config.kv_cache_quant_method != "none":
+            raise ValueError("FP4 KV cache does not support a KV quant method")
+        if self.server_args.decode_monokernel:
+            raise ValueError(
+                "--decode-monokernel reads dense KV rows; an FP4 KV cache "
+                "requires the ordinary QSA attention path"
+            )
+        if (
+            self.draft_attn_config is not None
+            and self.num_draft_layers
+            and self.draft_attn_config.kv_cache_dtype is torch.float4_e2m1fn_x2
+            and getattr(self._draft_text_config, "indexer_n_heads", None) is None
+        ):
+            raise ValueError(
+                "an FP4 KV draft requires its own QSA indexer; keep the draft "
+                "cache BF16 or use a QSA draft"
+            )
+
     @cached_property
     def _text_config(self):
         return self.model_config.hf_text_config
@@ -119,17 +148,21 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     @cached_property
     def _flat_kv(self) -> bool:
         """Whether the cache groups share one physical plane per stage."""
-        enabled = bool(self.server_args.qwen4_exp_flat_kv)
-        if (
-            enabled
-            and self.draft_attn_config is not None
-            and self.draft_attn_config.kv_cache_mxfp8
-        ):
+        if not self.server_args.qwen4_exp_flat_kv:
+            return False
+        draft_config = self.draft_attn_config
+        if draft_config is not None and draft_config.kv_cache_mxfp8:
             raise NotImplementedError(
                 "Qwen4-Exp FlatKV does not support MXFP8 draft scale addressing; "
                 "pass --no-qwen4-exp-flat-kv to use the plane-based layout"
             )
-        return enabled
+        return True
+
+    @property
+    @override
+    def _fp4_inline_scales(self) -> bool:
+        # Each FlatKV atom must contain the payload and scales at the same ID.
+        return self._flat_kv
 
     @cached_property
     @override

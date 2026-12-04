@@ -19,12 +19,19 @@
 # SOFTWARE.
 
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 import torch
 
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.triton import tl, triton
+
+_CHUNK_INDICES_BLOCK_SIZE = 2048
+
+
+@lru_cache(maxsize=16)
+def _npu_vector_core_count(device_index: int) -> int:
+    return int(torch.npu.get_device_properties(device_index).vector_core_num)
 
 
 @triton.jit(
@@ -44,30 +51,107 @@ def create_chunked_cache_kv_indices_paged(
     page_table_ptr_stride,
     PAGE_SIZE: tl.constexpr,
 ):
-    BLOCK_SIZE: tl.constexpr = 512
     pid = tl.program_id(axis=0).to(tl.int64)
+    tile_pid = tl.program_id(axis=1)
+    num_tile_progs = tl.num_programs(axis=1)
 
     chunk_kv_indices_offset = tl.load(chunk_cum_seq_lens_ptr + pid).to(tl.int64)
-
     chunk_start_pos = tl.load(chunk_start_idx_ptr + pid).to(tl.int64)
     chunk_seq_len = tl.load(chunk_seq_lens_ptr + pid).to(tl.int32)
 
-    num_loop = tl.cdiv(chunk_seq_len, BLOCK_SIZE)
-    for i in range(num_loop):
-        offset = tl.arange(0, BLOCK_SIZE) + i * BLOCK_SIZE
-        mask = offset < chunk_seq_len
-        token_pos = chunk_start_pos + offset
-        page_idx = token_pos // PAGE_SIZE
-        page_id = tl.load(
-            page_table_ptr + pid * page_table_ptr_stride + page_idx,
-            mask=mask,
-        )
-        kv_slot = page_id.to(tl.int64) * PAGE_SIZE + token_pos % PAGE_SIZE
-        tl.store(
-            chunk_kv_indices_ptr + chunk_kv_indices_offset + offset,
-            kv_slot,
-            mask=mask,
-        )
+    if PAGE_SIZE == 1:
+        BLOCK_SIZE: tl.constexpr = 2048
+        num_loop = tl.cdiv(chunk_seq_len, BLOCK_SIZE)
+        for i in range(tile_pid, num_loop, num_tile_progs):
+            offset = tl.arange(0, BLOCK_SIZE) + i * BLOCK_SIZE
+            mask = offset < chunk_seq_len
+            page_id = tl.load(
+                page_table_ptr + pid * page_table_ptr_stride + chunk_start_pos + offset,
+                mask=mask,
+            )
+            tl.store(
+                chunk_kv_indices_ptr + chunk_kv_indices_offset + offset,
+                page_id,
+                mask=mask,
+            )
+    elif (PAGE_SIZE & (PAGE_SIZE - 1)) == 0 and PAGE_SIZE <= 512:
+        # Contiguous page-table load + 2D vector broadcast avoids indirect
+        # vector gathers (which lower to scalar loops on Ascend NPU).
+        # Keep every store mask a pure [0, N) prefix so Ascend MTE3 uses
+        # DataCopyPad without read-modify-write races across adjacent requests.
+        BLOCK_SIZE: tl.constexpr = 2048
+        PAGES_PER_BLOCK: tl.constexpr = BLOCK_SIZE // PAGE_SIZE
+        first_page = chunk_start_pos // PAGE_SIZE
+        head_offset = (chunk_start_pos % PAGE_SIZE).to(tl.int32)
+        if head_offset == 0:
+            total_pages = tl.where(
+                chunk_seq_len > 0, tl.cdiv(chunk_seq_len, PAGE_SIZE), 0
+            )
+            num_tiles = tl.cdiv(total_pages, PAGES_PER_BLOCK)
+            for tile_idx in range(tile_pid, num_tiles, num_tile_progs):
+                page_offs = tile_idx * PAGES_PER_BLOCK + tl.arange(0, PAGES_PER_BLOCK)
+                page_mask = page_offs < total_pages
+                page_ids = tl.load(
+                    page_table_ptr
+                    + pid * page_table_ptr_stride
+                    + first_page
+                    + page_offs,
+                    mask=page_mask,
+                    other=0,
+                )
+                kv_slots = (
+                    page_ids[:, None] * PAGE_SIZE + tl.arange(0, PAGE_SIZE)[None, :]
+                ).reshape(BLOCK_SIZE)
+                out_offs = tile_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                tl.store(
+                    chunk_kv_indices_ptr + chunk_kv_indices_offset + out_offs,
+                    kv_slots,
+                    mask=out_offs < chunk_seq_len,
+                )
+        else:
+            last_page = tl.where(
+                chunk_seq_len > 0,
+                (chunk_start_pos + chunk_seq_len - 1) // PAGE_SIZE + 1,
+                first_page,
+            )
+            for p_idx in range(first_page + tile_pid, last_page, num_tile_progs):
+                page_id = tl.load(
+                    page_table_ptr + pid * page_table_ptr_stride + p_idx
+                ).to(tl.int64)
+                page_tok_start = p_idx * PAGE_SIZE
+                seg_start = tl.maximum(page_tok_start, chunk_start_pos)
+                seg_end = tl.minimum(
+                    page_tok_start + PAGE_SIZE, chunk_start_pos + chunk_seq_len
+                )
+                seg_len = seg_end - seg_start
+                base_slot = page_id * PAGE_SIZE + (seg_start - page_tok_start)
+                offs = tl.arange(0, PAGE_SIZE)
+                tl.store(
+                    chunk_kv_indices_ptr
+                    + chunk_kv_indices_offset
+                    + (seg_start - chunk_start_pos)
+                    + offs,
+                    base_slot + offs,
+                    mask=offs < seg_len,
+                )
+    else:
+        BLOCK_SIZE: tl.constexpr = 512
+        num_loop = tl.cdiv(chunk_seq_len, BLOCK_SIZE)
+        for i in range(tile_pid, num_loop, num_tile_progs):
+            offset = tl.arange(0, BLOCK_SIZE) + i * BLOCK_SIZE
+            mask = offset < chunk_seq_len
+            token_pos = chunk_start_pos + offset
+            page_idx = token_pos // PAGE_SIZE
+            page_id = tl.load(
+                page_table_ptr + pid * page_table_ptr_stride + page_idx,
+                mask=mask,
+            )
+            kv_slot = page_id.to(tl.int64) * PAGE_SIZE + token_pos % PAGE_SIZE
+            tl.store(
+                chunk_kv_indices_ptr + chunk_kv_indices_offset + offset,
+                kv_slot,
+                mask=mask,
+            )
 
 
 def get_max_chunk_capacity():
@@ -239,12 +323,24 @@ def get_chunks_paged(prefix_lens, prefix_lens_cpu, page_table, page_size):
 
     num_tokens_per_forward = chunks_cpu.len_in_chunk.sum(dim=1).tolist()
 
+    max_len_per_chunk = (
+        chunks_cpu.len_in_chunk.max(dim=1).values.tolist() if num_chunks else []
+    )
+    tile_block = (
+        _CHUNK_INDICES_BLOCK_SIZE
+        if page_size == 1 or ((page_size & (page_size - 1)) == 0 and page_size <= 512)
+        else 512
+    )
     chunk_kv_indices_list = []
     for idx in range(num_chunks):
         chunk_kv_indices = torch.empty(
             num_tokens_per_forward[idx], dtype=torch.int32, device=device
         )
-        create_chunked_cache_kv_indices_paged[(batch_size,)](
+        tiles = max(1, triton.cdiv(max_len_per_chunk[idx] + page_size, tile_block))
+        if device.type == "npu":
+            npu_cores = _npu_vector_core_count(device.index or 0)
+            tiles = min(tiles, max(1, npu_cores // max(batch_size, 1)))
+        create_chunked_cache_kv_indices_paged[(batch_size, tiles)](
             page_table,
             chunks.starts[idx],
             chunks.len_in_chunk[idx],

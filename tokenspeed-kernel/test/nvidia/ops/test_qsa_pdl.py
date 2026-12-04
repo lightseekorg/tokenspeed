@@ -839,8 +839,8 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
-    # Exercise the supported TS_DSA_DECODE_TOPK_CUTEDSL=0 configuration.
-    monkeypatch.setattr(dsa, "_CUTE_DSL_DECODE_TOPK_ENABLED", False)
+    # Exercise the persistent top-k, which the decode leaf takes where GVR does not run.
+    monkeypatch.setattr(dsa, "has_gvr_topk", lambda: False)
     torch.manual_seed(397)
     page, heads, dim, topk = 64, 32, 128, 512
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
