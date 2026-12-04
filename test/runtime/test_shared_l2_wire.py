@@ -87,6 +87,7 @@ class _StopBeforeRegister(RuntimeError):
 )
 def test_provider_sets_mooncake_ipv6_before_transfer_engine(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     hostname: str,
     initial_env: str | None,
     expected_env: str | None,
@@ -110,6 +111,9 @@ def test_provider_sets_mooncake_ipv6_before_transfer_engine(
     fake_engine = ModuleType("tokenspeed_engine")
     fake_engine.TransferEngine = _FakeTransferEngine  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "tokenspeed_engine", fake_engine)
+    request.addfinalizer(
+        lambda: sys.modules.pop("tokenspeed.runtime.cache.shared_l2.provider", None)
+    )
 
     from tokenspeed.runtime.cache.shared_l2 import provider
 
