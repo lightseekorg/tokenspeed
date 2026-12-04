@@ -2549,8 +2549,8 @@ class ModelExecutor:
                             0, 0, padded_bs, self.config.output_length
                         ),
                     )
-                # IDLE doesn't produce tokens, so no sampler/drafter call here —
-                # only the model forward, which still participates in collectives.
+                # Replay includes the captured sampler and drafter collectives.
+                # Dummy rows participate without publishing output tokens.
                 # The draft router's idle refresh zeroes its history stack rows,
                 # so the captured drafter steps' KV writes land on the dummy
                 # page (#955's aliasing hazard is handled at the table source).
@@ -2665,6 +2665,7 @@ class ModelExecutor:
                         spec_step_idx=step_idx,
                         **draft_kwargs,
                     )
+                self.drafter.finish_idle_forward(ctx)
 
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob

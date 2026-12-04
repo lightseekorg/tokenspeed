@@ -89,6 +89,8 @@ def _drafter(
 ) -> DSpark:
     """A DSpark carrying only the state the block graphs read."""
     drafter = object.__new__(DSpark)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = max_bs
     drafter.draft_sampler = None
     drafter.attention_kind = attention_kind
     drafter.draft_model_runner = SimpleNamespace(
@@ -263,7 +265,9 @@ def test_a_replayed_round_stages_its_block_then_replays(
         DSpark, "_stage_block", lambda self, bs: events.append(("stage", bs))
     )
     monkeypatch.setattr(
-        DSpark, "draft", lambda self, current: events.append(("eager", current))
+        DSpark,
+        "draft",
+        lambda self, current, *, base_ctx: events.append(("eager", current)),
     )
     output_tokens = torch.tensor([11, 12, 13, 14, 15, 16], dtype=torch.int32)
 

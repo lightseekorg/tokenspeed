@@ -18,13 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``DFlash._replicate_head_over_attention_dp``: the draft's own LM head.
+"""DFlash2's candidate selector retains a replicated target head.
 
-Under ``dp_lm_head_tp`` the target's head is vocab-sharded over attention-DP
-ranks, so every route from it to a token is a collective a drafter cannot keep
-its peers in (only the rank holding a request drafts). The shards are gathered
-once at setup into a rank-local full-vocabulary head the draft reads with no
-collective.
+The selector consumes rank-local full-vocabulary rows. Its head setup gathers
+the target's vocabulary shards once, before cache capacity is profiled.
 
 Only the process group is missing here, so the gather is substituted by
 concatenating the shards a real ``ParallelLMHead`` built; the heads, processor
@@ -35,6 +32,7 @@ from __future__ import annotations
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -46,7 +44,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 import tokenspeed.runtime.execution.drafter.dflash as dflash_drafter  # noqa: E402
-from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
+from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessor  # noqa: E402
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
     ParallelLMHead,
@@ -130,14 +128,15 @@ def _drafter(
     processor: LogitsProcessor,
     *,
     draft_vocab_size: int = _VOCAB,
-) -> DFlash:
+) -> DFlash2:
     """A drafter holding just the state the method under test reads.
 
     ``DFlash.__init__`` needs a model runner with loaded weights, an attention
     backend and a KV pool; the head replication reads none of that, so the
     instance is built without running it.
     """
-    drafter = DFlash.__new__(DFlash)
+    drafter = DFlash2.__new__(DFlash2)
+    drafter.input_buffers = SimpleNamespace(max_bs=4)
     drafter.model = _DraftModel(draft_vocab_size)
     drafter.lm_head = head
     drafter.logits_processor = processor
@@ -174,7 +173,7 @@ def test_a_replicated_head_is_left_alone(gather_shards) -> None:
     processor = _processor(1, dp_lm_head_tp=False)
     drafter = _drafter(head, processor)
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     assert drafter.lm_head is head
     assert drafter.logits_processor is processor
@@ -191,7 +190,7 @@ def test_a_vocab_sharded_head_without_attention_dp_is_left_alone(
     processor = _processor(_TP, dp_lm_head_tp=False)
     drafter = _drafter(head, processor)
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     assert drafter.lm_head is head
     assert drafter.logits_processor is processor
@@ -206,7 +205,7 @@ def test_the_draft_head_holds_the_whole_vocabulary(gather_shards) -> None:
     gather_shards["shards"] = [head.weight.detach() for head, _ in heads]
     drafter = _drafter(heads[0][0], _processor(_TP, dp_lm_head_tp=True))
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     assert drafter.lm_head is not heads[0][0]
     torch.testing.assert_close(
@@ -223,7 +222,7 @@ def test_the_draft_processor_needs_no_collective(gather_shards) -> None:
     target_processor = _processor(_TP, dp_lm_head_tp=True)
     drafter = _drafter(heads[0][0], target_processor)
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     processor = drafter.logits_processor
     assert processor is not target_processor
@@ -246,7 +245,7 @@ def test_the_draft_head_keeps_the_target_vocabulary_width(gather_shards) -> None
         draft_vocab_size=draft_vocab_size,
     )
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     assert drafter.model.config.vocab_size == draft_vocab_size
     assert drafter.logits_processor.config.vocab_size == _VOCAB
@@ -261,7 +260,7 @@ def test_the_draft_head_matches_the_target_row_for_row(gather_shards) -> None:
     gather_shards["shards"] = shards
     drafter = _drafter(heads[0][0], _processor(_TP, dp_lm_head_tp=True))
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     hidden = torch.randn(3, _HIDDEN)
     sharded = torch.cat([hidden @ shard.T for shard in shards], dim=-1)
@@ -286,7 +285,7 @@ def test_a_padded_vocabulary_keeps_the_shards_row_geometry(gather_shards) -> Non
         draft_vocab_size=vocab_size,
     )
 
-    drafter._replicate_head_over_attention_dp()
+    drafter._configure_target_head()
 
     replicated = drafter.lm_head
     assert replicated.weight.shape[0] == source.num_embeddings_padded
@@ -309,7 +308,7 @@ def test_an_added_vocabulary_head_is_refused(gather_shards) -> None:
     drafter = _drafter(head, _processor(_TP, dp_lm_head_tp=True))
 
     with pytest.raises(ValueError, match="added-vocabulary"):
-        drafter._replicate_head_over_attention_dp()
+        drafter._configure_target_head()
 
 
 def test_a_quantized_head_is_refused(gather_shards) -> None:
@@ -323,7 +322,7 @@ def test_a_quantized_head_is_refused(gather_shards) -> None:
     drafter = _drafter(head, _processor(_TP, dp_lm_head_tp=True))
 
     with pytest.raises(ValueError, match="unquantized"):
-        drafter._replicate_head_over_attention_dp()
+        drafter._configure_target_head()
 
 
 def test_a_short_gather_is_refused(gather_shards) -> None:
@@ -335,4 +334,4 @@ def test_a_short_gather_is_refused(gather_shards) -> None:
     drafter = _drafter(heads[0][0], _processor(_TP, dp_lm_head_tp=True))
 
     with pytest.raises(ValueError, match="gathered LM head holds"):
-        drafter._replicate_head_over_attention_dp()
+        drafter._configure_target_head()
