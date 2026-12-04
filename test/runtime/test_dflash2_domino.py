@@ -275,8 +275,9 @@ def _eager_case() -> tuple:
     embeddings = torch.randn(_VOCAB, _HIDDEN)
     hidden = torch.randn(bs, num_slots, _HIDDEN)
     anchors = torch.randint(_VOCAB, (bs,))
+    plan = corrector.plan(num_slots, embed_proj)
     with torch.no_grad():
-        context = corrector.project_context(torch.randn(bs * window, _HIDDEN))
+        context = plan.project_context(torch.randn(bs * window, _HIDDEN))
     context = context.view(bs, window, corrector.num_layers, 2 * _WIDTH)
     # Request 1 holds the last two rows of its window, request 2 none.
     context_valid = torch.ones(bs, window, dtype=torch.bool)
@@ -296,7 +297,6 @@ def _eager_case() -> tuple:
         base_scores=base_scores,
         candidate_ids=candidate_ids,
     )
-    plan = corrector.plan(num_slots, embed_proj)
     return corrector, embed_proj, embeddings, context, inputs, plan
 
 
@@ -382,7 +382,9 @@ def _fused_case(bs: int, num_slots: int, pool: int) -> SimpleNamespace:
     torch.manual_seed(12)
     embeddings = torch.randn(_FUSED_VOCAB, _FUSED_HIDDEN).bfloat16().float()
     with torch.no_grad():
-        context = corrector.project_context(torch.randn(bs * window, _FUSED_HIDDEN))
+        context = corrector.plan(num_slots, embed_proj).project_context(
+            torch.randn(bs * window, _FUSED_HIDDEN)
+        )
     context = context.view(bs, window, corrector.num_layers, 2 * width)
     # Request 1 holds the last 8 rows of its window, request 2 none.
     context_valid = torch.ones(bs, window, dtype=torch.bool)
@@ -508,7 +510,7 @@ def _ring_drafter(window: int, verify: int, num_slots: int) -> DFlash2Domino:
     drafter.context_offsets = torch.arange(-window, 0)
     drafter._window_locs = None
     drafter._fused_kv_enabled = False
-    drafter.corrector = SimpleNamespace(project_context=lambda rows: rows[:, None])
+    drafter.rollout_plan = SimpleNamespace(project_context=lambda rows: rows[:, None])
     drafter.draft_model_runner = SimpleNamespace(
         model=SimpleNamespace(write_context_kv=lambda *args, **kwargs: None)
     )

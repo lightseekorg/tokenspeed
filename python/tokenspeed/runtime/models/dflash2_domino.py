@@ -149,10 +149,20 @@ class DominoRolloutPlan:
     head_state: torch.Tensor
     # ``[vocab, emb]``: the correction head's output rows.
     head_out: torch.Tensor
+    # ``[layers * 2 * width, hidden]``: every layer's context key and value
+    # projections, stacked so a context write is one GEMM.
+    context_kv: torch.Tensor
 
     @property
     def head_dim(self) -> int:
         return self.width // self.heads
+
+    def project_context(self, ctx_hidden: torch.Tensor) -> torch.Tensor:
+        """Committed context rows' keys and values, ``[rows, layers, 2 * width]``
+        (each layer's key, then its value)."""
+        return F.linear(ctx_hidden, self.context_kv).view(
+            ctx_hidden.shape[0], len(self.blocks), 2 * self.width
+        )
 
     def tensors(self) -> list[torch.Tensor]:
         """Every tensor of the plan, in field order."""
@@ -204,14 +214,6 @@ class DominoCorrector(nn.Module):
     @property
     def num_layers(self) -> int:
         return len(self.blocks)
-
-    def project_context(self, ctx_hidden: torch.Tensor) -> torch.Tensor:
-        """Committed context rows' keys and values, ``[rows, layers, 2 * width]``
-        (each layer's key, then its value)."""
-        weight = torch.cat([block.cross_kv.weight for block in self.blocks])
-        return F.linear(ctx_hidden, weight).view(
-            ctx_hidden.shape[0], self.num_layers, 2 * self.width
-        )
 
     @torch.no_grad()
     def plan(self, num_slots: int, embed_proj: nn.Sequential) -> DominoRolloutPlan:
@@ -278,6 +280,7 @@ class DominoCorrector(nn.Module):
             head_hidden=head_in[:, :hidden_size].float().contiguous(),
             head_state=head_in[:, hidden_size:].float().mT.contiguous(),
             head_out=embed_proj[2].weight.detach(),
+            context_kv=torch.cat([block.cross_kv.weight for block in self.blocks]),
         )
 
 

@@ -341,7 +341,7 @@ class DFlash2Domino(DFlash):
         )
         locs, self._window_locs = self._window_locs, None
         if locs is not None:
-            self.context_ring[locs] = self.corrector.project_context(ctx_hidden)
+            self.context_ring[locs] = self.rollout_plan.project_context(ctx_hidden)
 
     def _context_window(self, bs: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Each request's window before its block, oldest row first.
