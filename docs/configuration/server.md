@@ -857,7 +857,7 @@ parser option keeps its existing behavior.
 | `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` (base or DFlash2 draft, see below). Off by default. |
 | `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4` or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)) or `synthetic` (set by `--synthetic-acceptance-length`). |
-| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft, which records a sparse `q`. |
+| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft under token-wise verification, where it records a sparse `q`. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see below): `-1` (default) static chains and trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
@@ -1085,9 +1085,10 @@ rule (`coin * q(x) < p(x)`, residual `norm(relu(p - q))`), so the served
 distribution is the target's `p`. The rows share no token dependency, so one
 GEMM projects all `num_draft_tokens - 1` of them through the head, and each
 row draws with its own noise offset. Greedy requests keep the argmax and a
-one-hot `q`. The verifier is one of `flashinfer`, `flashinfer_full` or `sonic`;
-`triton` reads only the DFlash2 `q` below, so the pairing is refused when the
-server loads the draft.
+one-hot `q`. The verifier is one of `flashinfer`, `flashinfer_full` or `sonic`,
+or `triton` under [block verification](#block-verification-experimental);
+token-wise `triton` reads only the DFlash2 `q` below, so that pairing is
+refused when the server loads the draft.
 
 Both rules serve `p`, so the flag changes the acceptance rate and not the
 distribution. The draft-prob rule accepts `1 - TV(p, q)` of the drafts and the
@@ -1117,7 +1118,8 @@ greedily is a measurement, not a given.
 
 `DFLASH` takes the flag with a DFlash2 draft (a checkpoint with candidate
 selector weights) and `--sampling-backend triton` only; a DFlash2 draft with
-any other backend is refused when the server loads it. The DFlash2 walk picks
+any other backend is refused when the server loads it, except under block
+verification (below). The DFlash2 walk picks
 one of the selector's `K` candidates per draft step. Under the flag a sampling request draws that
 candidate from `q = softmax(scores / T)` over the `K` edges out of the
 previous pick, with noise keyed by the request's seed, the round and the drawn
@@ -1152,13 +1154,27 @@ request's temperature, top-k and top-p, the one the Triton backend serves.
   draft's `p(argmax q)`. Keep sampling parameters uniform across a batch for
   the best acceptance.
 
+Under `--speculative-rejection-sample-method block` the walk records a dense
+`q` instead: each step draws through the shared proposal sampler over a
+vocabulary row holding the `K` edges' scores, so `q` is a whole-vocabulary
+row, zero off the candidates, and `flashinfer` verifies it as well as
+`triton`. [Block verification](#block-verification-experimental) checks it
+against the exact filtered target, so requests with top-p only sample too, and
+`--spec-reject-draft-prob-threshold` applies. Memory is then the dense `q`
+rows, `(max_num_seqs + 2) x num_draft_tokens x vocab_size x 4` bytes, plus one
+fp32 vocabulary row per batch row for the draws; the draft head still keeps
+its shard-local top-K.
+
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
 block instead of one token per step, so their two token counts are coupled.
 `--speculative-num-draft-tokens` is the verify width -- one anchor row plus one
-row per drafted token -- and `--speculative-num-steps` must be one less. The
-draft checkpoint's `block_size` fixes both, and startup rejects a mismatch
-rather than silently drafting a wrong-width block. The two families
-spell that `block_size` differently:
+row per drafted token -- and `--speculative-num-steps` must be one less. Left
+at their defaults, both come from the draft checkpoint's `block_size`. An
+explicit launch may draft fewer tokens than that block, except on DeepSeek V4.1
+DSpark, whose drafter always drafts the whole block, and a `DFLASH` launch may
+also draft more, since its forward drafts every row of the block at once.
+Startup rejects any other mismatch. The two families spell that `block_size`
+differently:
 
 - DSpark checkpoints store the drafted token count, so `block_size`
   (`dspark_block_size` on same-checkpoint DSpark) equals
@@ -1179,6 +1195,12 @@ step applies a request's `temperature`, `top_k`, and `top_p`, never the
 proposal, so the served distribution is the target's whatever the drafter
 proposed.
 `DFlash2BeamDraftModel`, Beam's drafter, is a DFlash2 drafter as well.
+`DFlash2DominoDraftModel`, the v2 drafts' Domino corrector, is one too: a small
+transformer replaces the candidate selector and picks the block's tokens one
+at a time from a shared candidate pool. Greedy requests take each slot's best
+candidate. Under `--enable-speculative-sampling` the picks are drawn and
+record a dense `q`, zero off the pool, which `flashinfer`, `flashinfer_full`
+and `sonic` read, or `triton` under block verification.
 
 On a prefill server with `--pipeline-parallel-size > 1`, TokenSpeed accepts
 speculation for `MTP` and `DSPARK` only. The drafter runs on the last stage,
@@ -2612,13 +2634,16 @@ block verification needs whole target rows, the Triton backend skips its
 vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The names follow vLLM: `--enable-speculative-sampling` is
 `draft_sample_method=probabilistic`, and `--speculative-config` also accepts
-the `draft_sample_method` and `rejection_sample_method` keys. It supports `DSPARK` (probabilistic Markov drafting) and `EAGLE3`
-with `--speculative-eagle-topk 1`; block verification is defined on a single
-chain, so draft trees are refused. EAGLE3 already samples its chain under
-`--enable-speculative-sampling`, and its hot-token `q` is recorded over the full
-vocabulary with zeros outside the draft vocabulary. The feature is disabled by
-default; without it, the greedy DSpark path and the token-wise EAGLE3 verifier
-are unchanged. The initial support scope is aggregate TP, including DCP, without
+the `draft_sample_method` and `rejection_sample_method` keys. It supports `DSPARK` (probabilistic Markov drafting), `EAGLE3`
+with `--speculative-eagle-topk 1` and `DFLASH`; block verification is defined
+on a single chain, so draft trees are refused. EAGLE3 already samples its
+chain under `--enable-speculative-sampling`, and its hot-token `q` is recorded
+over the full vocabulary with zeros outside the draft vocabulary. Every
+`DFLASH` draft records a dense, whole-vocabulary `q` here; a DFlash2 walk's is
+zero outside each step's `K` edges and a Domino corrector's outside its
+candidate pool. The feature is disabled by default; without it, the greedy
+DSpark path and the token-wise EAGLE3 and DFLASH verifiers are unchanged. The
+initial support scope is aggregate TP, including DCP, without
 attention DP, DP sampling, pipeline parallelism or PD disaggregation. Other
 combinations fail at startup.
 
