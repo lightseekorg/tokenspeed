@@ -55,7 +55,12 @@ class TestWindowWriteLocationsTest:
             1: [12, 14, 22, 0, 0],
             4: [12, 13, 14, 15, 14, 15, 20, 21, 22, 23] + [0] * 10,
         }
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        npu = getattr(torch, "npu", None)
+        devices = (
+            ["cpu"]
+            + (["cuda"] if torch.cuda.is_available() else [])
+            + (["npu"] if npu is not None and npu.is_available() else [])
+        )
         for device in devices:
             for n, slots in expected.items():
                 out = torch.full((2, 24), -7, dtype=torch.int64, device=device)
@@ -392,3 +397,49 @@ class TestHostPageSizeMirror:
                 1,
                 page_sizes_cpu=mirror,
             )
+
+
+def test_extend_write_locations_matches_cpu_across_page_sizes_and_edge_cases():
+    npu = getattr(torch, "npu", None)
+    devices = (["cuda"] if torch.cuda.is_available() else []) + (
+        ["npu"] if npu is not None and npu.is_available() else []
+    )
+    if not devices:
+        pytest.skip("requires CUDA or NPU")
+
+    page_sizes_tuple = (1, 3, 64, 128, 512)
+    num_groups, max_bs, max_pages = len(page_sizes_tuple), 6, 40
+    g = torch.Generator().manual_seed(22)
+    tables_cpu = torch.randint(
+        -1, 500, (num_groups, max_bs, max_pages), dtype=torch.int32, generator=g
+    )
+    tables_cpu[:, :, 0] = 0
+    tables_cpu[:, :, 2] = -5
+    page_sizes_cpu = torch.tensor(page_sizes_tuple, dtype=torch.int32)
+    prefix_cpu = torch.tensor([0, 13, 127, 4095, 5000, 2**31 - 2], dtype=torch.int32)
+    extend_cpu = torch.tensor([5, 0, 500, 1024, 300, 4], dtype=torch.int32)
+    total = int(extend_cpu.sum().item())
+
+    expected = torch.full((num_groups, total), -7, dtype=torch.int64)
+    extend_write_locations(
+        tables_cpu,
+        page_sizes_cpu,
+        prefix_cpu,
+        extend_cpu,
+        total,
+        expected,
+        page_sizes_cpu=page_sizes_tuple,
+    )
+
+    for device in devices:
+        out = torch.full((num_groups, total), -7, dtype=torch.int64, device=device)
+        extend_write_locations(
+            tables_cpu.to(device),
+            page_sizes_cpu.to(device),
+            prefix_cpu.to(device),
+            extend_cpu.to(device),
+            total,
+            out,
+            page_sizes_cpu=page_sizes_tuple,
+        )
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
