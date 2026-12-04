@@ -597,7 +597,7 @@ def _check_ring_lifecycle_survives_release_on_cuda():
     _write_pages(harness, successors, _page_values(harness, successors, 3970))
     seq_lens = [seq_lens[0], 30, 30]
     persistent = {
-        "ring": backend._qkv_ring,
+        "qkv_ring": backend._qkv_ring,
         "retained_slot_state": backend._retained_slot_state,
         "records": backend._retained_records,
         "snapshot": backend._prepared_round_state,

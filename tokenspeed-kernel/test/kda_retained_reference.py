@@ -199,7 +199,7 @@ def prepare_history(
         qkv_ring = kda.KdaQkvRing(
             _scratch(
                 (
-                    "ring",
+                    "qkv_ring",
                     history.length.shape[0],
                     draft_token_num,
                     channels,
@@ -510,19 +510,19 @@ def verify(case):
     )
 
 
-def _descriptor(ring, conv, state):
+def _descriptor(qkv_ring, conv, state):
     """One layer's 13-column retained commit descriptor."""
     return [
-        ring.data_ptr(),
+        qkv_ring.data_ptr(),
         conv.data_ptr(),
         conv.shape[0],
-        ring.stride(1),
+        qkv_ring.stride(1),
         conv.stride(0),
         conv.stride(1),
         conv.stride(2),
         state.data_ptr(),
         *state.stride(),
-        ring.stride(0),
+        qkv_ring.stride(0),
     ]
 
 
@@ -625,7 +625,7 @@ def publish(
         )
     ring = (
         _scratch(
-            ("ring", history.length.shape[0], width, channels, str(device)),
+            ("qkv_ring", history.length.shape[0], width, channels, str(device)),
             (history.length.shape[0], width + 3, channels),
             device,
         )

@@ -200,27 +200,27 @@ def _resolve_fold():
     return kernel
 
 
-def _fold_descriptor_row(pages, state_ptr, state_strides, *, ring=None, conv=None):
+def _fold_descriptor_row(pages, state_ptr, state_strides, *, qkv_ring=None, conv=None):
     """One layer's descriptor row; ring and conv columns stay zero when omitted."""
     row = [0] * kda.KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS
-    if ring is not None and conv is not None:
-        row[0] = ring.data_ptr()
+    if qkv_ring is not None and conv is not None:
+        row[0] = qkv_ring.data_ptr()
         row[1] = conv.data_ptr()
-        row[3] = ring.stride(1)
+        row[3] = qkv_ring.stride(1)
         row[4:7] = conv.stride()
-        row[12] = ring.stride(0)
+        row[12] = qkv_ring.stride(0)
     row[2] = pages
     row[7:12] = state_ptr, *state_strides
     return row
 
 
-def _fold_descriptors(states, *, rings=None, convs=None):
+def _fold_descriptors(states, *, qkv_rings=None, convs=None):
     """The descriptor table of a batched fold over v-major states, one per layer."""
-    rings = [None] * len(states) if rings is None else rings
+    qkv_rings = [None] * len(states) if qkv_rings is None else qkv_rings
     convs = [None] * len(states) if convs is None else convs
     rows = [
-        _fold_descriptor_row(x.shape[0], x.data_ptr(), x.stride(), ring=r, conv=c)
-        for x, r, c in zip(states, rings, convs, strict=True)
+        _fold_descriptor_row(x.shape[0], x.data_ptr(), x.stride(), qkv_ring=r, conv=c)
+        for x, r, c in zip(states, qkv_rings, convs, strict=True)
     ]
     return torch.tensor(rows, dtype=torch.uint64, device="cuda")
 
@@ -281,13 +281,15 @@ def _launch_fold(
     )
 
 
-def _fold_page_args(state, history, pages, *, ring=None, conv=None, draft_token_num=1):
+def _fold_page_args(
+    state, history, pages, *, qkv_ring=None, conv=None, draft_token_num=1
+):
     """One-layer batched fold of history's slots into pages of a v-major state."""
     _, heads, capacity, dim = history.key.shape
     return dict(
         descriptors=_fold_descriptors(
             [state],
-            rings=None if ring is None else [ring],
+            qkv_rings=None if qkv_ring is None else [qkv_ring],
             convs=None if conv is None else [conv],
         ),
         group_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
@@ -337,7 +339,7 @@ def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
     retained_slot_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
     _resolve_fold()(
         **_fold_page_args(
-            state, history, pages, ring=ring, conv=conv, draft_token_num=1
+            state, history, pages, qkv_ring=ring, conv=conv, draft_token_num=1
         )
     )
     torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-6)
@@ -383,7 +385,7 @@ def test_a_paged_fold_writes_the_listed_page_not_the_historys_live_page():
     expected_conv[7] = taps(1, 2)
     _resolve_fold()(
         **_fold_page_args(
-            state, history, pages, ring=ring, conv=conv, draft_token_num=1
+            state, history, pages, qkv_ring=ring, conv=conv, draft_token_num=1
         )
     )
     torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-6)
@@ -1849,7 +1851,7 @@ def test_batched_materialize_multi_group_varied_victims_matches_reference(state_
     # Group 0: 3 entries (including a padding page=0 and a count=0 seeded slot=0);
     # Group 1: empty; Group 2: 2 entries (including an out-of-range slot=-1).
     _launch_fold(
-        _fold_descriptors(states, rings=rings, convs=convs),
+        _fold_descriptors(states, qkv_rings=rings, convs=convs),
         [0, 1, 0, 2],
         [0, 3, 3, 5],
         [2, 0, 4, 5, 6],
