@@ -54,6 +54,9 @@ from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
     minimax_biased_grouped_topk,
 )
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe_impl
+from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (
+    triton_mxfp8_quantize_routing,
+)
 from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (
     triton_sigmoid_bias_topk_routing,
 )
@@ -679,6 +682,7 @@ def triton_bf16_precomputed_moe_apply(
         "supports_deferred_out": frozenset({True}),
         "supports_ep": frozenset({False, True}),
         "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
         "internal_activation_dtype": frozenset({"input"}),
         "supports_bias": frozenset({False}),
     },
@@ -1088,3 +1092,14 @@ register_kernel(
     ),
     priority=Priority.PERFORMANT,
 )(triton_sigmoid_bias_topk_routing)
+
+
+register_kernel(
+    "moe",
+    "mxfp8_quantize_routing",
+    name="triton_mxfp8_quantize_routing",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
+    priority=Priority.PERFORMANT,
+)(triton_mxfp8_quantize_routing)

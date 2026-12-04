@@ -5,8 +5,9 @@
 The workflow is `.github/workflows/ascend-npu-tests.yml`, displayed as `Ascend NPU Tests`.
 It runs in `lightseekorg/tokenspeed` or the repository identified by the full `owner/repository` value of the `TOKENSPEED_NPU_CI_REPOSITORY` repository variable. Forks must explicitly set that variable.
 Triggers include pushes to main, `pull_request` events targeting main, and `workflow_dispatch`.
-The `select` job can run in an allowed repository. The hardware job additionally requires `TOKENSPEED_NPU_ARM_CI_ENABLED` to be set to `true`.
-When that variable is absent or disabled, the hardware job is skipped without entering a runner queue. A positive selection result does not mean the operators have run.
+The upstream repository enables operator and model CI without repository variables, which GitHub does not provide to fork `pull_request` runs. GitHub's fork workflow approval requirements still apply.
+In other allowed repositories, the hardware job additionally requires `TOKENSPEED_NPU_ARM_CI_ENABLED` to be set to `true`; otherwise it is skipped without entering a runner queue. A positive selection result does not mean the operators have run.
+To disable NPU CI upstream, disable the `Ascend NPU Tests` and `Ascend NPU Model Tests` workflows in GitHub Actions; the enable variable only controls other allowed repositories.
 The NPU allowlist uses its own `TOKENSPEED_NPU_CI_REPOSITORY` variable; it does not require the shared repository variable used by GPU workflows, so enabling NPU CI does not also enable other vendors' scheduling.
 
 Supported PR events are `opened`, `synchronize`, `reopened`, and `ready_for_review`. Draft PRs do not start the NPU job.
@@ -89,7 +90,7 @@ From the repository home page, open **Settings > Secrets and variables > Actions
 | Variable | Purpose |
 | --- | --- |
 | `TOKENSPEED_NPU_CI_REPOSITORY` | Forks set their full `owner/repository`; the official `lightseekorg/tokenspeed` repository is already allowlisted |
-| `TOKENSPEED_NPU_ARM_CI_ENABLED` | Set to `true` only after deployment requirements are met; leave unset to disable the hardware job |
+| `TOKENSPEED_NPU_ARM_CI_ENABLED` | In other allowed repositories, set to `true` only after deployment requirements are met; leave unset to disable hardware jobs. Upstream does not require this variable |
 
 Assign `tokenspeed-npu-arm64-{1,2,4,8}npu` labels to ephemeral Linux ARM64 NPU runners with the corresponding exclusive device allocation, running as non-root users.
 The current operator task selects `tokenspeed-npu-arm64-1npu`; it does not duplicate its single-device cases across the larger allocations.
@@ -183,7 +184,7 @@ Final acceptance requires real Actions runs demonstrating success, unrelated-cha
 checkpoint is absent; it does not download model weights. GSM8K data is fetched
 separately. The task evaluates the first 100 GSM8K examples with greedy decoding,
 thinking disabled, four concurrent requests and a 1,024-token generation limit.
-The accuracy floor is 0.30; this is a bounded regression check, not a full
+The accuracy floor is 0.60; this is a bounded regression check, not a full
 benchmark result.
 
 The native engine is installed from the checked-out source; the Python runtime

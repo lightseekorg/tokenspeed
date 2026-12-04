@@ -298,6 +298,8 @@ def _start_encode_ranks(
 # How long a headless launcher waits for its schedulers to exit after asking
 # them to, before killing them.
 _SCHEDULER_EXIT_GRACE_S = 30.0
+# How long the launcher's final cleanup joins each scheduler before killing its tree.
+_SCHEDULER_CLEANUP_JOIN_S = 5.0
 
 
 def _start_kv_bootstrap_server(server_args: ServerArgs):
@@ -496,7 +498,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # (signal, dead rank, readiness failure) unwound this launcher.
         _terminate_schedulers()
         for proc in scheduler_procs:
-            proc.join(timeout=5)
+            proc.join(timeout=_SCHEDULER_CLEANUP_JOIN_S)
         # The ranks sent their last events: the relay flushes its sinks
         # before the process tree, which it belongs to, goes down.
         try:

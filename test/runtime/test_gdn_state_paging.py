@@ -1523,8 +1523,7 @@ class TestPrefillStateGuardPagesGPUTest:
             backend.bind_request_stop_flags(
                 torch.zeros(
                     RequestSlotLayout(8).capacity, dtype=torch.bool, device="cuda"
-                ),
-                torch.zeros(8, dtype=torch.int32, device="cuda"),
+                )
             )
             backend.bind_execution_slots(
                 torch.arange(1, 9, dtype=torch.int64, device="cuda")

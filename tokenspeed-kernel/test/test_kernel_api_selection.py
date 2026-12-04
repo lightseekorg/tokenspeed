@@ -325,8 +325,10 @@ def test_residual_family_exports_and_modes():
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
         "post_norm_residual_pre_norm_bf16_fp8",
+        "prepare_mhc_decode_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
+        "try_mhc_decode_boundary",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
     }
@@ -5099,7 +5101,6 @@ def test_gluon_mxfp4_gfx1250_situ_apply_forwards_activation(
         "PC", (), {"b_mx_scale": object(), "out_dtype": torch.bfloat16}
     )()
     output = torch.empty((1, 16), dtype=torch.bfloat16)
-    w._situ_output_buffer = output
     x = torch.empty_like(output)
     router_logits = torch.empty((1, num_experts), dtype=torch.float32)
     topk_weights = torch.ones((1, num_experts), dtype=torch.float32)
@@ -5113,6 +5114,7 @@ def test_gluon_mxfp4_gfx1250_situ_apply_forwards_activation(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=output,
     )
 
     assert out == "sentinel"
@@ -8102,19 +8104,27 @@ def test_attn_merge_state_routes_to_triton_on_cdna4(
         registry.clear_cache()
 
 
+# gfx950's cores declare the ``slot_order`` trait, so their adapters take the
+# choice (and consume it: the cores reduce slots in the order they arrive).
 @pytest.mark.parametrize(
-    ("entrypoint_name", "implementation_name", "forwards_warmup"),
+    ("entrypoint_name", "implementation_name", "forwards_warmup", "takes_slot_order"),
     [
-        ("gluon_dsa_prefill_gfx950", "_dsa_prefill_impl", True),
-        ("gluon_dsa_prefill_fp8_dense_gfx950", "_dsa_prefill_impl", True),
-        ("gluon_dsa_prefill_gfx1250", "_dsa_prefill_gfx1250_impl", False),
-        ("gluon_dsa_prefill_fp8_dense_gfx1250", "_dsa_prefill_gfx1250_impl", False),
+        ("gluon_dsa_prefill_gfx950", "_dsa_prefill_impl", True, True),
+        ("gluon_dsa_prefill_fp8_dense_gfx950", "_dsa_prefill_impl", True, True),
+        ("gluon_dsa_prefill_gfx1250", "_dsa_prefill_gfx1250_impl", False, False),
+        (
+            "gluon_dsa_prefill_fp8_dense_gfx1250",
+            "_dsa_prefill_gfx1250_impl",
+            False,
+            False,
+        ),
     ],
 )
 def test_gluon_dsa_prefill_adapters_drop_unused_kv_seq_lens(
     entrypoint_name: str,
     implementation_name: str,
     forwards_warmup: bool,
+    takes_slot_order: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entrypoint = getattr(_attention_gluon_dsa, entrypoint_name, None)
@@ -8135,7 +8145,8 @@ def test_gluon_dsa_prefill_adapters_drop_unused_kv_seq_lens(
     for warming_up in (False, True):
         forwarded.clear()
         with kernel_warmup(enabled=warming_up):
-            result = entrypoint(marker=marker, kv_seq_lens=object())
+            order = {"slot_order": "selection"} if takes_slot_order else {}
+            result = entrypoint(marker=marker, kv_seq_lens=object(), **order)
 
         assert result is expected
         # The gfx950 launcher prepares its split variants during warmup.

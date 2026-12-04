@@ -812,6 +812,12 @@ Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
 On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
 `--kv-parallel-size 8 --decode-context-parallel-size 8` added.
+There, adding `--ep-size 2 --moe-tp-size 4`
+([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
+decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
+token of 8k- and 16k-token prompts by about 3.5%, but it turns off the Kimi-K3
+decode chain, which needs MoE EP 1, so 8 concurrent requests decode about 8%
+slower.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
@@ -1053,89 +1059,68 @@ For Qwen3 30B-A3B, the Hugging Face config advertises `qwen3_moe` and
 
 ### Qwen3-0.6B on Ascend NPU
 
-The Ascend path supports unquantized Qwen3-0.6B on one or more NPUs. It uses
-the normal TokenSpeed scheduler and paged KV cache: prefill runs eagerly, while
-the runtime captures fixed-shape decode batches as ACL Graphs. Aggregate
-serving can schedule prefill and decode work in the same deployment.
+The [NPU model CI task](../../test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml)
+runs unquantized Qwen3-0.6B on one NPU with BF16 weights, paged MHA, eager
+prefill and decode, and greedy sampling. Use the prepared ARM64/Python 3.12
+stack described in the [NPU kernel setup](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#development-environment).
+The source installer builds the native engine and installs the runtime's
+pinned dependencies, including SMG, while preserving the image's accelerator
+packages.
 
-The validated environment is CANN 9.0.0, PyTorch 2.9.0, `torch_npu`
-2.9.0.post2, Transformers 5.12.0, Triton 3.2.0, and Triton-Ascend 3.2.1.
-During validation, upgrading Transformers from 4.51.0 to 5.12.0 also changed
-`huggingface-hub` from 0.36.2 to 1.28.0, `tokenizers` from 0.21.4 to 0.22.2,
-and `hf-xet` from 1.5.1 to 1.6.0. It newly installed `typer==0.27.1`,
-`shellingham==1.5.4`, and `annotated-doc==0.0.5`. The setup also newly installs
-`apache-tvm-ffi==0.1.13` and editable `tokenspeed-kernel-npu==0.1.0`. These are
-all Python-environment mutations made during this validation. Use matching
-PyTorch and `torch_npu` builds. From the repository root, install the Ascend
-dependencies, source CANN, and expose the three source packages:
+From the repository root, with the CANN environment already loaded and one NPU
+allocated to the process:
 
 ```bash
-test/ci_system/install_triton_ascend.sh
-source /usr/local/Ascend/cann-9.0.0/set_env.sh
-export ASCEND_RT_VISIBLE_DEVICES=0
-export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+bash test/ci_system/install_deps_npu.sh
+export PYTHONPATH="$PWD/python:$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python:$PWD/tokenspeed-scheduler/python${PYTHONPATH:+:$PYTHONPATH}"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+export TORCH_HCCL_ZERO_COPY=0
+export TASK_QUEUE_ENABLE=1
+export ASCEND_LAUNCH_BLOCKING=0
 
-python -m tokenspeed.cli serve Qwen/Qwen3-0.6B \
-  --served-model-name qwen3-0.6b \
-  --device npu \
-  --dtype bfloat16 \
-  --kv-cache-dtype auto \
-  --attention-backend mha \
-  --sampling-backend greedy \
-  --disable-prefill-graph \
-  --disable-pdl \
-  --max-model-len 4096 \
-  --max-num-seqs 4 \
-  --max-total-tokens 16384 \
-  --chunked-prefill-size 4096 \
-  --max-cudagraph-capture-size 4 \
-  --cudagraph-capture-sizes 1 2 4 \
-  --disable-autotune \
-  --host 0.0.0.0 \
-  --port 31889
+# CI mounts this checkpoint read-only; use your local checkpoint path otherwise.
+MODEL_PATH=/data/weights/Qwen3-0.6B
+test -r "$MODEL_PATH/config.json"
+python3 -m tokenspeed.cli serve \
+  --model "$MODEL_PATH" \
+  --served-model-name Qwen3-0.6B \
+  --device npu --tensor-parallel-size 1 --dtype bfloat16 \
+  --attention-backend mha --sampling-backend greedy \
+  --disable-prefill-graph --enforce-eager --disable-pdl \
+  --max-model-len 4096 --max-num-seqs 4 --max-total-tokens 16384 \
+  --host 127.0.0.1 --port 8000
 ```
 
-The setup script installs Transformers 5.12.0 and Triton-Ascend 3.2.1, installs
-`tokenspeed-kernel-npu` from this checkout in editable mode, and compiles and
-executes both a vector-add kernel and a TokenSpeed KV-cache kernel on the
-visible NPU. Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the
-default path.
+The task requires pre-staged weights and does not download the model. The
+standard `mha` backend selects registered Ascend kernels. `--enforce-eager`
+disables decode ACL Graphs in this CI configuration; it is intentional.
+ACL Graph capture is a separate mode with its own capture-size and capacity
+validation, and is not exercised by this task.
 
-The standard `mha` runtime backend selects the registered Ascend kernels on an
-NPU. It requires eager prefill and disabled PDL, so pass
-`--disable-prefill-graph` and `--disable-pdl` explicitly. Do not pass
-`--enforce-eager`, because that also disables the decode ACL Graph. Although the
-graph flags retain their CUDA-oriented names for CLI compatibility, they control
-ACL Graph capture on an NPU. The command above captures decode batches 1, 2,
-and 4 and was validated with a 16,384-token KV pool. Increase
-`--max-model-len`, `--max-num-seqs`, `--max-total-tokens`, and the capture sizes
-together when scaling the deployment. `--disable-autotune` shortens bring-up.
-Remove it after validation when you want startup tuning.
-
-The current Ascend sampling path is validated with greedy decoding.
-Because `--sampling-backend greedy` always performs argmax, send
-`temperature=0` and do not expect request-level `top_p` or `top_k` to take
-effect.
-
-Multi-card deployments use tensor parallelism. The world size must satisfy
-the model's standard divisibility constraints. Context, pipeline, and data
-parallel sizes must remain 1. Set `--world-size N` and expose `N` NPUs, for
-example `ASCEND_RT_VISIBLE_DEVICES=0,1` with `--world-size 2`.
-
-Verify the OpenAI-compatible endpoint with the served model name rather than
-the checkpoint path:
+Because `--sampling-backend greedy` performs argmax, use `temperature=0`;
+request-level `top_p` and `top_k` do not turn it into stochastic sampling.
+After `/readiness` succeeds, use the served model name in requests:
 
 ```bash
-curl http://127.0.0.1:31889/v1/chat/completions \
+curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen3-0.6b",
-    "messages": [{"role": "user", "content": "你好，请用一句话介绍你自己。"}],
+    "model": "Qwen3-0.6B",
+    "messages": [{"role": "user", "content": "What is 2 + 2?"}],
     "temperature": 0,
     "max_tokens": 64,
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
+
+The separate GSM8K task uses the same server configuration and evaluates the
+first 100 examples with four concurrent requests, thinking disabled and a
+1,024-token generation limit. Its 0.60 accuracy floor is a bounded regression
+check, not a full benchmark claim. See [NPU CI](../npu-operator-ci.md#qwen3-model-evaluation)
+for triggers, installation behavior and reports. Multi-NPU and ACL Graph
+configurations need their own validation; the single-NPU eager task does not
+establish their coverage.
 
 ```bash
 tokenspeed serve Qwen/Qwen3-30B-A3B \
@@ -1291,6 +1276,48 @@ tokenspeed serve Qwen/Qwen3.8-27B-FP8 \
   --speculative-draft-model-path Qwen/Qwen3.8-27B-FP8 \
   --speculative-num-steps 3
 ```
+
+## Qwen4
+
+### Qwen4-35B-A3B
+
+Serve Qwen4-35B-A3B on a single NVIDIA Blackwell or Hopper GPU with a
+TokenSpeed build that supports Qwen4 MoE and NVFP4 KV cache. Use a checkpoint
+with QSA in both the target model and its MTP head. Host KVStore is enabled
+by default.
+
+#### FP8 weights
+
+The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
+`--moe-backend flashinfer_cutlass`.
+
+```bash
+ts serve \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization fp8 \
+    --moe-backend flashinfer_trtllm \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+#### BF16 weights
+
+```bash
+ts serve \
+    --model Qwen/Qwen4-35B-A3B \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --moe-backend flashinfer_cutlass \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+In both commands, replace `/path/to/Qwen4-35B-A3B...` with the local
+directory containing the corresponding FP8 or BF16 checkpoint.
 
 ## Qwen3.8 Flash Next
 

@@ -25,7 +25,9 @@ row's sorted candidate scores must match bit for bit, and so must the
 positions above the row's k-th score; ties at it may resolve differently, in
 equal number. A row that fits the top-k over every rank keeps all its local
 keys, scored 0. Rows of 1, 4 and 8 per request, skewed ownership, short and
-empty rows, and a send buffer's rows as the scores' storage.
+empty rows, and a send buffer's rows as the scores' storage. The DeepGEMM
+candidates select with GVR's prefill plans, so after a warmup call other widths
+and row counts compile nothing.
 """
 
 from __future__ import annotations
@@ -53,6 +55,7 @@ from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_index_candidates,
     plan_dsa_index_candidates,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 
 if dsa_cute_dsl._fused_indexer is None:
     pytest.skip("the fused CuTe DSL decode top-k is not built", allow_module_level=True)
@@ -207,6 +210,42 @@ def test_kvp_decode_candidates_compile_once_across_batches():
     with assert_no_cute_compile():
         for requests in (2, 5, 16):
             run(requests, requests)
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_deep_gemm_candidates_compile_nothing_after_warmup(logits_dtype):
+    if not dsa_cute_dsl.has_gvr_topk():
+        pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7")
+
+    def run(lengths, group, seed):
+        plane, table, requests, causal, q, weights = _inputs(
+            len(lengths), group, lengths, 8, 2, seed
+        )
+        pages = plan_dsa_index_candidates(
+            q, weights, plane, table, requests, causal, page_size=PAGE,
+            solution="deep_gemm",
+         logits_dtype=logits_dtype)  # fmt: skip
+        positions, _ = dsa_index_candidates(
+            q, weights, plane, table, requests, causal, page_size=PAGE, topk=TOPK,
+            softmax_scale=SOFTMAX_SCALE, initial_tokens=0, local_tokens=0,
+            solution="deep_gemm", pages=pages,
+         logits_dtype=logits_dtype)  # fmt: skip
+        for row in positions.tolist():
+            live = [position for position in row if position >= 0]
+            assert len(set(live)) == len(live)
+
+    with kernel_warmup(enabled=True):
+        run([3000], 1, seed=1)
+    with assert_no_cute_compile():
+        # Each case has its own table width; row counts within one wave of
+        # CTAs, within two, and past them.
+        for lengths, group in (
+            ([40000, 900], 1),
+            ([2048 * 8 + 77] * 5, 4),
+            ([130 * PAGE + 3] * 25, 8),
+            ([5000] * 300, 1),
+        ):
+            run(lengths, group, seed=len(lengths))
 
 
 def test_kvp_decode_candidates_refuse_other_sizes():

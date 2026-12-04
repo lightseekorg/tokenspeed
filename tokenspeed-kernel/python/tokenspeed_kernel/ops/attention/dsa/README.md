@@ -88,18 +88,22 @@ excludes the unused logits tail. Empty shards keep length zero
 for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
 length. Selectors are tried in this order:
 
+- On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
+  `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
+  with unit column stride, a 16-byte aligned base and rows padded to four
+  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
   variant of its survivor capacity before CUDA-graph capture; later batch
   shapes use those compiled variants.
-- Otherwise, including on Blackwell, the CUDA `persistent_topk` ragged
-  selector serves `topk` 512, 1024 or 2048 when the logits width is at
-  least `topk`. It needs the same aligned FP32 rows and reads them in place:
-  DeepGEMM's padded logits rows are widened rather than copied. The kernel
-  pads short rows with `-1`; gathering drops those and `-inf` candidates.
+- Otherwise the CUDA `persistent_topk` ragged selector serves `topk` 512,
+  1024 or 2048 when the logits width is at least `topk`. It needs the same
+  aligned FP32 rows and reads them in place: DeepGEMM's padded logits rows are
+  widened rather than copied. The kernel pads short rows with `-1`; gathering
+  drops those and `-inf` candidates.
 - Unsupported layouts or top-k sizes, tables narrower than `topk`, and
-  installations without either selector retain the existing `torch.topk`
+  installations without these selectors retain the existing `torch.topk`
   selection.
 
 Scoring and logits capacity follow the compact page table's width. Decode
@@ -218,6 +222,60 @@ retain their integer keys through tie selection so subnormal scores remain
 distinct under CUDA fast math. Cluster ranks reduce every refinement histogram
 together before collecting candidates. Equal reduced histograms and counts keep
 every rank's refinement rounds and cluster barriers in sync.
+
+## GVR top-k
+
+On SM 10.0, 10.3 and 10.7 the DeepGEMM decode leaves (`deep_gemm_dsa_decode_topk`
+and its mxfp4 twin) select each row with `gvr_decode_topk`, and the DeepGEMM
+prefill leaves select each logits tile with `gvr_prefill_topk`: TensorRT-LLM's
+self-sampling Guess-Verify-Refine top-k vendored under
+`thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). Both read FP32 or
+BF16 logits in place. Decode rows take the causal row lengths of the other
+length-aware selectors and get unordered local offsets that
+`local_topk_to_global_slots` maps to slots; prefill rows take their
+`[row_start, row_end)` candidate range and get offsets relative to its start,
+as `indexer_topk_prefill` gives. The DeepGEMM KVP candidate leaves
+(`deep_gemm_dsa_index_candidates` and its mxfp4 twin) select each row's owned
+`[0, length)` range with `gvr_prefill_topk` too, in decode and prefill: their
+widths change with every prefill forward, and the prefill plans cover any width
+(below). The KPool dense decode selects pools with `gvr_decode_topk` as well.
+The selected values are exact; equal scores at the threshold may select any of
+the tied keys, so batch-invariant selection keeps its own path. Elsewhere the
+leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
+candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
+prefill scorer, which never materializes logits, is unchanged.
+
+GVR samples each row to place a threshold bracket, counts the whole row into
+256 bins in one pass and refines only the bin that crosses rank K, so most rows
+take one or two reads. A launch plan compiles in about a second, and kernel
+warmup compiles every plan the server can later pick:
+
+- A decode plan is fixed by the row count, the row stride, K and the envelope
+  (`max_seq_len`, the block-table capacity, which stays fixed while the server
+  runs). A warmup decode forward at the largest batch therefore first runs
+  every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
+  decode (an aggregated server without a drafter) compile each batch size on
+  its first decode before serving, which CUDA graph capture's eager runs make
+  for the capture sizes. Serving never compiles: a batch without a decode plan
+  then (an eager batch above the largest CUDA graph, or a mixed batch) selects
+  each row's causal window through the prefill plans below, which the first
+  decode plan's compile also compiles; that costs a few microseconds per layer
+  over a decode plan. A server that runs no decode before serving (aggregated,
+  `--disable-cuda-graph` and no drafter) compiles the KPool decode's K = 512
+  prefill plans on its first decode; the DSA decode leaves use the plans the
+  prefill leaf's warmup compiled.
+- A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
+  148 on B200, up to two waves, more), K and a power-of-two bucket of the
+  longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
+  32-bit staging plan. The first prefill top-k under warmup compiles all of
+  them, whatever the context length.
+
+Rows of a multi-CTA plan publish partial counts in a 20 MB per-device workspace
+and restore its zeros afterwards. The workspace is allocated once, zero-filled,
+inside the zeroed state region of `tokenspeed_kernel.workspace` (the runtime
+registers its memory saver's `workspace` region there, which keeps the contents
+across a release), and stored as GVR's own per-device default so that its
+warmup launches share it.
 
 ## Index-K plane formats
 
@@ -362,7 +420,12 @@ need not declare the trait); `sorted` reduces them in ascending slot order,
 so the reduction is batch-invariant whenever the selected set is, and is
 served only by cores declaring `slot_order={"sorted", ...}`, which receive
 the choice as the `slot_order` keyword. Asking a silent core for `sorted`
-is a `ValueError`, not a silent fallback.
+is a `ValueError`, not a silent fallback. gfx950's Gluon cores declare both
+orders since they reduce the slots as they arrive; they split a token's keys
+by batch size, so `sorted` fixes their order without making them
+batch-invariant. With ascending positions, a request's verify rows gather the
+keys they share at about the same time, which the 64-key-tile decode core
+turns into L2 hits.
 
 ## Hopper BF16 paged scoring
 
@@ -685,6 +748,76 @@ owned entries. Empty tiles still write negative-infinite logits, including
 when lengths or ownership change during graph replay. Partially valid tiles
 keep the per-entry mask and global forced-window policy. This avoids redundant
 arithmetic without changing the launch grid, logits capacity, or Top-K scan.
+
+### Dense matrix cores on gfx950
+
+`gluon_dsa_decode_gfx950` and `gluon_dsa_prefill_gfx950` run one of two
+matrix cores over a latent of 512 (all heads of a row in one 16-row MFMA
+block, keys split across programs, partials merged afterwards):
+
+- the 32-key-tile core (`_dsa_dense_mfma_kv_kernel`), double buffered: decode
+  batches below 32 rows, DCP records, mixed query/cache dtypes, and caches
+  without RoPE;
+- the 64-key-tile core (`_dsa_sparse_prefill_fp8_kernel`), one tile in flight
+  and four CTAs a CU: native-FP8 prefill, and native-FP8 decode batches from
+  32 rows (`_WIDE_TILE_DECODE_MIN_ROWS`; an MTP verify of 8 requests of 6
+  rows is 48 decode rows), which split for about 512 CTAs below 128 rows and
+  1024 from 128 (a projected decode splits as below). From 32 rows it is
+  faster than the 32-key core, and from about 256 rows it streams the
+  selected rows at the HBM limit when rows share no keys. It places
+  consecutive rows (a request's verify rows) on one XCD at about the same
+  time, so keys they share hit its L2, the more so when those rows list their
+  keys in one order (ascending, as under `slot_order="sorted"`).
+
+Both gather key rows by slot, and a layer's pool can pass 2**31 bytes (4.1M
+FP8 latent rows of 576 bytes, 2.36 GB, at GLM-5.3 TP8). Below 2**32 bytes
+they take buffer copies at unsigned 32-bit row offsets, whose masked lanes
+read zero; a pool spanning more takes 64-bit pointers
+(`_kv_needs_wide_offsets`). Query, selection, output and LSE offsets stay
+32-bit and the launcher refuses tensors past 2**31 bytes.
+
+### Projected decode values
+
+`dsa_decode_projected_value` merges a key-split decode's partials straight
+into the per-head value projection (`w_vc`), one launch for the split
+reduction and the projection after the dense core. On gfx950 the leaf
+(`gluon_dsa_decode_projected_value_gfx950`) serves every key-split decode of
+a 512-wide latent whose value heads are whole 64-column blocks: Kimi-K3.1's
+12 x 128 projection over the 32 splits whose reduction it repeats bit for
+bit, and any other shape (GLM-5.3's 8 or 16 heads of 256 values) with one
+FMA chain over the splits and one MFMA chain over the latent, within a BF16
+step of a library GEMM's projection. Those other shapes split the keys more
+than the plain decode, since the merged projection costs less than the
+reduction and a GEMM after it. Over the native-FP8 cores the split count is
+a power of two, so every split runs the same number of key tiles, and the
+largest whose CTAs fit one a CU over the 32-key core or two over the 64-key
+core (half as many again for at most 8 heads), at two to four 32-key or two
+to eight 64-key tiles a split. More splits leave the merge more partials to
+read: its programs take fewer rows each (the partials share LDS with the
+value columns) and spill into a second wave. This count measured close to
+the fastest power of two and mostly faster than the occupancy-only counts it
+replaced. An unsplit decode has nothing to merge, and past 256 rows a library
+GEMM projects faster, so both keep the separate projection. A program merges
+up to 16 rows of one head, as many as its staged partials and value columns
+fit in 128 KB of LDS. GLM-5.3 hands its `w_vc` through
+`owned_decode_value_weight`; on gfx950 this replaces the reduction and a
+hipBLASLt batched GEMM.
+
+Given `fp8_out` and `fp8_scales_out`, the same launch also quantizes the
+projected BF16 rows for the FP8 block-scale GEMM after it (`o_proj`): E4M3
+codes and one FP32 scale a row and 128-column group, bit for bit as the
+standalone token-group quantizer's reciprocal form computes them from the
+stored BF16 values (scale `max(amax, 1e-10) / 448`, codes
+`clamp(y * (1 / scale))`), so no quantization launch follows. The BF16 rows
+are the same with or without them. On gfx950 a program then owns one
+128-column group of its rows rather than 32 or 64 columns. Its partials and
+the group's 128 value columns do not fit LDS together, so it projects two
+64-column halves in turn, the second half's columns loading into the LDS the
+partials leave once the merge has read them. As each such program holds a CU
+on its own, it merges as many rows as keep the bytes each CU stages lowest
+(waves of programs times each one's partials and value columns). Since a
+program reads its rows' partials once for all 128 columns, the fused
+quantization costs less than the standalone quantizer launch it replaces.
 
 ### Partial records written by the core
 

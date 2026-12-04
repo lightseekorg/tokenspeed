@@ -1243,7 +1243,9 @@ class _SituLaunchDouble:
         output,
         enable_pdl,
         do_finalize,
+        routing_metadata,
     ):
+        assert routing_metadata is None
         assert x is self.prepared_x
         assert hidden_states_scale.data_ptr() == self.prepared_scales.data_ptr()
         mode = "kernel_routing" if topk_ids is None else "precomputed_topk"
@@ -1286,6 +1288,8 @@ def _situ_backend(monkeypatch, calls, fail, tuning):
     monkeypatch.setattr(mxfp4_module, "_call_mxfp4_situ_moe", launch)
     monkeypatch.setattr(mxfp4_module, "mxfp8_quantize", quantizer)
     monkeypatch.setattr(mxfp4_module, "is_autotuning", lambda: tuning)
+    # The doubles keep routing inside the launch, as FlashInfer does without a tile.
+    monkeypatch.setattr(mxfp4_module, "_mxfp4_situ_routing_slot", lambda *args: None)
     return quantizer
 
 
@@ -1299,14 +1303,12 @@ class _SituWeightsDouble:
         hidden_size_original,
         top_k=2,
         num_experts=4,
-        situ_output_buffer=None,
     ):
         self.hidden_size_padded = hidden_size_padded
         self.hidden_size_original = hidden_size_original
         self.w2_weight_scale = torch.empty(num_experts, hidden_size_padded)
         self.top_k = top_k
         self.num_experts = num_experts
-        self._situ_output_buffer = situ_output_buffer
 
 
 def _situ_plan(routing_mode):
@@ -1361,9 +1363,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
     inputs = [t for t in (x, logits, ids, weights) if t is not None]
     before = [t.clone() for t in inputs]
     out = torch.full((3, 8), -1, dtype=torch.bfloat16)
-    w = _SituWeightsDouble(
-        hidden_size_padded=8, hidden_size_original=6, situ_output_buffer=out
-    )
+    w = _SituWeightsDouble(hidden_size_padded=8, hidden_size_original=6)
     result = moe_module.moe_apply(
         plan=plan,
         x=x,
@@ -1379,6 +1379,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         shared_input=None,
         shared_weight=None,
         shared_out=None,
+        out=out if do_finalize else None,
     )
     actual = ("kernel_routing" if ids is None else "precomputed_topk", do_finalize)
     modes = (
@@ -1439,9 +1440,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
     _pin_situ_selection(monkeypatch)
     plan = _situ_plan(None)
     out = torch.full((3, 8), -1, dtype=torch.bfloat16)
-    w = _SituWeightsDouble(
-        hidden_size_padded=8, hidden_size_original=8, situ_output_buffer=out
-    )
+    w = _SituWeightsDouble(hidden_size_padded=8, hidden_size_original=8)
     with pytest.raises(RuntimeError, match="profiling failed"):
         moe_module.moe_apply(
             plan=plan,
@@ -1458,8 +1457,41 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            out=out,
         )
     assert len(calls) == 1
+    assert torch.all(out == -1)
+
+
+@requires_situ_apply
+@pytest.mark.parametrize("case", ["out_without_finalize", "defer_without_support"])
+def test_moe_apply_rejects_output_requests_the_plan_cannot_honor(monkeypatch, case):
+    calls = []
+    _situ_backend(monkeypatch, calls, False, False)
+    _pin_situ_selection(monkeypatch)
+    plan = _situ_plan(None)
+    assert plan["supports_out"] and not plan["supports_defer_topk_reduce"]
+    out = torch.full((3, 8), -1, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="selected MoE plan cannot"):
+        moe_module.moe_apply(
+            plan=plan,
+            x=torch.ones(3, 6, dtype=torch.bfloat16),
+            w=_SituWeightsDouble(hidden_size_padded=8, hidden_size_original=6),
+            router_logits=torch.ones(3, 4),
+            topk_weights=None,
+            topk_ids=None,
+            num_tokens_global=3,
+            max_num_tokens_per_gpu=3,
+            do_finalize=case != "out_without_finalize",
+            low_latency=False,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            out=out if case == "out_without_finalize" else None,
+            defer_topk_reduce=case == "defer_without_support",
+        )
+    assert calls == []
     assert torch.all(out == -1)
 
 
@@ -1534,6 +1566,7 @@ def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
         output=output,
         enable_pdl=True,
         do_finalize=finalize,
+        routing_metadata=None,
     )
     assert len(fi.calls) == 1
     args = fi.calls[0]

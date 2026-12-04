@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import os
 from collections.abc import Callable
 
 import torch
@@ -23,8 +22,9 @@ from tokenspeed_kernel.ops.attention.dsa.cuda import (
     ragged_decode_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-    cute_dsl_decode_topk,
-    has_cute_dsl_decode_topk,
+    gvr_decode_topk,
+    gvr_prefill_topk,
+    has_gvr_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     deterministic_decode_topk,
@@ -60,16 +60,6 @@ if platform.is_hopper:
         )
     except ImportError:
         pass
-
-# Default the DSA decode top-k to the CuTe DSL cluster kernel; set
-# ``TS_DSA_DECODE_TOPK_CUTEDSL=0`` to fall back to the ragged/persistent path.
-_CUTE_DSL_DECODE_TOPK_ENABLED = os.environ.get("TS_DSA_DECODE_TOPK_CUTEDSL", "1") == "1"
-
-
-def _use_cute_dsl_decode_topk() -> bool:
-    """Whether the DSA decode top-k should use the CuTe DSL cluster kernel."""
-    return _CUTE_DSL_DECODE_TOPK_ENABLED and has_cute_dsl_decode_topk()
-
 
 _LOGITS_DTYPES = (
     frozenset({torch.float32, torch.bfloat16})
@@ -118,11 +108,11 @@ def _widen_logits_rows(logits: torch.Tensor) -> torch.Tensor:
     DeepGEMM's ``fp8_fp4_mqa_logits`` family allocates ``[rows, aligned_cols]``
     and returns the slice ``[:, :cols]``, which is non-contiguous whenever
     ``cols < aligned_cols`` and would force a copy inside kernels that
-    require compact rows (e.g. the CuTe DSL top-k). When the input is such a
-    row slice of one owned allocation, return the full ``[rows, aligned_cols]``
-    view — safe for length-aware consumers that never read a row past its
-    seq_len bound, since the extra columns are allocation padding. Any other
-    tensor is returned as is.
+    require compact rows (e.g. the ragged CUDA top-k of the KVP candidates).
+    When the input is such a row slice of one owned allocation, return the full
+    ``[rows, aligned_cols]`` view — safe for length-aware consumers that never
+    read a row past its seq_len bound, since the extra columns are allocation
+    padding. Any other tensor is returned as is.
     """
     if logits.dim() == 2 and logits.stride(-1) == 1:
         rows, cols = logits.shape
@@ -232,6 +222,32 @@ def _dcp_ragged_rows(scores: torch.Tensor, topk: int) -> torch.Tensor | None:
     return view
 
 
+def _dcp_gvr_rows(scores: torch.Tensor) -> torch.Tensor | None:
+    """Return a row-major view of ``scores`` GVR's prefill entry reads in place.
+
+    GVR loads FP32 or BF16 rows with 16-byte vectors from a 16-byte aligned
+    base, rows a multiple of four (FP32) or eight (BF16) elements apart. A
+    contiguous matrix is used as is; DeepGEMM's ``[:, :width]`` slice is
+    widened to its padded rows. Other layouts keep the remaining selectors.
+    """
+    if (
+        not has_gvr_topk()
+        or scores.dtype not in (torch.float32, torch.bfloat16)
+        or not scores.is_cuda
+        or scores.ndim != 2
+        or scores.stride(1) != 1
+    ):
+        return None
+    view = _widen_logits_rows(scores)
+    if (
+        not view.is_contiguous()
+        or view.shape[1] % (16 // view.element_size())
+        or view.data_ptr() % 16
+    ):
+        return None
+    return view
+
+
 def _select_dcp_index_candidates(
     scores: torch.Tensor,
     positions: torch.Tensor,
@@ -244,9 +260,10 @@ def _select_dcp_index_candidates(
     local_tokens: int,
     scores_out: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    use_cute = scores.dtype == torch.bfloat16 and _use_cute_dsl_decode_topk()
-    deep_select = _dcp_topk_supports_lengths(scores, topk)
-    ragged_rows = None if deep_select else _dcp_ragged_rows(scores, topk)
+    gvr_rows = _dcp_gvr_rows(scores)
+    use_gvr = gvr_rows is not None
+    deep_select = not use_gvr and _dcp_topk_supports_lengths(scores, topk)
+    ragged_rows = None if use_gvr or deep_select else _dcp_ragged_rows(scores, topk)
     index_candidates.mask_index_scores(
         scores,
         positions,
@@ -255,12 +272,24 @@ def _select_dcp_index_candidates(
         page_size,
         initial_tokens,
         local_tokens,
-        mask_tail=not (use_cute or deep_select) and ragged_rows is None,
+        mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
     )
     values = None
-    if use_cute:
-        offsets = cute_dsl_decode_topk(
-            _widen_logits_rows(scores), lengths.reshape(-1), topk, next_n=1
+    if use_gvr:
+        # Each row's candidates are its [0, length) range. GVR's prefill plans
+        # follow the row count's tier and a power-of-two bucket of the width,
+        # all compiled under kernel warmup, so the per-forward widths of KVP
+        # prefill tiles and the decode batch sizes never compile.
+        row_ends = lengths.reshape(-1)
+        offsets = torch.empty(
+            (scores.shape[0], topk), dtype=torch.int32, device=scores.device
+        )
+        gvr_prefill_topk(
+            gvr_rows,
+            torch.zeros_like(row_ends),
+            row_ends,
+            max_row_keys=scores.shape[1],
+            out=offsets,
         )
     elif deep_select:
         selector = _dcp_deep_select
@@ -643,16 +672,16 @@ if _HAS_DEEP_GEMM:
             indices=_request_rows(tokens, device),
         )
         logits_full = _widen_logits_rows(logits)
-        use_cute = not batch_invariant and _use_cute_dsl_decode_topk()
+        use_gvr = not batch_invariant and has_gvr_topk()
         use_ragged = (
-            not (batch_invariant or use_cute)
+            not (batch_invariant or use_gvr)
             and logits.dtype == torch.float32
             and has_ragged_decode_topk()
         )
         # Per-row lengths only where a consumer reads them, built once.
         row_lengths = (
             _causal_row_lengths(seq_lens, q_len_per_req)
-            if initial_tokens + local_tokens > 0 or not (use_cute or use_ragged)
+            if initial_tokens + local_tokens > 0 or not (use_gvr or use_ragged)
             else None
         )
         if initial_tokens + local_tokens > 0:
@@ -663,17 +692,14 @@ if _HAS_DEEP_GEMM:
                 local_tokens=local_tokens,
             )
         local_topk_offsets = torch.empty_like(out)
-        if use_cute:
-            # CuTe DSL cluster radix top-k: length-aware via seq_lens/q_len_per_req,
-            # so no pre-masking needed; same local offsets as the ragged path.
-            # The widened view is safe: rows never read past their seq_len bound.
-            cute_dsl_decode_topk(
-                logits_full,
+        if use_gvr:
+            # Length-aware like the ragged path below: no pre-masking needed.
+            gvr_decode_topk(
+                logits,
                 seq_lens,
-                topk,
-                next_n=q_len_per_req,
+                q_len_per_req=q_len_per_req,
+                max_seq_len=max_seq_len,
                 out=local_topk_offsets,
-                scan_cols=max_seq_len,
             )
         elif use_ragged:
             ragged_decode_topk(
@@ -1193,6 +1219,14 @@ if _HAS_DEEP_GEMM:
                 tile_out = out[start:end]
                 _row_invariant_topk(logits, tile_lens, tile_out, topk)
                 tile_out.masked_fill_(tile_out >= tile_lens.view(-1, 1), -1)
+            elif has_gvr_topk():
+                gvr_prefill_topk(
+                    logits,
+                    local_starts_i32[start:end],
+                    tile_lens.to(torch.int32).contiguous(),
+                    max_row_keys=tile_max_seqlen_k,
+                    out=out[start:end],
+                )
             else:
                 indexer_topk_prefill(
                     logits,

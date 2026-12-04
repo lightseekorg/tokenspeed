@@ -175,7 +175,6 @@ def _kda_value_panels(vectors, D: gl.constexpr, VALUE_LAYOUT: gl.constexpr):
         "query_stride",
         "slot_count",
         "slot_stride",
-        "stamp_slots",
         "d_page_stride",
         "d_head_stride",
         "d_pos_stride",
@@ -198,8 +197,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     read_indices: tl.const,
     output,
     correction,
-    metadata,
-    stamps,
     query_start_loc,
     retained_key,
     retained_decay,
@@ -224,7 +221,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     read_stride,
     query_stride,
     slot_count,
-    stamp_slots,
     a_log: tl.const,
     dt_bias: tl.const,
     norm_gate: tl.const,
@@ -248,7 +244,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     BETA_ROW_STRIDE,
     CAPACITY: gl.constexpr,
     STAGED_RECORDS: gl.constexpr,
-    STAMP_CAPACITY: gl.constexpr,
     STATE_POOL_PAGE_STRIDE,
     NUM_POOL_SLOTS,
     HAS_LOWER_BOUND: gl.constexpr,
@@ -333,15 +328,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     output_base = (token_base * H + head_idx) * D
 
     read_idx = gl.load(read_indices + sequence_idx * read_stride)
-    # Issue the record metadata with the read index so the state loads wait on
-    # one round trip rather than two.
-    stamp_slot = sequence_idx.to(gl.int64)
-    generation = stamp_slot * 0
-    stamp_start = generation
-    if metadata is not None:
-        stamp_slot = gl.load(metadata + sequence_idx * 3)
-        generation = gl.load(metadata + sequence_idx * 3 + 1)
-        stamp_start = gl.load(metadata + sequence_idx * 3 + 2)
     recurrent_idx = gl.load(live_indices + sequence_idx.to(gl.int64) * live_stride).to(
         gl.int64
     )
@@ -375,16 +361,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         return
 
     valid = (
-        (stamp_slot >= 0)
-        & (stamp_slot < stamp_slots)
-        & (stamp_start >= 0)
-        & (generation >= 0)
-        & (start >= 0)
+        (start >= 0)
         & (token_count >= 0)
         & (token_count <= TOKENS_PER_SEQUENCE)
         & (start + token_count <= CAPACITY)
     )
-    gl.device_assert(valid, "invalid replay metadata")
+    gl.device_assert(valid, "invalid retained history bounds")
     if not valid:
         return
     if token_count == 0:
@@ -610,19 +592,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         qkv_history0 = qkv_history1
         qkv_history1 = qkv_history2
         qkv_history2 = qkv_input
-
-    # Stamp the whole window at once; a guarded pair per token costs a branch
-    # and its memory wait each.
-    if stamps is not None and head_idx == 0 and value_split_idx == 0:
-        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
-        stamp_positions = stamp_start + stamp_offsets
-        stamp = (
-            stamps
-            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
-        )
-        stamp_live = stamp_offsets < token_count
-        gl.store(stamp, stamp_positions, mask=stamp_live)
-        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
 
     if BATCH_TOKENS:
         # One lane row per token instead of every lane row and warp repeating
@@ -861,7 +830,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         "NUM_POOL_SLOTS",
         "LOWER_BOUND",
         "slot_count",
-        "stamp_slots",
         "NORM_EPS",
         "max_row",
     ],
@@ -878,8 +846,6 @@ def gluon_kda_retained_verify_head_gfx950(
     read_indices: tl.const,
     output,
     correction,
-    metadata,
-    stamps,
     query_start_loc,
     retained_key,
     retained_decay,
@@ -904,7 +870,6 @@ def gluon_kda_retained_verify_head_gfx950(
     read_stride,
     query_stride,
     slot_count,
-    stamp_slots,
     max_row,
     a_log: tl.const,
     dt_bias: tl.const,
@@ -923,7 +888,6 @@ def gluon_kda_retained_verify_head_gfx950(
     BETA_ROW_STRIDE,
     CAPACITY: gl.constexpr,
     STAGED_RECORDS: gl.constexpr,
-    STAMP_CAPACITY: gl.constexpr,
     STATE_POOL_PAGE_STRIDE,
     NUM_POOL_SLOTS,
     HAS_LOWER_BOUND: gl.constexpr,
@@ -971,13 +935,6 @@ def gluon_kda_retained_verify_head_gfx950(
     )
     output_base = (token_base * H + head_idx) * D
     read_idx = gl.load(read_indices + sequence_idx * read_stride)
-    stamp_slot = sequence_idx.to(gl.int64)
-    generation = stamp_slot * 0
-    stamp_start = generation
-    if metadata is not None:
-        stamp_slot = gl.load(metadata + sequence_idx * 3)
-        generation = gl.load(metadata + sequence_idx * 3 + 1)
-        stamp_start = gl.load(metadata + sequence_idx * 3 + 2)
     recurrent_idx = gl.load(live_indices + sequence_idx * live_stride).to(gl.int64)
     slot = gl.load(record_slots + sequence_idx * slot_stride).to(gl.int64)
     # Candidates append after the request slot's accepted records. Every
@@ -999,11 +956,7 @@ def gluon_kda_retained_verify_head_gfx950(
         & (slot < slot_count)
     )
     valid = (
-        (stamp_slot >= 0)
-        & (stamp_slot < stamp_slots)
-        & (stamp_start >= 0)
-        & (generation >= 0)
-        & (start >= 0)
+        (start >= 0)
         & (token_count >= 0)
         & (token_count <= TOKENS_PER_SEQUENCE)
         & (start + token_count <= CAPACITY)
@@ -1273,17 +1226,6 @@ def gluon_kda_retained_verify_head_gfx950(
                 token_inputs[token_offset],
                 mask=(parts < 3) & live,
             )
-    if stamps is not None and head_idx == 0:
-        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
-        stamp_positions = stamp_start + stamp_offsets
-        stamp = (
-            stamps
-            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
-        )
-        stamp_live = stamp_offsets < token_count
-        gl.store(stamp, stamp_positions, mask=stamp_live)
-        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
-
     gl.barrier()
 
     row_live = row_tokens < token_count
@@ -1355,8 +1297,6 @@ def _launch_kda_verify_gfx950(
     state_pool: torch.Tensor,
     read_indices: torch.Tensor,
     correction: torch.Tensor,
-    record_metadata: torch.Tensor,
-    record_stamps: torch.Tensor,
     query_start_loc: torch.Tensor,
     num_heads: int,
     head_dim: int,
@@ -1411,8 +1351,6 @@ def _launch_kda_verify_gfx950(
             read_indices,
             output,
             correction,
-            record_metadata,
-            record_stamps,
             query_start_loc,
             retained_key,
             retained_decay,
@@ -1437,7 +1375,6 @@ def _launch_kda_verify_gfx950(
             read_indices.stride(0),
             query_start_loc.stride(0),
             correction.shape[0],
-            read_indices.numel() if record_stamps is None else record_stamps.shape[0],
             mixed_qkv.shape[0] - 1,
             A_log,
             dt_bias,
@@ -1458,9 +1395,6 @@ def _launch_kda_verify_gfx950(
             BETA_ROW_STRIDE=beta_logits.stride(0),
             CAPACITY=correction.shape[2],
             STAGED_RECORDS=min(triton.next_power_of_2(correction.shape[2]), 16),
-            STAMP_CAPACITY=(
-                correction.shape[2] if record_stamps is None else record_stamps.shape[1]
-            ),
             STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
             NUM_POOL_SLOTS=state_pool.shape[0],
             HAS_LOWER_BOUND=lower_bound is not None,
@@ -1500,8 +1434,6 @@ def _launch_kda_verify_gfx950(
         read_indices,
         output,
         correction,
-        record_metadata,
-        record_stamps,
         query_start_loc,
         retained_key,
         retained_decay,
@@ -1526,7 +1458,6 @@ def _launch_kda_verify_gfx950(
         read_indices.stride(0),
         query_start_loc.stride(0),
         correction.shape[0],
-        read_indices.numel() if record_stamps is None else record_stamps.shape[0],
         A_log,
         dt_bias,
         norm_gate,
@@ -1552,9 +1483,6 @@ def _launch_kda_verify_gfx950(
         CAPACITY=correction.shape[2],
         STAGED_RECORDS=_kda_staged_records(
             correction.shape[2], value_splits, draft_token_num
-        ),
-        STAMP_CAPACITY=(
-            correction.shape[2] if record_stamps is None else record_stamps.shape[1]
         ),
         STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
         NUM_POOL_SLOTS=state_pool.shape[0],
@@ -1598,8 +1526,6 @@ def launch_gluon_kda_retained_verify_gfx950(
     retained_length,
     live_indices,
     record_slots,
-    record_metadata,
-    record_stamps,
     num_heads,
     head_dim,
     draft_token_num,
@@ -1631,8 +1557,6 @@ def launch_gluon_kda_retained_verify_gfx950(
         retained_length,
         live_indices,
         record_slots,
-        record_metadata,
-        record_stamps,
         num_heads,
         head_dim,
         draft_token_num,
@@ -1652,8 +1576,6 @@ def launch_gluon_kda_retained_verify_gfx950(
         read_indices=read_indices,
         query_start_loc=query_start_loc,
         correction=correction,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,

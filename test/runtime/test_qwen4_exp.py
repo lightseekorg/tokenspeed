@@ -3759,7 +3759,7 @@ def test_ple_hot_cache_cli_rejects_targets_without_ple(tmp_path, qwen4_exp):
     )
     config.save_pretrained(tmp_path)
     args = prepare_server_args(["--model", str(tmp_path), "--enable-ple-hot-cache"])
-    with pytest.raises(ValueError, match="requires a Qwen4-Exp target model with PLE"):
+    with pytest.raises(ValueError, match="requires a Qwen4 target model with PLE"):
         load_model_config(args, args.model, draft_of=None)
 
 

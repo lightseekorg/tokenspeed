@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.attention.prologue.checks import (
 from tokenspeed_kernel.ops.attention.prologue.types import (
     ConvBatch,
     ConvStream,
+    FP4BlockScales,
     FP8TensorScales,
     GQAPrologueOutput,
     HeadKVCache,
@@ -173,7 +174,8 @@ def gqa_prologue(
             f"not {query_dtype}"
         )
     num_tokens = q.shape[0]
-    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    num_kv_heads = cache.k_cache.shape[-2]
+    head_dim = cache.head_dim
     num_q_heads = q.shape[1:].numel() // head_dim
 
     traits = {
@@ -465,6 +467,7 @@ def latent_store(
 __all__ = [
     "ConvBatch",
     "ConvStream",
+    "FP4BlockScales",
     "FP8TensorScales",
     "GQAPrologueOutput",
     "HeadKVCache",

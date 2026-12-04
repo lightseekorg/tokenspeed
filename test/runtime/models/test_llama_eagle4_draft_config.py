@@ -53,7 +53,6 @@ def _draft_config_from_startup(draft: LlamaConfig, **server_overrides) -> LlamaC
     server_args = SimpleNamespace(
         dtype="auto",
         quantization=None,
-        speculative_algorithm=None,
         speculative_draft_model_quantization=None,
         trust_remote_code=False,
         revision=None,

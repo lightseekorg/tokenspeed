@@ -183,11 +183,43 @@ before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
 
+FlashInfer 0.7.6rc1 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
+It consumes the logical candidate metadata shared with BF16 QSA and reads the
+packed cache through HND views. For D256 FlatKV, every K and V head holds
+128 E2M1 payload bytes followed by its 16 token-major E4M3 scale bytes. With
+separate scale planes the writer stores K scales in token-major order and
+interleaves V scales over four consecutive tokens per head. The portable
+Triton reader accepts both layouts for physical-slot calls. Slot 0 stays
+zero for reads from the reserved page.
+
+Uniform FP4 decode and verify allow FlashInfer to choose the KV split count.
+The split kernels write partials for a standalone reduction, so ordered plans
+can share one growable workspace. Ragged prefill keeps a single KV partition,
+and the plan cache keys on the split policy.
+
 FlashInfer PrimTS caches cluster occupancy by CUDA device and cluster size.
 New eager layouts retain their own workspace plans and route offsets while
 sharing the hardware capacity query. This keeps CuTe's
 occupancy-query kernel compilation in startup and preserves the serving JIT
 checks when batch geometry changes.
+
+## SM90 FlashInfer default (NVFP4 / FP8 / BF16)
+
+On SM90, `flashinfer_sparse_qsa_sparse_attention` dispatches D256 QSA (up
+to 16 query heads per KV head) to FlashInfer's
+`flashinfer.sparse.qsa_sparse_paged_attention` (`backend="default"`) across
+inline-scale NVFP4 (`k_scale is None and v_scale is None`), scalar-scaled FP8
+(`float8_e4m3fn`), and unscaled BF16 (with default `1 / sqrt(256)` softmax
+scale). Inline FlatKV rows hold 128 E2M1 payload bytes followed by 16
+token-major E4M3 scale bytes for both K and V, matching FlashInfer's token-major
+scale contract; separate NVFP4 scale planes (which four-token-interleave V
+scales) stay on the portable Triton fallback, and non-default BF16 scales or
+tensor-scaled FP8 fall back to FlashInfer FA2 / Triton.
+
+`qwen4_exp_qsa_logical_indices` expands `selected_blocks` and `query_positions`
+into packed logical token positions with the open-group causal tail placed
+immediately after the expanded block tokens and the row's valid token count
+written into the trailing column.
 
 ## TMA gather sparse attention
 

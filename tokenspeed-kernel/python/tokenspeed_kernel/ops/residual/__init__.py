@@ -24,6 +24,10 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -1257,8 +1261,10 @@ __all__ = [
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
+    "prepare_mhc_decode_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
+    "try_mhc_decode_boundary",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]

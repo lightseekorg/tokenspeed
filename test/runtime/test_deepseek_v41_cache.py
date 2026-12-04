@@ -20,8 +20,9 @@
 
 import os
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any, Callable, NamedTuple
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -184,13 +185,13 @@ def _backend(device, max_bs):
     return _verify_backend(device, max_bs, 1)
 
 
-def _pool(recipe, device):
+def _pool(recipe, device, *, enable_memory_saver=False):
     arena = CacheArena(
         _layout(recipe).bind(16),
         device,
         cache_group_specs=tuple(s for s, _ in recipe.groups()),
         token_capacity=1024,
-        enable_memory_saver=False,
+        enable_memory_saver=enable_memory_saver,
     )
     return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
 
@@ -1676,24 +1677,703 @@ def test_owner_topology_and_reject_invalid_recipes():
 def test_pool_strides_owner_fences_and_no_redundant_fields():
     backend = _backend("cpu", 2)
     pool = backend.cache_pool
-    tracker = Mock()
-    pool.layerwise_load_tracker = tracker
-    for view, shape, stride, owner in (
-        (pool.swa(7), (64, 528), 1_382_400, 7),
-        (pool.global_kv(8), (64, 288), 69_120, 8),
-        (pool.index_k(20), (64, 68), 23_040, 20),
-        (pool.compressor_tail(14), (2, 2, 512), 25_600, 14),
+    waited: list[int] = []
+
+    class _Tracker:
+        """Records the layer index each cache-pool accessor waits on."""
+
+        def wait_for_layer(self, layer_index: int) -> None:
+            waited.append(layer_index)
+
+    pool.layerwise_load_tracker = _Tracker()
+    for get_view, shape, stride, owner in (
+        (lambda: pool.swa(7), (64, 528), 1_382_400, 7),
+        (lambda: pool.global_kv(8), (64, 288), 69_120, 8),
+        (lambda: pool.index_k(20), (64, 68), 23_040, 20),
+        (lambda: pool.compressor_tail(14), (2, 2, 512), 25_600, 14),
     ):
+        view = get_view()
         assert tuple(view.shape[1:]) == shape
         assert view.stride(0) * view.element_size() == stride
         assert (
             view.untyped_storage().data_ptr()
             == pool.arena.buffer.untyped_storage().data_ptr()
         )
-        tracker.wait_for_layer.assert_any_call(owner)
+        assert waited[-1] == owner
+    assert waited == [7, 8, 20, 14]
+    waited.clear()
+    pool.get_key_buffer(3)
+    pool.get_value_buffer(5)
+    pool.get_kv_buffer(9)
+    assert waited == [3, 5, 9]
     with pytest.raises(ValueError, match="not planned"):
         pool.global_kv(24)
     assert pool.history_group_by_layer() == {layer: SWA for layer in range(40)}
+
+    dspark_pool = _pool(_dspark_recipe("cpu"), "cpu")
+    dspark_waited: list[int] = []
+
+    class _DsparkTracker:
+        """Records the layer index each DSpark accessor waits on."""
+
+        def wait_for_layer(self, layer_index: int) -> None:
+            dspark_waited.append(layer_index)
+
+    dspark_pool.layerwise_load_tracker = _DsparkTracker()
+    dspark_pool.dspark_kv(0)
+    dspark_pool.dspark_kv(2)
+    assert dspark_waited == [39, 39]
+
+
+class _UndeclaredV41Pool(DeepseekV41CachePool):
+    """Subclass omitting ``layer_accesses_wait_for_load``."""
+
+
+class _GlobalWriteInnerModel(torch.nn.Module):
+    """Minimal inner model executing a global KV write inside graph capture."""
+
+    def __init__(self, device: str) -> None:
+        super().__init__()
+        self.embed_tokens = torch.nn.Embedding(2, 4, device=device)
+        self.write_step: Callable[[], None] | None = None
+
+    def forward(self, input_ids, positions, ctx, *, input_embeds=None):
+        """Run the configured KV write step and return scaled embeddings."""
+        if input_embeds is None:
+            input_embeds = self.embed_tokens(input_ids)
+        if self.write_step is not None:
+            self.write_step()
+        return input_embeds * 2, None
+
+
+class _PassThroughLogits(torch.nn.Module):
+    """Logits processor returning hidden states unchanged for replay checks."""
+
+    def forward(self, input_ids, hidden, lm_head, metadata, aux):
+        """Return the replayed hidden states unchanged as the logits."""
+        return hidden
+
+
+@dataclass
+class _ReplayModelConfig:
+    """Minimal model config fields read by PrefillGraph.__init__."""
+
+    requires_request_token_history: bool = False
+    is_multimodal_active: bool = False
+
+
+@dataclass
+class _ReplayModelRunner:
+    """Minimal model runner collaborator passed to PrefillGraph.__init__."""
+
+    model: torch.nn.Module
+    model_config: _ReplayModelConfig
+    is_generation: bool = True
+    is_multimodal: bool = False
+
+
+@dataclass
+class _ReplayDeviceExecutor:
+    """Executor collaborator exposing streams and pool to DeviceHandle."""
+
+    device: str
+    device_module: Any
+    default_stream: Any
+    execution_stream: Any
+    token_to_kv_pool: DeepseekV41CachePool
+    draft_token_to_kv_pool: Any
+    _cache_runtime_contract: Any
+    _cache_kvp_rank: int
+    drafter: Any
+
+    def complete_pending_drafting(self) -> None:
+        """No-op settle hook called by DeviceHandle.execute."""
+
+
+class _V41ReplayHarness(NamedTuple):
+    """CUDA backend, executor, handle, context, and PrefillGraph for replay."""
+
+    backend: DeepseekV41AttentionBackend
+    pool: DeepseekV41CachePool
+    executor: Any
+    handle: Any
+    r1_group: int
+    ctx: Any
+    owner: Any
+    inner_model: _GlobalWriteInnerModel
+
+
+class _StagedGlobalPage(NamedTuple):
+    """Staged Host-L2 global page fields and expected hit/tail tensors."""
+
+    raw_global: torch.Tensor
+    raw_index: torch.Tensor
+    new_main: torch.Tensor
+    new_index: torch.Tensor
+    expected_hit_main: torch.Tensor
+    expected_hit_index: torch.Tensor
+    expected_tail_main: torch.Tensor
+    expected_tail_index: torch.Tensor
+
+
+class _ScheduledReplayOps(NamedTuple):
+    """Real scheduler WriteBackOp and LoadBackOp instances for replay tests."""
+
+    write_back: Any
+    warmup_load: Any
+    replay_load: Any
+    src_page: int
+    dst_page: int
+
+
+def _advance_scheduler_plan(ts, scheduler, plan) -> None:
+    """Finish every forward and acknowledge every cache op emitted in plan."""
+    events = ts.ExecutionEvent()
+    count = 0
+    for forward in plan.forward:
+        for req_id in forward.request_ids:
+            ext = ts.ForwardEvent.ExtendResult()
+            ext.request_id = req_id
+            ext.tokens = [9001]
+            events.add_event(ext)
+            fin = ts.ForwardEvent.Finish()
+            fin.request_id = req_id
+            events.add_event(fin)
+            count += 2
+    for op in plan.cache:
+        if isinstance(op, ts.Cache.WriteBackOp):
+            for op_id in op.op_ids:
+                done = ts.Cache.WriteBackDoneEvent()
+                done.op_id = op_id
+                events.add_event(done)
+                count += 1
+        elif isinstance(op, ts.Cache.LoadBackOp):
+            for op_id in op.op_ids:
+                done = ts.Cache.LoadBackDoneEvent()
+                done.op_id = op_id
+                events.add_event(done)
+                count += 1
+    if count:
+        scheduler.advance(events)
+
+
+def _build_v41_scheduler_cache_ops(
+    ts, pool: DeepseekV41CachePool, executor, r1_group: int
+) -> _ScheduledReplayOps:
+    """Emit real scheduler WriteBackOp and LoadBackOp batches for the pool."""
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
+        cache_group_config,
+    )
+
+    arena = pool.arena
+    contract = arena.runtime_contract
+    cfg = ts.SchedulerConfig()
+    cfg.num_device_pages = contract.num_lcm_blocks + 1
+    cfg.num_host_pages = executor.num_host_pages
+    cfg.num_snapshot_pages = 1
+    cfg.disable_l2_cache = False
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.enable_l3_storage = False
+    cfg.max_scheduled_tokens = 2048
+    cfg.max_batch_size = 2
+    cfg.max_resident_requests = 2
+    cfg.prefix_granularity = arena.prefix_granularity
+    cfg.decode_input_tokens = 1
+    cfg.overlap_schedule_depth = 0
+    cfg.role = ts.SchedulerConfig.Role.Fused
+    cfg.disable_prefix_cache = False
+    cfg.cache_groups = [
+        cache_group_config(
+            spec,
+            total_pages=contract.group_page_counts[spec.group_id],
+            cache_blocks_per_lcm_block=contract.virtual_packing[spec.group_id],
+        )
+        for spec in arena.cache_group_specs
+    ]
+    cfg.host_group_packing = list(executor.host_group_packing)
+    scheduler = ts.Scheduler(cfg)
+
+    prefix = list(range(10, 10 + arena.prefix_granularity))
+    req = ts.RequestSpec()
+    req.request_id = "seed"
+    req.tokens = prefix
+    scheduler.submit_requests([req])
+    _advance_scheduler_plan(ts, scheduler, scheduler.next_execution_plan())
+    wb_plan = scheduler.next_execution_plan()
+    write_back = next(
+        op for op in wb_plan.cache if isinstance(op, ts.Cache.WriteBackOp)
+    )
+    _advance_scheduler_plan(ts, scheduler, wb_plan)
+
+    assert scheduler.clear_l1_cache()
+    warm_req = ts.RequestSpec()
+    warm_req.request_id = "warm"
+    warm_req.tokens = prefix + list(range(5000, 5032))
+    scheduler.submit_requests([warm_req])
+    warm_plan = scheduler.next_execution_plan()
+    warmup_load = next(
+        op for op in warm_plan.cache if isinstance(op, ts.Cache.LoadBackOp)
+    )
+    _advance_scheduler_plan(ts, scheduler, warm_plan)
+    _advance_scheduler_plan(ts, scheduler, scheduler.next_execution_plan())
+
+    assert scheduler.clear_l1_cache()
+    replay_req = ts.RequestSpec()
+    replay_req.request_id = "replay"
+    replay_req.tokens = prefix + list(range(6000, 6032))
+    scheduler.submit_requests([replay_req])
+    replay_plan = scheduler.next_execution_plan()
+    replay_load = next(
+        op for op in replay_plan.cache if isinstance(op, ts.Cache.LoadBackOp)
+    )
+
+    src_page, host_page = next(
+        (int(src), int(dst))
+        for gid, src, dst in zip(
+            write_back.group_ids[0],
+            write_back.src_pages[0],
+            write_back.dst_pages[0],
+            strict=True,
+        )
+        if gid == r1_group
+    )
+    dst_page = next(
+        int(dst)
+        for gid, src, dst in zip(
+            replay_load.group_ids[0],
+            replay_load.src_pages[0],
+            replay_load.dst_pages[0],
+            strict=True,
+        )
+        if gid == r1_group and int(src) == host_page
+    )
+    return _ScheduledReplayOps(
+        write_back=write_back,
+        warmup_load=warmup_load,
+        replay_load=replay_load,
+        src_page=src_page,
+        dst_page=dst_page,
+    )
+
+
+def _build_replay_causal_lm(
+    device: str,
+) -> tuple[torch.nn.Module, _GlobalWriteInnerModel]:
+    """Construct a real BaseCausalLM wrapper around _GlobalWriteInnerModel."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    inner = _GlobalWriteInnerModel(device)
+
+    class _ReplayCausalLM(BaseCausalLM):
+        """BaseCausalLM test wrapper binding the local inner model."""
+
+        def resolve_model(self, config, mapping, quant_config, prefix):
+            """Return the global-write inner model under test."""
+            return inner
+
+        def resolve_lm_head(self, config, quant_config, prefix):
+            """Return an identity LM head so outputs stay hidden states."""
+            return torch.nn.Identity()
+
+        def resolve_logits_processor(self, config):
+            """Return the pass-through logits processor for replay checks."""
+            return _PassThroughLogits()
+
+    return _ReplayCausalLM(PretrainedConfig(), Mapping(rank=0, world_size=1)), inner
+
+
+def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarness:
+    """Build CUDA backend, HostCacheExecutor, DeviceHandle, and PrefillGraph."""
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    backend = _backend("cuda", 2)
+    pool = backend.cache_pool
+    if not declared:
+        pool = _UndeclaredV41Pool(
+            pool.arena,
+            layer_num=pool.layer_num,
+            rank=pool.rank,
+            field_layer_offset=pool.field_layer_range.start,
+        )
+        backend.set_cache_pool(pool)
+        backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
+    executor = HostCacheExecutor(
+        pool,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
+        draft_pool=None,
+        l2_tier=True,
+        host_ratio=1.0,
+        host_size_gb=0,
+        snapshot_pool=RetractionPoolRequest(
+            host_gb=0.0,
+            ratio=0.0,
+            max_retracted_requests=0,
+            tail_lcm_blocks_per_request=0,
+        ),
+        slot_state_exporters=None,
+        io_backend="kernel",
+        attn_tp_rank=0,
+        kvp_rank=0,
+        nprocs_per_node=1,
+        world_cpu_group=None,
+        block_alignment=1,
+    )
+    device_executor = _ReplayDeviceExecutor(
+        device="cuda",
+        device_module=torch.cuda,
+        default_stream=torch.cuda.default_stream(),
+        execution_stream=torch.cuda.Stream(),
+        token_to_kv_pool=pool,
+        draft_token_to_kv_pool=None,
+        _cache_runtime_contract=pool.arena.runtime_contract,
+        _cache_kvp_rank=0,
+        drafter=None,
+    )
+    handle = DeviceHandle(device_executor, host_cache_executor=executor)
+    handle.bind_forward_thread()
+
+    groups = [group.group_id for group in executor.layout.groups]
+    r1_group = groups.index(R1)
+    text_model, inner_model = _build_replay_causal_lm("cuda")
+    config = ModelExecutorConfig(
+        max_req_pool_size=2,
+        output_length=1,
+        enforce_eager=False,
+        acl_graph_memory_policy="discard",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=pool.arena.prefix_granularity,
+        max_num_seqs=1,
+        chunked_prefill_size=bucket,
+        vocab_size=2,
+        input_vocab_size=2,
+        context_len=backend.context_len,
+        physical_context_len=backend.context_len,
+        device="cuda",
+        gpu_id=torch.cuda.current_device(),
+        global_rank=0,
+        cudagraph_capture_sizes=[1],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=1,
+        model_is_mrope=False,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
+        input_logprob_chunk_tokens=bucket,
+        enable_speculative_sampling=False,
+        query_shard_size=1,
+        query_shard_rank=0,
+        enable_memory_saver=False,
+        disable_prefill_graph=False,
+        prefill_graph_max_tokens=bucket,
+        prefill_graph_capture_sizes=[bucket],
+        disable_autotune=True,
+    )
+    input_buffers = InputBuffers(1, bucket, 2, device="cuda")
+    owner = PrefillGraph(
+        _ReplayModelRunner(model=text_model, model_config=_ReplayModelConfig()),
+        backend,
+        pool,
+        input_buffers,
+        config,
+        TorchMemorySaverAdapter.create(enable=False, device="cpu"),
+        num_warmup=1,
+    )
+    ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=1,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+        input_num_tokens=bucket,
+        forward_mode=ForwardMode.EXTEND,
+    )
+    return _V41ReplayHarness(
+        backend=backend,
+        pool=pool,
+        executor=executor,
+        handle=handle,
+        r1_group=r1_group,
+        ctx=ctx,
+        owner=owner,
+        inner_model=inner_model,
+    )
+
+
+def _stage_host_global_page_and_tail(
+    harness, ts, ops: _ScheduledReplayOps, *, owner_layer: int, hit: int
+):
+    """Warm layer waiters, write source page to L2, and build expected data."""
+    backend = harness.backend
+    pool = harness.pool
+    handle = harness.handle
+
+    # Warm the transfer table and waiter kernels for every layer (both
+    # owner_layer and the whole-load fallback layer_num - 1) before holding
+    # back the load stream below.
+    handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.warmup_load])
+    for layer_id in range(pool.layer_num):
+        pool.layerwise_load_tracker.wait_for_layer(layer_id)
+
+    torch.manual_seed(37)
+    src_slots = torch.arange(
+        ops.src_page * 64, (ops.src_page + 1) * 64, dtype=torch.int32, device="cuda"
+    )
+    raw_global = pool.arena.field(f"layer.{owner_layer}.global_kv")
+    raw_index = pool.arena.field(f"layer.{owner_layer}.index_k")
+
+    new_main = torch.randn(hit, 512, dtype=torch.bfloat16, device="cuda") + 2.0
+    new_index = torch.randn(hit, 128, dtype=torch.bfloat16, device="cuda") - 2.0
+    dsv41.cache_scatter(new_main, raw_global, src_slots[:hit], backend.global_format)
+    dsv41.cache_scatter(new_index, raw_index, src_slots[:hit], backend.index_format)
+    expected_tail_main = dsv41.cache_gather(
+        raw_global, src_slots[:hit], backend.global_format, None
+    )
+    expected_tail_index = dsv41.cache_gather(
+        raw_index, src_slots[:hit], backend.index_format, None
+    )
+
+    host_main_in = torch.randn(64, 512, dtype=torch.bfloat16, device="cuda")
+    host_index_in = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda")
+    dsv41.cache_scatter(host_main_in, raw_global, src_slots, backend.global_format)
+    dsv41.cache_scatter(host_index_in, raw_index, src_slots, backend.index_format)
+    expected_hit_main = dsv41.cache_gather(
+        raw_global, src_slots[:hit], backend.global_format, None
+    )
+    expected_hit_index = dsv41.cache_gather(
+        raw_index, src_slots[:hit], backend.index_format, None
+    )
+    torch.cuda.synchronize()
+
+    handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.write_back])
+    torch.cuda.synchronize()
+    expected_acks = sorted(
+        int(op_id) for op_id in (*ops.warmup_load.op_ids, *ops.write_back.op_ids)
+    )
+    assert sorted(int(ack.op_id) for ack in handle.poll_cache_results()) == (
+        expected_acks
+    )
+    return _StagedGlobalPage(
+        raw_global=raw_global,
+        raw_index=raw_index,
+        new_main=new_main,
+        new_index=new_index,
+        expected_hit_main=expected_hit_main,
+        expected_hit_index=expected_hit_index,
+        expected_tail_main=expected_tail_main,
+        expected_tail_index=expected_tail_index,
+    )
+
+
+def _assert_global_page_contents(
+    backend, staged, *, page: int, hit: int, tail_slots: torch.Tensor
+) -> None:
+    """Assert hit prefix rows and replayed tail rows both survived Host H2D."""
+    hit_slots = torch.arange(
+        page * 64, page * 64 + hit, dtype=torch.int32, device="cuda"
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_global, hit_slots, backend.global_format, None),
+        staged.expected_hit_main,
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_global, tail_slots, backend.global_format, None),
+        staged.expected_tail_main,
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_index, hit_slots, backend.index_format, None),
+        staged.expected_hit_index,
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_index, tail_slots, backend.index_format, None),
+        staged.expected_tail_index,
+    )
+
+
+def _assert_replay_wait_scope(
+    harness: _V41ReplayHarness,
+    replay_ids: torch.Tensor,
+    expected_result: torch.Tensor,
+    *,
+    bucket: int,
+    per_layer: bool,
+) -> None:
+    """Distinguish per-layer from whole-load replay waits via stream progress.
+
+    Releases every layer before the last immediately while holding back the
+    unrelated final layer on the load stream. A per-layer wait completes replay
+    before the final layer finishes; a whole-load wait stalls until it does.
+    """
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+    tracker = harness.pool.layerwise_load_tracker
+    load = tracker.begin_load()
+    events = tracker.event_sets[load]
+    events.layer_ready_flags = None
+    events.wait_layer_ready = None
+    events.layer_done_events = [
+        torch.cuda.Event() for _ in range(harness.pool.layer_num)
+    ]
+    load_stream = harness.executor.load_stream
+    replay_stream = torch.cuda.Stream()
+    load_stream.wait_stream(torch.cuda.current_stream())
+    replay_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(load_stream):
+        for layer in range(harness.pool.layer_num):
+            if layer == harness.pool.layer_num - 1:
+                torch.cuda._sleep(400_000_000)
+            events.layer_done_events[layer].record()
+    late_done = events.layer_done_events[-1]
+    tracker.set_consumers(load)
+    replay_done = torch.cuda.Event()
+    with torch.cuda.stream(replay_stream), maybe_inference_mode():
+        result = harness.owner.replay(
+            harness.ctx,
+            replay_ids,
+            buckets=(bucket, None),
+        )
+        replay_done.record(replay_stream)
+    replay_done.synchronize()
+    if per_layer:
+        assert not late_done.query()
+    else:
+        assert late_done.query()
+    torch.cuda.synchronize()
+    assert torch.equal(result, expected_result)
+
+
+@pytest.mark.parametrize(
+    ("tracker_at_capture", "declared"), [(True, True), (False, True), (True, False)]
+)
+def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
+    tracker_at_capture, declared
+):
+    """Replay waits for a delayed Host load before writing a global page.
+
+    A Host tail hit loads the global R1 block into page 2 while a captured
+    prefill segment writes new rows into its upper half via ``write_global``.
+    With the H2D held back on the load stream, the replay must wait before the
+    segment (using a per-layer wait when declared and captured with the
+    tracker, or a whole-load wait otherwise) so the late H2D never overwrites
+    the written rows.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    ts = pytest.importorskip("tokenspeed_engine.scheduler")
+
+    from tokenspeed.runtime.execution.memory_delta import (
+        NULL_MEMORY_DELTA_OBSERVER,
+    )
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+    owner_layer = 20
+    hit, bucket = 32, 32
+    harness = _build_v41_replay_harness(declared=declared, bucket=bucket)
+    backend = harness.backend
+    pool = harness.pool
+    handle = harness.handle
+    owner = harness.owner
+
+    try:
+        ops = _build_v41_scheduler_cache_ops(
+            ts, pool, harness.executor, harness.r1_group
+        )
+        page = ops.dst_page
+        staged = _stage_host_global_page_and_tail(
+            harness, ts, ops, owner_layer=owner_layer, hit=hit
+        )
+        tables = _tables("cuda")
+        tables[R1][0, 0] = page
+        meta = _extend(backend, tables, [hit], [hit], [0], [64])
+        tail_slots = backend.cache_slots(
+            R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
+        )
+
+        def write_step() -> None:
+            if declared:
+                backend.write_global_slots(
+                    owner_layer,
+                    staged.new_main,
+                    staged.new_index,
+                    meta.positions,
+                    tail_slots,
+                    main_rope_cache=None,
+                )
+            else:
+                # Bypass the fence, as an undeclared pool accessor may.
+                dsv41.cache_scatter(
+                    staged.new_main,
+                    staged.raw_global,
+                    tail_slots,
+                    backend.global_format,
+                )
+                dsv41.cache_scatter(
+                    staged.new_index,
+                    staged.raw_index,
+                    tail_slots,
+                    backend.index_format,
+                )
+
+        harness.inner_model.write_step = write_step
+        with patch.object(
+            pool,
+            "layerwise_load_tracker",
+            pool.layerwise_load_tracker if tracker_at_capture else None,
+        ):
+            owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+
+        pool.arena.zero_blocks({R1: np.asarray([page])})
+        with torch.cuda.stream(harness.executor.load_stream):
+            torch.cuda._sleep(200_000_000)
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
+        replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
+        expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
+        with maybe_inference_mode():
+            result = owner.replay(
+                harness.ctx,
+                replay_ids,
+                buckets=(bucket, None),
+            )
+
+        assert not harness.executor.load_stream.query()
+        torch.cuda.synchronize()
+        assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [
+            int(op_id) for op_id in ops.replay_load.op_ids
+        ]
+        assert torch.equal(result, expected_result)
+        _assert_global_page_contents(
+            backend, staged, page=page, hit=hit, tail_slots=tail_slots
+        )
+        _assert_replay_wait_scope(
+            harness,
+            replay_ids,
+            expected_result,
+            bucket=bucket,
+            per_layer=tracker_at_capture and declared,
+        )
+        assert pool.layerwise_load_tracker.consumer_indices
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[])
+        assert pool.layerwise_load_tracker.consumer_indices == ()
+    finally:
+        owner.release_graphs()
+        handle.shutdown_cache()
 
 
 def test_refresh_pointer_stability_padding_and_mapping():
@@ -3522,6 +4202,33 @@ def test_one_index_graph_crosses_coverage_limits_with_padding(
             assert (ids[padding:] == -1).all() and (counts[padding:] == 0).all()
     if sparse_scores is not None:
         assert sparse_scores.call_count > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_index_query_preparation_follows_layer_and_scorer():
+    from tokenspeed_kernel.selection import kernel_override
+
+    if (
+        not dsv41.prefill_indexer_batching_supported(68)
+        or current_platform().arch_version.minor > 3
+    ):
+        pytest.skip("requires the native Blackwell indexer")
+    backend = _backend("cuda", 1)
+    q = torch.ones((1, 32, 128), dtype=torch.bfloat16, device="cuda")
+    weights = torch.ones_like(q[..., 0])
+    query = dsv41.IndexQueryInput(
+        q, torch.ones(1, dtype=torch.int64, device="cuda"), _global_rope_table(), 0.25
+    )
+    for layer, dtype in ((20, torch.float32), (24, torch.bfloat16)):
+        packed, scaled = backend.prepare_index_query(layer, query, weights)
+        assert isinstance(packed, dsv41.PreparedIndexQuery)
+        torch.testing.assert_close(scaled, (weights * query.weight_scale).to(dtype))
+    expected = dsv41.index_query_rope_weights(
+        q.clone(), weights, query.positions, query.cos_sin_cache, query.weight_scale
+    )
+    with kernel_override("attention", "dsv41_index_topk", "triton"):
+        actual = backend.prepare_index_query(24, query, weights)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

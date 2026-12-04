@@ -486,6 +486,15 @@ class PagedAttention(nn.Module):
         if (
             self.fp8_kv_scales is not None
             and isinstance(target, HeadKVCache)
+            and target.format is KVCacheFormat.FP4
+        ):
+            raise NotImplementedError(
+                f"layer {self.layer_id} has per-tensor KV-cache scales "
+                f"{self.fp8_kv_scales}, which an FP4 cache does not apply"
+            )
+        if (
+            self.fp8_kv_scales is not None
+            and isinstance(target, HeadKVCache)
             and target.format is KVCacheFormat.FP8
         ):
             # Every reader of this cache must apply the scales it was written at.

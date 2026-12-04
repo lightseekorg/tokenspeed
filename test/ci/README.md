@@ -199,10 +199,10 @@ workflows map that to GitHub Actions `continue-on-error`.
 # whole task can fail without blocking the workflow
 optional: true
 
-# only the MI355 1-GPU entry is non-blocking; other entries of the same
+# only the MI35x 1-GPU entry is non-blocking; other entries of the same
 # task still block on failure
 optional:
-  amd-mi355-1gpu: true
+  amd-mi35x-1gpu-test: true
 ```
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
@@ -526,7 +526,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
+The task requests the ci-infra-managed `amd-mi350-1gpu-bench` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD
@@ -723,6 +723,56 @@ nvidia--Kimi-K3-NVFP4/f8c5234a0a880bcc6cbf779a315e7ee2f405b812
 Inferact--Kimi-K3-DSpark/cf6b8244620e7ea4b0651d214f28e89eac75bed6
 ```
 
+### Packed UT overflow
+
+The NVIDIA B200 workflow prefers GB200 for its configured 1-GPU and 2-GPU
+packs. Before dispatch, it checks idle dispatcher counts using the repository's
+`TOKENSPEED_CI_RUNNER_READ_TOKEN` secret (organization **Self-hosted runners:
+read** permission). The number of GB300 candidates is bounded by the idle
+dispatcher count, independently of the two-node compute limit. Every pack is
+eligible for B200 fallback when it is enabled.
+Candidates with a free GB200 dispatcher first check Slurm idle capacity there
+before submitting. If either layer is full, the pack may borrow an idle GB300
+node. If no GB300 dispatcher is available or admission is refused, its tasks
+may use B200 runners. Packs without a B200 route return to the normal
+GB200 queue when GB300 admission is refused. Set
+`TOKENSPEED_CI_UT_PACK_GB300_FALLBACK=false` to disable GB300 borrowing. B200
+borrowing is off until `TOKENSPEED_CI_UT_PACK_B200_FALLBACK=true`; set it to
+`false` to disable new B200 borrowing. Missing runner-list permission skips
+opportunistic Slurm probes; B200 fallback still works when enabled, otherwise
+packs retain the normal GB200 route.
+
+Both pack sizes share a **two-node GB300 limit across workflow runs**. Every
+GB300 dispatcher must use the same `TS_CI_ARTIFACT_ROOT` on a filesystem that
+supports shared `flock` locks. Admission holds that lock while checking and
+submitting; all nonterminal jobs marked `tokenspeed-ut-pack-gb300` count,
+including pending/completing jobs and jobs whose dispatcher exited. Other GB300
+workloads keep their existing scheduling. Each pack still uses one exclusive
+four-GPU node, with four 1-GPU slots or two 2-GPU slots.
+
+Capacity snapshots cannot reserve a GitHub runner or a Slurm node. Admission
+checks Slurm again on the selected dispatcher. GB200 idle packs and GB300
+borrowing use idle nodes and actual scheduling: Slurm's test-only start
+estimate can miss backfill opportunities. If a job still cannot start after
+60 seconds, it is withdrawn only while pending, and only a confirmed
+never-started job continues through the fallback routes. A started or failed
+test is never rerun on another cluster. Reports retain the exact source SHA
+and effective GPU runner.
+
+B200 overflow expands each Slurm pack into independent tasks through
+`run-ci-task-matrix.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+Tasks keep their original selection, device count, source checkout and
+artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
+pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
+pools and available cluster resources determine capacity.
+
+ARC and Kubernetes allocate available B200 GPUs through the existing runner
+pools. If capacity fills before a fallback starts, it waits in the normal B200
+queue; pending B200 tasks do not migrate to Slurm when nodes become idle.
+A started or failed B200 task is not retried on another cluster. Enabling
+this option requires the ordinary 1-GPU and 2-GPU runner labels to be provisioned
+on the B200 hosts intended for borrowing; no additional dispatcher is needed.
+
 ### B300 DeepSWE
 
 `B300 DeepSWE` is a manual, single-node 8-GPU workflow for Kimi K3. It starts
@@ -862,6 +912,9 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
 CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
 `.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
+otherwise caches under the container's discarded home directory and every task
+would compile its kernels cold.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
@@ -898,6 +951,14 @@ reaches a terminal state. `--report-dir PATH` then collects a `manifest.json`,
 Markdown summary, per-job logs, and available `result.json` files under
 `PATH`. The command succeeds only when every job reaches `COMPLETED`. SIGINT or
 SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
+
+Packed tasks show their own results rather than the allocation's combined exit
+status. A task is complete once both its result and exit code are recorded;
+later slots can remain running while an earlier slot finishes. Failed tasks
+include a bounded error excerpt in the summary and an Actions annotation
+(a warning for optional tasks). If an allocation ends before a task records its
+result, the report identifies the allocation state and missing result. The
+packed-job summary links to the full artifact and lists each task's log filename.
 
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator

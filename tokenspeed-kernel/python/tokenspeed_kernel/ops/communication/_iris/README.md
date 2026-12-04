@@ -61,6 +61,14 @@ splits compute the rows, o_proj senders push straight into the
 reduce-scatter slots, and other workgroups reduce, all-gather and finish the
 attention boundary. The tail uses its own region, with each workgroup's epoch
 as the stage.
+Muse's TP4 attention boundary past the one-shot push's rows, up to the
+two-shot's last row (whole rows a rank), takes the same route without the
+attention part: one launch whose sender programs run the two-shot's tile steps
+unchanged and whose last programs, one per row, wait for their reduced row in
+the all-gather slots and apply the boundary. It is bitwise equivalent to the
+two-shot followed by the Triton boundary, and uses its own region and
+per-sender / per-row stage words, so the plain two-shot's counters stay
+untouched.
 
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the

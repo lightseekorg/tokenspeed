@@ -207,7 +207,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         self._accumulate_counts(
             pool_indices,
             sampled,
-            torch.ones_like(sampled, dtype=torch.int32),
+            self._sample_count_weights[row0 : row0 + bs],
         )
         return sampled, lengths
 

@@ -50,6 +50,8 @@ DIST_INIT_DEFAULT_PORT = 23456
 
 _BRACKET_RE = re.compile(r"\[([^\]]*)\]")
 _EPHEMERAL_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+# How long the allocator probe's child interpreter may take to import torch.
+_ALLOCATOR_PROBE_TIMEOUT_S = 60
 
 
 def _supports_allocator_setting(setting: str) -> bool:
@@ -70,7 +72,7 @@ def _supports_allocator_setting(setting: str) -> bool:
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=_ALLOCATOR_PROBE_TIMEOUT_S,
     )
     if result.returncode == 0:
         return True

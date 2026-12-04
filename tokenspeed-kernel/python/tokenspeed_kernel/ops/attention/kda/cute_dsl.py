@@ -214,8 +214,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         spec_query_len: int,
         lower_bound: float | None,
         out: torch.Tensor,
-        record_metadata: torch.Tensor | None,
-        record_stamps: torch.Tensor | None,
     ) -> torch.Tensor:
         """Verify candidates and save current-window recovery records.
 
@@ -228,9 +226,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         offsets for windows of at most spec_query_len tokens. retained_history
         owns FP32 correction, normalized key and multiplicative decay records
         and writes candidates after each request slot's accepted length.
-        record_metadata is INT64 [batch, 3] (slot, generation,
-        absolute start) and record_stamps INT64 [slots, capacity, 2]; both may
-        be None only for unstamped diagnostics.
 
         Inputs the CuTe DSL kernel cannot address run the Triton verify
         instead: token rows or state not 16-byte aligned, state tiles that are
@@ -276,8 +271,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
                 spec_query_len=spec_query_len,
                 lower_bound=lower_bound,
                 out=out,
-                record_metadata=record_metadata,
-                record_stamps=record_stamps,
             )
         return recoverssm_verify(
             q,
@@ -294,8 +287,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             state_indices=state_indices,
             spec_query_len=spec_query_len,
             out=out,
-            record_metadata=record_metadata,
-            record_stamps=record_stamps,
         )
 
     @register_kernel(
@@ -346,8 +337,8 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
 
         Same results as the split producers (``f_a_out @ f_b_weight.T`` and
         ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify``:
-        outputs, correction and key/gate records, stamps, and the
-        pre-convolution rows in ``retained_records.original_qkv``. The recurrent
+        outputs, correction and key/gate records, and the pre-convolution rows
+        in ``retained_records.original_qkv``. The recurrent
         and convolution states are read only. Inputs the CuTe DSL kernel
         cannot address run those split producers instead. ``output_norm``
         is applied before the store.
@@ -443,8 +434,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             num_heads,
             head_dim,
             out.view(rows, num_heads * head_dim),
-            retained_records.metadata,
-            retained_records.stamps,
             output_norm,
         )
         return out if output_norm is None else out.view(rows, num_heads * head_dim)
@@ -499,8 +488,8 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
 
         Same results as the split producers (``f_a_out @ f_b_weight.T`` and
         ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for
-        windows of 2 to 16 tokens: outputs, correction and key/gate records,
-        stamps, and the pre-convolution rows in ``retained_records.original_qkv``.
+        windows of 2 to 16 tokens: outputs, correction and key/gate records, and
+        the pre-convolution rows in ``retained_records.original_qkv``.
         The recurrent and convolution states are read only. Inputs the CuTe
         DSL kernel cannot address run those split producers instead.
         ``output_norm`` is applied before the store.
@@ -594,8 +583,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             head_dim,
             draft_token_num,
             out.view(rows, num_heads * head_dim),
-            retained_records.metadata,
-            retained_records.stamps,
             output_norm,
         )
         return out if output_norm is None else out.view(rows, num_heads * head_dim)

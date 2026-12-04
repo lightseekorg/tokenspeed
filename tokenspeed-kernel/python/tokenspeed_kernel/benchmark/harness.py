@@ -203,6 +203,7 @@ def _load_builtin_generators() -> None:
         prepare_linear_attnres_partials,
         prepare_mm,
         prepare_mv,
+        prepare_mxfp4_linear,
         prepare_prepared_fp32_router_gemv,
     )
     from tokenspeed_kernel.benchmark.generators.kda import (
@@ -358,6 +359,7 @@ def _load_builtin_generators() -> None:
     _BENCHMARK_GENERATORS.setdefault(("gemm", "bmm"), prepare_dense_bmm)
     _BENCHMARK_GENERATORS.setdefault(("gemm", "mm"), prepare_mm)
     _BENCHMARK_GENERATORS.setdefault(("gemm", "mv"), prepare_mv)
+    _BENCHMARK_GENERATORS.setdefault(("gemm", "mxfp4_linear"), prepare_mxfp4_linear)
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "prepared_fp32_router_gemv"), prepare_prepared_fp32_router_gemv
     )

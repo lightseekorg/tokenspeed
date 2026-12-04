@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.slot_state import (
     unpack_slot_rows,
     write_prepared_marker,
 )
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -225,6 +226,7 @@ class SamplingBackend(ABC):
     def __init__(self, config: SamplingBackendConfig) -> None:
 
         self.config = config
+        self._prefill_state: PrefillSamplingState | None = None
         if (
             config.enable_output_cumulative_probs
             and not self._SUPPORTS_OUTPUT_CUMULATIVE_PROBS
@@ -543,6 +545,23 @@ class SamplingBackend(ABC):
                 continue
             dist.broadcast(t, src=self._tp_src_global_rank, group=self._tp_pg)
 
+    def set_prefill_chunks(
+        self,
+        prefix_lengths: Sequence[int],
+        input_lengths: Sequence[int],
+        prompt_lengths: Sequence[int],
+    ) -> None:
+        """Describe the next step's leading prefill rows before prepare_step.
+
+        An unfinished chunk's provisional sample is discarded. Backends can
+        use the host lengths to avoid committing RNG or token history for it.
+        """
+
+        if self._prefill_state is not None:
+            self._prefill_state.set_chunks(
+                prefix_lengths, input_lengths, prompt_lengths
+            )
+
     def prepare_step(
         self,
         admission_ids: Sequence[int],
@@ -594,6 +613,8 @@ class SamplingBackend(ABC):
             self._batch_composition_epoch += 1
         self._last_step_admission_ids = step_admission_ids
 
+        if self._prefill_state is not None:
+            self._prefill_state.prepare(capture=False)
         self._prepare_step_hook(
             num_tokens_per_req=num_tokens_per_req,
             bs=len(request_pool_indices),
@@ -607,6 +628,8 @@ class SamplingBackend(ABC):
         capture so captured operations read initialized persistent storage.
         """
         self._prepare_synthetic_acceptance()
+        if self._prefill_state is not None:
+            self._prefill_state.prepare(capture=True)
         self._prepare_step_hook(
             num_tokens_per_req=num_tokens_per_req,
             bs=bs,

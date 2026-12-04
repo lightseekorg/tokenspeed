@@ -86,7 +86,10 @@ class UnloadedExperts(nn.Module):
         num_global_tokens,
         max_num_tokens_per_gpu,
         do_finalize,
+        out=None,
+        defer_topk_reduce=False,
     ):
+        assert out is None and not defer_topk_reduce
         factor = (
             topk_output.topk_weights.float()
             * (1.0 + topk_output.topk_ids.float() / self.num_experts)
