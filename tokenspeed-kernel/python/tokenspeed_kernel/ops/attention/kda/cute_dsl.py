@@ -49,6 +49,7 @@ from tokenspeed_kernel.platform import (
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.thirdparty.flashinfer.kda import cutedsl_kda_prefill
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
@@ -176,6 +177,9 @@ def cutedsl_kda_chunk_prefill(
 
 
 if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
+        fused_verify_window_serves,
+    )
 
     @register_kernel(
         "attention",
@@ -453,8 +457,17 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         priority=Priority.SPECIALIZED + 2,
         traits={
             "head_dim": frozenset({128}),
-            "head_dim": frozenset({128}),
             "spec_query_len_max": frozenset({16}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        fused_verify_window_serves,
+                        "batch_size",
+                        "num_heads",
+                        "spec_query_len",
+                    )
+                }
+            ),
             "paged_state": frozenset({True}),
             "recurrent_layout": frozenset({"v_major"}),
             "retained_history": frozenset({True}),

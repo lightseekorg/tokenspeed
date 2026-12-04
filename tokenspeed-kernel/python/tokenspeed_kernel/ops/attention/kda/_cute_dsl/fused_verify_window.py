@@ -89,11 +89,18 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 
-__all__ = ["fused_verify_window", "fused_verify_window_supported"]
+__all__ = [
+    "fused_verify_window",
+    "fused_verify_window_serves",
+    "fused_verify_window_supported",
+]
 
 DIM = 128
 GATE_RANK = 128
 MAX_WINDOW = 16
+# Past 16 requests the split producers' GEMM outruns the per-head
+# CUDA-core projection (GB300 W=8: 0.86x at 16, 1.05x at 32).
+CLUSTER_TILE_MAX_BATCH = 16
 # The head's value channels in groups of one warp; the norm adds their sums in order.
 NORM_GROUPS = DIM // 32
 
@@ -109,7 +116,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
 
 @dsl_user_op
 def _store_shared_bf16(byte_addr: Int32, value: Float32, *, loc=None, ip=None):
-    """Store an FP32 value that is already a BF16 number as BF16 in shared memory."""
+    """Store an FP32 value in shared memory as BF16, rounded to nearest."""
     _asm(
         None,
         [Int32(byte_addr), Float32(value)],
@@ -1343,6 +1350,29 @@ def _window_value_tile_rows(
     ):
         return 32
     return _value_tile_rows(batch, heads, window, DIM)
+
+
+def fused_verify_window_serves(
+    batch_size: int, num_heads: int, spec_query_len: int
+) -> bool:
+    """Whether the fused window, rather than the split producers, serves a batch.
+
+    Tiles that split a head over a cluster project the gate on CUDA cores and
+    serve up to ``CLUSTER_TILE_MAX_BATCH`` requests. Whole-head tiles project
+    it on tensor cores and serve every batch.
+
+    Args:
+        batch_size: Requests in the batch (padding included).
+        num_heads: Per-rank head count.
+        spec_query_len: Tokens per request window.
+
+    Returns:
+        True when the batch is small enough for cluster tiles or gets
+        whole-head tiles on the current device.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    tile_rows = _window_value_tile_rows(batch_size, num_heads, spec_query_len, device)
+    return batch_size <= CLUSTER_TILE_MAX_BATCH or tile_rows == DIM
 
 
 def fused_verify_window_supported(

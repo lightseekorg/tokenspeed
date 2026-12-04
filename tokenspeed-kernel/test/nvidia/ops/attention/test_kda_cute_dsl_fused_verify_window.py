@@ -367,14 +367,18 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
         (2, 1, True),
         (8, 16, True),
         (16, 4, True),
+        (16, 16, True),
         (17, 1, False),
         (8, 17, True),
+        (8, 40, True),
         (8, 64, True),
+        (16, 17, False),
+        (16, 40, False),
     ],
 )
-def test_windows_up_to_sixteen_tokens_fuse_their_producers_at_any_batch(
-    window, batch, fused
-):
+def test_fused_window_serves_small_batches_and_whole_head_tiles(window, batch, fused):
+    """Windows of 2 to 16 tokens fuse up to 16 requests; past that only those
+    whose batch gets whole-head tiles (windows up to 8 here) do."""
     assert (
         kda_fused_paged_verify_fuses_producers(
             torch.bfloat16,
