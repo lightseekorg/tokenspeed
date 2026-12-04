@@ -762,6 +762,18 @@ def _v41_hc_input(x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm) -> torch.Te
     )
 
 
+def _decode_all_reduce_rows() -> int:
+    """Rows of the largest decode or verify forward: the batch bound times
+    the verify width, which also bounds the DSpark draft's query rows."""
+    args = global_server_args_dict
+    rows = max(
+        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
+    )
+    if args["speculative_algorithm"]:
+        rows *= int(args["speculative_num_draft_tokens"])
+    return rows
+
+
 def _max_forward_tokens() -> int:
     """The most tokens one forward carries, as execution/device.py sizes it."""
     args = global_server_args_dict
@@ -771,12 +783,7 @@ def _max_forward_tokens() -> int:
         if chunk > 0
         else int(args["max_prefill_tokens"]) + int(args["max_model_len"])
     )
-    decode_rows = max(
-        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
-    )
-    if args["speculative_algorithm"]:
-        decode_rows *= int(args["speculative_num_draft_tokens"])
-    return max(tokens, decode_rows)
+    return max(tokens, _decode_all_reduce_rows())
 
 
 def _warmup_compressors(
@@ -963,6 +970,71 @@ def _all_reduce_output(
     if not can_acquire_all_reduce_outputs((shape,), like, group):
         return None
     return acquire_all_reduce_outputs((shape,), like, group)[0]
+
+
+# Producer-direct capacity bound for the decode all-reduces: covers c128 at
+# verify width 6 with hidden 5120 BF16, inside Iris's minimum heap.
+_IRIS_PRODUCER_DIRECT_MAX_BYTES = 8 << 20
+
+
+def prepare_v41_all_reduce_buffers(
+    mapping: Mapping, hidden_size: int, max_num_tokens: int
+) -> bool:
+    """Size the gfx950 Iris producer-direct all-reduce for V4.1's decode.
+
+    wo_b and the MoE sum write straight into the all-reduce's symmetric
+    memory (``_all_reduce_output``), but only while the payload fits the
+    producer-direct buffer; the 1 MiB default holds 102 rows of hidden 5120,
+    so larger verify batches took RCCL. Prepares the attention and MoE
+    groups for the largest decode forward, capped at
+    ``_IRIS_PRODUCER_DIRECT_MAX_BYTES``. Collective: every rank decides
+    alike, before cache sizing and graph capture. The target and the DSpark
+    draft share the groups; the second call finds the state large enough.
+
+    Returns:
+        Whether a group was prepared.
+    """
+    if not current_platform().is_cdna4:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend):
+        return False
+    dtype = torch.bfloat16
+    rows = min(
+        _decode_all_reduce_rows(),
+        max_num_tokens,
+        _IRIS_PRODUCER_DIRECT_MAX_BYTES // (hidden_size * dtype.itemsize),
+    )
+    producer_numel = rows * hidden_size
+    if producer_numel * dtype.itemsize <= backend.iris.producer_direct_max_bytes:
+        # The default capacity already covers it.
+        return False
+    groups = []
+    if mapping.attn.head_tp_size > 1:
+        groups.append(mapping.attn.head_tp_group)
+    if mapping.moe.tp_ep_size > 1 and mapping.moe.tp_ep_group not in groups:
+        groups.append(mapping.moe.tp_ep_group)
+    prepared = False
+    for group in groups:
+        # A state created earlier below this capacity raises: it cannot grow.
+        prepared = (
+            backend.prepare_all_reduce_buffers(
+                group,
+                staged_max_numel=max_num_tokens * hidden_size,
+                producer_direct_max_numel=producer_numel,
+                dtype=dtype,
+            )
+            or prepared
+        )
+    if prepared:
+        logger.info(
+            f"V4.1 Iris producer-direct all-reduce prepared for {rows} rows "
+            f"({producer_numel * dtype.itemsize / (1 << 20):.2f} MiB)"
+        )
+    return prepared
 
 
 def _v41_hc_input_fp8(
@@ -3863,6 +3935,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def initialize_engram(self, tokenizer) -> None:
         if self.model is not None:
             self.model.initialize_engram(tokenizer)
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Size the decode all-reduce buffers before cache sizing and capture."""
+        if self.model is None:
+            return False
+        return prepare_v41_all_reduce_buffers(
+            self.mapping, int(self.model.config.hidden_size), max_num_tokens
+        )
 
     def get_ngram_hash_parameters(self):
         """Borrow immutable hash constants for fused runtime input preparation."""
