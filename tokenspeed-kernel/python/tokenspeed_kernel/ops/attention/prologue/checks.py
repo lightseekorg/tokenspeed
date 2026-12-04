@@ -30,6 +30,7 @@ import torch
 from tokenspeed_kernel.ops.attention.prologue.types import (
     CUDA_ROPE_HEAD_DIMS,
     ConvStream,
+    FP4BlockScales,
     HeadKVCache,
     HeadNorm,
     KVCacheFormat,
@@ -42,6 +43,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     Rotary,
     packed_mxfp8_row_bytes,
 )
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 
 
 def _strides(x: torch.Tensor) -> list[int]:
@@ -99,11 +101,12 @@ def _rotary_key(rotary: Rotary | None) -> tuple | None:
 def _cache_key(cache: HeadKVCache | LatentKVCache) -> tuple:
     if isinstance(cache, HeadKVCache):
         scales = cache.scales
-        planes = (
-            (_layout(scales.k), _layout(scales.v), scales.page_tokens)
-            if isinstance(scales, MXFP8Scales)
-            else type(scales)
-        )
+        if isinstance(scales, MXFP8Scales):
+            planes = (_layout(scales.k), _layout(scales.v), scales.page_tokens)
+        elif isinstance(scales, FP4BlockScales):
+            planes = (_layout(scales.k), _layout(scales.v))
+        else:
+            planes = type(scales)
         return (
             _layout(cache.k_cache),
             _layout(cache.v_cache),
@@ -436,6 +439,20 @@ def _check_mxfp8_scales(cache: HeadKVCache, num_kv_heads: int, head_dim: int) ->
         )
 
 
+def _check_fp4_scales(cache: HeadKVCache, head_dim: int) -> None:
+    scales = cache.scales
+    if not valid_fp4_kv_layout(
+        cache.k_cache,
+        cache.v_cache,
+        None if scales is None else scales.k,
+        None if scales is None else scales.v,
+        head_dim=head_dim,
+    ):
+        raise ValueError(
+            "FP4 KV requires matching uint8 payload rows and inline or separate scales"
+        )
+
+
 def _check_gqa_request(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -457,12 +474,14 @@ def _check_gqa_request(
             f"key cache {tuple(cache.k_cache.shape)} is not [slots, heads, head_dim] "
             "rows or [pages, rows, heads, head_dim] pages"
         )
-    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    num_kv_heads, cache_width = cache.k_cache.shape[-2:]
+    head_dim = cache.head_dim
+    cache_format = cache.format
     if (
         cache.v_cache.shape != cache.k_cache.shape
         or cache.v_cache.dtype != cache.k_cache.dtype
         or any(
-            x.stride(-1) != 1 or (num_kv_heads > 1 and x.stride(-2) != head_dim)
+            x.stride(-1) != 1 or (num_kv_heads > 1 and x.stride(-2) != cache_width)
             for x in (cache.k_cache, cache.v_cache)
         )
     ):
@@ -488,7 +507,13 @@ def _check_gqa_request(
         raise ValueError("q, k and v must share a dtype")
     if any(_overlapping(x) for x in (q, k, v, cache.k_cache, cache.v_cache)):
         raise ValueError("q, k, v and the caches must not share addresses")
-    if any(_misaligned(x) for x in (q, k, v, cache.k_cache, cache.v_cache)):
+    # FP4 stores accept byte-aligned cache rows.
+    aligned_rows = (
+        (q, k, v)
+        if cache_format is KVCacheFormat.FP4
+        else (q, k, v, cache.k_cache, cache.v_cache)
+    )
+    if any(_misaligned(x) for x in aligned_rows):
         raise ValueError("q, k, v and the caches must start rows on 16-byte boundaries")
     if isinstance(norm, HeadNorm) and any(
         w.shape != (head_dim,) or w.stride(-1) != 1
@@ -506,12 +531,14 @@ def _check_gqa_request(
     _check_slots(cache, num_tokens)
     if isinstance(cache.scales, MXFP8Scales):
         _check_mxfp8_scales(cache, num_kv_heads, head_dim)
+    if cache_format is KVCacheFormat.FP4:
+        _check_fp4_scales(cache, head_dim)
     if (
-        cache.format is KVCacheFormat.FP8_PER_TENSOR
+        cache_format is KVCacheFormat.FP8_PER_TENSOR
         and cache.k_cache.dtype != torch.float8_e4m3fn
     ):
         raise ValueError("per-tensor KV scales apply to an FP8 cache only")
-    if cache.format is KVCacheFormat.NATIVE and cache.k_cache.dtype not in (
+    if cache_format is KVCacheFormat.NATIVE and cache.k_cache.dtype not in (
         q.dtype,
         torch.bfloat16,
     ):

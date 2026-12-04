@@ -34,12 +34,14 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
     index_k_scale_ue8m0,
     index_k_scale_word,
 )
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
+    _e2m1_encode,
     _mxfp4_index_rows,
     _ue8m0_word,
 )
@@ -78,6 +80,7 @@ __all__ = [
     "index_k_block_split_scatter",
     "mla_latent_norm_rope_scatter",
     "quantize_mxfp8_rows",
+    "quantize_store_kv_fp4",
     "quantize_store_kv_mxfp8",
     "set_mla_kv_buffer_triton",
     "state_verify_commit_rows",
@@ -3583,6 +3586,196 @@ def quantize_store_kv_mxfp8(
         page_tokens,
         nheads=nheads,
         HEAD_DIM=head_dim,
+        ENABLE_PDL=use_pdl,
+        **kwargs,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Fused FP4 (block-16 E2M1 + E4M3 scales) quantize + KV store
+# -----------------------------------------------------------------------------
+
+
+@triton.jit
+def _fp4_value_scale_offset(slot, channel_block, row_stride, SCALE_DIM: tl.constexpr):
+    # Within each head, four token rows store [channel_block, token_in_group]
+    # in place of [token_in_group, channel_block]. The slot is already int64.
+    group_start = slot // 4 * 4
+    group_byte = channel_block * 4 + slot % 4
+    return (group_start + group_byte // SCALE_DIM) * row_stride + group_byte % SCALE_DIM
+
+
+@triton.jit
+def _quantize_fp4_kv_rows(x, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    """Pack E2M1 values and E4M3 scales over 16-channel blocks in each row."""
+    blocks = x.to(tl.float32).reshape(ROWS * (WIDTH // 16), 16)
+    absolute = tl.abs(blocks)
+    absolute = tl.where(absolute == absolute, absolute, float("inf"))
+    amax = tl.max(absolute, 1)
+    scale = tl.minimum(tl.maximum(tl.div_rn(amax, 6.0), 2**-9), 448).to(tl.float8e4nv)
+    scale_byte = tl.where(
+        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 127
+    ).to(tl.uint8)
+    # Use precise division for ties at the E2M1 boundaries.
+    normalized = tl.div_rn(blocks, scale.to(tl.float32)[:, None])
+    codes = _e2m1_encode(normalized)
+    # The scale carries NaN. A NaN channel's payload keeps only its sign.
+    codes = tl.where(normalized == normalized, codes, codes & 8)
+    lo, hi = tl.split(codes.reshape(ROWS, WIDTH // 2, 2))
+    return lo | (hi << 4), scale_byte.reshape(ROWS, WIDTH // 16)
+
+
+@triton.jit
+def _quantize_store_kv_fp4_kernel(
+    k_src_ptr,  # [T, H*D] bf16
+    v_src_ptr,
+    k_dst_ptr,  # uint8 E2M1 rows, optionally followed by each head's scales
+    v_dst_ptr,
+    k_sf_ptr,  # uint8 E4M3 scale rows [slots, H, D//16]
+    v_sf_ptr,
+    loc_ptr,
+    k_src_token_stride,
+    v_src_token_stride,
+    k_dst_row_stride,
+    k_dst_head_stride,
+    v_dst_row_stride,
+    v_dst_head_stride,
+    k_sf_row_stride,
+    k_sf_head_stride,
+    v_sf_row_stride,
+    v_sf_head_stride,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    INLINE_SCALES: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Quantize and store one token's K or V heads."""
+    tok = tl.program_id(0).to(tl.int64)
+    is_v = tl.program_id(1)
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+
+    slot = tl.load(loc_ptr + tok).to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)
+    half = tl.arange(0, HEAD_DIM // 2)
+    sf_off = tl.arange(0, HEAD_DIM // 16)
+
+    for h in tl.static_range(NUM_KV_HEADS):
+        if is_v == 1:
+            x = tl.load(v_src_ptr + tok * v_src_token_stride + h * HEAD_DIM + d).to(
+                tl.float32
+            )
+        else:
+            x = tl.load(k_src_ptr + tok * k_src_token_stride + h * HEAD_DIM + d).to(
+                tl.float32
+            )
+        packed, scale_byte = _quantize_fp4_kv_rows(x, 1, HEAD_DIM)
+        if is_v == 1:
+            payload_ptr = v_dst_ptr + slot * v_dst_row_stride + h * v_dst_head_stride
+        else:
+            payload_ptr = k_dst_ptr + slot * k_dst_row_stride + h * k_dst_head_stride
+        tl.store(payload_ptr + half, packed.reshape(HEAD_DIM // 2), mask=slot > 0)
+        scale_bytes = scale_byte.reshape(HEAD_DIM // 16)
+        # Store scales inside each branch so AMD can lower each pointer separately.
+        if INLINE_SCALES:
+            tl.store(payload_ptr + HEAD_DIM // 2 + sf_off, scale_bytes, mask=slot > 0)
+        elif is_v == 1:
+            scale_ptr = (
+                v_sf_ptr
+                + h * v_sf_head_stride
+                + _fp4_value_scale_offset(slot, sf_off, v_sf_row_stride, HEAD_DIM // 16)
+            )
+            tl.store(scale_ptr, scale_bytes, mask=slot > 0)
+        else:
+            scale_ptr = (
+                k_sf_ptr + slot * k_sf_row_stride + h * k_sf_head_stride + sf_off
+            )
+            tl.store(scale_ptr, scale_bytes, mask=slot > 0)
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def quantize_store_kv_fp4(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    k_sf: torch.Tensor | None,
+    v_sf: torch.Tensor | None,
+    loc: torch.Tensor,
+    enable_pdl: bool | None = None,
+) -> None:
+    """Quantize new K/V rows to FP4 and write them to their cache slots.
+
+    Each block of 16 channels uses E2M1 values and one E4M3 scale byte.
+
+    Args:
+        k: BF16 or FP16 keys shaped ``[T, H, D]`` or ``[T, H * D]``. The
+            head dimension ``D`` is a power of two divisible by 16. Rows may
+            be strided, with a unit stride along the last dimension.
+        v: Values with the same shape and stride constraints as ``k``.
+        k_dst: Packed keys with width ``D // 2`` for separate scales or
+            ``D // 2 + D // 16`` for inline scales.
+        v_dst: Packed value storage, with the same layout as ``k_dst``.
+        k_sf: Token-major uint8 E4M3 key scales, ``[slots, H, D // 16]``.
+        v_sf: Value scales with four consecutive tokens interleaved per head.
+            Its storage is shaped like ``k_sf``. Pass ``None`` for both scale
+            planes to store each head's K and V scales after its payload.
+        loc: ``[T]`` destination row per token (layer-view row units).
+            Nonpositive slots are padding. The reserved null page stays zero.
+        enable_pdl: Whether to use Programmatic Dependent Launch. ``None``
+            uses the platform policy.
+    """
+    if k.dim() not in (2, 3) or v.shape != k.shape:
+        raise ValueError("FP4 KV rows must be [T, H, D] or [T, H * D] and match")
+    if k_dst.ndim != 3 or k_dst.shape[1] <= 0:
+        raise ValueError("FP4 KV cache requires [slots, heads, bytes] storage")
+    num_kv_heads = k_dst.shape[1]
+    head_dim = k.shape[-1] if k.dim() == 3 else k.shape[-1] // num_kv_heads
+    if head_dim <= 0 or head_dim % 16 or head_dim & (head_dim - 1):
+        raise ValueError("FP4 KV needs a power-of-two head dim divisible by 16")
+    num_tokens = k.shape[0]
+    if k.shape[1:].numel() != num_kv_heads * head_dim or not valid_fp4_kv_layout(
+        k_dst, v_dst, k_sf, v_sf, head_dim=head_dim
+    ):
+        raise ValueError(
+            "FP4 KV cache requires matching uint8 payloads and inline or separate scales"
+        )
+    if num_tokens == 0:
+        return
+    if loc.numel() != num_tokens:
+        raise ValueError("KV rows and output slots must agree")
+    if k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError("FP4 KV source rows must be channel-contiguous")
+    k_rows = k.reshape(num_tokens, num_kv_heads * head_dim)
+    v_rows = v.reshape(num_tokens, num_kv_heads * head_dim)
+    use_pdl = _use_pdl(enable_pdl)
+    kwargs = {}
+    if use_pdl:
+        kwargs["launch_pdl"] = True
+    _quantize_store_kv_fp4_kernel[(num_tokens, 2)](
+        k_rows,
+        v_rows,
+        k_dst,
+        v_dst,
+        k_sf,
+        v_sf,
+        loc,
+        k_rows.stride(0),
+        v_rows.stride(0),
+        k_dst.stride(0),
+        k_dst.stride(1),
+        v_dst.stride(0),
+        v_dst.stride(1),
+        k_sf.stride(0) if k_sf is not None else 0,
+        k_sf.stride(1) if k_sf is not None else 0,
+        v_sf.stride(0) if v_sf is not None else 0,
+        v_sf.stride(1) if v_sf is not None else 0,
+        NUM_KV_HEADS=num_kv_heads,
+        HEAD_DIM=head_dim,
+        INLINE_SCALES=k_sf is None,
         ENABLE_PDL=use_pdl,
         **kwargs,
     )

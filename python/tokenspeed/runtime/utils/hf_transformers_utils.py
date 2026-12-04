@@ -42,6 +42,7 @@ from transformers import (
     PreTrainedTokenizer,
     PreTrainedTokenizerFast,
 )
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from tokenspeed.runtime.configs import (
     DeepseekV41Config,
@@ -74,6 +75,12 @@ from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.nemotron_omni_config import NemotronHOmniConfig
+from tokenspeed.runtime.configs.qwen4_exp_config import (
+    QWEN4_ARCHITECTURES,
+    QWEN4_MOE_ARCHITECTURE_CONFIGS,
+    QWEN4_MOE_CONFIGS,
+    qwen4_moe_runtime_config,
+)
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
 from tokenspeed.runtime.utils import lru_cache_frozenset
 
@@ -122,20 +129,28 @@ _ARCHITECTURE_CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {}
 
 
 def _resolve_registered_config(
-    raw_config: dict[str, Any],
+    raw_config: dict[str, Any], *, trust_remote_code: bool
 ) -> type[PretrainedConfig] | None:
-    """Return the registered config class for a raw ``config.json``, if any.
+    """Return the local config class for a raw ``config.json``, if any.
 
     ``model_type`` wins; a config without a registered type falls back to its
     first ``architectures`` entry.
     """
-    model_type = raw_config.get("model_type", "llama")
+    model_type = raw_config.get("model_type")
     if model_type in _CONFIG_REGISTRY:
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
-    if architectures:
-        return _ARCHITECTURE_CONFIG_REGISTRY.get(architectures[0])
-    return None
+    architecture = architectures[0] if architectures else ""
+    # Allow exports identified by architecture when Transformers has no parser.
+    if model_type not in CONFIG_MAPPING and not (
+        trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})
+    ):
+        config_class = QWEN4_MOE_CONFIGS.get(model_type) or (
+            QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
+        )
+        if config_class is not None:
+            return config_class
+    return _ARCHITECTURE_CONFIG_REGISTRY.get(architecture)
 
 
 _GLM53_FLASH_ARCHITECTURE_ALIASES = {
@@ -488,7 +503,11 @@ def get_config(
             # exception because Transformers 5.12 resolves its relative
             # imports incorrectly from symlink-backed local snapshots. Keep
             # that remote-code load revision-pinned and inside the same lock.
-            if _resolve_registered_config(raw_config) is None and trust_remote_code:
+            if (
+                trust_remote_code
+                and _resolve_registered_config(raw_config, trust_remote_code=True)
+                is None
+            ):
                 snapshot_revision = _snapshot_commit_hash(model_path)
                 if snapshot_revision is not None:
                     # Keep the lock while Transformers copies executable code
@@ -528,7 +547,9 @@ def get_config(
         raw_config, raw_config_converted = load_raw_config(model_path)
 
     if config is None:
-        config_class = _resolve_registered_config(raw_config)
+        config_class = _resolve_registered_config(
+            raw_config, trust_remote_code=trust_remote_code
+        )
         if config_class is not None and raw_config_converted:
             config = config_class.from_dict(raw_config)
         elif config_class is not None:
@@ -537,6 +558,8 @@ def get_config(
             config = AutoConfig.from_pretrained(
                 model_path, trust_remote_code=trust_remote_code, **kwargs
             )
+
+    config = qwen4_moe_runtime_config(config, raw_config)
 
     # Keep user-facing diagnostics and downstream cache keys stable even though
     # parsing is deliberately pinned to the immutable local snapshot.
@@ -589,7 +612,12 @@ def get_config(
         is_draft_worker
         and config.architectures
         and config.architectures[0]
-        in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+        in (
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        )
     ):
         config.architectures[0] = "Qwen4ExpForCausalLMNextN"
         text_config.num_hidden_layers = 1
@@ -640,9 +668,7 @@ def get_config(
         "Qwen3_5MoeConfig",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5ForConditionalGenerationNextN",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForCausalLMNextN",
+        *QWEN4_ARCHITECTURES,
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationNextN",
         "InklingMMConfig",

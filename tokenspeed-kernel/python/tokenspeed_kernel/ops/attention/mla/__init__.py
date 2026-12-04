@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
 from tokenspeed_kernel.ops.gemm.flashinfer import autotune_bf16_gemm
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -360,6 +361,15 @@ def mla_project_value(
         torch.bmm(
             attention.transpose(0, 1),
             weight,
+            out=output_view.transpose(0, 1),
+        )
+    elif current_platform().is_amd:
+        # The registered batched GEMM reads the token-major latents and
+        # writes the token-major output through strided views; Torch's bmm
+        # would copy both.
+        gemm_bmm(
+            attention.transpose(0, 1),
+            weight.transpose(1, 2),
             out=output_view.transpose(0, 1),
         )
     else:

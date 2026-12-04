@@ -51,6 +51,9 @@ or total backend compilation time. In particular, zero compilations does not
 establish a FlashInfer or DeepGEMM cache hit. Keep the serving JIT checks
 enabled.
 
+When startup reuses cached FlashInfer tactics, FlashInfer still validates the
+lookup's required runner coverage and profile geometry.
+
 For an initial audit, hold source, model revision, image, hardware, parallelism,
 and serving parameters fixed. Compare compile-cache-cold and compile-cache-warm
 runs, recording the separate checkpoint/page-cache state. Do not clear a shared

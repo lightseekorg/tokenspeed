@@ -203,7 +203,9 @@ runs only the expert GEMMs from that routing slot
 (`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
 what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
-order. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+order. A row that picks one expert several times, as the argmax top-k does for
+a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
+routing. Up to 8,192 routes (512 rows at top-16) are planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
@@ -1118,13 +1120,16 @@ input, and an output gate on MLA; `attention_supports()` in
    output once to BF16; only the order in which they sum the K partials
    differs, so their outputs can differ by one BF16 rounding step. Both
    compile when the layer is bound, before graph capture.
+   The cluster split-K's tactic follows from the shape and the SM count
+   (`split_tactic`): 64-row weight tiles, one token tile, the deepest K split
+   in {4, 2, 1} whose grid fits the SMs (2 for every K3 shard on 212 SMs,
+   about 200 CTAs for KDA) and the deepest pipeline.
    A Kimi-K3.1 DSA layer's projection also carries its indexer's `wk` and
    `weights_proj` rows, which read the same attention input:
    `[q_a | kv_a | gate | wk | weights_proj]`, 3808 rows per rank. The model
    packs that weight once when it binds the chain (`pack_decode_projection`);
    the parameters become views of its rows, so no weight is duplicated and
-   every other path reads the same values. The cluster split-K takes the MLA
-   tactics at 3808 rows (not yet swept).
+   every other path reads the same values.
 3. Run the attention core as usual, through the attention's `o_proj_input`
    (Kimi-K3.1's DSA layers select their indexer's top-k there, as in their
    `forward`, with the index keys and head weights read from the packed
