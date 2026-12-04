@@ -1184,9 +1184,14 @@ def gluon_dsv41_index_topk_select_gfx950(
     width,
     topk,  # row_out width
     take,  # min(topk, width)
+    ids,  # [Q, width] int32 output ids by column (HAS_IDS), or logits when unused
+    ids_stride,
+    chunk_width,  # columns of a chunk (CHUNKS > 1)
     TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
     HAS_CANDIDATES: gl.constexpr,
     HAS_LIMITS: gl.constexpr,
+    HAS_IDS: gl.constexpr,
+    CHUNKS: gl.constexpr,  # programs a query row, each a chunk_width chunk
     RADIX_BITS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     REGION: gl.constexpr,  # LDS entries per warp, a power of two > SEGMENT
@@ -1203,6 +1208,11 @@ def gluon_dsv41_index_topk_select_gfx950(
     the lowest-column boundary ties, and the output order follow from LDS
     alone. A region overflow falls back to a three-pass MSD radix select
     over the row. Positions >= K are written as -1.
+
+    With ``CHUNKS`` > 1, program ``q CHUNKS + s`` selects in chunk ``s``
+    (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q CHUNKS
+    + s`` of ``row_out`` and ``row_lens`` with chunk-local columns. With
+    ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
     """
     BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
     BINS: gl.constexpr = 1 << RADIX_BITS
@@ -1216,7 +1226,8 @@ def gluon_dsv41_index_topk_select_gfx950(
     # Free picked-id slots hold the int64 maximum, so they rank after all ids.
     EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
 
-    q = gl.program_id(0).to(gl.int64)
+    pid = gl.program_id(0).to(gl.int64)
+    q = pid // CHUNKS
     row = logits + q * logits_stride
     if HAS_LIMITS:
         # Columns at or past the row's live width are -inf: skip them.
@@ -1224,6 +1235,10 @@ def gluon_dsv41_index_topk_select_gfx950(
             width,
             gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
         ).to(gl.int32)
+    if CHUNKS > 1:
+        first = (pid % CHUNKS).to(gl.int32) * chunk_width
+        row = row + first
+        width = gl.minimum(gl.maximum(width - first, 0), chunk_width)
     hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
     ones = gl.full([BLOCK], 1, gl.int32, layout=L)
     d = gl.arange(0, BINS, layout=LBIN)
@@ -1329,7 +1344,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     LP: gl.constexpr = gl.BlockedLayout(
         [2 * TOPK // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
     )
-    out = row_out + q * out_stride
+    out = row_out + pid * out_stride
     in_lds = (overflow == 0) | exact
     if in_lds:
         LF: gl.constexpr = gl.BlockedLayout([REGION // 64], [64], [NUM_WARPS], [0])
@@ -1381,11 +1396,16 @@ def gluon_dsv41_index_topk_select_gfx950(
         pick = is_above | (is_tie & ((gl.cumsum(tie, 0) - tie) < keep))
         picked = pick.to(gl.int32)
         rank = gl.cumsum(picked, 0) - picked
-        if HAS_CANDIDATES:
-            block = gl.load(
-                candidates + q * cand_stride + col // 8, mask=pick, other=-1
-            ).to(gl.int64)
-            logical = block * 8 + (col % 8).to(gl.int64)
+        if HAS_CANDIDATES or HAS_IDS:
+            if HAS_IDS:
+                logical = gl.load(ids + q * ids_stride + col, mask=pick, other=-1).to(
+                    gl.int64
+                )
+            else:
+                block = gl.load(
+                    candidates + q * cand_stride + col // 8, mask=pick, other=-1
+                ).to(gl.int64)
+                logical = block * 8 + (col % 8).to(gl.int64)
             picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
             gl.barrier()
             picked_smem.scatter(
@@ -1461,7 +1481,11 @@ def gluon_dsv41_index_topk_select_gfx950(
             ties_before = n_ties + (before >> 16)
             take_it = is_above | (is_tie & (ties_before < remaining))
             slot = n_above + (before & 0xFFFF) + gl.minimum(ties_before, remaining)
-            if HAS_CANDIDATES:
+            if HAS_IDS:
+                logical = gl.load(
+                    ids + q * ids_stride + col, mask=take_it, other=-1
+                ).to(gl.int64)
+            elif HAS_CANDIDATES:
                 block = gl.load(
                     candidates + q * cand_stride + col // 8, mask=take_it, other=-1
                 ).to(gl.int64)
@@ -1480,7 +1504,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     LR: gl.constexpr = gl.SliceLayout(1, LT)
     LC: gl.constexpr = gl.SliceLayout(0, LT)
     i = gl.arange(0, TOPK, layout=LR)
-    if HAS_CANDIDATES or not in_lds:
+    if HAS_CANDIDATES or HAS_IDS or not in_lds:
         # Rank sort of the picked ids: ids are unique, unpicked slots hold the
         # int64 max and rank after them.
         gl.barrier()
@@ -1507,7 +1531,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         gl.full([TOPK], -1, gl.int32, layout=LR),
         mask=(i >= count) & (i < topk),
     )
-    gl.store(row_lens + q, count)
+    gl.store(row_lens + pid, count)
 
 
 def launch_gluon_dsv41_index_topk_select_gfx950(
@@ -1565,11 +1589,84 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         or live_widths.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError(f"live_widths must be int32/int64 [{queries}]")
-    cand = logits if candidates is None else candidates
-    grid = (queries,)
-    gluon_dsv41_index_topk_select_gfx950[grid](
+    chunks = _select_chunks(queries, width, topk)
+    if chunks == 1:
+        _launch_select(
+            logits, candidates, live_widths, row_out, row_lens, topk, take, None, 1, 0
+        )
+        return
+    # Split: each chunk's top-take (chunk-local columns), then the top-take of
+    # the chunks' picks. A row's top-take is among its chunks' (a chunk cut
+    # only keys below, or ties past, take keys of its own), and the chunks'
+    # picks in chunk order are in column order, so ties and order are kept.
+    chunk_width = triton.cdiv(triton.cdiv(width, chunks), 256) * 256
+    chunks = triton.cdiv(width, chunk_width)
+    local = torch.empty(
+        (queries * chunks, topk), dtype=torch.int32, device=logits.device
+    )
+    local_lens = torch.empty(queries * chunks, dtype=torch.int32, device=logits.device)
+    _launch_select(
         logits,
-        cand,
+        None,
+        live_widths,
+        local,
+        local_lens,
+        topk,
+        take,
+        None,
+        chunks,
+        chunk_width,
+    )
+    picks = torch.empty(
+        (queries, chunks * topk), dtype=torch.float32, device=logits.device
+    )
+    ids = torch.empty((queries, chunks * topk), dtype=torch.int32, device=logits.device)
+    _select_gather_gfx950[(queries * chunks,)](
+        logits,
+        local,
+        logits if candidates is None else candidates,
+        picks,
+        ids,
+        logits.stride(0),
+        local.stride(0),
+        0 if candidates is None else candidates.stride(0),
+        chunk_width,
+        topk,
+        CHUNKS=chunks,
+        HAS_CANDIDATES=candidates is not None,
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+    _launch_select(
+        picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1, 0
+    )
+
+
+def _select_chunks(queries: int, width: int, topk: int) -> int:
+    """Chunks a row of the select splits into: one for a row of at most 64K
+    columns (the split's extra launches cost more there), else about 256
+    programs, each at least 2048 columns."""
+    if width <= 65536:
+        return 1
+    return max(1, min(triton.cdiv(width, 2048), 256 // queries))
+
+
+def _launch_select(
+    logits,
+    candidates,
+    live_widths,
+    row_out,
+    row_lens,
+    topk,
+    take,
+    ids,
+    chunks,
+    chunk_width,
+):
+    queries, width = logits.shape
+    gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
+        logits,
+        logits if candidates is None else candidates,
         logits if live_widths is None else live_widths,
         row_out,
         row_lens,
@@ -1580,9 +1677,14 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         width,
         topk,
         min(take, width),
+        logits if ids is None else ids,
+        0 if ids is None else ids.stride(0),
+        chunk_width,
         TOPK=max(512, triton.next_power_of_2(topk)),
         HAS_CANDIDATES=candidates is not None,
         HAS_LIMITS=live_widths is not None,
+        HAS_IDS=ids is not None,
+        CHUNKS=chunks,
         RADIX_BITS=_SELECT_RADIX_BITS,
         NUM_WARPS=_SELECT_WARPS,
         REGION=512,
@@ -1590,6 +1692,45 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         VEC=width % 4 == 0,
         num_warps=_SELECT_WARPS,
     )
+
+
+@gluon.jit
+def _select_gather_gfx950(
+    logits,
+    local,
+    candidates,
+    picks,
+    ids,
+    logits_stride,
+    local_stride,
+    cand_stride,
+    chunk_width,
+    topk,
+    CHUNKS: gl.constexpr,
+    HAS_CANDIDATES: gl.constexpr,
+    BLOCK: gl.constexpr,
+):
+    """A chunk's picks (chunk-local columns, -1 past its count) as row ``q``'s
+    candidates of the final select: their logits (-inf when unpicked) and
+    their output ids (the logical row, through ``candidates`` when given)."""
+    pid = gl.program_id(0).to(gl.int64)
+    q = pid // CHUNKS
+    s = pid % CHUNKS
+    L: gl.constexpr = gl.BlockedLayout([4], [64], [gl.num_warps()], [0])
+    j = gl.arange(0, BLOCK, layout=L)
+    m = j < topk
+    c = gl.load(local + pid * local_stride + j, mask=m, other=-1)
+    live = c >= 0
+    col = s * chunk_width + c
+    value = gl.load(logits + q * logits_stride + col, mask=live, other=-float("inf"))
+    if HAS_CANDIDATES:
+        block = gl.load(candidates + q * cand_stride + col // 8, mask=live, other=-1)
+        logical = (block.to(gl.int64) * 8 + col % 8).to(gl.int32)
+    else:
+        logical = col.to(gl.int32)
+    at = q * (CHUNKS * topk) + s * topk + j
+    gl.store(picks + at, gl.where(live, value, -float("inf")), mask=m)
+    gl.store(ids + at, gl.where(live, logical, -1), mask=m)
 
 
 @gluon.jit(do_not_specialize=("out_stride", "n_cap", "visible_capacity"))
