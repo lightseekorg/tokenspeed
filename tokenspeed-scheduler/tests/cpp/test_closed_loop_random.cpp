@@ -925,8 +925,8 @@ TEST(ClosedLoopRandomTest, PrefillRoleNeverRaisesAndDrains) {
     EXPECT_GT(waiting_grants, 0u);
 }
 
-// 16 seeds, each driving two schedulers as the ranks of one replica. Seeds 16
-// to 31 draw write-back at every shard count.
+// 32 seeds, each driving two schedulers as the ranks of one replica. Seeds 16
+// to 47 draw write-back at every shard count.
 TEST(ClosedLoopRandomTest, MirroredPrefillSchedulersPlanAlike) {
     // Per write policy and shard count: the eviction write-backs and the
     // prefix loads the runs made.

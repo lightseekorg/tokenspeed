@@ -999,7 +999,7 @@ TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheHostBeforeAnId
     }
 }
 
-// The same pressure on the Device alone: X and A's three turns leave four
+// The same pressure on the Device alone: X and A's three turns leave three
 // parents free, and a contender needs five. Without demotion its victims are
 // X's oldest entries, its checkpoint at 20 among them (its prompt end is dead,
 // never published), so a prompt extending X's resumes at nothing; with
