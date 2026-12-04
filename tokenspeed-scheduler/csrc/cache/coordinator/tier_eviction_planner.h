@@ -34,6 +34,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory_resource>
 #include <span>
 #include <utility>
@@ -87,8 +88,10 @@ public:
         plan_.Remove(group_id, location);
     }
 
+    using VictimSkipPredicate = std::function<bool(std::uint32_t group_id, CacheBlockLocation location)>;
+
     // Takes victims until the demand fits; false when the tier cannot fund it.
-    bool Fit(std::span<const BlockPlacementDemand> block_demands) {
+    bool Fit(std::span<const BlockPlacementDemand> block_demands, const VictimSkipPredicate& skip_victim = {}) {
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
         return plan_.SelectUntilFits(block_demands, [&] {
             if (!copies_initialized_) {
@@ -110,6 +113,7 @@ public:
                        candidates_.Next({}, taken_, no_request_reclaims,
                                         [&](CacheBlockLocation location) { return taken_.contains(location); })) {
                 if (taken_.contains(candidate->location)) continue;
+                if (skip_victim && skip_victim(candidate->group_id, candidate->location)) continue;
                 VictimSet set;
                 const auto take = [&](std::uint32_t group_id, CacheBlockLocation location) {
                     Seed(group_id, location);
@@ -122,7 +126,8 @@ public:
                     store_.ForEachBoundaryKey(*key, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& sibling_key) {
                         if (!store_.GroupIsState(i)) return;
                         const auto sibling = groups_[i].Index().Inspect(pool_, sibling_key);
-                        if (sibling && !sibling->pinned && !taken_.contains(sibling->location)) {
+                        if (sibling && !sibling->pinned && !taken_.contains(sibling->location) &&
+                            !(skip_victim && skip_victim(groups_[i].Id(), sibling->location))) {
                             take(groups_[i].Id(), sibling->location);
                         }
                     });

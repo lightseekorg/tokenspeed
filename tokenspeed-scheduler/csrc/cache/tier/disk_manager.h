@@ -151,12 +151,17 @@ private:
             // same ticket.
             std::vector<CacheKey> required_published_deps;
             // Device-tier prerequisites along the recovery route (prefix below
-            // `split`, `device_tail`, or split Device State groups) that must
-            // remain cleanable on Device (or already published on Disk) before
-            // issuing or publishing this branch.
+            // `split`, `device_tail`, or split Device State groups). History
+            // keys must remain cleanable on Device so `split` stays valid;
+            // State keys may remain cleanable on Device or be published on Disk.
             std::vector<CacheKey> required_device_deps;
-            // Pin handles for prerequisites already on Disk when the write was
-            // planned, keeping Disk eviction from reclaiming them before ACK.
+            // When this branch writes rows of a published tail (or repairs
+            // ancestors under a published tail), its tail hint must remain
+            // live in BoundaryTree::Tails() before issue and publication.
+            std::optional<ContentHash> required_tail_hash;
+            // Pin handles for prerequisites (and co-parent Host siblings)
+            // already on Disk when the write was planned, keeping Disk eviction
+            // from reclaiming them before ACK.
             std::vector<CacheBlockRef> disk_dependencies;
         };
 
@@ -184,7 +189,7 @@ private:
     DiskOperation command(std::uint64_t id, const Ticket& ticket) const;
     bool mayClean(const CacheKey& key) const;
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
-    bool devicePrerequisiteValid(const CacheKey& key) const;
+    bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
     HostStateFingerprint hostStateFingerprint() const;
     CleaningStateFingerprint cleaningStateFingerprint(const HostStateFingerprint& host_fp) const;
@@ -205,6 +210,7 @@ private:
     std::uint64_t failed_reads_{0};
     std::uint64_t failed_writes_{0};
     std::uint32_t consecutive_write_failures_{0};
+    std::uint32_t write_backoff_ticks_remaining_{0};
     std::uint64_t dropped_cleanings_{0};
 };
 

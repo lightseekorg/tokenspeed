@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
-#include <numeric>
 #include <optional>
 #include <queue>
 #include <span>
@@ -1052,18 +1051,111 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
     };
     // Tracks Host block locations whose reclaimability before `kHostOnly`
     // actually depends on Disk residency (VictimClass::kClean in LRU, or
-    // non-Device-covered Disk entries in GDS). Entries already covered by
-    // Device (kCoveredByDevice / duplicate_kv) remain reclaimable even if
-    // their Disk copy is evicted.
-    std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> disk_dependent_locations;
+    // non-Device-covered Disk entries in GDS), mapped to their group_id, and
+    // locations already covered without Disk (Device-covered / dead / demoted).
+    std::unordered_map<CacheBlockLocation, std::uint32_t, CacheBlockLocationHash> disk_dependent_locations;
+    std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> device_covered_locations;
 
     if (store_.UsesGds()) {
         const bool multi_state = store_.NumStateGroups() > 1;
+        std::vector<std::size_t> swa_groups;
+        for (const std::size_t g : store_.MatchOrder()) {
+            if (!store_.GroupIsState(g) && !store_.Groups()[g].Matcher().IsPrefixClosed()) {
+                swa_groups.push_back(g);
+            }
+        }
+        // Memoize whether every RoutingHistoryGroup page from root through
+        // `node` is present on Device, so a Device entry sitting past a missing
+        // earlier Device page (past `split`) stays Disk-dependent.
+        std::unordered_map<const BoundaryTree::Node*, bool> device_prefix_cache;
+        const auto has_complete_device_prefix = [&](const BoundaryTree::Node* node) -> bool {
+            if (node == nullptr) return false;
+            std::vector<const BoundaryTree::Node*> chain;
+            const BoundaryTree::Node* cur = node;
+            bool complete = true;
+            while (cur != nullptr) {
+                if (const auto it = device_prefix_cache.find(cur); it != device_prefix_cache.end()) {
+                    complete = it->second;
+                    break;
+                }
+                chain.push_back(cur);
+                cur = cur->parent;
+            }
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                const BoundaryTree::Node* n = *it;
+                if (complete) {
+                    for (const std::size_t rg : store_.RoutingHistoryGroups()) {
+                        const std::int32_t per_page =
+                            n->tail_tokens > 0 ? store_.TailBlocksFor(static_cast<std::int32_t>(rg), n->tail_tokens)
+                                               : store_.BlocksPerBoundary(static_cast<std::int32_t>(rg));
+                        const auto gid = store_.Groups()[rg].Id();
+                        for (std::int32_t off = 0; off < per_page; ++off) {
+                            if (!store_.Groups()[rg].Index().Contains(
+                                    store_.DevicePool(),
+                                    CacheKey{.group_id = gid, .content_hash = n->hash, .page_offset = off})) {
+                                complete = false;
+                                break;
+                            }
+                        }
+                        if (!complete) break;
+                    }
+                }
+                device_prefix_cache.emplace(n, complete);
+            }
+            if (!complete || swa_groups.empty()) return complete;
+            // Also verify SWA sink/window blocks on Device for `node` so an SWA
+            // hole on Device keeps `node` past `split`.
+            const std::int32_t page = store_.PrefixGranularity();
+            const std::int32_t tokens = node->boundary_tokens;
+            const std::int32_t full = tokens - node->tail_tokens;
+            const std::int32_t full_pages = full / page;
+            std::vector<const BoundaryTree::Node*> pages;
+            pages.reserve(static_cast<std::size_t>(full_pages));
+            const BoundaryTree::Node* walk = node->tail_tokens > 0 ? node->parent : node;
+            while (walk != nullptr) {
+                pages.push_back(walk);
+                walk = walk->parent;
+            }
+            std::ranges::reverse(pages);
+            if (static_cast<std::int32_t>(pages.size()) != full_pages) return false;
+            for (const std::size_t sg : swa_groups) {
+                const auto sg_i = static_cast<std::int32_t>(sg);
+                const auto gid = store_.Groups()[sg].Id();
+                const std::int32_t per_page = store_.BlocksPerBoundary(sg_i);
+                const CacheStore::BlockRange window = store_.SlidingWindowBlocks(sg_i, tokens);
+                const CacheStore::BlockRange sink = store_.SinkBlocksBelow(sg_i, window);
+                for (const CacheStore::BlockRange range : {sink, window}) {
+                    for (std::int32_t b = range.first; b < range.past_end; ++b) {
+                        const std::int32_t page_idx = b / per_page;
+                        const BoundaryTree::Node* bn =
+                            page_idx >= full_pages ? node : pages[static_cast<std::size_t>(page_idx)];
+                        const CacheKey skey{.group_id = gid, .content_hash = bn->hash, .page_offset = b % per_page};
+                        if (!store_.Groups()[sg].Index().Contains(store_.DevicePool(), skey)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
         for (const auto& group : store_.Groups()) {
             const bool is_state = store_.GroupIsState(group.Id());
             bool met = false;
             group.Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& entry) {
-                if (met || entry.pinned || !group.Index().Contains(*disk_pool, key)) return;
+                if (met || entry.pinned) return;
+                bool covered_by_device = false;
+                if (group.Index().Contains(store_.DevicePool(), key)) {
+                    if (is_state) {
+                        covered_by_device = true;
+                    } else {
+                        const BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
+                        covered_by_device = has_complete_device_prefix(node);
+                    }
+                }
+                if (covered_by_device) {
+                    device_covered_locations.insert(entry.location);
+                }
+                if (!group.Index().Contains(*disk_pool, key)) return;
                 if (is_state && multi_state) {
                     bool siblings_clean = true;
                     store_.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
@@ -1076,8 +1168,8 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                     });
                     if (!siblings_clean) return;
                 }
-                if (!group.Index().Contains(store_.DevicePool(), key)) {
-                    disk_dependent_locations.insert(entry.location);
+                if (!covered_by_device) {
+                    disk_dependent_locations.emplace(entry.location, group.Id());
                 }
                 if (record_clean_location(entry.location)) met = true;
             });
@@ -1355,7 +1447,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         bool added_kv_duplicates = false;
         bool unheld_duplicates_deferred = false;
 
-        while (!candidates.empty()) {
+        while (true) {
             while (!candidates.empty() && candidates.top().aged_distance != 0 &&
                    !aging.tree->StaysAged(candidates.top().candidate_node->hash, CacheTier::kHost, taken_from_host)) {
                 const BoundaryTree::Node* node = candidates.top().candidate_node;
@@ -1375,6 +1467,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                         return false;
                     }
                     if (taken.insert(duplicate.location).second) {
+                        device_covered_locations.insert(duplicate.location);
                         const auto& group = store_.Groups()[duplicate.group_id];
                         const auto key = group.Index().KeyOf(*host_pool, duplicate.location);
                         if (key && group.Index().Contains(*disk_pool, *key) &&
@@ -1491,7 +1584,9 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                     taken.insert(entry.location);
                     takes_checkpoints = takes_checkpoints || store_.GroupIsState(entry.group_id);
                     if (disk_dependent) {
-                        disk_dependent_locations.insert(entry.location);
+                        disk_dependent_locations.emplace(entry.location, entry.group_id);
+                    } else {
+                        device_covered_locations.insert(entry.location);
                     }
                     if (entry.on_disk && record_clean_location(entry.location)) {
                         return {.meets_target = true, .disk_saturated = false};
@@ -1524,6 +1619,14 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         }
     }
 
+    std::unordered_set<std::int32_t> counted_disk_clean_parents;
+    for (const auto& [loc, _] : disk_dependent_locations) {
+        const std::int32_t lcm_id = loc.lcm_block_id;
+        if (clean_slots[static_cast<std::size_t>(lcm_id)] == host_pool->OccupiedCount(lcm_id)) {
+            counted_disk_clean_parents.insert(lcm_id);
+        }
+    }
+
     bool disk_has_free = disk_pool->NumEmptyLcmBlocks() > 0;
     if (!disk_has_free) {
         for (const auto& group : store_.Groups()) {
@@ -1534,110 +1637,66 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         }
     }
     if (disk_has_free) {
-        return {.meets_target = false, .disk_saturated = false};
+        return {.meets_target = false,
+                .disk_saturated = false,
+                .counted_disk_clean_parents = std::move(counted_disk_clean_parents)};
     }
-    // Disk has zero free capacity. It is full of reserve-counted clean copies
-    // iff all Disk slots are indexed, at least one unpinned Disk entry backs a
-    // Disk-dependent counted clean Host parent, every unpinned Disk entry backs
-    // a Disk-dependent counted clean Host parent (Device-covered Disk entries
-    // remain useful Disk victims), and no Host-resident Disk entry sits outside
-    // counted clean parents.
-    std::int64_t lcm_pack = 1;
-    std::int64_t max_disk_pack = 1;
-    for (const auto& group : store_.Groups()) {
-        const std::int64_t pack = std::max<std::int64_t>(1, disk_pool->Packing(group.Id()));
-        lcm_pack = std::lcm(lcm_pack, pack);
-        max_disk_pack = std::max(max_disk_pack, pack);
-    }
-
-    bool any_useful_disk_victim = false;
+    // Disk has zero free capacity: check whether any evictable Disk entry
+    // exists outside counted Disk-clean Host parents.
+    bool any_disk_only_victim = false;
+    bool any_device_covered_victim = false;
     bool any_uncounted_host_on_disk = false;
     bool any_unpinned_counted_disk = false;
     std::int64_t indexed_disk_entries = 0;
-    std::int64_t evictable_disk_units = 0;
-    std::int64_t max_clean_occ = 0;
-    std::int64_t max_clean_pack = 1;
-    std::unordered_map<std::int32_t, std::int64_t> evictable_clean_parent_units;
     for (const auto& group : store_.Groups()) {
-        const std::int64_t group_pack = std::max<std::int64_t>(1, disk_pool->Packing(group.Id()));
-        const std::int64_t slot_units = lcm_pack / group_pack;
         group.Index().ForEachEntry(*disk_pool, [&](const CacheKey& key, const auto& dentry) {
             ++indexed_disk_entries;
-            if (any_useful_disk_victim || any_uncounted_host_on_disk) return;
             const auto hentry = group.Index().Inspect(*host_pool, key);
-            const bool backs_counted_parent =
-                hentry && clean_slots[static_cast<std::size_t>(hentry->location.lcm_block_id)] ==
-                              host_pool->OccupiedCount(hentry->location.lcm_block_id);
+            if (!hentry) {
+                if (!dentry.pinned) any_disk_only_victim = true;
+                return;
+            }
+            const bool backs_counted_parent = clean_slots[static_cast<std::size_t>(hentry->location.lcm_block_id)] ==
+                                              host_pool->OccupiedCount(hentry->location.lcm_block_id);
             const bool backs_disk_dependent_slot =
                 backs_counted_parent && disk_dependent_locations.contains(hentry->location);
-            if (!dentry.pinned && !backs_disk_dependent_slot) {
-                any_useful_disk_victim = true;
-            } else if (!backs_counted_parent && hentry) {
-                any_uncounted_host_on_disk = true;
-            } else if (!dentry.pinned && backs_disk_dependent_slot) {
+            const bool backs_device_covered_slot = device_covered_locations.contains(hentry->location);
+            if (!dentry.pinned && backs_disk_dependent_slot) {
                 any_unpinned_counted_disk = true;
-                evictable_disk_units += slot_units;
-                const std::int32_t lcm_id = hentry->location.lcm_block_id;
-                const std::int64_t occ = host_pool->OccupiedCount(lcm_id);
-                evictable_clean_parent_units.try_emplace(lcm_id, occ * slot_units);
-                if (occ * max_clean_pack > max_clean_occ * group_pack) {
-                    max_clean_occ = occ;
-                    max_clean_pack = group_pack;
-                }
+            } else if (!dentry.pinned && backs_device_covered_slot) {
+                any_device_covered_victim = true;
+            } else if (!dentry.pinned && !backs_counted_parent) {
+                any_uncounted_host_on_disk = true;
             }
         });
-        if (any_useful_disk_victim || any_uncounted_host_on_disk) break;
     }
-    if (any_useful_disk_victim || any_uncounted_host_on_disk || !any_unpinned_counted_disk ||
-        indexed_disk_entries < disk_pool->NumOccupiedSlots()) {
-        return {.meets_target = false, .disk_saturated = false};
+    if (any_disk_only_victim || any_uncounted_host_on_disk || indexed_disk_entries < disk_pool->NumOccupiedSlots()) {
+        return {.meets_target = false,
+                .disk_saturated = false,
+                .counted_disk_clean_parents = std::move(counted_disk_clean_parents)};
     }
-    // Check whether replacing denser evictable clean Host parents with
-    // cleanable, unpinned, fully-indexed sparser dirty Host parents could
-    // mathematically increase the number of whole clean parents held in
-    // `evictable_disk_units`. Impossible whenever `max_clean_occ / max_clean_pack <= 1 / max_disk_pack`.
-    if (max_clean_pack < max_clean_occ * max_disk_pack) {
-        std::vector<std::int32_t> cleanable_slots(static_cast<std::size_t>(host_pool->NumLcmBlocks()) + 1, 0);
-        std::vector<std::int64_t> parent_unit_cost(static_cast<std::size_t>(host_pool->NumLcmBlocks()) + 1, 0);
-        std::vector<std::int64_t> candidate_units;
-        candidate_units.reserve(evictable_clean_parent_units.size() + 8);
-        for (const auto& [lcm_id, units] : evictable_clean_parent_units) {
-            candidate_units.push_back(units);
-        }
+    if (any_device_covered_victim) {
+        // Evicting a Device-covered Disk copy only makes reserve progress when
+        // at least one non-Device-covered cleanable dirty Host entry exists.
+        bool any_non_device_dirty = false;
         for (const auto& group : store_.Groups()) {
-            const std::int64_t group_pack = std::max<std::int64_t>(1, disk_pool->Packing(group.Id()));
-            const std::int64_t slot_units = lcm_pack / group_pack;
             group.Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& hentry) {
-                if (hentry.pinned) return;
-                const auto lcm_id = hentry.location.lcm_block_id;
-                const auto idx = static_cast<std::size_t>(lcm_id);
-                const std::int64_t occ = host_pool->OccupiedCount(lcm_id);
-                if (clean_slots[idx] == occ) return;  // already counted as clean
+                if (any_non_device_dirty || hentry.pinned) return;
+                if (device_covered_locations.contains(hentry.location)) return;
+                if (group.Index().Contains(*disk_pool, key)) return;
                 if (store_.PendingHostKeys().contains(key) || store_.HasReservedHostKey(key)) return;
                 if (is_cleanable_entry && !is_cleanable_entry(key, hentry)) return;
-                parent_unit_cost[idx] += slot_units;
-                if (++cleanable_slots[idx] == occ) {
-                    candidate_units.push_back(parent_unit_cost[idx]);
-                }
+                any_non_device_dirty = true;
             });
+            if (any_non_device_dirty) break;
         }
-        std::ranges::sort(candidate_units);
-        std::int64_t used_units = 0;
-        std::size_t max_achievable = 0;
-        for (const std::int64_t units : candidate_units) {
-            if (used_units + units > evictable_disk_units) break;
-            used_units += units;
-            ++max_achievable;
-        }
-        if (max_achievable > evictable_clean_parent_units.size()) {
-            return {.meets_target = false,
-                    .disk_saturated = false,
-                    .disk_full_of_clean_reserve = true,
-                    .max_clean_occ = max_clean_occ,
-                    .max_clean_pack = max_clean_pack};
-        }
+        return {.meets_target = false,
+                .disk_saturated = !any_non_device_dirty,
+                .counted_disk_clean_parents = std::move(counted_disk_clean_parents)};
     }
-    return {.meets_target = false, .disk_saturated = true};
+    return {.meets_target = false,
+            .disk_saturated = any_unpinned_counted_disk,
+            .counted_disk_clean_parents = std::move(counted_disk_clean_parents)};
 }
 
 HostCache::HostAllocationBatch HostCache::AcquireHostSegments(std::span<const std::uint32_t> group_ids,

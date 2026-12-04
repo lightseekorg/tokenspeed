@@ -37,6 +37,8 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/admission_history.h"
@@ -228,18 +230,14 @@ public:
         // True when Host empty whole parents plus legally reclaimable
         // Disk-clean whole parents under the active policy already meet target.
         bool meets_target{false};
-        // True when Disk has no free capacity, every unpinned Disk entry
-        // already backs a Disk-dependent counted clean-reserve Host parent, no
-        // partial Host-resident branch on Disk can unlock additional clean
-        // parents, and no feasible replacement with sparser cleanable Host
-        // parents can fit strictly more whole clean parents on Disk.
+        // True when Disk has no free capacity and every evictable Disk entry
+        // already backs a Disk-dependent counted clean-reserve Host parent (or
+        // a Device-covered Host entry with no non-Device-covered cleanable
+        // dirty Host candidate).
         bool disk_saturated{false};
-        // True when Disk is full of Disk-dependent counted clean-reserve Host
-        // parents, yet sparser cleanable Host parents can still fit strictly
-        // more whole clean parents into Disk.
-        bool disk_full_of_clean_reserve{false};
-        std::int64_t max_clean_occ{0};
-        std::int64_t max_clean_pack{1};
+        // Host LCM parent IDs currently counted as whole clean reserve parents
+        // whose reclaimability depends on Disk residency.
+        std::unordered_set<std::int32_t> counted_disk_clean_parents;
     };
     using CleanableEntryFn = std::function<bool(const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&)>;
     CleanReserveReport CleanReserveStatus(std::int32_t target_parents,
