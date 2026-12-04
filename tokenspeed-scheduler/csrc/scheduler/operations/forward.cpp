@@ -189,9 +189,10 @@ std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinat
 // Temporarily unpins peer residents' Device-cached optional input-checkpoint
 // holds for one retry admission. On destruction, every resident whose Device
 // blocks all survived in the Device index gets its hold restored; any resident
-// whose hold actually funded an eviction loses its optional hold cleanly. A
-// failed admission therefore drops zero peer holds and runs at most one retry
-// planner pass.
+// whose hold actually funded an eviction loses its optional hold cleanly. Every
+// Device block of a retained hold is indexed (a pinned block cannot leave the
+// index), so a failed admission drops zero peer holds and runs at most one
+// retry planner pass.
 class ScopedPeerRetainedInputRelease {
 public:
     ScopedPeerRetainedInputRelease(const CacheCoordinator& coordinator,
@@ -206,18 +207,15 @@ public:
                 continue;
             }
             bool has_device_block = false;
-            bool has_unindexed_device_block = false;
             std::vector<CacheKey> device_keys;
             for (const CacheBlockRef& block : hold) {
                 if (!coordinator_.IsDeviceBlock(block)) {
                     continue;
                 }
                 has_device_block = true;
-                if (std::optional<CacheKey> key = coordinator_.DeviceCacheKeyOf(block)) {
-                    device_keys.push_back(std::move(*key));
-                } else {
-                    has_unindexed_device_block = true;
-                }
+                std::optional<CacheKey> key = coordinator_.DeviceCacheKeyOf(block);
+                _assert(key.has_value(), "a retained input-checkpoint Device block is indexed");
+                device_keys.push_back(std::move(*key));
             }
             if (!has_device_block) {
                 continue;  // Host-only holds cannot free Device capacity.
@@ -230,13 +228,11 @@ public:
             }
             hold.clear();
             any_released_ = true;
-            if (!has_unindexed_device_block) {
-                entries_.push_back(Entry{
-                    .request = candidate.get(),
-                    .device_keys = std::move(device_keys),
-                    .host_blocks = std::move(host_blocks),
-                });
-            }
+            entries_.push_back(Entry{
+                .request = candidate.get(),
+                .device_keys = std::move(device_keys),
+                .host_blocks = std::move(host_blocks),
+            });
         }
     }
     ScopedPeerRetainedInputRelease(const ScopedPeerRetainedInputRelease&) = delete;
