@@ -144,21 +144,86 @@ fn is_range_accessible_in_reader(
 /// address at syscall time without retaining VMA identity from
 /// `/proc/self/maps`; callers must still keep registered regions stably mapped
 /// until retirement.
+const MAX_BOUNCE_SHARDS: usize = 64;
+
+/// A contiguous `memfd`-backed `MAP_SHARED` bounce mapping.
+///
+/// The mapped address stays compatible with `O_DIRECT` / `io_uring` DMA, while
+/// copies to/from caller buffers go through `pread`/`pwrite` on the backing
+/// `memfd`(s) so invalid or concurrently unmapped caller pages fail with
+/// `EFAULT` instead of raising `SIGSEGV`. When a soft `RLIMIT_FSIZE` cap is
+/// smaller than `size`, the mapping is transparently sharded across multiple
+/// page-aligned `memfd` files mapped contiguously so `ftruncate` never exceeds
+/// the soft limit or triggers `SIGXFSZ`.
 #[derive(Debug)]
 pub(crate) struct BounceMemory {
     base: NonNull<u8>,
     size: usize,
-    fd: OwnedFd,
+    shard_size: usize,
+    fds: Vec<OwnedFd>,
     #[cfg(test)]
     lifetime: std::sync::Arc<()>,
 }
 
-// SAFETY: the mapping and memfd are owned by this value and only accessed on
+// SAFETY: the mapping and memfd(s) are owned by this value and only accessed on
 // disjoint slots by the owning worker.
 unsafe impl Send for BounceMemory {}
 // SAFETY: shared references only read immutable address/size metadata or issue
 // positioned pread/pwrite syscalls on disjoint offsets.
 unsafe impl Sync for BounceMemory {}
+
+struct MmapGuard {
+    base: NonNull<u8>,
+    size: usize,
+}
+
+impl Drop for MmapGuard {
+    fn drop(&mut self) {
+        // SAFETY: unmaps the mapping reserved by `BounceMemory::map` on error.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast(), self.size);
+        }
+    }
+}
+
+fn create_memfd_sized(size: usize) -> io::Result<OwnedFd> {
+    let off_size = libc::off_t::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bounce mapping too large"))?;
+    // SAFETY: static NUL-terminated name with MFD_CLOEXEC.
+    let raw_fd = unsafe { libc::memfd_create(c"ts-disk-bounce".as_ptr(), libc::MFD_CLOEXEC) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a fresh descriptor just returned by memfd_create.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    loop {
+        // SAFETY: `fd` is owned and `off_size` is positive.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), off_size) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(error);
+    }
+    Ok(fd)
+}
+
+fn soft_fsize_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: `limit` is valid writable storage for getrlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } == 0
+        && limit.rlim_cur != libc::RLIM_INFINITY
+    {
+        #[allow(clippy::useless_conversion)]
+        return u64::try_from(limit.rlim_cur).ok();
+    }
+    None
+}
 
 impl BounceMemory {
     pub(crate) fn map(size: usize) -> io::Result<Self> {
@@ -168,46 +233,90 @@ impl BounceMemory {
                 "an empty bounce mapping",
             ));
         }
-        let off_size = libc::off_t::try_from(size)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bounce mapping too large"))?;
-        // SAFETY: static NUL-terminated name with MFD_CLOEXEC.
-        let raw_fd = unsafe { libc::memfd_create(c"ts-disk-bounce".as_ptr(), libc::MFD_CLOEXEC) };
-        if raw_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw_fd` is a fresh descriptor just returned by memfd_create.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        loop {
-            // SAFETY: `fd` is owned and `off_size` is positive.
-            if unsafe { libc::ftruncate(fd.as_raw_fd(), off_size) } == 0 {
-                break;
+        let fsize_limit = soft_fsize_limit();
+        let (base, shard_size, fds) = if fsize_limit
+            .is_none_or(|limit| u64::try_from(size).is_ok_and(|bytes| bytes <= limit))
+        {
+            let fd = create_memfd_sized(size)?;
+            // SAFETY: maps the memfd we just sized; MAP_SHARED shares the exact
+            // shmem page-cache pages between DMA/O_DIRECT and pread/pwrite copies.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
             }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EINTR) {
-                continue;
+            let base = NonNull::new(base.cast()).expect("mmap returns a non-null mapping");
+            (base, size, vec![fd])
+        } else {
+            let limit = fsize_limit.expect("checked Some");
+            // SAFETY: sysconf takes a constant and does not dereference a pointer.
+            let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                .ok()
+                .filter(|&p| p > 0 && p.is_power_of_two())
+                .unwrap_or(4096);
+            let shard_size = usize::try_from(limit).unwrap_or(usize::MAX) & !(page_size - 1);
+            if shard_size == 0 || size.div_ceil(shard_size) > MAX_BOUNCE_SHARDS {
+                return Err(io::Error::from_raw_os_error(libc::EFBIG));
             }
-            return Err(error);
-        }
-        // SAFETY: maps the memfd we just sized; MAP_SHARED shares the exact
-        // shmem page-cache pages between DMA/O_DIRECT and pread/pwrite copies.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
+            // SAFETY: reserves a contiguous anonymous virtual address range of
+            // `size` bytes to be populated with page-aligned MAP_SHARED shards.
+            let raw_base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw_base == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let guard = MmapGuard {
+                base: NonNull::new(raw_base.cast()).expect("mmap returns a non-null mapping"),
                 size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
+            };
+            let mut fds = Vec::with_capacity(size.div_ceil(shard_size));
+            let mut offset = 0usize;
+            while offset < size {
+                let len = (size - offset).min(shard_size);
+                let fd = create_memfd_sized(len)?;
+                // SAFETY: `offset` is a multiple of `page_size` and
+                // `[offset, offset + len)` lies inside the reserved `guard` range.
+                let mapped = unsafe {
+                    libc::mmap(
+                        guard.base.as_ptr().add(offset).cast(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
+                        fd.as_raw_fd(),
+                        0,
+                    )
+                };
+                if mapped == libc::MAP_FAILED {
+                    return Err(io::Error::last_os_error());
+                }
+                fds.push(fd);
+                offset += len;
+            }
+            let base = guard.base;
+            std::mem::forget(guard);
+            (base, shard_size, fds)
         };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
         #[cfg(target_os = "linux")]
         // SAFETY: `base..base+size` is the mapping just created above.
         unsafe {
-            let _ = libc::madvise(base, size, libc::MADV_NOHUGEPAGE);
-            if libc::madvise(base, size, libc::MADV_DONTFORK) != 0 {
+            let _ = libc::madvise(base.as_ptr().cast(), size, libc::MADV_NOHUGEPAGE);
+            if libc::madvise(base.as_ptr().cast(), size, libc::MADV_DONTFORK) != 0 {
                 let error = io::Error::last_os_error();
                 crate::dispatch::log_error_contained(|| {
                     tracing::warn!(
@@ -218,9 +327,10 @@ impl BounceMemory {
             }
         }
         Ok(Self {
-            base: NonNull::new(base.cast()).expect("mmap returns a non-null mapping"),
+            base,
             size,
-            fd,
+            shard_size,
+            fds,
             #[cfg(test)]
             lifetime: std::sync::Arc::new(()),
         })
@@ -252,15 +362,19 @@ impl BounceMemory {
         );
         let mut copied = 0;
         while copied < len {
-            let file_off =
-                libc::off_t::try_from(offset + copied).expect("bounce offset fits off_t");
-            // SAFETY: `self.fd` is owned and `pwrite` accesses caller memory
-            // through kernel `copy_from_user`, returning EFAULT on invalid pages.
+            let cur = offset + copied;
+            let shard_idx = cur / self.shard_size;
+            let shard_off = cur % self.shard_size;
+            let step = (len - copied).min(self.shard_size - shard_off);
+            let file_off = libc::off_t::try_from(shard_off).expect("bounce offset fits off_t");
+            // SAFETY: `self.fds[shard_idx]` is owned and `pwrite` accesses
+            // caller memory through kernel `copy_from_user`, returning EFAULT
+            // on invalid pages.
             let written = unsafe {
                 libc::pwrite(
-                    self.fd.as_raw_fd(),
+                    self.fds[shard_idx].as_raw_fd(),
                     (caller_address + copied) as *const libc::c_void,
-                    len - copied,
+                    step,
                     file_off,
                 )
             };
@@ -294,16 +408,19 @@ impl BounceMemory {
         );
         let mut copied = 0;
         while copied < len {
-            let file_off =
-                libc::off_t::try_from(offset + copied).expect("bounce offset fits off_t");
-            // SAFETY: `self.fd` is owned and `pread` writes caller memory
-            // through kernel `copy_to_user`, returning EFAULT on invalid or
-            // read-only pages.
+            let cur = offset + copied;
+            let shard_idx = cur / self.shard_size;
+            let shard_off = cur % self.shard_size;
+            let step = (len - copied).min(self.shard_size - shard_off);
+            let file_off = libc::off_t::try_from(shard_off).expect("bounce offset fits off_t");
+            // SAFETY: `self.fds[shard_idx]` is owned and `pread` writes caller
+            // memory through kernel `copy_to_user`, returning EFAULT on invalid
+            // or read-only pages.
             let read = unsafe {
                 libc::pread(
-                    self.fd.as_raw_fd(),
+                    self.fds[shard_idx].as_raw_fd(),
                     (caller_address + copied) as *mut libc::c_void,
-                    len - copied,
+                    step,
                     file_off,
                 )
             };
@@ -327,7 +444,7 @@ impl BounceMemory {
 
 impl Drop for BounceMemory {
     fn drop(&mut self) {
-        // SAFETY: unmaps the mapping created in `map`; `self.fd` drops after.
+        // SAFETY: unmaps the mapping created in `map`; `self.fds` drop after.
         unsafe {
             libc::munmap(self.base.as_ptr().cast(), self.size);
         }
@@ -373,11 +490,10 @@ impl Memory {
         #[cfg(target_os = "linux")]
         // SAFETY: `base..base+size` is the private mapping just created above
         // (without MAP_POPULATE, so no pages are faulted in yet). Applied to
-        // every `ts_disk::Memory` allocation (io_uring/psync bounce pools and
-        // peer-push staging rings): disable THP so `io_uring_register_buffers`
-        // (`FOLL_LONGTERM`) does not fail on transparent huge pages, and mark
-        // `MADV_DONTFORK` so a child process cannot trigger COW on DMA-pinned
-        // pages.
+        // every `ts_disk::Memory` allocation (such as peer-push staging rings):
+        // disable THP so `io_uring_register_buffers` (`FOLL_LONGTERM`) does not
+        // fail on transparent huge pages, and mark `MADV_DONTFORK` so a child
+        // process cannot trigger COW on DMA-pinned pages.
         unsafe {
             let _ = libc::madvise(base, size, libc::MADV_NOHUGEPAGE);
             if libc::madvise(base, size, libc::MADV_DONTFORK) != 0 {
@@ -583,5 +699,87 @@ mod tests {
         // Isolated rw-p VMA: valid for both directions.
         assert!(check(0x6000, 0x7000, true));
         assert!(check(0x6000, 0x7000, false));
+    }
+
+    #[test]
+    fn bounce_memory_respects_rlimit_fsize_without_sigxfsz() {
+        // Mutating RLIMIT_FSIZE affects the whole process; run in an isolated
+        // subprocess so other tests never see the lowered limit.
+        const SUBPROCESS_ENV: &str = "TS_DISK_RUN_FSIZE_SUBPROCESS";
+        if std::env::var_os(SUBPROCESS_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "memory::tests::bounce_memory_respects_rlimit_fsize_without_sigxfsz",
+                    "--nocapture",
+                ])
+                .env(SUBPROCESS_ENV, "1")
+                .output()
+                .expect("spawn isolated fsize test subprocess");
+            assert!(
+                output.status.success(),
+                "isolated fsize test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // SAFETY: sysconf takes a constant and does not dereference a pointer.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let mut original = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: original is valid writable storage for getrlimit.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut original) },
+            0
+        );
+
+        // 1. Soft limit smaller than one page returns EFBIG cleanly without SIGXFSZ.
+        let tiny = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: original.rlim_max,
+        };
+        // SAFETY: isolated subprocess.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &tiny) }, 0);
+        let err = super::BounceMemory::map(page_size).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
+
+        // 2. Soft limit of 2 pages shards a 4-page BounceMemory cleanly across 2 memfds
+        //    and copies across the shard boundary without SIGXFSZ.
+        let sharded_limit = libc::rlimit {
+            rlim_cur: (2 * page_size) as libc::rlim_t,
+            rlim_max: original.rlim_max,
+        };
+        // SAFETY: isolated subprocess.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &sharded_limit) },
+            0
+        );
+        let bounce = super::BounceMemory::map(4 * page_size).unwrap();
+        assert_eq!(bounce.fds.len(), 2);
+        assert_eq!(bounce.size(), 4 * page_size);
+        let mut src = Memory::map(4 * page_size).unwrap();
+        let dst = Memory::map(4 * page_size).unwrap();
+        let pattern: Vec<u8> = (0..4 * page_size)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        src.write_at(0, &pattern);
+        bounce
+            .copy_from_caller(0, src.address(), pattern.len())
+            .unwrap();
+        // Verify mapped memory reflects sharded pwrite across the shard boundary.
+        let mapped_view =
+            // SAFETY: bounce mapping is valid for 4 * page_size bytes.
+            unsafe { std::slice::from_raw_parts(bounce.address() as *const u8, pattern.len()) };
+        assert_eq!(mapped_view, pattern.as_slice());
+        // Copy back across the shard boundary via pread.
+        bounce
+            .copy_to_caller(page_size, dst.address(), 2 * page_size)
+            .unwrap();
+        let mut out = vec![0u8; 2 * page_size];
+        dst.read_at(0, &mut out);
+        assert_eq!(out, &pattern[page_size..3 * page_size]);
     }
 }

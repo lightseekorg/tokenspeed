@@ -188,9 +188,9 @@ drained fault (`BackendBreakdown`, `WorkerPanic`, or `CallbackPanic`) for which
 `CloseError::is_memory_safe_to_unmap()` is true, and memory ownership leases
 attached via `Executor::retain_until_retired` (such as the peer staging ring and
 Host pool reference) are released. Caught worker and callback panics are logged
-in unwind-contained guards, and opaque secondary or already-unwinding panic
-payloads are forgotten rather than running arbitrary user destructors on worker
-or shutdown paths. A completion callback panic on the `io_uring` worker closes
+in unwind-contained guards, and opaque caught, secondary, or already-unwinding
+panic payloads are forgotten rather than running arbitrary user destructors on
+worker or shutdown paths. A completion callback panic on the `io_uring` worker closes
 admission, cancels queued work, and drains any already-submitted in-flight data
 SQEs (delivering their completions) before retiring the wake poll, unregistering
 fixed buffers, and reporting `CloseError::WorkerPanic` if all I/O and teardown

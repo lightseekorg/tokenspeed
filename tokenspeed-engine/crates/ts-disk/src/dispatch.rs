@@ -48,6 +48,7 @@ pub(crate) type Finished = Vec<(Done, JobReport)>;
 
 /// Deliver the whole batch before propagating a callback panic. Returns true
 /// if a panic was caught while the reporting thread was already unwinding.
+#[cfg(test)]
 pub(crate) fn report(finished: Finished) -> bool {
     report_with_on_panic(finished, || {})
 }
@@ -55,7 +56,7 @@ pub(crate) fn report(finished: Finished) -> bool {
 /// Like [`report`], invoking `on_panic` as soon as each callback panic is
 /// caught so callers can record fault state before later callbacks run.
 pub(crate) fn report_with_on_panic(finished: Finished, on_panic: impl FnMut()) -> bool {
-    let Some(payload) = report_catching_with_on_panic(finished, on_panic, discard_panic) else {
+    let Some(payload) = report_catching_with_on_panic(finished, on_panic) else {
         return false;
     };
     if !thread::panicking() {
@@ -67,23 +68,22 @@ pub(crate) fn report_with_on_panic(finished: Finished, on_panic: impl FnMut()) -
             "disk completion callback panicked while thread is already unwinding"
         );
     });
-    discard_panic(payload);
+    forget_opaque_panic(payload);
     true
 }
 
 /// Deliver every callback in `finished` without unwinding, returning the first
 /// caught panic payload (if any) so callers can drain in-flight kernel I/O
-/// before resuming the unwind. Secondary panic payloads are forgotten via
-/// [`forget_opaque_panic`] rather than running arbitrary user destructors on
-/// the worker thread before sibling I/O retires.
+/// before resuming the unwind or forgetting the payload. Secondary panic
+/// payloads are forgotten via [`forget_opaque_panic`] rather than running
+/// arbitrary user destructors on worker or shutdown paths.
 pub(crate) fn report_catching(finished: Finished) -> Option<Box<dyn std::any::Any + Send>> {
-    report_catching_with_on_panic(finished, || {}, forget_opaque_panic)
+    report_catching_with_on_panic(finished, || {})
 }
 
-fn report_catching_with_on_panic(
+pub(crate) fn report_catching_with_on_panic(
     finished: Finished,
     mut on_panic: impl FnMut(),
-    mut dispose_secondary: impl FnMut(Box<dyn std::any::Any + Send>),
 ) -> Option<Box<dyn std::any::Any + Send>> {
     let mut first_panic = None;
     for (done, report) in finished {
@@ -98,7 +98,7 @@ fn report_catching_with_on_panic(
                         "additional disk completion callback panicked"
                     );
                 });
-                dispose_secondary(payload);
+                forget_opaque_panic(payload);
             }
         }
     }
@@ -124,8 +124,8 @@ pub(crate) fn log_error_contained(log: impl FnOnce()) {
 }
 
 /// Release standard string panic payloads while leaking arbitrary user payload
-/// types so teardown threads (such as the reaper) never run user destructors
-/// or install thread-local destructors.
+/// types so worker, reaper, and shutdown paths never run arbitrary user
+/// destructors or install thread-local destructors.
 pub(crate) fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
     match payload.downcast::<String>() {
         Ok(msg) => drop(msg),
@@ -133,27 +133,6 @@ pub(crate) fn forget_opaque_panic(payload: Box<dyn std::any::Any + Send>) {
             Ok(msg) => drop(msg),
             Err(payload) => std::mem::forget(payload),
         },
-    }
-}
-
-pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
-    // Caller-side disposal: run Drop inside catch_unwind so a panicking
-    // destructor cannot double-panic, and forget any secondary opaque payload.
-    if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-        let msg = if let Some(&s) = secondary.downcast_ref::<&'static str>() {
-            std::borrow::Cow::Borrowed(s)
-        } else if let Some(s) = secondary.downcast_ref::<String>() {
-            std::borrow::Cow::Owned(s.clone())
-        } else {
-            std::borrow::Cow::Borrowed("<non-string panic payload>")
-        };
-        forget_opaque_panic(secondary);
-        log_error_contained(|| {
-            tracing::error!(
-                panic = msg.as_ref(),
-                "disk panic payload panicked during Drop; leaking payload"
-            );
-        });
     }
 }
 
@@ -327,8 +306,14 @@ impl Queues {
     }
 
     /// Refuse new jobs and cancel every queued chunk; what is in flight
-    /// still retires.
+    /// still retires. Idempotent once queues are already closing (for example
+    /// after `stop_admission_on_breakdown` closed admission before draining
+    /// already-issued chunks, so a concurrent `close` does not overwrite their
+    /// completion outcomes).
     pub(crate) fn close(&mut self) -> Finished {
+        if self.closing {
+            return Vec::new();
+        }
         self.closing = true;
         self.reads.clear();
         self.writes.clear();
@@ -352,6 +337,32 @@ impl Queues {
     fn break_down(&mut self) -> Finished {
         self.broken = true;
         self.close()
+    }
+
+    /// Publish backend breakdown and stop admitting or queuing new work before
+    /// draining already-submitted in-flight chunks. Jobs that still have queued
+    /// chunks are cancelled; jobs whose chunks are already entirely in flight
+    /// keep their completion results when drained.
+    fn stop_admission_on_breakdown(&mut self) -> Finished {
+        self.broken = true;
+        self.closing = true;
+        self.reads.clear();
+        self.writes.clear();
+        self.backlog.clear();
+        let jobs: Vec<u64> = self
+            .jobs
+            .iter_mut()
+            .filter_map(|(&job, entry)| {
+                if entry.queued > 0 {
+                    entry.cancelled = true;
+                    entry.queued = 0;
+                }
+                (entry.inflight == 0).then_some(job)
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|job| self.end_if_retired(job))
+            .collect()
     }
 
     pub(crate) fn has_inflight(&self) -> bool {
@@ -477,6 +488,20 @@ impl Shared {
         // The worker can still retire chunks that no kernel request owns.
         for chunk in unsubmitted {
             finished.extend(queues.finish(chunk, Ok(())));
+        }
+        drop(queues);
+        self.wake();
+        finished
+    }
+
+    pub(crate) fn stop_admission_on_breakdown(
+        &self,
+        unsubmitted: impl IntoIterator<Item = Chunk>,
+    ) -> Finished {
+        let mut queues = self.queues.lock();
+        let mut finished = queues.stop_admission_on_breakdown();
+        for chunk in unsubmitted {
+            finished.extend(queues.finish(chunk, Err(IoError::Cancelled)));
         }
         drop(queues);
         self.wake();

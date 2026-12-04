@@ -569,6 +569,9 @@ impl Executor {
         file: Arc<DiskFile>,
         ring: uring::Ring,
     ) -> Result<(), StartError> {
+        // Keep `file` alive until after `spawn` returns so a rejected closure
+        // drops `ring` before the last `DiskFile` handle on startup rollback.
+        let _file_guard = file.clone();
         self.spawn("ts-disk-uring".to_owned(), move |shared| {
             let _file = RingFile {
                 file: Some(file),
@@ -751,25 +754,16 @@ impl Executor {
                         state.failure.get_or_insert(CloseError::CallbackPanic);
                         self.lifecycle.changed.notify_all();
                     };
-                    let panicked =
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            dispatch::report_with_on_panic(finished, record_panic)
-                        })) {
-                            Ok(panicked) => panicked,
-                            Err(payload) => {
-                                record_panic();
-                                dispatch::log_error_contained(|| {
-                                    tracing::error!(
-                                        panic = dispatch::panic_message(payload.as_ref()),
-                                        "disk cancellation callback panicked during close"
-                                    );
-                                });
-                                dispatch::discard_panic(payload);
-                                true
-                            }
-                        };
-                    if panicked {
-                        record_panic();
+                    if let Some(payload) =
+                        dispatch::report_catching_with_on_panic(finished, record_panic)
+                    {
+                        dispatch::log_error_contained(|| {
+                            tracing::error!(
+                                panic = dispatch::panic_message(payload.as_ref()),
+                                "disk cancellation callback panicked during close"
+                            );
+                        });
+                        dispatch::forget_opaque_panic(payload);
                     }
                 }
             }
@@ -986,7 +980,16 @@ impl Drop for ExitNotice<'_> {
     fn drop(&mut self) {
         let panicking = thread::panicking();
         if panicking {
-            dispatch::report(self.shared.break_down([], []));
+            let finished = self.shared.break_down([], []);
+            if let Some(extra) = dispatch::report_catching(finished) {
+                dispatch::log_error_contained(|| {
+                    tracing::error!(
+                        panic = dispatch::panic_message(extra.as_ref()),
+                        "disk cancellation callback panicked during worker exit"
+                    );
+                });
+                dispatch::forget_opaque_panic(extra);
+            }
         }
         let unretired = self.shared.unretired();
         if unretired || panicking {
@@ -1326,7 +1329,9 @@ mod tests {
             cancelled.recv_timeout(timeout).unwrap(),
             Err(IoError::Cancelled)
         );
-        dropped.recv_timeout(timeout).unwrap();
+        // Opaque caught panic payloads are forgotten on shutdown rather than
+        // running arbitrary (potentially blocking or panicking) user Drop.
+        assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(
             closed.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -1386,7 +1391,7 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer panic"));
-        dropped.try_recv().unwrap();
+        assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(
             lifecycle.state.lock().failure,
             Some(CloseError::CallbackPanic)
@@ -2034,5 +2039,79 @@ mod tests {
             *subscriber.nested_result.lock(),
             Some(Err(CloseError::ReaperFailed))
         );
+    }
+
+    #[test]
+    fn close_forgets_secondary_blocking_panic_payload_before_running_later_callbacks() {
+        struct BlockingDrop {
+            wait_for_third: mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.wait_for_third.recv();
+            }
+        }
+
+        let (executor, _) = executor_with_worker(|_| {});
+        let (third_tx, third_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        // Callback 1 panics with a string; callback 2 panics with a payload
+        // whose Drop waits for callback 3. Callback 2's opaque payload must be
+        // forgotten so callback 3 still runs and close() does not deadlock.
+        queue_write(&executor, |_| panic!("first callback panic"));
+        queue_write(&executor, move |_| {
+            panic::panic_any(BlockingDrop {
+                wait_for_third: third_rx,
+            });
+        });
+        queue_write(&executor, move |report| {
+            let _ = third_tx.send(());
+            done_tx.send(report.outcome).unwrap();
+        });
+
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::CallbackPanic);
+        assert!(err.is_memory_safe_to_unmap());
+        assert_eq!(done_rx.try_recv().unwrap(), Err(IoError::Cancelled));
+    }
+
+    #[test]
+    fn exit_notice_forgets_blocking_opaque_cancellation_panic_payload() {
+        struct BlockingDrop {
+            wait_for_close: mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.wait_for_close.recv();
+            }
+        }
+
+        let (go_tx, go_rx) = mpsc::channel();
+        let (close_done_tx, close_done_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let (executor, _) = executor_with_worker(move |_| {
+            go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            panic!("worker panicked into ExitNotice");
+        });
+
+        queue_write(&executor, move |_| {
+            panic::panic_any(BlockingDrop {
+                wait_for_close: close_done_rx,
+            });
+        });
+        queue_write(&executor, move |report| {
+            second_tx.send(report.outcome).unwrap();
+        });
+
+        go_tx.send(()).unwrap();
+        assert_eq!(
+            second_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(err.is_memory_safe_to_unmap());
+        let _ = close_done_tx.send(());
     }
 }

@@ -108,6 +108,19 @@ struct FixedCandidate {
     buffer: libc::iovec,
 }
 
+enum RegistrationError {
+    Register(io::Error),
+    Unregister(io::Error),
+}
+
+impl RegistrationError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Register(error) | Self::Unregister(error) => error,
+        }
+    }
+}
+
 struct Buffers {
     piece_routes: Vec<PieceRoute>,
     bounce_pool: Option<BounceMemory>,
@@ -116,10 +129,30 @@ struct Buffers {
 }
 
 impl Buffers {
+    #[cfg(test)]
     fn register(
         buffers: &[libc::iovec],
         depth: usize,
         max_io_bytes: usize,
+        register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
+        unregister: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut bounce_pool = None;
+        Self::register_with_pool(
+            buffers,
+            depth,
+            max_io_bytes,
+            &mut bounce_pool,
+            register,
+            unregister,
+        )
+    }
+
+    fn register_with_pool(
+        buffers: &[libc::iovec],
+        depth: usize,
+        max_io_bytes: usize,
+        bounce_pool: &mut Option<BounceMemory>,
         mut register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
         mut unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
@@ -152,7 +185,15 @@ impl Buffers {
                 if error.raw_os_error() == Some(libc::EFAULT)
                     || is_unfixed_fallback_errno(error.raw_os_error()) =>
             {
-                Self::register_per_piece(buffers, depth, max_io_bytes, error, register, unregister)
+                Self::register_per_piece(
+                    buffers,
+                    depth,
+                    max_io_bytes,
+                    error,
+                    bounce_pool,
+                    register,
+                    unregister,
+                )
             }
             Err(error) => Err(error),
         }
@@ -163,14 +204,17 @@ impl Buffers {
         depth: usize,
         max_io_bytes: usize,
         error: io::Error,
+        bounce_pool: &mut Option<BounceMemory>,
         mut register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
         mut unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut probes = buffers
             .iter()
-            .map(|&buffer| probe_piece(buffer, ALIGNMENT, &mut register, &mut unregister))
+            .map(|&buffer| {
+                probe_piece(buffer, ALIGNMENT, &mut register, &mut unregister)
+                    .map_err(RegistrationError::into_io)
+            })
             .collect::<io::Result<Vec<_>>>()?;
-        let mut bounce_pool = None;
         let mut bounce_eligible: Option<bool> = None;
         let mut full_probed = false;
         let mut fixed = loop {
@@ -186,7 +230,7 @@ impl Buffers {
                 })
                 .collect();
             if bounce_pool.is_none() && probes.contains(&PieceProbe::NeedsBounce) {
-                bounce_pool = Some(map_bounce_pool(depth, max_io_bytes)?);
+                *bounce_pool = Some(map_bounce_pool(depth, max_io_bytes)?);
             }
             // io_uring limits a fixed iovec to 1 GiB. Larger pools can still
             // serve ordinary reads and writes. When direct pieces are also
@@ -211,7 +255,8 @@ impl Buffers {
                         candidate.buffer.iov_len,
                         &mut register,
                         &mut unregister,
-                    )?;
+                    )
+                    .map_err(RegistrationError::into_io)?;
                     let eligible =
                         matches!(probe, PieceProbe::ConfirmedDirect | PieceProbe::FirstPage);
                     bounce_eligible = Some(eligible);
@@ -232,7 +277,8 @@ impl Buffers {
                 for (&buffer, probe) in buffers.iter().zip(&mut probes) {
                     if *probe == PieceProbe::FirstPage {
                         *probe =
-                            probe_piece(buffer, buffer.iov_len, &mut register, &mut unregister)?;
+                            probe_piece(buffer, buffer.iov_len, &mut register, &mut unregister)
+                                .map_err(RegistrationError::into_io)?;
                     }
                 }
                 full_probed = true;
@@ -252,31 +298,29 @@ impl Buffers {
                     candidates.truncate(count);
                     break candidates;
                 }
-                Err(error)
+                Err(RegistrationError::Unregister(error)) => return Err(error),
+                Err(RegistrationError::Register(error))
                     if error.raw_os_error() == Some(libc::EFAULT)
                         && candidates.len() == 1
                         && candidates[0].piece_index.is_none() =>
                 {
                     break Vec::new();
                 }
-                Err(error)
+                Err(RegistrationError::Register(error))
                     if has_partial_probes && is_mapping_eligibility_errno(error.raw_os_error()) =>
                 {
                     // A first-page probe can miss a mapping boundary or
                     // unsupported VMA within a piece.
                     for (&buffer, probe) in buffers.iter().zip(&mut probes) {
                         if *probe == PieceProbe::FirstPage {
-                            *probe = probe_piece(
-                                buffer,
-                                buffer.iov_len,
-                                &mut register,
-                                &mut unregister,
-                            )?;
+                            *probe =
+                                probe_piece(buffer, buffer.iov_len, &mut register, &mut unregister)
+                                    .map_err(RegistrationError::into_io)?;
                         }
                     }
                     full_probed = true;
                 }
-                Err(error) => return Err(error),
+                Err(RegistrationError::Register(error)) => return Err(error),
             }
         };
 
@@ -311,7 +355,7 @@ impl Buffers {
         });
         Ok(Self {
             piece_routes,
-            bounce_pool,
+            bounce_pool: bounce_pool.take(),
             bounce_route,
             registered_fixed: !fixed.is_empty(),
         })
@@ -379,12 +423,12 @@ fn probe_piece(
     probe_bytes: usize,
     register: &mut impl FnMut(&[libc::iovec]) -> io::Result<()>,
     unregister: &mut impl FnMut() -> io::Result<()>,
-) -> io::Result<PieceProbe> {
+) -> Result<PieceProbe, RegistrationError> {
     let full_piece = buffer.iov_len <= probe_bytes;
     buffer.iov_len = buffer.iov_len.min(probe_bytes);
     match register(&[buffer]) {
         Ok(()) => {
-            unregister()?;
+            unregister().map_err(RegistrationError::Unregister)?;
             if full_piece {
                 Ok(PieceProbe::ConfirmedDirect)
             } else {
@@ -394,7 +438,7 @@ fn probe_piece(
         Err(error) => match error.raw_os_error() {
             Some(libc::EFAULT) => Ok(PieceProbe::NeedsBounce),
             errno if is_unfixed_fallback_errno(errno) => Ok(PieceProbe::Unprobed),
-            _ => Err(error),
+            _ => Err(RegistrationError::Register(error)),
         },
     }
 }
@@ -412,7 +456,7 @@ fn register_candidates(
     probe_on_mapping_error: bool,
     register: &mut impl FnMut(&[libc::iovec]) -> io::Result<()>,
     unregister: &mut impl FnMut() -> io::Result<()>,
-) -> io::Result<usize> {
+) -> Result<usize, RegistrationError> {
     if candidates.is_empty() {
         return Ok(0);
     }
@@ -430,7 +474,7 @@ fn register_candidates(
         match try_register(candidates) {
             Ok(()) => return Ok(candidates.len()),
             Err(error) if treat_as_capacity_fallback(error.raw_os_error()) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(RegistrationError::Register(error)),
         }
     }
     candidates.sort_unstable_by_key(|candidate| (candidate.buffer.iov_len, candidate.piece_index));
@@ -443,11 +487,11 @@ fn register_candidates(
             Ok(()) if mid == hi => return Ok(mid),
             Ok(()) => {
                 best = mid;
-                unregister()?;
+                unregister().map_err(RegistrationError::Unregister)?;
                 lo = mid + 1;
             }
             Err(error) if treat_as_capacity_fallback(error.raw_os_error()) => hi = mid - 1,
-            Err(error) => return Err(error),
+            Err(error) => return Err(RegistrationError::Register(error)),
         }
     }
     // Memlock pressure may have changed since we released the best trial.
@@ -455,7 +499,7 @@ fn register_candidates(
         match try_register(&candidates[..best]) {
             Ok(()) => break,
             Err(error) if treat_as_capacity_fallback(error.raw_os_error()) => best -= 1,
-            Err(error) => return Err(error),
+            Err(error) => return Err(RegistrationError::Register(error)),
         }
     }
     Ok(best)
@@ -531,6 +575,15 @@ impl Requests {
             .chain(self.to_issue.drain(..))
             .map(|inflight| inflight.chunk);
         shared.break_down(self.outcomes.drain(..), unsubmitted)
+    }
+
+    fn stop_admission_on_breakdown(&mut self, shared: &Shared) -> dispatch::Finished {
+        let unsubmitted = self
+            .retries
+            .drain(..)
+            .chain(self.to_issue.drain(..))
+            .map(|inflight| inflight.chunk);
+        shared.stop_admission_on_breakdown(unsubmitted)
     }
     fn reclaim_reaped(&mut self, wake_poll_armed: &mut bool) {
         if let Some((slot, inflight)) = self.active_completion.take() {
@@ -728,12 +781,37 @@ impl Ring {
         pieces: &Pieces,
         depth: usize,
         max_io_bytes: usize,
-        mut register: impl FnMut(&IoUring, &[libc::iovec]) -> io::Result<()>,
+        register: impl FnMut(&IoUring, &[libc::iovec]) -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::with_buffer_ops(file, pieces, depth, max_io_bytes, register, |ring| {
+            ring.submitter().unregister_buffers()
+        })
+    }
+
+    fn with_buffer_ops(
+        file: &DiskFile,
+        pieces: &Pieces,
+        depth: usize,
+        max_io_bytes: usize,
+        mut register: impl FnMut(&IoUring, &[libc::iovec]) -> io::Result<()>,
+        mut unregister: impl FnMut(&IoUring) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        /// Owns the never-submitted startup ring and bounce pool in drop order:
+        /// `ring` closes first so any trial fixed-buffer registration is
+        /// released synchronously before `bounce_pool` unmaps its memfd(s).
+        struct StartupRing {
+            ring: Option<IoUring>,
+            bounce_pool: Option<BounceMemory>,
+        }
+
         // One entry beyond the data requests for the armed wake-up poll.
         let entries = u32::try_from((depth + 1).next_power_of_two())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let (ring, r_disabled) = build_ring(entries)?;
+        let mut startup = StartupRing {
+            ring: Some(ring),
+            bounce_pool: None,
+        };
         let iovecs: Vec<libc::iovec> = pieces
             .iter()
             .map(|(start, end)| libc::iovec {
@@ -741,15 +819,17 @@ impl Ring {
                 iov_len: end - start,
             })
             .collect();
-        let buffers = Buffers::register(
+        let ring_ref = startup.ring.as_ref().expect("startup ring initialized");
+        let buffers = Buffers::register_with_pool(
             &iovecs,
             depth,
             max_io_bytes,
-            |iovecs| register(&ring, iovecs),
-            || ring.submitter().unregister_buffers(),
+            &mut startup.bounce_pool,
+            |iovecs| register(ring_ref, iovecs),
+            || unregister(ring_ref),
         )?;
         Ok(Self {
-            ring: Some(ring),
+            ring: startup.ring.take(),
             fd: file.raw_fd(),
             depth,
             max_io_bytes,
@@ -1100,7 +1180,39 @@ impl Ring {
             });
             if let Some(error) = wake_error {
                 let pending: Vec<_> = requests.reaped.drain(..).collect();
+                // Publish backend breakdown and close admission before waiting
+                // on in-flight data CQEs so new submissions immediately fail
+                // with Closed while already-issued chunks retain their results.
+                let cancelled = requests.stop_admission_on_breakdown(shared);
+                let mut callback_panic = dispatch::report_catching(cancelled);
                 self.drain_inflight(shared, requests, pending);
+                let mut drained = Vec::new();
+                if !requests.outcomes.is_empty() {
+                    let mut queues = shared.queues.lock();
+                    for (chunk, outcome) in requests.outcomes.drain(..) {
+                        drained.extend(queues.finish(chunk, outcome));
+                    }
+                }
+                shared.work.notify_all();
+                if let Some(extra) = dispatch::report_catching(drained) {
+                    if callback_panic.is_none() {
+                        callback_panic = Some(extra);
+                    } else {
+                        dispatch::log_error_contained(|| {
+                            tracing::error!(
+                                panic = dispatch::panic_message(extra.as_ref()),
+                                "additional disk completion callback panicked while draining after wake failure"
+                            );
+                        });
+                        dispatch::forget_opaque_panic(extra);
+                    }
+                }
+                if let Some(payload) = callback_panic {
+                    dispatch::log_error_contained(|| {
+                        tracing::error!(%error, "io_uring broke down");
+                    });
+                    return Ok(Some(payload));
+                }
                 return Err(error);
             }
             while let Some((user_data, result)) = requests.reaped.pop_front() {
@@ -2184,12 +2296,66 @@ mod tests {
             unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut original) },
             0
         );
+
+        // Find the smallest page-aligned RLIMIT_MEMLOCK budget that fits ring
+        // creation (which Linux < 5.12 charges against RLIMIT_MEMLOCK) plus a
+        // 1-page fixed buffer, while rejecting a 2-page fixed buffer with ENOMEM.
+        let entries = u32::try_from((DEPTH + 1).next_power_of_two()).unwrap();
+        let probe_mem = Memory::map(2 * page_size).unwrap();
+        let one_page_iov = [libc::iovec {
+            iov_base: probe_mem.address() as *mut libc::c_void,
+            iov_len: page_size,
+        }];
+        let two_page_iov = [libc::iovec {
+            iov_base: probe_mem.address() as *mut libc::c_void,
+            iov_len: 2 * page_size,
+        }];
+        let max_probe_pages = if original.rlim_cur == libc::RLIM_INFINITY {
+            64usize
+        } else {
+            usize::try_from(original.rlim_cur / page_size as libc::rlim_t)
+                .unwrap_or(64)
+                .min(64)
+        };
+        let mut chosen_budget = None;
+        for pages in 1..=max_probe_pages {
+            let budget = (pages * page_size) as libc::rlim_t;
+            let limit = libc::rlimit {
+                rlim_cur: budget,
+                rlim_max: original.rlim_max,
+            };
+            // SAFETY: isolated subprocess; safe to adjust the soft limit here.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
+            let Ok((probe_ring, _)) = build_ring(entries) else {
+                continue;
+            };
+            // SAFETY: `probe_mem` stays mapped across register/unregister.
+            let one_ok = unsafe { probe_ring.submitter().register_buffers(&one_page_iov) }.is_ok();
+            if one_ok {
+                let _ = probe_ring.submitter().unregister_buffers();
+                // SAFETY: `probe_mem` stays mapped across register/unregister.
+                let two_res = unsafe { probe_ring.submitter().register_buffers(&two_page_iov) };
+                if two_res.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::ENOMEM) {
+                    chosen_budget = Some(budget);
+                    break;
+                }
+                if two_res.is_ok() {
+                    let _ = probe_ring.submitter().unregister_buffers();
+                }
+            }
+        }
+        let Some(budget) = chosen_budget else {
+            // Environment does not enforce a 1-vs-2 page RLIMIT_MEMLOCK split
+            // (e.g. insufficient inherited limit or non-RLIMIT accounting).
+            return;
+        };
         let limit = libc::rlimit {
-            rlim_cur: page_size as libc::rlim_t,
+            rlim_cur: budget,
             rlim_max: original.rlim_max,
         };
-        // SAFETY: isolated subprocess; safe to lower the soft limit here.
+        // SAFETY: isolated subprocess; keep the exact calibrated soft limit.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
+        drop(probe_mem);
 
         let scratch = ScratchFile::new("memlock-subset");
         let file = DiskFile::create(&scratch.0, (3 * page_size) as u64).unwrap();
@@ -3737,15 +3903,11 @@ mod tests {
         let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
         let (sibling_tx, sibling_rx) = mpsc::channel();
         let (third_done_tx, third_done_rx) = mpsc::channel();
-        let sibling_rx = parking_lot::Mutex::new(Some(sibling_rx));
+        let sibling_rx = Arc::new(parking_lot::Mutex::new(Some(sibling_rx)));
         let first_panic = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for idx in 0..2 {
             let first_panic = first_panic.clone();
-            let rx_slot = if idx == 1 {
-                sibling_rx.lock().take()
-            } else {
-                None
-            };
+            let sibling_rx = sibling_rx.clone();
             executor
                 .submit(
                     read_job(
@@ -3754,14 +3916,15 @@ mod tests {
                         ALIGNMENT,
                     ),
                     move |_| {
+                        // Whichever callback runs first panics with a string;
+                        // whichever runs second always panics with BlockingDrop
+                        // so secondary-payload disposal is exercised regardless
+                        // of CQE completion order.
                         if first_panic.swap(true, Ordering::SeqCst) {
-                            if let Some(wait_for_sibling) = rx_slot {
-                                std::panic::panic_any(BlockingDrop { wait_for_sibling });
-                            }
-                            panic!("second panic");
-                        }
-                        if let Some(wait_for_sibling) = rx_slot {
-                            // Even if read 1 runs first, still exercise opaque payload.
+                            let wait_for_sibling = sibling_rx
+                                .lock()
+                                .take()
+                                .expect("second panicking callback takes BlockingDrop");
                             std::panic::panic_any(BlockingDrop { wait_for_sibling });
                         }
                         panic!("first panic");
@@ -3786,6 +3949,10 @@ mod tests {
         assert_eq!(
             third_done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             Err(IoError::Cancelled)
+        );
+        assert!(
+            sibling_rx.lock().is_none(),
+            "secondary BlockingDrop panic payload must have been raised"
         );
         let err = executor.close(Duration::from_secs(10)).unwrap_err();
         assert_eq!(err, CloseError::WorkerPanic);
@@ -4133,21 +4300,27 @@ mod tests {
                 u.store(true, Ordering::SeqCst);
                 Ok(())
             }));
-            let mut waits = 0usize;
-            ring.wait = Some(Box::new(move |ring, _| {
-                waits += 1;
-                match waits {
+            let wait_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wait_calls_hook = wait_calls.clone();
+            ring.wait = Some(Box::new(move |ring, completion_batch_size| {
+                let call = wait_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                match call {
                     1 => {
                         // Leave PollAdd unsubmitted in the SQ and break down.
                         Err(io::Error::from_raw_os_error(libc::EIO))
                     }
                     2 => {
-                        // First retire_wake_poll enter submits PollAdd and
-                        // returns Ok(1) without waiting (like EINTR in wait).
+                        // First retire_wake_poll enter submits PollAdd and returns
+                        // Ok(1) while suppressing CQE visibility so the retry
+                        // branch must run and reach wait #3.
+                        *completion_batch_size = 0;
                         let submitted = ring.submit()?;
                         Ok(submitted.max(1))
                     }
-                    _ => ring.submit_and_wait(1),
+                    _ => {
+                        *completion_batch_size = usize::MAX;
+                        ring.submit_and_wait(1)
+                    }
                 }
             }));
             let (executor, shared) = ring_executor(&file, &pieces);
@@ -4158,6 +4331,10 @@ mod tests {
             assert_eq!(err, CloseError::BackendBreakdown);
             assert!(err.is_memory_safe_to_unmap());
             assert!(unregistered.load(Ordering::SeqCst));
+            assert!(
+                wait_calls.load(Ordering::SeqCst) >= 3,
+                "retire_wake_poll must retry after Ok(submitted > 0) with zero CQEs"
+            );
             assert!(!shared.unretired());
             assert!(file_lifetime.upgrade().is_none());
         }
@@ -4170,10 +4347,11 @@ mod tests {
             let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
             let mut ring = unfixed_ring(&file, &pieces, false);
             ring.completion_batch_size = 1;
-            let mut waits = 0usize;
-            ring.wait = Some(Box::new(move |ring, _| {
-                waits += 1;
-                match waits {
+            let wait_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wait_calls_hook = wait_calls.clone();
+            ring.wait = Some(Box::new(move |ring, completion_batch_size| {
+                let call = wait_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                match call {
                     1 => {
                         // Submit only PollAdd + read 0; leave read 1 in the SQ.
                         // SAFETY: 3 SQEs (PollAdd + 2 reads) were staged.
@@ -4188,11 +4366,16 @@ mod tests {
                     }
                     2 => {
                         // First drain_inflight call submits read 1 and returns
-                        // Ok(1) without waiting for its CQE.
+                        // Ok(1) while suppressing CQE visibility so the retry
+                        // branch must run and reach wait #3.
+                        *completion_batch_size = 0;
                         let submitted = ring.submit()?;
                         Ok(submitted.max(1))
                     }
-                    _ => ring.submit_and_wait(1),
+                    _ => {
+                        *completion_batch_size = usize::MAX;
+                        ring.submit_and_wait(1)
+                    }
                 }
             }));
             let (executor, shared) = ring_executor(&file, &pieces);
@@ -4223,8 +4406,215 @@ mod tests {
             let err = executor.close(Duration::from_secs(10)).unwrap_err();
             assert_eq!(err, CloseError::WorkerPanic);
             assert!(err.is_memory_safe_to_unmap());
+            assert!(
+                wait_calls.load(Ordering::SeqCst) >= 3,
+                "drain_inflight must retry after Ok(submitted > 0) with zero CQEs"
+            );
             assert!(!shared.unretired());
             assert!(file_lifetime.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn wake_error_closes_admission_and_sets_broken_before_drain_completes() {
+        let scratch = ScratchFile::new("wake-error-closes-before-drain");
+        let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+        let payload = vec![0x6b; ALIGNMENT];
+        std::fs::write(&scratch.0, &payload).unwrap();
+        let memory = Memory::map(2 * ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = unfixed_ring(&file, &pieces, true);
+        ring.completion_batch_size = 0;
+        ring.injected_completion = Some((WAKE_UP, -libc::EIO));
+
+        let (in_drain_tx, in_drain_rx) = mpsc::channel();
+        let (release_drain_tx, release_drain_rx) = mpsc::channel();
+        let mut waits = 0usize;
+        ring.wait = Some(Box::new(move |ring, completion_batch_size| {
+            waits += 1;
+            if waits == 1 {
+                // Submit the in-flight data read without reaping its CQE yet.
+                return ring.submit();
+            }
+            if waits == 2 {
+                // Block inside drain_inflight until the test verifies that
+                // admission is already closed and broken() is already true.
+                in_drain_tx.send(()).unwrap();
+                release_drain_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                *completion_batch_size = usize::MAX;
+            }
+            ring.submit_and_wait(1)
+        }));
+
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 1,
+                write_depth: 1,
+            },
+            Some(new_eventfd().unwrap()),
+        ));
+        let executor = Executor::new(shared.clone(), pieces, file.size(), ALIGNMENT);
+        let (inflight_tx, inflight_rx) = mpsc::channel();
+        let (queued_tx, queued_rx) = mpsc::channel();
+        // Job 1 occupies the single in-flight slot; Job 2 stays queued.
+        executor
+            .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                inflight_tx.send(report.outcome).unwrap();
+            })
+            .unwrap();
+        executor
+            .submit(
+                read_job(memory.address() + ALIGNMENT, ALIGNMENT, ALIGNMENT),
+                move |report| {
+                    queued_tx.send(report.outcome).unwrap();
+                },
+            )
+            .unwrap();
+        drain_eventfd(shared.eventfd.as_ref().unwrap().as_raw_fd()).unwrap();
+        let file_lifetime = spawn_ring(&executor, file, ring);
+
+        // Wait until the worker is blocked inside drain_inflight.
+        in_drain_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(executor.broken());
+        assert_eq!(
+            queued_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(IoError::Cancelled)
+        );
+        assert_eq!(
+            executor.submit(read_job(memory.address(), 0, ALIGNMENT), |_| {}),
+            Err(SubmitError::Closed)
+        );
+
+        // Release the blocked drain: the already-issued read must still report Ok(()).
+        release_drain_tx.send(()).unwrap();
+        assert_eq!(
+            inflight_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ok(())
+        );
+        let mut actual = vec![0u8; ALIGNMENT];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, payload);
+
+        let err = executor.close(Duration::from_secs(10)).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
+        assert!(!shared.unretired());
+        assert!(file_lifetime.upgrade().is_none());
+    }
+
+    #[test]
+    fn startup_probe_and_trial_unregister_failure_skips_reprobe_and_rolls_back_ring_first() {
+        let scratch = ScratchFile::new("startup-unregister-rollback");
+        let file = DiskFile::create(&scratch.0, (4 * ALIGNMENT) as u64).unwrap();
+        let memory = Memory::map(4 * ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[
+            (memory.address(), 2 * ALIGNMENT),
+            (memory.address() + 2 * ALIGNMENT, 2 * ALIGNMENT),
+        ])
+        .unwrap();
+
+        // 1. Unregister failure with EPERM during a prefix trial must NOT be
+        //    misclassified as a mapping-eligibility error or trigger another
+        //    registration attempt while FirstPage probes remain.
+        {
+            let memory3 = Memory::map(6 * ALIGNMENT).unwrap();
+            let pieces3 = Pieces::new(&[
+                (memory3.address(), 2 * ALIGNMENT),
+                (memory3.address() + 2 * ALIGNMENT, 2 * ALIGNMENT),
+                (memory3.address() + 4 * ALIGNMENT, 2 * ALIGNMENT),
+            ])
+            .unwrap();
+            let register_calls = std::cell::Cell::new(0usize);
+            let unregister_calls = std::cell::Cell::new(0usize);
+            let saw_register_after_unregister_err = std::cell::Cell::new(false);
+            let unregister_failed = std::cell::Cell::new(false);
+            let err = Ring::with_buffer_ops(
+                &file,
+                &pieces3,
+                2,
+                ALIGNMENT,
+                |_, iovecs| {
+                    register_calls.set(register_calls.get() + 1);
+                    if unregister_failed.get() {
+                        saw_register_after_unregister_err.set(true);
+                    }
+                    // Bulk register (3 full pieces) fails with ENOMEM; first-page
+                    // probes (len == ALIGNMENT) succeed; prefix trial (mid = 1 < hi = 2,
+                    // full piece of 2 * ALIGNMENT) succeeds and triggers unregister.
+                    if iovecs.len() == 3 {
+                        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                    }
+                    Ok(())
+                },
+                |_| {
+                    let count = unregister_calls.get() + 1;
+                    unregister_calls.set(count);
+                    // First 3 unregisters are the first-page probes; 4th is the
+                    // prefix trial unregister, which fails with EPERM.
+                    if count == 4 {
+                        unregister_failed.set(true);
+                        return Err(io::Error::from_raw_os_error(libc::EPERM));
+                    }
+                    Ok(())
+                },
+            )
+            .err()
+            .expect("unregister failure must abort startup");
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+            assert!(unregister_failed.get());
+            assert!(
+                !saw_register_after_unregister_err.get(),
+                "must not call register again after a trial unregister error (register_calls={})",
+                register_calls.get()
+            );
+        }
+
+        // 2. Standalone bounce probe unregister failure returns the error
+        //    directly while StartupRing closes the ring before dropping bounce_pool.
+        {
+            let unregister_calls = std::cell::Cell::new(0usize);
+            let unregister_failed = std::cell::Cell::new(false);
+            let saw_register_after_unregister_err = std::cell::Cell::new(false);
+            let piece0_addr = memory.address();
+            let err = Ring::with_buffer_ops(
+                &file,
+                &pieces,
+                2,
+                ALIGNMENT,
+                |_, iovecs| {
+                    if unregister_failed.get() {
+                        saw_register_after_unregister_err.set(true);
+                    }
+                    // Bulk fails with EFAULT; piece 0 fails probe with EFAULT
+                    // (NeedsBounce -> allocates bounce_pool), piece 1 passes
+                    // first-page probe, then standalone bounce probe registers
+                    // bounce_pool and hits unregister EBUSY.
+                    if iovecs.len() == 2 {
+                        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                    }
+                    if iovecs[0].iov_base as usize == piece0_addr {
+                        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                    }
+                    Ok(())
+                },
+                |_| {
+                    let count = unregister_calls.get() + 1;
+                    unregister_calls.set(count);
+                    // 1st unregister is piece 1's probe; 2nd is the bounce probe.
+                    if count == 2 {
+                        unregister_failed.set(true);
+                        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                    }
+                    Ok(())
+                },
+            )
+            .err()
+            .expect("bounce probe unregister failure must abort startup");
+            assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+            assert!(unregister_failed.get());
+            assert!(!saw_register_after_unregister_err.get());
         }
     }
 }
