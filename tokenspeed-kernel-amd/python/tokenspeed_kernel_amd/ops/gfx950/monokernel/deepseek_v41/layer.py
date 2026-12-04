@@ -266,6 +266,7 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
     """Run one FFN launch of ``plan`` on this rank.
 
     Args:
+        plan: The FFN launch plan returned by ``ffn_plan``.
         scratch: int64 mailbox pairs on the group's symmetric heap, at least
             ``plan.scratch_pairs``.
         step: int32 ``[1]`` device step counter.

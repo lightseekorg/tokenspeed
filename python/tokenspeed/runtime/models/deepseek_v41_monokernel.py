@@ -36,6 +36,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+    FusedFfnLayer,
     deepseek_v41_ffn_compile,
     deepseek_v41_ffn_decode,
     prepare_deepseek_v41_ffn,
@@ -91,8 +92,17 @@ class DeepseekV41Monokernel:
         # routed experts (a weight stream a row's pick) fall behind the
         # regular path's sorted MoE, which streams each expert once.
         self.rows = tuple(range(tokens_per_request, 13, tokens_per_request))
-        self.layers = []
+        if not self.rows:
+            raise RuntimeError(
+                "--decode-monokernel serves at most 12 rows a step; a request's "
+                f"{tokens_per_request} tokens a step exceed it"
+            )
+        self.layers: list[FusedFfnLayer] = []
         self.launches = 0
+        # Set by prepare().
+        self.state: MonokernelState | None = None
+        self.bases: torch.Tensor | None = None
+        self.outputs: list[tuple[torch.Tensor, ...]] = []
 
     def pack(self) -> None:
         """Pack every layer from the loaded weights."""

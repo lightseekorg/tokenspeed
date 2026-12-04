@@ -26,18 +26,19 @@ Every rank holds its ``inter`` of each expert's intermediate columns (MoE TP,
 EP 1). The stages read the regular path's gdot128-shuffled weights and
 CDNA4-swizzled scales in place, through the regular kernels' tile loaders.
 
-* up, ``rows x 6 x (2 inter / 64)`` tasks: route ``k`` of row ``r``, 64 of
-  the interleaved gate / up columns. One scaled-MFMA chain over the 40 K
-  tiles in order (``decode_stage1``'s), then SwiGLU and the MXFP4
-  quantization of the 32 intermediate values (its epilogue). Stores the
-  E2M1 bytes and the exponent as words under one flag (``hw``).
-* down, ``rows x (H / 32)`` tasks: 32 output columns of row ``r``. Each
+* up, ``rows x 6 x (2 inter / N)`` tasks: route ``k`` of row ``r``, N of
+  the interleaved gate / up columns (:func:`up_columns`: 64 for one row,
+  else 128). One scaled-MFMA chain over the 40 K tiles in order
+  (``decode_stage1``'s), then SwiGLU and the MXFP4 quantization of the N / 2
+  intermediate values (its epilogue). Stores the E2M1 bytes and the
+  exponents as words under one flag (``hw``).
+* down, ``rows x (H / 64)`` tasks: 64 output columns of row ``r``. Each
   route's chain over the intermediate's K tiles, rounded to BF16 and times
   the route weight rounded to BF16, added in route order
   (``decode_stage2``'s slot-parallel finalize), rounded to BF16, plus the
   shared expert's output (``torch.add``'s rounding): this rank's partial of
   the MoE output, to every rank's ``mpart`` with one flag a task.
-* red, ``H / 32`` tasks: the ranks' partials of 32 columns folded in rank
+* red, ``H / 64`` tasks: the ranks' partials of 64 columns folded in rank
   order (FP32, rounded once) for every row: the launch's output.
 """
 
@@ -525,7 +526,7 @@ def _row_words(values):
 
 @gluon.jit
 def red_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of red: columns ``32 task ..`` of every row."""
+    """Task ``task`` of red: columns ``64 task ..`` of every row."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
