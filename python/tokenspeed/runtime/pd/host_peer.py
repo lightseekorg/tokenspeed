@@ -47,10 +47,7 @@ from typing import TYPE_CHECKING
 
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.ipv6 import (  # noqa: F401
-    enable_mooncake_ipv6_for_host,
-    is_valid_ipv6_address,
-)
+from tokenspeed.runtime.ipv6 import enable_mooncake_ipv6_for_host
 from tokenspeed.runtime.pd.topology import PDParallelTopology
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.network import (

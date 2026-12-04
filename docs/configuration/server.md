@@ -2344,7 +2344,9 @@ owner, then the providers, then the engines.
 
 * `provider --owner-address ADDRESS --hostname HOST --device-name NICS --bytes B`: one
   or more per node, each a process hosting `B` bytes of pool memory registered
-  for RDMA on the NICs it names. A provider
+  for RDMA on the NICs it names. When `--hostname` is an IPv6 literal, the
+  provider sets `MC_USE_IPV6=1` (unless it is already set) before starting its
+  transfer engine so Mooncake's handshake uses IPv6. A provider
   announces its memory once, at start, and the owner counts every
   announcement as one provider: a provider that is started again counts as one
   more until `--num-providers` have joined, and is refused after that. The owner

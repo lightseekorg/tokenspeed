@@ -31,7 +31,7 @@ import os
 
 
 def is_valid_ipv6_address(address: str) -> bool:
-    """Return True when ``address`` parses as an IPv6 literal."""
+    """Returns True when ``address`` parses as an IPv6 literal."""
     try:
         ipaddress.IPv6Address(address)
         return True
@@ -40,12 +40,14 @@ def is_valid_ipv6_address(address: str) -> bool:
 
 
 def enable_mooncake_ipv6_for_host(hostname: str) -> None:
-    """Make Mooncake's handshake use IPv6 when ``hostname``, the address the
-    host's transfer engine starts on, is an IPv6 literal.
+    """Enables Mooncake IPv6 handshakes when ``hostname`` is an IPv6 literal.
 
     Mooncake opens its P2P handshake sockets as IPv4 unless ``MC_USE_IPV6``
     is set, and reads it when its first engine starts, so callers set it
     before starting an engine; an explicit setting is kept.
+
+    Args:
+        hostname: Address on which the host's transfer engine starts.
     """
     if is_valid_ipv6_address(hostname):
         os.environ.setdefault("MC_USE_IPV6", "1")

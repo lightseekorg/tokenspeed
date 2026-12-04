@@ -39,7 +39,7 @@ from tokenspeed.runtime.cache.shared_l2.wire import OwnerConnection  # noqa: E40
 
 
 def test_owner_connection_round_trips_ipv6_loopback() -> None:
-    """OwnerConnection enables zmq.IPV6 so IPv6 loopback and hostnames connect."""
+    """Verifies OwnerConnection enables zmq.IPV6 for IPv6 loopback peers."""
     ctx = zmq.Context.instance()
     rep = ctx.socket(zmq.REP)
     rep.setsockopt(zmq.LINGER, 0)
@@ -74,7 +74,7 @@ def test_owner_connection_round_trips_ipv6_loopback() -> None:
 
 
 class _StopBeforeRegister(RuntimeError):
-    pass
+    """Sentinel exception stopping run_provider right after engine init."""
 
 
 @pytest.mark.parametrize(
@@ -91,7 +91,7 @@ def test_provider_sets_mooncake_ipv6_before_transfer_engine(
     initial_env: str | None,
     expected_env: str | None,
 ) -> None:
-    """run_provider enables MC_USE_IPV6 before initializing TransferEngine."""
+    """Verifies run_provider sets MC_USE_IPV6 before TransferEngine init."""
     monkeypatch.setenv("MC_USE_IPV6", "")
     monkeypatch.delenv("MC_USE_IPV6")
     if initial_env is not None:
@@ -101,6 +101,8 @@ def test_provider_sets_mooncake_ipv6_before_transfer_engine(
     seen_env: list[str | None] = []
 
     class _FakeTransferEngine:
+        """Captures MC_USE_IPV6 on TransferEngine construction and aborts."""
+
         def __init__(self, **_kwargs: object) -> None:
             seen_env.append(os.environ.get("MC_USE_IPV6"))
             raise _StopBeforeRegister("stop after TransferEngine env check")
