@@ -47,7 +47,14 @@ def get_apply_vocab_mask_func(grammar_backend: str):
         # adapt to the canonical (logits, vocab_mask) kwargs the
         # sampler uses.
         def _apply(logits, vocab_mask):
-            apply_token_bitmask_inplace(logits, vocab_mask)
+            # XGrammar dispatches the other devices itself, including CPU-only
+            # callers that can run without an accelerator kernel installation.
+            if logits.device.type == "npu":
+                from tokenspeed_kernel.ops.sampling import apply_vocab_mask
+
+                apply_vocab_mask(logits, vocab_mask)
+            else:
+                apply_token_bitmask_inplace(logits, vocab_mask)
 
         return _apply
 

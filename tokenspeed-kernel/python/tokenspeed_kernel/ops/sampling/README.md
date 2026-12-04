@@ -1,5 +1,12 @@
 # Sampling kernels
 
+## Packed grammar masks on Ascend
+
+The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation
+tests each bit on the vector cores and fills disallowed logits with negative
+infinity. It uses only device operations during graph capture, so replay reads
+the current mask even when the preceding batch allowed every token.
+
 ## CUDA fused Top-K / Top-P
 
 The multi-block Top-K radix pass publishes each CTA's histogram updates before

@@ -38,6 +38,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "SELECTED_LOGPROBS_BLOCK",
+    "apply_vocab_mask",
     "argmax",
     "eagle4_candidate_supports",
     "eagle4_candidate_tail",
@@ -65,6 +66,15 @@ __all__ = [
 
 _SUPPORTED_DTYPES = (_torch.float16, _torch.bfloat16, _torch.float32)
 _SUPPORTED_OUT_DTYPES = (_torch.int32, _torch.int64)
+
+
+def apply_vocab_mask(logits: _torch.Tensor, vocab_mask: _torch.Tensor) -> None:
+    """Apply a packed int32 grammar mask to the covered logits in place."""
+    signature = format_signature(
+        logits=dense_tensor_format(logits.dtype),
+        mask=dense_tensor_format(vocab_mask.dtype),
+    )
+    select_kernel("sampling", "apply_vocab_mask", signature)(logits, vocab_mask)
 
 
 def chain_verify_coins(
@@ -719,6 +729,7 @@ def vocab_shard_logprobs(
     kernel(partials, rows, tokens, row_max, shard_columns, vocab_size, out)
 
 
+import tokenspeed_kernel.ops.sampling.ascend_vocab_mask  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda  # noqa: E402,F401
 
 # Backend registration (side-effect imports).
