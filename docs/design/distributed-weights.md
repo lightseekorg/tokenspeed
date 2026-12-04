@@ -50,6 +50,26 @@ Physical source storage, both staging pools, full per-expert metadata, kernel
 workspace, and maximum-batch activations must be accounted for before sizing KV
 cache. Reserved virtual addresses are not physical cache consumption.
 
+## Optional dense-weight sharing
+
+`--dense-weight-sharing-size` extends CUDA DWDP to processed dense weights.
+It must match `--moe-weight-sharing-size` and requires eager prefill
+(`--enforce-eager --disable-prefill-graph`). Omitting it keeps dense weights
+resident and preserves MoE-only DWDP.
+
+A model declares the eligible layers and processed non-parameter tensors.
+`DensePeerWeights` packs large non-expert weight storage, preserves aliases,
+strides and offsets, and binds stable views before cache sizing. Small weights
+and storage shared across layers remain replicated. Weight ownership does not
+change the worker's local execution groups.
+
+Dense and expert stores have separate staging slots on the same copy stream.
+CPU submission ordering preserves layer lookahead without waiting for GPU copy
+completion. Each dense layer acquires its weights before execution and releases
+them after its readers are enqueued; teardown closes dense storage before the
+expert store. CPU-backed sleep/wake releases and restores both stores; online
+updates retain the model owner's existing opt-in requirements.
+
 ## Forward ordering
 
 Weight operations belong on the data plane. The ordinary model forward primes
