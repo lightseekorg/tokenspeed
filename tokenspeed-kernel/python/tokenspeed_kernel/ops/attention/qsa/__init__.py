@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from itertools import pairwise
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
 from tokenspeed_kernel.signature import (
@@ -394,6 +395,63 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
         and platform.arch_version == ArchVersion(10, 7)
         and kv_heads == 2
         and q_heads == 12 * kv_heads
+    )
+
+
+def qsa_block_prefill_if_supported(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    metadata: QSASparseMetadata,
+    *,
+    max_seq_len: int,
+    scale: float,
+    out: torch.Tensor,
+) -> torch.Tensor | None:
+    """Attend to logical QSA blocks when the grouped FP8 prefill layout fits.
+
+    Args:
+        q: BF16 prefill queries in original row order.
+        k_cache: Physical E4M3FN keys at unit scale.
+        v_cache: Values in the same layout as the keys.
+        metadata: Logical selection and host/device cumulative query lengths.
+        max_seq_len: Maximum visible KV length from the host forward metadata.
+        scale: Softmax scale.
+        out: Contiguous BF16 destination matching q.
+
+    Returns:
+        The filled destination, or None when the physical-slot tactic is needed.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qsa_byte_union,
+    )
+
+    # The registry uses the process platform. A serving rank with a different
+    # architecture than its input device keeps the physical-slot route.
+    if not qsa_prefill_reads_fp8_cache(q.shape[1], k_cache.shape[1]):
+        return None
+    pages = -(-max_seq_len // metadata.page_size)
+    if not can_use_cute_dsl_qsa_byte_union(q, k_cache, v_cache, metadata, pages):
+        return None
+    kernel = select_kernel(
+        "attention",
+        "qsa_block_prefill",
+        _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache),
+    )
+    offsets = metadata.query_start_loc
+    return kernel(
+        q,
+        k_cache,
+        v_cache,
+        metadata.selected_blocks,
+        metadata.query_positions,
+        metadata.block_table[: len(offsets) - 1, :pages],
+        metadata.cu_query_lens,
+        extend_lens=tuple(end - begin for begin, end in pairwise(offsets)),
+        page_size=metadata.page_size,
+        scale=scale,
+        enable_pdl=pdl_enabled(),
+        out=out,
     )
 
 
@@ -920,6 +978,7 @@ import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 __all__ = [
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
+    "qsa_block_prefill_if_supported",
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
