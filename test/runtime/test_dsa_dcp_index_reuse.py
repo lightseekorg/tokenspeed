@@ -294,6 +294,31 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
 
 # --- KVP prefill: owned-width index metadata ----------------------------------
 
+
+def _workspace_slots_on_host(
+    *,
+    workspace_indices,
+    kv_workspace_slots,
+    page_table=None,
+    page_size=0,
+    row_starts=None,
+    row_requests=None,
+):
+    """``workspace_topk_to_global_slots``' contract for these host tensors (its
+    kernel needs a GPU): global slots of the selected workspace rows, ``-1``
+    where empty; int16 indices are unsigned, ``-1`` (0xFFFF) empty. The slot
+    map holds the same mapping as the page table the kernel may read instead."""
+    del page_table, page_size, row_starts, row_requests
+    indices = workspace_indices.to(torch.int32)
+    if workspace_indices.dtype == torch.int16:
+        indices = indices & 0xFFFF
+        empty = indices == 0xFFFF
+    else:
+        empty = indices < 0
+    slots = kv_workspace_slots[torch.where(empty, 0, indices).long()]
+    return torch.where(empty, -1, slots).to(torch.int32)
+
+
 _PREFIX = 100
 
 
@@ -323,6 +348,9 @@ def owned_prefill(monkeypatch):
     )
     monkeypatch.setattr(indexer, "plan_dsa_index_candidates", plan)
     monkeypatch.setattr(glm5, "select_dsa_topk", select)
+    monkeypatch.setattr(
+        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
+    )
     return plans, selects
 
 
@@ -559,11 +587,15 @@ def test_owned_index_columns_need_kvp_and_the_host_table(case):
 # --- KVP prefill over gathered histories --------------------------------------
 
 
-def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
+def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatch):
     """Over gathered histories (AMD) the KVP prefill top-k selects
     as an unsharded cache does, per request group over the index-K pages
     gathered for it, with the forward's rows unchanged and no KVP candidate
-    merge or owned index."""
+    merge or owned index. The record carries the selection as global slots
+    through the plan's slot map."""
+    monkeypatch.setattr(
+        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
+    )
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
     plan = SimpleNamespace(
@@ -649,3 +681,5 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
     # The slot conversion reads the gathered pages' table, not the chunk's.
     assert record.slot_page_table is plan.page_table and record.slot_page_size == 1
     assert record.row_requests is row_requests
+    assert record.topk_slots[:, 0].tolist() == plan.slots[row_starts.long()].tolist()
+    assert (record.topk_slots[:, 1:] == -1).all()

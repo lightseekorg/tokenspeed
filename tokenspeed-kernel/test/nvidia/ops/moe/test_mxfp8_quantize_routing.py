@@ -66,6 +66,18 @@ def _routes(rows, top_k, num_experts, seed):
     return ids, weights.to(torch.bfloat16)
 
 
+def _repeated_routes(rows, top_k, num_experts, expert, seed):
+    """Routes repeat ``expert`` in the last 64 rows and half of row 0.
+
+    Row 1 is unrouted.
+    """
+    ids, weights = _routes(rows, top_k, num_experts, seed)
+    ids[-64:] = expert
+    ids[0, : top_k // 2] = expert
+    ids[1] = -1
+    return ids, weights
+
+
 def _slot(rows, top_k, num_experts, tile, weights):
     """A slot sized as flashinfer's, every entry poisoned until written."""
     routes = rows * top_k
@@ -190,7 +202,41 @@ def test_routing_slot_matches_reference_plan(
         routing=slot,
         enable_pdl=False,
     )
+    _assert_slot_matches(
+        slot, _reference_plan(ids, num_experts, local_offset, num_local, tile)
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "num_experts", "local_offset", "num_local", "tile"),
+    [
+        (448, 896, 0, 896, 8),
+        (504, 896, 0, 896, 16),
+        (512, 896, 0, 896, 32),
+        (512, 896, 0, 896, 8),
+        (448, 256, 64, 64, 8),
+    ],
+)
+def test_routing_slot_plans_an_expert_repeated_within_rows(
+    rows, num_experts, local_offset, num_local, tile
+):
+    ids, weights = _repeated_routes(rows, 16, num_experts, local_offset + 3, rows)
+    slot = _slot(rows, 16, num_experts, tile, weights)
+    triton_mxfp8_quantize_routing(
+        _activations(rows, 256, seed=3),
+        ids,
+        num_experts=num_experts,
+        local_expert_offset=local_offset,
+        num_local_experts=num_local,
+        routing=slot,
+        enable_pdl=False,
+    )
     ref = _reference_plan(ids, num_experts, local_offset, num_local, tile)
+    assert int(ref["tokens_per_expert"].max()) > rows
+    _assert_slot_matches(slot, ref)
+
+
+def _assert_slot_matches(slot, ref):
     total, ctas = ref["total"], ref["ctas"]
     assert int(slot.total_num_padded_tokens[0]) == total
     assert int(slot.num_non_exiting_ctas[0]) == ctas
@@ -203,11 +249,18 @@ def test_routing_slot_matches_reference_plan(
     assert torch.equal(slot.cta_idx_xy_to_mn_limit[:ctas].long(), ref["limit"])
 
 
-def test_routing_compiles_once_per_route_bucket():
+@pytest.mark.parametrize(
+    ("first", "rest", "repeated"),
+    [(65, (66, 77, 100, 127, 128), False), (257, (300, 448, 504, 512), True)],
+)
+def test_routing_compiles_once_per_route_bucket(first, rest, repeated):
     """Rows only size the grid inside a power-of-two bucket of routes."""
 
     def plan(rows):
-        ids, weights = _routes(rows, 16, 896, seed=rows)
+        if repeated:
+            ids, weights = _repeated_routes(rows, 16, 896, 0, seed=rows)
+        else:
+            ids, weights = _routes(rows, 16, 896, seed=rows)
         triton_mxfp8_quantize_routing(
             _activations(rows, 3584, seed=rows),
             ids,
@@ -218,9 +271,9 @@ def test_routing_compiles_once_per_route_bucket():
             enable_pdl=False,
         )
 
-    plan(65)
+    plan(first)
     with assert_no_triton_compile(mxfp8_routing._mxfp8_quantize_routing_kernel):
-        for rows in (66, 77, 100, 127, 128):
+        for rows in rest:
             plan(rows)
 
 
@@ -285,19 +338,31 @@ def _assert_same_experts(actual, expected, do_finalize, routes):
     gemm2, route_weights, expanded = actual
     ref_gemm2, ref_weights, ref_expanded = expected
     assert torch.equal(route_weights, ref_weights)
+    routed = ref_expanded[:routes] >= 0
+    assert torch.equal(expanded[:routes] >= 0, routed)
     assert torch.equal(
-        gemm2[expanded[:routes].long()], ref_gemm2[ref_expanded[:routes].long()]
+        gemm2[expanded[:routes][routed].long()],
+        ref_gemm2[ref_expanded[:routes][routed].long()],
     )
 
 
-@pytest.mark.parametrize("rows", [128, 512])
+def _k3_routes(w, rows, repeated, seed):
+    if repeated:
+        return _repeated_routes(rows, w.top_k, w.num_experts, 0, seed)
+    return _routes(rows, w.top_k, w.num_experts, seed)
+
+
+_APPLY_ROUTES = [(128, False), (512, False), (448, True), (512, True)]
+
+
+@pytest.mark.parametrize(("rows", "repeated"), _APPLY_ROUTES)
 @pytest.mark.parametrize("do_finalize", [True, False])
 def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
-    k3_experts, rows, do_finalize, monkeypatch
+    k3_experts, rows, repeated, do_finalize, monkeypatch
 ):
     w = k3_experts
     x = _activations(rows, w.hidden_size, seed=rows) * 4
-    ids, weights = _routes(rows, w.top_k, w.num_experts, seed=rows + 1)
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 1)
     expected = _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl=False)
 
     def unplanned(*args, **kwargs):
@@ -310,10 +375,10 @@ def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
     _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
 
 
-@pytest.mark.parametrize("rows", [128, 512])
+@pytest.mark.parametrize(("rows", "repeated"), _APPLY_ROUTES)
 @pytest.mark.parametrize("do_finalize", [True, False])
 def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
-    k3_experts, rows, do_finalize
+    k3_experts, rows, repeated, do_finalize
 ):
     """Under PDL the expert GEMM reads the tile metadata before its own wait.
 
@@ -323,7 +388,7 @@ def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
     """
     w = k3_experts
     x = _activations(rows, w.hidden_size, seed=rows) * 4
-    ids, weights = _routes(rows, w.top_k, w.num_experts, seed=rows + 2)
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 2)
     expected = _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl=True)
     output = (
         torch.empty(rows, w.hidden_size, dtype=torch.bfloat16, device="cuda")

@@ -47,10 +47,12 @@ class QSAWorkspace:
     ) -> None:
         self.allocation_region = allocation_region
         self.runners: dict[torch.device, Any] = {}
+        self.unity_gates: dict[torch.device, torch.Tensor] = {}
 
     def clear(self) -> None:
-        """Release cached eager plans and scratch without invalidating graphs."""
+        """Drop eager cache entries. Capture owners retain their resources."""
         self.runners.clear()
+        self.unity_gates.clear()
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,8 @@ class QSASparseMetadata:
     indexer's compression ratio. Cache padding must contain finite values.
     ``workspace`` owns reusable plans for this KV pool. Direct CUDA Graph
     capture must run inside ``tokenspeed_kernel.workspace.capture_session``.
+    ``decode_warmup_shape`` optionally supplies the maximum decode request
+    count and the verification query width for startup kernel preparation.
     """
 
     selected_blocks: torch.Tensor
@@ -82,6 +86,7 @@ class QSASparseMetadata:
     block_size: int
     workspace: QSAWorkspace
     seq_lens: torch.Tensor
+    decode_warmup_shape: tuple[int, int] | None = None
 
     def validate(
         self, rows: int, selected_width: int, *, query_width: int | None

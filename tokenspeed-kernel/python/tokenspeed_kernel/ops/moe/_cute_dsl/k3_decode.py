@@ -60,7 +60,6 @@ from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
     BATCHES,
     EXPERTS,
     HIDDEN,
-    KDA_ROWS,
     LATENT,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.attn_res.prepared import (
@@ -89,6 +88,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import TwoShot
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
     DecodeProjection,
+    split_tactic,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts import PREFETCH_ROWS
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts_runtime import (
@@ -524,26 +524,18 @@ class KimiK3DecodeMoELayer:
         self.chain.run(x, self.owner.tail_box.out.buffer, consume=lambda row: row)
 
 
-def _projection_tactics(rows: int, batches) -> dict[int, tuple[int, int, int, int]]:
+def _projection_tactics(
+    weight: torch.Tensor, batches: tuple[int, ...]
+) -> dict[int, tuple[int, int, int, int]]:
     """Cluster split-K tactics (M tile, N tile, split, stages) per batch.
 
-    Each batch takes its next tested bin's, from GB300 TP8 sweeps of the vendored
-    kernels (KDA 6288 rows, MLA 3648). The Kimi-K3.1 DSA projection
-    (``DSA_ROWS``, 3808) and any other width take MLA's. Every batch gets one: the
-    projection falls back to it for operands the warp split-K cannot take.
+    Each batch takes ``split_tactic`` of the weight's shape and the device's SM
+    count. Every batch gets one: the projection falls back to it for operands the
+    warp split-K cannot take.
     """
-    tactics = {}
-    for batch in batches:
-        n = next(b for b in (8, 16, 32, 64) if batch <= b)
-        if rows == KDA_ROWS:
-            tactics[batch] = (
-                (64, 64, 1, 6) if n == 64 else (128, n, 2, 5 if n == 32 else 6)
-            )
-        else:
-            # Unswept at DSA_ROWS: 60 M tiles (the last half full) for MLA's 57.
-            stages = {8: 8, 16: 10, 32: 8, 64: 5}[n]
-            tactics[batch] = (64, n, 4 if n == 8 else 2, stages)
-    return tactics
+    rows, k = weight.shape
+    sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+    return {batch: split_tactic(batch, rows, k, sms) for batch in batches}
 
 
 class KimiK3DecodeAttention:
@@ -631,7 +623,7 @@ class KimiK3DecodeAttentionLayer:
         rows = weight.shape[0]
         # Compiles every row count's engine now, before any graph capture.
         self.projection = DecodeProjection(
-            weight, owner.batches, _projection_tactics(rows, owner.batches)
+            weight, owner.batches, _projection_tactics(weight, owner.batches)
         )
         # The owner's mailbox and two-shot buffers back this layer's exit.
         self.owner, self.rows = owner, rows
