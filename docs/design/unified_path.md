@@ -2023,6 +2023,16 @@ A drafter sharing a target head constructs its head and logits processor from
 under attention DP the head is normally replicated even when attention uses
 multiple ranks. The factory checks the two logits layouts before binding.
 
+DFlash and DSpark retain the target's head shards across attention-DP ranks.
+Their shared head projection gathers the group's request rows; greedy
+proposals select across vocabulary shards, while sampled proposals return
+full logits to their owning ranks. DSpark adds its Markov walk after projection;
+DFlash selects each proposal independently. Eager idle ranks join the same collectives.
+The target and drafter keep the same head storage, so no additional full head
+is retained when cache capacity is profiled. Persistent head-group walk and
+gather scratch use the memory saver's workspace region.
+DFlash2 retains a replicated head for its rank-local candidate selector.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap

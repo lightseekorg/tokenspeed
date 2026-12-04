@@ -559,6 +559,9 @@ class BaseDrafter:
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""
 
+    def finish_idle_forward(self, ctx: ForwardContext) -> None:
+        """Participate in draft collectives after an eager idle model forward."""
+
     def complete_round(self) -> None:
         """Finish a round left pending after replay or ``finish_round``."""
         if self.decode_overlap is not None:

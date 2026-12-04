@@ -71,7 +71,7 @@ def _fused_walk(base, latent_table, bias_weight, anchor, shards, reduce_max=Fals
         for t in range(shards):
             word = torch.zeros(rows, dtype=torch.int64, device=device)
             dspark_walk_round(
-                base[k - 1, :, t * width : (t + 1) * width].contiguous(),
+                base[k - 1, :, t * width : (t + 1) * width],
                 latent_table,
                 bias_weight[t * width : (t + 1) * width],
                 tokens[t],
@@ -103,7 +103,7 @@ def _weights(vocab, seed, scale=0.05):
 
 
 @pytest.mark.parametrize("reduce_max", [False, True])
-@pytest.mark.parametrize("rows", [3, 33])
+@pytest.mark.parametrize("rows", [3, 33, 80, 160])
 @pytest.mark.parametrize("shards", [1, 4])
 def test_the_fused_walk_matches_the_generic_walk(rows, shards, reduce_max) -> None:
     vocab, positions = 4096, 7
@@ -121,6 +121,23 @@ def test_the_fused_walk_matches_the_generic_walk(rows, shards, reduce_max) -> No
     expected = _reference_walk(base, latent_table, bias_weight, anchor, shards)
     produced = _fused_walk(base, latent_table, bias_weight, anchor, shards, reduce_max)
     assert produced.tolist() == expected.tolist()
+
+
+def test_the_walk_reads_rows_beyond_int32_offsets() -> None:
+    vocab, rows = 64, 3
+    latent_table, bias_weight, gen = _weights(vocab, seed=71)
+    row_stride = 2**30 + 64
+    base = torch.empty_strided(
+        (1, rows, vocab),
+        (rows * row_stride, row_stride, 1),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    base.copy_(torch.randn((1, rows, vocab), generator=gen, device="cuda"))
+    anchor = torch.arange(rows, device="cuda", dtype=torch.int32)
+    expected = _reference_walk(base, latent_table, bias_weight, anchor, 1)
+    produced = _fused_walk(base, latent_table, bias_weight, anchor, 1)
+    torch.testing.assert_close(produced, expected, rtol=0, atol=0)
 
 
 def test_a_strong_bias_carries_the_chain() -> None:
@@ -208,6 +225,8 @@ class _Head:
 def _drafter(vocab: int = 2048, spec: int = 8, num_added: int = 0) -> DSpark:
     torch.manual_seed(0)
     drafter = DSpark.__new__(DSpark)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = 16
     drafter.spec_num_tokens = spec
     drafter.draft_sampler = None
     drafter.markov_head = VanillaMarkov(vocab_size=vocab, markov_rank=RANK).to(
@@ -219,6 +238,13 @@ def _drafter(vocab: int = 2048, spec: int = 8, num_added: int = 0) -> DSpark:
     )
     drafter.logits_processor = Mock(tp_size=1)
     drafter.input_buffers = SimpleNamespace(max_bs=16)
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    drafter.draft_model_runner = SimpleNamespace(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    )
     drafter._dist_argmax_state = None
     drafter._walk_words = None
     drafter._walk_gathered = None
