@@ -18,5 +18,6 @@
 # The o-projection producers take their output rows (``n``, K3's 7168 by default)
 # rather than a fixed 112-CTA grid.
 # The TP8 routing kernel also releases the experts at entry at 16 and 64 rows.
+# The split o-projection producer runs the tcgen05 engine at B1-8 as well.
 
 """CuTe DSL decode kernels for Kimi-K3: MoE front, experts and tail."""

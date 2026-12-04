@@ -10,7 +10,7 @@ during the previous group's MMAs, and is reduced and published during the next o
 With ``twoshot`` the partial chunks go to their owners' receive slots instead (the
 first shot of ``common.twoshot``; args 2-4: receive view, owners' bases, rank).
 ``OprojUmma`` is the tcgen05 engine of
-the same producer for B>8."""
+the same producer."""
 
 import cutlass
 import cutlass.cute as cute
@@ -306,7 +306,7 @@ class OprojProducer:
 
 
 class OprojUmma(OprojProducer):
-    """B>8 producer on tcgen05: ``n / 64`` CTAs x 64 rows, tokens on N. Four loader warps
+    """Split producer on tcgen05: ``n / 64`` CTAs x 64 rows, tokens on N. Four loader warps
     stream 128B-swizzled W [64, 64] and x [N, 64] K blocks through a cp.async ring
     (W of the first stages before the PDL wait, the rest prefetched to L2), the MMA
     warp accumulates D [64, N] FP32 in TMEM with M=64 kind::f16 MMAs, and the loader

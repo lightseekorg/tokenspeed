@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
     HIDDEN,
     LATENT,
 )
+from utils import assert_no_cute_compile
 
 TOP_K, TP = 16, 8
 I_RANK, SHARED_RANK = 3072 // TP, 6144 // TP
@@ -792,6 +793,24 @@ def test_layer_chain_follows_changing_row_counts_in_cuda_graphs(layer_chain):
         _, _, outputs = _replay(graphs, step, batch, device)
         torch.cuda.synchronize()
         _assert_same_run(outputs, eager[step], f"step {step} ({batch} rows)")
+
+
+def test_oproj_exits_launch_the_kernels_compiled_at_binding(layer_chain):
+    """Exits over the mixed row-count sequence trace no CuTe DSL kernel."""
+    _, moe_layers, device, _, layers, _ = layer_chain
+    # An even layer count alternates the mailbox parity across steps too.
+    layers = layers[: len(layers) // 2 * 2]
+    for step, batch in enumerate(LAYER_SEQUENCE):
+        embedding = _inputs(batch, device, 7000 + step)[0]
+        shards = _shards(batch, device, step)
+        prefix, feed = embedding.clone(), torch.empty_like(embedding)
+        blocks = embedding.new_zeros(batch, NUM_BLOCKS, HIDDEN)
+        with assert_no_cute_compile():
+            for layer, shard in zip(layers, shards):
+                layer.leave(shard, prefix, blocks, feed)
+        torch.cuda.synchronize()
+        assert torch.isfinite(feed.float()).all(), f"step {step} ({batch} rows)"
+    moe_layers[0].owner.join()
 
 
 def test_reverted_scheduling_matches_bit_for_bit_in_the_layer_chain(

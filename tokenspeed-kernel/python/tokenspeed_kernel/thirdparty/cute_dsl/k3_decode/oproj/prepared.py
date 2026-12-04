@@ -3,7 +3,8 @@
 """Output projection fused with its TP all-reduce and post-attention AttnRes: rank
 partials go into Lamport slots of a multicast [TP, 64, 7168] mailbox (parity alternates
 by layer) and the consumer sums and re-arms them. TP16 B<=8 fuses producer and consumer
-(MLA layers below B5 keep them split); above B8 the producer runs 16-token groups.
+(MLA layers below B5 keep them split); at TP8 B9-16 the producer runs 16-token
+groups, else it is the tcgen05 engine.
 At ``twoshot_batches``, given ``TwoShot`` buffers, the all-reduce is ``common.twoshot``
 (chunks pushed to their column owner, owner sums + multicasts, all Lamport-polled), so
 each GPU receives ~2 x 14 KB per token instead of TP x 14 KB."""
@@ -39,21 +40,22 @@ def twoshot_batches(tp):
 
 
 def engine(batch, tp):
-    """Producer engine above B8 (GB300): grouped mma.sync for TP8 up to B16, else
+    """Producer engine (GB300 above B8): grouped mma.sync for TP8 B9-16, else
     tcgen05."""
-    default = "mma" if tp == 8 and batch <= 16 else "umma"
+    # The B<=8 mma.sync pass loads its whole shard before any MMA; tcgen05 streams it.
+    default = "mma" if tp == 8 and 8 < batch <= 16 else "umma"
     return default
 
 
 def producer(k, batch, tp, mla, twoshot=False, kind=None):
-    """B<=8: one mma.sync pass, TP8 stages 8 (MLA 4) of 12 K blocks per warp. Above
-    B8 (``kind`` overrides ``engine``): the tcgen05 engine, or 2-tile warps over 8 K
-    parts in 16-token groups, TP8 staging 2 of 6 K blocks per warp."""
+    """``kind`` overrides ``engine``: the tcgen05 engine, or with mma.sync up to B8 one
+    pass, TP8 staging 8 (MLA 4) of 12 K blocks per warp, and above B8 2-tile warps over
+    8 K parts in 16-token groups, TP8 staging 2 of 6 K blocks per warp."""
+    if (kind or engine(batch, tp)) == "umma":
+        return OprojUmma(k, twoshot=twoshot)
     if batch <= 8:
         staged = 0 if tp == 16 else 4 if mla else 8
         return OprojProducer(k, staged_blocks=staged, twoshot=twoshot)
-    if (kind or engine(batch, tp)) == "umma":
-        return OprojUmma(k, twoshot=twoshot)
     grouped = dict(rows=2, group_tiles=2, twoshot=twoshot)
     return OprojProducer(k, staged_blocks=0 if tp == 16 else 2, **grouped)
 
