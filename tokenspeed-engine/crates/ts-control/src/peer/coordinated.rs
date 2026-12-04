@@ -501,7 +501,8 @@ impl Control {
             if let Some((g, source)) = self
                 .known
                 .get(&target)
-                .filter(|_| !self.rediscover.contains(&target))
+                // A remappable holder may have cycled while this reader stayed online.
+                .filter(|_| !self.require_retirement && !self.rediscover.contains(&target))
             {
                 if let Some(m) = a.query(&self.gen, &self.layout, g, source.clone()) {
                     self.send(m);
@@ -581,7 +582,7 @@ impl Control {
                     || self
                         .attempts
                         .get(id)
-                        .is_none_or(|a| a.lookup.holder != g.name)
+                        .is_none_or(|a| !a.accepts_layout(&g.name, now))
                 {
                     return;
                 }

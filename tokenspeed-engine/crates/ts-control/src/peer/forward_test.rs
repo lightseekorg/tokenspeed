@@ -801,6 +801,89 @@ fn tiered_offer(
 }
 
 #[test]
+fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
+    let layout = layout();
+    let (query, key, _, _, _) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let mut lookup = query.lookup;
+    let (mut control, _) = Control::new(
+        Instant::now(),
+        layout.clone(),
+        0,
+        key.reader.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    let holder = key.holder;
+    let current = Generation {
+        epoch: 2,
+        ..holder.clone()
+    };
+    let reply = |id, generation| {
+        Message::LayoutReply(
+            id,
+            generation,
+            layout.semantic,
+            layout.digest,
+            layout.descriptor.clone(),
+        )
+    };
+    let cache = scheduler(&key.reader.name, Duration::from_secs(1));
+    let mut scheduler = cache.lock();
+    let mut round = PeerRound {
+        now_us: 1,
+        ..Default::default()
+    };
+    let id = lookup.lease.id;
+    let mut attempt = Attempt::new(lookup.clone());
+    // A static reader may still cache a late discovery reply, as before.
+    assert!(attempt.accepts_layout(&holder.name, lookup.deadline_us));
+    attempt.require_retirement = true;
+    control.attempts.insert(id, attempt);
+    control.receive(
+        1,
+        true,
+        reply(id - 1, holder.clone()),
+        &mut scheduler,
+        &mut round,
+    );
+    assert!(control.known.is_empty());
+    control.receive(
+        1,
+        true,
+        reply(id, current.clone()),
+        &mut scheduler,
+        &mut round,
+    );
+    control.receive(
+        1,
+        true,
+        reply(id, holder.clone()),
+        &mut scheduler,
+        &mut round,
+    );
+    assert_eq!(control.known[&holder.name].0, current);
+
+    lookup.lease.id += 1;
+    round.now_us = lookup.deadline_us;
+    let expired = lookup.lease.id;
+    let mut attempt = Attempt::new(lookup);
+    attempt.require_retirement = true;
+    control.attempts.insert(expired, attempt);
+    control.receive(
+        round.now_us,
+        true,
+        reply(expired, holder.clone()),
+        &mut scheduler,
+        &mut round,
+    );
+    assert_eq!(control.known[&holder.name].0, current);
+}
+
+#[test]
 fn slow_disk_reads_do_not_price_host_or_device_host_offers() {
     let layout = layout_at(4096, true);
     let mut costs = [ReadCost::default(); 32];

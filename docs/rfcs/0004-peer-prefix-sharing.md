@@ -435,10 +435,10 @@ unmaps KV. After a flushed WeightStore load commits, each rank restores and
 synchronizes its arena before registering the active layout with a fresh
 Mooncake session. If the transport returns a retired address, the rank retries
 with a bounded number of attempts. Discovery continues on the original logical
-endpoint. A reader with a cached holder layout can get a miss on the first
-request after holder-only maintenance. An empty offer ends that lookup and
-triggers discovery for the next request, keeping the original lookup budget.
-The request can compute the prefix locally.
+endpoint. In the remappable namespace each new lookup discovers the holder
+generation within its original answer deadline. A queued positive offer stays
+bound to its original generation. A cold prefix or an unavailable holder falls
+back to local prefill.
 
 Readers must obtain a grant under the current generation before submitting a
 READ. Mooncake can retain remote descriptors keyed by transport address. A
