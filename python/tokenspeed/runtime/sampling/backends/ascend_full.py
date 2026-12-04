@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.sampling.ascend import (
     chain_speculative_sampling_target_only,
     fused_topk_topp_renorm,
     min_p_renorm_prob,
+    prepare_sampling_scores,
     sample_from_probs,
 )
 from tokenspeed_kernel.ops.sampling.triton import gather_and_expand_scalars
@@ -140,6 +141,20 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         assert min_ps is not None
         return temperatures, top_ks, top_ps, min_ps
 
+    def _filter_probs(
+        self,
+        scaled_logits: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        min_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        probs = fused_topk_topp_renorm(
+            scaled_logits,
+            top_ks.to(torch.int32),
+            top_ps.float(),
+        )
+        return min_p_renorm_prob(probs, min_ps.float())
+
     def _sampling_probs(
         self,
         logits: torch.Tensor,
@@ -149,12 +164,31 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         min_ps: torch.Tensor,
     ) -> torch.Tensor:
         scaled_logits = logits.float() / temperatures.float().unsqueeze(-1)
-        probs = fused_topk_topp_renorm(
-            scaled_logits,
-            top_ks.to(torch.int32),
-            top_ps.float(),
+        return self._filter_probs(scaled_logits, top_ks, top_ps, min_ps)
+
+    def _prepare_probs(
+        self,
+        logits: torch.Tensor,
+        pool_indices: torch.Tensor,
+        candidates: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        scaled_logits = prepare_sampling_scores(
+            logits,
+            pool_indices,
+            self._counts,
+            self._logit_bias,
+            self._rep_pen_pool,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._temperature_pool,
+            candidates,
         )
-        return min_p_renorm_prob(probs, min_ps.float())
+        width = candidates.shape[1] if candidates is not None else 1
+        _, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
+            pool_indices,
+            num_tokens_per_req=width,
+        )
+        return self._filter_probs(scaled_logits, top_ks, top_ps, min_ps)
 
     @staticmethod
     def _accepted_prefix_mask(
@@ -202,11 +236,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
 
         raw_logits = logits.clone() if self.config.enable_output_logprobs else None
         pool_indices = sampling_info.req_pool_indices
-        logits = self._apply_penalties_and_bias_for_indices(logits, pool_indices)
-        temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
-            pool_indices
-        )
-        probs = self._sampling_probs(logits, temperatures, top_ks, top_ps, min_ps)
+        probs = self._prepare_probs(logits, pool_indices)
 
         bs = logits.shape[0]
         row0 = sampling_info.batch_row_offset
@@ -324,17 +354,10 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
 
         raw_logits = logits.clone() if self.config.enable_output_logprobs else None
-        logits = self._apply_penalties_and_bias_for_indices(
+        target_probs = self._prepare_probs(
             logits,
             pool_indices_local,
             candidates=candidates_local,
-        )
-        temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
-            pool_indices_local,
-            num_tokens_per_req=num_tokens_per_req,
-        )
-        target_probs = self._sampling_probs(
-            logits, temperatures, top_ks, top_ps, min_ps
         ).view(local_bs, num_tokens_per_req, -1)
 
         chain_speculative_sampling_target_only(
