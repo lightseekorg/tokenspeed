@@ -213,7 +213,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 logits=logits, vocab_mask=sampling_info.vocab_mask
             )
 
-        raw_logits = logits.clone() if self.config.enable_output_logprobs else None
         pool_indices = sampling_info.req_pool_indices
         probs = self._prepare_probs(logits, pool_indices)
 
@@ -230,9 +229,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         lengths.fill_(1)
         self.maybe_broadcast(sampled)
 
-        if raw_logits is not None:
+        if self.config.enable_output_logprobs:
             logits_output.next_token_logprobs = gather_token_logprobs(
-                raw_logits, sampled.long(), logprob_order=self.config.logprob_order
+                logits, sampled.long(), logprob_order=self.config.logprob_order
             )
         self._accumulate_counts(
             pool_indices,
@@ -332,7 +331,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         if vocab_mask is not None:
             sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
 
-        raw_logits = logits.clone() if self.config.enable_output_logprobs else None
         target_probs = self._prepare_probs(
             logits,
             pool_indices_local,
@@ -352,7 +350,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
         )
         accept_length_local += 1
-        if raw_logits is not None and num_tokens_per_req > 1:
+        if self.config.enable_output_logprobs and num_tokens_per_req > 1:
             emitted = self._accepted_prefix_mask(
                 accept_length_local, num_tokens_per_req
             )
@@ -362,9 +360,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             )
 
         logprobs_local = None
-        if raw_logits is not None and dp_sampling:
+        if self.config.enable_output_logprobs and dp_sampling:
             logprobs_local = gather_token_logprobs(
-                raw_logits,
+                logits,
                 predict_local.long(),
                 logprob_order=self.config.logprob_order,
             ).view(local_bs, num_tokens_per_req)
@@ -390,11 +388,11 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             predict = predict_local
             accept_length = accept_length_local
             self.maybe_broadcast(predict, accept_index_local, accept_length)
-            if raw_logits is not None:
+            if self.config.enable_output_logprobs:
                 # Replicated TP agrees on the token before scoring it. Compute
                 # the same logprob once, for the token the caller receives.
                 logits_output.next_token_logprobs = gather_token_logprobs(
-                    raw_logits,
+                    logits,
                     predict.long(),
                     logprob_order=self.config.logprob_order,
                 )
