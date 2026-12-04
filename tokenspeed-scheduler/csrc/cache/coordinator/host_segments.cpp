@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <span>
@@ -1030,7 +1031,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     return plan;
 }
 
-HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_parents) const {
+HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_parents,
+                                                            const CleanableEntryFn& is_cleanable_entry) const {
     const BlockPool* host_pool = store_.HostPool();
     if (host_pool == nullptr) return {.meets_target = true, .disk_saturated = false};
     const std::int32_t empty_parents = host_pool->NumEmptyLcmBlocks();
@@ -1048,6 +1050,12 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         }
         return false;
     };
+    // Tracks Host block locations whose reclaimability before `kHostOnly`
+    // actually depends on Disk residency (VictimClass::kClean in LRU, or
+    // non-Device-covered Disk entries in GDS). Entries already covered by
+    // Device (kCoveredByDevice / duplicate_kv) remain reclaimable even if
+    // their Disk copy is evicted.
+    std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> disk_dependent_locations;
 
     if (store_.UsesGds()) {
         const bool multi_state = store_.NumStateGroups() > 1;
@@ -1068,15 +1076,20 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                     });
                     if (!siblings_clean) return;
                 }
+                if (!group.Index().Contains(store_.DevicePool(), key)) {
+                    disk_dependent_locations.insert(entry.location);
+                }
                 if (record_clean_location(entry.location)) met = true;
             });
             if (met) return {.meets_target = true, .disk_saturated = false};
         }
     } else {
-        // Non-committing simulation of planHostSegments's exact victim order and
-        // checkpoint-count updates up through VictimClass::kClean (stopping
-        // before any dirty Host-only victim). Only kClean victim members count
-        // toward Disk-clean whole parents.
+        // Non-committing simulation of planHostSegments's exact victim order,
+        // VisitHostKvDuplicateCandidates passes, and checkpoint-count updates
+        // up through VictimClass::kClean (stopping before any dirty Host-only
+        // victim). All taken pre-kHostOnly members with `entry.on_disk` count
+        // toward Disk-clean whole parents, while only VictimClass::kClean
+        // members are marked Disk-dependent for Disk saturation detection.
         std::pmr::monotonic_buffer_resource scratch;
         std::pmr::unordered_set<CacheBlockLocation, CacheBlockLocationHash> taken{&scratch};
         const CheckpointAging aging = history_.CheckpointAgingFor(CacheTier::kHost);
@@ -1339,6 +1352,8 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         std::pmr::unordered_set<const BoundaryTree::Node*> parents_added_as_candidates{&scratch};
         std::pmr::unordered_map<const BoundaryTree::Node*, const BoundaryTree::Node*> next_child_to_check{&scratch};
         std::pmr::unordered_set<const BoundaryTree::Node*> walked_by_taken_victims{&scratch};
+        bool added_kv_duplicates = false;
+        bool unheld_duplicates_deferred = false;
 
         while (!candidates.empty()) {
             while (!candidates.empty() && candidates.top().aged_distance != 0 &&
@@ -1347,6 +1362,33 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                 candidates.pop();
                 unaged.insert(node);
                 add_candidate(*node);
+            }
+            const bool host_only_next = candidates.empty() || candidates.top().victim_class >= VictimClass::kClean;
+            const bool demoted_next = !candidates.empty() && candidates.top().victim_class == VictimClass::kDemoted;
+            if ((!added_kv_duplicates && (host_only_next || demoted_next)) ||
+                (unheld_duplicates_deferred && host_only_next)) {
+                bool deferred = false;
+                bool met = false;
+                VisitHostKvDuplicateCandidates(store_, [&](const HostKvDuplicateCandidate& duplicate) {
+                    if (demoted_next && !duplicate.device_in_use) {
+                        deferred = true;
+                        return false;
+                    }
+                    if (taken.insert(duplicate.location).second) {
+                        const auto& group = store_.Groups()[duplicate.group_id];
+                        const auto key = group.Index().KeyOf(*host_pool, duplicate.location);
+                        if (key && group.Index().Contains(*disk_pool, *key) &&
+                            record_clean_location(duplicate.location)) {
+                            met = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (met) return {.meets_target = true, .disk_saturated = false};
+                added_kv_duplicates = true;
+                unheld_duplicates_deferred = deferred;
+                continue;
             }
             if (candidates.empty() || candidates.top().victim_class == VictimClass::kHostOnly) {
                 break;
@@ -1442,11 +1484,15 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                 continue;
             }
             walked_by_taken_victims.insert(walked.begin(), walked.end());
+            const bool disk_dependent = candidate.victim_class == VictimClass::kClean;
             for (const TakenNode& taken_node : taken_nodes) {
                 bool takes_checkpoints = false;
                 for (const HostEntry& entry : taken_node.entries) {
                     taken.insert(entry.location);
                     takes_checkpoints = takes_checkpoints || store_.GroupIsState(entry.group_id);
+                    if (disk_dependent) {
+                        disk_dependent_locations.insert(entry.location);
+                    }
                     if (entry.on_disk && record_clean_location(entry.location)) {
                         return {.meets_target = true, .disk_saturated = false};
                     }
@@ -1490,22 +1536,31 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
     if (disk_has_free) {
         return {.meets_target = false, .disk_saturated = false};
     }
-    // Disk has zero free capacity. It is saturated with reserve-counted clean
-    // copies iff all Disk slots are indexed, at least one unpinned Disk entry
-    // backs a counted whole clean Host parent, every unpinned Disk entry backs
-    // a counted whole clean Host parent, no Host-resident Disk entry sits
-    // outside those counted parents (where completing a partial branch could
-    // unlock more clean parents), and no dirty Host parent has a strictly
-    // smaller Disk-parent footprint (`occupied / packing`) than an evictable
-    // clean parent.
+    // Disk has zero free capacity. It is full of reserve-counted clean copies
+    // iff all Disk slots are indexed, at least one unpinned Disk entry backs a
+    // Disk-dependent counted clean Host parent, every unpinned Disk entry backs
+    // a Disk-dependent counted clean Host parent (Device-covered Disk entries
+    // remain useful Disk victims), and no Host-resident Disk entry sits outside
+    // counted clean parents.
+    std::int64_t lcm_pack = 1;
+    std::int64_t max_disk_pack = 1;
+    for (const auto& group : store_.Groups()) {
+        const std::int64_t pack = std::max<std::int64_t>(1, disk_pool->Packing(group.Id()));
+        lcm_pack = std::lcm(lcm_pack, pack);
+        max_disk_pack = std::max(max_disk_pack, pack);
+    }
+
     bool any_useful_disk_victim = false;
     bool any_uncounted_host_on_disk = false;
     bool any_unpinned_counted_disk = false;
     std::int64_t indexed_disk_entries = 0;
+    std::int64_t evictable_disk_units = 0;
     std::int64_t max_clean_occ = 0;
     std::int64_t max_clean_pack = 1;
+    std::unordered_map<std::int32_t, std::int64_t> evictable_clean_parent_units;
     for (const auto& group : store_.Groups()) {
-        const std::int64_t group_pack = host_pool->Packing(group.Id());
+        const std::int64_t group_pack = std::max<std::int64_t>(1, disk_pool->Packing(group.Id()));
+        const std::int64_t slot_units = lcm_pack / group_pack;
         group.Index().ForEachEntry(*disk_pool, [&](const CacheKey& key, const auto& dentry) {
             ++indexed_disk_entries;
             if (any_useful_disk_victim || any_uncounted_host_on_disk) return;
@@ -1513,13 +1568,18 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
             const bool backs_counted_parent =
                 hentry && clean_slots[static_cast<std::size_t>(hentry->location.lcm_block_id)] ==
                               host_pool->OccupiedCount(hentry->location.lcm_block_id);
-            if (!dentry.pinned && !backs_counted_parent) {
+            const bool backs_disk_dependent_slot =
+                backs_counted_parent && disk_dependent_locations.contains(hentry->location);
+            if (!dentry.pinned && !backs_disk_dependent_slot) {
                 any_useful_disk_victim = true;
             } else if (!backs_counted_parent && hentry) {
                 any_uncounted_host_on_disk = true;
-            } else if (!dentry.pinned && backs_counted_parent) {
+            } else if (!dentry.pinned && backs_disk_dependent_slot) {
                 any_unpinned_counted_disk = true;
-                const std::int64_t occ = host_pool->OccupiedCount(hentry->location.lcm_block_id);
+                evictable_disk_units += slot_units;
+                const std::int32_t lcm_id = hentry->location.lcm_block_id;
+                const std::int64_t occ = host_pool->OccupiedCount(lcm_id);
+                evictable_clean_parent_units.try_emplace(lcm_id, occ * slot_units);
                 if (occ * max_clean_pack > max_clean_occ * group_pack) {
                     max_clean_occ = occ;
                     max_clean_pack = group_pack;
@@ -1532,28 +1592,49 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         indexed_disk_entries < disk_pool->NumOccupiedSlots()) {
         return {.meets_target = false, .disk_saturated = false};
     }
-    std::int64_t max_host_pack = 1;
-    for (const auto& group : store_.Groups()) {
-        max_host_pack = std::max<std::int64_t>(max_host_pack, host_pool->Packing(group.Id()));
-    }
-    // Check whether any non-clean Host parent can have a strictly smaller
-    // `occupied / packing` footprint (which could still yield a net gain of
-    // whole clean parents by replacing a denser clean parent with sparser
-    // dirty ones). Impossible whenever `max_clean_occ / max_clean_pack <= 1 / max_host_pack`.
-    if (max_clean_pack < max_clean_occ * max_host_pack) {
-        bool smaller_dirty_parent = false;
+    // Check whether replacing denser evictable clean Host parents with
+    // cleanable, unpinned, fully-indexed sparser dirty Host parents could
+    // mathematically increase the number of whole clean parents held in
+    // `evictable_disk_units`. Impossible whenever `max_clean_occ / max_clean_pack <= 1 / max_disk_pack`.
+    if (max_clean_pack < max_clean_occ * max_disk_pack) {
+        std::vector<std::int32_t> cleanable_slots(static_cast<std::size_t>(host_pool->NumLcmBlocks()) + 1, 0);
+        std::vector<std::int64_t> parent_unit_cost(static_cast<std::size_t>(host_pool->NumLcmBlocks()) + 1, 0);
+        std::vector<std::int64_t> candidate_units;
+        candidate_units.reserve(evictable_clean_parent_units.size() + 8);
+        for (const auto& [lcm_id, units] : evictable_clean_parent_units) {
+            candidate_units.push_back(units);
+        }
         for (const auto& group : store_.Groups()) {
-            const std::int64_t group_pack = host_pool->Packing(group.Id());
-            group.Index().ForEachEntry(*host_pool, [&](const CacheKey&, const auto& hentry) {
-                if (smaller_dirty_parent) return;
+            const std::int64_t group_pack = std::max<std::int64_t>(1, disk_pool->Packing(group.Id()));
+            const std::int64_t slot_units = lcm_pack / group_pack;
+            group.Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& hentry) {
+                if (hentry.pinned) return;
                 const auto lcm_id = hentry.location.lcm_block_id;
+                const auto idx = static_cast<std::size_t>(lcm_id);
                 const std::int64_t occ = host_pool->OccupiedCount(lcm_id);
-                if (clean_slots[static_cast<std::size_t>(lcm_id)] == occ) return;
-                if (occ * max_clean_pack < max_clean_occ * group_pack) {
-                    smaller_dirty_parent = true;
+                if (clean_slots[idx] == occ) return;  // already counted as clean
+                if (store_.PendingHostKeys().contains(key) || store_.HasReservedHostKey(key)) return;
+                if (is_cleanable_entry && !is_cleanable_entry(key, hentry)) return;
+                parent_unit_cost[idx] += slot_units;
+                if (++cleanable_slots[idx] == occ) {
+                    candidate_units.push_back(parent_unit_cost[idx]);
                 }
             });
-            if (smaller_dirty_parent) return {.meets_target = false, .disk_saturated = false};
+        }
+        std::ranges::sort(candidate_units);
+        std::int64_t used_units = 0;
+        std::size_t max_achievable = 0;
+        for (const std::int64_t units : candidate_units) {
+            if (used_units + units > evictable_disk_units) break;
+            used_units += units;
+            ++max_achievable;
+        }
+        if (max_achievable > evictable_clean_parent_units.size()) {
+            return {.meets_target = false,
+                    .disk_saturated = false,
+                    .disk_full_of_clean_reserve = true,
+                    .max_clean_occ = max_clean_occ,
+                    .max_clean_pack = max_clean_pack};
         }
     }
     return {.meets_target = false, .disk_saturated = true};

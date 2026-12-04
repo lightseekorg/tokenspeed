@@ -204,6 +204,7 @@ private:
     std::uint64_t read_blocks_{0};
     std::uint64_t failed_reads_{0};
     std::uint64_t failed_writes_{0};
+    std::uint32_t consecutive_write_failures_{0};
     std::uint64_t dropped_cleanings_{0};
 };
 

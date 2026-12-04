@@ -2998,7 +2998,7 @@ TEST(DiskTierTest, IncrementalPlacementPreventsMultiBranchSelfPinDeadlock) {
 }
 
 TEST(DiskTierTest, NormalDiskEvictingHostResidentDoesNotStallBelowWatermarkOrMidBranch) {
-    // 1. Codex M2 scenario: 4 Host parents, 2 Disk parents, target 2, 1 row/op.
+    // 1. 4 Host parents, 2 Disk parents, target 2, 1 row/op.
     //    Host holds independent roots A, B, C, D. Disk holds A and B; A and B
     //    are pinned on Host only (0 clean reserve). Cleaning C evicts A (raising
     //    reserve 0 -> 1); next tick must still clean D (replacing B, reserve -> 2).
@@ -3288,7 +3288,7 @@ TEST(DiskTierTest, LruEnforcesDeviceSplitRevalidatesDeviceDepsAndSupportsSplitSt
         }
     }
 
-    // 3. Codex M6: Split State across Device and Host (1 Full + 2 State groups;
+    // 3. Split State across Device and Host (1 Full + 2 State groups;
     //    Full KV + State_A on Host, State_B on Device).
     {
         const std::vector<CacheGroupSpec> two_state{
@@ -3335,7 +3335,7 @@ TEST(DiskTierTest, LruEnforcesDeviceSplitRevalidatesDeviceDepsAndSupportsSplitSt
 }
 
 TEST(DiskTierTest, FifthPlaceableCandidatePlacesOnNextTickWithoutPrematureIdleSkip) {
-    // Codex M3 exact reproduction: 11-parent Host pool, shared root P on
+    // 11-parent Host pool, shared root P on
     // 1-parent Disk, 4 older child checkpoints under P (each pins P and cannot
     // fit in 1-parent Disk), and a 5th newer independent branch B. With
     // kMaxPlacementAttempts == 4, Tick 1 rejects the first 4 candidates without
@@ -3385,7 +3385,7 @@ TEST(DiskTierTest, FifthPlaceableCandidatePlacesOnNextTickWithoutPrematureIdleSk
 }
 
 TEST(DiskTierTest, LruBrokenShallowDiskTipFallsBackToHealthyDeeperDiskTip) {
-    // Codex M7 exact reproduction: Full KV with 2 blocks/page + 1 State group.
+    // Full KV with 2 blocks/page + 1 State group.
     // Root P0 (2 blocks) is dirty on Host only. Shallow 8-tok Disk checkpoint A
     // has State + 1 Full block (missing its 2nd Full block -> unresolvable).
     // Sibling 12-tok Disk checkpoint B is complete except for P0. Cleaner must
@@ -3437,7 +3437,7 @@ TEST(DiskTierTest, LruBrokenShallowDiskTipFallsBackToHealthyDeeperDiskTip) {
 }
 
 TEST(DiskTierTest, AcquireDiskBlocksPrefixEvictsZeroDiskEntriesWhenRowZeroFails) {
-    // Codex M8 exact reproduction: 1 Disk parent with Full packing=2, State
+    // 1 Disk parent with Full packing=2, State
     // packing=1 holding Full_A (older) and Full_X (newer, live with Device
     // checkpoint). Branch A's State_A pins Full_A and cannot fit row 0 -> MUST
     // evict zero Disk entries so Full_X stays intact when Branch B then places
@@ -3475,7 +3475,7 @@ TEST(DiskTierTest, AcquireDiskBlocksPrefixEvictsZeroDiskEntriesWhenRowZeroFails)
 }
 
 TEST(DiskTierTest, PinTransitionsPendingReleaseMergeSessionAndDeadTail) {
-    // 1. Carbon Major-4 #1: kPending set by releaseFromPeer() followed by local
+    // 1. kPending set by releaseFromPeer() followed by local
     //    finishRelease() (2|kPending -> 1|kPending) must bump MutationVersion
     //    and wake cleaning out of idle_fingerprint_.
     {
@@ -3504,7 +3504,7 @@ TEST(DiskTierTest, PinTransitionsPendingReleaseMergeSessionAndDeadTail) {
         peer_pins.clear();
     }
 
-    // 2. Codex M4: Direct peer unpin (2 -> 1 | kPending) without Close() must
+    // 2. Direct peer unpin (2 -> 1 | kPending) without Close() must
     //    bump PeerUnpinVersion and wake cleaning immediately.
     {
         DiskTierCache cache(FullAndState(), /*disk_parents=*/16, Limits());
@@ -3527,7 +3527,7 @@ TEST(DiskTierTest, PinTransitionsPendingReleaseMergeSessionAndDeadTail) {
         peer_pins.clear();
     }
 
-    // 3. Codex M4 (GDS): Releasing a Device State pin must bump DevicePool
+    // 3. GDS: Releasing a Device State pin must bump DevicePool
     //    MutationVersion and wake GDS cleaning out of idle_fingerprint_.
     {
         DiskTierCache cache(FullAndState(), /*disk_parents=*/16, GdsDiskLimits());
@@ -3566,7 +3566,7 @@ TEST(DiskTierTest, PinTransitionsPendingReleaseMergeSessionAndDeadTail) {
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]));
     }
 
-    // 4. Carbon Minor-1: PrefixCacheIndex::mergeSession clearing a demoted
+    // 4. PrefixCacheIndex::mergeSession clearing a demoted
     //    session via TouchExisting at <= epoch must bump index MutationVersion.
     {
         DiskTierCache cache(FullOnly(), /*disk_parents=*/16, Limits());
@@ -3610,49 +3610,652 @@ TEST(DiskTierTest, PinTransitionsPendingReleaseMergeSessionAndDeadTail) {
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]));
     }
 
-    // 5. Carbon Minor-2: Dead tail (evicted from TailTable while Host block
-    //    stays indexed) must be skipped by LRU cleaning.
+    // 5. Dead tail (published via LinkPublication, then evicted from TailTable
+    //    by the per-prior cap while its Host blocks remain indexed) must hit
+    //    resolve_branch's dead-tail filter and be skipped by LRU cleaning.
     {
-        DiskTierCache cache(FullOnly(), /*disk_parents=*/16, Limits());
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, Limits(), /*host_parents=*/64);
         // Publish a full page P0 so all tails share prior P0.
         Prompt base(1, 5);
         const auto base_keys = cache.OnHostOnly(base);
-        CopyToDisk(cache, base_keys);  // P0 is already clean on Disk.
+        CopyToDisk(cache, base_keys);
 
-        // Record TailTable::kMaxTailsPerPrior + 1 distinct tails under P0 while
-        // pinning tail 1 on Host so its hint is evicted by the per-prior cap
-        // while its Host block remains indexed (dead tail); copy live tails
-        // 2..N to Disk so only the dead tail is dirty on Host.
-        std::optional<CacheKey> dead_tail_key;
-        CacheBlockRef dead_tail_pin;
+        // Publish TailTable::kMaxTailsPerPrior + 1 distinct 5-token tails under
+        // P0 via CacheCompletedBlocks (so BoundaryTree::LinkPublication sets
+        // boundary_tokens = kGrain + 1 and tail_tokens = 1), pinning tail 1's
+        // Host blocks so its TailTable hint is evicted while its Host entries
+        // stay indexed.
+        std::vector<CacheKey> dead_tail_keys;
+        std::vector<CacheBlockRef> dead_tail_pins;
         std::vector<CacheKey> live_tail_keys;
         for (std::int32_t extra = 1; extra <= TailTable::kMaxTailsPerPrior + 1; ++extra) {
             std::vector<std::int32_t> tokens = base.tokens;
-            tokens.push_back(9000 + extra);  // tail_tokens = 1
+            tokens.push_back(9000 + extra);  // 5 tokens -> tail_tokens = 1
             const std::span<const std::int32_t> tail_span(tokens.data() + kGrain, 1);
             const ContentHash tail_hash = HashPrefixPage(tail_span, ContentHash{base.hashes.back()});
-            const CacheKey tkey{.group_id = 0, .content_hash = tail_hash, .page_offset = 0};
-            CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(0, 0);
-            ASSERT_TRUE(blk);
-            cache.coordinator.Host().CacheHostBlock(blk, tkey, std::nullopt);
-            if (extra == 1) {
-                dead_tail_key = tkey;
-                dead_tail_pin = blk;  // keep tail 1 pinned when per-prior cap evicts its hint
-            } else {
-                live_tail_keys.push_back(tkey);
+            const TailPublication tail_pub{.tail_tokens = 1, .hash = tail_hash};
+            std::vector<BlockTable> tables(cache.coordinator.NumGroups());
+            ASSERT_TRUE(AdmitForTest(cache.coordinator, tables, static_cast<std::int32_t>(tokens.size())));
+            cache.coordinator.CacheCompletedBlocks(
+                tables,
+                RequestProgress{.completed_pages = CompletedPages{.tokens = tokens,
+                                                                  .prefix_hashes = base.hashes,
+                                                                  .tail = tail_pub,
+                                                                  .publish_state = true,
+                                                                  .boundary_kind = CacheBoundaryKind::kEndpoint,
+                                                                  .stream_completed_to_host = false},
+                                .num_computed_tokens = static_cast<std::int32_t>(tokens.size())},
+                CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator));
+            cache.coordinator.Free(tables);
+
+            const CacheKey kv_key{.group_id = 0, .content_hash = tail_hash, .page_offset = 0};
+            const CacheKey st_key{.group_id = 1, .content_hash = tail_hash, .page_offset = 0};
+            for (const CacheKey& k : {kv_key, st_key}) {
+                CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(k.group_id, 0);
+                ASSERT_TRUE(blk);
+                cache.coordinator.Host().CacheHostBlock(blk, k, std::nullopt);
+                if (extra == 1) {
+                    dead_tail_keys.push_back(k);
+                    dead_tail_pins.push_back(blk);
+                } else {
+                    live_tail_keys.push_back(k);
+                }
             }
-            cache.coordinator.Host().CacheHostTail(ContentHash{base.hashes.back()},
-                                                   TailPublication{.tail_tokens = 1, .hash = tail_hash});
+            cache.coordinator.Host().CacheHostTail(ContentHash{base.hashes.back()}, tail_pub);
+            ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
         }
-        dead_tail_pin.reset();
+        dead_tail_pins.clear();
         CopyToDisk(cache, live_tail_keys);
-        ASSERT_TRUE(dead_tail_key.has_value());
-        ASSERT_FALSE(cache.coordinator.Store().Boundaries().Tails().Contains(dead_tail_key->content_hash));
-        ASSERT_TRUE(cache.OnHost(*dead_tail_key));
+
+        ASSERT_EQ(dead_tail_keys.size(), 2u);
+        const auto* dead_node = cache.coordinator.Store().Boundaries().Find(dead_tail_keys[0].content_hash);
+        ASSERT_NE(dead_node, nullptr);
+        ASSERT_EQ(dead_node->boundary_tokens, kGrain + 1) << "tail node must be linked by LinkPublication";
+        ASSERT_EQ(dead_node->tail_tokens, 1);
+        ASSERT_FALSE(cache.coordinator.Store().Boundaries().Tails().Contains(dead_node->hash));
+        for (const auto& k : dead_tail_keys) {
+            ASSERT_TRUE(cache.OnHost(k));
+        }
 
         cache.disks.StartCleaning();
         EXPECT_TRUE(cache.disks.TakeCommands().empty()) << "dead tail whose hint left TailTable must not be cleaned";
-        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(*dead_tail_key));
+        for (const auto& k : dead_tail_keys) {
+            EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(k));
+        }
+    }
+}
+
+TEST(DiskTierTest, PackedPoolDiskSaturationPreventsPingPongAndAllowsDeviceDuplicateReplacement) {
+    // 1. Packed pool (packing = 4, 1 Disk parent = 4 slots, target = 2):
+    //    H1 (4/4) clean on Disk, H2 (4/4) dirty (epoch 2), H3 (1/4) dirty (epoch 3).
+    //    Even with H3 unpinned, 1/4 + 4/4 > 1 Disk parent, so max achievable
+    //    whole clean parents is still 1 -> Disk must report saturated (0 ping-pong).
+    {
+        std::vector<CacheGroupSpec> specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain}};
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 12;
+        limits.max_write_host_blocks = 8;
+        limits.max_blocks_per_operation = 12;
+        DiskTierCache cache(specs, /*disk_parents=*/1, limits, /*host_parents=*/3);
+
+        const auto a = cache.OnHostOnly(Prompt(4, 1));  // fills H1 (4/4)
+        const auto b = cache.OnHostOnly(Prompt(4, 2));  // fills H2 (4/4)
+        const auto c = cache.OnHostOnly(Prompt(1, 3));  // partial H3 (1/4)
+        CopyToDisk(cache, a);                           // Disk 4/4 full with H1
+
+        const auto report = cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/2);
+        EXPECT_FALSE(report.meets_target);
+        EXPECT_TRUE(report.disk_saturated);
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty()) << "must not ping-pong 4/4 parents A <-> B";
+        (void)b;
+        (void)c;
+    }
+
+    // 2. Packed pool (packing = 2, 1 Disk parent = 2 slots, target = 2):
+    //    H1 (2/2) clean on Disk, H2 (2/2) dirty, H3 (1/2) pinned dirty.
+    //    Pinned H3 cannot count as cleanable; Disk must report saturated.
+    {
+        std::vector<CacheGroupSpec> specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = kGrain}};
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 6;
+        limits.max_write_host_blocks = 4;
+        limits.max_blocks_per_operation = 6;
+        DiskTierCache cache(specs, /*disk_parents=*/1, limits, /*host_parents=*/3);
+
+        const auto a = cache.OnHostOnly(Prompt(2, 1));  // H1 (2/2)
+        const auto b = cache.OnHostOnly(Prompt(2, 2));  // H2 (2/2)
+        const auto c = cache.OnHostOnly(Prompt(1, 3));  // H3 (1/2)
+        CopyToDisk(cache, a);
+        CacheBlockRef pin_c = cache.coordinator.Store().AcquireHostCachedBlock(c[0]);
+        ASSERT_TRUE(pin_c);
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty()) << "pinned sparse parent must not cause A <-> B ping-pong";
+        (void)b;
+    }
+
+    // 3. Packed pool positive case (packing = 4, 1 Disk parent = 4 slots, target = 2):
+    //    H1 (4/4) clean on Disk, H2 (4/4) dirty (epoch 2), H3 (1/4) dirty (epoch 3),
+    //    H4 (1/4) dirty (epoch 4). Two 1/4 parents fit in 1 Disk parent (2 > 1), so
+    //    cleaning skips H2 (4/4) and replaces H1 with H3 + H4, raising clean reserve to 2.
+    {
+        std::vector<CacheGroupSpec> specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain}};
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 12;
+        limits.max_write_host_blocks = 8;
+        limits.max_blocks_per_operation = 12;
+        DiskTierCache cache(specs, /*disk_parents=*/1, limits, /*host_parents=*/4);
+
+        const auto a = cache.OnHostOnly(Prompt(4, 1));  // H1 (4/4)
+        const auto b = cache.OnHostOnly(Prompt(4, 2));  // H2 (4/4)
+        // Put H3 and H4 in distinct Host LCM parents by holding a temporary block
+        // in H3's remaining slots while placing H4.
+        const auto c = cache.OnHostOnly(Prompt(1, 3));  // H3 (1/4)
+        std::vector<CacheBlockRef> fillers;
+        for (int i = 0; i < 3; ++i) {
+            fillers.push_back(cache.coordinator.Host().AcquireHostBlock(0, 0));
+            ASSERT_TRUE(fillers.back());
+        }
+        const auto d = cache.OnHostOnly(Prompt(1, 4));  // H4 (1/4) in its own parent
+        fillers.clear();
+        CopyToDisk(cache, a);
+
+        cache.disks.StartCleaning();
+        const auto w1 = cache.disks.TakeCommands();
+        ASSERT_EQ(w1.size(), 1u) << "sparser dirty parents H3+H4 must replace denser H1";
+        cache.disks.Complete(cache::DiskDone{.op_id = w1[0].op_id, .success = true});
+        if (!cache.coordinator.Disk().ContainsDiskCachedBlock(d[0])) {
+            cache.disks.StartCleaning();
+            const auto w2 = cache.disks.TakeCommands();
+            ASSERT_EQ(w2.size(), 1u);
+            cache.disks.Complete(cache::DiskDone{.op_id = w2[0].op_id, .success = true});
+        }
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(c[0]));
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(d[0]));
+        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(b[0]));
+        EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/2).meets_target);
+    }
+
+    // 4. False-positive saturation case: 2 Host parents, 1 Disk parent, target = 2.
+    //    A lives on Host + Device + Disk (reclaimable via Device); B is dirty on Host.
+    //    Disk must NOT report saturated: replacing Disk A with B lets Host reclaim
+    //    A via Device and B via Disk, then stops cleanly.
+    {
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 2;
+        limits.max_write_host_blocks = 2;
+        limits.max_blocks_per_operation = 2;
+        DiskTierCache cache(FullOnly(), /*disk_parents=*/1, limits, /*host_parents=*/2);
+
+        const auto b = cache.OnHostOnly(Prompt(1, 2));  // dirty on Host only
+        const Prompt pa(1, 1);
+        auto tables_a = cache.OnDevice(pa);
+        cache.coordinator.Free(tables_a);
+        const auto a = cache.DeviceKeys(pa);
+        {
+            CacheBlockRef h = cache.coordinator.Host().AcquireHostBlock(a[0].group_id, 0);
+            ASSERT_TRUE(h);
+            cache.coordinator.Host().CacheHostBlock(h, a[0], std::nullopt);
+        }
+        CopyToDisk(cache, a);  // A is on Host + Device + Disk
+
+        const auto r1 = cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/2);
+        EXPECT_FALSE(r1.meets_target);
+        EXPECT_FALSE(r1.disk_saturated) << "Device-covered Disk copy A must remain an evictable Disk victim";
+
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(b[0]));
+        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(a[0]));
+
+        // After B replaces A on Disk, Disk holds only Disk-dependent clean parent B -> saturated.
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+    }
+}
+
+TEST(DiskTierTest, PersistentDiskWriteErrorsBackOffAndResumeOnStateChange) {
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 4;
+    limits.max_write_host_blocks = 4;
+    limits.max_blocks_per_operation = 4;
+    DiskTierCache cache(FullOnly(), /*disk_parents=*/4, limits, /*host_parents=*/4);
+
+    const auto p1 = cache.OnHostOnly(Prompt(1, 1));
+    // First 3 consecutive write failures trigger backoff (bounding retries).
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        cache.disks.StartCleaning();
+        const auto cmds = cache.disks.TakeCommands();
+        ASSERT_EQ(cmds.size(), 1u) << "attempt " << attempt;
+        cache.disks.Complete(cache::DiskDone{.op_id = cmds[0].op_id, .success = false});
+    }
+    EXPECT_EQ(cache.disks.FailedWrites(), 3u);
+
+    // Unchanged residency must stay backed off (no infinite retry loop).
+    for (int tick = 0; tick < 5; ++tick) {
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+    }
+
+    // A relevant residency change (new Host publication) re-enables cleaning;
+    // once that write succeeds, normal operation resumes.
+    const auto p2 = cache.OnHostOnly(Prompt(1, 2));
+    cache.disks.StartCleaning();
+    const auto resumed = cache.disks.TakeCommands();
+    ASSERT_EQ(resumed.size(), 1u);
+    cache.disks.Complete(cache::DiskDone{.op_id = resumed[0].op_id, .success = true});
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(p1[0]));
+    (void)p2;
+}
+
+TEST(DiskTierTest, CleanReserveCountsDiskCleanCheckpointAfterDeviceKvDuplicatePass) {
+    // Full+State (packing = 1), 2-parent Host pool (full):
+    // Checkpoint C has KV on Host + Device (NOT Disk) and State on Host + Disk
+    // (NOT Device). planHostSegments removes the Device KV duplicate first via
+    // VisitHostKvDuplicateCandidates and then reclaims clean State on its own;
+    // CleanReserveStatus must count that 1 clean State parent.
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 2;
+    limits.max_write_host_blocks = 1;
+    limits.max_blocks_per_operation = 2;
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/4, limits, /*host_parents=*/2);
+
+    const Prompt p(1, 1);
+    auto tables = cache.OnDevice(p);
+    cache.coordinator.Free(tables);
+    const auto keys = cache.DeviceKeys(p);  // [KV, State]
+    ASSERT_EQ(keys.size(), 2u);
+    // Copy both KV and State to Host, then evict State from Device so Device
+    // holds only KV while Disk holds only State.
+    for (const auto& k : keys) {
+        CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(k.group_id, 0);
+        ASSERT_TRUE(blk);
+        cache.coordinator.Host().CacheHostBlock(blk, k, std::nullopt);
+    }
+    const auto dev_st_loc = cache.coordinator.Store().LocationOf(cache.device, keys[1].group_id, keys[1]);
+    ASSERT_TRUE(dev_st_loc);
+    ASSERT_TRUE(cache.coordinator.Evictor().EvictCachedBlock(keys[1].group_id, *dev_st_loc,
+                                                             &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    CopyToDisk(cache, std::span<const CacheKey>(&keys[1], 1));
+
+    EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target)
+        << "VisitHostKvDuplicateCandidates removes KV duplicate before expanding clean State";
+}
+
+TEST(DiskTierTest, DeviceSuppliedPrefixDuplicateOnDiskIsNotPinnedDuringPlacement) {
+    // Full-only chain A -> B, 1 Disk parent, 2 Host parents:
+    // A lives on Device AND on the sole Disk parent; B is dirty on Host only.
+    // The recovery split is right after A (Device supplies A), so B's cleaning
+    // must NOT pin Disk A and must replace Disk A with B while tracking A in
+    // device_deps.
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 2;
+    limits.max_write_host_blocks = 2;
+    limits.max_blocks_per_operation = 2;
+    DiskTierCache cache(FullOnly(), /*disk_parents=*/1, limits, /*host_parents=*/2);
+
+    const Prompt chain(2, 1);  // A (page 0), B (page 1)
+    auto tables = cache.OnDevice(chain);
+    cache.coordinator.Free(tables);
+    const auto keys = cache.DeviceKeys(chain);
+    ASSERT_EQ(keys.size(), 2u);
+    // Copy A to Disk, evict B from Device, put B on Host only.
+    {
+        CacheBlockRef h = cache.coordinator.Host().AcquireHostBlock(keys[0].group_id, 0);
+        ASSERT_TRUE(h);
+        cache.coordinator.Host().CacheHostBlock(h, keys[0], std::nullopt);
+        h.reset();
+        CopyToDisk(cache, std::span<const CacheKey>(&keys[0], 1));
+        cache.EvictFromHost(std::span<const CacheKey>(&keys[0], 1));
+    }
+    {
+        CacheBlockRef hb = cache.coordinator.Host().AcquireHostBlock(keys[1].group_id, 0);
+        ASSERT_TRUE(hb);
+        cache.coordinator.Host().CacheHostBlock(hb, keys[1], std::nullopt);
+    }
+    const auto dev_b_loc = cache.coordinator.Store().LocationOf(cache.device, keys[1].group_id, keys[1]);
+    ASSERT_TRUE(dev_b_loc);
+    ASSERT_TRUE(cache.coordinator.Evictor().EvictCachedBlock(keys[1].group_id, *dev_b_loc,
+                                                             &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u) << "Device-supplied duplicate Disk A must not block placing B";
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[1]));
+    EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]));
+}
+
+TEST(DiskTierTest, RepairWritePinsDiskCheckpointStateAndTipDuringPlacement) {
+    // 1. Full+State Disk-only checkpoint repair on a full 3-parent Disk (LRU and GDS):
+    //    Disk holds {P1.KV (ep 1), P1.State (ep 1, kEstablished), Z (ep 2)}.
+    //    Host holds dirty P0.KV (ep 1). Repairing P0.KV under P1 must pin BOTH
+    //    P1.KV and P1.State so AcquireDiskBlocksPrefix evicts Z, never P1.State.
+    for (bool gds : {false, true}) {
+        SCOPED_TRACE(gds);
+        DiskConfig limits = gds ? GdsDiskLimits() : Limits();
+        limits.max_host_blocks = 4;
+        limits.max_write_host_blocks = 4;
+        limits.max_blocks_per_operation = 4;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/3, limits, /*host_parents=*/4);
+        if (gds) ConfigureDiskGds(cache);
+
+        const auto chain = cache.OnHostOnly(Prompt(2, 1));  // P0.KV, P1.KV, P1.State
+        const std::array<CacheKey, 2> tip_keys{chain[1], chain[2]};
+        CopyToDisk(cache, tip_keys);
+        cache.EvictFromHost(tip_keys);  // P1.KV and P1.State are Disk-only
+
+        const auto z = cache.OnHostOnly(Prompt(1, 2));  // Z.KV, Z.State (newer epoch)
+        CopyToDisk(cache, std::span<const CacheKey>(&z[0], 1));
+        cache.EvictFromHost(z);
+
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[0]));
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[1]));
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[2]))
+            << "repair must pin Disk checkpoint State so Disk LRU never evicts it";
+        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(z[0]));
+    }
+
+    // 2. Full+State Disk-only checkpoint repair on a 2-parent Disk holding ONLY
+    //    {P1.KV, P1.State}: placement must fail with 0 Disk evictions, preserving P1.
+    {
+        DiskConfig limits = Limits();
+        limits.max_host_blocks = 4;
+        limits.max_write_host_blocks = 4;
+        limits.max_blocks_per_operation = 4;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/2, limits, /*host_parents=*/4);
+
+        const auto chain = cache.OnHostOnly(Prompt(2, 1));  // P0.KV, P1.KV, P1.State
+        const std::array<CacheKey, 2> tip_keys{chain[1], chain[2]};
+        CopyToDisk(cache, tip_keys);
+        cache.EvictFromHost(tip_keys);
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[1]));
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[2]))
+            << "failed repair must not destroy the Disk checkpoint being repaired";
+    }
+
+    // 3. KV-only min_clean_tokens repair (LRU): 2-parent Disk holds
+    //    {P1 (8 tok, ep 1, Disk-only), Z (ep 2)}. Host holds dirty P0 (4 tok).
+    //    Repairing P0 under P1 must pin P1 and evict Z instead of P1.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.max_host_blocks = 4;
+        limits.max_write_host_blocks = 4;
+        limits.max_blocks_per_operation = 4;
+        DiskTierCache cache(FullOnly(), /*disk_parents=*/2, limits, /*host_parents=*/4);
+
+        const auto chain = cache.OnHostOnly(Prompt(2, 1));  // P0 (4 tok), P1 (8 tok)
+        CopyToDisk(cache, std::span<const CacheKey>(&chain[1], 1));
+        cache.EvictFromHost(std::span<const CacheKey>(&chain[1], 1));
+
+        const auto z = cache.OnHostOnly(Prompt(1, 2));
+        CopyToDisk(cache, z);
+        cache.EvictFromHost(z);
+
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[0]));
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[1]))
+            << "KV-only repair must pin Disk tip P1 so Disk LRU evicts Z instead";
+        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(z[0]));
+    }
+}
+
+TEST(DiskTierTest, FullAndSwaInteriorDirtyPageFallsBackToDiskTipRepair) {
+    // Full KV (group 0, grain 4) + SWA (group 1, grain 4, window 4, sink 0),
+    // NumStateGroups() == 0, default min_clean_tokens = 0.
+    // Prompt P0 -> P1 publishes {P0.Full, P1.Full, P1.SWA} (P0.SWA outside window).
+    // With P1.Full and P1.SWA on Disk (Disk-only) and dirty P0.Full on Host,
+    // resolve_branch(P0) fails (no P0.SWA) and must fall back to repairing
+    // P0.Full under Disk tip P1.
+    std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = kGrain,
+         .sink_tokens = 0,
+         .cache_blocks_per_lcm_block = 1,
+         .block_granularity = kGrain},
+    };
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 8;
+    limits.max_write_host_blocks = 8;
+    limits.max_blocks_per_operation = 8;
+    DiskTierCache cache(specs, /*disk_parents=*/8, limits, /*host_parents=*/4);
+
+    const auto keys = cache.OnHostOnly(Prompt(2, 1));
+    std::optional<CacheKey> p0_full;
+    std::vector<CacheKey> p1_keys;
+    for (const auto& k : keys) {
+        const auto* n = cache.coordinator.Store().Boundaries().Find(k.content_hash);
+        ASSERT_NE(n, nullptr);
+        if (n->boundary_tokens == kGrain && k.group_id == 0) {
+            p0_full = k;
+        } else if (n->boundary_tokens == 2 * kGrain) {
+            p1_keys.push_back(k);
+        } else {
+            // Evict any P0.SWA if published so P0 alone is not a standalone boundary.
+            cache.EvictFromHost(std::span<const CacheKey>(&k, 1));
+        }
+    }
+    ASSERT_TRUE(p0_full.has_value());
+    ASSERT_EQ(p1_keys.size(), 2u);
+    CopyToDisk(cache, p1_keys);
+    cache.EvictFromHost(p1_keys);
+
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u) << "dirty P0.Full lacking P0.SWA must fall back to Disk tip P1 repair";
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(*p0_full));
+}
+
+TEST(DiskTierTest, SwaMultiBlockPerPageRepairDeduplicatesByPageOffset) {
+    // 4-token page, 2-token SWA blocks (per_page = 2), 7-token window, no sink,
+    // min_clean_tokens = 8. Root A (4 tok) has dirty SWA[0] (aged out for B) and
+    // dirty SWA[1] (required by Disk tip B at 8 tok). Enumerating SWA[0] first
+    // must NOT suppress repairing SWA[1] under B.
+    std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = 7,
+         .sink_tokens = 0,
+         .cache_blocks_per_lcm_block = 2,
+         .block_granularity = 2},
+    };
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = 2 * kGrain;
+    limits.max_host_blocks = 8;
+    limits.max_write_host_blocks = 8;
+    limits.max_blocks_per_operation = 8;
+    DiskTierCache cache(specs, /*disk_parents=*/8, limits, /*host_parents=*/4);
+
+    // Publish root A (4 tok -> A[0], A[1]) on Host, then extend to B (8 tok -> B[0], B[1])
+    // and place B[0], B[1] on Disk (Disk-only).
+    const Prompt pa(1, 1);
+    const auto a_keys = cache.OnHostOnly(pa);
+    ASSERT_EQ(a_keys.size(), 2u);
+
+    const Prompt pb(2, 1);
+    auto b_tables = cache.OnDevice(pb);
+    cache.coordinator.Free(b_tables);
+    const auto b_all = cache.DeviceKeys(pb);
+    std::vector<CacheKey> b_tip_keys;
+    for (const auto& k : b_all) {
+        if (k.content_hash == ContentHash{pb.hashes[1]}) {
+            CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(k.group_id, 0);
+            ASSERT_TRUE(blk);
+            cache.coordinator.Host().CacheHostBlock(blk, k, std::nullopt);
+            b_tip_keys.push_back(k);
+        }
+    }
+    ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+    ASSERT_EQ(b_tip_keys.size(), 2u);
+    CopyToDisk(cache, b_tip_keys);
+    cache.EvictFromHost(b_tip_keys);
+
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u) << "aged-out SWA offset 0 must not suppress repairing required offset 1";
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(a_keys[0]));
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(a_keys[1]));
+}
+
+TEST(DiskTierTest, KvOnlyCleaningPrioritizesNextHostLeafVictimBeforeInteriorPage) {
+    // Host holds dirty chain A0 (ep 1) -> A1 (ep 3) and independent dirty leaf B (ep 2),
+    // with 1 write credit. planHostSegments evicts leaf B before A1/A0, so KV-only
+    // cleaning must write B first rather than spending its only credit on interior A0.
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 3;
+    limits.max_write_host_blocks = 3;
+    limits.max_blocks_per_operation = 1;
+    DiskTierCache cache(FullOnly(), /*disk_parents=*/4, limits, /*host_parents=*/3);
+
+    const Prompt pa0(1, 1);
+    const auto a0 = cache.OnHostOnly(pa0);  // epoch 1
+    const Prompt pb(1, 2);
+    const auto b = cache.OnHostOnly(pb);  // epoch 2
+    // Extend A0 -> A1 at epoch 3 (without touching A0 on Host).
+    const Prompt pa1(2, 1);
+    auto t1 = cache.OnDevice(pa1);
+    cache.coordinator.Free(t1);
+    const auto a_all = cache.DeviceKeys(pa1);
+    ASSERT_EQ(a_all.size(), 2u);
+    {
+        CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(a_all[1].group_id, 0);
+        ASSERT_TRUE(blk);
+        cache.coordinator.Host().CacheHostBlock(blk, a_all[1], std::nullopt);
+    }
+    ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u);
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(b[0]))
+        << "independent older Host leaf B must be cleaned before interior page A0 under newer leaf A1";
+    EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(a0[0]));
+}
+
+TEST(DiskTierTest, FailedEarlierBranchStillAccountsDroppedCleaningsWhenLaterBranchSucceeds) {
+    // 1-parent Disk holds A0 (KV of branch A, unpinned).
+    // Host holds dirty A1 (State of branch A, needs pinned Disk A0 -> fails row-0
+    // placement because Disk has 0 other parents!) and independent dirty B0 (Full
+    // root, needs no Disk pins -> succeeds by evicting A0!).
+    // DroppedCleanings must still account for branch A's failed key A1.
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 4;
+    limits.max_write_host_blocks = 4;
+    limits.max_blocks_per_operation = 4;
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/1, limits, /*host_parents=*/4);
+
+    const auto a = cache.OnHostOnly(Prompt(1, 1));  // A0 (KV), A1 (State)
+    const auto b = cache.OnHostOnly(Prompt(1, 2));  // B0 (KV), B1 (State)
+    CopyToDisk(cache, std::span<const CacheKey>(&a[0], 1));
+
+    const std::uint64_t dropped_before = cache.disks.DroppedCleanings();
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u);
+    // Branch A (A1) failed placement (pinned sole Disk parent A0); branch B
+    // placed prefix B0 (dropping B1 as truncated suffix). Both A1 and B1 were
+    // skipped by placement and must be accounted for in DroppedCleanings.
+    EXPECT_GE(cache.disks.DroppedCleanings() - dropped_before, 2u);
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(b[0]));
+}
+
+TEST(DiskTierTest, PeerReleaseFromRefCountThreeBumpsPeerUnpinAndGdsSubsetBranchPlaces) {
+    // 1. CacheBlockRef::releaseFromPeer() transitioning 3 -> 2|kPending (while
+    //    another temporary ref is held) must still bump PeerUnpinVersion().
+    {
+        DiskTierCache cache(FullOnly(), /*disk_parents=*/4, Limits(), /*host_parents=*/4);
+        const auto keys = cache.OnHostOnly(Prompt(1, 1));
+        CacheBlockRef peer_ref = cache.coordinator.Store().AcquireHostCachedBlock(keys[0]);
+        CacheBlockRef temp_ref = cache.coordinator.Store().AcquireHostCachedBlock(keys[0]);
+        ASSERT_TRUE(peer_ref && temp_ref);  // strong_count == 3 (index + peer + temp)
+
+        const std::uint64_t ver_before = cache.host.PeerUnpinVersion();
+        std::vector<CacheBlockRef> pins;
+        pins.push_back(std::move(peer_ref));
+        PeerPinRelease peer_release(pins);
+        ASSERT_TRUE(peer_release.Release());
+        EXPECT_GT(cache.host.PeerUnpinVersion(), ver_before)
+            << "peer release from strong_count == 3 must bump PeerUnpinVersion";
+        temp_ref.reset();
+        peer_release.Close();
+    }
+
+    // 2. GDS subset branch after unplaceable earlier branch still places:
+    //    Full (packing=1) + State (packing=2), 2 Disk LCM parents:
+    //    - P0 (2 pages, 8 tok): P0_0.KV, P0_1.KV (dirty on Host), P0.State (clean on Host & Disk).
+    //    - A1 (3 pages, 12 tok): A1.KV (Disk-only, parent 0), A1.State (clean on Host & Disk).
+    //    - Disk parent 0 (Full): holds A1.KV (1/1 full).
+    //    - Disk parent 1 (State): holds P0.State and A1.State (2/2 full).
+    //    In GDS ranking, A1 has lower score (benefit 4 / size 0.5 = 8) than P0
+    //    (benefit 8 / size 0.5 = 16). Branch A1 needs dirty {P0_0.KV, P0_1.KV}
+    //    and pins Disk deps {A1.KV (parent 0), A1.State (parent 1)} -> 0 evictable
+    //    parents, fails placement. Branch P0 needs the exact same dirty keys
+    //    (zero new keys beyond A1) but pins only {P0.State (parent 1)}, so it must
+    //    NOT be skipped and must evict A1.KV from parent 0 to place P0_0.KV.
+    {
+        std::vector<CacheGroupSpec> specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kGrain},
+            {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 2, .block_granularity = 0},
+        };
+        DiskConfig limits = GdsDiskLimits();
+        limits.max_host_blocks = 8;
+        limits.max_write_host_blocks = 8;
+        limits.max_blocks_per_operation = 8;
+        DiskTierCache cache(specs, /*disk_parents=*/2, limits, /*host_parents=*/8);
+        ConfigureDiskGds(cache);
+
+        // Publish P0 (P0_0.KV, P0_1.KV, P0.State) on Host, then extend to A1 (A1.KV, A1.State).
+        const auto p0_keys = cache.OnHostOnly(Prompt(2, 1));  // [P0_0.KV, P0_1.KV, P0.State]
+        ASSERT_EQ(p0_keys.size(), 3u);
+        const Prompt pa(3, 1);
+        auto t = cache.OnDevice(pa);
+        cache.coordinator.Free(t);
+        const auto a_all = cache.DeviceKeys(pa);  // [P0_0.KV, P0_1.KV, A1.KV, A1.State]
+        ASSERT_EQ(a_all.size(), 4u);
+        std::vector<CacheKey> a1_keys{a_all[2], a_all[3]};
+        for (const auto& k : a1_keys) {
+            CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(k.group_id, 0);
+            ASSERT_TRUE(blk);
+            cache.coordinator.Host().CacheHostBlock(blk, k, std::nullopt);
+        }
+        ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+
+        // Place P0.State, A1.State (together in Disk parent 1) and A1.KV (Disk parent 0).
+        // Evict only A1.KV from Host so P0.State and A1.State give both P0 and A1
+        // exclusive Host size > 0 while P0_0.KV and P0_1.KV remain dirty on Host.
+        const std::array<CacheKey, 3> disk_keys{p0_keys[2], a1_keys[1], a1_keys[0]};
+        CopyToDisk(cache, disk_keys);
+        cache.EvictFromHost(std::span<const CacheKey>(&a1_keys[0], 1));
+        auto held_host = HoldFreeHost(cache);
+
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "GDS must still attempt subset branch P0 if superset branch A1 fails";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(p0_keys[0]));
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(p0_keys[2]));
+        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(a1_keys[0]));
     }
 }
 

@@ -1034,7 +1034,9 @@ public:
                 ++cache_index->mutation_version;
             }
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
-            mergeSession(*entry_it, session);
+            if (mergeSession(*entry_it, session)) {
+                ++cache_index->mutation_version;
+            }
             touchEntry(*cache_index, entry_it, access_epoch);
         }
         return match;

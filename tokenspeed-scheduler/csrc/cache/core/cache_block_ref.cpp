@@ -135,9 +135,7 @@ void CacheBlockRef::releaseFromPeer() noexcept {
         FatalCheck((prior & ~pending) != 0, "cannot unpin a released block");
     } while (!count.compare_exchange_weak(prior, (prior - 1) | pending, std::memory_order_seq_cst,
                                           std::memory_order_relaxed));
-    if ((prior & ~pending) == 2) {
-        owner_pool.notePeerUnpin();
-    }
+    owner_pool.notePeerUnpin();
     if (prior & pending) control_ = nullptr;
 }
 
