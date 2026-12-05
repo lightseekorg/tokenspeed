@@ -182,6 +182,7 @@ def test_ready_response_uses_the_effective_output_vocabulary(
 ):
     import msgspec
 
+    from tokenspeed.runtime.engine.rank_setup import resolve_chunked_prefill_size
     from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
     from tokenspeed.runtime.engine.zmq_wire import encode, engine_ready_response
 
@@ -192,6 +193,8 @@ def test_ready_response_uses_the_effective_output_vocabulary(
         model_override_args=json.dumps({"output_vocab_size": effective_output}),
     )
     args = ServerArgs(model=str(tmp_path), device="cpu")
+    # As the rank decides it once the model configurations are loaded.
+    resolve_chunked_prefill_size(args, model, None)
     ready = engine_ready_response(
         server_args=args,
         model_config=model,

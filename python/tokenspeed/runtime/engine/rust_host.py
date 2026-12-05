@@ -110,6 +110,7 @@ from tokenspeed.runtime.engine.rank_setup import (
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
     request_length_limits,
+    resolve_chunked_prefill_size,
     scheduler_config_from_args,
 )
 from tokenspeed.runtime.engine.result_buffers import completed_result
@@ -1545,6 +1546,7 @@ class HostBootstrap:
                 download_dir=server_args.download_dir,
                 **model_config.tokenizer_kwargs,
             )
+            resolve_chunked_prefill_size(server_args, model_config, draft_model_config)
             ngram_context_len = engram_context_len(model_config.hf_text_config)
             in_flight_depth = host_in_flight_depth(server_args)
             if ngram_context_len and in_flight_depth > 1:

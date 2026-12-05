@@ -38,6 +38,10 @@ from tokenspeed.runtime.execution.distributed_initializer import (
     DistributedConfig,
     DistributedInitializer,
 )
+from tokenspeed.runtime.layers.moe.utils import (
+    decode_tokens_per_rank,
+    gluon_petit_model_capacity,
+)
 from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
@@ -207,6 +211,51 @@ def init_distributed(
     return DistributedInitializer.initialize(
         distributed_config, before_memory_profile=before_memory_profile
     )
+
+
+DEFAULT_CHUNKED_PREFILL_SIZE = 8192
+
+
+def resolve_chunked_prefill_size(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+) -> None:
+    """Fill an unset --chunked-prefill-size for the served models, then validate it.
+
+    With Gluon Petit the default is capped at its per-rank capacity, and an
+    explicit size or a decode batch above that capacity is refused.
+    """
+    capacity = gluon_petit_model_capacity(server_args, model_config, draft_model_config)
+    if server_args.chunked_prefill_size is None:
+        server_args.chunked_prefill_size = (
+            DEFAULT_CHUNKED_PREFILL_SIZE
+            if capacity is None
+            else min(DEFAULT_CHUNKED_PREFILL_SIZE, capacity.max_tokens_per_rank)
+        )
+        # ServerArgs.validate ran before the size was filled in.
+        server_args.validate_chunked_prefill_size()
+    if capacity is None:
+        return
+    fits = (
+        f"Gluon Petit MegaMoE fits at most {capacity.max_tokens_per_rank} tokens "
+        f"per rank for {capacity.profile} at EP{server_args.mapping.moe.ep_size}"
+    )
+    if server_args.chunked_prefill_size > capacity.max_tokens_per_rank:
+        raise ValueError(
+            f"--chunked-prefill-size {server_args.chunked_prefill_size}: {fits}"
+        )
+    decode_tokens = decode_tokens_per_rank(
+        server_args.max_num_seqs,
+        server_args.mapping.attn.dp_size,
+        server_args.speculative_algorithm,
+        server_args.speculative_num_draft_tokens,
+    )
+    if decode_tokens > capacity.max_tokens_per_rank:
+        raise ValueError(
+            f"{fits}; the decode batch needs {decode_tokens} per rank; "
+            "reduce --max-num-seqs or --speculative-num-draft-tokens"
+        )
 
 
 def request_length_limits(
