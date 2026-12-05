@@ -100,9 +100,16 @@ def test_attn_res_full_history_score_ranges(tokens: int, score_scale: float) -> 
         dtype=torch.bfloat16,
         generator=generator,
     ).transpose(0, 1)
-    res_weight = torch.randn(hidden, device="cuda", generator=generator) * score_scale
-    score_weight = torch.randn(hidden, device="cuda", generator=generator)
-    output_weight = torch.randn(hidden, device="cuda", generator=generator)
+    # The model's AttnRes projection and norm weights are BF16.
+    res_weight = (
+        torch.randn(hidden, device="cuda", generator=generator) * score_scale
+    ).bfloat16()
+    score_weight = torch.randn(
+        hidden, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    output_weight = torch.randn(
+        hidden, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
     actual = attn_res_rmsnorm_amd(
         layer_residual=layer,
         block_residual=history,
@@ -144,8 +151,12 @@ def test_attn_res_public_block_major_dispatch_matches_reference() -> None:
     res_weight = torch.randn(
         7168, device="cuda", dtype=torch.bfloat16, generator=generator
     )
-    score_weight = torch.randn(7168, device="cuda", generator=generator)
-    output_weight = torch.randn(7168, device="cuda", generator=generator)
+    score_weight = torch.randn(
+        7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    output_weight = torch.randn(
+        7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
 
     actual = attn_res_fwd(
         layer,
