@@ -465,6 +465,10 @@ impl DataPlane for HookedDevice {
             .as_ref()
             .is_none_or(|flag| flag.load(Ordering::Acquire)))
     }
+    fn wait_for_launch(&self, _: &ForwardResult, _: Duration) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(p)
     }
