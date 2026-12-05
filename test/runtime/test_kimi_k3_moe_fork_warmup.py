@@ -52,7 +52,7 @@ class _SpyFork:
         self.events: list[str] = []
         self.inside_scope = False
         self.inside_branch = False
-        self.router_in_branch: list[bool] = []
+        self.router_at: list[tuple[bool, bool]] = []
         self._active = False
 
     @contextmanager
@@ -119,7 +119,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         return hidden
 
     def router(hs):
-        fork.router_in_branch.append(fork.inside_branch)
+        fork.router_at.append((fork.inside_scope, fork.inside_branch))
         return torch.zeros(num_tokens, 2)
 
     comm = SimpleNamespace(
@@ -186,8 +186,8 @@ def _run(*, graph_phase: bool, capture_mode: bool, num_tokens: int) -> dict[str,
             prefix_is_sharded=False,
         )
     assert len(fork.calls) == 1
-    # The router runs on main, before the branch.
-    assert fork.router_in_branch == [False]
+    # The router runs on main before the scope records its fork event.
+    assert fork.router_at == [(False, False)]
     assert fork.events == (
         ["fork", "routes"]
         + (["shared_rs"] if num_tokens <= 32 else ["inject_residual"])
