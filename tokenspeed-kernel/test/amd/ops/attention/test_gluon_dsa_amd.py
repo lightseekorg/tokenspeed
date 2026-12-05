@@ -872,7 +872,8 @@ def test_dsa_prefill_topk_keeps_late_values_above_threshold() -> None:
     torch.testing.assert_close(lens_out.cpu(), torch.tensor([topk], dtype=torch.int32))
 
 
-@pytest.mark.parametrize("cols", (16384, 40960))
+# The wide plan compacts its first pass's bucket from 65536 columns.
+@pytest.mark.parametrize("cols", (16384, 40960, 73728))
 def test_dsa_prefill_topk_selects_largest_values_on_ragged_rows(cols: int) -> None:
     topk = 2048
     gen = _generator("cuda", cols)
