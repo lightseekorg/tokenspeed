@@ -199,8 +199,14 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     )
     lhs_layout: gl.constexpr = gl.DotOperandLayout(0, wmma_layout, k_width=4)
     rhs_layout: gl.constexpr = gl.DotOperandLayout(1, wmma_layout, k_width=4)
+    # The convolved Q, K and V are BF16-rounded, so they stage in BF16; a raw
+    # gate's decays share the rows in FP32.
+    if raw_g is None:
+        vector_dtype: gl.constexpr = mixed_qkv.dtype.element_ty
+    else:
+        vector_dtype: gl.constexpr = gl.float32
     shared_vectors = gl.allocate_shared_memory(
-        gl.float32, [TOKEN_WIDTH, 4 * D], shared_layout
+        vector_dtype, [TOKEN_WIDTH, 4 * D], shared_layout
     )
 
     token_base = gl.load(query_start_loc + sequence_idx * query_stride).to(gl.int64)
@@ -402,30 +408,6 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         cdna5.tdm.async_wait(0)
         return
 
-    # The accepted records in one round trip; rows past them read as the
-    # identity record (zero U and K, unit decay).
-    record_head = head_idx.to(gl.int64)
-    history_rows = gl.arange(0, HISTORY, layout=gl.SliceLayout(1, rows_layout))[:, None]
-    history_live = history_rows < start
-    history_u = cdna5.buffer_load(
-        correction + slot * u_slot_stride + record_head * u_head_stride,
-        history_rows * u_pos_stride + row_channels[None, :] * u_channel_stride,
-        mask=history_live,
-        other=0.0,
-    )
-    history_k = cdna5.buffer_load(
-        retained_key + slot * kg_slot_stride + record_head * kg_head_stride,
-        history_rows * kg_pos_stride + row_channels[None, :] * k_channel_stride,
-        mask=history_live,
-        other=0.0,
-    )
-    history_d = cdna5.buffer_load(
-        retained_decay + slot * d_page_stride + record_head * d_head_stride,
-        history_rows * d_pos_stride + row_channels[None, :] * d_channel_stride,
-        mask=history_live,
-        other=1.0,
-    )
-
     if raw_g is None:
         projected_gate = (
             cdna5.wmma(
@@ -462,7 +444,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         )
         qkv_value = qkv_value.to(mixed_qkv.dtype.element_ty).to(gl.float32)
         if raw_g is None:
-            shared_vectors.index(token_offset).store(qkv_value)
+            shared_vectors.index(token_offset).store(qkv_value.to(vector_dtype))
         else:
             decay_value = _kda_decay(
                 raw_gate_values[token_offset],
@@ -477,21 +459,25 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         qkv_history0 = qkv_history1
         qkv_history1 = qkv_history2
         qkv_history2 = qkv_input
-
-    history_keys = gl.allocate_shared_memory(gl.float32, [HISTORY, D], shared_layout)
-    history_decays = gl.allocate_shared_memory(gl.float32, [HISTORY, D], shared_layout)
-    history_corrections = gl.allocate_shared_memory(
-        gl.float32, [HISTORY, D], padded_rows
-    )
-    history_keys.reinterpret(gl.float32, [HISTORY, D], rows_shared).store(history_k)
-    history_decays.reinterpret(gl.float32, [HISTORY, D], rows_shared).store(history_d)
-    history_corrections.store(history_u)
-
+    if original_qkv is not None:
+        raw_parts = gl.arange(
+            0, 4 * TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout)
+        )[:, None]
+        cdna5.buffer_store(
+            raw_vectors.reinterpret(
+                mixed_qkv.dtype.element_ty, [4 * TOKEN_WIDTH, D], rows_shared
+            ).load(rows_layout),
+            original_qkv + token_base * ORIGINAL_QKV_ROW_STRIDE + head_idx * D,
+            (raw_parts // 4) * ORIGINAL_QKV_ROW_STRIDE
+            + (raw_parts % 4) * (H * D)
+            + row_channels[None, :],
+            mask=(raw_parts % 4 < 3) & (raw_parts // 4 < token_count),
+        )
     vector_rows = shared_vectors.reinterpret(
-        gl.float32, [TOKEN_WIDTH, 4 * D], rows_shared
+        vector_dtype, [TOKEN_WIDTH, 4 * D], rows_shared
     )
-    q_rows = vector_rows.slice(0, D, dim=1).load(rows_layout)
-    k_rows = vector_rows.slice(D, D, dim=1).load(rows_layout)
+    q_rows = vector_rows.slice(0, D, dim=1).load(rows_layout).to(gl.float32)
+    k_rows = vector_rows.slice(D, D, dim=1).load(rows_layout).to(gl.float32)
     q_rows *= gl.rsqrt(gl.sum(q_rows * q_rows, axis=1) + 1e-6)[:, None] * (D**-0.5)
     k_rows *= gl.rsqrt(gl.sum(k_rows * k_rows, axis=1) + 1e-6)[:, None]
     normalized_q = gl.allocate_shared_memory(
@@ -502,6 +488,15 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     )
     normalized_q.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).store(q_rows)
     normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).store(k_rows)
+    # The solve's values in registers, so the staged rows die early.
+    values = ()
+    for token in gl.static_range(TOKENS_PER_SEQUENCE):
+        values += (
+            shared_vectors.index(token)
+            .slice(2 * D, D, dim=0)
+            .load(compact_layout)
+            .to(gl.float32),
+        )
 
     if raw_g is None:
         decays = projected_decay
@@ -509,6 +504,30 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     else:
         decays = shared_vectors
         decay_column: gl.constexpr = 3 * D
+
+    # The accepted records in one round trip; rows past them read as the
+    # identity record (zero U and K, unit decay).
+    record_head = head_idx.to(gl.int64)
+    history_rows = gl.arange(0, HISTORY, layout=gl.SliceLayout(1, rows_layout))[:, None]
+    history_live = history_rows < start
+    history_u = cdna5.buffer_load(
+        correction + slot * u_slot_stride + record_head * u_head_stride,
+        history_rows * u_pos_stride + row_channels[None, :] * u_channel_stride,
+        mask=history_live,
+        other=0.0,
+    )
+    history_k = cdna5.buffer_load(
+        retained_key + slot * kg_slot_stride + record_head * kg_head_stride,
+        history_rows * kg_pos_stride + row_channels[None, :] * k_channel_stride,
+        mask=history_live,
+        other=0.0,
+    )
+    history_d = cdna5.buffer_load(
+        retained_decay + slot * d_page_stride + record_head * d_head_stride,
+        history_rows * d_pos_stride + row_channels[None, :] * d_channel_stride,
+        mask=history_live,
+        other=1.0,
+    )
 
     if raw_g is None:
         decay_rows_shared = projected_decay.reinterpret(
@@ -540,9 +559,12 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     )
 
     # M and P: each earlier key decayed through the later tokens, against the
-    # later token's key and query.
-    mixes = ()
-    outputs_mix = ()
+    # later token's key and query. They wait for the solve in LDS: kept in
+    # registers they would hold 36 VGPRs through the products.
+    MIX_SLOTS: gl.constexpr = 128
+    mix_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
+    mix_slots = gl.arange(0, MIX_SLOTS, layout=mix_layout)
+    mix_table = gl.zeros([MIX_SLOTS], gl.float32, mix_layout)
     for token in gl.static_range(TOKENS_PER_SEQUENCE):
         key = normalized_k.index(token).load(key_layout)
         query = normalized_q.index(token).load(key_layout)
@@ -552,9 +574,62 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
                 carried *= (
                     decays.index(step).slice(decay_column, D, dim=0).load(key_layout)
                 )
-            mixes += (gl.sum(carried * key, axis=0),)
-            outputs_mix += (gl.sum(carried * query, axis=0),)
-        outputs_mix += (gl.sum(key * query, axis=0),)
+            mix_table = gl.where(
+                mix_slots == token * 8 + earlier,
+                gl.sum(carried * key, axis=0),
+                mix_table,
+            )
+            mix_table = gl.where(
+                mix_slots == 64 + token * 8 + earlier,
+                gl.sum(carried * query, axis=0),
+                mix_table,
+            )
+        mix_table = gl.where(
+            mix_slots == 64 + token * 9, gl.sum(key * query, axis=0), mix_table
+        )
+    mixes = gl.allocate_shared_memory(gl.float32, [MIX_SLOTS], shared_layout)
+    mixes.store(mix_table)
+
+    rows_live = token_rows[:, None] < token_count
+    cdna5.buffer_store(
+        normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).load(
+            rows_layout
+        ),
+        retained_key
+        + slot * kg_slot_stride
+        + record_head * kg_head_stride
+        + start * kg_pos_stride,
+        token_rows[:, None] * kg_pos_stride + row_channels[None, :] * k_channel_stride,
+        mask=rows_live,
+    )
+    cdna5.buffer_store(
+        decay_rows_shared.load(rows_layout),
+        retained_decay
+        + slot * d_page_stride
+        + record_head * d_head_stride
+        + start * d_pos_stride,
+        token_rows[:, None] * d_pos_stride + row_channels[None, :] * d_channel_stride,
+        mask=rows_live,
+    )
+    if stamps is not None and head_idx == 0:
+        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
+        stamp_positions = stamp_start + stamp_offsets
+        stamp = (
+            stamps
+            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
+        )
+        stamp_live = stamp_offsets < token_count
+        gl.store(stamp, stamp_positions, mask=stamp_live)
+        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
+
+    history_keys = gl.allocate_shared_memory(gl.float32, [HISTORY, D], shared_layout)
+    history_decays = gl.allocate_shared_memory(gl.float32, [HISTORY, D], shared_layout)
+    history_corrections = gl.allocate_shared_memory(
+        gl.float32, [HISTORY, D], padded_rows
+    )
+    history_keys.reinterpret(gl.float32, [HISTORY, D], rows_shared).store(history_k)
+    history_decays.reinterpret(gl.float32, [HISTORY, D], rows_shared).store(history_d)
+    history_corrections.store(history_u)
 
     # The rank-16 term's left factor: window rows against each record's key
     # decayed by the records after it (Khat_j), stored transposed for the
@@ -616,17 +691,21 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     )
     deltas = ()
     for token in gl.static_range(TOKENS_PER_SEQUENCE):
-        residual = shared_vectors.index(token).slice(2 * D, D, dim=0).load(
-            compact_layout
-        ) - products.index(token).load(compact_layout)
+        residual = values[token] - products.index(token).load(compact_layout)
         for earlier in gl.static_range(token):
-            residual -= mixes[token * (token - 1) // 2 + earlier] * deltas[earlier]
+            residual -= (
+                gl.sum(mixes.slice(token * 8 + earlier, 1).load(mix_layout), axis=0)
+                * deltas[earlier]
+            )
         delta = (1.0 / (1.0 + gl.exp(-beta_logit_values[token]))) * residual
         deltas += (delta,)
         token_output = products.index(8 + token).load(compact_layout)
         for earlier in gl.static_range(token + 1):
             token_output += (
-                outputs_mix[token * (token + 1) // 2 + earlier] * deltas[earlier]
+                gl.sum(
+                    mixes.slice(64 + token * 8 + earlier, 1).load(mix_layout), axis=0
+                )
+                * deltas[earlier]
             )
         live = output_offsets < gl.where(token < token_count, D, 0)
         if apply_norm:
@@ -660,52 +739,6 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
             norm_offsets,
             mask=norm_live,
         )
-
-    rows_live = token_rows[:, None] < token_count
-    cdna5.buffer_store(
-        normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).load(
-            rows_layout
-        ),
-        retained_key
-        + slot * kg_slot_stride
-        + record_head * kg_head_stride
-        + start * kg_pos_stride,
-        token_rows[:, None] * kg_pos_stride + row_channels[None, :] * k_channel_stride,
-        mask=rows_live,
-    )
-    cdna5.buffer_store(
-        decay_rows_shared.load(rows_layout),
-        retained_decay
-        + slot * d_page_stride
-        + record_head * d_head_stride
-        + start * d_pos_stride,
-        token_rows[:, None] * d_pos_stride + row_channels[None, :] * d_channel_stride,
-        mask=rows_live,
-    )
-    if original_qkv is not None:
-        raw_parts = gl.arange(
-            0, 4 * TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout)
-        )[:, None]
-        cdna5.buffer_store(
-            raw_vectors.reinterpret(
-                mixed_qkv.dtype.element_ty, [4 * TOKEN_WIDTH, D], rows_shared
-            ).load(rows_layout),
-            original_qkv + token_base * ORIGINAL_QKV_ROW_STRIDE + head_idx * D,
-            (raw_parts // 4) * ORIGINAL_QKV_ROW_STRIDE
-            + (raw_parts % 4) * (H * D)
-            + row_channels[None, :],
-            mask=(raw_parts % 4 < 3) & (raw_parts // 4 < token_count),
-        )
-    if stamps is not None and head_idx == 0:
-        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
-        stamp_positions = stamp_start + stamp_offsets
-        stamp = (
-            stamps
-            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
-        )
-        stamp_live = stamp_offsets < token_count
-        gl.store(stamp, stamp_positions, mask=stamp_live)
-        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
 
 
 def kda_wmma_verify_supported(
