@@ -3873,7 +3873,8 @@ class ServerArgs:
 
     def validate_allreduce_quantization(self):
         """--allreduce-quantization quantizes the fused all-reduce + residual
-        + RMSNorm, so it needs that fusion after every veto, on gfx950."""
+        + RMSNorm, so it needs that fusion after every veto, on gfx950, and
+        no fused caller that asks for an output the quantized kernel lacks."""
         if self.allreduce_quantization == "none":
             return
         if not current_platform().is_cdna4:
@@ -3888,6 +3889,18 @@ class ServerArgs:
                 "configuration disables (--enable-allreduce-fusion, auto-enabled "
                 "for single-node attention TP, and the numerics switches that "
                 "veto it)"
+            )
+        if self.speculative_algorithm in ("EAGLE3", "EAGLE4"):
+            # Eagle3DecoderLayer (EAGLE-4's base) asks its fused
+            # post-attention norm for block-FP8 rows whenever its MLP is
+            # quantized, at any row count; RMSNorm refuses that on quantized
+            # rows only once a prefill chunk passes the exact kernels' range.
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} cannot "
+                f"serve --speculative-algorithm {self.speculative_algorithm}: "
+                "the EAGLE draft layer fuses its post-attention all-reduce + "
+                "norm with a block-FP8 output, which the quantized fused "
+                "all-reduce does not produce"
             )
 
     def validate(self):
@@ -6727,7 +6740,8 @@ class ServerArgs:
             "(the reduced rows carry two quantization errors; int8 is the more "
             "accurate) but keeps every rank's residual stream identical. "
             "'none' (default) keeps those rows on the exact, unfused "
-            "reduction. AMD gfx950, TP4/TP8, with --enable-allreduce-fusion.",
+            "reduction. AMD gfx950, TP4/TP8, with --enable-allreduce-fusion; "
+            "not with EAGLE3/EAGLE4 drafts.",
         )
         parser.add_argument(
             "--enable-allreduce-fusion",

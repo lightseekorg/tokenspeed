@@ -105,6 +105,25 @@ def test_server_args_need_the_fusion():
         ServerArgs(**tp4, allreduce_quantization="int4")
 
 
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the option is accepted on gfx950"
+)
+@pytest.mark.parametrize("algorithm", ["EAGLE3", "EAGLE4"])
+def test_server_args_refuse_eagle_drafts(algorithm):
+    # The EAGLE draft layer's fused norm asks for block-FP8 rows, which the
+    # quantized kernel does not write: refused at startup, not on the first
+    # large prefill chunk.
+    with pytest.raises(ValueError, match="block-FP8"):
+        ServerArgs(
+            model="x",
+            world_size=4,
+            attn_tp_size=4,
+            allreduce_quantization="int8",
+            speculative_algorithm=algorithm,
+            speculative_draft_model_path="y",
+        )
+
+
 @pytest.mark.skipif(current_platform().is_cdna4, reason="checks the refusal off gfx950")
 def test_server_args_refuse_other_platforms():
     with pytest.raises(ValueError, match="gfx950"):

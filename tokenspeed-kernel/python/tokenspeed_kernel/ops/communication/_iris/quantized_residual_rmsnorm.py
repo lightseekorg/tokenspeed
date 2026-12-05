@@ -124,8 +124,8 @@ class QuantizedResidualRMSNorm:
         ) + allocation_bytes((world_size, slots, width // group_size), torch.float32)
         return (
             2 * mailbox
-            + 2 * allocation_bytes((world_size, slots), torch.uint32)
-            + allocation_bytes((QuantizedResidualRMSNorm.MAX_PROGRAMS,), torch.uint32)
+            + 2 * allocation_bytes((world_size, slots), torch.int64)
+            + allocation_bytes((QuantizedResidualRMSNorm.MAX_PROGRAMS,), torch.int64)
             + allocation_bytes((2, 3), torch.int32)
         )
 
@@ -190,10 +190,11 @@ class QuantizedResidualRMSNorm:
         # The rows' flags, beside their mailboxes; each program's launch
         # count (all equal: every program runs once per launch); and the
         # work counters of each launch parity. All live on the heap, so the
-        # state holds no ordinary allocations.
-        self.inbox_flags = peers.ctx.zeros(shape, dtype=torch.uint32)
-        self.gather_flags = peers.ctx.zeros(shape, dtype=torch.uint32)
-        self.epochs = peers.ctx.zeros((self.MAX_PROGRAMS,), dtype=torch.uint32)
+        # state holds no ordinary allocations. Flags and launch counts are
+        # int64, so they never wrap (see ``_quantized_wait``).
+        self.inbox_flags = peers.ctx.zeros(shape, dtype=torch.int64)
+        self.gather_flags = peers.ctx.zeros(shape, dtype=torch.int64)
+        self.epochs = peers.ctx.zeros((self.MAX_PROGRAMS,), dtype=torch.int64)
         self.tickets = peers.ctx.zeros((2, 3), dtype=torch.int32)
         self._policy = iris_arch_policy()
 
@@ -384,8 +385,11 @@ def _quantized_wait(flags, indices, mask, epoch):
     seen = gl.load(
         flags + indices, mask=mask, other=epoch, cache_modifier=".cv", volatile=True
     )
-    # Epochs compare modulo 2^32: a counter that wrapped still counts.
-    while gl.sum((mask & ((seen - epoch).to(gl.int32) < 0)).to(gl.int32), 0) != 0:
+    # Flags and epochs are int64 and compare without wrapping: a slot that
+    # launches of fewer rows never reach keeps an old flag for any number of
+    # launches, which a modular 32-bit compare would take for a new one once
+    # 2^31 launches behind.
+    while gl.sum((mask & (seen - epoch < 0)).to(gl.int32), 0) != 0:
         seen = gl.load(
             flags + indices,
             mask=mask,

@@ -21,8 +21,9 @@
 """Quantized two-shot all-reduce + residual RMSNorm: bitwise against a
 reference of its documented arithmetic, across row counts on reused
 mailboxes, beside another collective, in graph replay under rank skew, with
-the FP8 norm-output epilogue, and without recompiling for new row counts; on
-real ranks and on mock ranks sharing one GPU."""
+the FP8 norm-output epilogue, without recompiling for new row counts, and
+with flags left 2^31 launches behind; on real ranks and on mock ranks sharing
+one GPU."""
 
 import socket
 import traceback
@@ -145,6 +146,7 @@ def _worker(rank, world_size, port, error_dict):
         )
         for fmt, group, width in CASES:
             _check_across_gpus(rank, world_size, device, fmt, group, width)
+        _check_flags_2_31_launches_behind(rank, world_size, device)
     except Exception:
         error_dict[rank] = traceback.format_exc()
     finally:
@@ -259,6 +261,36 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
     torch.cuda.synchronize()
     # Replay and reuse never moved the captured mailboxes.
     assert (state.inbox_codes.data_ptr(), state.gather_codes.data_ptr()) == addresses
+    dist.barrier()
+
+
+def _check_flags_2_31_launches_behind(rank, world_size, device):
+    """A launch still waits for rows whose flags are 2^31 launches or more
+    behind its epoch, as a slot's are while launches of fewer rows never
+    reach it."""
+    from tokenspeed_kernel.ops.communication.iris import (
+        prepare_iris_quantized_residual_rmsnorm,
+    )
+
+    fmt, group, width = CASES[0]
+    state = prepare_iris_quantized_residual_rmsnorm(
+        dist.group.WORLD, rank, MAX_ROWS, width, fmt, group
+    )
+    # Every flag is still 0, and 2^31 + 5 launches have gone by.
+    state.epochs.fill_(2**31 + 5)
+    weight = torch.randn(width, device=device).bfloat16()
+    residual = torch.randn(MAX_ROWS, width, device=device).bfloat16()
+    dist.broadcast(residual, 0)
+    partials = _partials(world_size, MAX_ROWS, width, 9, device)
+    torch.cuda.synchronize()
+    dist.barrier()
+    # A late rank (about 45 ms on gfx950): a peer that took the stale flags
+    # for set would read its empty mailboxes instead of waiting for its rows.
+    if rank == 0:
+        torch.cuda._sleep(100_000_000)
+    out = state.run(partials[rank], residual, weight, EPS)
+    _assert_matches(out, partials, residual, weight, fmt, group)
+    torch.cuda.synchronize()
     dist.barrier()
 
 

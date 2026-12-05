@@ -2102,13 +2102,20 @@ def build_device_side(
         max_forward_tokens,
         max_batch_size * decode_input_tokens,
     )
+    # The quantized fused all-reduce runs the target's fused norms and a
+    # draft's, whose width may differ; each width gets its own state.
+    quantized_allreduce_widths: set[int] = set()
+    if server_args.allreduce_quantization != "none":
+        quantized_allreduce_widths.add(model_config.hidden_size)
+        if draft_model_config is not None:
+            quantized_allreduce_widths.add(draft_model_config.hidden_size)
     with startup_phase("communication.prepare"):
-        if server_args.allreduce_quantization != "none":
-            # The quantized fused all-reduce's mailboxes join the Iris heap,
-            # which the preparations below create.
+        # The quantized fused all-reduce's mailboxes join the Iris heap,
+        # which the preparations below create.
+        for hidden_size in sorted(quantized_allreduce_widths):
             reserve_quantized_allreduce(
                 server_args.mapping.attn.tp_group,
-                model_config.hidden_size,
+                hidden_size,
                 max_forward_tokens,
             )
         target.prepare_communication_runtime(max_forward_tokens)
@@ -2160,12 +2167,16 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
-        if server_args.allreduce_quantization != "none":
-            # The fused all-reduce + norm launches past the exact kernels'
-            # rows (CommManager.should_fuse), on the attention TP group.
+        # The fused all-reduce + norm launches past the exact kernels' rows
+        # (CommManager.should_fuse), on the attention TP group: the same
+        # ranks as the dense TP group of the final norms, since
+        # resolve_communication turns the fusion off when their sizes
+        # differ. A width the kernel does not serve fails here, not on the
+        # first large prefill chunk.
+        for hidden_size in sorted(quantized_allreduce_widths):
             prepare_quantized_allreduce(
                 server_args.mapping.attn.tp_group,
-                model_config.hidden_size,
+                hidden_size,
                 max_forward_tokens,
                 server_args.allreduce_quantization,
             )

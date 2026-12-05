@@ -666,12 +666,13 @@ def reserve_quantized_allreduce(
     group: Group, hidden_dim: int, max_token_num: int
 ) -> None:
     """Reserve the Iris heap that ``prepare_quantized_allreduce`` takes for
-    ``group``; call before the heap exists (the ordinary reductions'
-    preparation creates it)."""
+    ``group`` and ``hidden_dim``, beside the reservations of other widths;
+    call before the heap exists (the ordinary reductions' preparation
+    creates it)."""
     from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
 
     reserve_iris_heap(
-        f"quantized_allreduce_residual_rmsnorm{group}",
+        f"quantized_allreduce_residual_rmsnorm{group}x{hidden_dim}",
         quantized_allreduce_residual_rmsnorm_heap_bytes(
             len(group), max_token_num, hidden_dim, QUANTIZED_ALL_REDUCE_GROUP_SIZE
         ),

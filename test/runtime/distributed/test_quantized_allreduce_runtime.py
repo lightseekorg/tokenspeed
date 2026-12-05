@@ -20,7 +20,8 @@
 
 """``--allreduce-quantization`` on four real ranks: CommManager's fused
 all-reduce + norm runs the quantized kernel exactly for the rows past
-``--comm-fusion-max-num-tokens`` and keeps the exact reduction below."""
+``--comm-fusion-max-num-tokens`` and keeps the exact reduction below, and a
+draft of another width fuses on the state prepared for its width."""
 
 import socket
 import traceback
@@ -37,6 +38,7 @@ pytestmark = pytest.mark.skipif(
 
 WORLD = 4
 HIDDEN = 6144
+DRAFT_HIDDEN = 4096
 MAX_FUSED = 256
 MAX_ROWS = 1024
 EPS = 1e-5
@@ -94,10 +96,13 @@ def _main(rank: int, port: int) -> None:
         moe_combine_order="rank",
         mapping=mapping,
     )
-    # As the device build does: reserve before the heap exists, prepare
-    # once the communication preparation has created it.
-    reserve_quantized_allreduce(group, HIDDEN, MAX_ROWS)
-    prepare_quantized_allreduce(group, HIDDEN, MAX_ROWS, "int8")
+    # As the device build does for a target and a draft of another width:
+    # reserve every width before the heap exists, prepare once the
+    # communication preparation has created it.
+    for hidden in (HIDDEN, DRAFT_HIDDEN):
+        reserve_quantized_allreduce(group, hidden, MAX_ROWS)
+    for hidden in (HIDDEN, DRAFT_HIDDEN):
+        prepare_quantized_allreduce(group, hidden, MAX_ROWS, "int8")
 
     torch.manual_seed(0)
     norm = RMSNorm(HIDDEN, eps=EPS).to(device)
@@ -149,6 +154,32 @@ def _main(rank: int, port: int) -> None:
         )
         assert torch.equal(normed, want[0]) and torch.equal(residual_out, want[1])
         assert codes.shape == (rows, HIDDEN) and scales.shape == (rows, HIDDEN // 128)
+
+    # The draft's fused norm at its own width, past the exact kernels' rows.
+    draft_norm = RMSNorm(DRAFT_HIDDEN, eps=EPS).to(device)
+    draft_norm.weight.data = torch.randn(DRAFT_HIDDEN, device=device).bfloat16()
+    rows = MAX_FUSED + 1
+    g = torch.Generator(device=device).manual_seed(rows)
+    partials = [
+        torch.randn(rows, DRAFT_HIDDEN, device=device, generator=g).bfloat16()
+        for _ in range(WORLD)
+    ]
+    residual = torch.randn(rows, DRAFT_HIDDEN, device=device, generator=g).bfloat16()
+    normed, residual_out, _ = draft_norm.forward_with_allreduce_fusion(
+        rank, group, partials[rank].clone(), residual.clone()
+    )
+    want = quantized_allreduce_residual_rmsnorm(
+        partials[rank],
+        residual,
+        draft_norm.weight,
+        process_group,
+        EPS,
+        quantization="int8",
+        group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+        fp8_out=None,
+        fp8_scales_out=None,
+    )
+    assert torch.equal(normed, want[0]) and torch.equal(residual_out, want[1])
     dist.barrier()
 
 
