@@ -191,8 +191,16 @@ def _rmsnorm_fused_parallel_kernel(
     stride_input2: tl.constexpr,
     stride_output2: tl.constexpr,
     eps: tl.constexpr,
+    codes1_ptr,
+    scales1_ptr,
+    stride_codes1: tl.constexpr,
+    stride_scales1: tl.constexpr,
+    fp8_eps,
+    fp8_min,
+    fp8_max,
     BLOCK1: tl.constexpr,
     BLOCK2: tl.constexpr,
+    QUANT1: tl.constexpr,
 ):
     row = tl.program_id(0)
 
@@ -205,6 +213,28 @@ def _rmsnorm_fused_parallel_kernel(
     weight1 = tl.load(weight1_ptr + offsets1, mask=mask1, other=0.0).to(tl.float32)
     output1 = input1 * tl.rsqrt(variance1 + eps) * weight1
     tl.store(output1_ptr + output1_offsets, output1, mask=mask1)
+    if QUANT1:
+        # The token-group quantizer's reciprocal form on the stored (rounded)
+        # rows: one FP32 scale per 128 columns, same operations and order.
+        GROUPS1: tl.constexpr = BLOCK1 // 128
+        rounded = output1.to(output1_ptr.dtype.element_ty).to(tl.float32)
+        groups = tl.reshape(rounded, (GROUPS1, 128))
+        scale = tl.maximum(tl.max(tl.abs(groups), axis=1), fp8_eps) / fp8_max
+        inverse_scale = 1.0 / scale
+        codes = tl.clamp(groups * inverse_scale[:, None], fp8_min, fp8_max)
+        group = tl.arange(0, GROUPS1)
+        cols = group[:, None] * 128 + tl.arange(0, 128)[None, :]
+        # Row offsets in int64: rows follow the batch.
+        tl.store(
+            codes1_ptr + row.to(tl.int64) * stride_codes1 + cols,
+            codes.to(codes1_ptr.dtype.element_ty),
+            mask=cols < n_cols1,
+        )
+        tl.store(
+            scales1_ptr + row.to(tl.int64) * stride_scales1 + group,
+            scale,
+            mask=group * 128 < n_cols1,
+        )
 
     offsets2 = tl.arange(0, BLOCK2)
     mask2 = offsets2 < n_cols2
@@ -1063,7 +1093,18 @@ def rmsnorm_fused_parallel(
     output2: torch.Tensor,
     eps: float,
     enable_pdl: bool = False,
+    *,
+    group_fp8_out1: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
+    """RMSNorm two row sets in one launch.
+
+    Args:
+        group_fp8_out1: Optional E4M3 codes ``[rows, n_cols1]`` and FP32
+            scales ``[rows, n_cols1 / 128]`` (both unit inner stride) to also
+            write ``output1`` quantized per 128-column group, bit for bit as
+            ``quantize_fp8(output1, granularity="token_group",
+            group_size=128)``'s reciprocal form does.
+    """
     del enable_pdl
     if input1.shape[0] == 0:
         return
@@ -1099,6 +1140,27 @@ def rmsnorm_fused_parallel(
     n_cols2 = input2.shape[-1]
     block1 = triton.next_power_of_2(n_cols1)
     block2 = triton.next_power_of_2(n_cols2)
+    if group_fp8_out1 is None:
+        # Never written: the launch compiles without the quantization.
+        codes1, scales1 = output1, output1
+    else:
+        codes1, scales1 = group_fp8_out1
+        if (
+            n_cols1 % 128
+            or codes1.dtype != torch.float8_e4m3fn
+            or tuple(codes1.shape) != tuple(input1.shape)
+            or scales1.dtype != torch.float32
+            or tuple(scales1.shape) != (input1.shape[0], n_cols1 // 128)
+            or codes1.stride(-1) != 1
+            or scales1.stride(-1) != 1
+        ):
+            raise ValueError(
+                "group_fp8_out1 must be E4M3 [rows, n_cols1] codes and FP32 "
+                "[rows, n_cols1 / 128] scales with unit inner stride, n_cols1 a "
+                f"multiple of 128; got {codes1.dtype} {tuple(codes1.shape)} and "
+                f"{scales1.dtype} {tuple(scales1.shape)}"
+            )
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
     _rmsnorm_fused_parallel_kernel[(input1.shape[0],)](
         input1,
         weight1,
@@ -1113,8 +1175,16 @@ def rmsnorm_fused_parallel(
         input2.stride(0),
         output2.stride(0),
         eps,
+        codes1,
+        scales1,
+        codes1.stride(0),
+        scales1.stride(0),
+        1e-10,
+        -fp8_max,
+        fp8_max,
         BLOCK1=block1,
         BLOCK2=block2,
+        QUANT1=group_fp8_out1 is not None,
     )
 
 

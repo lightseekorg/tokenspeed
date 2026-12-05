@@ -478,8 +478,11 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
         mapping=SimpleNamespace(pp_size=1, attn=attn, moe=moe), norm=object()
     )
 
-    def stream(rows, junction=SimpleNamespace(max_rows=8192), **changes):
+    def stream(rows, junction_rows=8192, **changes):
         hidden = torch.empty((rows, _HIDDEN), device="meta")
+        junction = (
+            None if junction_rows is None else SimpleNamespace(max_rows=junction_rows)
+        )
         mapping = SimpleNamespace(
             pp_size=changes.get("pp_size", 1),
             attn=SimpleNamespace(**{**vars(attn), **changes.get("attn", {})}),
@@ -523,7 +526,7 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
         # The row junction follows the staged all-reduce from 1025 rows, in any split.
         uneven = stream(8113)
         assert (uneven.first_row, uneven.owned_rows) == (4060, 1015)
-        rejected += [stream(1024), stream(2048, junction=None)]
+        rejected += [stream(1024), stream(2048, junction_rows=None)]
     assert all(rejected_stream is None for rejected_stream in rejected)
 
 
