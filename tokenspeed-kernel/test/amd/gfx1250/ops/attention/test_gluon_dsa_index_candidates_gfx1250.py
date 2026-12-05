@@ -43,6 +43,9 @@ from tokenspeed_kernel.ops.kvcache.index_k_scale import (  # noqa: E402
     index_k_scale_dtype,
     round_index_k_scale,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (  # noqa: E402
+    gluon_dsa_row_bounded_logical_topk_gfx1250,
+)
 
 _PAGE_SIZE = 64
 _HEAD_DIM = 128
@@ -397,3 +400,40 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
         table, keys, requests, causal, q_values, weights, 0.25
     )
     _check_selection(graph_offsets, graph_scores, reference, topk, initial, local, causal)
+
+
+# The owned-row top-k's first radix pass buckets the key's top byte, where
+# scores collide most: a few distinct values, scores that share all but the
+# low mantissa bits, and both signs. Ties at the k-th score keep the lowest
+# offsets.
+@pytest.mark.parametrize("band", ["tied", "clustered", "signed"])
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk):
+    rows, width = 12, 1 << 16
+    generator = torch.Generator(device="cuda").manual_seed(topk + len(band))
+    shape = (rows, width)
+    if band == "tied":
+        logits = torch.randint(0, 6, shape, device="cuda", generator=generator) / 4
+    elif band == "clustered":
+        noise = torch.rand(shape, device="cuda", generator=generator)
+        logits = 1.0 + noise * 2.0**-12
+    else:
+        logits = torch.randn(shape, device="cuda", generator=generator)
+    lengths = torch.randint(
+        topk + 1, width + 1, (rows,), device="cuda", generator=generator
+    ).int()
+    lengths[:3] = torch.tensor([0, topk, 27_168])
+
+    offsets, counts = gluon_dsa_row_bounded_logical_topk_gfx1250(
+        logits.float().contiguous(), None, lengths, topk=topk
+    )
+
+    for row in range(rows):
+        length = int(lengths[row])
+        count = min(topk, length)
+        assert int(counts[row]) == count, row
+        assert (offsets[row, count:] == -1).all(), row
+        expected = torch.sort(-logits[row, :length], stable=True).indices[:count]
+        assert torch.equal(
+            offsets[row, :count].sort().values, expected.int().sort().values
+        ), row
