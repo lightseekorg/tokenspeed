@@ -85,13 +85,16 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 from tokenspeed_kernel.ops.gemm import (
     kimi3_mla_qkv_gate_projection,
     kimi3_qkvfab_projection,
+    kimi3_qkvfab_projection_gates_sigmoid,
     kimi3_router_projection,
     kimi3_shared_down_projection,
     kimi3_shared_situ_projection,
     linear_attnres_partials,
     linear_attnres_partials_available,
+    mv_rmsnorm_gated,
     mv_rmsnorm_gated_sigmoid,
     mv_rmsnorm_gated_sigmoid_supported,
+    mv_rmsnorm_gated_supported,
 )
 from tokenspeed_kernel.ops.model.kimi_k3 import (
     KimiK3MoeTailLayer,
@@ -1646,9 +1649,18 @@ class KimiKDAMergedProj(nn.Module):
             )
 
     def forward(
-        self, x: torch.Tensor, *, ctx: ForwardContext | None
+        self,
+        x: torch.Tensor,
+        *,
+        ctx: ForwardContext | None,
+        gate_sigmoid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None]:
-        """Return the fused local projection, matching the DP Linear interface."""
+        """Return the fused local projection, matching the DP Linear interface.
+
+        ``gate_sigmoid`` (BF16 weights, where
+        ``kimi3_qkvfab_projection_gates_sigmoid`` holds) also receives the
+        FP32 sigmoid of the output gate ``g``.
+        """
         if x.shape[0] == 0:
             return x.new_empty((0, self.used_rows)), None
         if self.fp8_channel_quant:
@@ -1668,6 +1680,9 @@ class KimiKDAMergedProj(nn.Module):
                 x,
                 self.weight,
                 weight_scale=self.weight_scale_inv if self.fp8_block_quant else None,
+                gate_sigmoid=(
+                    None if gate_sigmoid is None else (gate_sigmoid, self._offsets["g"])
+                ),
             )
         return output, None
 
@@ -1901,11 +1916,14 @@ class KimiLinearKDA(nn.Module):
         ctx: ForwardContext | None,
         attnres_partial_args: tuple | None = None,
         precomputed_projection: torch.Tensor | None = None,
+        *,
+        gate_sigmoid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Project every KDA hidden-state consumer.
 
         ``precomputed_projection`` holds ``hidden_states`` projected by
-        ``precomputable_projection_weight()``.
+        ``precomputable_projection_weight()``. ``gate_sigmoid``, from
+        ``_o_proj_gate_sigmoid``, receives the output gate's FP32 sigmoid.
         """
         if precomputed_projection is not None and attnres_partial_args is not None:
             raise ValueError("a precomputed projection carries no AttnRes partials")
@@ -1918,6 +1936,10 @@ class KimiLinearKDA(nn.Module):
             attnres_partial_args = None
         if precomputed_projection is not None:
             output = precomputed_projection
+        elif gate_sigmoid is not None:
+            output, _ = self.qkvgb_proj(
+                hidden_states, ctx=ctx, gate_sigmoid=gate_sigmoid
+            )
         elif attnres_partial_args is None:
             output, _ = self.qkvgb_proj(hidden_states, ctx=ctx)
         else:
@@ -1996,8 +2018,15 @@ class KimiLinearKDA(nn.Module):
         # the short causal conv (+ SiLU) and manages the conv / recurrent state
         # cache (``KdaAttnBackend``). g_raw is the raw decay-gate
         # input, beta the per-head logits (sigmoid applied in-kernel).
+        gate_sigmoid = self._o_proj_gate_sigmoid(
+            h, attnres_partial_args, precomputed_projection, projection_out
+        )
         mixed_qkv, out_gate, f_a_out, beta = self._project_qkvfab(
-            h, ctx, attnres_partial_args, precomputed_projection
+            h,
+            ctx,
+            attnres_partial_args,
+            precomputed_projection,
+            gate_sigmoid=gate_sigmoid,
         )
         if num_tokens == 0:
             # Empty owners participate in QKV above and O below, but own no
@@ -2012,6 +2041,23 @@ class KimiLinearKDA(nn.Module):
                     scales = None
                 return self.o_proj(empty, scale=scales, ctx=ctx, out=projection_out)[0]
             return h
+        if gate_sigmoid is not None:
+            # Decode rows: the o-projection GEMV applies the gated norm from
+            # the input projection's gate sigmoids, bit for bit with the
+            # separate norm and mm.
+            core_out = self._recurrent_core(mixed_qkv, f_a_out, beta, ctx, None)
+            if projection_out is None:
+                projection_out = core_out.new_empty(
+                    (num_tokens, self.o_proj.weight.shape[0])
+                )
+            return mv_rmsnorm_gated(
+                core_out.contiguous(),
+                gate_sigmoid,
+                self.o_norm.weight,
+                self.o_proj.weight,
+                self.o_norm.variance_epsilon,
+                projection_out,
+            )
         if self.o_proj.supports_fp8_group128_input:
             core_out = self._recurrent_core(mixed_qkv, f_a_out, beta, ctx, None)
             values, scales = quantize_fp8_with_gate(
@@ -2183,16 +2229,54 @@ class KimiLinearKDA(nn.Module):
         """The gated RMSNorm that makes the core output the BF16 o-projection input."""
         return KdaOutputNorm(out_gate, self.o_norm.weight, self.o_norm.variance_epsilon)
 
-    def _o_proj_applies_output_norm(
-        self, out_gate: torch.Tensor, projection_out: torch.Tensor | None
-    ) -> bool:
-        """Whether one o-projection GEMV launch can apply the gated norm too."""
-        if projection_out is None and (
+    def _o_proj_gate_sigmoid(
+        self,
+        hidden_states: torch.Tensor,
+        attnres_partial_args: tuple | None,
+        precomputed_projection: torch.Tensor | None,
+        projection_out: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """FP32 storage for the output gate's sigmoid, which the input
+        projection fills and an o-projection GEMV applying the gated norm
+        reads, or None where no such pair serves these rows."""
+        proj = self.qkvgb_proj
+        if (
+            attnres_partial_args is not None
+            or precomputed_projection is not None
+            or not isinstance(proj, KimiKDAMergedProj)
+            or proj.fp8_block_quant
+            or proj.fp8_channel_quant
+            or proj.quant_method is not None
+            or self.o_proj.supports_fp8_group128_input
+            or not self._o_proj_is_plain_gemv(projection_out)
+            or not kimi3_qkvfab_projection_gates_sigmoid(hidden_states, proj.weight)
+        ):
+            return None
+        gate_sigmoid = hidden_states.new_empty(
+            (hidden_states.shape[0], self.local_num_heads * self.head_dim),
+            dtype=torch.float32,
+        )
+        if not mv_rmsnorm_gated_supported(
+            gate_sigmoid, self.o_norm.weight, self.o_proj.weight
+        ):
+            return None
+        return gate_sigmoid
+
+    def _o_proj_is_plain_gemv(self, projection_out: torch.Tensor | None) -> bool:
+        """Whether the o-projection is the GEMV a fused norm reproduces: the
+        producer-direct buffer, or a plain unquantized matmul."""
+        return projection_out is not None or not (
             self.output_parallel is not None
             or type(self.o_proj.quant_method) is not UnquantizedLinearMethod
             or self.o_proj.quant_method.batch_invariant
             or self.o_proj.reduce_results
-        ):
+        )
+
+    def _o_proj_applies_output_norm(
+        self, out_gate: torch.Tensor, projection_out: torch.Tensor | None
+    ) -> bool:
+        """Whether one o-projection GEMV launch can apply the gated norm too."""
+        if not self._o_proj_is_plain_gemv(projection_out):
             # Without the producer-direct buffer, the o-projection's own matmul
             # must be the GEMV that the fused kernel reproduces.
             return False

@@ -2323,6 +2323,64 @@ def gluon_wmma_dense_rmsnorm_gemv_gfx1250(
     )
 
 
+def _gfx1250_gated_norm_dense_problem(m: int, n: int, k: int) -> bool:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        use_gluon_wmma_gated_norm_dense_gfx1250,
+    )
+
+    # Heads are 128 wide, so K fixes the head count.
+    return use_gluon_wmma_gated_norm_dense_gfx1250(m, n, k, 128)
+
+
+@register_kernel(
+    "gemm",
+    "mv_rmsnorm_gated",
+    name="gluon_wmma_dense_gated_norm_gemv_gfx1250",
+    solution="gluon",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 5),
+        max_arch_version=ArchVersion(12, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                x=dense_tensor_format(torch.bfloat16),
+                gate_sigmoid=dense_tensor_format(torch.float32),
+                weight=dense_tensor_format(torch.bfloat16),
+            )
+        }
+    ),
+    # Through 8 rows the norm costs the GEMV less than the KDA verify's norm
+    # epilogue costs it (MI455X, 7168 x 1536, cold weights: +0.78 us vs
+    # +1.21); 9-16 rows norm twice the rows (+1.33 us).
+    traits={
+        "m": frozenset(range(2, 9)),
+        "mnk_problem_filter": frozenset({_gfx1250_gated_norm_dense_problem}),
+        "head_dim": frozenset({128}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def gluon_wmma_dense_gated_norm_gemv_gfx1250(
+    x: torch.Tensor,
+    gate_sigmoid: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """``gluon_wmma_dense_gemv_gfx1250`` on ``rmsnorm_gated_sigmoid``'s rows
+    of 2-8 decode rows, gated by the gate's precomputed FP32 sigmoid and
+    normalized inside the projection's launch."""
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        gluon_wmma_tdm_gated_norm_dense_gfx1250,
+    )
+
+    return gluon_wmma_tdm_gated_norm_dense_gfx1250(
+        x, gate_sigmoid, norm_weight, weight, out, eps
+    )
+
+
 def _gfx1250_silu_and_mul_dense_problem(m: int, n: int, k: int) -> bool:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         use_gluon_wmma_dense_silu_and_mul_gfx1250,

@@ -112,6 +112,8 @@ __all__ = [
     "mv_fp8_weight",
     "mv_rmsnorm",
     "mv_rmsnorm_supported",
+    "mv_rmsnorm_gated",
+    "mv_rmsnorm_gated_supported",
     "mv_rmsnorm_gated_sigmoid",
     "mv_rmsnorm_gated_sigmoid_supported",
     "mv_silu_and_mul",
@@ -141,6 +143,7 @@ __all__ = [
     "kimi3_latent_projection_add3",
     "kimi3_mla_qkv_gate_projection",
     "kimi3_qkvfab_projection",
+    "kimi3_qkvfab_projection_gates_sigmoid",
     "kimi3_router_projection",
     "kimi3_shared_down_projection",
     "kimi3_shared_situ_projection",
@@ -2673,6 +2676,132 @@ def mv_rmsnorm_gated_sigmoid(
     return kernel(x, gate, norm_weight, weight, out, eps)
 
 
+# Each one-launch gated GEMV on the gate's sigmoid and the mv kernel whose
+# product it reproduces.
+_GATED_NORM_GEMVS = {
+    "gluon_wmma_dense_gated_norm_gemv_gfx1250": "gluon_wmma_dense_gemv_gfx1250",
+}
+
+
+def _select_mv_rmsnorm_gated(
+    gate_sigmoid: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+) -> SelectedKernel | None:
+    """Select the one-launch GEMV gated by precomputed sigmoids, or None."""
+    if (
+        not gate_sigmoid.is_cuda
+        or gate_sigmoid.ndim != 2
+        or gate_sigmoid.stride(1) != 1
+        or norm_weight.ndim != 1
+        or not norm_weight.is_contiguous()
+        or weight.ndim != 2
+        or weight.shape[1] != gate_sigmoid.shape[1]
+        or not weight.is_contiguous()
+        or norm_weight.device != gate_sigmoid.device
+        or weight.device != gate_sigmoid.device
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    m, (n, k), head_dim = gate_sigmoid.shape[0], weight.shape, norm_weight.shape[0]
+    if head_dim == 0 or k % head_dim:
+        return None
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mv_rmsnorm_gated",
+            dense_format_signature(
+                ("x", "gate_sigmoid", "weight"),
+                (weight.dtype, gate_sigmoid.dtype, weight.dtype),
+            ),
+            traits={"m": m, "n": n, "k": k, "head_dim": head_dim},
+        )
+    except NoKernelFoundError:
+        return None
+    # The launch reproduces rmsnorm_gated_sigmoid and the GEMV that mm runs on
+    # its rows bit for bit, so it only stands in where mm selects that GEMV.
+    # The normed rows are a fresh allocation: only the weight's alignment
+    # varies.
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        weight.dtype,
+        weight.dtype,
+        False,
+        *_mv_alignment(weight, weight, None),
+    )
+    reproduced = _GATED_NORM_GEMVS.get(kernel.name)
+    if reproduced is None or gemv is not KernelRegistry.get().get_impl(reproduced):
+        return None
+    return kernel
+
+
+def mv_rmsnorm_gated_supported(
+    gate_sigmoid: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    """Return whether :func:`mv_rmsnorm_gated` serves ``gate_sigmoid``'s rows.
+
+    A registered kernel must take the shape, and ``mm`` must select the GEMV
+    it reproduces for the normed rows.
+
+    Args:
+        gate_sigmoid: FP32 ``[M, num_heads * head_dim]`` sigmoid of the gate
+            logits with a unit inner stride.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        weight: Output projection weight ``[N, num_heads * head_dim]``.
+
+    Returns:
+        ``True`` when one launch can replace ``rmsnorm_gated_sigmoid``
+        followed by ``mm``.
+    """
+    return _select_mv_rmsnorm_gated(gate_sigmoid, norm_weight, weight) is not None
+
+
+def mv_rmsnorm_gated(
+    x: torch.Tensor,
+    gate_sigmoid: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Normalize, gate and project rows in one launch, from the gate's sigmoid.
+
+    Computes ``mm(rmsnorm_gated_sigmoid(x, gate, norm_weight, eps, ...),
+    weight, out=out)`` bit for bit where ``gate_sigmoid`` is ``tl.sigmoid``
+    of the BF16 gate logits in FP32 (as ``kimi3_qkvfab_projection``'s
+    ``gate_sigmoid`` stores it) and :func:`mv_rmsnorm_gated_supported` holds.
+
+    Args:
+        x: Contiguous BF16 rows with ``gate_sigmoid``'s shape.
+        gate_sigmoid: FP32 gate sigmoids with a unit inner stride.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        weight: ``[N, K]`` weight.
+        eps: Epsilon added to each per-head variance.
+        out: ``[M, N]`` destination.
+
+    Returns:
+        ``out``.
+    """
+    kernel = _select_mv_rmsnorm_gated(gate_sigmoid, norm_weight, weight)
+    if (
+        kernel is None
+        or x.shape != gate_sigmoid.shape
+        or x.dtype != weight.dtype
+        or not x.is_contiguous()
+    ):
+        raise ValueError(
+            "mv_rmsnorm_gated needs supported gated rows (see "
+            f"mv_rmsnorm_gated_supported), got x {tuple(x.shape)}, "
+            f"gate_sigmoid {tuple(gate_sigmoid.shape)}, weight {tuple(weight.shape)}"
+        )
+    return kernel(x, gate_sigmoid, norm_weight, weight, out, eps)
+
+
 # Each one-launch RMSNorm GEMV and the mv kernel whose product it reproduces.
 _RMSNORM_GEMVS = {
     "gluon_rmsnorm_gemv_a16w16_gfx950": "gluon_gemv_a16w16_gfx950",
@@ -4355,6 +4484,28 @@ def kimi3_shared_down_projection(
     return torch.mm(hidden_states, weight.T, out=out)
 
 
+def kimi3_qkvfab_projection_gates_sigmoid(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Return whether :func:`kimi3_qkvfab_projection` can store the output
+    gate's FP32 sigmoid beside its BF16 product for these rows: the CDNA5
+    WMMA projection of 2-16 rows, which runs unsplit."""
+    return (
+        Platform.get().is_cdna5
+        and hidden_states.is_cuda
+        and weight.is_cuda
+        and hidden_states.ndim == 2
+        and 2 <= hidden_states.shape[0] <= 16
+        and tuple(weight.shape) == (KIMI3_QKVFAB_SIZE, KIMI3_HIDDEN_SIZE)
+        and hidden_states.shape[1] == KIMI3_HIDDEN_SIZE
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and weight.is_contiguous()
+        and resolve_kernel_override("gemm", "mm", None) is None
+    )
+
+
 def kimi3_qkvfab_projection(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -4362,6 +4513,7 @@ def kimi3_qkvfab_projection(
     weight_scale: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     solution: str = "auto",
+    gate_sigmoid: tuple[torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
     """Project all K3 KDA hidden-state consumers in one GEMM/GEMV.
 
@@ -4388,10 +4540,29 @@ def kimi3_qkvfab_projection(
             ``"triton_gemv"``, ``"gluon_wmma_gfx1250"``,
             ``"gluon_largem_gfx1250"``, ``"gluon_largem"`` (gfx950 prefill),
             and ``"torch"`` force one. (BF16 path only.)
+        gate_sigmoid: Optional ``(sigmoids, start)``: also store the FP32
+            ``tl.sigmoid`` of the BF16 output columns ``[start, start + W)``
+            in the ``[M, W]`` ``sigmoids``, where
+            :func:`kimi3_qkvfab_projection_gates_sigmoid` holds.
 
     Returns:
         The projected BF16 tensor shaped ``[M, N]``.
     """
+    if gate_sigmoid is not None:
+        if solution != "auto" or not kimi3_qkvfab_projection_gates_sigmoid(
+            hidden_states, weight
+        ):
+            raise ValueError(
+                "the QKVFAB gate sigmoids need the CDNA5 WMMA projection of "
+                "2-16 contiguous BF16 rows"
+            )
+        from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+            gluon_wmma_tdm_kda_qkvfab_gfx1250,
+        )
+
+        return gluon_wmma_tdm_kda_qkvfab_gfx1250(
+            hidden_states, weight, out=out, gate_sigmoid=gate_sigmoid
+        )
     m, output_width, input_width = _validate_fallback_projection(
         hidden_states,
         weight,
