@@ -1063,7 +1063,7 @@ def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, head
     )
     got = dsv41.rope_pad_query_swa_scatter(
         query, positions, rope, swa, positions, rope, cache, slots, "swa",
-        weight, 1e-6, heads_out,
+        weight, 1e-6, heads_out, None,
     )  # fmt: skip
     assert torch.equal(got, want)
     assert torch.equal(cache, expected)

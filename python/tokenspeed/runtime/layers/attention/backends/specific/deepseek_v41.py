@@ -2421,7 +2421,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         swa_rope_cache: torch.Tensor,
         swa_norm_weight: torch.Tensor,
         swa_norm_eps: float,
-        heads_out: int | None = None,
+        heads_out: int | None,
     ) -> torch.Tensor | None:
         """:meth:`write_decode_swa` (with the deferred norm) and the decode
         query's ``rope_pad_query`` (to ``heads_out`` heads, see
@@ -2461,6 +2461,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             swa_norm_weight,
             swa_norm_eps,
             heads_out,
+            None,
         )
         self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
         return padded

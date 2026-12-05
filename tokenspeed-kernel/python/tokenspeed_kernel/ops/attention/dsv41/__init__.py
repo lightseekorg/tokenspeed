@@ -1407,8 +1407,8 @@ def rope_pad_query_swa_scatter(
     cache_format: str,
     norm_weight: torch.Tensor | None,
     norm_eps: float,
-    heads_out: int | None = None,
-    solution: str | None = None,
+    heads_out: int | None,
+    solution: str | None,
 ) -> torch.Tensor:
     """:func:`rope_pad_query` and :func:`swa_rope_scatter` (without ``out``)
     of the same decode tokens in one launch, each bit for bit.

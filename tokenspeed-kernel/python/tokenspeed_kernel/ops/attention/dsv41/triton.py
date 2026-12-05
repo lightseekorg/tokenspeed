@@ -2036,7 +2036,7 @@ def rope_pad_query_swa_scatter(
     cache_format,
     norm_weight,
     norm_eps,
-    heads_out=None,
+    heads_out,
 ):
     n, h, _ = values.shape
     hp = (64 if h <= 64 else 128) if heads_out is None else heads_out
