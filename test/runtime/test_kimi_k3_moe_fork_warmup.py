@@ -398,6 +398,7 @@ def test_row_sharded_moe_tail_selection_and_fallback(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: producer_direct),
         reduce_moe=lambda tensors, shared_owned_columns=False: joined(tensors, group),
         can_moe_gather_tail=lambda *args: False,
+        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
@@ -550,6 +551,7 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: producer_direct),
         reduce_moe=lambda tensors, shared_owned_columns=False: joined(tensors, group),
         can_moe_gather_tail=lambda *args: False,
+        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
@@ -698,6 +700,7 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=joined,
         can_moe_gather_tail=lambda *args: False,
+        can_moe_fused_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
     )
@@ -804,6 +807,7 @@ def test_replicated_decode_rows_prefer_the_gather_tail(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=mock.Mock(return_value=(routed, shared)),
         can_moe_gather_tail=can_gather,
+        can_moe_fused_tail=lambda *args: False,
         moe_gather_tail=mock.Mock(return_value=gathered_out),
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
@@ -878,6 +882,7 @@ def test_decode_top_k_slot_rows_reduce_in_the_moe_all_reduce(
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=mock.Mock(return_value=(routed, shared)),
         can_moe_gather_tail=can_gather,
+        can_moe_fused_tail=lambda *args: False,
         moe_gather_tail=mock.Mock(return_value=gathered_out),
         can_reduce_moe_topk_partials=lambda shapes: True,
         can_latent_input_gather=lambda *args: False,
