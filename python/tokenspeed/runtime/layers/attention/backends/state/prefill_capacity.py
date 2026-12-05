@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
     build_causal_conv1d_capacity_metadata,
     refresh_causal_conv1d_capacity_metadata,
 )
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
@@ -133,58 +134,74 @@ class CapacityPrefillMetadata(MambaForwardMetadata):
         Python int the capture would freeze.
         """
         live_total = self.query_start_loc[-1:]
-        for tensor in tensors:
-            if tensor is not None:
-                _zero_rows_from(tensor, live_total)
+        _zero_rows_from(
+            live_total, *(tensor for tensor in tensors if tensor is not None)
+        )
 
 
 _ZERO_ROWS_BLOCK = 1024
+# Programs per SM: live rows cost no program, and padding rows spread over the GPU.
+_ZERO_ROWS_PROGRAMS_PER_SM = 4
 
 
-# The grid is the row count and the live total is read on device, so neither
+# num_rows is unspecialized and the live total is read on device, so neither
 # compiles a variant. The bound is the last of a shape's boundaries: its
 # address alignment follows the request count, so it stays out of the compile
-# key. row_stride and num_cols are model widths, fixed per scrubbed input.
-@triton.jit(do_not_specialize_on_alignment=["live_ptr"])
-def _zero_rows_from_kernel(ptr, live_ptr, row_stride, num_cols, BLOCK: tl.constexpr):
-    # One program per row: live rows only read the bound, so an unpadded
+# key. row_strides and num_cols are model widths, fixed per scrubbed input.
+@triton.jit(do_not_specialize=["num_rows"], do_not_specialize_on_alignment=["live_ptr"])
+def _zero_rows_from_kernel(
+    tensors,
+    row_strides,
+    num_cols,
+    live_ptr,
+    num_rows,
+    BLOCK: tl.constexpr,
+):
+    # Programs stride over the rows past the bound only, so an unpadded
     # forward writes nothing. The row offset grows with the token count, so it
     # is int64; offsets inside a row stay int32.
-    row = tl.program_id(0)
-    if row >= tl.load(live_ptr):
-        base = ptr + row.to(tl.int64) * row_stride
-        for start in range(0, num_cols, BLOCK):
-            cols = start + tl.arange(0, BLOCK)
-            tl.store(
-                base + cols,
-                tl.zeros([BLOCK], dtype=ptr.dtype.element_ty),
-                mask=cols < num_cols,
-            )
+    first = tl.load(live_ptr) + tl.program_id(0)
+    for row in range(first, num_rows, tl.num_programs(0)):
+        for i in tl.static_range(len(tensors)):
+            base = tensors[i] + row.to(tl.int64) * row_strides[i]
+            for start in range(0, num_cols[i], BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                tl.store(
+                    base + cols,
+                    tl.zeros([BLOCK], dtype=tensors[i].dtype.element_ty),
+                    mask=cols < num_cols[i],
+                )
 
 
-def _zero_rows_from(tensor: torch.Tensor, live_total: torch.Tensor) -> None:
-    """Zero ``tensor``'s rows from the device bound ``live_total[0]`` onward.
+def _zero_rows_from(live_total: torch.Tensor, *tensors: torch.Tensor) -> None:
+    """Zero each tensor's rows from the device bound ``live_total[0]`` onward.
 
     A masked fill over the whole tensor would rewrite every live row too, for
     each scrubbed input of every layer; this touches the padding rows only.
     Host tensors and rows whose trailing dims are not contiguous keep the
-    masked fill.
+    masked fill; the others share one launch per row count.
     """
-    rows = tensor.shape[0]
-    if rows == 0:
-        return
-    if not tensor.is_cuda or (tensor.dim() > 1 and not tensor[0].is_contiguous()):
-        index = torch.arange(rows, device=tensor.device)
-        padding = (index >= live_total).view(-1, *([1] * (tensor.dim() - 1)))
-        tensor.masked_fill_(padding, 0)
-        return
-    _zero_rows_from_kernel[(rows,)](
-        tensor,
-        live_total,
-        tensor.stride(0),
-        tensor.numel() // rows,
-        BLOCK=_ZERO_ROWS_BLOCK,
-    )
+    launches: dict[int, list[torch.Tensor]] = {}
+    for tensor in tensors:
+        rows = tensor.shape[0]
+        if rows == 0:
+            continue
+        if not tensor.is_cuda or (tensor.dim() > 1 and not tensor[0].is_contiguous()):
+            index = torch.arange(rows, device=tensor.device)
+            padding = (index >= live_total).view(-1, *([1] * (tensor.dim() - 1)))
+            tensor.masked_fill_(padding, 0)
+            continue
+        launches.setdefault(rows, []).append(tensor)
+    for rows, group in launches.items():
+        programs = _ZERO_ROWS_PROGRAMS_PER_SM * current_platform().sm_count
+        _zero_rows_from_kernel[(min(rows, programs),)](
+            tuple(group),
+            tuple(tensor.stride(0) for tensor in group),
+            tuple(tensor.numel() // rows for tensor in group),
+            live_total,
+            rows,
+            BLOCK=_ZERO_ROWS_BLOCK,
+        )
 
 
 def _capacity_metadata(source, bucket, checkpoints):
