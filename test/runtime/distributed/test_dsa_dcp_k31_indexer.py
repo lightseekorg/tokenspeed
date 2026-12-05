@@ -1052,7 +1052,9 @@ def _k31_dsa_layer(records: list):
         def __init__(self):
             self.weights_softmax_scale = 0.1
 
-        def __call__(self, hidden_states, q_norm, positions):
+        def __call__(self, hidden_states, q_norm, positions, q_norm_fp8):
+            # No producer quantizes this layer's q latent.
+            assert q_norm_fp8 is None
             return GlmDsaIndexerOutput(
                 query=q_norm.view(-1, _HEADS, _DIM),
                 key=hidden_states[:, :_DIM].contiguous(),

@@ -34,6 +34,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows  # noqa: E402
 from tokenspeed.runtime.models.base.decoder_layer import (  # noqa: E402
     capture_layer_input,
 )
@@ -170,6 +171,14 @@ class _Comm:
         self.reduced = hidden_states * TP + (0 if residual is None else residual)
         return hidden_states * 0.5, self.reduced
 
+    def input_reduce_norm_group_fp8(self, hidden_states, residual):
+        """The same reduce + add, also handing over the normalized rows as
+        E4M3 codes and per-128-column scales."""
+        hidden_states, residual = self.input_reduce_norm(hidden_states, residual)
+        rows = hidden_states.shape[0]
+        codes = torch.zeros(rows, 128, dtype=torch.float8_e4m3fn)
+        return hidden_states, residual, (codes, torch.ones(rows, 1))
+
     def gather_residual(self, rows, ctx):
         self.gathered.append(rows)
         return rows
@@ -212,8 +221,27 @@ def _attn(**kwargs):
     return kwargs["hidden_states"] if kwargs else None
 
 
-def _stub_layer(cls):
-    """A real decoder layer class whose submodules are identity stubs."""
+class _Attention:
+    """An identity attention that answers GLM DSA layers' query whether its
+    first projection takes the input norm's rows quantized to group FP8."""
+
+    def __init__(self, takes_group_fp8_rows: bool):
+        self.takes_group_fp8_rows = takes_group_fp8_rows
+        self.hidden_fp8: GroupFp8Rows | None = None
+
+    def input_takes_group_fp8_rows(self, rows: int) -> bool:
+        return self.takes_group_fp8_rows
+
+    def __call__(self, **kwargs):
+        self.hidden_fp8 = kwargs.get("hidden_fp8")
+        return kwargs["hidden_states"]
+
+
+def _stub_layer(cls, takes_group_fp8_rows: bool = False):
+    """A real decoder layer class whose submodules are identity stubs.
+
+    ``takes_group_fp8_rows`` is the attention's answer to a GLM DSA layer.
+    """
     layer = cls.__new__(cls)
     nn.Module.__init__(layer)
     comm = _Comm()
@@ -250,7 +278,7 @@ def _stub_layer(cls):
         quant_method=SimpleNamespace(static_fp8_input_scale=lambda proj: None)
     )
     layer.self_attention = _attn
-    layer.self_attn = lambda **kwargs: kwargs["hidden_states"]
+    layer.self_attn = _Attention(takes_group_fp8_rows)
     return layer, comm
 
 
@@ -289,6 +317,27 @@ def test_layer_captures_its_reduced_input(layer_cls):
 
     # The tap is the gathered residual right after the reduce + add, detached
     # from the in-place updates that follow it.
+    assert len(comm.gathered) == 1 and comm.gathered[0] is comm.reduced
+    assert len(aux) == 1
+    torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_glm_layer_captures_its_reduced_input_with_group_fp8_rows():
+    """A GLM DSA layer whose attention takes group-FP8 rows opens with the
+    fused norm that also quantizes them; the tap is still the reduced input."""
+    layer, comm = _stub_layer(GlmMoeDsaDecoderLayer, takes_group_fp8_rows=True)
+    ctx = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_idle=lambda: False), draft_narrowing=None
+    )
+    hidden_states, residual = torch.randn(3, 8), torch.randn(3, 8)
+    expected = hidden_states * TP + residual
+    aux: list[torch.Tensor] = []
+
+    _call(layer, hidden_states, residual, ctx, aux)
+
+    assert isinstance(layer.self_attn.hidden_fp8, GroupFp8Rows)
+    assert layer.self_attn.hidden_fp8.codes.shape[0] == 3
     assert len(comm.gathered) == 1 and comm.gathered[0] is comm.reduced
     assert len(aux) == 1
     torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)

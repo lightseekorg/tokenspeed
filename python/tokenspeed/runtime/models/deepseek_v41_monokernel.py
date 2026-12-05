@@ -1,0 +1,292 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The decode monokernel seam of a DeepSeek V4.1 target
+(``docs/design/monokernel.md``).
+
+With ``--decode-monokernel``, every decoder layer of a decode step of at most
+12 token rows runs its FFN half as one persistent launch a TP rank
+(``tokenspeed_kernel.ops.model.deepseek_v41.monokernel``). The attention
+sublayer keeps the regular code and hands the launch its unreduced ``wo_b``
+output. The launch returns the regular layer boundary (the residual after the
+attention post, the FFN mixes and the MoE output as the next layer's pending
+post), so launched and regular layers interleave. Whether a forward launches
+depends only on the forward, so every rank decides the same.
+
+A launch whose next layer takes its input fused (no Engram write or stage
+end between them) also computes that layer's attention boundary: the HC
+post of its own MoE output, the next attention mixes and the next attention
+input, so the next layer starts at its attention projections.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.distributed as dist
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+    FusedFfnLayer,
+    deepseek_v41_ffn_compile,
+    deepseek_v41_ffn_decode,
+    prepare_deepseek_v41_ffn,
+)
+from tokenspeed_kernel.platform import current_platform
+
+from tokenspeed.runtime.distributed.process_group_manager import (
+    process_group_manager as pg_manager,
+)
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.models.monokernel import MonokernelState
+from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+# Iris uses Gluon dtypes unavailable on Ascend. Model discovery imports this
+# module even when the serving model does not use decode monokernels.
+if not current_platform().is_npu:
+    from tokenspeed_kernel.ops.communication.iris import (
+        create_iris_heap,
+        iris_heap_bytes,
+        iris_symmetric_heap,
+        reserve_iris_heap,
+    )
+
+
+class DeepseekV41Monokernel:
+    """The packed FFN launches of one DeepSeek V4.1 target and the state they
+    share.
+
+    Args:
+        model: The ``DeepseekV41Model``.
+        mapping: The parallel mapping: attention TP and MoE TP must be one
+            group, with MoE EP 1 and no attention DP.
+        tokens_per_request: A decode step's tokens a request (the DSpark
+            draft width plus one, or 1).
+    """
+
+    def __init__(self, model, mapping, tokens_per_request: int) -> None:
+        if not (
+            mapping.attn.tp_size == mapping.moe.tp_size > 1
+            and mapping.moe.ep_size == 1
+            and not mapping.attn.has_dp
+            and mapping.attn.tp_group == mapping.moe.tp_ep_group
+            and mapping.pp_size == 1
+        ):
+            raise RuntimeError(
+                "--decode-monokernel needs attention TP and MoE TP as one group "
+                "with MoE EP 1"
+            )
+        self.model = model
+        self.mapping = mapping
+        self.rank = mapping.attn.tp_rank
+        self.world = mapping.attn.tp_size
+        # Up to 2 requests' DSpark verify blocks: past 12 rows the launch's
+        # routed experts (a weight stream a row's pick) fall behind the
+        # regular path's sorted MoE, which streams each expert once.
+        self.rows = tuple(range(tokens_per_request, 13, tokens_per_request))
+        if not self.rows:
+            raise RuntimeError(
+                "--decode-monokernel serves at most 12 rows a step; a request's "
+                f"{tokens_per_request} tokens a step exceed it"
+            )
+        self.layers: list[FusedFfnLayer] = []
+        # The layers packed with the next layer's attention boundary.
+        self._joining: set[int] = set()
+        self.launches = 0
+        # Set by prepare().
+        self.state: MonokernelState | None = None
+        self.bases: torch.Tensor | None = None
+        self.outputs: list[tuple[torch.Tensor, ...]] = []
+
+    def pack(self) -> None:
+        """Pack every layer from the loaded weights."""
+        config = self.model.config
+        self.layers = []
+        layers = self.model.layers
+        self._joining = {
+            i for i in range(len(layers) - 1) if layers[i + 1].engram is None
+        }
+        for i, layer in enumerate(layers):
+            ffn = layer.ffn
+            shared = ffn.shared_experts
+            experts = ffn.experts
+            tensors = {
+                "hc_fn": layer.hc_ffn_fn,
+                "hc_scale": layer.hc_ffn_scale,
+                "hc_base": layer.hc_ffn_base,
+                "norm": layer.ffn_norm.weight,
+                "gate": ffn.gate.weight,
+                "bias": ffn.gate.e_score_correction_bias,
+                "shared": (
+                    shared.gate_up_proj.weight,
+                    shared.gate_up_proj.weight_scale_inv,
+                    shared.down_proj.weight,
+                    shared.down_proj.weight_scale_inv,
+                ),
+                "experts": experts,
+                "constants": {
+                    "rms_eps": layer.ffn_norm.variance_epsilon,
+                    "hc_eps": config.hc_eps,
+                    "sinkhorn_iters": config.hc_sinkhorn_iters,
+                    "routed_scale": ffn.routed_scaling_factor,
+                    "swiglu": (
+                        experts.swiglu_arg.alpha,
+                        experts.swiglu_arg.limit,
+                        experts.swiglu_beta,
+                    ),
+                    "top_k": config.num_experts_per_tok,
+                    "hash_routing": ffn.gate.tid2eid is not None,
+                },
+            }
+            if i in self._joining:
+                following = self.model.layers[i + 1]
+                tensors["tail"] = {
+                    "hc_fn": following.hc_attn_fn,
+                    "hc_scale": following.hc_attn_scale,
+                    "hc_base": following.hc_attn_base,
+                    "norm": following.attn_norm.weight,
+                    "rms_eps": following.attn_norm.variance_epsilon,
+                }
+            self.layers.append(
+                prepare_deepseek_v41_ffn(max(self.rows), tensors, self.world)
+            )
+
+    def joins(self, layer_id: int) -> bool:
+        """Whether layer ``layer_id``'s launch can end with the next layer's
+        attention boundary (it was packed with it)."""
+        return layer_id in self._joining
+
+    def prepare(self, device: torch.device) -> None:
+        """Allocate the mailbox on the attention TP group's Iris heap and the
+        outputs, compile every served row count on every rank, then attach to
+        the model's layers."""
+        pairs = max(packed.scratch_pairs for packed in self.layers)
+        reserve_iris_heap(
+            "deepseek-v41-monokernel", iris_heap_bytes((pairs,), torch.int64)
+        )
+        create_iris_heap()
+        group = pg_manager.get_process_group("nccl", self.mapping.attn.tp_group)
+        context, iris_group = iris_symmetric_heap(group, self.rank, device)
+        self.state = MonokernelState(context.zeros((pairs,), dtype=torch.int64))
+        iris_group.finish_prepare()
+        self.bases = iris_group.bases
+        hidden = self.model.config.hidden_size
+        rows = max(self.rows)
+        saver = TorchMemorySaverAdapter.create(
+            enable=device.type == "cuda"
+            and global_server_args_dict["enable_memory_saver"],
+            device=device.type,
+        )
+
+        def boundary():
+            # The residual, the pre, post and comb mixes, the input or output.
+            return (
+                torch.zeros(rows, 4, hidden, dtype=torch.bfloat16, device=device),
+                torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, 4, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
+            )
+
+        def codes():
+            # The attention input's group-32 E4M3 codes and UE8M0 scales.
+            return (
+                torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
+                torch.zeros(rows, hidden // 32, dtype=torch.uint8, device=device),
+            )
+
+        with saver.named_region("runtime_states"):
+            # A layer packed with the next boundary also holds that boundary's.
+            self.outputs = [
+                boundary() + (boundary() + codes() if i in self._joining else ())
+                for i in range(len(self.layers))
+            ]
+        # A launch waits on its peers and a cold compile can outlast the
+        # poll bound: every rank compiles every binary, then the ranks meet.
+        for r in self.rows:
+            for join in (False, True) if self._joining else (False,):
+                deepseek_v41_ffn_compile(self.layers[0], r, device, self.rank, join)
+        dist.barrier(
+            group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
+        )
+        self.model.monokernel = self
+        for layer in self.model.layers:
+            layer.monokernel = self
+
+    def start_step(self) -> None:
+        self.launches = 0
+        self.state.start_step()
+
+    def finish_step(self) -> None:
+        self.state.finish_step()
+
+    def serves(
+        self, ctx: ForwardContext, rows: int, image_mask: torch.Tensor | None
+    ) -> bool:
+        return (
+            ctx.forward_mode.is_decode()
+            and ctx.query_shard is None
+            and image_mask is None
+            and rows in self.rows
+        )
+
+    def run(
+        self,
+        layer_id: int,
+        residual: torch.Tensor,
+        attn_part: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        join: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        """Launch layer ``layer_id``'s FFN half. Returns the residual after
+        the attention post, the FFN pre, post and comb mixes, and the
+        all-reduced MoE output; with ``join`` (a layer that :meth:`joins`)
+        the MoE output is not written and the next layer's attention
+        boundary follows: the residual after the FFN post, the attention
+        pre, post and comb mixes, the attention input and its E4M3 codes
+        and scales."""
+        rows = attn_part.shape[0]
+        outputs = tuple(t[:rows] for t in self.outputs[layer_id])
+        residual_out, pre_out, post_out, comb_out, out = outputs[:5]
+        deepseek_v41_ffn_decode(
+            self.layers[layer_id],
+            attn_part=attn_part,
+            residual=residual,
+            post=post,
+            comb=comb,
+            pre=pre,
+            residual_out=residual_out,
+            pre_out=pre_out,
+            post_out=post_out,
+            comb_out=comb_out,
+            out=out,
+            scratch=self.state.scratch,
+            step=self.state.step,
+            layer_index=layer_id,
+            # The peer copies alternate launch by launch. A forward launches
+            # every layer (an even count), so the alternation spans steps.
+            parity=self.launches % 2,
+            bases=self.bases,
+            rank=self.rank,
+            tail_outputs=outputs[5:] if join else None,
+        )
+        self.launches += 1
+        self.state.launched = True
+        return outputs if join else outputs[:5]
