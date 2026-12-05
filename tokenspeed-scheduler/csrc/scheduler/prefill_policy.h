@@ -30,6 +30,7 @@ namespace tokenspeed {
 
 class Request;
 struct SchedulerConfig;
+enum class ShortPrefillAging : std::uint8_t;
 enum class PrefillSchedulingPolicyKind : std::uint8_t;
 
 enum class PrefillCompletion : std::uint8_t { kAllowPartial, kRequireComplete };
@@ -104,6 +105,6 @@ public:
     virtual void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) = 0;
 };
 
-std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind);
+std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind, ShortPrefillAging aging);
 
 }  // namespace tokenspeed
