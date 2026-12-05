@@ -91,14 +91,15 @@ the mailbox and its call count. A merge of more rows than the mailbox holds,
 such as a prefill's, streams through it in launches of its capacity, so a
 prefill takes the same path without a larger mailbox.
 
-Eight ranks over two nodes of compute capability 10.7, 12 heads per rank, the
-decode-sized 512-row mailbox, microseconds per call:
+On a 212-SM GPU, eight ranks over two nodes, 12 heads per rank, the
+decode-sized 512-row mailbox, CUDA graphs of back-to-back calls, microseconds
+per call:
 
 | rows | merge, streamed | dispatch, all-to-all, combine |
 |-----:|-----:|-----:|
-| 2048 | 250 | 406 |
-| 4096 | 504 | 775 |
-| 8192 | 1017 | 1462 |
+| 2048 | 253 | 406 |
+| 4096 | 504 | 776 |
+| 8192 | 1016 | 1463 |
 
 On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
 back-to-back calls, microseconds per call:
