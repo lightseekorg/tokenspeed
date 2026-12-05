@@ -1178,7 +1178,7 @@ def _select_lds_digit(
         "take",
         "ids_stride",
         "chunk_width",
-        "chunks",
+        "row_chunks",
     ),
 )
 def gluon_dsv41_index_topk_select_gfx950(
@@ -1197,12 +1197,12 @@ def gluon_dsv41_index_topk_select_gfx950(
     ids,  # [Q, width] int32 output ids by column (HAS_IDS), or logits when unused
     ids_stride,
     chunk_width,  # columns of a chunk (SPLIT)
-    chunks,  # programs a query row (SPLIT), else 1
+    row_chunks,  # programs a query row (SPLIT), else 1
     TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
     HAS_CANDIDATES: gl.constexpr,
     HAS_LIMITS: gl.constexpr,
     HAS_IDS: gl.constexpr,
-    SPLIT: gl.constexpr,  # chunks programs a query row, each a chunk_width chunk
+    SPLIT: gl.constexpr,  # row_chunks programs a query row, each a chunk_width chunk
     RADIX_BITS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     REGION: gl.constexpr,  # LDS entries per warp, a power of two > SEGMENT
@@ -1220,8 +1220,8 @@ def gluon_dsv41_index_topk_select_gfx950(
     alone. A region overflow falls back to a three-pass MSD radix select
     over the row. Positions >= K are written as -1.
 
-    With ``SPLIT``, program ``q chunks + s`` selects in chunk ``s``
-    (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q chunks
+    With ``SPLIT``, program ``q row_chunks + s`` selects in chunk ``s``
+    (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q row_chunks
     + s`` of ``row_out`` and ``row_lens`` with chunk-local columns. With
     ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
     """
@@ -1238,7 +1238,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
 
     pid = gl.program_id(0).to(gl.int64)
-    q = pid // chunks
+    q = pid // row_chunks
     row = logits + q * logits_stride
     if HAS_LIMITS:
         # Columns at or past the row's live width are -inf: skip them.
@@ -1247,7 +1247,7 @@ def gluon_dsv41_index_topk_select_gfx950(
             gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
         ).to(gl.int32)
     if SPLIT:
-        first = (pid % chunks).to(gl.int32) * chunk_width
+        first = (pid % row_chunks).to(gl.int32) * chunk_width
         row = row + first
         width = gl.minimum(gl.maximum(width - first, 0), chunk_width)
     hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
