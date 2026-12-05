@@ -132,7 +132,7 @@ BASES = {
 
 
 @functools.cache
-def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool = False) -> Plan:
+def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool) -> Plan:
     """The FFN launch's plan for ``rows`` token rows of requests of
     ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``), with
     the next layer's boundary when ``tail``."""

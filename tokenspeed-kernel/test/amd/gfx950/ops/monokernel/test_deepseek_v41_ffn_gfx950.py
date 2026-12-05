@@ -49,6 +49,7 @@ from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
     rank_ordered_fold,
 )
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
+    quantize_fp8,
     silu_and_mul_quantize_fp8_group32,
 )
 from tokenspeed_kernel.ops.residual import (  # noqa: E402
@@ -88,9 +89,18 @@ LAUNCHES = 2
 EXPERTS = 384
 H = FLASH_TP4.hidden
 I = FLASH_TP4.inter
-# (rows, chain, same): with same, every row is row 0, so its experts take
-# more picks than one up unit holds.
-CASES = [(1, 1, False), (6, 6, False), (12, 6, False), (24, 6, False), (24, 6, True)]
+# (rows, chain, same, tail): with same, every row is row 0, so its experts take
+# more picks than one up unit holds; with tail, the launch ends with the next
+# layer's attention boundary instead of the MoE output.
+CASES = [
+    (1, 1, False, False),
+    (6, 6, False, False),
+    (12, 6, False, False),
+    (24, 6, False, False),
+    (24, 6, True, False),
+    (6, 6, False, True),
+    (12, 6, False, True),
+]
 
 
 def _experts(rank, device):
@@ -218,7 +228,33 @@ def _regular_moe(x, x8, x8s, module, shared, gate_w, bias):
     return routed + _mm8(h, hs, w2, s2)
 
 
-def _worker(rank, port, rows, chain, same):
+def _check_boundary(
+    k, boundary, moe, res_out, post_out, comb_out, fn2, scale2, base2, norm2
+):
+    """A tail launch's next attention boundary against the regular boundary
+    ops: res'' from the regular MoE output and the launch's FFN mixes, the
+    next mixes and x from the launch's res'', x's codes from its x."""
+    res2, pre2, post2, comb2, x2, x8, x8s = boundary
+    want_res2 = mhc_post(moe, res_out, post_out.unsqueeze(-1), comb_out)
+    exact = (res2 == want_res2).float().mean().item()
+    assert exact > 0.999, f"launch {k}: res'' {exact}"
+    torch.testing.assert_close(res2, want_res2, rtol=2**-6, atol=2**-6)
+    want_pre2, want_post2, want_comb2 = mhc_mixes(
+        res2, fn2, scale2, base2, layer.RMS_EPS, layer.HC_EPS, 20
+    )
+    torch.testing.assert_close(pre2, want_pre2, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(post2, want_post2, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(comb2, want_comb2, rtol=1e-4, atol=1e-5)
+    want_x2 = mhc_apply_pre(res2, pre2, norm_weight=norm2, norm_eps=layer.RMS_EPS)
+    torch.testing.assert_close(x2, want_x2, rtol=2**-7, atol=0)
+    codes, scales = quantize_fp8(
+        x2, granularity="token_group", group_size=32, scale_encoding="ue8m0"
+    )
+    assert torch.equal(x8.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(x8s, scales.view(torch.uint8))
+
+
+def _worker(rank, port, rows, chain, same, tail):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
@@ -233,7 +269,7 @@ def _worker(rank, port, rows, chain, same):
         shareds = [_shared(r, device) for r in range(WORLD)]
         ctx = get_or_create_context(heap_size=512 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, device)
-        plan = layer.ffn_plan(FLASH_TP4, rows, chain)
+        plan = layer.ffn_plan(FLASH_TP4, rows, chain, tail)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
         for k in range(LAUNCHES):
@@ -246,6 +282,20 @@ def _worker(rank, port, rows, chain, same):
             post_out = torch.zeros(rows, 4, device=device)
             comb_out = torch.zeros(rows, 4, 4, device=device)
             x_out = torch.zeros(rows, H, dtype=torch.bfloat16, device=device)
+            # The next layer's attention mixes and norm, and the boundary's
+            # outputs: res'', its pre, post and comb, x and x's E4M3 codes.
+            _, _, _, _, fn2, scale2, base2, norm2, _, _ = _common(
+                rows, k + 50, device, False
+            )
+            boundary = (
+                torch.zeros_like(res),
+                torch.zeros(rows, 4, device=device),
+                torch.zeros(rows, 4, device=device),
+                torch.zeros(rows, 4, 4, device=device),
+                torch.zeros(rows, H, dtype=torch.bfloat16, device=device),
+                torch.zeros(rows, H, dtype=torch.float8_e4m3fn, device=device),
+                torch.zeros(rows, H // 32, dtype=torch.uint8, device=device),
+            )
             dist.barrier()
             layer.launch_gluon_deepseek_v41_ffn_gfx950(
                 plan,
@@ -274,6 +324,9 @@ def _worker(rank, port, rows, chain, same):
                 shared_ops=shareds[rank],
                 expert_ops=_expert_ops(modules[rank], x_out),
                 trace_buf=None,
+                tail_ops=(
+                    (res_out, fn2, scale2, base2, norm2, *boundary) if tail else None
+                ),
             )
             torch.cuda.synchronize()
             parts = torch.stack(
@@ -319,25 +372,42 @@ def _worker(rank, port, rows, chain, same):
                 ]
             )
             want = rank_ordered_fold(moe, torch.empty_like(x))
-            exact = (x_out == want).float().mean().item()
             # The shared expert's sigmoid is TokenSpeed's math, not its
             # libdevice call: a rare code differs, and so the sums near it.
-            assert exact > 0.999, f"launch {k}: {exact}"
-            torch.testing.assert_close(x_out, want, rtol=2**-6, atol=2**-6)
+            if tail:
+                _check_boundary(
+                    k,
+                    boundary,
+                    want,
+                    res_out,
+                    post_out,
+                    comb_out,
+                    fn2,
+                    scale2,
+                    base2,
+                    norm2,
+                )
+            else:
+                exact = (x_out == want).float().mean().item()
+                assert exact > 0.999, f"launch {k}: {exact}"
+                torch.testing.assert_close(x_out, want, rtol=2**-6, atol=2**-6)
             dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize(
-    "rows,chain,same",
+    "rows,chain,same,tail",
     CASES,
-    ids=[f"r{r}-c{c}" + ("-same" if same else "") for r, c, same in CASES],
+    ids=[
+        f"r{r}-c{c}" + ("-same" if same else "") + ("-tail" if tail else "")
+        for r, c, same, tail in CASES
+    ],
 )
-def test_ffn_launch_matches_regular_path(rows, chain, same):
+def test_ffn_launch_matches_regular_path(rows, chain, same, tail):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, chain, same), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(port, rows, chain, same, tail), nprocs=WORLD, join=True)

@@ -218,7 +218,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         """
         weights = _pack(tensors, world)
         # Every row count lays the mailbox out alike; the widest needs the most.
-        plan = _dsv41_layer.ffn_plan(weights.dims, max_rows, 1)
+        plan = _dsv41_layer.ffn_plan(
+            weights.dims, max_rows, 1, weights.tail is not None
+        )
         return weights, plan.scratch_pairs
 
     @register_kernel(
