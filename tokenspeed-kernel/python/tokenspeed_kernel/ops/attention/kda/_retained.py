@@ -42,6 +42,18 @@ def _kernels():
     return retained, {}
 
 
+def _conv_block(batch: int) -> int:
+    """Channels per program of the batched commit's convolution update.
+
+    Every program first resolves its layer and request through dependent
+    metadata loads. On CDNA5 from 16 requests, 1024 channels per program
+    spread those loads over fewer programs: 48 requests over 69 layers
+    66.5 -> 53.3 us, 16 requests 25.6 -> 22.5 us. Fewer requests need the
+    parallelism of 256-channel programs (one request: 6.7 us, 8.9 at 1024).
+    """
+    return 1024 if current_platform().is_cdna5 and batch >= 16 else 256
+
+
 def _check_count(name, count, *, device):
     if (
         count.ndim != 2
@@ -335,8 +347,9 @@ def batched_commit(
     if not layers or not batch:
         return
     kernels, options = _kernels()
+    conv_block = _conv_block(batch)
     kernels.retained_batched_conv_kernel[
-        (layers, batch, triton.cdiv(3 * num_heads * head_dim, 256))
+        (layers, batch, triton.cdiv(3 * num_heads * head_dim, conv_block))
     ](
         descriptors,
         group_indices,
@@ -372,7 +385,7 @@ def batched_commit(
         STATE=types[recurrent_state_dtype],
         HEADS=num_heads,
         DIM=head_dim,
-        BLOCK=256,
+        BLOCK=conv_block,
         ENDED=REQUEST_ENDED,
         INCOMPLETE=REQUEST_ENDED_INCOMPLETE,
         num_warps=4,
