@@ -51,6 +51,7 @@ from tokenspeed_kernel.ops.kvcache.host_transfer import (
     transfer_cache_blocks,
 )
 
+from tokenspeed.runtime.cache import host_budget
 from tokenspeed.runtime.utils import get_device_module
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -266,10 +267,9 @@ def pinned_host_bytes(nbytes: int) -> int:
     """Conservatively estimate the configured pinned-buffer reservation."""
     if nbytes <= 0:
         return 0
-    limit = _pinned_rounding_limit_bytes()
-    if limit is not None and nbytes > limit:
-        return nbytes
-    return 1 << (nbytes - 1).bit_length()
+    return host_budget.pinned_reservation_bytes(
+        nbytes, round_limit_bytes=_pinned_rounding_limit_bytes()
+    )
 
 
 def largest_pinned_fit(
