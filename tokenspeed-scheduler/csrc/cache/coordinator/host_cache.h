@@ -157,8 +157,9 @@ public:
     // clean Host-only cache (with a Disk tier: the Disk holds every entry
     // the victim takes; a checkpoint whose victim would take a dirty page
     // ranks as dirty), least recently used first; then the dirty Host-only
-    // cache, least recently used first. A Host-only checkpoint
-    // boundary whose checkpoints are all demoted (SetCheckpointDemotion) goes
+    // cache, least recently used first. With evict_host_tail_checkpoints_first,
+    // dirty Host-only tail checkpoints precede the remaining dirty entries.
+    // A Host-only boundary whose checkpoints are all demoted (SetCheckpointDemotion) goes
     // after the held copies and before the unheld ones. A missing Device window
     // still protects every closed-group Host page in the required suffix.
     // Once a victim took every Host page under the page

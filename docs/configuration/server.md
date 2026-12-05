@@ -2008,6 +2008,12 @@ prompt resumes from both. The cost: a step that evicts must finish copying
 the evicted pages to the Host before its forward pass can write over them,
 so the copy adds to that step's time.
 
+With local `write_back`, LRU and a cacheable State group, the optional
+`--kvstore-evict-tail-checkpoints-first` ranks dirty Host-only partial-page
+State checkpoints before other dirty Host-only entries during segment
+placement. This favors page-aligned resume points over exact tails. By
+default both use the same Host retention order.
+
 For hybrid models, `--prefix-cache-evict-policy gds` with explicit
 `--prefix-cache-gds-prefill-cost D E` coordinates Device and Host logical
 retention. It requires prefix caching after role resolution; the vision-only
