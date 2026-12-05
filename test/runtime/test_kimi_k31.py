@@ -1242,6 +1242,77 @@ def test_the_decode_chain_projection_carries_the_index_keys_and_head_weights() -
 
 
 @requires_gpu
+def test_cdna5_decode_rounds_project_the_index_keys_with_the_a_rows(
+    monkeypatch,
+) -> None:
+    """On CDNA5 a decode round of up to 16 rows projects the a-rows and the
+    indexer's keys and head weights in one GEMM over the packed projection:
+    the a-rows are the separate projection's bit for bit, and the indexer
+    takes the key and head-weight columns. Prefill and wider rounds keep the
+    separate projections."""
+    from tokenspeed_kernel.ops import gemm
+
+    torch.manual_seed(0)
+    attention = _indexer_attention(index_topk=2048)
+    indexer = attention.indexer
+    with torch.no_grad():
+        for linear in (
+            attention.fused_qkv_a_proj_with_mqa,
+            indexer.wk,
+            indexer.weights_proj,
+        ):
+            linear.weight.normal_(0.0, 0.05)
+    indexer.fuse_key_weight_projections()
+    attention.fuse_query_projections()
+    attention.pack_decode_round_projection()
+    if not current_platform().is_cdna5:
+        assert not attention.packed_decode_rounds
+        assert attention.decode_projection is None
+        return
+    assert attention.packed_decode_rounds
+    assert attention.decode_projection is attention.pack_decode_projection()
+
+    calls = []
+
+    def attend(positions, hidden, q_a, latent, gate, ctx, comm, *, index_key_weights):
+        keys = None if index_key_weights is None else index_key_weights.clone()
+        calls.append((q_a.clone(), latent.clone(), gate.clone(), keys))
+        return q_a, None
+
+    monkeypatch.setattr(attention, "_attend", attend)
+    monkeypatch.setattr(
+        attention,
+        "_gate_project_output",
+        lambda attn_output, gate, ctx, projection_out: attn_output,
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda x, ctx: x)
+    for rows, num_extends in ((8, 0), (16, 0), (17, 0), (8, 1)):
+        hidden = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+        ctx = SimpleNamespace(num_extends=num_extends)
+        with torch.no_grad():
+            attention.forward(
+                torch.arange(rows, device="cuda"),
+                hidden,
+                ctx,
+                comm,
+                projection_out=None,
+            )
+            expected = attention._project_qkv_gate_a(hidden, ctx, comm, None, None)
+        q_a, latent, gate, keys = calls.pop()
+        for got, want in zip((q_a, latent, gate), expected):
+            assert torch.equal(got, want)
+        if rows <= 16 and num_extends == 0:
+            torch.testing.assert_close(
+                keys.float(),
+                gemm.mm(hidden, indexer.wk_weights_proj_weight).float(),
+                rtol=2**-7,
+                atol=1e-5,
+            )
+        else:
+            assert keys is None
+
+
+@requires_gpu
 def test_the_fused_query_projection_matches_the_two_gemms(monkeypatch) -> None:
     """One GEMM over ``q_norm`` for ``q_b_proj`` and the indexer's ``wq_b``
     gives the two projections, keeps tracking in-place loads into either
