@@ -333,6 +333,7 @@ class _PrimTSQSARunner:
         split_kv: bool,
     ) -> torch.Tensor:
         q = q.contiguous()
+        out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
         page_size = metadata.page_size
 
         # HND is the logical ABI; PrimTS accepts the underlying NHD strides.
@@ -390,7 +391,7 @@ class _PrimTSQSARunner:
                 metadata.block_table,
                 block_topk=topk,
                 max_seq_len_kv=max_kv,
-                out_dtype=q.dtype,
+                out_dtype=out_dtype,
                 qo_indptr=qo_indptr,
                 group_size=group_size,
                 kv_block_size=metadata.block_size,
@@ -433,7 +434,7 @@ class _PrimTSQSARunner:
                 mask_type="causal",
                 q_dtype=q.dtype,
                 kv_dtype=k.dtype,
-                out_dtype=q.dtype,
+                out_dtype=out_dtype,
             )
             plan = _PrimTSQSAPlan(wrapper, qo_indptr)
         elif key in plans:
@@ -454,7 +455,7 @@ class _PrimTSQSARunner:
             qo_indptr=plan.qo_indptr,
             sm_scale=scale,
             v_scale=v_scale,
-            out=torch.empty_like(q),
+            out=torch.empty_like(q, dtype=out_dtype),
             kv_scale_factors=kv_scale_factors,
         )
         if new_plan:
@@ -499,11 +500,11 @@ def qsa_attention(
     """Run grouped causal QSA attention with paged K/V and logical IDs.
 
     Args:
-        q: Packed BF16 query tensor [tokens, heads, head_dim].
-        k_cache: Flattened BF16 or packed FP4 keys [slots, kv_heads, width].
+        q: Packed BF16 or E4M3 FP8 queries [tokens, heads, head_dim].
+        k_cache: Flattened BF16, E4M3 FP8, or packed FP4 keys [slots, kv_heads, width].
         v_cache: Flattened values matching the keys.
         metadata: Logical block selection and request geometry.
-        scale: Softmax scale, including any key descale.
+        scale: Softmax scale, including any query and key descales.
         v_scale: Scalar value descale applied to the output.
         kv_scale_factors: FP4 scale planes, with token-major K and interleaved V.
             Pass ``None`` for BF16 or inline FP4 scales.

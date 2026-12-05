@@ -216,6 +216,7 @@ def select_qsa_sparse_attention_kernel(
         "attention",
         "qsa_sparse_attention",
         signature,
+        features=frozenset({"q_scale"}) if q.dtype == torch.float8_e4m3fn else None,
         traits=traits,
         solution=solution,
         override=override,
@@ -236,6 +237,7 @@ def qsa_sparse_attention(
     override: str | None,
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
 
@@ -270,16 +272,19 @@ def qsa_sparse_attention(
             and shape filtering.
         sparse_metadata: Logical representation of the same slots, enabling
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
-            kernels. Unsupported geometries use the physical slots.
+            kernels. FP8 queries require logical metadata for PrimTS.
+        q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
 
     Returns:
         Attention output shaped
-        ``[tokens, query_heads, value_head_dim]`` with the query dtype.
+        ``[tokens, query_heads, value_head_dim]`` with the query dtype, or BF16
+        for FP8 queries.
 
     The CuTe DSL implementation is preferred for supported uniform decode on
     SM100/SM103/SM107. SM107 BF16 prefill with compatible logical metadata uses
     TMA gather; SM100/SM103 use FlashInfer PrimTS QSA for supported BF16 inputs
-    with logical metadata. SM107 FP8 prefill uses native CuTe FP8 Q/P operands
+    with logical metadata and for E4M3 FP8 Q with E4M3 FP8 KV.
+    SM107 FP8 prefill uses native CuTe FP8 Q/P operands
     for its supported dense geometry; these extra roundings can change outputs.
     Other supported NVIDIA inputs retain FA2.
     GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
@@ -291,6 +296,18 @@ def qsa_sparse_attention(
 
     if q.ndim != 3 or k_cache.ndim != 3 or v_cache.ndim != 3:
         raise ValueError("QSA sparse attention expects rank-three Q/K/V tensors")
+    fp8_q = q.dtype == torch.float8_e4m3fn
+    if fp8_q != (q_scale is not None):
+        raise ValueError("QSA q_scale is required for FP8 queries only")
+    if isinstance(q_scale, torch.Tensor):
+        raise TypeError("QSA q_scale must be a Python scalar")
+    if q_scale is not None and (
+        isinstance(q_scale, bool)
+        or not isinstance(q_scale, (int, float))
+        or not math.isfinite(q_scale)
+        or q_scale <= 0
+    ):
+        raise ValueError("QSA q_scale must be finite and positive")
     if selected_slots.ndim != 2 or selected_slots.shape[0] != q.shape[0]:
         raise ValueError("QSA selected slots must have one row per query token")
     query_width = 1 if max_seqlen_q is None else max_seqlen_q
@@ -304,7 +321,10 @@ def qsa_sparse_attention(
         )
     if q.shape[0] == 0:
         value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
-        return q.new_empty((0, q.shape[1], value_dim))
+        return q.new_empty(
+            (0, q.shape[1], value_dim),
+            dtype=torch.bfloat16 if fp8_q else q.dtype,
+        )
     if k_cache.shape[0] < 2 or v_cache.shape[0] < 2:
         raise ValueError("QSA caches must include slot 1 for masked reads")
     if k_cache.dtype == torch.uint8:
@@ -317,7 +337,8 @@ def qsa_sparse_attention(
     elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise ValueError("block-scale planes require an FP4 KV cache")
     if (
-        is_warming_up()
+        not fp8_q
+        and is_warming_up()
         and k_cache.dtype != torch.uint8
         and _warmup_uses_cute_dsl(
             "qsa_sparse_attention",
@@ -355,6 +376,8 @@ def qsa_sparse_attention(
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q
+    if fp8_q:
+        metadata_kwargs["q_scale"] = q_scale
     return kernel(
         q,
         k_cache,

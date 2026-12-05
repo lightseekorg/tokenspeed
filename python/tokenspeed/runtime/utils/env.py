@@ -441,6 +441,7 @@ class Envs:
     # Qwen4-Exp QSA
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
+    TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)
 
     # Multimodal / VLM
     TOKENSPEED_LOG_MM_TIMING = EnvBool(False)
