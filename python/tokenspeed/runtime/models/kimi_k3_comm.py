@@ -486,6 +486,10 @@ class K3AttnComm:
         ):
             return None
         if block_write_idx >= 0:
+            if prefix is not None:
+                raise ValueError(
+                    "A block-write junction takes the sum itself as the residual"
+                )
             residual = block_residual[block_write_idx]
         elif prefix is None:
             residual = torch.empty_like(partial)

@@ -958,6 +958,29 @@ def test_the_attnres_junction_keeps_the_sum_in_the_snapshot_slot(monkeypatch):
     assert args[4].shape == (2, 128, 7168) and args[4].data_ptr() == blocks.data_ptr()
 
 
+def test_the_attnres_junction_refuses_a_prefix_before_a_block_write_layer(monkeypatch):
+    """The sum itself is the residual before a block-write layer, so a prefix contradicts it."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    junction = _recording_junction()
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    partial = torch.empty((128, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((3, 128, 7168), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="sum itself"):
+        K3AttnComm.junction_mix(
+            partial,
+            0,
+            torch.empty_like(partial),
+            blocks,
+            2,
+            (Mock(), Mock(), Mock()),
+            eps=1e-6,
+            out_norm_eps=1e-6,
+            block_write_idx=2,
+        )
+    assert junction.calls == []
+
+
 def _recording_row_junction(rank):
     """An AttnResRowJunction with the real ``serves`` and split that records its launches."""
     from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
