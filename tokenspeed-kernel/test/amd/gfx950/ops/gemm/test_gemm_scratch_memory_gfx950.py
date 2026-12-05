@@ -53,10 +53,10 @@ def _ordinary_bytes() -> int:
     )
 
 
-# (M, N, K, BF16 activations): the general path split in K at two row counts,
-# whose partials grow one per-stream buffer, the decode kernel split by its
-# heuristic, the MXFP8 decode kernel's FP32-scale form, and BF16 activations
-# the decode kernel quantizes itself or the dispatcher quantizes first.
+# (M, N, K, BF16 activations): the moderate-M kernel split three ways (two M
+# buckets), the decode kernel split by its heuristic, the MXFP8 decode
+# kernel's FP32-scale form, and BF16 activations the decode kernel quantizes
+# itself or the dispatcher quantizes first.
 _CASES = [
     (128, 2688, 6144, False),
     (20, 2688, 6144, False),
@@ -64,6 +64,10 @@ _CASES = [
     (65, 1024, 3072, False),
     (4, 2688, 6144, True),
     (128, 4096, 2048, True),
+    # The general path: whole-wave 256x256 rows, then a split-K remainder
+    # whose partials grow the per-stream buffer.
+    (8192, 2688, 6144, False),
+    (3000, 2688, 6144, False),
 ]
 
 
@@ -132,11 +136,11 @@ def _check_scratch_placement() -> None:
 
     # The scratch the launches cached is in the region, at fixed addresses.
     cached = stream_scratch(
-        ("fp32_partials", 2 * 128 * 32 * 16),
+        ("fp32_partials", 3 * 2 * 42 * 64 * 64),
         torch.device("cuda"),
         lambda: torch.empty(0, device="cuda"),
     )
-    assert cached.numel() == 2 * 128 * 32 * 16
+    assert cached.numel() == 3 * 2 * 42 * 64 * 64
     pointer = cached.data_ptr()
     # The general path's partials: one buffer, grown once to the largest run.
     grown = growing_stream_scratch(

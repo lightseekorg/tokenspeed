@@ -2711,10 +2711,11 @@ class KimiLinearMoE(nn.Module):
                 layer_index,
                 peer_weights,
             )
-        # Router (gate+topk) and shared experts run on this stream during
-        # graph capture, overlapped with the main-stream routed chain
+        # Router (gate+topk) and shared experts run on this stream,
+        # overlapped with the main-stream routed chain
         # (down_proj -> fused SiTU MoE -> up_proj). Collectives stay on the default
-        # stream (aux-stream collectives can deadlock across ranks).
+        # stream (aux-stream collectives can deadlock across ranks), except the
+        # <=32-row shared reduce-scatter, which stays in the branch.
         self.stream_fork = StreamFork(alt_stream)
         self.num_experts = config.num_experts
         # Routed-expert slots: the router emits slot ids when a placement is set.
@@ -4135,7 +4136,6 @@ class KimiLinearMoE(nn.Module):
             return self.decode_moe.run(hidden_states, prefix_sum)
 
         routing_output_format = self._routing_output_format(ctx)
-        precompute_topk = routing_output_format.is_standard()
         if self.comm is None:
             raise RuntimeError("K3 MoE communication is not initialized")
         # Wide shared partials land in the Multimem buffer the tail reduces in place.
@@ -4158,18 +4158,18 @@ class KimiLinearMoE(nn.Module):
             router_logits = self.gate(hidden_states)
             routed_in = shared_partial = None
 
-        # Warm the auxiliary stream serially before capture enables overlap.
-        with self.stream_fork.scope(
-            enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
-        ) as fork:
+        # Eager, prefill-graph and decode-graph forwards overlap the shared branch alike.
+        with self.stream_fork.scope(enable=True) as fork:
+            # Queued ahead of the branch, so the branch cannot delay the latent gather.
+            if routed_in is None:
+                routed_in, _ = self.routed_expert_down_proj(hidden_states)
             with fork.branch():
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
                     output_format=routing_output_format,
                 )
-                if self._topk_ready is not None and precompute_topk and fork._active:
-                    self._topk_ready.record(torch.cuda.current_stream())
+                fork.record_checkpoint()
                 if shared_partial is None:
                     shared_partial = self.shared_experts(
                         hidden_states,
@@ -4185,10 +4185,7 @@ class KimiLinearMoE(nn.Module):
                     self.comm.inject_residual(shared_partial, prefix_sum)
                     prefix_sum = None
 
-            if routed_in is None:
-                routed_in, _ = self.routed_expert_down_proj(hidden_states)
-            if self._topk_ready is not None and precompute_topk and fork._active:
-                self._topk_ready.wait(torch.cuda.current_stream())
+            fork.join_checkpoint()
             routed_partial = self._routed_experts(
                 routed_in,
                 topk_output,

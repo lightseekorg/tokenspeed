@@ -1242,3 +1242,84 @@ def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
     assert draft.fp8_head[0] is q and draft.fp8_head[1] is scale
     assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
     assert torch.equal(scale, expected_scale)
+
+
+class _GqaAttention(torch.nn.Module):
+    """A GQA draft attention's weights the stacked context write reads."""
+
+    def __init__(self, hidden: int, q_size: int, kv_size: int, seed: int) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.q_size, self.kv_size = q_size, kv_size
+        self.qkv_proj = torch.nn.Linear(hidden, q_size + 2 * kv_size, bias=False)
+        self.k_norm = torch.nn.RMSNorm(kv_size)
+        self.k_norm.weight.data.uniform_(0.5, 1.5)
+
+
+class _MlaAttention(torch.nn.Module):
+    """An MLA draft attention's weights the stacked context write reads."""
+
+    def __init__(self, hidden: int, q_lora: int, kv_width: int, seed: int) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.q_lora_rank = q_lora
+        self.fused_qkv_a_proj_with_mqa = torch.nn.Linear(
+            hidden, q_lora + kv_width, bias=False
+        )
+        self.kv_a_layernorm = torch.nn.RMSNorm(kv_width)
+        self.kv_a_layernorm.weight.data.uniform_(0.5, 1.5)
+
+
+@pytest.mark.parametrize("mla", [False, True])
+def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> None:
+    """A draft weight refresh rewrites the per-layer K|V weights; the update
+    hook copies them into the stacked tensors the fused write and its
+    captured graphs read."""
+    from tokenspeed.runtime.execution.drafter.dflash import (
+        _gqa_fused_kv_rows,
+        _mla_fused_kv_rows,
+    )
+
+    width = 12
+    layers = torch.nn.ModuleList()
+    for seed in range(3):
+        layer = torch.nn.Module()
+        layer.self_attn = (
+            _MlaAttention(16, 8, width, seed) if mla else _GqaAttention(16, 8, 6, seed)
+        )
+        layers.append(layer)
+
+    class _Runner:
+        model = torch.nn.Module()
+
+    _Runner.model.layers = layers
+    drafter = DFlash.__new__(DFlash)
+    drafter.draft_model_runner = _Runner()
+    drafter._fused_kv_enabled = True
+    drafter._fused_kv_is_mla = mla
+    drafter._fused_kv_layer_out_dim = width
+
+    def stacked_rows():
+        if mla:
+            weights, norms = _mla_fused_kv_rows(layers, width)
+            return torch.cat(weights).t().contiguous(), torch.stack(norms)
+        weights, norms = _gqa_fused_kv_rows(layers)
+        return torch.cat(weights).contiguous(), torch.stack(norms)
+
+    weight, norm = stacked_rows()
+    if mla:
+        drafter._fused_kv_flat_weight_t = weight
+    else:
+        drafter._fused_kv_flat_weight = weight
+    drafter._fused_kv_k_norm_weight = norm
+    with torch.no_grad():
+        for param in layers.parameters():
+            param.mul_(-2.0)
+
+    drafter.on_target_weights_updated()
+
+    expected_weight, expected_norm = stacked_rows()
+    kept = drafter._fused_kv_flat_weight_t if mla else drafter._fused_kv_flat_weight
+    assert kept is weight and drafter._fused_kv_k_norm_weight is norm
+    assert torch.equal(weight, expected_weight)
+    assert torch.equal(norm, expected_norm)

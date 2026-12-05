@@ -69,7 +69,10 @@ from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.segmented_rmsnorm import segmented_rmsnorm
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.model_loader.weight_utils import (
+    bind_or_copy,
+    default_weight_loader,
+)
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA,
     absorb_mla_kv_b_proj,
@@ -863,9 +866,10 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
         for layer in self.layers:
             absorb_mla_kv_b_proj(layer.self_attn)
         if self.fc_norm is not None:
-            self._fc_norm_weight = torch.stack(
-                [norm.weight.detach() for norm in self.fc_norm], dim=0
-            ).contiguous()
+            self._fc_norm_weight = bind_or_copy(
+                self._fc_norm_weight,
+                torch.stack([norm.weight.detach() for norm in self.fc_norm], dim=0),
+            )
         if self.layers:
             self._stack_latent_norms()
             self._stack_latent_kv_rows()
@@ -890,12 +894,8 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
             dtype=torch.float32,
             device=weight.device,
         )
-        if self._kv_norm_weight is None or self._kv_norm_weight.shape != weight.shape:
-            self._kv_norm_weight = weight
-            self._kv_norm_eps = eps
-            return
-        self._kv_norm_weight.copy_(weight)
-        self._kv_norm_eps.copy_(eps)
+        self._kv_norm_weight = bind_or_copy(self._kv_norm_weight, weight)
+        self._kv_norm_eps = bind_or_copy(self._kv_norm_eps, eps)
 
     def _stack_latent_kv_rows(self) -> None:
         """Stack every layer's KV rows of the fused down-projection for the
@@ -922,10 +922,7 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
                 for attn, weight in zip(attns, weights, strict=True)
             ]
         )
-        if self._kv_a_weight is None or self._kv_a_weight.shape != stacked.shape:
-            self._kv_a_weight = stacked
-            return
-        self._kv_a_weight.copy_(stacked)
+        self._kv_a_weight = bind_or_copy(self._kv_a_weight, stacked)
 
 
 EntryClass = [K3DSparkModel]
