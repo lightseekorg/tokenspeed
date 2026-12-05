@@ -37,6 +37,9 @@ from tokenspeed_kernel.workspace import capture_session
 from torch.profiler import ProfilerActivity, profile
 
 amd_mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
+midm = importlib.import_module(
+    "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm"
+)
 
 
 def operands(m: int, n: int, k: int, seed: int = 3):
@@ -95,7 +98,7 @@ def run(a, w, sa, sw, out=None, alpha=None):
     [
         # One wave of 256x256 tiles, then 2304 rows split two ways in K.
         pytest.param(8192, 2688, 6144, id="band-split-remainder"),
-        # Whole waves, then a smaller remainder launch.
+        # Whole waves, then a moderate-M remainder.
         pytest.param(6001, 2688, 6144, id="band-small-remainder"),
         pytest.param(3000, 6144, 4096, id="band-moderate-remainder"),
         pytest.param(5000, 4096, 2048, id="band-q_b"),
@@ -144,16 +147,17 @@ def launched(fn) -> list[str]:
 
 GENERAL = "gluon_mm_mxfp8_gfx950"
 REDUCE = "gluon_mm_mxfp8_reduce_gfx950"
+MIDM = "gluon_mm_fp8_blockscale_midm_gfx950"
 
 
 @pytest.mark.parametrize(
     "m,n,k,kernels",
     [
         (8192, 2688, 6144, [GENERAL, GENERAL, REDUCE]),
-        (3000, 6144, 4096, [GENERAL, GENERAL]),
+        (3000, 6144, 4096, [GENERAL, MIDM]),
         (1700, 2688, 6144, [GENERAL, REDUCE]),
-        (1500, 2688, 6144, [GENERAL]),
-        (2000, 4096, 2048, [GENERAL]),
+        (1500, 2688, 6144, [MIDM]),
+        (2000, 4096, 2048, [MIDM]),
         (8192, 6144, 4096, [GENERAL]),
     ],
 )
@@ -169,7 +173,7 @@ def test_mm_selects_the_tuned_large_m_launches(m, n, k, kernels):
         # Plain 256x256 launches.
         ((3100, 3500), 2688, 6144),
         ((4200, 4600), 6144, 4096),
-        # One band of 5888 rows, then remainders under one 128x128 policy.
+        # One band of 5888 rows, then remainders in one moderate-M bucket.
         ((7000, 7300), 2688, 6144),
     ],
 )
@@ -179,6 +183,7 @@ def test_row_counts_within_a_policy_reuse_compiled_kernels(rows, n, k):
     with assert_no_triton_compile(
         amd_mm.gluon_mm_mxfp8_gfx950,
         amd_mm.gluon_mm_mxfp8_reduce_gfx950,
+        midm.gluon_mm_fp8_blockscale_midm_gfx950,
     ):
         for m in rows[1:]:
             run(codes[:m], w, scales[:m], sw)
