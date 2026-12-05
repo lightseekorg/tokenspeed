@@ -627,7 +627,9 @@ def _with_peer_sharing(cfg):
         lookup_timeout_us=1000,
         min_fetch_tokens=GRAIN,
         landing_tier=ts.PeerLandingTier.Device,
-        max_host_landing_blocks=0,
+        max_host_landing_bytes=0,
+        host_block_bytes=[],
+        host_rank_count=1,
         host_ready_timeout_us=0,
         versioned_shards=False,
     )

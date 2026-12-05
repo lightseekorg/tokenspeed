@@ -45,7 +45,7 @@ namespace tokenspeed {
 // hit. All methods run on the scheduler thread.
 class PeerHostLandings : public StorageLeaseIssuer {
 public:
-    PeerHostLandings(CacheCoordinator& coordinator, std::int32_t max_host_blocks);
+    PeerHostLandings(CacheCoordinator& coordinator, const PeerConfig& config);
     PeerHostLandings(const PeerHostLandings&) = delete;
     PeerHostLandings& operator=(const PeerHostLandings&) = delete;
 
@@ -76,7 +76,6 @@ public:
     std::size_t NumLandings() const { return landings_.size(); }
     // Whether a landing is still in flight.
     bool HasProgressPending() const;
-    std::size_t NumHeldHostBlocks() const;
     // The Host blocks landings hold (in-flight unpublished destinations and
     // published Ready holds). A cache clear drains or detaches them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
@@ -89,6 +88,7 @@ private:
         std::int32_t end_tokens{0};
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
+        std::vector<std::int64_t> bytes_by_rank;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;
         bool detached{false};
@@ -102,7 +102,7 @@ private:
     void detach(std::uint64_t id) noexcept override;
 
     CacheCoordinator& coordinator_;
-    const std::int32_t max_host_blocks_;
+    const PeerConfig& config_;
     std::map<std::uint64_t, Landing> landings_;
     std::unordered_map<std::string, std::uint64_t> by_request_;
     std::uint64_t next_id_{1};

@@ -2504,7 +2504,7 @@ request computes the prefix itself.
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
 | `--peer-prefix-landing-tier` | required on readers | Prefill and fused readers use `host`. Omit on decode-only holders. Older Decode launchers may still pass `device` or `host`. |
-| `--peer-prefix-max-host-landing-blocks` | half the usable Host block capacity | Per-reader cap on blocks held by in-flight and ready landings in the shared L2 pool. Setting it to the full block capacity lets landings compete for the entire pool. GDS can reclaim a held destination only after its last pin is released. |
+| `--peer-prefix-max-host-landing-size` | half the usable Host L2 size | Maximum decimal GB per reader rank (1 GB = 10⁹ bytes). In-flight and ready landings share this budget. Values at or above the usable L2 capacity allow the full pool. Omit on decode-only holders. |
 
 Peer sharing requires prefix caching. Prefill and fused workers also require
 Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through

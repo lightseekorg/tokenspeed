@@ -25,6 +25,7 @@ arguments it runs with."""
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
@@ -297,7 +298,7 @@ def _peer_args(**overrides) -> ServerArgs:
     args.peer_prefix_answer_timeout_ms = 50
     args.peer_prefix_min_fetch_tokens = 256
     args.peer_prefix_landing_tier = "host"
-    args.peer_prefix_max_host_landing_blocks = None
+    args.peer_prefix_max_host_landing_size = None
     args.disaggregation_mode = "null"
     args.enable_kvstore = True
     args.enable_prefix_caching = True
@@ -359,31 +360,49 @@ def test_peer_reader_requires_host_landing(tier):
         _peer_args(peer_prefix_landing_tier=tier).validate_peer_prefix_options()
 
 
-def test_host_landings_take_a_share_of_the_host_blocks():
+def test_peer_landing_size_cli_accepts_fractional_gb():
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    args = parser.parse_args(
+        ["--model", "test", "--peer-prefix-max-host-landing-size", "0.25"]
+    )
+    assert args.peer_prefix_max_host_landing_size == 0.25
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--model", "test", "--peer-prefix-max-host-landing-blocks", "4"]
+        )
+
+
+def test_host_landing_size_uses_decimal_gb_and_the_usable_l2_capacity():
     ts = pytest.importorskip("tokenspeed_engine.scheduler")
     common = dict(
         name="10.0.0.2:7100",
         incarnation=3,
         answer_timeout_ms=50,
         min_fetch_tokens=256,
-        num_host_blocks=100,
-        versioned_shards=False,
+        host_pool_bytes=8_999_999_232,
+        host_block_bytes=[4096, 8192],
+        host_rank_count=2,
+        versioned_shards=True,
+        is_reader=True,
     )
-    host = peer_scheduler_config(is_reader=True, **common)
-    limited = peer_scheduler_config(is_reader=True, max_host_landing_blocks=7, **common)
-    assert limited.max_host_landing_blocks == 7
-    full_pool = peer_scheduler_config(
-        is_reader=True, max_host_landing_blocks=100, **common
+    default = peer_scheduler_config(**common)
+    assert default.landing_tier == ts.PeerLandingTier.Host
+    assert default.max_host_landing_bytes == common["host_pool_bytes"] // 2
+    assert default.host_ready_timeout_us > 0
+    assert (
+        peer_scheduler_config(
+            max_host_landing_size=4.5, **common
+        ).max_host_landing_bytes
+        == 4_500_000_000
     )
-    assert full_pool.max_host_landing_blocks == 100
-    for invalid in (0, -1, 101):
-        with pytest.raises(ValueError, match="Host landing limit"):
-            peer_scheduler_config(
-                is_reader=True, max_host_landing_blocks=invalid, **common
-            )
-    assert host.landing_tier == ts.PeerLandingTier.Host
-    assert host.max_host_landing_blocks == 50
-    assert host.host_ready_timeout_us > 0
+    assert (
+        peer_scheduler_config(max_host_landing_size=9, **common).max_host_landing_bytes
+        == common["host_pool_bytes"]
+    )
+    for invalid in (0, -1, 1e-11, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="Host landing size"):
+            peer_scheduler_config(max_host_landing_size=invalid, **common)
 
 
 @pytest.mark.parametrize("host_blocks", [0, 100])
@@ -395,10 +414,12 @@ def test_decode_exporter_needs_no_landing_credits(host_blocks):
         answer_timeout_ms=50,
         min_fetch_tokens=256,
         is_reader=False,
-        num_host_blocks=host_blocks,
+        host_pool_bytes=host_blocks * 4096,
+        host_block_bytes=[4096] if host_blocks else [],
+        host_rank_count=1,
         versioned_shards=True,
     )
-    assert (holder.max_host_landing_blocks, holder.host_ready_timeout_us) == (0, 0)
+    assert (holder.max_host_landing_bytes, holder.host_ready_timeout_us) == (0, 0)
 
 
 def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeout():
@@ -407,7 +428,9 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         "name": "10.0.0.2:7100",
         "incarnation": 3,
         "min_fetch_tokens": 256,
-        "num_host_blocks": 100,
+        "host_pool_bytes": 409600,
+        "host_block_bytes": [4096],
+        "host_rank_count": 1,
         "versioned_shards": False,
     }
     # 50 ms: soft_pin = max(2.0, 2*0.05 + 2.0) = 2.1s, host_ready = max(5.0, 0.05 + 5.0) = 5.05s

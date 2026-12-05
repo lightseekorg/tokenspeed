@@ -298,7 +298,7 @@ void Scheduler::ApplyPeerExport(const cache::PeerRelease& event, std::int64_t no
 std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens,
                                                              bool& retry) {
     retry = false;
-    if (!async_host_peer_ || !forward_allowed_) return std::nullopt;
+    if (!async_host_peer_ || !forward_allowed_ || !peer_frozen_targets_.empty()) return std::nullopt;
     const auto it = peer_host_grants_.find(lease);
     if (it == peer_host_grants_.end()) return std::nullopt;
     auto grant = it->second.lock();

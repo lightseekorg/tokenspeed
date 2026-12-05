@@ -83,8 +83,10 @@ SchedulerConfig PeerConfigFor(const std::string& name, bool hybrid = false) {
                                  .lookup_timeout_us = kLookupTimeoutUs,
                                  .min_fetch_tokens = kP,
                                  .landing_tier = PeerLandingTier::kHost,
-                                 .max_host_landing_blocks = 24,
-                                 .host_ready_timeout_us = 1000};
+                                 .max_host_landing_bytes = 24,
+                                 .host_ready_timeout_us = 1000,
+                                 .host_block_bytes = std::vector<std::int64_t>(cfg.cache_groups.size(), 1),
+                                 .host_rank_count = 1};
     SetTestSnapshotPool(cfg);
     return WithHostPackingFromDevice(cfg);
 }
@@ -227,6 +229,7 @@ protected:
              .transfer_policy = CacheTransferPolicy::LatestSnapshot},
         };
         cfg.peer_config->versioned_shards = true;
+        cfg.peer_config->host_block_bytes = {1, 1};
         cfg.prefix_cache_evict_policy = "gds";
         cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
         SetTestSnapshotPool(cfg);
@@ -641,7 +644,7 @@ TEST(VersionedPeerLanding, AnOfferAlreadyQueuedBeforeFreezeFallsBackWithoutAnoth
 TEST(PeerSchedulerConfigTest, ReadersRejectDeviceLandingEvenWithEnoughDevicePages) {
     auto cfg = PeerConfigFor("reader");
     cfg.peer_config->landing_tier = PeerLandingTier::kDevice;
-    cfg.peer_config->max_host_landing_blocks = 0;
+    cfg.peer_config->max_host_landing_bytes = 0;
     cfg.peer_config->host_ready_timeout_us = 0;
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
 }
@@ -1338,7 +1341,7 @@ TEST(PeerHostLandingGdsTest, OversizedExactBoundaryDoesNotConsumeOrEvictPages) {
     auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
     cfg.prefix_cache_evict_policy = "gds";
     cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
-    cfg.peer_config->max_host_landing_blocks = 2;
+    cfg.peer_config->max_host_landing_bytes = 2;
     Scheduler reader{cfg};
     ASSERT_TRUE(reader.EnableAsyncHostPeer());
     const auto large = MakeAlignedTokens(5, kP);
@@ -1355,6 +1358,34 @@ TEST(PeerHostLandingGdsTest, OversizedExactBoundaryDoesNotConsumeOrEvictPages) {
     EXPECT_EQ(after.committed_plans, before.committed_plans);
     EXPECT_EQ(after.watermark, before.watermark);
     EXPECT_EQ(after.host_watermark, before.host_watermark);
+}
+
+TEST(PeerHostLandingGdsTest, HybridShardsChargeTheOwningRanksInBytes) {
+    auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
+    cfg.cache_groups[0].shard_count = 2;
+    cfg.cache_groups[0].cache_blocks_per_lcm_block = 2;
+    cfg.cache_groups[0].total_pages = cfg.device_allocator.NumUsableBlocks() * 2 + 1;
+    cfg = WithHostPackingFromDevice(cfg);
+    cfg.peer_config->versioned_shards = true;
+    cfg.peer_config->host_rank_count = 2;
+    // Five sharded KV pages, two replicated window pages, one large replicated State.
+    const std::int64_t state_bytes = std::int64_t{1} << 32;
+    cfg.peer_config->host_block_bytes = {8, 4, state_bytes};
+    const auto needed = state_bytes + 2 * 4 + 3 * 8;
+    for (const auto limit : {needed - 1, needed}) {
+        cfg.peer_config->max_host_landing_bytes = limit;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "peer", .peer_holder = "holder", .tokens = MakeAlignedTokens(6, kP)}});
+        Plan(reader);
+        const auto lookup = reader.TakePeerLookups().at(0);
+        bool retry = false;
+        const auto fetch = reader.ReservePeerHost(lookup.lease, 5 * kP, retry);
+        EXPECT_EQ(fetch.has_value(), limit == needed);
+        EXPECT_FALSE(retry);
+        if (fetch) EXPECT_EQ(fetch->destinations.size(), 8u);
+    }
 }
 
 TEST_F(AsyncHostReservationTest, HostCreditRetriesPastLookupTimeoutUntilDmaRetires) {
@@ -1403,15 +1434,15 @@ TEST_F(AsyncHostReservationTest, BypassedLocalAdmissionRetainsGrantAndCommittedA
 TEST(PeerSchedulerConfigTest, HostLandingsNeedAHostPoolAndCredits) {
     EXPECT_NO_THROW(PeerConfigFor("ok", /*hybrid=*/false).Validate());
     SchedulerConfig no_credits = PeerConfigFor("c", false);
-    no_credits.peer_config->max_host_landing_blocks = 0;
+    no_credits.peer_config->max_host_landing_bytes = 0;
     EXPECT_THROW(no_credits.Validate(), std::invalid_argument);
     SchedulerConfig device_with_credits = PeerConfigFor("d");
     device_with_credits.peer_config->landing_tier = PeerLandingTier::kDevice;
-    device_with_credits.peer_config->max_host_landing_blocks = 4;
+    device_with_credits.peer_config->max_host_landing_bytes = 4;
     EXPECT_THROW(device_with_credits.Validate(), std::invalid_argument) << "Device landings use no Host credits";
-    SchedulerConfig too_many = PeerConfigFor("t", false);
-    too_many.peer_config->max_host_landing_blocks = 32;
-    EXPECT_THROW(too_many.Validate(), std::invalid_argument) << "more credits than Host blocks";
+    SchedulerConfig missing_size = PeerConfigFor("t", false);
+    missing_size.peer_config->host_block_bytes.clear();
+    EXPECT_THROW(missing_size.Validate(), std::invalid_argument);
 }
 
 TEST(PeerSchedulerConfigTest, PeerSharingNeedsPrefixCachingAndNoReplayableGroup) {

@@ -274,7 +274,11 @@ the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's
 packing. Cyclic owner counts stay the same across tiers, so transfers still
 keep the Device block's owner bucket. Every empty parent returns to the shared
-pool; no capacity is reserved for State or history.
+pool; no capacity is reserved for State or history. Peer Host landing admission
+charges each block's aligned local bytes to its owning ranks. Replicated
+blocks count on every rank. The entire boundary must fit on each rank before
+eviction or transfer. Warm dependencies count during allocation, and new
+destinations stay charged until their transfer and Ready holds release them.
 Mirrored ranks must agree on Host packing as well as parent counts. Startup
 compares both before allocating pinned memory and refuses incompatible local
 payload geometry rather than giving the same block ID different meanings.

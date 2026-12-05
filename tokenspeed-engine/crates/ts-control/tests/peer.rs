@@ -110,7 +110,7 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granula
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
                                 soft_pin_us={soft_pin_us}, hard_pin_us=1_000_000,
                                 lookup_timeout_us={timeout_us}, min_fetch_tokens={PAGE},
-                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_blocks={credits},
+                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={credits} * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1,
                                 host_ready_timeout_us=1_000_000, versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#

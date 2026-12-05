@@ -128,10 +128,9 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
                                              : nullptr},
       shared_l2_proxy_{config_.shared_l2_config ? std::make_unique<SharedL2Proxy>(coordinator_) : nullptr},
       peer_exports_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
-      peer_host_landings_{
-          config_.peer_config && config_.role != Role::kD
-              ? std::make_unique<PeerHostLandings>(coordinator_, config_.peer_config->max_host_landing_blocks)
-              : nullptr} {
+      peer_host_landings_{config_.peer_config && config_.role != Role::kD
+                              ? std::make_unique<PeerHostLandings>(coordinator_, *config_.peer_config)
+                              : nullptr} {
     coordinator_.ConfigureEviction(config_.ResolveEvictionConfig());
     if (!prefill_policy_) throw std::invalid_argument("Scheduler: prefill policy must not be null");
     // config_.Validate() already ran; the body only derives state from it.

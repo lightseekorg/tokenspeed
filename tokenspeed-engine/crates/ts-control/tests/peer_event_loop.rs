@@ -112,7 +112,7 @@ fn configured_peer_scheduler(
              cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
                soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
                min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Host, \
-               max_host_landing_blocks=64, host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
+               max_host_landing_bytes=64 * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1, host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
              result = ts.Scheduler(cfg)\n"
         );
         let g = PyDict::new(py);
