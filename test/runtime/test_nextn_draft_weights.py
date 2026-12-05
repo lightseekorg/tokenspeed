@@ -290,5 +290,19 @@ def test_draft_embeds_through_the_whole_target_table(make_draft, kind):
     assert torch.equal(draft.model.embed_tokens(ids), table[ids])
 
 
+@pytest.mark.parametrize("kind", ["deepseek_v3", "glm_moe_dsa"])
+def test_draft_refuses_a_vocab_sharded_target_table(make_draft, kind):
+    """The draft's whole-vocab lookup would read another token's row from one
+    rank's vocab shard, so sharing a sharded target table fails at startup."""
+    from tokenspeed.runtime.distributed import Mapping
+
+    draft = make_draft(kind, mapping=Mapping(rank=2, world_size=4, attn_tp_size=4))
+    shard = _weight(512 // 4, HIDDEN, seed=13)
+    head = draft.lm_head.weight.detach().clone()
+    with pytest.raises(ValueError, match="other tokens' rows"):
+        draft.set_embed_and_head(shard, head)
+    assert draft.model.embed_tokens.weight is not shard
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
