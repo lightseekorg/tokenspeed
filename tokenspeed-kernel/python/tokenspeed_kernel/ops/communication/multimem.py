@@ -204,7 +204,7 @@ def multimem_multicast_address(view: torch.Tensor, group_name: str) -> int:
         or not view.is_contiguous()
     ):
         raise RuntimeError(
-            "multimem_all_reduce_staged takes a contiguous view of the current "
+            "a staged multimem view must be a contiguous view of the current "
             "staging buffer"
         )
     return handle.multicast_ptr + view.data_ptr() - buf.data_ptr()
