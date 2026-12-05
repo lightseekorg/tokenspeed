@@ -670,6 +670,10 @@ pub struct Subsystems {
     /// on the executors' reports every round, and flushes delete the tier's
     /// namespace. `None` without the tier.
     pub l3: Option<ts_l3::Executor>,
+    /// With peer prefix sharing, this rank's part of it: started over the
+    /// loop's scheduler, which its endpoint serves between rounds. `None`
+    /// without. Declared before `disk` to match [`EventLoop`] drop order.
+    pub peer: Option<Peer>,
     /// With the Disk tier (`docs/rfcs/0006-disk-tier.md`), this rank's
     /// executor and file: the replica agrees on what the executors finished
     /// every round. `None` without the tier, which excludes L3.
@@ -679,10 +683,6 @@ pub struct Subsystems {
     /// With a shared L2 pool as the Host tier, this rank's client of the
     /// pool's owner. `None` without one.
     pub shared_l2: Option<Box<dyn PoolClient + Send>>,
-    /// With peer prefix sharing, this rank's part of it: started over the
-    /// loop's scheduler, which its endpoint serves between rounds. `None`
-    /// without.
-    pub peer: Option<Peer>,
 }
 
 /// Fences issued through the forward queue, and the prefix every replica
@@ -716,12 +716,14 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The L3 tier: this rank's executor and the replica's agreement.
     l3: Option<Tier>,
     l3_metrics: Option<L3Metrics>,
+    /// Peer sharing drops before `disk` so its push workers release their
+    /// executor and staging-ring references before `DiskTier` closes.
+    peer: Option<Peer>,
     /// The Disk tier: this rank's executor and the replica's agreement.
     disk: Option<DiskTier>,
     disk_metrics: Option<DiskMetrics>,
     /// The shared L2 pool: this rank's client and the writes in flight there.
     shared_l2: Option<Pool>,
-    peer: Option<Peer>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
     /// Admissions waiting for their grammars to compile, in arrival order.
