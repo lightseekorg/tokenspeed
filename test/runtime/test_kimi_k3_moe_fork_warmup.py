@@ -186,8 +186,8 @@ def _run(*, graph_phase: bool, capture_mode: bool, num_tokens: int) -> dict[str,
             prefix_is_sharded=False,
         )
     assert len(fork.calls) == 1
-    # The router starts on the branch, beside the latent down projection.
-    assert fork.router_in_branch == [True]
+    # The router runs on main, before the branch.
+    assert fork.router_in_branch == [False]
     assert fork.events == (
         ["fork", "routes"]
         + (["shared_rs"] if num_tokens <= 32 else ["inject_residual"])

@@ -4140,7 +4140,12 @@ class KimiLinearMoE(nn.Module):
         if fused_inputs is not None:
             router_logits, routed_in, shared_partial = fused_inputs
         else:
-            router_logits = routed_in = shared_partial = None
+            # Router runs uncontended on main (3us; on aux it starves to 14us
+            # under concurrent GEMMs). When the selected experts need
+            # precomputed TopK runs on the fork branch beside down_proj;
+            # routing bypasses it.
+            router_logits = self.gate(hidden_states)
+            routed_in = shared_partial = None
 
         # Eager, prefill-graph and decode-graph forwards overlap the shared branch alike.
         with self.stream_fork.scope(enable=True) as fork:
@@ -4148,9 +4153,6 @@ class KimiLinearMoE(nn.Module):
             if routed_in is None:
                 routed_in, _ = self.routed_expert_down_proj(hidden_states)
             with fork.branch():
-                # The router chain runs beside the latent down projection.
-                if router_logits is None:
-                    router_logits = self.gate(hidden_states)
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
