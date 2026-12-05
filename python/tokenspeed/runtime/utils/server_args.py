@@ -733,7 +733,7 @@ class ServerArgs:
     # pages) or "host" (Host blocks before its admission). Required with
     # peer sharing; no default.
     peer_prefix_landing_tier: str | None = None
-    peer_prefix_max_host_landing_blocks: int | None = None
+    peer_prefix_max_host_landing_size: float | None = None
     # The Disk tier: the node's local SSD below Host L2
     # (docs/rfcs/0006-disk-tier.md). One directory per drive; None turns it
     # off. The I/O backend and the write budget have no default.
@@ -3120,9 +3120,9 @@ class ServerArgs:
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
         if self.peer_prefix_port is None:
-            if self.peer_prefix_max_host_landing_blocks is not None:
+            if self.peer_prefix_max_host_landing_size is not None:
                 raise ValueError(
-                    "--peer-prefix-max-host-landing-blocks requires --peer-prefix-port"
+                    "--peer-prefix-max-host-landing-size requires --peer-prefix-port"
                 )
             if self.peer_prefix_landing_tier is not None:
                 raise ValueError(
@@ -3137,11 +3137,13 @@ class ServerArgs:
                 self.peer_prefix_landing_tier,
                 ("device", "host") if decode_only else ("host",),
             )
-        if self.peer_prefix_max_host_landing_blocks is not None and (
-            self.peer_prefix_max_host_landing_blocks <= 0 or decode_only
+        if self.peer_prefix_max_host_landing_size is not None and (
+            not math.isfinite(self.peer_prefix_max_host_landing_size)
+            or self.peer_prefix_max_host_landing_size < 1e-9
+            or decode_only
         ):
             raise ValueError(
-                "--peer-prefix-max-host-landing-blocks requires a reader and a positive block limit"
+                "--peer-prefix-max-host-landing-size requires a reader and a finite size of at least one byte (in decimal GB)"
             )
         if self.enable_memory_saver:
             weight_version = self.weight_version.strip()
@@ -4683,11 +4685,11 @@ class ServerArgs:
             "decode-only holders, which export from their available cache tiers.",
         )
         parser.add_argument(
-            "--peer-prefix-max-host-landing-blocks",
-            type=int,
-            default=ServerArgs.peer_prefix_max_host_landing_blocks,
-            help="Maximum Host blocks held by pending or ready peer prefixes per reader. "
-            "Defaults to half the usable Host block capacity (at least one).",
+            "--peer-prefix-max-host-landing-size",
+            type=float,
+            default=ServerArgs.peer_prefix_max_host_landing_size,
+            help="Maximum decimal GB per rank held by in-flight and ready peer landings. "
+            "Defaults to half the usable Host L2 size.",
         )
         parser.add_argument(
             "--disk-tier-paths",

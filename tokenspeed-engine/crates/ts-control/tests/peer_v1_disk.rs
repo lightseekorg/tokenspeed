@@ -234,7 +234,7 @@ fn make_scheduler(
         )
     };
     let vs = if versioned_shards { "True" } else { "False" };
-    let credits = HOST_LCM_BLOCKS * width;
+    let landing_bytes = HOST_LCM_BLOCKS * BLOCK_BYTES;
     let role = if width == 8 { "P" } else { "Fused" };
     Python::attach(|py| {
         let code = format!(
@@ -276,7 +276,7 @@ cfg.peer_config = ts.PeerConfig(
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
-    max_host_landing_blocks={credits},
+    max_host_landing_bytes={landing_bytes}, host_block_bytes=[{BLOCK_BYTES}, {BLOCK_BYTES}], host_rank_count={width},
     host_ready_timeout_us=2_000_000,
     versioned_shards={vs},
 )

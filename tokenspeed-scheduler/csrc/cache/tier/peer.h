@@ -80,12 +80,14 @@ struct PeerConfig {
     std::int32_t min_fetch_tokens;
     // Reader: where landings go.
     PeerLandingTier landing_tier;
-    // Reader, Host landings: the Host blocks landings hold at once, and how
+    // Reader, Host landings: the bytes landings hold per rank, and how
     // long a landed prefix is held for its request's admission. Zero with
     // a Device-only exporter.
-    std::int32_t max_host_landing_blocks;
+    std::int64_t max_host_landing_bytes;
     std::int64_t host_ready_timeout_us;
     bool versioned_shards{false};
+    std::vector<std::int64_t> host_block_bytes;
+    std::int32_t host_rank_count;
     void Validate() const;
 };
 

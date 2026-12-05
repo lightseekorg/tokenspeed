@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -67,10 +68,6 @@ RECORD_LIFETIME_S = HARD_PIN_S + 30.0
 # (docs/rfcs/0006-disk-tier.md); it posts no write past it, and a reader
 # that stops waiting cancels the push first.
 PUSH_TIMEOUT_S = 10.0
-# Host landings: the share of the Host pool's blocks (in its densest group)
-# landings hold at once, and how long a landed prefix is held for its
-# request's admission.
-HOST_LANDING_BLOCKS_FRACTION = 0.5
 HOST_READY_S = 5.0
 
 
@@ -97,9 +94,11 @@ def peer_scheduler_config(
     answer_timeout_ms: int,
     min_fetch_tokens: int,
     is_reader: bool,
-    num_host_blocks: int,
+    host_pool_bytes: int,
+    host_block_bytes: Sequence[int],
+    host_rank_count: int,
     versioned_shards: bool,
-    max_host_landing_blocks: int | None = None,
+    max_host_landing_size: float | None = None,
 ) -> PeerConfig:
     """The scheduler's peer sharing limits.
 
@@ -111,25 +110,36 @@ def peer_scheduler_config(
         min_fetch_tokens: The fewest tokens worth reading from a peer past
             the local hit.
         is_reader: Prefill and fused workers receive into Host. Decode workers only export.
-        max_host_landing_blocks: An explicit cap on held Host blocks. When
-            omitted, a Host reader can hold half the usable block capacity.
-        num_host_blocks: The Host pool's blocks in its densest group (its
-            parents, the null block excluded, times that group's packing);
-            Host landings hold a share of them.
+        max_host_landing_size: Optional per-rank limit in decimal GB.
+        host_pool_bytes: Usable L2 capacity on one rank, excluding the null page.
+        host_block_bytes: Aligned local byte size of a block in each group.
+        host_rank_count: Number of ranks sharing the mirrored admission decision.
 
     Returns:
         The ``SchedulerConfig.peer_config`` value.
     """
     from tokenspeed_engine.scheduler import PeerConfig, PeerLandingTier
 
-    if max_host_landing_blocks is not None and (
-        not is_reader or not 0 < max_host_landing_blocks <= num_host_blocks
-    ):
-        raise ValueError(
-            "peer Host landing limit must fit within the usable Host blocks"
+    limit = 0
+    if is_reader:
+        if host_pool_bytes <= 0:
+            raise ValueError("peer Host landing requires a Host cache")
+        limit = max(1, host_pool_bytes // 2)
+    if max_host_landing_size is not None:
+        if (
+            not is_reader
+            or not math.isfinite(max_host_landing_size)
+            or max_host_landing_size < 1e-9
+        ):
+            raise ValueError(
+                "peer Host landing size requires a reader and at least one byte in decimal GB"
+            )
+        # An explicit L2 size can round down to whole Host parents.
+        limit = (
+            host_pool_bytes
+            if max_host_landing_size >= host_pool_bytes / 1e9
+            else int(max_host_landing_size * 1e9)
         )
-    if is_reader and num_host_blocks <= 0:
-        raise ValueError("peer Host landing requires a Host cache")
     if answer_timeout_ms <= 0:
         raise ValueError(
             f"peer answer_timeout_ms must be positive, got {answer_timeout_ms}"
@@ -149,15 +159,9 @@ def peer_scheduler_config(
         lookup_timeout_us=answer_timeout_ms * 1000,
         min_fetch_tokens=min_fetch_tokens,
         landing_tier=PeerLandingTier.Host if is_reader else PeerLandingTier.Device,
-        max_host_landing_blocks=(
-            max_host_landing_blocks
-            if max_host_landing_blocks is not None
-            else (
-                max(1, int(num_host_blocks * HOST_LANDING_BLOCKS_FRACTION))
-                if is_reader
-                else 0
-            )
-        ),
+        max_host_landing_bytes=limit,
+        host_block_bytes=list(host_block_bytes) if is_reader else [],
+        host_rank_count=host_rank_count,
         host_ready_timeout_us=int(host_ready_s * 1e6) if is_reader else 0,
         versioned_shards=versioned_shards,
     )
