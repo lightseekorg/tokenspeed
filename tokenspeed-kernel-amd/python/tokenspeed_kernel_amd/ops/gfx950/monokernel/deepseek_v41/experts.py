@@ -237,10 +237,11 @@ def up_rows(rows):
 
 @gluon.jit
 def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
-    """Slot ``u`` of the launch's distinct experts, in first-pick order
-    (picks row-major, route-minor): ``(active, expert, rows, routes, live)``,
-    the last three ``[M]``: the picks of the expert, in pick order (a row
-    picks an expert once)."""
+    """Unit ``u`` of the launch's experts, in leading-pick order (picks
+    row-major, route-minor): ``(active, expert, rows, routes, live)``, the
+    last three ``[M]``. A unit is ``M`` consecutive picks of one expert (a row
+    picks an expert once), so an expert with more than ``M`` picks has a
+    unit for each ``M`` of them."""
     P: gl.constexpr = R * TOP_K
     PP: gl.constexpr = triton.next_power_of_2(P)
     NW: gl.constexpr = gl.num_warps()
@@ -252,18 +253,20 @@ def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
     eq = gl.convert_layout(ep, gl.SliceLayout(0, l2))
     same = ep[:, None] == eq[None, :]
     earlier = q[None, :] < p[:, None]
-    first = (gl.sum(gl.where(same & earlier, 1, 0), axis=1) == 0) & (p < P)
-    fq = gl.convert_layout(first.to(gl.int32), gl.SliceLayout(0, l2))
-    slot = gl.sum(gl.where(earlier, fq[None, :], 0), axis=1)
     rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
-    active = u < gl.sum(first.to(gl.int32), axis=0)
-    expert = gl.sum(gl.where(first & (slot == u), ep, 0), axis=0)
+    lead = (rank % M == 0) & (p < P)
+    fq = gl.convert_layout(lead.to(gl.int32), gl.SliceLayout(0, l2))
+    unit = gl.sum(gl.where(earlier, fq[None, :], 0), axis=1)
+    active = u < gl.sum(lead.to(gl.int32), axis=0)
+    mine = lead & (unit == u)
+    expert = gl.sum(gl.where(mine, ep, 0), axis=0)
+    first = gl.sum(gl.where(mine, rank, 0), axis=0)
     lm: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [1, NW], [1, 0])
     j = gl.arange(0, M, gl.SliceLayout(1, lm))[:, None]
     pm = gl.arange(0, PP, gl.SliceLayout(0, lm))[None, :]
     em = gl.convert_layout(ep, gl.SliceLayout(0, lm))[None, :]
     rm = gl.convert_layout(rank, gl.SliceLayout(0, lm))[None, :]
-    sel = (em == expert) & (rm == j) & (pm < P)
+    sel = (em == expert) & (rm == first + j) & (pm < P)
     rows = gl.sum(gl.where(sel, pm // TOP_K, 0), axis=1)
     routes = gl.sum(gl.where(sel, pm % TOP_K, 0), axis=1)
     live = gl.sum(gl.where(sel, 1, 0), axis=1) > 0
@@ -327,9 +330,9 @@ def up_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.cons
 def _up_stage_slots(
     mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr
 ):
-    """Task ``task`` of up past one row: slot ``task // NB`` of the launch's
-    distinct experts, every row that picked it on its own MFMA row (each row
-    the chain of a route's task, bit for bit); no work past the last slot."""
+    """Task ``task`` of up past one row: unit ``task // NB`` of the launch's
+    experts, every row of the unit on its own MFMA row (each row the chain of
+    a route's task, bit for bit); no work past the last unit."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     M: gl.constexpr = up_rows(R)

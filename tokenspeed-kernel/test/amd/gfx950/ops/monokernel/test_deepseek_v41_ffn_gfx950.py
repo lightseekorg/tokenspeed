@@ -88,7 +88,9 @@ LAUNCHES = 2
 EXPERTS = 384
 H = FLASH_TP4.hidden
 I = FLASH_TP4.inter
-CASES = [(1, 1), (6, 6), (12, 6)]
+# (rows, chain, same): with same, every row is row 0, so its experts take
+# more picks than one up unit holds.
+CASES = [(1, 1, False), (6, 6, False), (12, 6, False), (24, 6, False), (24, 6, True)]
 
 
 def _experts(rank, device):
@@ -141,13 +143,17 @@ def _shared(rank, device):
     return (*e4m3((2 * I, H)), *e4m3((H, I)))
 
 
-def _common(rows, launch, device):
+def _rows(t, same):
+    return t[:1].expand_as(t).contiguous() if same else t
+
+
+def _common(rows, launch, device, same):
     g = torch.Generator().manual_seed(1000 + launch)
-    res = torch.randn(rows, 4, H, generator=g).bfloat16()
-    post = 2 * torch.rand(rows, 4, generator=g)
+    res = _rows(torch.randn(rows, 4, H, generator=g).bfloat16(), same)
+    post = _rows(2 * torch.rand(rows, 4, generator=g), same)
     comb = torch.rand(rows, 4, 4, generator=g)
-    comb = comb / comb.sum(-1, keepdim=True)
-    pre = torch.rand(rows, 4, generator=g) + 1e-6
+    comb = _rows(comb / comb.sum(-1, keepdim=True), same)
+    pre = _rows(torch.rand(rows, 4, generator=g) + 1e-6, same)
     fn = torch.randn(24, 4 * H, generator=g) / 64
     scale = torch.rand(3, generator=g)
     base = torch.randn(24, generator=g) / 4
@@ -160,9 +166,9 @@ def _common(rows, launch, device):
     )
 
 
-def _partial(rows, launch, rank, device):
+def _partial(rows, launch, rank, device, same):
     g = torch.Generator().manual_seed(7 * launch + rank)
-    return (torch.randn(rows, H, generator=g) / 4).bfloat16().to(device)
+    return _rows((torch.randn(rows, H, generator=g) / 4).bfloat16(), same).to(device)
 
 
 def _mm8(a, a_s, b, b_s):
@@ -212,7 +218,7 @@ def _regular_moe(x, x8, x8s, module, shared, gate_w, bias):
     return routed + _mm8(h, hs, w2, s2)
 
 
-def _worker(rank, port, rows, chain):
+def _worker(rank, port, rows, chain, same):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
@@ -232,9 +238,9 @@ def _worker(rank, port, rows, chain):
         group.finish_prepare()
         for k in range(LAUNCHES):
             res, post, comb, pre, fn, scale, base, norm_w, gate_w, bias = _common(
-                rows, k, device
+                rows, k, device, same
             )
-            part = _partial(rows, k, rank, device)
+            part = _partial(rows, k, rank, device, same)
             res_out = torch.zeros_like(res)
             pre_out = torch.zeros(rows, 4, device=device)
             post_out = torch.zeros(rows, 4, device=device)
@@ -270,7 +276,9 @@ def _worker(rank, port, rows, chain):
                 trace_buf=None,
             )
             torch.cuda.synchronize()
-            parts = torch.stack([_partial(rows, k, r, device) for r in range(WORLD)])
+            parts = torch.stack(
+                [_partial(rows, k, r, device, same) for r in range(WORLD)]
+            )
             folded = rank_ordered_fold(parts, torch.empty_like(part))
             want_res = mhc_post(folded, res, post.unsqueeze(-1), comb)
             assert torch.equal(res_out, want_res), f"launch {k}: res'"
@@ -321,11 +329,15 @@ def _worker(rank, port, rows, chain):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("rows,chain", CASES, ids=[f"r{r}-c{c}" for r, c in CASES])
-def test_ffn_launch_matches_regular_path(rows, chain):
+@pytest.mark.parametrize(
+    "rows,chain,same",
+    CASES,
+    ids=[f"r{r}-c{c}" + ("-same" if same else "") for r, c, same in CASES],
+)
+def test_ffn_launch_matches_regular_path(rows, chain, same):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, chain), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(port, rows, chain, same), nprocs=WORLD, join=True)
