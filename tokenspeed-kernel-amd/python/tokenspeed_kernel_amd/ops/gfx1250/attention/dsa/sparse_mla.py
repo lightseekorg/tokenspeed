@@ -63,6 +63,12 @@ _TOPK_NUM_WARPS = 16
 # tiles and warps twice the wide plan's, halving the dependent loads per pass.
 _ROW_BOUNDED_TOPK_BLOCK_N = 8192
 _ROW_BOUNDED_TOPK_NUM_WARPS = 32
+# Its first pass buckets 8 bits into one histogram copy per lane, so no two
+# lanes of a wave meet on an LDS word however the exponents cluster; the two
+# later passes take 12 bits each (c48's 288 owned rows of 27k columns: 31.7
+# -> 27.7 us, c1's 6 rows 19.7 -> 18.2 us).
+_ROW_BOUNDED_TOPK_RADIX0_BITS = 8
+_ROW_BOUNDED_TOPK_HIST_REPLICAS = 32
 _TOPK_WAVES_PER_EU = 1
 _TOPK_HIST_REPLICAS = 4
 _TOPK_SHORT_HIST_REPLICAS = 2
@@ -473,7 +479,8 @@ def _select_bucket(
     group_layout: gl.constexpr,
 ):
     """Return the bucket holding the remaining-th key, the count before it, and its count."""
-    count_pairs = counts.reshape([_MAX_BUCKETS // 2, 2])
+    buckets: gl.constexpr = counts.shape[0]
+    count_pairs = counts.reshape([buckets // 2, 2])
     count_low, count_high = gl.split(count_pairs)
     count_low = gl.convert_layout(count_low, group_layout)
     count_high = gl.convert_layout(count_high, group_layout)
@@ -482,7 +489,7 @@ def _select_bucket(
     before_group = cumulative - group_counts
     selected_group = (before_group < remaining) & (cumulative >= remaining)
 
-    bucket_pairs = bucket_offsets.reshape([_MAX_BUCKETS // 2, 2])
+    bucket_pairs = bucket_offsets.reshape([buckets // 2, 2])
     bucket_low, bucket_high = gl.split(bucket_pairs)
     bucket_low = gl.convert_layout(bucket_low, group_layout)
     bucket_high = gl.convert_layout(bucket_high, group_layout)
@@ -685,18 +692,33 @@ def _dsa_wave32_radix_topk_kernel(
     HIST_REPLICAS: gl.constexpr,
     SCAN_EMIT: gl.constexpr,
     COMPACT_CAP: gl.constexpr,
+    RADIX0_BITS: gl.constexpr = 12,
 ):
     row = gl.program_id(0)
     value_layout: gl.constexpr = _vector_layout(gl.num_warps(), LOAD_ELEMS)
     histogram_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), _MAX_BUCKETS // (32 * gl.num_warps())
     )
-    histogram_slots: gl.constexpr = _MAX_BUCKETS * HIST_REPLICAS
+    first_buckets: gl.constexpr = 1 << RADIX0_BITS
+    histogram_slots: gl.constexpr = first_buckets * HIST_REPLICAS
+    gl.static_assert(
+        histogram_slots >= _MAX_BUCKETS, "the later passes reuse the first's slots"
+    )
+    gl.static_assert(
+        COMPACT_CAP == 0 or RADIX0_BITS == _RADIX0_BITS,
+        "compaction follows the default first pass",
+    )
     slot_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), histogram_slots // (32 * gl.num_warps())
     )
     group_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), (_MAX_BUCKETS // 2) // (32 * gl.num_warps())
+    )
+    first_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), max(first_buckets // (32 * gl.num_warps()), 2)
+    )
+    first_group_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), max(first_buckets // (64 * gl.num_warps()), 1)
     )
     output_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), topk // (32 * gl.num_warps())
@@ -784,8 +806,8 @@ def _dsa_wave32_radix_topk_kernel(
     # pass replicates the histogram: its buckets are the exponent bits, where
     # nearby scores collide; later passes bucket mantissa bits.
     for pass_index in gl.static_range(3):
-        radix_bits = _RADIX0_BITS
-        shift = 32 - _RADIX0_BITS
+        radix_bits = RADIX0_BITS
+        shift = 32 - RADIX0_BITS
         histogram = shared_histogram
         if pass_index == 0:
             histogram.store(slot_zeros)
@@ -794,9 +816,9 @@ def _dsa_wave32_radix_topk_kernel(
             histogram.store(histogram_zeros)
         if pass_index == 1:
             radix_bits = _RADIX1_BITS
-            shift = 32 - _RADIX0_BITS - _RADIX1_BITS
+            shift = 32 - RADIX0_BITS - _RADIX1_BITS
         elif pass_index == 2:
-            radix_bits = _RADIX2_BITS
+            radix_bits = 32 - RADIX0_BITS - _RADIX1_BITS
             shift = 0
         full_end = candidate_len & -BLOCK_N
         paired_end = candidate_len & -(2 * BLOCK_N)
@@ -848,15 +870,24 @@ def _dsa_wave32_radix_topk_kernel(
                 True,
             )
 
-        if pass_index == 0 and HIST_REPLICAS > 1:
-            counts = histogram.load(slot_layout)
-            counts = gl.sum(counts.reshape([_MAX_BUCKETS, HIST_REPLICAS]), axis=1)
-            counts = gl.convert_layout(counts, histogram_layout)
+        if pass_index == 0:
+            if HIST_REPLICAS > 1:
+                counts = histogram.load(slot_layout)
+                counts = gl.sum(counts.reshape([first_buckets, HIST_REPLICAS]), axis=1)
+                counts = gl.convert_layout(counts, first_layout)
+            else:
+                counts = histogram.load(first_layout)
+            bucket, greater, bucket_count = _select_bucket(
+                counts,
+                remaining,
+                gl.arange(0, first_buckets, layout=first_layout),
+                first_group_layout,
+            )
         else:
             counts = histogram.load(histogram_layout)
-        bucket, greater, bucket_count = _select_bucket(
-            counts, remaining, bucket_offsets, group_layout
-        )
+            bucket, greater, bucket_count = _select_bucket(
+                counts, remaining, bucket_offsets, group_layout
+            )
         prefix = (prefix << radix_bits) | bucket
         remaining -= greater
         if pass_index == 0 and COMPACT_CAP > 0:
@@ -1826,6 +1857,7 @@ def _dsa_topk_indices(
             out=out,
             lens_out=lens_out,
         )
+    radix0_bits = _RADIX_BITS[0]
     if is_decode:
         block_n = _DECODE_TOPK_BLOCK_N
         num_warps = min(_DECODE_TOPK_NUM_WARPS, topk // 32)
@@ -1836,8 +1868,9 @@ def _dsa_topk_indices(
         block_n = _ROW_BOUNDED_TOPK_BLOCK_N
         num_warps = min(_ROW_BOUNDED_TOPK_NUM_WARPS, topk // 32)
         waves_per_eu = _TOPK_WAVES_PER_EU
-        hist_replicas = _TOPK_SHORT_HIST_REPLICAS
+        hist_replicas = _ROW_BOUNDED_TOPK_HIST_REPLICAS
         compact_cap = 0
+        radix0_bits = _ROW_BOUNDED_TOPK_RADIX0_BITS
     else:
         block_n = _TOPK_BLOCK_N
         num_warps = _TOPK_NUM_WARPS
@@ -1872,6 +1905,7 @@ def _dsa_topk_indices(
         HIST_REPLICAS=hist_replicas,
         SCAN_EMIT=not is_decode,
         COMPACT_CAP=compact_cap,
+        RADIX0_BITS=radix0_bits,
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
     )
