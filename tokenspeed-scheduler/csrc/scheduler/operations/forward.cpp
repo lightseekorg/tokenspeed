@@ -2371,9 +2371,12 @@ void Scheduler::scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& buil
 
 void Scheduler::schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                     bool new_prompts_sealed) {
-    if (!adaptive_device_peer_) schedulePeerLandings(feedback, build, candidates, new_prompts_sealed);
+    // P grants a Device landing in prefill policy order. Its suffix still needs a local forward.
+    const bool policy_grants_landing = config_.role == Role::kP;
+    if (!policy_grants_landing && !adaptive_device_peer_)
+        schedulePeerLandings(feedback, build, candidates, new_prompts_sealed);
     scheduleLocalPrefillWork(feedback, build, candidates, new_prompts_sealed, config_.decode_input_tokens);
-    if (adaptive_device_peer_ && build.Full(config_.max_batch_size))
+    if (!policy_grants_landing && adaptive_device_peer_ && build.Full(config_.max_batch_size))
         schedulePeerLandings(feedback, build, candidates, new_prompts_sealed);
 }
 

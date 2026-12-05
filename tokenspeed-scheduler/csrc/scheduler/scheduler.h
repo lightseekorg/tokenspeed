@@ -910,6 +910,8 @@ private:
         const std::span<Request* const> candidates_;
         const bool new_prompts_sealed_;
         const std::int32_t decode_reserve_;
+        bool peer_landing_in_flight_{false};
+        bool resident_precedes_landing_{false};
         Request* serial_holder_{nullptr};
         std::size_t serial_holder_row_{0};
         Request* blocked_resident_{nullptr};

@@ -220,7 +220,7 @@ protected:
     }
 };
 
-TEST_F(PrefillPeerCarryTest, PeerLandingDoesNotConsumeTheCarryProbeWindow) {
+TEST_F(PrefillPeerCarryTest, WholePromptRunsWhileAdaptiveLandingWaitsForItsSuffix) {
     ASSERT_TRUE(scheduler_->EnableAsyncDevicePeer(true));
     Prompt("peer-A", 8193, 10000, "holder:1");
     EXPECT_TRUE(PlanOnce().peer_fetches.empty());
@@ -228,8 +228,8 @@ TEST_F(PrefillPeerCarryTest, PeerLandingDoesNotConsumeTheCarryProbeWindow) {
     ASSERT_EQ(lookups.size(), 1u);
 
     Prompt("holder-B", 2048, 100000, "");
-    // The carry's eight probes start after the local holder. Counting B
-    // while selecting A's peer landing would hide the short eighth prompt.
+    // While A owns its landing, each incomplete local prompt waits, even
+    // with enough forward budget to begin it. The short prompt can finish.
     for (std::int32_t i = 0; i < 7; ++i) {
         Prompt("long-" + std::to_string(i), 2048, 200000 + i * 10000, "");
     }
@@ -243,13 +243,11 @@ TEST_F(PrefillPeerCarryTest, PeerLandingDoesNotConsumeTheCarryProbeWindow) {
     EXPECT_EQ(plan.peer_fetches.front().request_id, "peer-A");
     const ForwardBatch* batch = FindForwardBatch(plan);
     ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->NumExtends(), 2u);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"short-S", "holder-B"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 0}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{128, 384}));
-    // Only the final row remains incomplete; the carried prompt runs whole.
+    ASSERT_EQ(batch->NumExtends(), 1u);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"short-S"}));
+    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{128}));
     EXPECT_EQ(batch->input_lengths.front(), batch->prefill_lengths.front());
-    EXPECT_LT(batch->input_lengths.back(), batch->prefill_lengths.back());
 }
 
 class AlternatingQuotaPrefillPolicy final : public PrefillPolicy {
