@@ -91,6 +91,14 @@ class _SyntheticPool:
 
 def _ratio_alignment_rank(rank, rendezvous):
     torch = import_module("torch")
+    # Import the executor before the group exists. Its imports reach
+    # torch.distributed.nn, whose functions take group.WORLD as a default
+    # argument: evaluated with the group up, those defaults keep the Gloo group
+    # alive past destroy_process_group to interpreter exit. There, a Gloo
+    # worker thread that frees a collective's tensor needs the GIL and aborts
+    # the process ("terminate called without an active exception").
+    tests = TestHostMemoryShareTest()
+    tests.setup_method()
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -99,8 +107,6 @@ def _ratio_alignment_rank(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
-        tests = TestHostMemoryShareTest()
-        tests.setup_method()
         executor, _ = tests._build(
             available_gb=956,
             nprocs_per_node=2,
@@ -118,6 +124,9 @@ def _registration_limit_rank(rank, rendezvous):
     import mmap
 
     torch = import_module("torch")
+    # Import the executor before the group exists (see _ratio_alignment_rank).
+    tests = TestHostMemoryShareTest()
+    tests.setup_method()
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -126,8 +135,6 @@ def _registration_limit_rank(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
-        tests = TestHostMemoryShareTest()
-        tests.setup_method()
         # Two pages fit rank 0's LCM block, but not rank 1's three-page block.
         # Both must reject the limit before allocating Host storage.
         with pytest.raises(ValueError, match="on every rank"):
