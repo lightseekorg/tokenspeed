@@ -85,6 +85,19 @@ public:
         std::size_t disk_recoverable;
         std::uint64_t disk_route_losses;
     };
+    // Plan-local coverage of diskless routes. Physical proposals can skip
+    // required keys before verifying an entire cut in a recovery view.
+    class PlacementProtection {
+    public:
+        PlacementProtection(const RecoveryIndex& index, CacheTier tier);
+        ~PlacementProtection();
+        bool Required(const CacheKey& key);
+        std::span<const Path> RequiredPaths() const;
+
+    private:
+        struct State;
+        std::unique_ptr<State> state_;
+    };
     // A transaction's residency overlay. Queries use the shared range summaries;
     // only ancestors of changed leaves acquire shadow counts. No blocks are held.
     class View {
@@ -137,6 +150,18 @@ public:
 
     private:
         std::unique_ptr<State> state_;
+    };
+    // Coalesce route resolution for the physical keys in one publication or
+    // eviction. Residency counts change immediately and a read flushes routes.
+    class MutationBatch {
+    public:
+        explicit MutationBatch(const RecoveryIndex& index);
+        ~MutationBatch();
+        MutationBatch(const MutationBatch&) = delete;
+        MutationBatch& operator=(const MutationBatch&) = delete;
+
+    private:
+        const RecoveryIndex& index_;
     };
     class Registration {
     public:

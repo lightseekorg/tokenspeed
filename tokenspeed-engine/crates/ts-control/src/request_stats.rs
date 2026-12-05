@@ -78,6 +78,33 @@ impl PdTimings {
         self.mark_with(milestone, || now)
     }
 
+    /// Observe KV arrival once, retaining the total and its completion/observation split.
+    pub(crate) fn remote_kv_ready(
+        &mut self,
+        ready: Instant,
+        observed: Instant,
+    ) -> [Option<(PdPhase, f64)>; 3] {
+        if self.transfer_done.is_some() {
+            return [None; 3];
+        }
+        let total = self.mark(PdMilestone::TransferDone, observed);
+        if self.role != crate::output::Role::Decode || ready < self.registered || ready > observed {
+            return [total, None, None];
+        }
+        let completion = self
+            .remote_admitted
+            .and_then(|begin| ready.checked_duration_since(begin))
+            .map(|duration| (PdPhase::DecodeKvReadyWait, duration.as_secs_f64()));
+        [
+            total,
+            completion,
+            Some((
+                PdPhase::DecodeKvObservationWait,
+                observed.duration_since(ready).as_secs_f64(),
+            )),
+        ]
+    }
+
     /// `mark`, reading the clock only when the boundary is not yet stamped.
     pub(crate) fn mark_with(
         &mut self,
@@ -316,7 +343,7 @@ pub fn stats_line(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, time::Duration};
 
     use super::*;
 
@@ -423,6 +450,59 @@ mod tests {
         );
         assert_eq!(zero.mark(PdMilestone::Bootstrapped, start), None);
         assert!(PdTimings::new(crate::output::Role::Plain, start).is_none());
+    }
+
+    #[test]
+    fn decode_distinguishes_kv_completion_from_later_observation_once() {
+        let start = Instant::now();
+        let mut timings = PdTimings::new(crate::output::Role::Decode, start).unwrap();
+        timings.mark(
+            PdMilestone::RemoteAdmitted,
+            start + Duration::from_millis(10),
+        );
+        let ready = start + Duration::from_millis(20);
+        let observed = start + Duration::from_millis(50);
+        assert_eq!(
+            timings.remote_kv_ready(ready, observed),
+            [
+                Some((PdPhase::DecodeKvArrivalWait, 0.04)),
+                Some((PdPhase::DecodeKvReadyWait, 0.01)),
+                Some((PdPhase::DecodeKvObservationWait, 0.03)),
+            ]
+        );
+        assert_eq!(
+            timings.remote_kv_ready(ready, observed + Duration::from_millis(1)),
+            [None; 3]
+        );
+        assert_eq!(timings.transfer_done, Some(observed));
+    }
+
+    #[test]
+    fn invalid_kv_completion_keeps_the_observed_total_without_split_samples() {
+        let start = Instant::now();
+        let observed = start + Duration::from_millis(50);
+        for ready in [
+            start - Duration::from_millis(1),
+            observed + Duration::from_millis(1),
+        ] {
+            let mut timings = PdTimings::new(crate::output::Role::Decode, start).unwrap();
+            timings.mark(PdMilestone::RemoteAdmitted, start);
+            assert_eq!(
+                timings.remote_kv_ready(ready, observed),
+                [Some((PdPhase::DecodeKvArrivalWait, 0.05)), None, None]
+            );
+        }
+    }
+
+    #[test]
+    fn absent_remote_admission_does_not_hide_a_real_zero_observation_gap() {
+        let start = Instant::now();
+        let mut timings = PdTimings::new(crate::output::Role::Decode, start).unwrap();
+        assert_eq!(
+            timings.remote_kv_ready(start, start),
+            [None, None, Some((PdPhase::DecodeKvObservationWait, 0.0))]
+        );
+        assert_eq!(timings.transfer_done, Some(start));
     }
 
     #[test]

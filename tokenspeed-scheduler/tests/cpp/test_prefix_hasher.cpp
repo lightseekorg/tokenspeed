@@ -683,4 +683,36 @@ TEST(PrefixPagesTest, SlicesOnlyTheAskedCompletePages) {
 }
 
 }  // namespace
+
+TEST(PrefixHasher, OptionalPreparedPromptPreservesHashesWithOrWithoutAWorkerResult) {
+    RequestSpec spec;
+    spec.request_id = "prompt";
+    spec.tokens = {1, 9, 5, 3, 7, 6, 8, 4, 2};
+    Request reference{spec, 2, false};
+    const auto reference_hashes = reference.PromptPrefixHashes();
+    const auto prepared_keys =
+        std::make_shared<const std::vector<std::vector<CacheKey>>>(std::vector<std::vector<CacheKey>>{
+            {CacheKey{.group_id = 0, .content_hash = ContentHash{reference_hashes[0]}}}});
+
+    for (const bool finished : {false, true}) {
+        SCOPED_TRACE(finished);
+        Request request{spec, 2, false};
+        auto task = std::make_shared<Request::PromptPreparationTask>([&, expected = prepared_keys] {
+            return Request::PreparedPrompt{ComputePrefixHashes(request.FullPrefixPages(/*except_last=*/false), {}),
+                                           expected};
+        });
+        request.SetPromptPreparation(task);
+        if (finished) {
+            (*task)();
+        }
+
+        auto partial = request.PromptPrefixHashes(1);
+        ASSERT_EQ(partial.size(), 1u);
+        EXPECT_EQ(partial.front(), reference_hashes.front());
+        EXPECT_TRUE(std::ranges::equal(request.PromptPrefixHashes(), reference_hashes));
+        EXPECT_EQ(partial.front(), reference_hashes.front());
+        EXPECT_EQ(request.TakePreparedPrefixKeys(), finished ? prepared_keys : PreparedPrefixKeys{});
+    }
+}
+
 }  // namespace tokenspeed::test

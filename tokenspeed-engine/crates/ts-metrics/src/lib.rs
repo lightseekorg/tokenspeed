@@ -544,11 +544,15 @@ pub enum PdPhase {
     DecodeKvReserveWait,
     /// D landing admission to observing complete KV and bootstrap-token arrival.
     DecodeKvArrivalWait,
+    /// D landing admission to the receiver's complete KV and bootstrap-token arrival.
+    DecodeKvReadyWait,
+    /// D receiver completion to control-plane observation of that completion.
+    DecodeKvObservationWait,
 }
 
 impl PdPhase {
     /// Every phase, in the order used by the metric collector.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::BootstrapWait,
         Self::PrefillScheduleWait,
         Self::PrefillDispatchWait,
@@ -556,6 +560,8 @@ impl PdPhase {
         Self::PrefillKvTransferTail,
         Self::DecodeKvReserveWait,
         Self::DecodeKvArrivalWait,
+        Self::DecodeKvReadyWait,
+        Self::DecodeKvObservationWait,
     ];
 
     fn definition(self) -> (&'static str, &'static str) {
@@ -587,6 +593,14 @@ impl PdPhase {
             Self::DecodeKvArrivalWait => (
                 "tokenspeed:pd_decode_kv_arrival_wait_seconds",
                 "D landing admission to complete KV and bootstrap-token arrival, including preparation and P execution, once per request.",
+            ),
+            Self::DecodeKvReadyWait => (
+                "tokenspeed:pd_decode_kv_ready_wait_seconds",
+                "D landing admission to receiver KV completion, including preparation and P execution, once per request.",
+            ),
+            Self::DecodeKvObservationWait => (
+                "tokenspeed:pd_decode_kv_observation_wait_seconds",
+                "D receiver KV completion to control-plane observation, once per request.",
             ),
         }
     }
@@ -629,7 +643,7 @@ pub struct EngineMetrics {
     num_preemptions: Metric,
     request_queue_time: Metric,
     decode_ready_wait: Metric,
-    pd_phases: [Metric; 7],
+    pd_phases: [Metric; PdPhase::ALL.len()],
     /// Active (non-reclaimable) KV occupancy.
     kv_token_usage: Metric,
     num_used_tokens: Metric,

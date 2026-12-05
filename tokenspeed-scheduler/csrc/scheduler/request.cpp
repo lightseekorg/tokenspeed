@@ -21,6 +21,7 @@
 #include "scheduler/request.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <stdexcept>
 
@@ -53,6 +54,11 @@ Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool 
       state_{awaits_bootstrap ? fsm::State{fsm::Bootstrapping{&token_container_, prefix_granularity}}
                               : fsm::State{fsm::Submitted{&token_container_, prefix_granularity}}} {}
 
+void Request::SetPromptPreparation(std::shared_ptr<PromptPreparationTask> task) {
+    prompt_result_ = task->get_future();
+    prompt_task_ = std::move(task);
+}
+
 std::span<const std::string> Request::PromptPrefixHashes() {
     return PromptPrefixHashes(submitted_prompt_size_ / prefix_granularity_);
 }
@@ -60,6 +66,17 @@ std::span<const std::string> Request::PromptPrefixHashes() {
 std::span<const std::string> Request::PromptPrefixHashes(std::int32_t num_pages) {
     const std::int32_t prompt_pages = submitted_prompt_size_ / prefix_granularity_;
     _assert(num_pages >= 0 && num_pages <= prompt_pages, "prompt hashes stay within complete submitted pages");
+    if (prompt_task_) {
+        // Ready and inline results are identical. The control thread never
+        // waits for an optional preparation job or changes admission order.
+        if (prompt_result_.wait_for(std::chrono::seconds{0}) == std::future_status::ready) {
+            auto prepared = prompt_result_.get();
+            prompt_prefix_hashes_.emplace(std::move(prepared.hashes));
+            prepared_prefix_keys_ = std::move(prepared.keys);
+        }
+        prompt_task_.reset();
+        prompt_result_ = {};
+    }
     const bool first_lookup = !prompt_prefix_hashes_;
     if (first_lookup) {
         // Room for every complete prompt page up front: the chain never grows

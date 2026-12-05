@@ -1137,7 +1137,9 @@ impl OutputProcessor {
         if let Some(timings) = &mut state.pd_timings {
             self.pd_phase_seconds.extend(
                 timings
-                    .mark(PdMilestone::TransferDone, Instant::now())
+                    .remote_kv_ready(kv_ready_at.1, Instant::now())
+                    .into_iter()
+                    .flatten()
                     .filter(|_| self.metrics_enabled),
             );
         }
@@ -3002,7 +3004,12 @@ mod tests {
                             assert_eq!(
                                 phases.iter().map(|s| s.0).collect::<Vec<_>>(),
                                 if metrics_enabled {
-                                    vec![PdPhase::DecodeKvReserveWait, PdPhase::DecodeKvArrivalWait]
+                                    vec![
+                                        PdPhase::DecodeKvReserveWait,
+                                        PdPhase::DecodeKvArrivalWait,
+                                        PdPhase::DecodeKvReadyWait,
+                                        PdPhase::DecodeKvObservationWait,
+                                    ]
                                 } else {
                                     vec![]
                                 }
@@ -3152,7 +3159,9 @@ mod tests {
             [
                 PdPhase::BootstrapWait,
                 PdPhase::DecodeKvReserveWait,
-                PdPhase::DecodeKvArrivalWait
+                PdPhase::DecodeKvArrivalWait,
+                PdPhase::DecodeKvReadyWait,
+                PdPhase::DecodeKvObservationWait,
             ]
         );
         assert!(p.finish_remote_prefill_only("one").released.is_empty());

@@ -51,6 +51,10 @@ public:
     PrefixProber(const PrefixProber&) = delete;
     PrefixProber& operator=(const PrefixProber&) = delete;
 
+    // Safe on a worker: expands keys using only the store's immutable
+    // group descriptors and geometry, never cache residency.
+    PreparedPrefixKeys PreparePrefixKeys(std::span<const std::string> content_hashes) const;
+
     // A probe is read-only. Cache state must not change before its result
     // is passed to an admission (CacheCoordinator::Admit), except by a
     // lone-request compaction (LoneRequestAdmission::Compact), whose caller
@@ -58,7 +62,6 @@ public:
     // under its key, held and relocated with its entry, but the coverage the
     // probe counts past its hit (kv_tokens, closed_kv_tokens, so the
     // junction) may then be gone from the Device.
-    PreparedPrefixKeys PreparePrefixKeys(std::span<const std::string> content_hashes) const;
     PrefixProbe ProbePromptPrefix(const PromptPrefix& prompt) const;
     // Whether recorded or in-flight eviction stores would extend the visible
     // hit using ordinary matching rules. Never acquires unpublished blocks.

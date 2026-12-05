@@ -1680,6 +1680,14 @@ and chunks do not create duplicate phase samples.
 | `tokenspeed:pd_prefill_kv_transfer_tail_seconds` | P | `prompt_done` to P `transfer_done`; earlier overlapping transfer is excluded |
 | `tokenspeed:pd_decode_kv_reserve_wait_seconds` | D | `bootstrapped` to `remote_admitted`, when KV landing pages are reserved |
 | `tokenspeed:pd_decode_kv_arrival_wait_seconds` | D | `remote_admitted` to D `transfer_done`; includes preparation, P execution and transfer |
+| `tokenspeed:pd_decode_kv_ready_wait_seconds` | D | `remote_admitted` to receiver KV completion |
+| `tokenspeed:pd_decode_kv_observation_wait_seconds` | D | Receiver KV completion to control-plane observation |
+
+The two KV completion/observation phases split the existing observed arrival
+duration when their boundaries are available. They include receiver and host
+scheduling work, rather than measuring pure network transfer. Invalid completion
+timestamps produce no split samples; missing remote admission produces no
+ready-wait sample. Repeated completion events contribute no duplicate samples.
 
 With early PD allocation, the first three P phases split the
 scheduler-submission-to-dispatch interval of `tokenspeed:request_queue_time_seconds`.

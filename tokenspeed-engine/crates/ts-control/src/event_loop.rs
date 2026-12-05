@@ -1297,6 +1297,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 });
             }
         } else {
+            // Collect already-landed PD work before a possibly expensive
+            // plan. New transfers dispatched in this round are observed at
+            // the next head, once this round's forwards have committed.
+            let mut transfer_events = Vec::new();
+            self.poll_transfers(&mut transfer_events, &mut outputs, &mut released)?;
+            if !transfer_events.is_empty() {
+                self.scheduler
+                    .advance(&transfer_events)
+                    .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+                busy = true;
+            }
             busy |= self.shared_l2_round()?;
             let allow_prefill = self.prefill_delay_allows_prefill();
             busy |= self.plan_and_dispatch(
@@ -1306,7 +1317,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 &mut released,
                 allow_prefill,
             )?;
-            self.poll_transfers(&mut events, &mut outputs, &mut released)?;
         }
         // The forward-result feedback point: everything committed this round
         // reaches the scheduler before the next round plans.

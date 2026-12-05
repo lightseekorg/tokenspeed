@@ -26,6 +26,7 @@
 #include <chrono>
 #include <numeric>
 #include <limits>
+#include <ranges>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -40,7 +41,7 @@
 namespace tokenspeed {
 namespace {
 using KeySet = std::unordered_set<CacheKey, CacheKeyHash>;
-enum class CandidateScope { kBothTiers, kHostOnly };
+enum class CandidateScope { kBothTiers, kDeviceWithoutMigration, kHostOnly };
 struct Component {
     TieredGdsPlan::Member member;
     std::optional<std::size_t> position;
@@ -135,8 +136,11 @@ class Planner {
     };
 
 public:
-    Planner(const CacheStore& store, const AdmissionCandidateConstraints* constraints, CandidateScope candidate_scope)
+    Planner(const CacheStore& store, const AdmissionCandidateConstraints* constraints, CandidateScope candidate_scope,
+            std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now())
         : store_{store},
+          started_{started},
+          host_exclusions_{candidate_scope == CandidateScope::kDeviceWithoutMigration ? constraints : nullptr},
           preview_{constraints ? constraints->publication.get() : nullptr},
           layout_{preview_ ? preview_->Leaves(store) : store.RecoveryDependencies().Leaves()},
           points_{preview_ ? preview_->Points(store) : store.Checkpoints().RecoveryPoints()},
@@ -165,6 +169,19 @@ public:
             ProfileSpan candidates_span{"Planner::Candidates"};
             const auto& pool = Pool(tier);
             capacity_[tier] = std::make_unique<CacheEvictionPlan>(pool, store.Groups());
+            if (tier == 1 && host_exclusions_) {
+                // Device pressure under write-through never requests Host space.
+                // Pinned or protected Host State still holds its recovery point.
+                for (std::size_t u = 0; u < points_.size(); ++u) {
+                    for (std::size_t g = 0; g < store.Groups().size(); ++g) {
+                        if (!store.GroupIsState(g)) continue;
+                        const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[u].hash};
+                        const auto location = store.LocationOf(pool, g, key);
+                        if (location && !CanRemoveHost(key, *location)) held_[u] = true;
+                    }
+                }
+                continue;
+            }
             std::size_t entries = 0;
             for (const auto& group : store.Groups()) entries += group.Index().NumEntries(pool);
             if (tier == 0 && constraints) entries += constraints->request_reclaim_candidates.size();
@@ -210,7 +227,7 @@ public:
         return Preserve(false);
     }
 
-    bool FitDevice(std::span<const BlockPlacementDemand> demand) {
+    bool FitDevice(std::span<const BlockPlacementDemand> demand, RecoveryIndex::PlacementProtection* protection) {
         ProfileSpan profile_span{"Planner::FitDevice"};
         demand_[0].assign(demand.begin(), demand.end());
         if (Fits(0)) return true;
@@ -223,10 +240,20 @@ public:
         for (const auto& c : components_[0])
             ranks.emplace_back(!c.demoted, -Depth(c.member.key), !store_.GroupIsState(c.member.group));
         std::ranges::stable_sort(order, [&](auto a, auto b) { return ranks[a] < ranks[b]; });
-        if (ReleaseSafeDeviceCopies(order)) return true;
+        const bool can_use_required_device_mask = protection && !preview_ && store_.PendingHostKeys().empty();
+        std::vector<std::int32_t> required_device;
+        if (can_use_required_device_mask) {
+            required_device.assign(layout_.Size() + 1, 0);
+            for (const auto interval : layout_.Intervals(protection->RequiredPaths())) {
+                ++required_device[interval.first];
+                --required_device[interval.past_end];
+            }
+            std::partial_sum(required_device.begin(), required_device.end(), required_device.begin());
+        }
+        if (ReleaseSafeDeviceCopies(order, protection, required_device)) return true;
         {
             Trial preservation{*this};
-            if (FitDevicePreserving(order)) {
+            if (FitDevicePreserving(order, required_device, protection)) {
                 preservation.Commit();
                 return true;
             }
@@ -234,16 +261,39 @@ public:
         return FitDeviceWithoutMigration();
     }
 
-    bool FitDevicePreserving(std::span<const std::size_t> order) {
+    bool FitDevicePreserving(std::span<const std::size_t> order, std::span<const std::int32_t> required_device,
+                             RecoveryIndex::PlacementProtection* protection) {
         while (Drop(0, true))
             if (Fits(0)) return true;
+        // A failed placement rolls back the entire trial. A failed ranking
+        // therefore stays valid until a placement or logical eviction succeeds.
+        std::shared_ptr<const Coverage> no_victim;
         for (auto c : order) {
             if (work_.removed[0].contains(c)) continue;
-            if (TryDevicePlacement(c)) {
+            if (no_victim && !preview_ && !store_.WritesBackEvictions() && !HasLowerCopy(c)) {
+                const auto position = *components_[0][c].position;
+                if (no_victim->counts->users[0][position] > 0) continue;
+            }
+            const auto& component = components_[0][c];
+            const bool required =
+                component.member.key && (component.position && !required_device.empty()
+                                             ? required_device[*component.position] != 0
+                                             : protection && protection->Required(*component.member.key));
+            if (required) continue;
+            // A required key stays on Device. For a positioned key the mask
+            // proves that releasing it cannot break an existing recovery path.
+            const bool verified_by_mask = component.position && !required_device.empty();
+            const bool verify_routes = !verified_by_mask;
+            if (TryDevicePlacement(c, verify_routes)) {
+                no_victim.reset();
                 if (Fits(0)) return true;
                 continue;
             }
-            if (!Drop(0, false)) continue;
+            if (no_victim) continue;
+            if (!Drop(0, false)) {
+                no_victim = Cover();
+                continue;
+            }
             if (Fits(0)) return true;
         }
         while (!Fits(0) && Drop(0, false)) {
@@ -368,6 +418,27 @@ public:
     }
 
 private:
+    bool CanRemoveHost(const CacheKey& key, CacheBlockLocation location) const {
+        return !host_exclusions_->host_protected_locations.contains(location) &&
+               store_.Groups()[key.group_id].Index().UnpinnedCandidateAt(Pool(1), location).has_value();
+    }
+    // Host is read-only until a Device decision drops a point. Gather that
+    // point's selected Host ranges and State, instead of enumerating the pool.
+    void GatherHostVictims(std::size_t unit, const Coverage& coverage) {
+        const auto add = [&](const CacheKey& key) {
+            const auto location = store_.LocationOf(Pool(1), key.group_id, key);
+            if (!location || !CanRemoveHost(key, *location) ||
+                !by_location_[1].TryEmplace(*location, components_[1].size()).second)
+                return;
+            components_[1].push_back({{key.group_id, *location, key, false}, layout_.Position(key), false});
+        };
+        for (std::size_t g = 0; g < store_.Groups().size(); ++g)
+            if (store_.GroupIsState(g))
+                add({.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[unit].hash});
+        for (const auto range : layout_.Intervals(coverage.routes[unit]->host_paths))
+            for (auto pos = range.first; pos < range.past_end; ++pos)
+                if (coverage.counts->users[1][pos] == 1) add(layout_.KeyAt(pos));
+    }
     std::optional<std::size_t> CandidateForKey(std::size_t tier, const CacheKey& key) const {
         const auto location = store_.LocationOf(Pool(tier), key.group_id, key);
         if (!location) return std::nullopt;
@@ -380,7 +451,8 @@ private:
         return !key || !component.position || work_.view.Present(*key, CacheTier::kHost) ||
                work_.view.Present(*key, CacheTier::kDisk) || store_.HasReservedHostKey(*key);
     }
-    bool ReleaseSafeDeviceCopies(std::span<const std::size_t> order) {
+    bool ReleaseSafeDeviceCopies(std::span<const std::size_t> order, RecoveryIndex::PlacementProtection* protection,
+                                 std::span<const std::int32_t> required_device) {
         ProfileSpan profile_span{"Planner::ReleaseSafeDeviceCopies"};
         // With no lower-tier residency/promises and no broken point, every
         // indexed key is required on Device. Only unindexed orphans can leave.
@@ -390,20 +462,36 @@ private:
                 return (!store_.HostPool() || group.Index().NumEntries(*store_.HostPool()) == 0) &&
                        (!store_.DiskPool() || group.Index().NumEntries(*store_.DiskPool()) == 0);
             });
+        // With only full-history and State groups, no promises or preview,
+        // the suffix after the last Host hole is jointly releasable. Keep
+        // the normal depth order and apply all safe changes in one overlay.
+        const bool batch = protection && !preview_ && store_.PendingHostKeys().empty() &&
+                           std::ranges::all_of(store_.MatchOrder(), [&](auto g) {
+                               return store_.GroupIsState(g) ||
+                                      (store_.Groups()[g].Matcher().IsPrefixClosed() &&
+                                       store_.Geometry()[g].BlockGranularity() == store_.PrefixGranularity());
+                           });
+        std::vector<RecoveryIndex::View::Change> changes;
         std::size_t next = 0;
-        return capacity_[0]->SelectUntilFits(demand_[0], [&] {
+        const bool fits = capacity_[0]->SelectUntilFits(demand_[0], [&] {
             while (next < order.size()) {
                 const auto c = order[next++];
                 const auto& component = components_[0][c];
                 if (only_device_routes && component.position) continue;
-                if (component.member.key && !work_.view.TryRemoveDeviceCopy(*component.member.key)) continue;
-                RecordRemoval(0, c);
+                if (component.member.key) {
+                    if (batch ? (component.position && required_device[*component.position] != 0)
+                              : !work_.view.TryRemoveDeviceCopy(*component.member.key))
+                        continue;
+                }
+                if (auto change = RecordRemoval(0, c); batch && change) changes.push_back(*change);
                 work_.coverage.reset();
                 work_.dirty_routes.clear();
                 return true;
             }
             return false;
         });
+        ApplyChanges(changes);
+        return fits;
     }
 
     void RecordUndo(Undo change) {
@@ -428,10 +516,11 @@ private:
             undo_.pop_back();
         }
     }
-    bool TryDevicePlacement(std::size_t c) {
+    bool TryDevicePlacement(std::size_t c, bool verify_routes) {
         Trial trial{*this};
         Remove(0, c);
-        if (!Preserve(store_.WritesBackEvictions()) || (store_.HostPool() && !FundHost(true))) return false;
+        if ((verify_routes && !Preserve(store_.WritesBackEvictions())) || (store_.HostPool() && !FundHost(true)))
+            return false;
         trial.Commit();
         return true;
     }
@@ -451,22 +540,27 @@ private:
         // only those candidates, accounting for every route actually lost.
         // As in the no-Host planner, this exceptional block fallback has no
         // finite exclusive-unit score and does not advance either watermark.
+        std::vector<RecoveryIndex::View::Change> changes;
         for (std::size_t c = 0; c < components_[0].size(); ++c) {
             if (work_.removed[0].contains(c)) continue;
-            Remove(0, c);
+            if (auto change = RecordRemoval(0, c)) changes.push_back(*change);
             ++work_.stats.fallback_blocks;
-            for (std::size_t u = 0; u < points_.size(); ++u) {
-                if (!baseline_[u] || work_.dropped.contains(u) || Resolve(points_[u].hash, false).Available()) continue;
-                DropPoint(u);
-                ++work_.stats.fallback_units;
-                ObserveGdsScore(work_.trace,
-                                {points_[u].hash, CacheTier::kDevice, GdsScoreObservation::Cause::kCapacityFallback,
-                                 points_[u].tokens, 0, points_[u].stamp, 0, 0, work_.stats.watermark});
-            }
-            if (Fits(0)) return true;
+            if (Fits(0)) break;
         }
-        FatalCheck(false, "the complete eligible Device census must satisfy its proven demand");
-        return false;
+        FatalCheck(Fits(0), "the complete eligible Device census must satisfy its proven demand");
+        // Physical capacity picks this cut independently of route availability.
+        // Removing more Device copies cannot restore a lost route. Resolve the
+        // union once and account for each lost checkpoint in the final overlay.
+        ApplyChanges(changes);
+        for (std::size_t u = 0; u < points_.size(); ++u) {
+            if (!baseline_[u] || work_.dropped.contains(u) || Resolve(points_[u].hash, false).Available()) continue;
+            DropPoint(u);
+            ++work_.stats.fallback_units;
+            ObserveGdsScore(work_.trace,
+                            {points_[u].hash, CacheTier::kDevice, GdsScoreObservation::Cause::kCapacityFallback,
+                             points_[u].tokens, 0, points_[u].stamp, 0, 0, work_.stats.watermark});
+        }
+        return true;
     }
 
     const RecoveryIndex::Entry& Route(const ContentHash& hash) const {
@@ -793,6 +887,7 @@ private:
                          points_[u].tokens, chosen.fallback, tier == 0 ? points_[u].stamp : points_[u].host_stamp,
                          sizes[u], chosen.score, tier == 0 ? work_.stats.watermark : work_.stats.host_watermark});
         DropPoint(u);
+        if (host_exclusions_) GatherHostVictims(u, *coverage);
         std::vector<RecoveryIndex::View::Change> changes;
         // State copies identify the point. Other points can still use its
         // history, which leaves only when the range has one remaining owner.
@@ -825,7 +920,8 @@ private:
     }
 
     const CacheStore& store_;
-    const std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
+    const std::chrono::steady_clock::time_point started_;
+    const AdmissionCandidateConstraints* const host_exclusions_;
     const PublicationPreview* const preview_;
     RecoveryLayout layout_;
     std::vector<CheckpointTree::RecoveryPoint> points_;
@@ -854,13 +950,146 @@ PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pm
     return result;
 }
 
+namespace {
+// Try the existing physical candidate order before building logical ownership
+// for the whole pool. Every removal must preserve the available recovery points.
+std::shared_ptr<TieredGdsPlan> TryMirroredPlacement(const CacheStore& store, CacheTier tier,
+                                                    const AdmissionCandidateConstraints& constraints,
+                                                    std::span<const BlockPlacementDemand> demands,
+                                                    std::chrono::steady_clock::time_point started,
+                                                    RecoveryIndex::PlacementProtection* protection) {
+    ProfileSpan span{"Gds::TryMirroredPlacement"};
+    const bool device = tier == CacheTier::kDevice;
+    const auto& pool = device ? store.DevicePool() : *store.HostPool();
+    const auto& mirror = device ? *store.HostPool() : store.DevicePool();
+    CacheEvictionPlan capacity{pool, store.Groups()};
+    CacheEvictionCandidates candidates{store.Groups(), pool, CheckpointAging{}};
+    auto plan = std::make_shared<TieredGdsPlan>();
+    auto& removals = device ? plan->device_removals : plan->host_removals;
+    std::vector<RecoveryIndex::View::Change> changes;
+    // Host placement supplies empty constraints. The Device exclusion sets
+    // include planned hits, preview dependencies and request-owned candidates.
+    // A speculative pass should not census the whole pool before the full
+    // planner gets its turn. Count only skipped candidates, so a large
+    // placement made entirely of eligible keys can still finish here.
+    constexpr std::size_t kMaxSkipped = 16384;
+    std::size_t skipped = 0;
+    const bool fits = capacity.SelectUntilFits(demands, [&] {
+        while (auto candidate =
+                   candidates.Next(constraints.request_reclaim_candidates, constraints.protected_locations,
+                                   constraints.request_reclaim_locations, [](CacheBlockLocation) { return false; })) {
+            const auto& index = store.Groups()[candidate->group_id].Index();
+            const auto key = index.KeyOf(pool, candidate->location);
+            if (key && protection && protection->Required(*key)) {
+                if (++skipped >= kMaxSkipped) return false;
+                continue;
+            }
+            if (key && !protection && !index.Contains(mirror, *key)) return false;
+            if (key) changes.push_back({*key, tier, false});
+            removals.push_back({candidate->group_id, candidate->location, key,
+                                constraints.request_reclaim_locations.contains(candidate->location)});
+            capacity.Remove(candidate->group_id, candidate->location);
+            return true;
+        }
+        return false;
+    });
+    if (!fits) return nullptr;
+    RecoveryIndex::View view{store.RecoveryDependencies()};
+    if (constraints.publication) constraints.publication->Apply(view);
+    for (const auto& point : view.ApplyAndReport(changes)) {
+        // An optional Host replica can use an unreferenced copy, but cannot
+        // displace any chosen route. Device duplicates can move a route to Host.
+        if (!device || !view.At(point).Available()) return nullptr;
+    }
+    plan->stats.watermark = store.Checkpoints().Watermark();
+    plan->stats.host_watermark = store.Checkpoints().HostWatermark();
+    plan->stats.committed_plans = 1;
+    plan->stats.device_copies_released = plan->device_removals.size();
+    plan->stats.planning_nanoseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+    return plan;
+}
+// An optional replica can use only Host capacity outside existing recovery
+// paths. Keep a single candidate cursor across rows. A failed bucket can
+// leave tentative capacity for a later row in another bucket; minimize the
+// final cut against only the accepted rows before committing it.
+TieredHostAllocation PlaceOptionalHostCopies(const CacheStore& store, std::span<const std::uint32_t> groups,
+                                             std::span<const std::int32_t> buckets,
+                                             std::chrono::steady_clock::time_point started) {
+    RecoveryIndex::PlacementProtection protection{store.RecoveryDependencies(), CacheTier::kHost};
+    const auto& pool = *store.HostPool();
+    const auto& cached = store.Groups();
+    CacheEvictionPlan capacity{pool, cached};
+    CacheEvictionCandidates candidates{cached, pool, CheckpointAging{}};
+    std::pmr::monotonic_buffer_resource scratch;
+    const CacheEvictionCandidates::LocationSet empty{&scratch};
+    auto plan = std::make_shared<TieredGdsPlan>();
+    std::vector<bool> accepted(groups.size(), false);
+    auto demand = EmptyBlockDemands(store);
+    const auto next = [&] {
+        while (auto candidate = candidates.Next({}, empty, empty, [](CacheBlockLocation) { return false; })) {
+            const auto& index = cached[candidate->group_id].Index();
+            const auto key = index.KeyOf(pool, candidate->location);
+            if (key && protection.Required(*key)) continue;
+            capacity.Remove(candidate->group_id, candidate->location);
+            plan->host_removals.push_back({candidate->group_id, candidate->location, key, false});
+            return true;
+        }
+        return false;
+    };
+    std::size_t placed = 0;
+    for (std::size_t row = 0; row < groups.size(); ++row) {
+        auto& count = demand[groups[row]].blocks_by_bucket[buckets[row]];
+        ++count;
+        if (capacity.SelectUntilFits(demand, next)) {
+            accepted[row] = true;
+            ++placed;
+        } else {
+            --count;
+        }
+    }
+    if (placed != groups.size()) {
+        // Keep old candidates ahead of new ones when either is sufficient.
+        auto& victims = plan->host_removals;
+        std::vector<bool> keep(victims.size());
+        for (auto i = victims.size(); i > 0; --i) {
+            const auto& member = victims[i - 1];
+            capacity.Restore(member.group, member.location);
+            if (!capacity.Fits(demand)) {
+                capacity.Remove(member.group, member.location);
+                keep[i - 1] = true;
+            }
+        }
+        std::size_t i = 0;
+        std::erase_if(victims, [&](const auto&) { return !keep[i++]; });
+    }
+    plan->stats.watermark = store.Checkpoints().Watermark();
+    plan->stats.host_watermark = store.Checkpoints().HostWatermark();
+    plan->stats.committed_plans = 1;
+    plan->stats.host_copy_rejections = groups.size() - placed;
+    plan->stats.planning_nanoseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+    return {std::move(plan), std::move(accepted), placed};
+}
+}  // namespace
+
 std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
                                                         const AdmissionCandidateConstraints& constraints,
                                                         std::span<const BlockPlacementDemand> demands,
                                                         std::pmr::memory_resource* resource) {
     ProfileSpan profile_span{"Gds::TieredPlanAttempt"};
-    Planner planner{store, &constraints, CandidateScope::kBothTiers};
-    if (!planner.FitDevice(demands)) return std::nullopt;
+    const auto started = std::chrono::steady_clock::now();
+    std::optional<RecoveryIndex::PlacementProtection> protection;
+    if (!store.WritesBackEvictions() && !store.DiskPool()) {
+        if (auto plan = TryMirroredPlacement(store, CacheTier::kDevice, constraints, demands, started, nullptr))
+            return TieredVictims(std::move(plan), resource);
+        protection.emplace(store.RecoveryDependencies(), CacheTier::kDevice);
+        if (auto plan = TryMirroredPlacement(store, CacheTier::kDevice, constraints, demands, started, &*protection))
+            return TieredVictims(std::move(plan), resource);
+    }
+    Planner planner{store, &constraints,
+                    protection ? CandidateScope::kDeviceWithoutMigration : CandidateScope::kBothTiers, started};
+    if (!planner.FitDevice(demands, protection ? &*protection : nullptr)) return std::nullopt;
     auto result = TieredVictims(planner.Finish(), resource);
     return result;
 }
@@ -888,7 +1117,21 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
         plan->stats.host_watermark = store.Checkpoints().HostWatermark();
         return {std::move(plan), std::vector<bool>(groups.size(), true), segment_ends.size()};
     }
-    Planner planner{store, nullptr, allow_logical_loss ? CandidateScope::kBothTiers : CandidateScope::kHostOnly};
+    const auto started = std::chrono::steady_clock::now();
+    if (!store.DiskPool() && !store.WritesBackEvictions()) {
+        std::pmr::monotonic_buffer_resource scratch;
+        const AdmissionCandidateConstraints empty_constraints{&scratch};
+        if (auto plan = TryMirroredPlacement(store, CacheTier::kHost, empty_constraints, demand, started, nullptr))
+            return {std::move(plan), std::vector<bool>(groups.size(), true), segment_ends.size()};
+        if (!allow_logical_loss && !prefix && segment_ends.size() == groups.size() &&
+            std::ranges::equal(segment_ends, std::views::iota(std::size_t{1}, groups.size() + 1)))
+            return PlaceOptionalHostCopies(store, groups, buckets, started);
+        RecoveryIndex::PlacementProtection protection{store.RecoveryDependencies(), CacheTier::kHost};
+        if (auto plan = TryMirroredPlacement(store, CacheTier::kHost, empty_constraints, demand, started, &protection))
+            return {std::move(plan), std::vector<bool>(groups.size(), true), segment_ends.size()};
+    }
+    Planner planner{store, nullptr, allow_logical_loss ? CandidateScope::kBothTiers : CandidateScope::kHostOnly,
+                    started};
     std::vector<bool> accepted(groups.size(), false);
     // A failed single-row trial restores exactly the same Work and demand.
     // Reuse that result only until another segment changes the plan.

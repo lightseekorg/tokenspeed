@@ -773,6 +773,7 @@ void CacheCoordinator::CacheFullBlocks(std::span<BlockTable> tables, std::span<c
     if (content_hashes.empty()) {
         return;  // hot decode rounds usually fill no page
     }
+    const RecoveryIndex::MutationBatch updates{store_.RecoveryDependencies()};
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         if (GroupIsState(i)) {
             continue;  // a state checkpoint is published by its natural point, never by slot
@@ -804,6 +805,7 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
 
 void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                                             std::uint64_t access_epoch) {
+    const RecoveryIndex::MutationBatch updates{store_.RecoveryDependencies()};
     _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
     _assert(progress.completed_pages.has_value(), "publication requires completed pages");
     _assert(progress.completed_pages->owner_tail == OwnerTail::kFinal,
@@ -825,6 +827,7 @@ void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const 
 void CacheCoordinator::CacheWrittenHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                                               std::span<const CompletedPages> checkpoints,
                                               std::span<const std::uint64_t> access_epochs) {
+    const RecoveryIndex::MutationBatch updates{store_.RecoveryDependencies()};
     _assert(blocks.size() == keys.size(), "a Host publication names a key for every block");
     _assert(checkpoints.size() == access_epochs.size(),
             "a Host publication names an access epoch for every checkpoint");

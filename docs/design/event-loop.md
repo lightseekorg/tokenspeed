@@ -23,6 +23,12 @@ transfer peer's workers (`ts-pd`), the grammar compilers, the KV event
 publisher, the expert-rebalance solver. With a shared L2 pool, so do the
 pool client's threads (its writes, its notices, its loads' reads).
 
+Long GDS prompts can queue hash and key preparation after validation.
+The worker owns its prompt copy and reads only immutable cache geometry.
+The request takes a completed result when it first needs the hashes or
+computes them inline. Queue saturation, a pending result, or a cancellation
+never controls replica scheduling or cache ownership.
+
 Request traces use a bounded, lossy background queue. Plugins register a provider
 with `register_trace_provider`, selected explicitly by `--trace-provider NAME`.
 The provider maps a request ID to `(trace_id, optional_parent_span_id)` or `None`;
@@ -792,7 +798,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances at four explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -810,9 +816,14 @@ scheduler's state advances, and why:
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
   (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
-* **Tail of the round** — forward results and PD transfer events, funneled
-  through the round's single `events` list, through `advance`; all events
-  must advance before the *next* round plans.
+* **Before planning** — in an active round the replica polls PD once and
+  applies its agreed transfer events together, after Host/storage ACKs.
+  A destination or completed transfer already visible at this point is
+  usable by this round's plan. The transfer poll releases the scheduler
+  guard so peer RPCs can progress.
+* **Tail of the round** — forward results and aborts, funneled through the
+  round's single `events` list, through `advance`. They advance before
+  the next round polls transfers or plans.
 * **Peer holder synchronization** — in coordinated mode, after a lock-release
   window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
   RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
@@ -954,7 +965,7 @@ output. Missing milestones remain absent; a timestamp equal to registration is
 a reached boundary, not a missing value. Plain-role requests allocate no PD
 timing state, and released requests leave no timestamp history.
 
-Each ending milestone returns at most one completed phase to the output processor.
+Each ending milestone returns its completed phase to the output processor.
 Only an enabled metrics exporter retains those observations for its next drain.
 An absent starting milestone produces no sample, while a reached zero-length
 phase remains a zero sample. Repeated submissions, plans and dispatches never
@@ -963,6 +974,14 @@ transfer completion is P's transfer acknowledgement or D's complete KV and
 bootstrap-token arrival. Output preparation records the first streamed output
 without consuming the timestamps. These are local lifecycle durations including
 host and scheduling waits, not GPU event measurements.
+
+Decode KV completion retains the observed arrival total and also reports its
+receiver-completion and control-observation subphases. The receiver records
+completion after all source ranks arrive; the control thread consumes that
+timestamp without replacing it with its current time. A completion before
+registration or after observation produces no split samples. Missing remote
+admission suppresses only the completion-wait sample, and a real zero
+observation gap remains zero. Duplicate completion events add no observations.
 
 Deferred P computes without a bootstrap-complete transition. It records no
 bootstrap-wait or bootstrap-to-plan sample; destination readiness later on is

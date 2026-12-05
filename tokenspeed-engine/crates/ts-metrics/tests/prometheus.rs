@@ -259,6 +259,16 @@ fn pd_phases_export_individual_counts_seconds_and_zero_buckets() {
             "tokenspeed:pd_decode_kv_arrival_wait_seconds",
             1.4,
         ),
+        (
+            PdPhase::DecodeKvReadyWait,
+            "tokenspeed:pd_decode_kv_ready_wait_seconds",
+            1.6,
+        ),
+        (
+            PdPhase::DecodeKvObservationWait,
+            "tokenspeed:pd_decode_kv_observation_wait_seconds",
+            1.8,
+        ),
     ];
     // Distinct phase totals expose any permutation of the metric collectors.
     for (phase, _, duration) in phases {

@@ -71,6 +71,10 @@ public:
     // queue -- StartRetractionStores builds it from the victim's tables.
     // `cause` (kPublication or kFinish) only picks the counters.
     std::optional<WriteBackOperation> StartPendingStores(StoreSourceGuard guard, HostStoreCause cause);
+    // Local, optional Device mirrors. Bound both the candidates this round
+    // inspects and the sources held by unfinished publication writes.
+    std::optional<WriteBackOperation> StartOptionalStores(std::size_t candidates_per_round,
+                                                          std::size_t blocks_in_flight);
     // The same drain on a rank whose Host tier is the proxy of a shared L2
     // pool: the candidates go to the pool instead. At most limits.max_writes_in_flight
     // writes are in flight, each of up to limits.max_keys_per_write blocks, and
@@ -342,8 +346,11 @@ private:
         std::vector<std::uint32_t> group_ids;
         std::vector<std::int32_t> buckets;
     };
+    std::optional<WriteBackOperation> startPendingStores(StoreSourceGuard guard, HostStoreCause cause,
+                                                         std::size_t max_candidates, std::size_t max_sources,
+                                                         std::size_t max_in_flight);
     StoreSources acquireStoreSources(WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
-                                     std::size_t max_sources);
+                                     std::size_t max_sources, std::size_t max_candidates);
     // Wraps by design: an id only tells in-flight ops apart, and none stays in
     // flight across 2^32 later ops. The width is the wire format's.
     std::uint32_t nextOpId() {
