@@ -455,7 +455,6 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
             "-part-v",
             "-post-submit",
             "",
-            "-part-amd-gfx950",
             "-part-amd-monokernel",
             "-part-amd-ops",
         )

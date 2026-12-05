@@ -3,8 +3,7 @@ name: ut-tokenspeed-kernel-part-amd-ops
 type: ut
 workflow_stage: unit-test
 # AMD splits the kernel suite across ut-tokenspeed-kernel,
-# ut-tokenspeed-kernel-part-amd-gfx950, ut-tokenspeed-kernel-part-amd-monokernel
-# and ut-tokenspeed-kernel-part-amd-ops.
+# ut-tokenspeed-kernel-part-amd-monokernel and ut-tokenspeed-kernel-part-amd-ops.
 triggers:
   - per-commit
   - manual
