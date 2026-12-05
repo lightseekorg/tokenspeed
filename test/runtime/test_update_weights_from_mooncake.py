@@ -995,7 +995,7 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         model="x",
         device="cuda",
         peer_prefix_port=7100,
-        peer_prefix_landing_tier="device",
+        peer_prefix_landing_tier="host",
     )
     peer_outbox = object() if has_peer_outbox else None
     shared_l2_handle = object()

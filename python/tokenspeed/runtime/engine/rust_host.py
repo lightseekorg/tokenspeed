@@ -1682,6 +1682,7 @@ class HostBootstrap:
                     answer_timeout_ms=server_args.peer_prefix_answer_timeout_ms,
                     min_fetch_tokens=server_args.peer_prefix_min_fetch_tokens,
                     landing_tier=server_args.peer_prefix_landing_tier,
+                    max_host_landing_blocks=server_args.peer_prefix_max_host_landing_blocks,
                     versioned_shards=bool(self.peer_sharing.semantic_id),
                     num_host_blocks=(
                         host_block_capacity(

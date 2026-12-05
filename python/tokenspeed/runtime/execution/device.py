@@ -657,14 +657,12 @@ class DeviceHandle:
         peer = self._kv_transfer
         remote_decode = execution_plan.remote_decode
         remote_prefill = execution_plan.remote_prefill
-        peer_fetches = self._peer_outbox is not None and execution_plan.has_peer_fetches
         if (
             cache_ops
             or copies
             or pages
             or folds
             or fence is not None
-            or peer_fetches
             or retirement_slots
             or remote_decode is not None
             or remote_prefill is not None
@@ -729,19 +727,10 @@ class DeviceHandle:
             # and a draft round still pending from the previous forward began
             # in that forward, behind the waits for that plan's load.
             l2.submit_load_backs(cache_ops, prerequisite_stream=executor.default_stream)
-        # A landing -- a peer landing's READs or the D role's PD receive --
-        # writes this plan's blocks from outside the streams, and its end is
-        # what lets its request's first forward read them. So it starts once
-        # everything before it that touches the request's blocks ran: the
-        # forwards in flight (an abort frees its blocks at once, and this plan
-        # may grant one to a landing), the stores reading the victims this
-        # plan regranted, its copies and its zeroing, all on the default
-        # stream by now, and this plan's Host loads of the request's local hit
-        # below the landing: the request's first forward runs in a later plan,
-        # whose layerwise load waits name only that plan's loads. The
-        # landing's own blocks are never zeroed, copied or loaded into.
+        # PD receives write Device pages and must follow their previous users.
+        # Peer cache reads target exclusively reserved Host blocks.
         landing_fences = []
-        if peer_fetches or remote_prefill is not None:
+        if remote_prefill is not None:
             executor.default_stream.wait_stream(executor.execution_stream)
             fence_streams = [executor.default_stream]
             if l2 is not None and cache_ops:
@@ -790,15 +779,12 @@ class DeviceHandle:
             # landed, so masking continues from the right state.
             result = self._launch_forward(planned)
 
-        # Both transfer triggers are CPU-issued and write outside CUDA
-        # streams. Wait after launching this plan's forward, so that forward
-        # can overlap the loads while the landing waits for every prerequisite.
+        # A PD receive writes outside Device streams. Launch the independent
+        # forward before the CPU waits for the receive's prerequisites.
         for fence in landing_fences:
             fence.synchronize()
         if remote_prefill is not None:
             peer.execute(remote_prefill)
-        if peer_fetches:
-            self._peer_outbox.reads_ready()
         return result
 
     @property

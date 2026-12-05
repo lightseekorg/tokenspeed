@@ -72,12 +72,15 @@ cfg.max_batch_size = 8
 cfg.max_resident_requests = 8
 cfg.num_device_pages = 64
 cfg.num_snapshot_pages = 1
-cfg.disable_l2_cache = True
+cfg.disable_l2_cache = False
+cfg.num_host_pages = 64
+cfg.host_group_packing = [8]
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages=64, cache_blocks_per_lcm_block=8,
     attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=8)]
 cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=8, soft_pin_us=1000000,
     hard_pin_us=1000000, lookup_timeout_us=timeout_us, min_fetch_tokens=4,
-    landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0, host_ready_timeout_us=0,
+    landing_tier=ts.PeerLandingTier.Host, max_host_landing_blocks=128, host_ready_timeout_us=1000000,
     versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#;
@@ -115,7 +118,7 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
                     page_stride: 64,
                     bytes: 64,
                 }],
-                host: disk.then(|| HostPool {
+                host: Some(HostPool {
                     address: address + 0x100000,
                     groups: vec![HostGroup {
                         parent_bytes: 64,
@@ -130,11 +133,7 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
                 geometry,
                 bounds: vec![64],
                 disk_bounds: if disk { vec![64] } else { vec![] },
-                regions: if disk {
-                    vec![(address, 4096), (address + 0x100000, 4096)]
-                } else {
-                    vec![(address, 4096)]
-                },
+                regions: vec![(address, 4096), (address + 0x100000, 4096)],
             }
             .encode(rank)
         })
@@ -245,7 +244,6 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         );
         controls.push(control);
         let mut scheduler = caches[i].lock();
-        assert!(scheduler.enable_async_device_peer(false));
         scheduler
             .submit_requests(&[RequestSpec {
                 admission_id: 0,
@@ -464,7 +462,6 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             .collect();
         let sched = scheduler(&reader.name, Duration::from_millis(50));
         let mut sched = sched.lock();
-        assert!(sched.enable_async_device_peer(false));
         sched
             .submit_requests(&[spec("follow", &holder.name)])
             .unwrap();
@@ -588,7 +585,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             assert_eq!(grant, Some(Message::Grant(key.clone(), new.clone(), ok)));
         }
         use super::super::read::Arena;
-        let arena = Arena::new(131072);
+        let arena = Arena::new(0x100000 + 131072);
         let addr = |base: u64, block: i32| {
             base + 4096 * ((block - 1) % 8) as u64 + 64 * (1 + (block - 1) / 8) as u64
         };
@@ -604,7 +601,6 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         let mut done = Vec::new();
         for a in &mut readers {
             a.grant(key, new, ok, now);
-            a.fence();
             let wait = Instant::now();
             loop {
                 if let (Some(v), _) = a.tick(
@@ -680,7 +676,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         for page in &f.destinations {
             let expected = if ok { 1 + page.slot as u8 } else { 0 };
             assert_eq!(
-                arena.read_bytes(addr(65536, page.block_id), 64),
+                arena.read_bytes(addr(0x100000 + 65536, page.block_id) - 64, 64),
                 vec![expected; 64]
             );
         }

@@ -270,7 +270,7 @@ the Device-plus-Host contract.
 - `--disk-tier-size-gb`: Disk capacity per rank.
 - `--disk-tier-io io_uring|psync`: the backend; required.
 - `--disk-tier-write-mbps`: the write budget per rank; required.
-- `--peer-prefix-landing-tier device|host`: required with peer sharing.
+- `--peer-prefix-landing-tier host` selects Host landing for readers. A decode-only exporter without L2 can use `device`.
 
 ### Observability
 

@@ -993,13 +993,10 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
 }
 
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
-    // A peer landing's reads start from the fence the data plane reports for
-    // its plan, which may have no other device work: a prefill replica's
-    // landing prepays no decode room, so it zeroes nothing.
     // The commit fence is acknowledged from the device, behind the commit, and
     // a retraction whose image was refused may leave its state folds as the
     // plan's only device work.
-    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() || !plan.peer_fetches.empty() ||
+    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() ||
         plan.state_commit_fence.has_value() || !plan.state_folds.empty()) {
         return true;
     }
@@ -1350,7 +1347,6 @@ std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Sche
 }
 
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler) { return scheduler.EnableAsyncHostPeer(); }
-bool enable_async_device_peer(tokenspeed::Scheduler& scheduler, bool adaptive) { return scheduler.EnableAsyncDevicePeer(adaptive); }
 
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry) {
     rust::Vec<PeerFetchView> out;

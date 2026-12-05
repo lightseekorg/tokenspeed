@@ -427,6 +427,7 @@ impl Attempt {
             && f.destinations
                 .iter()
                 .all(|page| page.tier == PeerTier::Host);
+        self.fenced |= host_reservation;
         if f.end_tokens == o.end
             && f.begin_tokens < o.end
             && f.holder == k.holder.name
@@ -535,7 +536,6 @@ impl Attempt {
             .reserve_peer_host(&self.lookup.lease, end, &mut retry)
             .map_err(|e| super::PeerError::Worker(e.to_string()))?;
         if let Some(fetch) = fetches.into_iter().next() {
-            self.fence();
             return Ok(self.reserve(fetch, local, 0, now));
         }
         if !retry || now >= self.deadline {

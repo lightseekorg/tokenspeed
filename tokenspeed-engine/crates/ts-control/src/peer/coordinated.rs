@@ -437,10 +437,6 @@ impl Control {
         lookups: Vec<PeerLookupView>,
         now: i64,
     ) {
-        if !fetches.is_empty() {
-            self.fences
-                .push_back(fetches.iter().map(|f| f.lease.id).collect());
-        }
         for f in fetches {
             let failed = PeerEventView {
                 kind: PeerEventKind::FetchDone,

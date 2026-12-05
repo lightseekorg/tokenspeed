@@ -82,9 +82,9 @@ SchedulerConfig PeerConfigFor(const std::string& name, bool hybrid = false) {
                                  .hard_pin_us = 1000,
                                  .lookup_timeout_us = kLookupTimeoutUs,
                                  .min_fetch_tokens = kP,
-                                 .landing_tier = PeerLandingTier::kDevice,
-                                 .max_host_landing_blocks = 0,
-                                 .host_ready_timeout_us = 0};
+                                 .landing_tier = PeerLandingTier::kHost,
+                                 .max_host_landing_blocks = 24,
+                                 .host_ready_timeout_us = 1000};
     SetTestSnapshotPool(cfg);
     return WithHostPackingFromDevice(cfg);
 }
@@ -234,86 +234,68 @@ protected:
     }
 };
 
-TEST_P(PeerPrefillProgressTest, ResidentAndAnsweredPeerBothHandOffUnderPressure) {
+TEST_P(PeerPrefillProgressTest, HostFetchOverlapsResidentWithoutConsumingItsDevicePages) {
     Scheduler scheduler{Config(14)};
-    ASSERT_TRUE(scheduler.EnableAsyncDevicePeer(false));
-    scheduler.SubmitRequests({{.request_id = "A", .tokens = MakeAlignedTokens(7, 2)},
-                              {.request_id = "B", .peer_holder = "holder", .tokens = MakeAlignedTokens(7, 2, 100)}});
-    Send(scheduler, pd::BootstrappedEvent{"A"});
+    Scheduler control{Config(14)};
+    for (auto* instance : {&scheduler, &control}) {
+        instance->SubmitRequests({{.request_id = "A", .tokens = MakeAlignedTokens(7, 2)}});
+        Send(*instance, pd::BootstrappedEvent{"A"});
+    }
+    scheduler.SubmitRequests({{.request_id = "B", .peer_holder = "holder", .tokens = MakeAlignedTokens(7, 2, 100)}});
     Send(scheduler, pd::BootstrappedEvent{"B"});
-    const auto first = Plan(scheduler);
-    ASSERT_EQ(FindForwardBatch(first)->request_ids, std::vector<std::string>{"A"});
-    const auto lookups = scheduler.TakePeerLookups();
-    ASSERT_EQ(lookups.size(), 1u);
-    Send(scheduler, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 12});
-    Send(scheduler, forward::ExtendResult{"A", {}});
-    std::vector<std::string> handed_off;
-    bool fetched = false;
-    for (int round = 0; round < 16 && handed_off.size() < 2; ++round) {
+
+    PeerLeaseId landing;
+    for (int chunk = 0; chunk < 3; ++chunk) {
+        SCOPED_TRACE(chunk);
         const auto plan = Plan(scheduler);
-        for (const auto& fetch : plan.peer_fetches) {
-            ASSERT_EQ(fetch.request_id, "B");
-            ASSERT_FALSE(fetched);
-            fetched = true;
-            Send(scheduler, cache::PeerFetchDone{.request_id = "B", .num_tokens = 12, .lease = fetch.lease});
+        const auto alone = Plan(control);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        EXPECT_EQ(PrefillRows(plan), PrefillRows(alone));
+        EXPECT_EQ(PrefillRows(plan), (std::vector<std::pair<std::string, std::int32_t>>{{"A", chunk * 4}}));
+        EXPECT_EQ(scheduler.EmptyLcmBlocks(), control.EmptyLcmBlocks());
+        EXPECT_EQ(scheduler.ActiveLcmBlocks(), control.ActiveLcmBlocks());
+        if (chunk == 0) {
+            const auto lookups = scheduler.TakePeerLookups();
+            ASSERT_EQ(lookups.size(), 1u);
+            Send(scheduler, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 12});
+        } else if (chunk == 1) {
+            ASSERT_EQ(plan.peer_fetches.size(), 1u);
+            const auto& fetch = plan.peer_fetches.front();
+            landing = fetch.lease;
+            EXPECT_EQ(fetch.request_id, "B");
+            ASSERT_FALSE(fetch.destinations.empty());
+            EXPECT_TRUE(std::ranges::all_of(fetch.destinations,
+                                            [](const auto& page) { return page.tier == CacheTier::kHost; }));
+        } else {
+            EXPECT_EQ(scheduler.GetPeerStats().landing_requests, 1u);
+            EXPECT_TRUE(plan.peer_fetches.empty());
         }
-        const auto* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
-        for (std::size_t i = 0; i < batch->request_ids.size(); ++i) {
-            const auto& id = batch->request_ids[i];
-            const bool last = batch->extend_prefix_lens[i] + batch->input_lengths[i] == 14;
-            if (id == "A" && !last) EXPECT_FALSE(fetched);
-            if (id == "B") EXPECT_EQ(batch->extend_prefix_lens[i], 12);
-            Send(scheduler,
-                 forward::ExtendResult{id, last ? std::vector<std::int32_t>{17} : std::vector<std::int32_t>{}});
+        Send(scheduler, forward::ExtendResult{"A", {}});
+        Send(control, forward::ExtendResult{"A", {}});
+        for (const auto op : CacheOpIds<WriteBackBatch>(plan)) Send(scheduler, cache::WriteBackDone{.op_id = op});
+        for (const auto op : CacheOpIds<WriteBackBatch>(alone)) Send(control, cache::WriteBackDone{.op_id = op});
+    }
+    Send(scheduler, cache::PeerFetchDone{.request_id = "B", .num_tokens = 12, .lease = landing});
+    std::vector<std::string> completed;
+    for (int round = 0; round < 12 && completed.size() < 2; ++round) {
+        const auto plan = Plan(scheduler);
+        for (const auto& [id, prefix] : PrefillRows(plan)) {
+            if (id == "B") {
+                EXPECT_EQ(prefix, 12);
+                EXPECT_FALSE(CacheOpIds<LoadBackBatch>(plan).empty());
+            }
+            Send(scheduler, forward::ExtendResult{id, {17}});
         }
+        for (auto op : CacheOpIds<LoadBackBatch>(plan)) Send(scheduler, cache::LoadBackDone{.op_id = op});
+        for (auto op : CacheOpIds<WriteBackBatch>(plan)) Send(scheduler, cache::WriteBackDone{.op_id = op});
         if (plan.remote_decode) {
             for (const auto& id : plan.remote_decode->request_ids) {
-                handed_off.push_back(id);
+                completed.push_back(id);
                 Send(scheduler, pd::SucceededEvent{id});
             }
         }
-        for (auto op : CacheOpIds<WriteBackBatch>(plan)) Send(scheduler, cache::WriteBackDone{.op_id = op});
     }
-    EXPECT_TRUE(fetched);
-    EXPECT_EQ(handed_off, (std::vector<std::string>{"A", "B"}));
-}
-
-TEST_P(PeerPrefillProgressTest, PendingFetchHoldsTheNextIncompletePromptAcrossRounds) {
-    Scheduler scheduler{Config(64)};
-    ASSERT_TRUE(scheduler.EnableAsyncDevicePeer(false));
-    for (const auto& id : {"A", "B"}) {
-        scheduler.SubmitRequests(
-            {{.request_id = id, .peer_holder = "holder", .tokens = MakeAlignedTokens(7, 2, id[0] * 100)}});
-        Send(scheduler, pd::BootstrappedEvent{id});
-    }
-    Plan(scheduler);
-    const auto lookups = scheduler.TakePeerLookups();
-    ASSERT_EQ(lookups.size(), 2u);
-    for (const auto& q : lookups) Send(scheduler, cache::PeerLookupAnswered{.lease = q.lease, .num_tokens = 12});
-    const auto land = Plan(scheduler);
-    ASSERT_EQ(land.peer_fetches.size(), 1u);
-    const auto& fetch = land.peer_fetches.front();
-    ASSERT_EQ(fetch.request_id, "A");
-    scheduler.SubmitRequests({{.request_id = "C", .tokens = MakeAlignedTokens(7, 2, 1000)},
-                              {.request_id = "short", .tokens = {2000, 2001}}});
-    Send(scheduler, pd::BootstrappedEvent{"C"});
-    Send(scheduler, pd::BootstrappedEvent{"short"});
-    const auto waiting = Plan(scheduler);
-    EXPECT_TRUE(waiting.peer_fetches.empty());
-    ASSERT_EQ(FindForwardBatch(waiting)->request_ids, std::vector<std::string>{"short"});
-    Send(scheduler, forward::Abort{.request_id = "C"});
-    Send(scheduler, forward::ExtendResult{"short", {19}});
-    Send(scheduler, cache::PeerFetchDone{.request_id = "A", .num_tokens = 12, .lease = fetch.lease});
-    const auto suffix = Plan(scheduler);
-    ASSERT_EQ(FindForwardBatch(suffix)->request_ids, std::vector<std::string>{"A"});
-    EXPECT_TRUE(suffix.peer_fetches.empty());
-    Send(scheduler, forward::ExtendResult{"A", {17}});
-    const auto overlap = Plan(scheduler);
-    ASSERT_TRUE(overlap.remote_decode);
-    EXPECT_EQ(overlap.remote_decode->request_ids, std::vector<std::string>{"A"});
-    ASSERT_EQ(overlap.peer_fetches.size(), 1u);
-    EXPECT_EQ(overlap.peer_fetches.front().request_id, "B");
+    EXPECT_EQ(completed, (std::vector<std::string>{"A", "B"}));
 }
 
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
@@ -492,12 +474,12 @@ TEST_P(PeerSchedulerTest, LookupBoundCanExcludeAPublishedTailCheckpoint) {
     EXPECT_LT(bounded, wide);
 }
 
-TEST(VersionedPeerLanding, MatchingRetirementReturnsFrozenPagesToTheDevicePool) {
+TEST(VersionedPeerLanding, MatchingRetirementReturnsFrozenPagesToTheHostPool) {
     for (const bool frozen : {false, true}) {
         auto cfg = PeerConfigFor("reader");
         cfg.peer_config->versioned_shards = true;
         Scheduler reader{cfg};
-        const auto available = reader.CacheGroupAvailablePages("full_attention");
+        const auto available = reader.HostPoolFreeBlocks();
         reader.SubmitRequests(
             {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
         Plan(reader);
@@ -514,16 +496,16 @@ TEST(VersionedPeerLanding, MatchingRetirementReturnsFrozenPagesToTheDevicePool) 
         EXPECT_EQ(reader.GetPeerStats().landing_requests, 0u);
         if (frozen) {
             reader.RetirePeerTarget(other);
-            EXPECT_LT(reader.CacheGroupAvailablePages("full_attention"), available);
+            EXPECT_LT(reader.HostPoolFreeBlocks(), available);
             reader.RetirePeerTarget(lease);
         }
-        EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), available);
+        EXPECT_EQ(reader.HostPoolFreeBlocks(), available);
     }
 }
 
 // A Decode cancellation and the stop of its PD room can both arrive before
 // the independent prefix read reports its outcome.
-TEST(PeerSchedulerCancellation, PdStopDoesNotRetireACancelledDeviceLanding) {
+TEST(PeerSchedulerCancellation, PdStopDoesNotRetireACancelledHostLanding) {
     // A legacy completion is synchronous; a versioned completion can also freeze its target.
     for (const auto& [versioned, frozen] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
         SCOPED_TRACE(::testing::Message() << "versioned=" << versioned << " frozen=" << frozen);
@@ -533,7 +515,7 @@ TEST(PeerSchedulerCancellation, PdStopDoesNotRetireACancelledDeviceLanding) {
         cfg.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
         cfg.peer_config->versioned_shards = versioned;
         Scheduler reader{cfg};
-        const auto available = reader.CacheGroupAvailablePages("full_attention");
+        const auto available = reader.HostPoolFreeBlocks();
         reader.SubmitRequests(
             {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
         Send(reader, pd::BootstrappedEvent{"r"});
@@ -543,20 +525,20 @@ TEST(PeerSchedulerCancellation, PdStopDoesNotRetireACancelledDeviceLanding) {
         const auto lease = lookups.front().lease;
         Send(reader, cache::PeerLookupAnswered{.lease = lease, .num_tokens = 4 * kP});
         ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
-        const auto landing_available = reader.CacheGroupAvailablePages("full_attention");
+        const auto landing_available = reader.HostPoolFreeBlocks();
         ASSERT_LT(landing_available, available);
 
         Send(reader, pd::FailedEvent{"r"});
         Send(reader, pd::TransferStoppedEvent{"r"});
-        EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), landing_available);
+        EXPECT_EQ(reader.HostPoolFreeBlocks(), landing_available);
         EXPECT_NO_THROW(
             Send(reader, cache::PeerFetchDone{
                              .request_id = "r", .num_tokens = frozen ? 0 : 4 * kP, .lease = lease, .frozen = frozen}));
         if (frozen) {
-            EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), landing_available);
+            EXPECT_EQ(reader.HostPoolFreeBlocks(), landing_available);
             Send(reader, cache::PeerTargetRetired{.lease = lease});
         }
-        EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), available);
+        EXPECT_EQ(reader.HostPoolFreeBlocks(), available);
         EXPECT_EQ(reader.GetHostCacheStats().prefix_hits.peer_hit_tokens, 0u);
 
         reader.SubmitRequests({RequestSpec{.request_id = "next", .tokens = MakeAlignedTokens(8, kP)}});
@@ -570,7 +552,7 @@ TEST(VersionedPeerLanding, FrozenTransfersStopNewReadsUntilEveryTargetRetires) {
         auto cfg = PeerConfigFor("reader", hybrid);
         cfg.peer_config->versioned_shards = true;
         Scheduler reader{cfg};
-        const auto available = reader.CacheGroupAvailablePages("full_attention");
+        const auto available = reader.HostPoolFreeBlocks();
         reader.SubmitRequests({
             RequestSpec{.request_id = "frozen-a", .peer_holder = "holder-a", .tokens = MakeAlignedTokens(8, kP)},
             RequestSpec{.request_id = "frozen-b", .peer_holder = "holder-b", .tokens = MakeAlignedTokens(8, kP, 100)},
@@ -587,7 +569,7 @@ TEST(VersionedPeerLanding, FrozenTransfersStopNewReadsUntilEveryTargetRetires) {
             Send(reader, forward::Abort{.request_id = lookup.request_id});
         }
         Plan(reader);
-        const auto held_available = reader.CacheGroupAvailablePages("full_attention");
+        const auto held_available = reader.HostPoolFreeBlocks();
         ASSERT_LT(held_available, available);
         ASSERT_EQ(reader.GetPeerStats().frozen_targets, 2u);
         ASSERT_EQ(reader.GetPeerStats().landing_requests, 0u);
@@ -614,7 +596,7 @@ TEST(VersionedPeerLanding, FrozenTransfersStopNewReadsUntilEveryTargetRetires) {
             Send(reader, cache::PeerTargetRetired{.lease = lookups[remaining - 1].lease});
         }
         EXPECT_EQ(reader.GetPeerStats().frozen_targets, 0u);
-        EXPECT_EQ(reader.CacheGroupAvailablePages("full_attention"), available);
+        EXPECT_EQ(reader.HostPoolFreeBlocks(), available);
 
         reader.SubmitRequests({RequestSpec{
             .request_id = "recovered", .peer_holder = "holder-a", .tokens = MakeAlignedTokens(8, kP, 500)}});
@@ -656,148 +638,12 @@ TEST(VersionedPeerLanding, AnOfferAlreadyQueuedBeforeFreezeFallsBackWithoutAnoth
     EXPECT_EQ(reader.GetPeerStats().landing_requests, 0u);
 }
 
-TEST(DevicePeerChoice, TimelyLongHitAfterFourSecondRoundUsesReaderDevicePages) {
+TEST(PeerSchedulerConfigTest, ReadersRejectDeviceLandingEvenWithEnoughDevicePages) {
     auto cfg = PeerConfigFor("reader");
-    cfg.device_allocator.total_pages = 4096;
-    cfg.cache_groups.front().total_pages = 4096;
-    cfg.max_scheduled_tokens = 512;
-    Scheduler reader{cfg};
-    ASSERT_TRUE(reader.EnableAsyncDevicePeer(true));
-    auto tokens = MakeAlignedTokens(4096 / kP + 1, kP);
-    reader.SubmitRequests({RequestSpec{.request_id = "long", .peer_holder = "holder", .tokens = tokens}});
-    EXPECT_TRUE(Plan(reader).peer_fetches.empty());
-    auto lookups = reader.TakePeerLookups();
-    ASSERT_EQ(lookups.size(), 1u);
-    // The protocol accepted the answer on arrival. The scheduler saw no
-    // intermediate round and did not allocate destination pages during B.
-    Send(reader, cache::PeerTick{.now_us = 4'000'000});
-    Send(reader, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 4096, .source_mask = 1});
-    auto landing = Plan(reader);
-    ASSERT_EQ(landing.peer_fetches.size(), 1u);
-    ASSERT_FALSE(landing.peer_fetches.front().destinations.empty());
-    EXPECT_EQ(landing.peer_fetches.front().destinations.front().tier, CacheTier::kDevice);
-    EXPECT_TRUE(PrefillRows(landing).empty());
-    Send(reader, cache::PeerFetchDone{.request_id = "long", .num_tokens = 4096});
-    EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"long", 4096}}));
-}
-
-// A large successful READ teaches this path before a shorter, non-probe hit.
-TEST(DevicePeerChoice, ProtocolAndRecurringLocalWaitAffectChoicesIndependently) {
-    struct Case {
-        int samples;
-        bool slow_protocol;
-        bool recurring_wait;
-        bool expect_read;
-    };
-    for (const auto scenario : {Case{1, false, true, true}, Case{1, true, false, false}, Case{5, false, true, false},
-                                Case{5, false, false, true}}) {
-        auto cfg = PeerConfigFor("127.0.0.1:1000");
-        cfg.device_allocator.total_pages = 4096;
-        cfg.cache_groups.front().total_pages = 4096;
-        cfg.max_scheduled_tokens = 512;
-        Scheduler reader{cfg};
-        ASSERT_TRUE(reader.EnableAsyncDevicePeer(true));
-        auto offer = [&](const std::string& id, int prefix, int offset) {
-            auto tokens = MakeAlignedTokens(prefix / kP + 1, kP);
-            for (auto& token : tokens) token += offset;
-            reader.SubmitRequests({RequestSpec{.request_id = id, .peer_holder = "127.0.0.1:1001", .tokens = tokens}});
-            Plan(reader);
-            const auto lookups = reader.TakePeerLookups();
-            EXPECT_EQ(lookups.size(), 1u);
-            if (!lookups.empty()) {
-                Send(reader,
-                     cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = prefix, .source_mask = 1});
-            }
-            return Plan(reader);
-        };
-        std::int64_t now = 100;
-        for (int i = 0; i < scenario.samples; ++i) {
-            const auto name = "first-" + std::to_string(i);
-            ASSERT_EQ(offer(name, 4096, 10000 * i).peer_fetches.size(), 1u);
-            const auto fence = now + ((scenario.recurring_wait || i == 0) ? 4'000'000 : 1);
-            const auto done = fence + (scenario.slow_protocol ? 4'000'000 : 10'000);
-            const auto next_round = done + ((scenario.recurring_wait || i == 0) ? 4'000'000 : 1);
-            Send(reader, cache::PeerTick{.now_us = next_round});
-            Send(reader, cache::PeerFetchDone{.request_id = name,
-                                              .num_tokens = 4096,
-                                              .dispatch_us = now,
-                                              .writable_us = fence,
-                                              .terminal_us = done});
-            ASSERT_EQ(PrefillRows(Plan(reader)).size(), 1u);
-            Send(reader, forward::ExtendResult{.request_id = name, .tokens = {7}});
-            Send(reader, forward::Finish{.request_id = name});
-            Plan(reader);
-            now = next_round + 1;
-        }
-        std::string id = "second";
-        while (std::hash<std::string>{}(id) % 16 == 0) id += "x";
-        const auto plan = offer(id, 672, 50000);
-        EXPECT_EQ(plan.peer_fetches.size(), scenario.expect_read ? 1u : 0u);
-        EXPECT_EQ(PrefillRows(plan).size(), scenario.expect_read ? 0u : 1u);
-    }
-}
-
-TEST(DevicePeerChoice, FailedPathCanProbeAgainOnlyAfterCooldown) {
-    auto cfg = PeerConfigFor("127.0.0.1:1000");
-    cfg.device_allocator.total_pages = cfg.cache_groups.front().total_pages = 4096;
-    cfg.max_scheduled_tokens = 512;
-    Scheduler reader{cfg};
-    ASSERT_TRUE(reader.EnableAsyncDevicePeer(true));
-    for (int i = 0; i < 4; ++i) {
-        const std::string id = "recovery-" + std::to_string(i);
-        const auto now = i < 2 ? 1LL + i * 5'000'000 : 31'000'001LL + (i - 2) * 5'000'000;
-        Send(reader, cache::PeerTick{.now_us = now});
-        reader.SubmitRequests({RequestSpec{
-            .request_id = id, .peer_holder = "127.0.0.1:1001", .tokens = MakeAlignedTokens(2049, kP, 10000 * i + 1)}});
-        Plan(reader);
-        const auto lookup = reader.TakePeerLookups().at(0);
-        Send(reader, cache::PeerLookupAnswered{.lease = lookup.lease, .num_tokens = 4096, .source_mask = 1});
-        const auto plan = Plan(reader);
-        const bool read = i == 0 || i == 2;
-        ASSERT_EQ(plan.peer_fetches.size(), read ? 1u : 0u);
-        if (read) {
-            Send(reader, cache::PeerTick{.now_us = now + 4'000'000});
-            Send(reader, cache::PeerFetchDone{.request_id = id,
-                                              .num_tokens = 0,
-                                              .dispatch_us = now,
-                                              .writable_us = now,
-                                              .terminal_us = now + 4'000'000});
-        }
-        Send(reader, forward::Abort{.request_id = id});
-        Plan(reader);
-    }
-}
-
-TEST(DevicePeerChoice, ColdBoundaryProbeRequiresPlausibleSavings) {
-    for (int prefix : {64, 672}) {
-        for (bool probe : {false, true}) {
-            auto cfg = PeerConfigFor("127.0.0.1:1000");
-            cfg.device_allocator.total_pages = 1024;
-            cfg.cache_groups.front().total_pages = 1024;
-            cfg.max_scheduled_tokens = 256;
-            Scheduler reader{cfg};
-            ASSERT_TRUE(reader.EnableAsyncDevicePeer(true));
-            std::string id = "short";
-            while ((std::hash<std::string>{}(id) % 16 == 0) != probe) id += "x";
-            reader.SubmitRequests({RequestSpec{
-                .request_id = id, .peer_holder = "127.0.0.1:1001", .tokens = MakeAlignedTokens(prefix / kP + 1, kP)}});
-            Plan(reader);
-            const auto lookups = reader.TakePeerLookups();
-            ASSERT_EQ(lookups.size(), 1u);
-            Send(reader, cache::PeerLookupAnswered{.lease = lookups[0].lease, .num_tokens = prefix, .source_mask = 1});
-            const auto plan = Plan(reader);
-            if (prefix == 672 && probe) {
-                EXPECT_EQ(plan.peer_fetches.size(), 1u);
-                EXPECT_TRUE(plan.peer_local_choices.empty());
-            } else {
-                EXPECT_TRUE(plan.peer_fetches.empty());
-                ASSERT_EQ(plan.peer_local_choices.size(), 1u);
-                EXPECT_EQ(plan.peer_local_choices.front().first, id);
-                EXPECT_EQ(plan.peer_local_choices.front().second, "adaptive_recompute");
-                EXPECT_TRUE(Plan(reader).peer_local_choices.empty());
-            }
-        }
-    }
+    cfg.peer_config->landing_tier = PeerLandingTier::kDevice;
+    cfg.peer_config->max_host_landing_blocks = 0;
+    cfg.peer_config->host_ready_timeout_us = 0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
 }
 
 TEST_P(PeerSchedulerTest, AReaderLandsTheHoldersPrefixAndComputesTheRest) {
@@ -834,16 +680,8 @@ TEST_P(PeerSchedulerTest, AReaderLandsTheHoldersPrefixAndComputesTheRest) {
         }));
     }
     EXPECT_EQ(reader_.GetPeerStats().landing_requests, 1u);
-    // The plan's device work leaves the destinations alone: the reads are not
-    // ordered with it.
-    const std::vector<std::string> group_ids{"full_attention", "sliding_attention", "linear_attention"};
-    for (const PeerPage& destination : fetch.destinations) {
-        const std::string& group = group_ids[destination.group_id];
-        EXPECT_EQ(std::ranges::count(landing_plan.pages_to_zero.at(group), destination.block_id), 0) << group;
-        for (const auto& [source, copied] : landing_plan.pages_to_copy.at(group)) {
-            EXPECT_NE(copied, destination.block_id) << group;
-        }
-    }
+    EXPECT_TRUE(
+        std::ranges::all_of(fetch.destinations, [](const auto& page) { return page.tier == CacheTier::kHost; }));
     EXPECT_TRUE(PrefillRows(Plan(reader_)).empty()) << "nothing reads a landing's pages";
 
     EXPECT_EQ(reader_.GetHostCacheStats().prefix_hits.prompt_tokens, 0u);
@@ -852,8 +690,8 @@ TEST_P(PeerSchedulerTest, AReaderLandsTheHoldersPrefixAndComputesTheRest) {
     EXPECT_EQ(PrefillRows(Plan(reader_)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", fetch.end_tokens}}));
     const auto hits = reader_.GetHostCacheStats().prefix_hits;
     EXPECT_EQ(hits.prompt_tokens, longer.size());
-    EXPECT_EQ(hits.peer_hit_tokens, static_cast<std::uint64_t>(fetch.end_tokens));
-    EXPECT_EQ(hits.device_hit_tokens + hits.host_hit_tokens, 0u);
+    EXPECT_EQ(hits.host_hit_tokens, static_cast<std::uint64_t>(fetch.end_tokens));
+    EXPECT_EQ(hits.device_hit_tokens + hits.peer_hit_tokens, 0u);
     EXPECT_EQ(reader_.GetPeerStats().landed_tokens, static_cast<std::uint64_t>(fetch.end_tokens));
     EXPECT_EQ(holder_.GetPeerStats().leases, 0u);
 }
@@ -893,7 +731,7 @@ TEST_P(PeerSchedulerTest, ALandedPromptEndingInsideAPagePublishesItsEnd) {
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_GE(rows.front().second, static_cast<std::int32_t>(tokens.size()));
     const auto hits = reader_.GetHostCacheStats().prefix_hits;
-    EXPECT_EQ(hits.peer_hit_tokens, static_cast<std::uint64_t>(fetch.end_tokens));
+    EXPECT_EQ(hits.host_hit_tokens, static_cast<std::uint64_t>(fetch.end_tokens));
     EXPECT_EQ(hits.prompt_tokens, longer.size() + again.size());
 }
 
@@ -958,11 +796,11 @@ TEST_P(PeerSchedulerTest, AnAbortWhileLandingWaitsForTheFetchToEnd) {
     RelayLookups();
     const ExecutionPlan landing_plan = Plan(reader_);
     ASSERT_EQ(landing_plan.peer_fetches.size(), 1u);
-    ASSERT_GT(reader_.ActiveLcmBlocks(), 0);
+    ASSERT_EQ(reader_.ActiveLcmBlocks(), 0);
 
     Send(reader_, forward::Abort{.request_id = "r"});
     Plan(reader_);
-    EXPECT_GT(reader_.ActiveLcmBlocks(), 0) << "the reads may still write its pages";
+    EXPECT_EQ(reader_.GetPeerStats().landing_requests, 1u);
     Fetch(landing_plan.peer_fetches.front(), /*read_succeeds=*/true);
     Plan(reader_);
     EXPECT_EQ(reader_.ActiveLcmBlocks(), 0);
@@ -1166,6 +1004,10 @@ TEST(PeerLoadOwnershipTest, HostPrefixLoadUsesTheAllocatedLandingSlot) {
     }
     const auto plan = Plan(reader);
     ASSERT_EQ(plan.peer_fetches.size(), 1u);
+    EXPECT_TRUE(sink->prefix_loads.empty());
+    const auto& fetch = plan.peer_fetches.front();
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = fetch.end_tokens, .lease = fetch.lease});
+    ASSERT_FALSE(CacheOpIds<LoadBackBatch>(Plan(reader)).empty());
     ASSERT_EQ(sink->prefix_loads.size(), 1u);
     const auto& load = sink->prefix_loads.front();
     EXPECT_EQ(load.request_id, "r");
@@ -1177,7 +1019,7 @@ TEST(PeerLoadOwnershipTest, HostPrefixLoadUsesTheAllocatedLandingSlot) {
     EXPECT_FALSE(load.transfers.empty());
 }
 
-TEST(PeerLandingAlignmentTest, ALocalTailHitLandsFromThePageBoundaryBelow) {
+TEST(PeerLandingAlignmentTest, ALocalTailHitKeepsItsExactMatchedBoundary) {
     Scheduler holder{PeerConfigFor("holder")};
     Scheduler reader{PeerConfigFor("reader")};
     const std::vector<std::int32_t> tokens = MakeAlignedTokens(8, kP);
@@ -1201,7 +1043,7 @@ TEST(PeerLandingAlignmentTest, ALocalTailHitLandsFromThePageBoundaryBelow) {
     }
     const ExecutionPlan plan = Plan(reader);
     ASSERT_EQ(plan.peer_fetches.size(), 1u);
-    EXPECT_EQ(plan.peer_fetches.front().begin_tokens % kP, 0);
+    EXPECT_EQ(plan.peer_fetches.front().begin_tokens, kP + 1);
     for (const auto& [group, copies] : plan.pages_to_copy) {
         EXPECT_TRUE(copies.empty()) << group;
     }
@@ -1270,17 +1112,8 @@ TEST_F(PeerDecodeHolderTest, ADecodeReplicaNeverReads) {
     EXPECT_TRUE(holder_.TakePeerLookups().empty());
 }
 
-// A reader that lands into Host (PeerLandingTier::kHost).
-SchedulerConfig HostLandingConfigFor(const std::string& name, bool hybrid) {
-    SchedulerConfig cfg = PeerConfigFor(name, hybrid);
-    cfg.peer_config->landing_tier = PeerLandingTier::kHost;
-    cfg.peer_config->max_host_landing_blocks = 24;
-    cfg.peer_config->host_ready_timeout_us = 1000;
-    return cfg;
-}
-
 TEST(VersionedPeerLanding, CancelledHostReservationIsHeldUntilMatchingRetirement) {
-    auto cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+    auto cfg = PeerConfigFor("reader", /*hybrid=*/false);
     cfg.peer_config->versioned_shards = true;
     Scheduler reader{cfg};
     const auto free = reader.HostPoolFreeBlocks();
@@ -1310,7 +1143,7 @@ protected:
     PeerHostLandingTest()
         : PeerPair(PeerPolicyConfig(PeerConfigFor("holder", GetParam().hybrid), GetParam(),
                                     SchedulerConfig::HostWritePolicy::kWriteThrough),
-                   PeerPolicyConfig(HostLandingConfigFor("reader", GetParam().hybrid), GetParam(),
+                   PeerPolicyConfig(PeerConfigFor("reader", GetParam().hybrid), GetParam(),
                                     GetParam().reader_write_policy)) {}
 
     void HolderComputes(const std::vector<std::int32_t>& tokens) {
@@ -1422,7 +1255,7 @@ TEST_P(PeerHostLandingTest, ALandedPrefixNotAdmittedInTimeIsNoLongerHeld) {
 // Keep actual write-back tickets outstanding until the selected completion order.
 class AsyncHostReservationTest : public ::testing::Test {
 protected:
-    Scheduler reader{HostLandingConfigFor("reader", false)};
+    Scheduler reader{PeerConfigFor("reader")};
     const std::vector<std::int32_t> prefix = MakeAlignedTokens(4, kP);
 
     void SetUp() override { ASSERT_TRUE(reader.EnableAsyncHostPeer()); }
@@ -1501,16 +1334,27 @@ TEST_F(AsyncHostReservationTest, SameKeyPeerPublishesFirst) {
     SameKey(true);
 }
 
-TEST_F(AsyncHostReservationTest, OversizedExactBoundaryDoesNotConsumeOrEvictPages) {
-    const auto large = MakeAlignedTokens(27, kP);
+TEST(PeerHostLandingGdsTest, OversizedExactBoundaryDoesNotConsumeOrEvictPages) {
+    auto cfg = PeerConfigFor("reader", /*hybrid=*/true);
+    cfg.prefix_cache_evict_policy = "gds";
+    cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+    cfg.peer_config->max_host_landing_blocks = 2;
+    Scheduler reader{cfg};
+    ASSERT_TRUE(reader.EnableAsyncHostPeer());
+    const auto large = MakeAlignedTokens(5, kP);
     reader.SubmitRequests({RequestSpec{.request_id = "large", .peer_holder = "holder", .tokens = large}});
     Plan(reader);
     const auto lookup = reader.TakePeerLookups().at(0);
     const auto free_before = reader.HostPoolFreeBlocks();
+    const auto before = reader.GetHostCacheStats().gds_evictions;
     bool retry = true;
-    EXPECT_FALSE(reader.ReservePeerHost(lookup.lease, 26 * kP, retry));
+    EXPECT_FALSE(reader.ReservePeerHost(lookup.lease, 4 * kP, retry));
     EXPECT_FALSE(retry);
     EXPECT_EQ(reader.HostPoolFreeBlocks(), free_before);
+    const auto after = reader.GetHostCacheStats().gds_evictions;
+    EXPECT_EQ(after.committed_plans, before.committed_plans);
+    EXPECT_EQ(after.watermark, before.watermark);
+    EXPECT_EQ(after.host_watermark, before.host_watermark);
 }
 
 TEST_F(AsyncHostReservationTest, HostCreditRetriesPastLookupTimeoutUntilDmaRetires) {
@@ -1557,14 +1401,15 @@ TEST_F(AsyncHostReservationTest, BypassedLocalAdmissionRetainsGrantAndCommittedA
 }
 
 TEST(PeerSchedulerConfigTest, HostLandingsNeedAHostPoolAndCredits) {
-    EXPECT_NO_THROW(HostLandingConfigFor("ok", /*hybrid=*/false).Validate());
-    SchedulerConfig no_credits = HostLandingConfigFor("c", false);
+    EXPECT_NO_THROW(PeerConfigFor("ok", /*hybrid=*/false).Validate());
+    SchedulerConfig no_credits = PeerConfigFor("c", false);
     no_credits.peer_config->max_host_landing_blocks = 0;
     EXPECT_THROW(no_credits.Validate(), std::invalid_argument);
     SchedulerConfig device_with_credits = PeerConfigFor("d");
+    device_with_credits.peer_config->landing_tier = PeerLandingTier::kDevice;
     device_with_credits.peer_config->max_host_landing_blocks = 4;
     EXPECT_THROW(device_with_credits.Validate(), std::invalid_argument) << "Device landings use no Host credits";
-    SchedulerConfig too_many = HostLandingConfigFor("t", false);
+    SchedulerConfig too_many = PeerConfigFor("t", false);
     too_many.peer_config->max_host_landing_blocks = 32;
     EXPECT_THROW(too_many.Validate(), std::invalid_argument) << "more credits than Host blocks";
 }
@@ -1610,11 +1455,10 @@ TEST(PeerLifecycleAccountingTest, PeerLookingAndPeerLandingCountInSizesAndCanAbo
     }
     const ExecutionPlan landing = Plan(reader);
     ASSERT_EQ(landing.peer_fetches.size(), 1u);
-    EXPECT_EQ(reader.WaitingSize(), 0u);
-    EXPECT_EQ(reader.PrefillSize(), 1u);
-    EXPECT_FALSE(reader.CanAbortBeforeAdmission("r1"));
-    EXPECT_EQ(reader.PendingPrefillTokens(),
-              static_cast<std::int64_t>(prompt.size()) - landing.peer_fetches.front().end_tokens);
+    EXPECT_EQ(reader.WaitingSize(), 1u);
+    EXPECT_EQ(reader.PrefillSize(), 0u);
+    EXPECT_TRUE(reader.CanAbortBeforeAdmission("r1"));
+    EXPECT_EQ(reader.PendingPrefillTokens(), static_cast<std::int64_t>(prompt.size()));
 }
 
 TEST(PeerEndpointNormalizationTest, Dp0AliasesNormalizeForSelfAndCrossRankHints) {
@@ -1715,7 +1559,7 @@ TEST(PeerDiskInterleavingTest, DiskCreditsAndLookingReadyHoldCoordinateCleanlyWi
     const std::vector<std::int32_t> full_prefix = MakeAlignedTokens(8, kP);
     WarmOnHolder(holder, full_prefix);
 
-    SchedulerConfig cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+    SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
     cfg.device_allocator.total_pages = 17;
     cfg.cache_groups.front().total_pages = 17;
     cfg.host_allocator.total_pages = 33;
@@ -1807,7 +1651,7 @@ TEST(PeerDiskInterleavingTest, DiskReadyHoldSurvivesFailedPeerHostLandingAsFallb
     const std::vector<std::int32_t> full_prefix = MakeAlignedTokens(4, kP);
     WarmOnHolder(holder, full_prefix);
 
-    SchedulerConfig cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+    SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
     cfg.device_allocator.total_pages = 17;
     cfg.cache_groups.front().total_pages = 17;
     cfg.host_allocator.total_pages = 33;
@@ -1894,7 +1738,7 @@ TEST(PeerDiskInterleavingTest, DiskReadyHoldSurvivesASuccessfulPeerHostLandingUn
     const std::vector<std::int32_t> full_prefix = MakeAlignedTokens(4, kP);
     WarmOnHolder(holder, full_prefix);
 
-    SchedulerConfig cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+    SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
     cfg.device_allocator.total_pages = 17;
     cfg.cache_groups.front().total_pages = 17;
     cfg.host_allocator.total_pages = 33;
@@ -1995,7 +1839,7 @@ TEST(PeerDiskInterleavingTest, AsyncHostPeerWithDiskReadyHoldCompletesAndPreserv
     WarmOnHolder(holder, full_prefix);
 
     auto make_async_reader = [] {
-        SchedulerConfig cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+        SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
         cfg.device_allocator.total_pages = 17;
         cfg.cache_groups.front().total_pages = 17;
         cfg.host_allocator.total_pages = 33;
@@ -2145,7 +1989,7 @@ TEST(PeerDiskInterleavingTest, LandingReadyHoldExpiryAndAbortDropBothLandingAndD
     WarmOnHolder(holder, full_prefix);
 
     auto make_reader = [] {
-        SchedulerConfig cfg = HostLandingConfigFor("reader", /*hybrid=*/false);
+        SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
         cfg.device_allocator.total_pages = 17;
         cfg.cache_groups.front().total_pages = 17;
         cfg.host_allocator.total_pages = 33;
@@ -2259,7 +2103,7 @@ TEST(PeerSchedulerLeaseSafetyTest, ExpiredSoftPinMaxLeasesOverflowAndFusedAbortS
     EXPECT_GT(holder.PlanCalls(), before);
     EXPECT_FALSE(servicer.Release(a5.lease, true).held);
 
-    // 2. Aborting PeerLanding on Role::kFused keeps PdTransferInFlight until PeerFetchDone.
+    // A cancelled Host transfer keeps its DMA targets until the fetch retires.
     Scheduler h2{PeerConfigFor("holder")};
     WarmOnHolder(h2, warm);
     Scheduler reader{PeerConfigFor("reader")};
@@ -2275,10 +2119,11 @@ TEST(PeerSchedulerLeaseSafetyTest, ExpiredSoftPinMaxLeasesOverflowAndFusedAbortS
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
     ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
     Send(reader, forward::Abort{.request_id = "ab"});
-    EXPECT_EQ(reader.PdTransferSize(), 1u);
-    EXPECT_TRUE(reader.PdTransferPinned("ab"));
-    EXPECT_FALSE(reader.ClearL1Cache());
+    EXPECT_EQ(reader.PdTransferSize(), 0u);
+    EXPECT_TRUE(reader.StoragePending());
+    EXPECT_TRUE(reader.ClearL1Cache());
     Send(reader, cache::PeerFetchDone{.request_id = "ab", .num_tokens = 0});
+    EXPECT_FALSE(reader.StoragePending());
     EXPECT_EQ(reader.PdTransferSize(), 0u);
     EXPECT_TRUE(reader.ClearL1Cache());
 }
