@@ -392,6 +392,9 @@ def test_builtin_moe_specialized_offsets_are_intentional() -> None:
         # Prefer packed routing while keeping overlapping Gluon selectable.
         "triton_kimi3_packed_sigmoid_bias_topk_gfx950": Priority.SPECIALIZED + 1,
         "triton_kimi3_packed_sigmoid_bias_topk_gfx1250": Priority.SPECIALIZED + 1,
+        # Prefer the gfx1250 Gluon routes, bitwise the packed Triton ones.
+        "gluon_kimi3_sigmoid_bias_topk_gfx1250": Priority.SPECIALIZED + 2,
+        "gluon_kimi3_sigmoid_bias_topk_gfx1250_mapped": Priority.SPECIALIZED + 1,
     }
     actual_offsets = {
         spec.name: spec.priority
@@ -3883,6 +3886,13 @@ def test_gfx1250_sigmoid_topk_selects_by_token_count(
             traits={"tokens": 16, "experts": 896, "topk": 16},
             solution="gluon",
         )
+        forced_triton = select_kernel(
+            "moe",
+            "sigmoid_bias_topk",
+            signature,
+            traits={"tokens": 16, "experts": 896, "topk": 16},
+            solution="triton",
+        )
         past_packed = select_kernel(
             "moe",
             "sigmoid_bias_topk",
@@ -3922,8 +3932,9 @@ def test_gfx1250_sigmoid_topk_selects_by_token_count(
         registry.clear_cache()
 
     assert decode.name == "triton_decode_sigmoid_bias_topk"
-    assert batched.name == "triton_kimi3_packed_sigmoid_bias_topk_gfx1250"
-    assert forced_gluon.name == "gluon_sigmoid_bias_topk_gfx1250"
+    assert batched.name == "gluon_kimi3_sigmoid_bias_topk_gfx1250"
+    assert forced_gluon.name == "gluon_kimi3_sigmoid_bias_topk_gfx1250"
+    assert forced_triton.name == "triton_kimi3_packed_sigmoid_bias_topk_gfx1250"
     assert past_packed.name == "gluon_sigmoid_bias_topk_gfx1250"
     assert other_shape.name == "gluon_sigmoid_bias_topk_route_gfx1250"
     assert reduced_precision.name == "gluon_sigmoid_bias_topk_route_gfx1250"
