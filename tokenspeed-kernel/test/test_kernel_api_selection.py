@@ -98,6 +98,7 @@ import tokenspeed_kernel.ops.quantization.flashinfer as _quantization_flashinfer
 import tokenspeed_kernel.ops.quantization.triton as _quantization_triton
 import tokenspeed_kernel.ops.quantization.trtllm as _quantization_trtllm
 import tokenspeed_kernel.ops.residual as _residual_pkg
+import tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill as _residual_gated_prefill
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
@@ -203,6 +204,7 @@ _RELOAD_MODULES = [
     _gemm_trtllm,
     _gemm_pkg,
     # Residual registration modules.
+    _residual_gated_prefill,
     _residual_cuda,
     _residual_cute_fused,
     _residual_deep_gemm,
@@ -313,6 +315,7 @@ def test_residual_family_exports_and_modes():
         "boundary_gathers_mailbox",
         "gated_residual_combine",
         "gated_residual_mix",
+        "gated_residual_prefill_packed_rows",
         "mhc_apply_pre",
         "mhc_apply_pre_quantize_fp8",
         "mhc_fused_hc",
@@ -327,6 +330,7 @@ def test_residual_family_exports_and_modes():
         "prepare_mhc_decode_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
+        "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
@@ -339,6 +343,7 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "gated_residual_prefill",
         "hyperconnection_combine",
         "hyperconnection_mix",
         "mhc_apply_pre",
