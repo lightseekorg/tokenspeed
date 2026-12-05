@@ -246,9 +246,7 @@ def _check_boundary(
     torch.testing.assert_close(pre2, want_pre2, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(post2, want_post2, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(comb2, want_comb2, rtol=1e-4, atol=1e-5)
-    want_x2 = mhc_apply_pre(
-        res2, pre_out, norm_weight=norm2, norm_eps=layer.RMS_EPS
-    )
+    want_x2 = mhc_apply_pre(res2, pre_out, norm_weight=norm2, norm_eps=layer.RMS_EPS)
     torch.testing.assert_close(x2, want_x2, rtol=2**-7, atol=0)
     codes, scales = quantize_fp8(
         x2, granularity="token_group", group_size=32, scale_encoding="ue8m0"
