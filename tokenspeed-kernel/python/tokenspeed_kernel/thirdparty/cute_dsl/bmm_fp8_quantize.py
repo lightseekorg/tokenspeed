@@ -30,6 +30,7 @@ import cutlass.utils as utils
 import torch
 from cutlass import Int32, Int64
 from cutlass.cute.runtime import make_fake_stream, make_ptr
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
     architecture,
     stream,
@@ -188,6 +189,23 @@ def _compile(
     )
 
 
+@cache
+def _warmup(n: int, k: int, batch: int, device_index: int, enable_pdl: bool) -> None:
+    device = torch.device("cuda", device_index)
+    arch = architecture(device)
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    large_rows = 256 * math.ceil(num_sms / (2 * batch * math.ceil(n / 256)))
+    # Cover the fixed row thresholds and the SM-dependent large-tile switch.
+    configs = dict.fromkeys(
+        _select_config(rows, batch, n, num_sms) for rows in (1, 9, 33, 65, large_rows)
+    )
+    with torch.cuda.device(device):
+        for config in configs:
+            _compile(n, k, cutlass.Float8E4M3FN, config, arch, num_sms, enable_pdl).to(
+                device_index
+            )
+
+
 def _bmm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -254,7 +272,9 @@ def bmm_fp8_quantize(
     """
     if out.dtype != torch.float8_e4m3fn:
         raise TypeError("bmm_fp8_quantize requires an FP8 E4M3FN output")
-    batch, n, _ = b.shape
+    batch, n, k = b.shape
+    if is_warming_up():
+        _warmup(n, k, batch, a.device.index, enable_pdl)
     config = _select_config(
         a.shape[1],
         batch,

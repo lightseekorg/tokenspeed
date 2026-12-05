@@ -27,6 +27,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.prologue.types import LatentKVCache
 from tokenspeed_kernel.ops.embedding.triton import _sanitize_for_store
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
 @dataclass(frozen=True)
@@ -143,6 +144,26 @@ def _complete_query_and_store(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _warmup_variants(args):
+    sm_count = current_platform().sm_count
+    # Head tiling stabilizes at two SM waves; row grouping changes at eight.
+    row_counts = (*range(1, 2 * sm_count + 1), 8 * sm_count)
+    configs = dict.fromkeys(
+        _select_config(rows, args["HEADS"], args["TAIL"]) for rows in row_counts
+    )
+    return tuple(
+        {
+            "BLOCK_ROWS": (config.rows,),
+            "BLOCK_HEADS": (config.heads,),
+            "num_warps": (config.warps,),
+        }
+        for config in configs
+    )
+
+
+register_triton_warmup(_complete_query_and_store, variants=_warmup_variants)
+
+
 def _launch(
     query: torch.Tensor,
     query_tail: torch.Tensor,
@@ -162,9 +183,8 @@ def _launch(
     page_size = kv_cache.shape[1] if paged else 1
     cache_row_stride = kv_cache.stride(1) if paged else kv_cache.stride(0)
     max_finite = min(torch.finfo(latent.dtype).max, torch.finfo(kv_cache.dtype).max)
-    _complete_query_and_store[
-        (triton.cdiv(rows, config.rows), max(1, triton.cdiv(heads, config.heads)))
-    ](
+    grid = (triton.cdiv(rows, config.rows), max(1, triton.cdiv(heads, config.heads)))
+    kernel_launcher(_complete_query_and_store, grid)(
         query,
         query_tail,
         latent,

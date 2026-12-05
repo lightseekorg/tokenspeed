@@ -437,20 +437,23 @@ def test_prepared_fp8_nope_query_and_direct_cache_write(tokens, heads):
         check(captured)
 
 
-def test_prepared_fp8_nope_query_reuses_compilation():
+@pytest.mark.parametrize("heads", [12, 96])
+def test_prepared_fp8_nope_query_warms_all_configurations(heads):
     from tokenspeed_kernel.ops.attention.mla import select_mla_query_fp8_kernel
     from tokenspeed_kernel.ops.attention.prologue._triton.mla_nope import (
         _complete_query_and_store,
     )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.thirdparty.cute_dsl import bmm_fp8_quantize as bmm_impl
     from utils import assert_no_cute_compile, assert_no_triton_compile
 
     if not current_platform().is_blackwell:
         pytest.skip("direct FP8 query projection requires Blackwell")
-    packed = torch.randn(2049, 12 * 192, device="cuda", dtype=BF16)
-    weight = torch.randn(12, 512, 128, device="cuda", dtype=BF16)
-    latent = torch.randn(2049, 576, device="cuda", dtype=BF16)
-    cache = torch.empty(2049, 1, 576, device="cuda", dtype=FP8)
-    loc = torch.arange(2049, device="cuda", dtype=torch.int64)
+    packed = torch.randn(16384, heads * 192, device="cuda", dtype=BF16)
+    weight = torch.randn(heads, 512, 128, device="cuda", dtype=BF16)
+    latent = torch.randn(16384, 576, device="cuda", dtype=BF16)
+    cache = torch.empty(16384, 1, 576, device="cuda", dtype=FP8)
+    loc = torch.arange(16384, device="cuda", dtype=torch.int64)
 
     def run(rows):
         projection = select_mla_query_fp8_kernel(packed[:rows], weight, 64)
@@ -468,7 +471,47 @@ def test_prepared_fp8_nope_query_reuses_compilation():
             override=None,
         )
 
-    run(1537)
+    bmm_impl._compile.cache_clear()
+    bmm_impl._warmup.cache_clear()
+    _complete_query_and_store.device_caches.clear()
+    with kernel_warmup(enabled=True):
+        run(1)
+    grouped_rows = 8 * current_platform().sm_count
+    counts = (
+        1,
+        2,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        127,
+        128,
+        129,
+        255,
+        256,
+        257,
+        511,
+        512,
+        513,
+        1023,
+        1024,
+        grouped_rows - 1,
+        grouped_rows,
+        grouped_rows + 1,
+        2049,
+        4096,
+        8192,
+        16384,
+    )
     with assert_no_cute_compile(), assert_no_triton_compile(_complete_query_and_store):
-        run(1667)
-        run(2049)
+        for rows in counts:
+            run(rows)
+    torch.cuda.synchronize()
