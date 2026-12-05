@@ -31,6 +31,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
     torch_dsv41_cache_quantize,
 )
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.ops.attention.dsv41 import gluon as gluon_backend
 from tokenspeed_kernel.ops.attention.dsv41 import triton as triton_backend
 from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gluon_indexer
@@ -87,11 +88,22 @@ def test_gluon_index_topk_is_selected_on_supported_amd():
 
 @pytest.mark.parametrize(
     ("width", "expected"),
-    [(32768, 256), (131072, 64), (1048576, 8)],
+    [(32768, 4096), (131072, 1024), (1048576, 128)],
 )
-def test_gluon_index_topk_query_tile_bounds_logits(width, expected):
-    assert gluon_indexer._score_query_tile(256, width) == expected
-    assert expected * width * torch.float32.itemsize <= 32 << 20
+def test_gluon_index_topk_query_tile_bounds_logits(monkeypatch, width, expected):
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 512 << 20)
+    assert gluon_indexer._score_query_tile(8192, width) == expected
+    assert expected * width * torch.float32.itemsize <= 512 << 20
+    # A short call is one tile whatever the budget.
+    assert gluon_indexer._score_query_tile(3, width) == 3
+
+
+def test_gluon_index_topk_query_tile_keeps_int32_row_offsets(monkeypatch):
+    # The scorers address logits rows as int32 row * width.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 64 << 30)
+    width = 1 << 20
+    rows = gluon_indexer._score_query_tile(1 << 20, width)
+    assert rows * width < 2**31 <= (rows + 1) * width
 
 
 @pytest.fixture
@@ -104,6 +116,7 @@ def device():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
     # Force multiple score-query tiles so graph replay covers the bounded path.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 256)
     monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 256)
     run_index_scan_graph_oracle(
         device, 1, dtype, None, require, "gluon", rtol=0.1, atol=0.1
@@ -173,6 +186,95 @@ def test_index_topk_gluon_full_above_32k(device, require, monkeypatch):
     assert lengths.item() == 8
     assert blocks.shape == (1, 0)
     assert block_lengths.item() == 0
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 16])
+def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
+    device, require, monkeypatch, candidate_topk
+):
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx1250 keeps 32MiB tiles, 256-query chunks and caller slots")
+    g = torch.Generator(device=device).manual_seed(11)
+    # More queries than the former 256-row chunk cap, over paged request tables.
+    queries, requests, pages, ratio = 300, 3, 6, 2
+    width = pages * 64
+    cache = torch.zeros((pages + 1, 64, 68), dtype=torch.uint8, device=device)
+    keys = torch.randn((width, 128), dtype=torch.bfloat16, device=device, generator=g)
+    dsv41.cache_scatter(
+        keys * 0.1, cache, torch.arange(64, 64 + width, device=device), "index"
+    )
+    # Page 0 is the null page global_slots never resolves.
+    request_tables = torch.stack(
+        [torch.randperm(pages, device=device, generator=g) + 1 for _ in range(requests)]
+    ).to(torch.int32)
+    request_ids = torch.arange(queries, device=device) % requests
+    positions = torch.randint(0, width * ratio, (queries,), device=device, generator=g)
+    table = request_tables[request_ids]
+    visible = ((positions + 1) // ratio).to(torch.int32)
+    q = torch.randn(
+        (queries, 32, 128), dtype=torch.bfloat16, device=device, generator=g
+    )
+    weights = torch.randn(
+        (queries, 32), dtype=torch.bfloat16, device=device, generator=g
+    )
+    name = "launch_gfx950_logits"
+    launch = getattr(gluon_backend, name)
+    tiles = []
+
+    def record(values, scales, w, cache_2d, table, visible, candidates, logits, chunk):
+        tiles.append((logits.data_ptr(), logits.shape))
+        return launch(
+            values, scales, w, cache_2d, table, visible, candidates, logits, chunk
+        )
+
+    monkeypatch.setattr(gluon_backend, name, record)
+
+    def run(slots):
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            64,
+            candidate_topk,
+            8,
+            queries,
+            64,
+            None,
+            None,
+            "gluon",
+            slots=slots,
+        )
+
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 512 << 20)
+    expected = run(None)
+    assert tiles == [(tiles[0][0], (queries, width))]
+    expected_slots = dsv41.global_slots(
+        expected[0], positions, request_ids, request_tables, ratio, cache.shape[0]
+    )
+    assert (expected_slots >= 0).any()
+
+    # Seven-row tiles: every tile reuses the call's single logits buffer.
+    tiles.clear()
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 7 * width * 4)
+    slots = dsv41.SelectionSlots(
+        torch.full((queries, 64), 4444, dtype=torch.int32, device=device),
+        positions,
+        request_ids,
+        request_tables,
+        ratio,
+        cache.shape[0],
+    )
+    actual = run(slots)
+    assert len(tiles) == -(-queries // 7)
+    assert {ptr for ptr, _ in tiles} == {tiles[0][0]}
+    assert [shape[0] for _, shape in tiles] == [7] * (queries // 7) + [queries % 7]
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.testing.assert_close(slots.out, expected_slots, rtol=0, atol=0)
 
 
 def test_index_topk_large_head_count_auto_fallback(device, require):
