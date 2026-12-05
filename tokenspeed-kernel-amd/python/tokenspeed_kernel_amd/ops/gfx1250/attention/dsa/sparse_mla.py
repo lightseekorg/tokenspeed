@@ -83,6 +83,12 @@ _TOPK_HIST_REPLICAS = 4
 # it, the row-bounded plan's per-lane first pass is faster (prefill tiles of
 # real scores, 8192 x 16384: 232.5 -> 185.1 us, 4096 x 32768: 225.4 -> 195.2).
 _TOPK_COMPACT_MIN_COLS = 65536
+# Compacting rows walk their two sweeps on twice the warps and tiles, which
+# doubles the loads in flight of a latency-bound row (history-gather prefill
+# rows of 218k-220k scores: 128 rows 159.6 -> 130.1 us, 384 rows 244.5 ->
+# 219.9 us); the selection and its order are unchanged.
+_TOPK_COMPACT_BLOCK_N = 8192
+_TOPK_COMPACT_NUM_WARPS = 32
 _DECODE_TOPK_BLOCK_N = 8192
 _DECODE_TOPK_NUM_WARPS = 32
 _DECODE_TOPK_WAVES_PER_EU = 1
@@ -2029,6 +2035,8 @@ def _dsa_topk_indices(
         num_warps = _TOPK_NUM_WARPS
         waves_per_eu = _TOPK_WAVES_PER_EU
         if logits.shape[1] >= _TOPK_COMPACT_MIN_COLS:
+            block_n = _TOPK_COMPACT_BLOCK_N
+            num_warps = min(_TOPK_COMPACT_NUM_WARPS, topk // 32)
             hist_replicas = _TOPK_HIST_REPLICAS
             compact_cap = _compact_cap(hist_replicas)
         else:
