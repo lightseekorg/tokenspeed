@@ -2881,7 +2881,8 @@ def gluon_mm_a16w16_largem_gfx1250(
     256 x 256 tiles; fewer rows use it when it needs under half the waves of
     the four-warp 128 x 128 kernel, and that kernel otherwise, unless one wave
     of the general GEMM's dense tiles covers a narrow output (see
-    ``_LARGEM_DENSE_MIN_K``). Each covers the whole output, including ragged M
+    ``_LARGEM_DENSE_MIN_K``) or of the dense kernel's 128 x 128 tiles covers
+    the output. Each covers the whole output, including ragged M
     and N edges, rather than having the caller peel them off into vendor calls.
     """
 
@@ -3029,6 +3030,25 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
                 warp_bases=warp_bases,
                 split_k=split_k,
             )
+        return
+
+    if triton.cdiv(m, 128) * triton.cdiv(n, 128) <= _NUM_CUS:
+        # One wave of the dense kernel's 128 x 128 tiles, on its four-deep
+        # ring, beats this kernel's two buffers by 1.3x (qkvfab at 512 rows,
+        # o_proj at 512, MLA qkv_a at 640); past one wave it loses.
+        _launch_wmma_tdm_dense_tiles(
+            A,
+            B,
+            out,
+            block_m=128,
+            block_n=128,
+            block_k=128,
+            warp_bases=_WARP_BASES_4,
+            split_k=1,
+            num_buffers=4,
+            num_xcds=_LARGEM_NUM_XCDS,
+            partitioned=k >= _DENSE_MID_M_PARTITIONED_MIN_K,
+        )
         return
 
     if m >= _LARGEM_WIDE_M and n >= _LARGEM_WIDE_N:
