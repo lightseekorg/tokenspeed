@@ -247,7 +247,13 @@ class GvrTallWsKernel(GvrMainKernel):
     """
 
     def __init__(
-        self, dtype=cutlass.BFloat16, k: int = 2048, next_n: int = 1, cr_shift: int = 0
+        self,
+        dtype=cutlass.BFloat16,
+        k: int = 2048,
+        next_n: int = 1,
+        cr_shift: int = 0,
+        *,
+        pdl: bool,
     ) -> None:
         assert k in WS_KS, f"the tall-batch engine serves K in {WS_KS}"
         fp32 = dtype is cutlass.Float32
@@ -265,6 +271,7 @@ class GvrTallWsKernel(GvrMainKernel):
             next_n=next_n,
             cr_shift=cr_shift,
             r_const=1,
+            pdl=pdl,
             hint_free=True,
             warp_rank=k == 2048,
             staged_k=0,
@@ -1680,6 +1687,8 @@ class GvrTallWsKernel(GvrMainKernel):
         sfac: Int32,
         sd_en: Int32,
     ):
+        if cutlass.const_expr(self.pdl):
+            C._pdl_wait_and_release()
         K = self.kk
         k = Int32(K)
         NCT = WS_NCT
@@ -2037,7 +2046,11 @@ class GvrTallWsKernel(GvrMainKernel):
         stream,
     ):
         self.kern_ws(logits, out, kv_lens, npad, nrows, aim_base, sfac, sd_en).launch(
-            grid=(grid, 1, 1), block=(self.nt, 1, 1), stream=stream, min_blocks_per_mp=1
+            grid=(grid, 1, 1),
+            block=(self.nt, 1, 1),
+            stream=stream,
+            min_blocks_per_mp=1,
+            use_pdl=self.pdl,
         )
 
 
@@ -2050,7 +2063,9 @@ def grid_of(rows: int, num_sms: int) -> int:
     return -(-rows // -(-rows // num_sms))
 
 
-def get_compiled__tallws(dtype: str, k: int, next_n: int = 1, cr_shift: int = 0):
+def get_compiled__tallws(
+    dtype: str, k: int, next_n: int = 1, cr_shift: int = 0, *, pdl: bool
+):
     """Compiled ``GvrTallWsKernel`` launcher for logits dtype tag ``dtype`` ('f32', 'bf16' or 'f16'),
     K, next_n and cr_shift, cached per key.
 
@@ -2060,11 +2075,13 @@ def get_compiled__tallws(dtype: str, k: int, next_n: int = 1, cr_shift: int = 0)
     logits and out bases are 16-B aligned. The build depends on nothing else: the ring, sample
     buffer, window bins and crossing-bin rank follow from (dtype, K).
     """
-    key = (dtype, int(k), int(next_n), int(cr_shift))
+    key = (dtype, int(k), int(next_n), int(cr_shift), pdl)
     hit = _TALLWS_CACHE.get(key)
     if hit is not None:
         return hit
-    kern = GvrTallWsKernel(_dtype_of(dtype), k, next_n=next_n, cr_shift=cr_shift)
+    kern = GvrTallWsKernel(
+        _dtype_of(dtype), k, next_n=next_n, cr_shift=cr_shift, pdl=pdl
+    )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r2 = cute.sym_int()
     logits_fake = _crt.make_fake_compact_tensor(
