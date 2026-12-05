@@ -22,11 +22,12 @@
 
 Each page holds 64 rows of 128 E4M3 codes, then their 64 FP32 scales; each
 query row and head has one FP32 scale. The selection runs through the
-``dsa_decode_topk`` / ``dsa_prefill_topk`` facades, so these tests also cover
-that E4M3 queries over fp8_scaled pages reach the multi-row scorers. The
-reference scores the dequantized queries and keys in FP32; E4M3 products are
-exact in FP32, so only the summation order differs and the selected sets
-match up to near ties at the k-th score.
+``dsa_decode_topk`` / ``dsa_prefill_topk`` facades: prefill E4M3 queries over
+fp8_scaled pages reach the multi-row scorer by selection, decode ones by
+``override`` (selection gives them the standard-cache scorer, which is faster
+there). The reference scores the dequantized queries and keys in FP32; E4M3
+products are exact in FP32, so only the summation order differs and the
+selected sets match up to near ties at the k-th score.
 """
 
 from __future__ import annotations
@@ -50,8 +51,12 @@ if not is_cdna4():
 
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.standard_cache_logits import (  # isort: skip
     gluon_dsa_decode_topk_fp8_rows_gfx950,
+    gluon_dsa_decode_topk_standard_gfx950,
     gluon_dsa_prefill_topk_fp8_rows_gfx950,
 )
+
+# Decode E4M3 queries select the standard-cache scorer; these tests pin this one.
+_FP8_ROWS_DECODE = "gluon_dsa_decode_topk_fp8_rows_gfx950"
 
 _DEVICE = "cuda"
 _PAGE_SIZE = 64
@@ -192,6 +197,7 @@ def _decode(
         q_scales=q_scales,
         slot_order="selection",
         logits_dtype=torch.float32,
+        override=_FP8_ROWS_DECODE,
     )
 
 
@@ -577,6 +583,7 @@ def test_fp8_pages_decode_cuda_graph_replays_changed_inputs() -> None:
             lens_out=lens_out,
             slot_order="selection",
             logits_dtype=torch.float32,
+            override=_FP8_ROWS_DECODE,
         )
 
     invoke()
@@ -648,3 +655,124 @@ def test_fp8_pages_scorers_do_not_recompile_across_batches() -> None:
         ):
             prefill(prefix_lens, extend_lens)
     torch.cuda.synchronize()
+
+
+def test_fp8_queries_select_the_standard_decode_and_fp8_rows_prefill_scorers() -> None:
+    """Without an override, decode E4M3 queries run the standard-cache scorer
+    (faster than the multi-row one at decode shapes) and prefill ones the
+    multi-row scorer, each selecting the reference's set."""
+    q_len, heads = 4, 32
+    generator = _generator(808)
+    plane, keys = _fp8_pages(160, generator)
+    seq_lens, block_table = _paged_requests(
+        [5000, 2200], num_pages=160, generator=generator
+    )
+    q, q_scales, q_ref = _fp8_query((2 * q_len, heads, _HEAD_DIM), generator)
+    weights = _weights(2 * q_len, heads, torch.bfloat16, generator)
+    workspace = _prefill_workspace([3000], [2 * q_len], num_pages=160, seed=808)
+    with (
+        patch.object(
+            gluon_dsa_decode_topk_standard_gfx950,
+            "run",
+            wraps=gluon_dsa_decode_topk_standard_gfx950.run,
+        ) as standard_decode,
+        patch.object(
+            gluon_dsa_prefill_topk_fp8_rows_gfx950,
+            "run",
+            wraps=gluon_dsa_prefill_topk_fp8_rows_gfx950.run,
+        ) as rows_prefill,
+    ):
+        decoded = dsa_ops.dsa_decode_topk(
+            q,
+            weights,
+            seq_lens,
+            block_table,
+            page_size=_PAGE_SIZE,
+            topk=_TOPK,
+            softmax_scale=_SOFTMAX_SCALE,
+            batch_invariant=False,
+            q_len_per_req=q_len,
+            index_k_cache=plane,
+            q_scales=q_scales,
+            slot_order="selection",
+            logits_dtype=torch.float32,
+        )
+        prefilled = _prefill(q, q_scales, weights, workspace, plane)
+    assert standard_decode.call_count == 1
+    assert rows_prefill.call_count == 1
+    _assert_selection(
+        *decoded, *_expected_decode(q_ref, weights, keys, seq_lens, block_table, q_len)
+    )
+    _assert_selection(*prefilled, *_expected_prefill(q_ref, weights, keys, workspace))
+
+
+def test_fp8_pages_prefill_sorted_slot_order_reorders_the_same_selection() -> None:
+    """``slot_order="sorted"`` returns each row's workspace ids of the
+    ``"selection"`` set in ascending order, empty rows included."""
+    heads = 32
+    generator = _generator(909)
+    plane, _ = _fp8_pages(256, generator)
+    workspace = _prefill_workspace([6000, 0], [20, 6], num_pages=256, seed=909)
+    tokens = workspace[1].numel()
+    q, q_scales, _ = _fp8_query((tokens, heads, _HEAD_DIM), generator)
+    weights = _weights(tokens, heads, torch.bfloat16, generator)
+    slots, starts, ends = workspace
+    ends = ends.clone()
+    ends[-1] = starts[-1]
+
+    def run(order: str) -> tuple[torch.Tensor, torch.Tensor]:
+        return dsa_ops.dsa_prefill_topk(
+            q,
+            weights,
+            slots,
+            starts,
+            ends,
+            topk=_TOPK,
+            softmax_scale=_SOFTMAX_SCALE,
+            batch_invariant=False,
+            index_k_cache=plane,
+            page_size=_PAGE_SIZE,
+            q_scales=q_scales,
+            slot_order=order,
+            logits_dtype=torch.float32,
+        )
+
+    selection, selection_lens = run("selection")
+    ordered, ordered_lens = run("sorted")
+    assert torch.equal(ordered_lens, selection_lens)
+    assert int(selection_lens.max()) == _TOPK and int(selection_lens[-1]) == 0
+    for row, count in enumerate(selection_lens.tolist()):
+        assert torch.equal(
+            ordered[row, :count], torch.sort(selection[row, :count]).values
+        )
+        assert (ordered[row, count:] == -1).all()
+
+
+def test_fp8_pages_prefill_row_tiles_reuse_the_scorer() -> None:
+    """Row tiles of a long prefill: the logits width follows the workspace
+    (any divisibility), and each tile scores its slice of the row bounds at
+    any row offset, all with the scorer compiled once."""
+    heads = 32
+    generator = _generator(1212)
+    plane, keys = _fp8_pages(256, generator)
+
+    def run(prefix: int, extend: int, max_logits_rows: int) -> None:
+        workspace = _prefill_workspace(
+            [prefix], [extend], num_pages=256, seed=prefix + extend
+        )
+        rows = workspace[1].numel()
+        q, q_scales, q_ref = _fp8_query((rows, heads, _HEAD_DIM), generator)
+        weights = _weights(rows, heads, torch.bfloat16, generator)
+        width = workspace[0].numel()
+        actual = _prefill(
+            q, q_scales, weights, workspace, plane, max_logits_rows * width * 4
+        )
+        _assert_selection(*actual, *_expected_prefill(q_ref, weights, keys, workspace))
+
+    run(6000, 48, 16)
+    with assert_no_triton_compile(gluon_dsa_prefill_topk_fp8_rows_gfx950):
+        # Workspace widths of every residue mod 16; tiles of 5 and 3 rows
+        # start at row offsets that are not multiples of 4.
+        run(6001, 22, 5)
+        run(7003, 13, 3)
+        run(5000, 40, 16)
