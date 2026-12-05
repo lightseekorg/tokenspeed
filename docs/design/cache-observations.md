@@ -94,6 +94,12 @@ is the declared import image span, not a claim that every byte was copied by
 prepared state exporters. Empty local ACKs have zero local copy counts and
 cannot prove positive copy activity.
 
+The optional `copy_batch_id` links operations retired by the same local copy
+batch. Its first completion carries `h2d_batch_timing` with the batch's group
+IDs, row counts, payload bytes, backend, and elapsed milliseconds. An
+unsupported timer reports a null duration. Per-operation `l2_bytes` and
+`pool_bytes` remain the physical copy evidence for that request.
+
 The host polls completed CPU dictionaries immediately after the ordinary cache
 ACK poll. Observation polling performs no device queries. Pending or failed
 copy/import operations produce no successful completion. A physical copy can

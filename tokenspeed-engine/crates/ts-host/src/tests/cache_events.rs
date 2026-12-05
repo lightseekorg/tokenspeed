@@ -236,7 +236,8 @@ class CopyBoundary:
             restore_sequence=6, committed_tokens=100, computed_tokens=99, prompt_tokens=60,
             l2_rows=0 if self.zero else 2, l2_bytes=0 if self.zero else 128,
             pool_rows=0 if self.zero else 3, pool_bytes=0 if self.zero else 192,
-            slot_state_image_bytes=0 if self.zero else 16)], self.loss)
+            slot_state_image_bytes=0 if self.zero else 16,
+            copy_batch_id=None, h2d_batch_timing=None)], self.loss)
 plane = CopyBoundary()
 "#;
 
@@ -349,6 +350,36 @@ fn prefix_completion_has_same_context_without_restore_frontier() {
         assert_eq!(record["slot"], 2);
         assert_eq!(record["l2_bytes"], 256);
         assert!(record.get("committed_tokens").is_none());
+    });
+}
+
+#[test]
+fn batch_timing_is_exported_once_without_losing_physical_completions() {
+    interpreter();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        py.run(c"record = dict(kind='prefix_load', op_id=0, request_id='prefix', admission_id=7, request_pool_index=2, slot_generation=3, op_generation=1, l2_rows=4, l2_bytes=256, pool_rows=0, pool_bytes=0, slot_state_image_bytes=0, copy_batch_id=9, h2d_batch_timing=dict(batch_id=9, backend='kernel', group_ids=('kv','state'), rows_by_group=(4,0), bytes=256, elapsed_ms=1.25, status='measured'))", Some(&globals), None).unwrap();
+        let payload = globals.get_item("record").unwrap().unwrap();
+        let record = completion(&payload).unwrap();
+        assert_eq!(record["event"], "prefix_load_completed");
+        assert_eq!(record["copy_batch_id"], 9);
+        assert_eq!(record["h2d_batch_timing"]["rows_by_group"], json!([4, 0]));
+        assert_eq!(record["h2d_batch_timing"]["elapsed_ms"], 1.25);
+        py.run(
+            c"record['h2d_batch_timing']['batch_id'] = 8",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        assert!(completion(&payload).is_err());
+        py.run(c"record['h2d_batch_timing'] = None", Some(&globals), None)
+            .unwrap();
+        let next = completion(&payload).unwrap();
+        assert_eq!(next["copy_batch_id"], 9);
+        assert_eq!(next["h2d_batch_timing"], Value::Null);
+        py.run(c"record['copy_batch_id'] = None", Some(&globals), None)
+            .unwrap();
+        assert_eq!(completion(&payload).unwrap()["l2_bytes"], 256);
     });
 }
 
