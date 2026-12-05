@@ -296,7 +296,8 @@ def _peer_args(**overrides) -> ServerArgs:
     args.peer_prefix_port = 7100
     args.peer_prefix_answer_timeout_ms = 50
     args.peer_prefix_min_fetch_tokens = 256
-    args.peer_prefix_landing_tier = "device"
+    args.peer_prefix_landing_tier = "host"
+    args.peer_prefix_max_host_landing_blocks = None
     args.disaggregation_mode = "null"
     args.enable_kvstore = True
     args.enable_prefix_caching = True
@@ -324,14 +325,16 @@ def test_peer_sharing_runs_with_the_host_tier_and_prefix_caching():
 
 def test_decode_can_serve_device_history_with_l2_disabled():
     _peer_args(
-        disaggregation_mode="decode", enable_kvstore=False
+        disaggregation_mode="decode",
+        enable_kvstore=False,
+        peer_prefix_landing_tier="device",
     ).validate_peer_prefix_options()
 
 
 @pytest.mark.parametrize(
     "role,tier,tp,kvp",
     [
-        ("prefill", "device", 1, 1),
+        ("prefill", "host", 1, 1),
         ("decode", "host", 1, 1),
         ("decode", "device", 2, 1),
         ("decode", "device", 2, 2),
@@ -348,7 +351,7 @@ def test_device_only_serving_requires_a_tp1_decode_device_holder(role, tier, tp,
         args.validate_peer_prefix_options()
 
 
-@pytest.mark.parametrize("tier", [None, "disk"])
+@pytest.mark.parametrize("tier", [None, "disk", "device"])
 def test_peer_sharing_needs_an_explicit_landing_tier(tier):
     with pytest.raises(ValueError, match="--peer-prefix-landing-tier"):
         _peer_args(peer_prefix_landing_tier=tier).validate_peer_prefix_options()
@@ -365,6 +368,15 @@ def test_host_landings_take_a_share_of_the_host_blocks():
         versioned_shards=False,
     )
     host = peer_scheduler_config(landing_tier="host", **common)
+    limited = peer_scheduler_config(
+        landing_tier="host", max_host_landing_blocks=7, **common
+    )
+    assert limited.max_host_landing_blocks == 7
+    for invalid in (0, -1, 101):
+        with pytest.raises(ValueError, match="Host landing limit"):
+            peer_scheduler_config(
+                landing_tier="host", max_host_landing_blocks=invalid, **common
+            )
     assert host.landing_tier == ts.PeerLandingTier.Host
     assert host.max_host_landing_blocks == 50
     assert host.host_ready_timeout_us > 0

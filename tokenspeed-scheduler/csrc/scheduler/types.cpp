@@ -222,7 +222,11 @@ void SchedulerConfig::Validate() const {
         if (enable_l3_storage) {
             throw std::invalid_argument("Scheduler: peer prefix sharing excludes L3 storage");
         }
-        if (peer_config->landing_tier == PeerLandingTier::kHost) {
+        if (role != Role::kD) {
+            if (peer_config->landing_tier != PeerLandingTier::kHost) {
+                throw std::invalid_argument(
+                    "Scheduler: peer prefix readers require Host landing before Device admission");
+            }
             if (!HasHostCache()) {
                 throw std::invalid_argument("Scheduler: peer Host landings need a Host L2 cache");
             }

@@ -1706,13 +1706,13 @@ they complete in its forward, ahead of its row (§1.1). Each carried
 prompt's pages are then pinned until its own transfer is acknowledged, like
 any completed prompt's.
 
-A Device peer hit can be looked up while another prompt runs. Its landing
-allocates destination pages in local prefill policy order. A resident with
-chunks left keeps priority over new landings. While a fetch is in flight,
-only new local prompts that finish in one chunk can join it. After the fetch
-its suffix has ordinary resident priority. Once a prompt hands off to D,
-another landing can use independently available pages while the PD ACK is
-outstanding.
+Peer prefix reads land into Host before admission. Lookup and transfer can
+overlap another prompt's non-final chunk. The landing lease holds the missing
+Host blocks and their dependencies up to the reader's block limit. Once the
+transfer completes, the ordinary first-chunk admission matches the Host
+checkpoint, allocates Device pages and issues its load-back and suffix forward.
+A full landing quota alone does not advance either GDS watermark. Actual cache
+evictions follow the ordinary tier policy.
 
 **Reserve: the decode slot, nothing else.** The completing chunk reserves
 `decode_input_tokens` like every role, because the drafter writes the first

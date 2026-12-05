@@ -6,6 +6,13 @@ peer reads on both single-member and sharded replicas. The current wire,
 publication and DMA retirement rules are documented in
 [Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
+## Implementation status
+
+Peer readers now use Host landing and enter ordinary Device admission after
+publication. Device landing and its adaptive admission have been retired.
+The Device landing sections below describe the original proposal. Current
+admission and overlap rules are in the [scheduler design](../design/scheduler.md).
+
 ## Summary
 
 Let any engine reuse a prefix that another engine, or another attention-DP

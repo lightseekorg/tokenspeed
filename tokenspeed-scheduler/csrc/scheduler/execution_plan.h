@@ -143,11 +143,7 @@ public:
     // receive pulls their KV into the freshly admitted (and sanitized)
     // pages. The model sees the request only after RemotePrefillDone.
     std::optional<ForwardBatch> remote_prefill;
-    // Peer prefix landings admitted this round (fsm::PeerLanding): the
-    // runtime pins each prefix at its holder, reads it into the destination
-    // pages once this plan's page zeroing and copies have run, releases the
-    // pin and reports PeerFetchDone. Like the remote streams, they take no
-    // batch slot or token budget.
+    // Peer reads into reserved Host blocks consume no forward slot or Device pages.
     std::vector<PeerFetchOperation> peer_fetches;
     std::vector<std::pair<std::string, std::string>> peer_local_choices;
 
