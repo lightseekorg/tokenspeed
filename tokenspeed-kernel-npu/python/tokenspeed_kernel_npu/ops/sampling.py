@@ -209,6 +209,8 @@ def prepare_sampling_scores(
 ) -> torch.Tensor:
     """Apply pooled penalties, logit bias, and temperature scaling on Ascend.
 
+    Leaves input logits available for selected-token logprobs.
+
     Uses ``torch.ops.custom.npu_prepare_sampling_scores`` when provided by
     ``flash_ops`` for BF16/FP32 NPU logits, and falls back to the portable
     FP32 Torch implementation otherwise.

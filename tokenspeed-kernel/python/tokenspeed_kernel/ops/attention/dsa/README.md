@@ -836,7 +836,7 @@ The head-sharded KVP prefill gathers every rank's query heads, attends the
 rank's pages with all of them, and sends each head's output and LSE to the
 rank owning the head. Through `dsa_prefill` that takes a relayout of the
 gathered heads to `[tokens, ranks * heads]` and a repack of the partials by
-`dispatch_dcp_attention_partials` (`dsv4/_triton/dcp.py`).
+`dispatch_dcp_attention_partials` (`mla/_triton/dcp.py`).
 `dsa_prefill_dcp_records` skips both. It reads the query rank-major,
 `[ranks, tokens, heads, dim]`, as an all-gather lands it, and returns the
 int32 records `[ranks, tokens, heads, kv_lora_rank / 2 + 1]` that the

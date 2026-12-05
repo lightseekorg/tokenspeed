@@ -56,8 +56,12 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     PreparedIndexQuery,
     SelectionSlots,
 )
-from tokenspeed_kernel.ops.attention.dsv41._metadata import index_logit_rows
+from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    index_logit_rows,
+    tiled_index_logit_bytes,
+)
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group_slots
+from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -86,6 +90,7 @@ __all__ = [
     "index_key_norm_rope_scatter",
     "index_query_rope_weights",
     "index_query_rope_quant",
+    "dense_prefill",
     "selected_attention",
     "selected_attention_fp8",
     "allocate_fp8_output",
@@ -98,6 +103,8 @@ __all__ = [
     "prepare_index_topk",
     "new_index_metadata",
     "index_logit_rows",
+    "tiled_index_logit_bytes",
+    "tiled_index_logits_supported",
     "index_select_all",
     "local_index_supported",
     "index_candidates",
@@ -110,6 +117,7 @@ __all__ = [
     "rope_inplace",
     "rope_weights_inplace",
     "rope_pad_query",
+    "rope_pad_query_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
     "dspark_rows",
@@ -531,6 +539,129 @@ def selected_attention_fp8(
     return result
 
 
+def dense_prefill(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    lens: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    out: torch.Tensor | None,
+    lse: torch.Tensor | None,
+    override: str | None,
+    solution: str | None,
+) -> torch.Tensor:
+    """Run DeepSeek V4.1 selected attention over a dense K/V workspace.
+
+    Args:
+        q: BF16 queries shaped ``[tokens, heads, 512]``.
+        kv: BF16 selected K/V workspace with rows of width 512.
+        indices: Selected workspace row indices shaped ``[tokens, width]``.
+            Negative entries are ignored. Nonnegative entries in each active
+            prefix must be smaller than the number of rows in ``kv``.
+        lens: Valid selected width for each query token.
+        attn_sink: One sink logit per head, or None for a no-sink partial.
+        softmax_scale: Scale applied to query-key dot products.
+        out: Optional output shaped like ``q``.
+        lse: Optional FP32 [tokens, heads] output for natural-log LSE.
+            Partial output requires attn_sink=None; the sink is applied at merge.
+        override: Exact registered kernel name, or None to select one.
+        solution: Registered solution name, or None to select one.
+
+    Returns:
+        BF16 attention output shaped like ``q``.
+    """
+    if q.ndim != 3 or q.shape[0] < 1 or q.shape[-1] != 512:
+        raise ValueError(
+            f"q must have shape [tokens, heads, 512], got {tuple(q.shape)}"
+        )
+    if kv.ndim < 2 or kv.shape[-1] != 512:
+        raise ValueError(f"kv must contain rows of width 512, got {tuple(kv.shape)}")
+    tokens = int(q.shape[0])
+    if indices.ndim != 2 or indices.shape[0] != tokens:
+        raise ValueError("indices must have one row per query token")
+    if lens.ndim != 1 or lens.numel() != tokens:
+        raise ValueError("lens must have one entry per query token")
+    if indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError("indices must have dtype int32 or int64")
+    if lens.dtype not in (torch.int32, torch.int64):
+        raise TypeError("lens must have dtype int32 or int64")
+    if attn_sink is not None and attn_sink.numel() < q.shape[1]:
+        raise ValueError("attn_sink must provide one value per query head")
+    if any(
+        tensor is not None and tensor.device != q.device
+        for tensor in (kv, indices, lens, attn_sink, lse)
+    ):
+        raise ValueError("all selected-attention tensors must share a device")
+    if out is not None and (
+        out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
+    ):
+        raise ValueError("out must match q shape, dtype, and device")
+
+    if lse is not None:
+        if attn_sink is not None:
+            raise ValueError("partial attention LSE requires no sink")
+        if (
+            lse.shape != q.shape[:2]
+            or lse.dtype != torch.float32
+            or not lse.is_contiguous()
+        ):
+            raise ValueError("lse must be contiguous FP32 [tokens, heads]")
+
+    signature = format_signature(
+        q=dense_tensor_format(q.dtype), kv=dense_tensor_format(kv.dtype)
+    )
+    traits = {
+        "num_q_heads": int(q.shape[1]),
+        "head_dim": int(q.shape[-1]),
+        "selected_width": int(indices.shape[-1]),
+        "cache_layout": "dense_workspace",
+        "metadata_dtypes": frozenset({indices.dtype, lens.dtype}),
+        "sinks": attn_sink is not None,
+    }
+    if lse is not None:
+        traits["return_lse"] = True
+    kernel = select_kernel(
+        "attention",
+        "dsv41_dense_prefill",
+        signature,
+        traits=traits,
+        solution=solution,
+        override=override,
+    )
+    shape_params = {
+        "tokens": int(q.shape[0]),
+        "num_heads": int(q.shape[1]),
+        "head_dim": int(q.shape[2]),
+        "selected_width": int(indices.shape[-1]),
+        "kv_rows": int(kv.numel() // q.shape[-1]),
+    }
+    ShapeCapture.get().record(
+        "attention",
+        "dsv41_dense_prefill",
+        kernel.name,
+        q.dtype,
+        shape_params,
+    )
+    with kernel_scope(
+        "attention",
+        "dsv41_dense_prefill",
+        q.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            q=q,
+            kv=kv,
+            indices=indices,
+            lens=lens,
+            attn_sink=attn_sink,
+            softmax_scale=softmax_scale,
+            out=out,
+            **({"lse": lse} if lse is not None else {}),
+        )
+
+
 def selected_attention(
     q: torch.Tensor,
     swa_cache: torch.Tensor,
@@ -756,6 +887,21 @@ def prefill_indexer_batching_supported(index_row_bytes: int) -> bool:
     return is_native_indexer_available() and is_deep_select_available()
 
 
+def tiled_index_logits_supported(index_row_bytes: int) -> bool:
+    """Return whether MXFP4 Full rows score in tiled_index_logit_bytes tiles.
+
+    Args:
+        index_row_bytes: Packed index-cache row size; 68 denotes MXFP4.
+
+    Returns:
+        True on CDNA4 (gfx950), whose AMD Gluon indexer bounds each FP32
+        logits tile by TOKENSPEED_PREFILL_INDEX_LOGITS_MB.
+    """
+    from tokenspeed_kernel.platform import current_platform
+
+    return index_row_bytes == 68 and current_platform().is_cdna4
+
+
 def index_topk(
     index_q: torch.Tensor | IndexQueryInput | PreparedIndexQuery,
     weights: torch.Tensor,
@@ -813,7 +959,8 @@ def index_topk(
         slots: SelectionSlots covering the T query rows, or None (default)
             for no slots. Its out then receives global_slots of the selected
             row IDs. The Blackwell native selection resolves them in its
-            finishing kernel; other kernels run global_slots after selecting.
+            finishing kernel and AMD Gluon on CDNA4 writes them into out
+            after selecting; other kernels run global_slots after selecting.
 
     Returns:
         (logical_row_ids, row_lengths, candidate_block_ids, candidate_lengths).
@@ -851,9 +998,11 @@ def index_topk(
     and their cleaned copy can coexist. Hopper retains its 32MiB paged /
     128MiB broadcast budgets. Packed history is gathered once per call and Q
     is packed once; no payload survives the call. For unsharded
-    68-byte MXFP4 caches, AMD Gluon Full similarly caps each FP32 logits query
-    tile at 32MiB instead of limiting history width; Reindex scores only the
-    candidate rows.
+    68-byte MXFP4 caches, AMD Gluon Full caps each FP32 logits query tile
+    instead of limiting history width, reusing one tile buffer per call: at
+    tiled_index_logit_bytes (TOKENSPEED_PREFILL_INDEX_LOGITS_MB, 512MiB when
+    unset) on CDNA4, and at 32MiB over 256-query chunks on gfx1250. Reindex
+    scores only the candidate rows.
     Blackwell Reindex uses DeepGEMM's native sparse MQA scorer when the index
     page stride is a multiple of 512 bytes. It reads the owner's cache directly,
     with BF16 head weights, weighted head reduction and logits. DeepSelect
@@ -1267,6 +1416,64 @@ def rope_pad_query(
         solution=solution,
     )
     return kernel(values, positions, cos_sin_cache)
+
+
+def rope_pad_query_swa_scatter(
+    values: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    swa: torch.Tensor,
+    swa_positions: torch.Tensor,
+    swa_cos_sin_cache: torch.Tensor,
+    swa_cache: torch.Tensor,
+    slots: torch.Tensor,
+    cache_format: str,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    heads_out: int | None,
+    solution: str | None,
+) -> torch.Tensor:
+    """:func:`rope_pad_query` and :func:`swa_rope_scatter` (without ``out``)
+    of the same decode tokens in one launch, each bit for bit.
+
+    Args:
+        values, positions, cos_sin_cache: As :func:`rope_pad_query`.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As :func:`swa_rope_scatter`'s ``values``,
+            ``positions``, ``cos_sin_cache``, ``cache``, ``slots``,
+            ``cache_format``, ``norm_weight`` and ``norm_eps``; a SWA row a
+            query token.
+        heads_out: None for :func:`rope_pad_query`'s 64 or 128 heads, or the
+            heads of the output (at least the query's; past them, zeros).
+        solution: Optional registered implementation restriction.
+
+    Returns:
+        :func:`rope_pad_query`'s padded queries.
+    """
+    _validate_rope(values, positions, cos_sin_cache)
+    if values.ndim != 3 or values.shape[-1] != 512 or not 1 <= values.shape[1] <= 128:
+        raise ValueError("Padded V4.1 queries require [tokens,1..128 heads,512]")
+    kernel = select_kernel(
+        "attention",
+        "dsv41_rope_pad_query_swa_scatter",
+        format_signature(values=dense_tensor_format(values.dtype)),
+        traits={},
+        solution=solution,
+    )
+    return kernel(
+        values,
+        positions,
+        cos_sin_cache,
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
+        heads_out,
+    )
 
 
 def rope_quantize_fp8_grouped(
@@ -1901,6 +2108,7 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.kvp  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41._triton.dense_prefill  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402,F401

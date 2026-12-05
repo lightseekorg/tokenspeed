@@ -39,6 +39,7 @@ from tokenspeed.runtime.execution.slot_state import (
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -611,6 +612,15 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+
+    @override
+    def on_target_weights_updated(self) -> None:
+        """Re-quantize the draft's FP8 copy of the shared head
+        (``--speculative-draft-lm-head-quantization``) in place."""
+        super().on_target_weights_updated()
+        lm_head = self.draft_model_runner.model.lm_head
+        if isinstance(lm_head, Fp8WeightOnlyLMHead):
+            lm_head.requantize()
 
     def __init__(
         self,

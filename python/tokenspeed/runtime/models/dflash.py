@@ -936,6 +936,25 @@ def get_dflash_attention_window_sink(config: Any) -> int:
     return int(sink)
 
 
+def get_dflash_window_tokens(config: Any, num_layers: int) -> int | None:
+    """The tokens a draft whose ``num_layers`` layers all slide reads: its
+    window and the row reading it.
+
+    None when a layer reads the whole history, the window keeps a sink, or
+    ``layer_types`` does not label every layer: such a draft needs its full
+    history kept.
+    """
+    layer_types = get_dflash_layer_types(config)
+    if (
+        not layer_types
+        or len(layer_types) != num_layers
+        or any(layer_type != "sliding_attention" for layer_type in layer_types)
+        or get_dflash_attention_window_sink(config)
+    ):
+        return None
+    return get_dflash_attention_sliding_window_size(config) + 1
+
+
 def _get_dflash_layer_sliding_window(config, layer_id: int) -> int:
     layer_types = get_dflash_layer_types(config)
     if layer_types is None:

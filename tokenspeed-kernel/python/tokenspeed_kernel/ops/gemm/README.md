@@ -3,6 +3,19 @@
 TRT-LLM's DeepSeek V3 fused-A projection and cuBLASLt NVFP4 GEMM provider are
 built into tokenspeed-kernel's CUDA extension, adapted from TensorRT-LLM.
 
+## BF16 projection-add3
+
+`kimi3_latent_projection_add3` selects `cute_dsl` automatically for Blackwell
+BF16 inputs with the TMA-required alignment. Explicit `solution="cute_dsl"`
+selects the same implementation. `thirdparty/cute_dsl/linear_add3.py` launches
+a CUTLASS-based projection with two residual additions, using the MLA GEMM+gate
+pipeline as its foundation.
+The projection rounds to BF16 before FP32 residual additions and the BF16 store.
+The launcher selects tiles and residual loads from the row count and GEMM aspect
+ratio. Startup kernel warmup compiles and loads the finite configurations for
+each model weight; row counts and strides remain runtime arguments. The launcher
+honors the process PDL setting.
+
 ## Blackwell block-FP8 automatic selection
 
 For standard FP32-scaled 128x128 block-FP8 GEMM on SM10x, automatic selection
@@ -43,7 +56,11 @@ therefore remains eligible for optimized GEMM; prequantized strided FP8 operands
 still require a compatible fallback.
 The same applies to UE8M0 group-32 online quantization when the dense input
 has unit inner stride; that quantizer supports row strides and emits contiguous
-FP8 values.
+FP8 values. A kernel with the `a16_activations` feature takes the 16-bit rows
+instead and `mm` skips the quantizer: on gfx950 the FP32-scaled block GEMM
+(`gluon_mm_fp8_blockscale_gfx950`) quantizes them itself, bitwise as the
+token-group quantizer does, in its decode kernel at the shapes where that
+measured faster (AMD ops README).
 
 Output and scale constraints differ by backend. CuTe-DSL and DeepGEMM require
 a contiguous output; CuTe-DSL also requires 16-byte alignment. Triton writes
