@@ -1142,6 +1142,13 @@ shutdown it drops graphs and attempts every registered owner's `close()` before
 closing peer weights. Each owner is responsible for fencing remote readers
 before releasing shared storage. Collectives inside a hook must be entered in
 the same order on all participating ranks, including its error paths.
+The host collects owner errors and continues through later owners so their
+collectives run in order on all participating ranks. A graph-release or owner-hook
+failure on any rank fails the transition on every rank, with healthy ranks raising after
+the world Gloo agreement and before subsequent collectives.
+The host retries these failures on all ranks together using the snapshotted
+projections and owners, but failures during subsequent host projection
+collectives or graph capture cannot be retried on an individual rank.
 
 Other regions still resume locally. A pending collective resume refuses a
 second memory resume until it finishes.

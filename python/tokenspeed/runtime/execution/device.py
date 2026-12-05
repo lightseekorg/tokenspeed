@@ -1198,6 +1198,7 @@ class DeviceHandle:
                 _raise_lifecycle_errors(
                     "release", owner_errors, _any_rank(bool(owner_errors))
                 )
+                # Coordinated retry ends here: projection release cannot retry rank-locally.
                 for runner, _ in projections:
                     runner.release_dp_linear_communication()
                 self._comm_workspaces_released = True
@@ -1227,6 +1228,7 @@ class DeviceHandle:
             _raise_lifecycle_errors(
                 "restore", owner_errors, _any_rank(bool(owner_errors))
             )
+            # Coordinated retry ends here: projection setup and capture cannot retry rank-locally.
             for runner, capacity in self._released_dp_projections:
                 runner.prepare_dp_linear_communication(capacity)
             with torch.random.fork_rng(devices=[self._forward_device.index]):

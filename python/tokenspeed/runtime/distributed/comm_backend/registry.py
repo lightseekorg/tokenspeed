@@ -69,8 +69,10 @@ class CommLifecycleOwner(Protocol):
     Register in the same collective order on participating ranks. Both release()
     and restore() must be idempotent from any intermediate state. A failed
     release() may be retried, and restore() may run on an owner whose release()
-    failed or never ran. Registration changes belong to quiescent
-    setup/teardown, after disposing graphs that reference a removed owner.
+    failed or never ran. close() must succeed from any state because
+    DeviceHandle.shutdown_model may call it while asleep after release() or
+    after a failed release() or restore(). Registration changes belong to
+    quiescent setup/teardown, after disposing graphs that reference a removed owner.
     """
 
     def release(self) -> None: ...
