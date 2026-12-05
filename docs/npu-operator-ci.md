@@ -100,8 +100,10 @@ For an organization runner scale set, register at organization scope and grant t
 If no available runner has the required label, the job waits for scheduling and cannot execute runtime checks.
 The image must provide Python, PyYAML, PyTorch, TorchNPU, Triton Ascend, and a compatible CANN environment on `PATH` before the runner starts.
 Model runner images can also preinstall runtime dependencies, Rust, and the engine's declared build requirements and advertise `NPU_CI_PREINSTALLED=1`.
+Images advertising this marker must also provide ccache 4.5 or newer.
 The model workflow resolves build requirements before computing the existing source/environment wheel key, restores a matching Actions cache into `RUNNER_TEMP`, and saves only a successfully imported wheel under that exact key.
 The `Ascend NPU Model Tests` push-to-main job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
+On a wheel miss, the model workflow restores a job-local ccache for CMake's C/C++ compilation, including the scheduler and xgrammar. A matching build environment can reuse unchanged objects across source revisions; compiler, flags, source and header checks remain enabled. The cache is capped at 256 MB, uses the same fork isolation as the wheel cache, and reports per-job hits and misses. Rust compilation is unaffected.
 An image can expose a separate EvalScope 1.15.1 environment through `EVALSCOPE_VENV`; the model task validates and reuses it. Older images keep the task-local installation path.
 The workflow checks NPU availability before checkout. Installing the runner alone is insufficient.
 The deployment must provide an exclusive NPU allocation for the entire job and account for workloads outside its scheduler; do not use unreserved host devices.

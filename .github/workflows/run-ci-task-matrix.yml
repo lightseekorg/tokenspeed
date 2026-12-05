@@ -74,6 +74,7 @@ jobs:
           NPU_RUNNER_LABEL: ${{ matrix.runner }}
           NPU_REPOSITORY: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
           TASK_NAME: ${{ matrix.name }}
+          TASK_TYPE: ${{ matrix.type }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_SERVER_URL" = https://github.com ]] || { echo 'Unsupported GitHub server' >&2; exit 1; }
@@ -100,8 +101,15 @@ jobs:
           echo 'PYTHONDONTWRITEBYTECODE=1' >> "$GITHUB_ENV"
           echo 'PYTHONUNBUFFERED=1' >> "$GITHUB_ENV"
           echo "NPU_CI_PREINSTALLED=${NPU_CI_PREINSTALLED:-0}" >> "$GITHUB_ENV"
-          if [ "${NPU_CI_PREINSTALLED:-0}" = 1 ]; then
+          if [ "${NPU_CI_PREINSTALLED:-0}" = 1 ] && [ "$TASK_TYPE" = eval ]; then
             echo "CI_WHEEL_CACHE_DIR=$RUNNER_TEMP/npu-engine-wheels" >> "$GITHUB_ENV"
+            echo "CCACHE_DIR=$RUNNER_TEMP/npu-engine-ccache" >> "$GITHUB_ENV"
+            echo "CCACHE_BASEDIR=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
+            echo 'CCACHE_MAXSIZE=256M' >> "$GITHUB_ENV"
+            echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/npu-engine-ccache-stats.log" >> "$GITHUB_ENV"
+            echo 'CMAKE_C_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
+            echo 'CMAKE_CXX_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
           fi
 
       - name: Checkout code
@@ -200,6 +208,7 @@ jobs:
           key = cache_key(workspace, requirements)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"key={key}\n")
+              output.write(f"environment={key.split('-', 1)[0]}\n")
           PYTHON
 
       - name: Restore NPU engine wheel
@@ -209,6 +218,15 @@ jobs:
         with:
           path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
           key: npu-engine-v1-${{ steps.npu-engine-key.outputs.key }}
+
+      - name: Restore NPU compiler cache
+        id: npu-ccache
+        if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: npu-engine-ccache-v1-${{ steps.npu-engine-key.outputs.key }}
+          restore-keys: npu-engine-ccache-v1-${{ steps.npu-engine-key.outputs.environment }}-
 
       - name: Install CI task
         if: env.IS_NPU_RUNNER != 'true' || matrix.type == 'eval'
@@ -223,6 +241,15 @@ jobs:
             --only-stage install \
             --keep-runner-state \
             --result-json .ci-artifacts/result.json
+
+      - name: Report NPU compiler cache
+        if: always() && steps.npu-ccache.outcome == 'success'
+        run: |
+          if [ -f "$CCACHE_STATSLOG" ]; then
+            ccache --show-log-stats
+          else
+            echo 'No C/C++ compilation was needed.'
+          fi
 
       - name: Check NPU engine cache publication
         id: npu-engine-publish
@@ -241,6 +268,13 @@ jobs:
         with:
           path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
           key: ${{ steps.npu-engine-cache.outputs.cache-primary-key }}
+
+      - name: Save NPU compiler cache
+        if: steps.npu-engine-publish.outputs.ready == 'true' && steps.npu-ccache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.npu-ccache.outputs.cache-primary-key }}
 
       - name: Save MI450 simulator cache
         # Keep disabled while the simulator toolchain is baked into the
