@@ -103,13 +103,27 @@ jobs:
           echo "NPU_CI_PREINSTALLED=${NPU_CI_PREINSTALLED:-0}" >> "$GITHUB_ENV"
           if [ "${NPU_CI_PREINSTALLED:-0}" = 1 ] && [ "$TASK_TYPE" = eval ]; then
             echo "CI_WHEEL_CACHE_DIR=$RUNNER_TEMP/npu-engine-wheels" >> "$GITHUB_ENV"
-            echo "CCACHE_DIR=$RUNNER_TEMP/npu-engine-ccache" >> "$GITHUB_ENV"
+            echo "CCACHE_DIR=$RUNNER_TEMP/npu-engine-compiler-cache/ccache" >> "$GITHUB_ENV"
             echo "CCACHE_BASEDIR=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
             echo 'CCACHE_MAXSIZE=256M' >> "$GITHUB_ENV"
             echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
             echo "CCACHE_STATSLOG=$RUNNER_TEMP/npu-engine-ccache-stats.log" >> "$GITHUB_ENV"
             echo 'CMAKE_C_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
             echo 'CMAKE_CXX_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
+            # Older prepared images have only ccache; keep them usable.
+            if command -v sccache >/dev/null 2>&1; then
+              test "$(sccache --version)" = 'sccache 0.21.0'
+              echo "RUSTC_WRAPPER=$(realpath "$(command -v sccache)")" >> "$GITHUB_ENV"
+              echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+              echo "SCCACHE_DIR=$RUNNER_TEMP/npu-engine-compiler-cache/sccache" >> "$GITHUB_ENV"
+              echo 'SCCACHE_CACHE_SIZE=512M' >> "$GITHUB_ENV"
+              echo "SCCACHE_BASEDIRS=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
+              echo 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH' >> "$GITHUB_ENV"
+              echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/npu-engine-sccache.sock" >> "$GITHUB_ENV"
+              echo 'SCCACHE_IDLE_TIMEOUT=0' >> "$GITHUB_ENV"
+            else
+              echo 'This runner image has no sccache; Rust compilation remains uncached.'
+            fi
           fi
 
       - name: Checkout code
@@ -220,13 +234,18 @@ jobs:
           key: npu-engine-v1-${{ steps.npu-engine-key.outputs.key }}
 
       - name: Restore NPU compiler cache
-        id: npu-ccache
+        id: npu-compiler-cache
         if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: npu-engine-ccache-v1-${{ steps.npu-engine-key.outputs.key }}
-          restore-keys: npu-engine-ccache-v1-${{ steps.npu-engine-key.outputs.environment }}-
+          path: ${{ runner.temp }}/npu-engine-compiler-cache
+          key: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.key }}
+          restore-keys: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.environment }}-
+
+      - name: Start NPU Rust compiler cache
+        id: npu-sccache-start
+        if: steps.npu-compiler-cache.outcome == 'success' && env.SCCACHE_DIR != ''
+        run: sccache --start-server
 
       - name: Install CI task
         if: env.IS_NPU_RUNNER != 'true' || matrix.type == 'eval'
@@ -243,13 +262,18 @@ jobs:
             --result-json .ci-artifacts/result.json
 
       - name: Report NPU compiler cache
-        if: always() && steps.npu-ccache.outcome == 'success'
+        if: always() && steps.npu-compiler-cache.outcome == 'success'
         run: |
           if [ -f "$CCACHE_STATSLOG" ]; then
             ccache --show-log-stats
           else
             echo 'No C/C++ compilation was needed.'
           fi
+
+      - name: Report and stop NPU Rust compiler cache
+        id: npu-sccache-stop
+        if: always() && steps.npu-sccache-start.outcome == 'success'
+        run: sccache --stop-server
 
       - name: Check NPU engine cache publication
         id: npu-engine-publish
@@ -270,11 +294,11 @@ jobs:
           key: ${{ steps.npu-engine-cache.outputs.cache-primary-key }}
 
       - name: Save NPU compiler cache
-        if: steps.npu-engine-publish.outputs.ready == 'true' && steps.npu-ccache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        if: steps.npu-engine-publish.outputs.ready == 'true' && steps.npu-compiler-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true' && (env.SCCACHE_DIR == '' || steps.npu-sccache-stop.outcome == 'success')
         uses: actions/cache/save@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ steps.npu-ccache.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/npu-engine-compiler-cache
+          key: ${{ steps.npu-compiler-cache.outputs.cache-primary-key }}
 
       - name: Save MI450 simulator cache
         # Keep disabled while the simulator toolchain is baked into the
