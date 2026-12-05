@@ -314,10 +314,12 @@ def test_capacity_scrub_compiles_nothing_new_across_forwards():
             checkpoints=None,
             allow_empty_slots=False,
         )
-        rows = torch.ones(bucket, 96, device="cuda", dtype=torch.bfloat16)
-        metadata.scrub_padding(rows)
+        # Column views of one projection, grouped in one launch as the KDA prologue scrubs them.
+        projection = torch.ones(bucket, 144, device="cuda", dtype=torch.bfloat16)
+        group = (projection[:, :96], projection[:, 96:128], projection[:, 128:])
+        metadata.scrub_padding(*group)
         live = sum(lengths)
-        assert rows[:live].eq(1).all() and rows[live:].eq(0).all()
+        assert projection[:live].eq(1).all() and projection[live:].eq(0).all()
 
     scrub([3], 8)
     with _kernel_test_utils().assert_no_triton_compile(_zero_rows_from_kernel):
