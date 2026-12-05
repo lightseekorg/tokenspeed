@@ -2982,11 +2982,11 @@ _ABSORB_MAX_TOKENS = 64
 def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
     """Whether :func:`index_k_layernorm_scatter_and_pack_query` can absorb the
     MLA query (``mla_absorb``), ``bmm(q_nope.transpose(0, 1),
-    w_kc.transpose(1, 2))``, on gfx950.
+    w_kc.transpose(1, 2))``, on gfx950 or gfx1250.
 
-    The absorb sums each output as one chain of 16x16x32 MFMAs over K in
-    order, so it matches a ``bmm`` that sums the same way (Kimi-K3.1's at TP8)
-    bit for bit for finite ``q_nope`` rows.
+    The absorb sums each output as one chain of 16x16x32 MFMAs (WMMAs on
+    gfx1250) over K in order, so it matches a ``bmm`` that sums the same way
+    (Kimi-K3.1's at TP8) bit for bit for finite ``q_nope`` rows.
 
     Args:
         q_nope: ``[tokens, heads, K]`` BF16 query part with unit inner stride.
@@ -2995,8 +2995,9 @@ def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
     if q_nope.ndim != 3 or w_kc.ndim != 3:
         return False
     tokens, heads, k = q_nope.shape
+    platform = current_platform()
     return (
-        current_platform().is_cdna4
+        (platform.is_cdna4 or platform.is_cdna5)
         and 0 < tokens <= _ABSORB_MAX_TOKENS
         and q_nope.dtype == w_kc.dtype == torch.bfloat16
         and w_kc.shape[:2] == (heads, k)

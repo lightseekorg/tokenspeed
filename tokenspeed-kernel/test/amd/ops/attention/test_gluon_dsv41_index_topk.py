@@ -592,8 +592,8 @@ def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
     ids=["pack", "mla-absorb", "mla-unfolded"],
 )
 def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, absorb):
-    if absorb and not current_platform().is_cdna4:
-        pytest.skip("GFX950 MLA query absorb")
+    if absorb and not (current_platform().is_cdna4 or current_platform().is_cdna5):
+        pytest.skip("GFX950 and GFX1250 MLA query absorb")
     torch.manual_seed(257)
     heads, nope, rope, rank = 12, 128, 64, 512
     slots = torch.randperm(256, device=device)[:rows]
