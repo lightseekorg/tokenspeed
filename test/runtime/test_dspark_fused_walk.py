@@ -90,24 +90,28 @@ def _fused_walk(base, latent_table, bias_weight, anchor, shards, reduce_max=Fals
     return tokens[0]
 
 
-def _weights(vocab, seed, scale=0.05):
+def _weights(vocab, seed, scale=0.05, rank=RANK):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     latent_table = torch.randn(
-        (vocab, RANK), generator=gen, device="cuda", dtype=torch.bfloat16
+        (vocab, rank), generator=gen, device="cuda", dtype=torch.bfloat16
     )
     bias_weight = (
-        torch.randn((vocab, RANK), generator=gen, device="cuda", dtype=torch.bfloat16)
+        torch.randn((vocab, rank), generator=gen, device="cuda", dtype=torch.bfloat16)
         * scale
     )
     return latent_table, bias_weight, gen
 
 
+# K3's drafter has a rank-256 Markov head, one dot step on CDNA5.
+@pytest.mark.parametrize("rank", [RANK, 256])
 @pytest.mark.parametrize("reduce_max", [False, True])
 @pytest.mark.parametrize("rows", [3, 33, 80, 160])
 @pytest.mark.parametrize("shards", [1, 4])
-def test_the_fused_walk_matches_the_generic_walk(rows, shards, reduce_max) -> None:
+def test_the_fused_walk_matches_the_generic_walk(
+    rows, shards, reduce_max, rank
+) -> None:
     vocab, positions = 4096, 7
-    latent_table, bias_weight, gen = _weights(vocab, seed=rows * 10 + shards)
+    latent_table, bias_weight, gen = _weights(vocab, seed=rows * 10 + shards, rank=rank)
     base = (
         torch.randn(
             (positions, rows, vocab), generator=gen, device="cuda", dtype=torch.bfloat16
