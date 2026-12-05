@@ -149,6 +149,7 @@ def _runner(
         token_to_kv_pool=target_pool,
         input_buffers=object(),
         config=config if config is not None else _config(),
+        requires_forward_coordination=False,
         draft_attn_backend=target_backend if shared_backend else Backend(),
         draft_token_to_kv_pool=draft_pool,
         drafter=drafter,

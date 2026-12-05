@@ -35,6 +35,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution import model_executor as module  # noqa: E402
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
@@ -89,7 +90,9 @@ def _executor(monkeypatch, log, *, with_draft: bool):
         max_req_pool_size=3,
         state_checkpoint_in_forward=False,
     )
-    executor.model_runner = SimpleNamespace(model="target model")
+    executor.model_runner = SimpleNamespace(
+        model="target model", mapping=Mapping(rank=0, world_size=1)
+    )
     executor.attn_backend = _Holder("target", log)
     executor.token_to_kv_pool = _pool("probe")
     executor._cache_runtime_contract = "probe contract"
