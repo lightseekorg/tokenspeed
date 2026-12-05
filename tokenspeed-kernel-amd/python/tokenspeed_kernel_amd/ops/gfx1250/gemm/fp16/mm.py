@@ -980,9 +980,12 @@ def _dense_mid_m_tiles(
     ):
         return 64, 32, 256, _WARP_BASES_4, _DENSE_BUFFERS
     row_tiles = triton.cdiv(m, 128)
-    for block_n in (128, 64):
-        if row_tiles * triton.cdiv(n, block_n) >= _DENSE_MID_M_MIN_PROGRAMS:
-            return 128, block_n, 128, _WARP_BASES_8, 4
+    # 128 x 128 tiles run a 64 x 64 block per warp on four warps: 1.15x over
+    # eight warps' 32 x 64 blocks on the 7168-deep qkvfab at 384-511 rows.
+    if row_tiles * triton.cdiv(n, 128) >= _DENSE_MID_M_MIN_PROGRAMS:
+        return 128, 128, 128, _WARP_BASES_4, 4
+    if row_tiles * triton.cdiv(n, 64) >= _DENSE_MID_M_MIN_PROGRAMS:
+        return 128, 64, 128, _WARP_BASES_8, 4
     return 128, 32, 128, _WARP_BASES_4, 6
 
 
