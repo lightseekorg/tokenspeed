@@ -2671,6 +2671,13 @@ def mv_rmsnorm_gated_sigmoid(
     return kernel(x, gate, norm_weight, weight, out, eps)
 
 
+# Each one-launch RMSNorm GEMV and the mv kernel whose product it reproduces.
+_RMSNORM_GEMVS = {
+    "gluon_rmsnorm_gemv_a16w16_gfx950": "gluon_gemv_a16w16_gfx950",
+    "gluon_wmma_dense_rmsnorm_gemv_gfx1250": "gluon_wmma_dense_gemv_gfx1250",
+}
+
+
 def _select_mv_rmsnorm(
     x: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -2731,7 +2738,8 @@ def _select_mv_rmsnorm(
         False,
         *_mv_alignment(x, weight, None),
     )
-    if gemv is not registry.get_impl("gluon_gemv_a16w16_gfx950"):
+    reproduced = _RMSNORM_GEMVS.get(kernel.name)
+    if reproduced is None or gemv is not registry.get_impl(reproduced):
         return None
     return kernel
 
