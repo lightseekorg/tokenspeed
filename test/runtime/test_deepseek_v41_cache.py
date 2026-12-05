@@ -4056,6 +4056,27 @@ def test_index_scratch_charges_only_the_scorers_a_role_runs(monkeypatch):
     )
 
 
+def test_cdna4_index_scratch_reserves_one_tiled_logits_tile(monkeypatch):
+    # CDNA4 Gluon scores 65,536 prefill rows over 512 columns in FP32 tiles of
+    # TOKENSPEED_PREFILL_INDEX_LOGITS_MB, with 8-row block maxima beside them.
+    recipe = _index_scratch_recipe(max_query_tokens=65536)
+    recipe.server_args.disaggregation_mode = "prefill"
+
+    def workspace(budget_mb):
+        monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", budget_mb << 20)
+        return recipe.workspace_bytes()
+
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(dsv41, "tiled_index_logits_supported", lambda _: True)
+    # A 64-MiB tile already outgrows every other scorer's scratch here; the
+    # whole 128-MiB call fits the larger budget.
+    assert workspace(128) - workspace(64) == (64 << 20) * 9 // 8
+    assert workspace(1024) == workspace(128)
+    # Other platforms never run the tiled scorer and reserve nothing for it.
+    monkeypatch.setattr(dsv41, "tiled_index_logits_supported", lambda _: False)
+    assert workspace(128) == workspace(64)
+
+
 def test_index_scratch_charges_candidate_scoring_only_with_reindex_layers():
     # 2**20 candidate blocks make candidate-only scoring outgrow the portable
     # scratch; a model whose index sources are its KV owners has no Reindex.

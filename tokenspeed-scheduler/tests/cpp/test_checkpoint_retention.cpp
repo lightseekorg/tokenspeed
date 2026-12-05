@@ -345,14 +345,23 @@ bool Holds(const CacheCoordinator& cache, const BlockPool& pool, const Checkpoin
            cache.GroupPrefixIndex(1).Contains(pool, CacheKey{.group_id = 1, .content_hash = point.Hash()});
 }
 
-// Admits a new request into a full Device: it takes two fresh blocks per
-// State group, so two checkpoints leave. Returns which of `points` stayed.
+// Admits a new request into a full Device with an extra in-forward checkpoint
+// block: it takes two fresh blocks per State group, so two checkpoints leave.
+// Returns which of `points` stayed.
 std::vector<bool> AdmitIntoFullDevice(CacheCoordinator& cache, BlockPool& device,
                                       std::initializer_list<const Checkpoint*> points) {
     std::vector<CacheBlockRef> pins;
     while (device.NumEmptyLcmBlocks() > 0) pins.push_back(device.AcquireBlock(0));
     std::vector<BlockTable> incoming(2);
-    EXPECT_TRUE(AdmitForTest(cache, incoming, 0));
+    std::vector<GroupDemand> demands{
+        GroupDemand{.table = &incoming[0], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}},
+        GroupDemand{.table = &incoming[1], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}},
+    };
+    EXPECT_TRUE(cache
+                    .Admit(cache.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                           /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
+                           /*session_id=*/{}, /*cache_group_id=*/{})
+                    .has_value());
     EXPECT_EQ(incoming[0].NumBlocks(), 2);
     std::vector<bool> kept;
     for (const Checkpoint* point : points) kept.push_back(Holds(cache, device, *point));

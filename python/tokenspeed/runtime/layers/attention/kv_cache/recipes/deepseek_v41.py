@@ -302,6 +302,8 @@ class DeepseekV41Recipe(CacheRecipe):
         from tokenspeed_kernel.ops.attention.dsv41 import (
             index_logit_rows,
             prefill_indexer_batching_supported,
+            tiled_index_logit_bytes,
+            tiled_index_logits_supported,
         )
 
         max_bs = self.attn_config.max_bs
@@ -398,6 +400,18 @@ class DeepseekV41Recipe(CacheRecipe):
             min(32 << 20, decode_rows * decode_columns * 4) if decodes else 0,
             decode_rows * decode_columns * 2 if decodes else 0,
         )
+        # CDNA4 scores MXFP4 rows on AMD Gluon: one FP32 logits tile
+        # (TOKENSPEED_PREFILL_INDEX_LOGITS_MB) plus its block maxima, over a
+        # prefill call's rows or the whole decode batch.
+        tiled_scores = (
+            max(
+                tiled_index_logit_bytes(queries, score_columns) if prefills else 0,
+                tiled_index_logit_bytes(decode_rows, decode_columns) if decodes else 0,
+            )
+            if tiled_index_logits_supported(rows.index_row_bytes)
+            and not batched_indexer
+            else 0
+        )
         block_k = max(32, 1 << (min(2048, max(1, score_columns // 8)) - 1).bit_length())
         # Sixteen portable partitions plus bounded TopK merge temporaries.
         portable_scratch = min(queries, 256) * 24 * (512 + block_k) * 12
@@ -411,7 +425,13 @@ class DeepseekV41Recipe(CacheRecipe):
             else 0
         )
         index_selection = (
-            max(dense_scores, sparse_scores, 3 * paged_scores, portable_scratch)
+            max(
+                dense_scores,
+                sparse_scores,
+                3 * paged_scores,
+                tiled_scores,
+                portable_scratch,
+            )
             + packed_histories
         )
         # Ratio-2 pooling returns T FP32 rows, including inactive (-1) positions.

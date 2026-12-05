@@ -143,11 +143,11 @@ jobs:
           echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
           # Correctness jobs must be able to compile on full shared volumes.
           # Performance jobs retain their established warm kernel cache.
-          # AMD unit tests keep the shared warm cache too to speed up CI.
+          # AMD kernel unit tests keep the shared warm cache to speed up CI.
           use_job_triton_cache=false
-          case "${{ matrix.type }}:${{ matrix.runner }}" in
+          case "${{ matrix.type }}:${{ matrix.runner }}:${{ matrix.name }}" in
             eval:*) use_job_triton_cache=true ;;
-            ut:amd-*) ;;
+            ut:amd-*:*tokenspeed-kernel*) ;;
             ut:*) use_job_triton_cache=true ;;
           esac
           if [ "$use_job_triton_cache" = true ]; then
