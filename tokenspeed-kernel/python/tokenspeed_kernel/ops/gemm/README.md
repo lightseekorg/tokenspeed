@@ -3,6 +3,19 @@
 TRT-LLM's DeepSeek V3 fused-A projection and cuBLASLt NVFP4 GEMM provider are
 built into tokenspeed-kernel's CUDA extension, adapted from TensorRT-LLM.
 
+## BF16 projection-add3
+
+`kimi3_latent_projection_add3` selects `cute_dsl` automatically for Blackwell
+BF16 inputs with the TMA-required alignment. Explicit `solution="cute_dsl"`
+selects the same implementation. `thirdparty/cute_dsl/linear_add3.py` launches
+a CUTLASS-based projection with two residual additions, using the MLA GEMM+gate
+pipeline as its foundation.
+The projection rounds to BF16 before FP32 residual additions and the BF16 store.
+The launcher selects tiles and residual loads from the row count and GEMM aspect
+ratio. Startup kernel warmup compiles and loads the finite configurations for
+each model weight; row counts and strides remain runtime arguments. The launcher
+honors the process PDL setting.
+
 ## Blackwell block-FP8 automatic selection
 
 For standard FP32-scaled 128x128 block-FP8 GEMM on SM10x, automatic selection
