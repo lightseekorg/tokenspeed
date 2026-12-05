@@ -84,7 +84,9 @@ def _tallws():
 _DET_SORTING = (None, "ascending")
 
 
-def _check_det_args(deterministic, sorting) -> bool:
+def _check_det_args(deterministic, sorting, *, pdl) -> bool:
+    if deterministic and pdl:
+        raise ValueError("deterministic mode does not support PDL")
     if sorting not in _DET_SORTING:
         raise ValueError(f"sorting must be one of {_DET_SORTING}, got {sorting!r}")
     if sorting is not None and not deterministic:
@@ -2269,10 +2271,12 @@ def _prefill_tier(
     return tier
 
 
-def _prefill_bucket(n_env: int) -> int:
+def _prefill_bucket(n_env: int, k: int) -> int:
     # pow2-quantize the envelope so a growing envelope reuses one plan; cap at
     # 32768 because U=8 for every n>=32768 on the tier-0 arm.
-    return min(1 << max(int(n_env) - 1, 1).bit_length(), 32768)
+    # Short rows take the identity path and share the first warmed bucket.
+    width = max(int(n_env), k + 1)
+    return min(1 << (width - 1).bit_length(), 32768)
 
 
 def _prefill_v16(tier: int, dtype: torch.dtype, npad: int) -> bool:
@@ -2287,12 +2291,15 @@ def _prefill_cache_key(
     det: bool = False,
     v16: bool = False,
     wave: int = _BLACKWELL_WAVE_SMS,
+    *,
+    pdl: bool,
 ):
     # tiers 1/2 fix U, so the bucket does not change their engine — collapse it
     # to one key so warmup covers them with a single launch.
     return (
         (tier, k, n_bucket if tier == 0 else 0, dtype_tag)
         + ((True,) if det else ())
+        + (("pdl",) if pdl else ())
         + (("v16",) if v16 else ())
         + ((("wave", wave),) if wave != _BLACKWELL_WAVE_SMS else ())
     )
@@ -2307,6 +2314,8 @@ def _prefill_launcher(
     v16: bool = False,
     num_sms: int = 148,
     sm_version: int = 100,
+    *,
+    pdl: bool,
 ) -> tuple:
     """Prefill plan + compiled launcher: ``_varlen_launcher``'s main branch with
     r_const=1, split=False and the prefill compile flag. SCAP_/CMP_ are envelope
@@ -2319,7 +2328,9 @@ def _prefill_launcher(
     if low and det:
         raise RuntimeError("deterministic mode requires float32 logits")
     wave = _prefill_wave_sms(num_sms, sm_version)
-    key = _prefill_cache_key(tier, k, n_bucket, _DTYPE_TAG[dtype], det, v16, wave)
+    key = _prefill_cache_key(
+        tier, k, n_bucket, _DTYPE_TAG[dtype], det, v16, wave, pdl=pdl
+    )
     hit = _PREFILL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2356,6 +2367,7 @@ def _prefill_launcher(
         tpl[:6] + (False,) + (1, 0, 1),
         hint_free=True,
         prefill=True,
+        pdl=pdl,
         det=det,
         fused_k=k,
         **({"dtype": _DTYPE_TAG[dtype]} if low else {}),
@@ -2686,6 +2698,7 @@ def _tallws_launcher(
     cr_shift: int,
     num_sms: int,
     dtype: torch.dtype,
+    pdl: bool,
 ) -> tuple:
     """Tall-batch engine launcher in the main-family ABI ``fn(logits, pre_idx, out, ws, *pre,
     kv_lens, *tail)`` with ``pre`` = (grid, npad, rows, aim_base, sfac, sd_en): one persistent
@@ -2693,7 +2706,7 @@ def _tallws_launcher(
     the hints nor the workspace."""
     tall = _tallws()
     fn = tall.get_compiled__tallws(
-        _DTYPE_TAG[dtype], k, next_n=next_n, cr_shift=cr_shift
+        _DTYPE_TAG[dtype], k, next_n=next_n, cr_shift=cr_shift, pdl=pdl
     )
 
     def launch(
@@ -2784,7 +2797,7 @@ def _varlen_launcher(
     their own plans, compile options and tuning scalars (many of them per dtype) and a near-K
     ``complement`` launcher. Batches ``_tallws_gate`` admits run the tall-batch engine. Every
     choice is a function of capture-stable quantities only.
-    ``pdl`` (FP32): the main and clus families wait, then release.
+    With ``pdl``, every CTA waits before reading inputs and signals dependents.
     """
     if dtype not in _DTYPE_TAG:
         raise RuntimeError(
@@ -2798,7 +2811,7 @@ def _varlen_launcher(
     if low:
         if device_index is None:
             raise RuntimeError("16-bit launcher requires a device index")
-        key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile)
+        key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile, pdl)
     else:
         key = (num_rows, npad, k, n_env, next_n, cr, profile) + _varlen_key_flags(
             det, wide_cta_rows, pdl, r_cap
@@ -2826,7 +2839,7 @@ def _varlen_launcher(
     tuned_lowp_options = sm_version in _TUNED_SM_VERSIONS or lowp_tuning is not None
     cr_shift = 0 if cr == 1 else 2
     if _tallws_gate(num_rows, n_kernel, k, num_sms, sm_version, dtype, det):
-        lc = _tallws_launcher(num_rows, npad, k, next_n, cr_shift, num_sms, dtype)
+        lc = _tallws_launcher(num_rows, npad, k, next_n, cr_shift, num_sms, dtype, pdl)
         cache[key] = lc
         return lc
     dev = _device()
@@ -2836,7 +2849,13 @@ def _varlen_launcher(
     if low and k in (512, 1024, 2048) and 0 < n_kernel - k <= 3:
         if dtype is torch.bfloat16 and num_rows >= 256 and n_kernel == k + 3:
             fn = dev.get_compiled_complement(
-                k, n_kernel, next_n, cr_shift, packed_bf16_keys=True, **dtype_options
+                k,
+                n_kernel,
+                next_n,
+                cr_shift,
+                packed_bf16_keys=True,
+                pdl=pdl,
+                **dtype_options,
             )
         else:
             complement_threads = (
@@ -2848,6 +2867,7 @@ def _varlen_launcher(
                 next_n,
                 cr_shift,
                 block_threads=complement_threads,
+                pdl=pdl,
                 **dtype_options,
             )
         lc = ("complement", fn, n_kernel)
@@ -2988,6 +3008,7 @@ def _varlen_launcher(
             static_n=n_kernel,
             clus=crc_cs,
             candidate_list=crc_list,
+            pdl=pdl,
             **dtype_options,
         )
         crc_words = (
@@ -3107,6 +3128,7 @@ def _varlen_launcher(
             hint_free=True,
             det=det,
             **cluster_options,
+            pdl=pdl,
         )
         lc = ("reg_clus", fn, n_kernel)
         cluster_size = int(cluster_tpl[2])
@@ -3634,6 +3656,7 @@ def _varlen_launcher(
                     512 if (pcw and dtype is torch.bfloat16 and k == 2048) else 1024
                 ),
                 **reg_options,
+                pdl=pdl,
             )
         else:
             stage_output = num_rows > num_sms and not (
@@ -3664,6 +3687,7 @@ def _varlen_launcher(
                 and n_kernel > 4096
             )
             fp32_options = dict(
+                pdl=pdl,
                 varlen=True,
                 next_n=next_n,
                 cr_shift=cr_shift,
@@ -3785,7 +3809,7 @@ def _varlen_launcher(
             det=det,
             wave_sms=wave,
             **clus_options,
-            pdl=pdl and not det and not low,
+            pdl=pdl,
         )
         fn = dev.get_compiled__clus(tuple(plan_free["tpl"]), **compile_kwargs)
         e_smp, e_tgt, e_ss2, e_tgt2 = 0, 0, 0, 0
@@ -3928,7 +3952,6 @@ def _varlen_launcher(
                     if k == 2048 and r_const == 1 and sm_version in _TUNED_SM_VERSIONS
                     else 0
                 ),
-                pdl=pdl and not det,
             )
         big = num_rows * r_const <= wave
         if (
@@ -4080,6 +4103,7 @@ def _varlen_launcher(
         fn = dev.get_compiled(
             tpl[:6] + (False,) + (next_n, cr_shift, r_const),
             hint_free=True,
+            pdl=pdl,
             **main_options,
         )
         pre = (
@@ -4630,7 +4654,7 @@ def run(
     ws = _ws_hot.get(d)
     if ws is None:
         ws = default_workspace(logits)
-    det = _check_det_args(deterministic, sorting)
+    det = _check_det_args(deterministic, sorting, pdl=False)
     _run_impl(logits, pre_idx, n_valid, indices, ws, values, det, sorting)
 
 
@@ -4648,7 +4672,7 @@ def run_ws(
 
     Explicit-workspace form for multi-stream callers."""
     validate_run_ws(workspace, logits)
-    det = _check_det_args(deterministic, sorting)
+    det = _check_det_args(deterministic, sorting, pdl=False)
     _run_impl(
         logits, pre_idx, n_valid, indices, kernel_view(workspace), values, det, sorting
     )
@@ -4674,10 +4698,10 @@ def run_varlen(
 
     ``deterministic=True`` selects the deterministic kernels (fixed selected set — ties broken by the
     smaller index — and a fixed per-route output order); ``sorting="ascending"`` additionally sorts
-    every row (requires deterministic). The default path is the original kernel, unchanged.
+    every row (requires deterministic). Deterministic selection requires PDL to be off.
     ``wide_cta_rows=True`` opts non-split gvr_main plans of ``_WIDE_CTA_ROWS``-row batches into
     1,024-thread CTAs; Rubin retains the sampling slab for envelopes <= 16K at K <= 1,024.
-    FP32 only: ``pdl`` (see ``_varlen_launcher``), ``r_cap`` (see ``route``) and ``finalize``
+    FP32 only: ``r_cap`` (see ``route``) and ``finalize``
     (CSA2's paged finalize, run by a clus launch that then sets ``finalize["done"]``).
 
     Row semantics (mirror of ``heuristicTopKDecode.cu`` and the in-tree
@@ -4717,6 +4741,7 @@ def run_varlen(
     selection (streaming main / clustered register-resident) is a pure
     function of the capture-stable launcher key.
     """
+    det = _check_det_args(deterministic, sorting, pdl=pdl)
     if logits.dtype is not torch.float32:
         if logits.dtype in _DTYPES_16BIT:
             if deterministic or sorting is not None:
@@ -4728,6 +4753,7 @@ def run_varlen(
                 next_n=next_n,
                 compress_ratio=compress_ratio,
                 values=values,
+                pdl=pdl,
                 max_seq_len=max_seq_len,
                 workspace=workspace,
             )
@@ -4840,8 +4866,6 @@ def run_varlen(
         # R increment (bounded plans, bounded _VARLEN_CACHE)
         n_env = 1 << max(n_env - 1, 1).bit_length()
     n_env = min(max(n_env, 1), npad)
-    det = _check_det_args(deterministic, sorting)
-    pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
     profile = _device_profile_key(d)
     key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
@@ -4933,6 +4957,8 @@ def _run_varlen_16bit(
     values: torch.Tensor | None = None,
     max_seq_len: int | None = None,
     workspace: torch.Tensor | None = None,
+    *,
+    pdl: bool,
 ) -> None:
     """16-bit (bfloat16 / float16) entry specialization preserving the FP32 hot path in ``run_varlen``.
 
@@ -5041,7 +5067,7 @@ def _run_varlen_16bit(
         n_env = 1 << max(n_env - 1, 1).bit_length()
     n_env = min(max(n_env, 1), npad)
     profile = _device_profile_key(d)
-    key = (num_rows, npad, k, n_env, nn, cr, d, profile)
+    key = (num_rows, npad, k, n_env, nn, cr, d, profile, pdl)
     lc = _varlen_cache_for(logits.dtype).get(key)
     if lc is None:
         if _is_capturing():
@@ -5063,6 +5089,7 @@ def _run_varlen_16bit(
                 sm_version,
                 dtype=logits.dtype,
                 device_index=d,
+                pdl=pdl,
             )
     idx = indices
     if idx.shape[1] != k:
@@ -5096,6 +5123,8 @@ def run_prefill(
     workspace: torch.Tensor | None = None,
     deterministic: bool = False,
     sorting: str | None = None,
+    *,
+    pdl: bool,
 ) -> None:
     """Hint-free self-sampling Top-K for prefill: row ``r`` selects the Top-K of
     ``logits[r, ks:ke]`` (compressed columns) into the local frame (column - ks)
@@ -5104,7 +5133,7 @@ def run_prefill(
     row stride a multiple of 8, index_topk >= 8), 16-byte aligned base, unit inner stride. No device reads,
     never compiles under capture; trusts 0 <= ks <= ke <= shape[1].
     ``deterministic`` / ``sorting`` as in ``run_varlen`` (float32 only)."""
-    det = _check_det_args(deterministic, sorting)
+    det = _check_det_args(deterministic, sorting, pdl=pdl)
     if logits.dtype not in _DTYPE_TAG:
         raise RuntimeError(
             f"logits must be float32, bfloat16 or float16 (got {logits.dtype})"
@@ -5182,7 +5211,7 @@ def run_prefill(
             ws = default_workspace(logits)
     n_env = _index(max_row_len) if max_row_len is not None else logits.shape[1]
     n_env = min(max(n_env, 1), npad)
-    n_bucket = _prefill_bucket(n_env)
+    n_bucket = _prefill_bucket(n_env, k)
     num_sms, sm_version = _unpack_device_profile(_device_profile_key(d))
     wave = _prefill_wave_sms(num_sms, sm_version)
     for r0 in range(0, num_rows, _PREFILL_ROW_SLAB):
@@ -5190,7 +5219,7 @@ def run_prefill(
         tier = _prefill_tier(r1 - r0, n_env, k, wave)
         v16 = _prefill_v16(tier, logits.dtype, npad)
         lc = _PREFILL_CACHE.get(
-            _prefill_cache_key(tier, k, n_bucket, dtype_tag, det, v16, wave)
+            _prefill_cache_key(tier, k, n_bucket, dtype_tag, det, v16, wave, pdl=pdl)
         )
         if lc is None:
             if _is_capturing():
@@ -5199,7 +5228,7 @@ def run_prefill(
                     "before CUDA graph capture"
                 )
             lc = _prefill_launcher(
-                tier, k, n_bucket, logits.dtype, det, v16, num_sms, sm_version
+                tier, k, n_bucket, logits.dtype, det, v16, num_sms, sm_version, pdl=pdl
             )
         _, fn, (scap, cmp_), tail = lc
         # varlen main ABI: pre_idx slot = row_ends, kv_lens slot = row_starts;
@@ -5224,12 +5253,16 @@ def prefill_ready(
     indices: torch.Tensor,
     max_row_len: int | None = None,
     deterministic: bool = False,
+    *,
+    pdl: bool,
 ) -> bool:
     """True iff ``run_prefill(logits, ..., indices, max_row_len)`` would launch
     without compiling — the same (tier, k, envelope bucket, dtype) keys it looks up, so
     a caller can route around the engine under CUDA graph capture. Host-only.
     Pass the same ``max_row_len`` as the ``run_prefill`` call (the envelope
     bucket, and with it the tier, is derived from it)."""
+    if deterministic and pdl:
+        return False
     num_rows = logits.shape[0]
     if num_rows == 0:
         return True
@@ -5240,13 +5273,13 @@ def prefill_ready(
         return False
     n_env = _index(max_row_len) if max_row_len is not None else logits.shape[1]
     n_env = min(max(n_env, 1), max(npad, 1))
-    n_bucket = _prefill_bucket(n_env)
+    n_bucket = _prefill_bucket(n_env, k)
     wave = _device_prefill_wave_sms(logits.get_device())
     for r0 in range(0, num_rows, _PREFILL_ROW_SLAB):
         tier = _prefill_tier(min(r0 + _PREFILL_ROW_SLAB, num_rows) - r0, n_env, k, wave)
         v16 = _prefill_v16(tier, logits.dtype, npad)
         key = _prefill_cache_key(
-            tier, k, n_bucket, dtype_tag, bool(deterministic), v16, wave
+            tier, k, n_bucket, dtype_tag, bool(deterministic), v16, wave, pdl=pdl
         )
         if key not in _PREFILL_CACHE:
             return False
@@ -5271,6 +5304,8 @@ def varlen_ready(
     wide_cta_rows, pdl, r_cap) is cached and the device's default workspace exists, so a caller
     can route around the engine under CUDA graph capture. Host-only. Without ``max_seq_len``
     run_varlen reads ``kv_lens.max()`` on the host, so the answer is False."""
+    if deterministic and pdl:
+        return False
     if logits.dim() != 2 or indices.dim() != 2:
         return False
     num_rows = logits.shape[0]
@@ -5289,12 +5324,12 @@ def varlen_ready(
     k = indices.shape[1]
     profile = _device_profile_key(d)
     if low:
-        key = (num_rows, npad, k, n_env, nn, cr, d, profile)
+        key = (num_rows, npad, k, n_env, nn, cr, d, profile, pdl)
     else:
         key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
             deterministic,
             wide_cta_rows,
-            bool(pdl) and not deterministic,
+            pdl,
             max(0, int(r_cap)),
         )
     return key in _varlen_cache_for(logits.dtype) and d in _ws_hot
@@ -5352,6 +5387,7 @@ def warmup_varlen(
     *,
     dtype: torch.dtype = torch.float32,
     wide_cta_rows: bool = False,
+    pdl: bool,
 ) -> None:
     """TESTING/INIT ONLY — compile the varlen engine's envelope tuples.
 
@@ -5373,6 +5409,7 @@ def warmup_varlen(
     dtypes launch every requested row count (no band enumeration), need a row stride that is
     a multiple of 8 and reject ``deterministic``.
     """
+    _check_det_args(deterministic, None, pdl=pdl)
     if dtype not in _DTYPE_TAG:
         raise RuntimeError(
             f"decode warmup requires float32, bfloat16 or float16, got {dtype}"
@@ -5415,7 +5452,7 @@ def warmup_varlen(
         warmup_keys = []
         with _VARLEN_WARMUP_LOCK:
             for rows in req_rows:
-                key = (rows, npad, k, n_env, nn, cr, dev, profile)
+                key = (rows, npad, k, n_env, nn, cr, dev, profile, pdl)
                 if (
                     key in _varlen_warmup_done_for(dtype)
                     and key in _varlen_cache_for(dtype)
@@ -5505,6 +5542,7 @@ def warmup_varlen(
             profile,
             bool(deterministic),
             bool(wide_cta_rows),
+            pdl,
         )
         # The done key covers the GPU band launches only (one per engine compile
         # key). The exact-row launcher population below is keyed by the requested
@@ -5533,6 +5571,7 @@ def warmup_varlen(
                 max_seq_len=int(max_seq_len),
                 deterministic=deterministic,
                 wide_cta_rows=wide_cta_rows,
+                pdl=pdl,
             )
         del logits, kv_lens, out
         torch.cuda.synchronize()
@@ -5557,6 +5596,7 @@ def warmup_varlen(
             sm_version,
             det=deterministic,
             wide_cta_rows=wide_cta_rows,
+            pdl=pdl,
         )
     if not bands_done:
         with _VARLEN_WARMUP_LOCK:
@@ -5574,6 +5614,8 @@ def warmup_prefill(
     row_stride: int | None = None,
     deterministic: bool = False,
     dtype: torch.dtype = torch.float32,
+    *,
+    pdl: bool,
 ) -> None:
     """Compile every prefill engine ``run_prefill`` can request before serving:
     the tier-0 arm per pow2 envelope bucket where a launch of at most the prefill wave's rows
@@ -5583,6 +5625,7 @@ def warmup_prefill(
     ``dtype`` selects the fp32, bf16 or fp16 engines (16-bit: the tier-2 engine
     with v16 staging and, when rows of ``max_cols`` columns can have a row stride
     above 65536, without it); idempotent per done-key."""
+    _check_det_args(deterministic, None, pdl=pdl)
     if dtype not in _DTYPE_TAG:
         raise RuntimeError(
             f"warmup_prefill supports float32, bfloat16 or float16, got {dtype}"
@@ -5596,15 +5639,13 @@ def warmup_prefill(
         num_rows_list = (1, wave + 1, 2 * wave + 1)
     k = int(top_k)
     max_cols = int(max_cols)
-    lo = _prefill_bucket(k + 1)
-    hi = _prefill_bucket(max_cols)
+    lo = _prefill_bucket(k + 1, k)
+    hi = _prefill_bucket(max_cols, k)
     buckets = []
     b = lo
     while b <= hi:
         buckets.append(b)
         b <<= 1
-    if not buckets:
-        buckets = [hi]
     keys = (
         {}
     )  # cache_key -> (tier, bucket, envelope, row stride) representative for the launch
@@ -5631,7 +5672,14 @@ def warmup_prefill(
                     v16 = _prefill_v16(tier, dtype, s)
                     keys.setdefault(
                         _prefill_cache_key(
-                            tier, k, bk, _DTYPE_TAG[dtype], deterministic, v16, wave
+                            tier,
+                            k,
+                            bk,
+                            _DTYPE_TAG[dtype],
+                            deterministic,
+                            v16,
+                            wave,
+                            pdl=pdl,
                         ),
                         (tier, bk, n_env, s),
                     )
@@ -5643,6 +5691,7 @@ def warmup_prefill(
         row_stride,
         str(dtype),
         bool(deterministic),
+        pdl,
     )
     with _PREFILL_WARMUP_LOCK:
         if done_key in _PREFILL_WARMUP_DONE:
@@ -5654,7 +5703,13 @@ def warmup_prefill(
         ke = torch.full((rows,), n_env, dtype=torch.int32, device=dev)
         out = torch.empty((rows, k), dtype=torch.int32, device=dev)
         run_prefill(
-            logits[:, :bk], ks, ke, out, max_row_len=n_env, deterministic=deterministic
+            logits[:, :bk],
+            ks,
+            ke,
+            out,
+            max_row_len=n_env,
+            deterministic=deterministic,
+            pdl=pdl,
         )
         del logits, ks, ke, out
     torch.cuda.synchronize()

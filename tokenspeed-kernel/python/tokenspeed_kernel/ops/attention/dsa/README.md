@@ -251,25 +251,27 @@ leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
 candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
+Decode, prefill, KVP candidate selection and the decode fallback use the
+process PDL setting. With PDL enabled, each CTA waits before reading scores
+or row bounds and signals the next grid, including on empty and short rows.
+Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
+
 GVR samples each row to place a threshold bracket, counts the whole row into
 256 bins in one pass and refines only the bin that crosses rank K, so most rows
-take one or two reads. A launch plan compiles in about a second, and kernel
-warmup compiles every plan the server can later pick:
+take one or two reads. A launch plan compiles in about a second. Which plans
+are ready for serving depends on the leaves reached during startup:
 
 - A decode plan is fixed by the row count, the row stride, K and the envelope
   (`max_seq_len`, the block-table capacity, which stays fixed while the server
-  runs). A warmup decode forward at the largest batch therefore first runs
-  every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
-  decode (an aggregated server without a drafter) compile each batch size on
-  its first decode before serving, which CUDA graph capture's eager runs make
-  for the capture sizes. Serving never compiles: a batch without a decode plan
-  then (an eager batch above the largest CUDA graph, or a mixed batch) selects
-  each row's causal window through the prefill plans below, which the first
-  decode plan's compile also compiles; that costs a few microseconds per layer
-  over a decode plan. A server that runs no decode before serving (aggregated,
-  `--disable-cuda-graph` and no drafter) compiles the KPool decode's K = 512
-  prefill plans on its first decode; the DSA decode leaves use the plans the
-  prefill leaf's warmup compiled.
+  runs). A warmup decode forward at the largest batch first runs every smaller
+  multiple of `q_len_per_req` rows. CUDA graph capture also runs eager decode
+  for each capture size. A serving batch without a decode plan uses the
+  prefill plans below; an eager decode that compiles a plan also warms them.
+  When startup runs only prefill (aggregated, `--disable-cuda-graph`, no
+  drafter), KPool prefill warms its FP32 fallback for the configured pool count.
+  DSA warms the fallback only if startup reaches GVR: a short prefill that
+  selects all candidates without scoring bypasses it. In that case the first
+  eager serving call that needs an unwarmed prefill plan can compile it.
 - A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
   148 on B200, up to two waves, more), K and a power-of-two bucket of the
   longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
