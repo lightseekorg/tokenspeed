@@ -38,7 +38,8 @@ MIB = 1 << 20
 # Rows whose o-projection exit prefetches the MoE front weight (ATTENTION_MOE has 8).
 OPROJ_DOWN = "3-7:1"
 # Rows whose attention prefetches its o-projection and the MoE layer's BF16 weights.
-ATTENTION_MOE = {"kda": "5-8:1", "mla": "8:1"}
+# At 8 rows a KDA core is too short to hide them: they delay the o-projection's loads.
+ATTENTION_MOE = {"kda": "5-7:1", "mla": "8:1"}
 # Next attention's weights once the routed experts launch: MiB cap or cap.carveout.
 NEXT_ATTENTION = "1:96.100,2-3:96,4-7:64,8:32"
 # Rows whose routed experts prefetch the next attention's weights in-kernel: MiB cap.

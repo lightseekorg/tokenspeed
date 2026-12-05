@@ -115,14 +115,25 @@ def test_attention_prefetches_keep_the_served_row_counts_they_turn_on(monkeypatc
 
 
 def test_the_front_weight_is_prefetched_once_per_served_row_count():
-    """The exit skips the front weight that both attention kinds already fetched.
+    """The exit skips the front weight an MLA core already fetched at 8 rows.
 
     ``ATTENTION_MOE`` prefetches the MoE front's packed weight with the
     o-projection while the attention core runs; a second prefetch of it after
     the o-projection exit only adds traffic beside the front GEMM.
     """
     served = k3_decode_support.BATCHES
-    kda = set(prefetch.attention_moe_batches(False, served))
     mla = set(prefetch.attention_moe_batches(True, served))
-    assert kda & mla
-    assert not kda & mla & set(prefetch.oproj_down_batches(served))
+    assert 8 in mla
+    assert not mla & set(prefetch.oproj_down_batches(served))
+
+
+def test_a_kda_layer_skips_the_attention_prefetch_at_8_rows():
+    """Up to 7 rows a KDA layer prefetches beside its core; at 8 only MLA layers do.
+
+    At 8 rows the KDA core is too short to hide the prefetch, whose traffic then
+    delays the o-projection's own weight loads.
+    """
+    served = k3_decode_support.BATCHES
+    kda = prefetch.attention_moe_batches(False, served)
+    assert 7 in kda and 8 not in kda
+    assert 8 in prefetch.attention_moe_batches(True, served)

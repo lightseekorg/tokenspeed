@@ -813,3 +813,14 @@ def test_reverted_scheduling_matches_bit_for_bit_in_the_layer_chain(
         expected = _run(reverted_layer_chain, embedding, shards)
         torch.cuda.synchronize()
         _assert_same_run(outputs, expected, f"step {step} ({batch} rows)")
+
+
+def test_a_kda_layer_skips_the_attention_prefetch_at_8_rows(layer_chain):
+    """Beside the attention core, KDA layers prefetch up to 7 rows; MLA layers at 8."""
+    _, moe_layers, _, decoders, _, _ = layer_chain
+    launches = moe_layers[0].owner.prefetch.launches
+    for decoder in decoders:
+        mla = decoder.in_proj.shape[0] in (MLA_ROWS, DSA_ROWS)
+        point = ("attention_moe", decoder.layer_idx)
+        assert ((*point, 7) in launches) != mla
+        assert ((*point, 8) in launches) == mla
