@@ -78,9 +78,11 @@ def _project(hidden, views, override):
 # 7 leaves a partial row tile in the small-batch kernel; 16 and 17 straddle
 # the change to the whole-reduction kernel; 33 leaves a partial row tile past
 # its row-tile change; 64 and 65 straddle the change to 64-column tiles, 128
-# and 129 the change to 128-column tiles, and 288 and 511 leave partial row
-# tiles below the large-M kernel's 512.
-@pytest.mark.parametrize("tokens", [1, 7, 16, 17, 32, 33, 64, 65, 128, 129, 288, 511])
+# and 129 the change to 128-column tiles, 288 and 511 leave partial row tiles,
+# and 640 is the last batch below the large-M kernel's 641.
+@pytest.mark.parametrize(
+    "tokens", [1, 7, 16, 17, 32, 33, 64, 65, 128, 129, 288, 511, 640]
+)
 def test_decode_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -148,8 +150,8 @@ def test_prefill_matches_reference(tokens: int) -> None:
         (1, "gluon_latent_input_decode_gfx1250"),
         (64, "gluon_latent_input_decode_gfx1250"),
         (96, "gluon_latent_input_decode_gfx1250"),
-        (511, "gluon_latent_input_decode_gfx1250"),
-        (512, "gluon_latent_input_largem_gfx1250"),
+        (640, "gluon_latent_input_decode_gfx1250"),
+        (641, "gluon_latent_input_largem_gfx1250"),
         (8192, "gluon_latent_input_largem_gfx1250"),
     ],
 )
