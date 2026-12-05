@@ -118,6 +118,8 @@ __all__ = [
     "mv_rmsnorm_supported",
     "mv_rmsnorm_gated_sigmoid",
     "mv_rmsnorm_gated_sigmoid_supported",
+    "mv_silu_and_mul",
+    "mv_silu_and_mul_supported",
     "mv_weightless_rmsnorm_gated_sigmoid",
     "mv_weightless_rmsnorm_gated_sigmoid_supported",
     # Linear AttnRes partials
@@ -2838,6 +2840,100 @@ def mv_rmsnorm(
             f"{tuple(weight.shape)}"
         )
     return kernel(x, norm_weight, weight, out, x_norm, eps, kv, kv_norm_weight)
+
+
+# Each SiLU-and-mul GEMV and the mv kernel whose product it reproduces.
+_SILU_AND_MUL_GEMVS = {
+    "gluon_wmma_dense_silu_and_mul_gemv_gfx1250": "gluon_wmma_dense_gemv_gfx1250",
+}
+
+
+def _select_mv_silu_and_mul(
+    x: torch.Tensor, weight: torch.Tensor
+) -> SelectedKernel | None:
+    """Select the SiLU-and-mul GEMV for ``x``'s rows, or None."""
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or not x.is_contiguous()
+        or weight.ndim != 2
+        or weight.shape[1] != x.shape[1]
+        or weight.shape[0] % 2
+        or not weight.is_contiguous()
+        or weight.device != x.device
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    m, (n, k) = x.shape[0], weight.shape
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mv_silu_and_mul",
+            dense_format_signature(("x", "weight"), (x.dtype, weight.dtype)),
+            traits={"m": m, "n": n, "k": k},
+        )
+    except NoKernelFoundError:
+        return None
+    # The launch reproduces the GEMV that mm runs on these rows, then
+    # silu_and_mul, bit for bit, so it only stands in where mm selects it.
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        x.dtype,
+        weight.dtype,
+        False,
+        *_mv_alignment(x, weight, None),
+    )
+    reproduced = _SILU_AND_MUL_GEMVS.get(kernel.name)
+    if reproduced is None or gemv is not KernelRegistry.get().get_impl(reproduced):
+        return None
+    return kernel
+
+
+def mv_silu_and_mul_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Return whether :func:`mv_silu_and_mul` serves ``x``'s rows.
+
+    A registered kernel must take the shape, and ``mm`` must select the GEMV
+    it reproduces.
+
+    Args:
+        x: Contiguous activations ``[M, K]``.
+        weight: Contiguous ``[N, K]`` weight, gate rows above up rows.
+
+    Returns:
+        ``True`` when one projection can replace ``mm`` followed by
+        ``silu_and_mul``.
+    """
+    return _select_mv_silu_and_mul(x, weight) is not None
+
+
+def mv_silu_and_mul(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Project rows and apply SwiGLU to the product's ``[gate | up]`` halves.
+
+    Computes ``silu_and_mul(mm(x, weight))`` bit for bit where
+    :func:`mv_silu_and_mul_supported` holds.
+
+    Args:
+        x: Contiguous ``[M, K]`` activations.
+        weight: Contiguous ``[N, K]`` weight, gate rows above up rows.
+        out: Optional ``[M, N / 2]`` destination in ``x``'s dtype.
+
+    Returns:
+        The ``[M, N / 2]`` activation.
+    """
+    kernel = _select_mv_silu_and_mul(x, weight)
+    if kernel is None:
+        raise ValueError(
+            "mv_silu_and_mul needs supported rows (see mv_silu_and_mul_supported), "
+            f"got x {tuple(x.shape)}, weight {tuple(weight.shape)}"
+        )
+    if out is None:
+        out = x.new_empty((x.shape[0], weight.shape[0] // 2))
+    return kernel(x, weight, out)
 
 
 # ===-----------------------------------------------------------------------===#

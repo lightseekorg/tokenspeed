@@ -26,6 +26,7 @@ import enum
 from collections.abc import Sequence
 
 import torch
+from tokenspeed_kernel.ops.gemm import mv_silu_and_mul, mv_silu_and_mul_supported
 from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu import (
     nvfp4_gemm_swiglu_nvfp4_quant,
 )
@@ -37,6 +38,7 @@ from tokenspeed.runtime.distributed.mapping import Group
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.dense.nvfp4 import Nvfp4LinearMethod
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.linear import (
     LinearBase,
     MergedColumnParallelLinear,
@@ -100,7 +102,9 @@ class GatedMLP(nn.Module):
     quantization; ``tensor_parallel`` builds the usual pair. Construction
     picks the first of ``fusions`` that both projections support, else runs
     the gate/up GEMM and then ``down_proj.forward_with_activation``, whose
-    quantization method may fuse the activation into its input quantization.
+    quantization method may fuse the activation into its input quantization;
+    BF16 decode rows whose gate/up GEMV splits K apply SwiGLU in its
+    reduction instead, with the same bits.
     ``fusions`` lists the fused kernels validated for the model, since each
     rounds differently from the separate kernels.
     """
@@ -198,6 +202,28 @@ class GatedMLP(nn.Module):
             )
             output, _ = self.down_proj(activated)
         else:
-            gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
-            output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
+            activated = self._activated_projection(x) if x_nvfp4 is None else None
+            if activated is not None:
+                output, _ = self.down_proj(activated)
+            else:
+                gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
+                output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
         return output
+
+    def _activated_projection(self, x: torch.Tensor) -> torch.Tensor | None:
+        """SwiGLU of the gate/up rows from a GEMV whose split-K reduction
+        applies it, bit for bit the GEMM and then ``act_fn``, or None where
+        no such GEMV serves them."""
+        proj = self.gate_up_proj
+        method = proj.quant_method
+        if (
+            type(method) is not UnquantizedLinearMethod
+            or method.batch_invariant
+            or proj.bias is not None
+            or (proj.gather_output and proj.tp_size > 1)
+            or not isinstance(self.act_fn, SiluAndMul)
+            or self.act_fn.swiglu_limit is not None
+            or not mv_silu_and_mul_supported(x, proj.weight)
+        ):
+            return None
+        return mv_silu_and_mul(x, proj.weight)
