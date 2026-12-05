@@ -257,11 +257,11 @@ class TestDeferredDecodeState:
                 hard_pin_us=1000,
                 lookup_timeout_us=100,
                 min_fetch_tokens=cfg.prefix_granularity,
-                landing_tier=ts.PeerLandingTier.Device,
-                max_host_landing_bytes=0,
-                host_block_bytes=[],
+                landing_tier=ts.PeerLandingTier.Host,
+                max_host_landing_bytes=cfg.num_host_pages - 1,
+                host_block_bytes=[1] * len(cfg.cache_groups),
                 host_rank_count=1,
-                host_ready_timeout_us=0,
+                host_ready_timeout_us=1000,
                 versioned_shards=False,
             )
         groups = cfg.cache_groups
