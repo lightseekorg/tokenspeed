@@ -2676,6 +2676,61 @@ def test_dsa_dense_fp8_ignores_poisoned_unselected_rows(api) -> None:
     torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense prefill stores into out")
+@pytest.mark.parametrize("tokens", [5, 600], ids=["split", "unsplit"])
+def test_dsa_dense_prefill_stores_into_the_callers_out(tokens) -> None:
+    # A caller's contiguous out takes the dense prefill's stores directly,
+    # through the split-K reduction or the unsplit kernel, bit for bit what
+    # the launch returns without one.
+    device = "cuda"
+    num_heads = 12
+    num_slots = 4160
+    topk = 2048
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    gen = _generator(device, 411)
+    q = _randn_bf16(
+        (tokens, num_heads, kv_lora_rank + qk_rope_head_dim),
+        device=device,
+        generator=gen,
+    ).to(torch.float8_e4m3fn)
+    kv_cache = _randn_bf16(
+        (num_slots, kv_lora_rank + qk_rope_head_dim), device=device, generator=gen
+    ).to(torch.float8_e4m3fn)
+    topk_slots = torch.stack(
+        [
+            torch.randperm(num_slots, device=device, generator=gen)[:topk]
+            for _ in range(tokens)
+        ]
+    ).to(torch.int32)
+    topk_lens = torch.randint(
+        1, topk + 1, (tokens,), device=device, generator=gen, dtype=torch.int32
+    )
+    kwargs = dict(
+        q=q,
+        kv_cache=kv_cache,
+        sparse_kv_cache=None,
+        topk_slots=topk_slots,
+        topk_lens=topk_lens,
+        max_seqlen_k=num_slots,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        softmax_scale=0.07,
+        page_size=64,
+    )
+    expected = gluon_dsa_prefill(**kwargs)
+    out = torch.full(
+        (tokens, num_heads * kv_lora_rank),
+        float("nan"),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    actual = gluon_dsa_prefill(**kwargs, out=out)
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(out.view_as(expected), expected, rtol=0, atol=0)
+
+
 def test_dsa_decode_sparse_kvcache_trims_large_topk_for_tiny_lens() -> None:
     device = "cuda"
     tokens = 2
