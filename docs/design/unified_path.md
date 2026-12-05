@@ -815,9 +815,20 @@ over the target and draft `child_backends()` trees once
 two graph subsystems (`ForwardStepRunner.disable`, `PrefillGraph.disable`).
 `DSABackend` disables the prefill graph (rationale on the class) unless its
 consumer narrows a padded replay to the live rows in an eager break: a KPool
-instance (GLM-5.3-Flash), and Kimi-K3.1 on the prefill role and on the
-aggregated role, where a mixed round's decode rows ride in the narrowed break
-with the extend's (`DSAConfig.padded_prefill_replay`).
+instance (GLM-5.3-Flash), and Kimi-K3.1, GLM-MoE-DSA (GLM-5.3) and
+DeepSeek-V3.2 on the prefill role and on the aggregated role, where a mixed
+round's decode rows ride in the narrowed break with the extend's
+(`DSAConfig.padded_prefill_replay`). GLM-MoE-DSA's break
+(`GlmMoeDsaAttention._sparse_attention`) holds the indexer with its index-K
+write, the top-k (its tensor-parallel share of the prefill rows and their
+all-gather), the MLA prologue and the sparse cores; the q_a/kv_a projection,
+the q/kv LayerNorms, `q_b_proj` and `o_proj` stay in the captured segments.
+A draft's DSA leaf admits the target's prefill graphs only where the drafter
+runs its DSA layers eagerly in extend rounds (`dsa_draft_extend_eager`):
+GLM-MoE-DSA's MTP head carries its top-k across steps, so Eagle records no
+extend-round graph over it. `--enable-memory-saver` keeps the DSA padded
+replay off: the breakable capture records its segments outside the saver's
+`cuda_graph` region, so a memory release could not return their pool.
 That instance declaration follows launch arguments, so the prefill role and
 Kimi-K3.1's aggregated role check at boot that every rank plans the same
 prefill graphs (`check_rank_uniform_prefill_plan`; keyed on the role and
