@@ -560,6 +560,48 @@ def test_qwen3_update_requires_all_fused_sources(missing):
             model.load_weights(source.items())
 
 
+def test_a_wrapped_causal_lm_derives_once_at_the_session_end():
+    """A multimodal entry class is no BaseCausalLM; the causal LM it holds
+    still defers its derivation to the end of a chunked update."""
+    from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    class _LM(BaseCausalLM):
+        def __init__(self) -> None:
+            super().__init__(
+                config=SimpleNamespace(), mapping=SimpleNamespace(), encoder_only=True
+            )
+            self.proj = torch.nn.Linear(4, 4, bias=False)
+            self.derived: torch.Tensor | None = None
+            self.post_load_calls = 0
+
+        def post_load_weights(self) -> None:
+            self.post_load_calls += 1
+            self.derived = bind_or_copy(self.derived, self.proj.weight.detach() * 2)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = _LM()
+
+        def load_weights(self, weights) -> None:
+            self.language_model.load_weights(weights)
+
+    wrapper = _Wrapper()
+    lm = wrapper.language_model
+    lm.load_weights([("proj.weight", torch.ones(4, 4))])
+    derived = lm.derived
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 3.0))])
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 5.0))])
+        assert lm.post_load_calls == 1
+    assert lm.post_load_calls == 2
+    assert lm.derived is derived and torch.equal(derived, torch.full((4, 4), 10.0))
+    with pytest.raises(TypeError, match="complete weight update"):
+        with weight_update_session([wrapper], require_complete=True, cpu_group=None):
+            pass
+
+
 def test_qwen3_weight_discard_preserves_all_registered_buffers():
     model = make_qwen3_model(tied=True)
     rope = model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
