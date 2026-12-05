@@ -600,7 +600,7 @@ class CapacityPrefillBackend(MambaAttnBackend):
         )
         if retained is None:
             target.prefill_scan_plan = self._build_prefill_scan_plan(
-                target.scan_query_start_loc
+                target.scan_query_start_loc, target.scan_state_checkpoints
             )
         else:
             self._refresh_prefill_scan_plan(

@@ -1139,7 +1139,9 @@ class MambaAttnBackend(AttentionBackend):
             prefill_scan_plan=(
                 None
                 if split_mixed
-                else self._build_prefill_scan_plan(scan_query_start_loc)
+                else self._build_prefill_scan_plan(
+                    scan_query_start_loc, scan_state_checkpoints
+                )
             ),
         )
 
@@ -1259,7 +1261,8 @@ class MambaAttnBackend(AttentionBackend):
             scan_checkpoint_rows=scan_checkpoint_rows,
             prefill_scan_plan=(
                 self._build_prefill_scan_plan(
-                    full_metadata.scan_query_start_loc[: num_extends + 1]
+                    full_metadata.scan_query_start_loc[: num_extends + 1],
+                    scan_state_checkpoints,
                 )
                 if num_extends
                 else None
@@ -2758,7 +2761,11 @@ class MambaAttnBackend(AttentionBackend):
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
 
-    def _build_prefill_scan_plan(self, scan_query_start_loc: torch.Tensor) -> Any:
+    def _build_prefill_scan_plan(
+        self,
+        scan_query_start_loc: torch.Tensor,
+        state_checkpoints: StateCheckpointOutputs | None,
+    ) -> Any:
         """Plan this forward's prefill scans once for all layers.
 
         Returns the plan ``_prefill_scan`` reads, owned by this forward, or

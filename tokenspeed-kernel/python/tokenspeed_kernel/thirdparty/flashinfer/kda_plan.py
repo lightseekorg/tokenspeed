@@ -20,7 +20,7 @@
 
 """Device schedules for FlashInfer's CuTe KDA prefill launch ABIs."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -267,6 +267,167 @@ class KdaPrefillPlan:
     handoffs: torch.Tensor
 
 
+@triton.jit(
+    do_not_specialize=["workers", "handoff_count", "task_stride", "output_stride"]
+)
+def _kda_checkpoint_plan(
+    offsets,
+    tasks,
+    checkpoint_offsets,
+    checkpoint_indices,
+    remap,
+    output_offsets,
+    output_tasks,
+    workers,
+    handoff_count,
+    task_stride,
+    output_stride,
+    HEADS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lanes = tl.arange(0, BLOCK)
+    for begin in range(0, workers, BLOCK):
+        slot = begin + lanes
+        tl.store(remap + slot, handoff_count + slot, slot < workers)
+    tl.debug_barrier()
+    preceding_splits = tl.full((), 0, tl.int64)
+    for begin in range(0, workers, BLOCK):
+        worker = begin + lanes
+        live = worker < workers
+        first = tl.load(offsets + worker, live, 0).to(tl.int64)
+        end = tl.load(offsets + worker + 1, live, 0).to(tl.int64)
+        splits = tl.zeros((BLOCK,), tl.int32)
+        for step in range(tl.max(end - first)):
+            index = first + step
+            valid = live & (index < end)
+            chain = tl.load(tasks + index, valid, 0)
+            start = tl.load(tasks + task_stride + index, valid, 0)
+            length = tl.load(tasks + 2 * task_stride.to(tl.int64) + index, valid, 0)
+            destination = tl.load(
+                tasks + 4 * task_stride.to(tl.int64) + index, valid, -1
+            )
+            row = chain // HEADS
+            cut = tl.load(checkpoint_offsets + row, valid, -1)
+            checkpoint = tl.load(checkpoint_indices + row, valid, -1)
+            splits += (valid & (start < cut) & (cut < start + length)).to(tl.int32)
+            boundary = (
+                valid
+                & (checkpoint >= 0)
+                & (cut > 0)
+                & (start + length == cut)
+                & (destination >= 0)
+            )
+            tl.store(remap + destination, checkpoint * HEADS + chain % HEADS, boundary)
+        cumulative = tl.cumsum(splits.to(tl.int64))
+        tl.store(
+            output_offsets + worker,
+            first + preceding_splits + cumulative - splits,
+            live,
+        )
+        preceding_splits += tl.sum(splits.to(tl.int64))
+    tl.store(output_offsets + workers, tl.load(offsets + workers) + preceding_splits)
+    tl.debug_barrier()
+    for begin in range(0, workers, BLOCK):
+        worker = begin + lanes
+        live = worker < workers
+        first = tl.load(offsets + worker, live, 0).to(tl.int64)
+        end = tl.load(offsets + worker + 1, live, 0).to(tl.int64)
+        output = tl.load(output_offsets + worker, live, 0).to(tl.int64)
+        for step in range(tl.max(end - first)):
+            index = first + step
+            valid = live & (index < end)
+            chain = tl.load(tasks + index, valid, 0)
+            start = tl.load(tasks + task_stride + index, valid, 0)
+            length = tl.load(tasks + 2 * task_stride.to(tl.int64) + index, valid, 0)
+            source = tl.load(tasks + 3 * task_stride.to(tl.int64) + index, valid, -1)
+            destination = tl.load(
+                tasks + 4 * task_stride.to(tl.int64) + index, valid, -1
+            )
+            source = tl.load(remap + source, valid & (source >= 0), -1)
+            destination = tl.load(remap + destination, valid & (destination >= 0), -1)
+            row = chain // HEADS
+            cut = tl.load(checkpoint_offsets + row, valid, -1)
+            checkpoint = (
+                tl.load(checkpoint_indices + row, valid, -1) * HEADS + chain % HEADS
+            )
+            split = valid & (start < cut) & (cut < start + length)
+            first_length = tl.where(split, cut - start, length)
+            first_destination = tl.where(split, checkpoint, destination)
+            for field in tl.static_range(5):
+                pointer = output_tasks + field * output_stride.to(tl.int64)
+                first_value = (chain, start, first_length, source, first_destination)[
+                    field
+                ]
+                second_value = (
+                    chain,
+                    cut,
+                    start + length - cut,
+                    checkpoint,
+                    destination,
+                )[field]
+                tl.store(pointer + output, first_value, valid)
+                tl.store(pointer + output + 1, second_value, split)
+            output += valid.to(tl.int64) + split.to(tl.int64)
+
+
+def kda_prefill_checkpoint_plan(
+    plan: KdaPrefillPlan,
+    *,
+    checkpoint_offsets: torch.Tensor,
+    checkpoint_indices: torch.Tensor,
+    num_checkpoints: int,
+) -> KdaPrefillPlan:
+    """Split persistent tasks at aligned checkpoint offsets, without rescanning.
+
+    Args:
+        plan: This forward's persistent schedule.
+        checkpoint_offsets: Device int32 [sequences] offsets, multiples of 32;
+            -1 for rows without a checkpoint.
+        checkpoint_indices: Device int32 [sequences] output indices, -1 for
+            rows without a checkpoint.
+        num_checkpoints: Number of requested checkpoint states.
+
+    Returns:
+        A schedule whose first ``num_checkpoints * heads`` handoff states hold
+        the checkpoints. Offset zero retains the caller's initial state.
+        The remaining handoffs keep the original worker assignments and order.
+    """
+    if not plan.persistent:
+        raise ValueError("KDA checkpoint handoffs require a persistent plan")
+    device = plan.tasks.device
+    count = num_checkpoints * plan.heads
+    capacity = plan.tasks.shape[1] + count
+    total_handoffs = count + plan.workers
+    result = replace(
+        plan,
+        offsets=torch.empty_like(plan.offsets),
+        tasks=torch.empty((5, capacity), dtype=torch.int32, device=device),
+        handoffs=torch.empty(
+            (total_handoffs, 128, 128), dtype=torch.float32, device=device
+        ),
+        flags=torch.zeros(
+            (plan.flags.shape[0], total_handoffs), dtype=torch.int32, device=device
+        ),
+    )
+    remap = torch.empty(plan.workers, dtype=torch.int32, device=device)
+    _kda_checkpoint_plan[(1,)](
+        plan.offsets,
+        plan.tasks,
+        checkpoint_offsets,
+        checkpoint_indices,
+        remap,
+        result.offsets,
+        result.tasks,
+        plan.workers,
+        count,
+        plan.tasks.stride(0),
+        result.tasks.stride(0),
+        HEADS=plan.heads,
+        BLOCK=128,
+    )
+    return result
+
+
 def warm_kda_prefill_plan(heads: int) -> None:
     """Compile both plan variants before serving."""
     for persistent in (False, True):
@@ -291,6 +452,16 @@ def warm_kda_prefill_plan(heads: int) -> None:
             BLOCK=128,
             grid=(1,),
         )
+    _kda_checkpoint_plan.warmup(
+        *(torch.int32 for _ in range(7)),
+        1,
+        1,
+        1,
+        1,
+        HEADS=heads,
+        BLOCK=128,
+        grid=(1,),
+    )
 
 
 def _sm_count(device: torch.device) -> int:

@@ -592,7 +592,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
             scan_query_start_loc=scan_bounds,
             query_start_loc_int64=scan_bounds,
             # As init_forward_metadata: one plan for every layer's scan.
-            prefill_scan_plan=backend._build_prefill_scan_plan(scan_bounds),
+            prefill_scan_plan=backend._build_prefill_scan_plan(scan_bounds, None),
             extend_seq_lens_cpu=lengths,
             cu_extend_seq_lens_cpu=host,
             state_in_blocks_by_group={

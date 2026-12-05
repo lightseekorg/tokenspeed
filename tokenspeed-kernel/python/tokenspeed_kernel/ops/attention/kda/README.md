@@ -30,6 +30,12 @@ belongs to the plan, each invocation or its graph pool; only compiled code is
 cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
 public wrapper's in-place state updates and persistent GPU scratch.
 
+`kda_prefill_checkpoint_plan` splits persistent tasks at requested 32-token
+boundaries and exports those FP32 states through the existing handoff buffer.
+Worker assignments and arithmetic chunk boundaries are preserved. The runtime
+scans only the remaining 0--31 tokens for an unaligned checkpoint. All checkpoint
+and handoff storage belongs to the forward, with separate flag rows per layer.
+
 ## Verify and publication
 
 `KdaRetainedRecords` supplies original pre-convolution QKV, the retained history,
