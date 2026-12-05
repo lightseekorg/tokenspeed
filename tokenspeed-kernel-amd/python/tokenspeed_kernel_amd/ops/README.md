@@ -607,7 +607,37 @@ which MFMA supports. Rounding the scales to E8M0 would change the numerical
 contract. Each block product receives its activation scale and then its
 weight scale before accumulation. This order avoids requiring a product of
 scales that could overflow or underflow even when the scaled block result
-is representable.
+is representable. One path is an exception: this kernel's 256x256 tiles,
+when each 128-column half of the tile shares one weight scale (`N` a
+multiple of 128), multiply each block product by the precomputed product of
+the two scales, which measured faster. The results differ only when
+`a_scale * b_scale` leaves the FP32 normal range, which needs an activation
+group maximum times a weight block maximum above ~10^43 or below ~10^-33
+(the token-group quantizer floors activation scales at 1e-10/448), and by at
+most one FP32 rounding per term otherwise. Smaller tiles keep the order above.
+
+#### FP32 block scales at large M
+
+The FP32 configuration (tile, waves, K splits) comes from a shape-derived
+policy with measured overrides for the GLM-5.3 attention projections
+(`_FP32_TUNED_CONFIGS`, inclusive row ranges per `(N, K)`). With `N` a
+multiple of 128, every 128- and 256-column tile, including the shifted last
+one, starts on a weight-scale block, so each column half uses one scalar
+weight scale per K group from a table staged in LDS once (K up to 8192)
+instead of per-column scale loads, which measured faster for 128x128 tiles
+(the 64x64 four-wave pipeline has no such path).
+
+A 256x256 launch whose last wave of workgroups is mostly idle still costs
+about one full tile time for that wave. When the rows past the last whole
+wave need at most half a wave of tiles and the single launch would need that
+extra wave, the launcher runs the whole-wave rows as one 256x256 launch and
+dispatches the remaining rows separately through the same selection (often a
+128x128 or split-K launch); see `_fp32_full_wave_rows`.
+
+At full waves the 256x256 tiles are bound by the eight-wave schedule rather
+than by one unit: the MFMA pipe is far from saturated, LDS bank conflicts
+stall the waves, and the waves spend much of their lifetime waiting on
+dependencies.
 
 ### gfx950 per-token x per-channel FP8 projection
 
