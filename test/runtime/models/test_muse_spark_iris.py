@@ -243,6 +243,18 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             replicate_for_owned_rows=True,
         )
     group, state = _prepare_muse_backend(world_size, projection, None, expert_tp_size=1)
+    # The owners' gate buffer: sized once from the owned-row limit, and every
+    # acquisition (every layer, every row count) reuses its storage.
+    state.prepare_owned_gate()
+    storage = state.owned_gate
+    limit = state.all_reduce.producer_direct_max_numel // 8192
+    assert storage.shape == ((limit + world_size - 1) // world_size, 8192)
+    small, large = state.acquire_owned_gate(2048), state.acquire_owned_gate(8191)
+    assert small.data_ptr() == large.data_ptr() == storage.data_ptr()
+    assert small.shape[0] == 2048 // world_size
+    assert large.shape[0] == (8191 + world_size - 1) // world_size
+    state.prepare_owned_gate()
+    assert state.owned_gate is storage
     full_weights = {}
     expected_columns = []
     for index, (name, width) in enumerate(
@@ -326,6 +338,35 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             owned_heads.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
         )
 
+    def check_local_gate(output, fused, local_gate):
+        """Without the gate the exchanges return the same Q/K/V bits, and the
+        owner keeps its rows of every rank's gate, in the heads' column order."""
+        qkv, owner_gate, fused_qkv = local_gate
+        qkv_width = 10240 // world_size
+        torch.testing.assert_close(
+            qkv.view(torch.int16),
+            output[:, :qkv_width].view(torch.int16),
+            rtol=0,
+            atol=0,
+        )
+        assert fused_qkv[3] is None
+        for actual, expected in zip(fused_qkv[:3], fused[:3]):
+            torch.testing.assert_close(
+                actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+            )
+        rows = output.shape[0]
+        everyone = [torch.empty_like(output) for _ in range(world_size)]
+        dist.all_gather(everyone, output.contiguous())
+        first = rank * owner_gate.shape[0]
+        valid = max(0, min(owner_gate.shape[0], rows - first))
+        expected = torch.zeros_like(owner_gate)
+        expected[:valid] = torch.cat(
+            [peer[first : first + valid, qkv_width:] for peer in everyone], dim=1
+        )
+        torch.testing.assert_close(
+            owner_gate.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+        )
+
     inputs = [make_inputs(rows) for rows in (2047, 2048, 8191)]
 
     def run(item):
@@ -335,11 +376,18 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         )[0]
         generic.fill_(rank + 1)
         previous = state.reduce_outputs((generic,))[0]
-        fused = reference = owned_heads = None
+        fused = reference = owned_heads = local_gate = None
         if full.shape[0] >= MUSE_OWNED_QKVG_MIN_TOKENS:
             projected = projection.project_owned_rows(local, full.shape[0])
+            owner_gate = state.owned_gate_columns(projected, full.shape[0])
+            # The next call reuses the gate buffer; keep these bits.
+            assert owner_gate.data_ptr() == state.owned_gate.data_ptr()
+            owner_gate = owner_gate.clone()
             output = state.all_to_all_transpose_qkvg(
-                projected, full.shape[0], payload="bf16"
+                projected, full.shape[0], payload="bf16", gate=True
+            )
+            qkv = state.all_to_all_transpose_qkvg(
+                projected, full.shape[0], payload="bf16", gate=False
             )
             table = rope if full.shape[0] < 4096 else nope
             q, k, v, gate = output.split(
@@ -373,7 +421,20 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
                 eps,
                 q_scale,
                 payload="bf16",
+                gate=True,
             )
+            projected = projection.project_owned_rows(local, full.shape[0])
+            fused_qkv = state.all_to_all_transpose_qkvg_norm_rope(
+                projected,
+                full.shape[0],
+                positions,
+                table,
+                eps,
+                q_scale,
+                payload="bf16",
+                gate=False,
+            )
+            local_gate = (qkv, owner_gate, fused_qkv)
             if rank == (full.shape[0] + 1) % world_size:
                 torch.cuda._sleep(20000)
             owned_heads = state.all_to_all_heads_to_owners(heads, full.shape[0])
@@ -383,7 +444,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         # O's next producer can overwrite every old QKVG source address.
         reduced = state.reduce_scatter_owned_rows(poison, payload="bf16")
         gathered = state.all_gather_owned_rows(reduced, full.shape[0], True)
-        return output, gathered, previous, fused, reference, owned_heads
+        return output, gathered, previous, fused, reference, owned_heads, local_gate
 
     def sequence():
         return [run(item) for item in inputs]
@@ -419,9 +480,12 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             fused,
             reference,
             owned_heads,
+            local_gate,
         ) in zip(inputs, outputs):
             if owned_heads is not None:
                 check_owned_heads(heads, owned_heads)
+            if local_gate is not None:
+                check_local_gate(output, fused, local_gate)
             if fused is not None:
                 for actual, expected in zip(fused, reference):
                     assert actual.is_contiguous() and bool(torch.isfinite(actual).all())
@@ -465,7 +529,8 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
     ):
         for rows in (2051, 8190):
             item = make_inputs(rows)
-            output, _, _, fused, reference, owned_heads = run(item)
+            output, _, _, fused, reference, owned_heads, local_gate = run(item)
+            check_local_gate(output, fused, local_gate)
             for actual, expected in zip(fused, reference):
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
@@ -486,6 +551,8 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
     # The token owners' whole output projection equals the per-rank partials
     # reduce-scattered to them. Sparse +-1 weights over small integer heads
     # keep every sum exact, so the column order is checked bit for bit.
+    from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
+
     from tokenspeed.runtime.layers.linear import RowParallelLinear
     from tokenspeed.runtime.models.muse_spark import MuseSparkAttention
 
@@ -511,6 +578,8 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
     attention.owned_heads_to_owners = True
     attention.owned_output_proj = None
     attention.iris_state = state
+    attention.num_heads, attention.head_dim = 128 // world_size, 64
+    attention.rms_norm_eps = 1e-6
     weight = torch.zeros(8192, 8192, device=device)
     outputs = torch.arange(8192, device=device)
     for term in range(4):
@@ -526,8 +595,41 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         partial = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
         torch.mm(heads, attention.o_proj.weight.T, out=partial)
         expected = state.reduce_scatter_owned_rows(partial, payload="bf16").clone()
-        actual = attention.project_owned_heads(heads, rows)
+        actual, _, _ = attention._project_owned_heads(heads, None, rows)
         valid = max(0, min(actual.shape[0], rows - rank * actual.shape[0]))
+        torch.testing.assert_close(
+            actual[:valid].view(torch.int16),
+            expected[:valid].view(torch.int16),
+            rtol=0,
+            atol=0,
+        )
+        # Gating on the token owner, with its rows of every rank's gate,
+        # gives the bits of gating on the head ranks before the exchange.
+        gate = (
+            torch.randn(
+                rows,
+                8192 // world_size,
+                device=device,
+                generator=torch.Generator(device=device).manual_seed(rows + rank),
+            )
+            .mul(4)
+            .bfloat16()
+        )
+        ungated = heads.float().sin().mul(3).bfloat16()
+        gated = weightless_rmsnorm_gated_sigmoid(
+            ungated, gate, attention.num_heads, 64, attention.rms_norm_eps, False
+        )
+        expected, _, _ = attention._project_owned_heads(gated, None, rows)
+        expected = expected.clone()
+        everyone = [torch.empty_like(gate) for _ in range(world_size)]
+        dist.all_gather(everyone, gate)
+        local_rows = actual.shape[0]
+        owner_gate = torch.zeros(local_rows, 8192, dtype=gate.dtype, device=device)
+        owner_gate[:valid] = torch.cat(
+            [peer[rank * local_rows : rank * local_rows + valid] for peer in everyone],
+            dim=1,
+        )
+        actual, _, _ = attention._project_owned_heads(ungated, owner_gate, rows)
         torch.testing.assert_close(
             actual[:valid].view(torch.int16),
             expected[:valid].view(torch.int16),
@@ -1031,7 +1133,13 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
             stream[first : first + local_rows].contiguous(), rows
         )
         projected = projection.project_owned_rows(local_hidden, rows)
-        qkvg = state.all_to_all_transpose_qkvg(projected, rows, payload="bf16")
+        qkvg = state.all_to_all_transpose_qkvg(
+            projected, rows, payload="bf16", gate=True
+        )
+        # Without the gate: the same Q/K/V bits, up to the far rows.
+        qkv = state.all_to_all_transpose_qkvg(
+            projected, rows, payload="bf16", gate=False
+        )
         torch.cuda.synchronize()
         if rows == cap:
             # The reduce-scatter reads every rank's producer buffer up to its
@@ -1055,13 +1163,23 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         torch.testing.assert_close(
             bits(qkvg), bits(hidden.index_select(1, columns)), atol=0, rtol=0
         )
+        torch.testing.assert_close(
+            bits(qkv), bits(qkvg[:, : 10240 // world_size]), atol=0, rtol=0
+        )
         # The fused QKVG all-to-all copies V and the gate unchanged: they equal
         # the plain all-to-all's V and gate columns bit for bit.
         projected = projection.project_owned_rows(local_hidden, rows)
         empty_cache = torch.empty((1, 0), device=device, dtype=torch.float32)
         positions = torch.arange(rows, device=device, dtype=torch.int64)
         _, _, fused_v, fused_gate = state.all_to_all_transpose_qkvg_norm_rope(
-            projected, rows, positions, empty_cache, 1e-6, 0.125, payload="bf16"
+            projected,
+            rows,
+            positions,
+            empty_cache,
+            1e-6,
+            0.125,
+            payload="bf16",
+            gate=True,
         )
         _, _, plain_v, plain_gate = qkvg.split(
             tuple(width // world_size for width in (8192, 1024, 1024, 8192)), dim=-1

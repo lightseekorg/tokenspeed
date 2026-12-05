@@ -20,41 +20,88 @@
 
 """Map runtime allocation owners to shared pools and memory-saver lifecycle tags."""
 
+import logging
 import os
 import re
 from abc import ABC
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from threading import RLock
 from typing import ClassVar
 
 import torch
 
+logger = logging.getLogger(__name__)
+
 _allocator_lock = RLock()
-_allocator_env = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+_allocator_env = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+)
+
+
+def _warn_if_expandable_kv_requested():
+    if any(
+        re.search(
+            r"(?:^|,)\s*expandable_segments\s*:\s*true\s*(?:,|$)",
+            os.environ.get(name, ""),
+            re.IGNORECASE,
+        )
+        for name in _allocator_env
+    ):
+        logger.warning(
+            "The KV cache arena cannot temporarily disable expandable_segments "
+            "on this PyTorch build. RDMA registration (e.g. Mooncake) may fail."
+        )
 
 
 @contextmanager
-def _non_expandable_allocation():
-    if (
-        torch.version.cuda is None
-        or torch.cuda.memory.get_allocator_backend() != "native"
+def _non_expandable_allocation(*, empty_cache: bool = False):
+    if torch.version.cuda is None and torch.version.hip is None:
+        yield
+        return
+    if not hasattr(torch.cuda.memory, "_set_allocator_settings") or not hasattr(
+        torch.cuda.memory, "get_allocator_backend"
     ):
+        if empty_cache:
+            _warn_if_expandable_kv_requested()
+        yield
+        return
+    if torch.cuda.memory.get_allocator_backend() != "native":
         yield
         return
     # PyTorch's setting is process-wide. Serialize saver scopes at startup and
-    # during drained maintenance, when other CUDA allocators are idle.
+    # during drained maintenance, when other GPU allocators are idle.
     with _allocator_lock:
-        settings = torch.cuda.memory._snapshot()["allocator_settings"]
-        config = settings["PYTORCH_CUDA_ALLOC_CONF"]
-        expandable = settings["expandable_segments"]
+        try:
+            settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
+        except (AttributeError, NotImplementedError):
+            # Older builds may not expose live settings. The environment can
+            # be stale after a runtime override, so it cannot guide restoration.
+            settings = {}
+        config = settings.get("PYTORCH_CUDA_ALLOC_CONF")
+        if config is None:
+            config = settings.get("PYTORCH_HIP_ALLOC_CONF")
+        expandable = settings.get("expandable_segments")
+        if config is None or expandable is None:
+            if empty_cache:
+                _warn_if_expandable_kv_requested()
+            yield
+            return
+        if empty_cache and not expandable:
+            yield
+            return
         previous = {name: os.environ.get(name) for name in _allocator_env}
         try:
             if expandable:
+                prefix = f"{config}," if config else ""
                 torch.cuda.memory._set_allocator_settings(
-                    f"{config},expandable_segments:False"
+                    f"{prefix}expandable_segments:False"
                 )
+                if empty_cache:
+                    torch.cuda.empty_cache()
             for name, value in previous.items():
                 if value is not None:
                     os.environ[name] = re.sub(
@@ -169,6 +216,20 @@ class TorchMemorySaverAdapter(ABC):
 
     def region(self, tag: str | None = None, enable_cpu_backup: bool = False):
         raise NotImplementedError
+
+    @contextmanager
+    def kv_cache_region(
+        self, *, device: str, has_device_regions: bool, enable_cpu_backup: bool
+    ):
+        """Allocate RDMA-registerable CUDA/ROCm regions under either saver policy."""
+        if not has_device_regions:
+            yield
+            return
+        guard = nullcontext()
+        if torch.device(device).type == "cuda" and torch.cuda.is_available():
+            guard = _non_expandable_allocation(empty_cache=True)
+        with guard, self.region(tag="kv_cache", enable_cpu_backup=enable_cpu_backup):
+            yield
 
     def named_region(self, name: str):
         """Allocate an owner's persistent buffers in its named region.

@@ -312,6 +312,8 @@ class TestDeepseekV4Config:
 
         moe = SimpleNamespace(
             use_mega_moe=False,
+            eplb_routing=None,
+            static_dispatch=None,
             n_shared_experts=1,
             shared_experts=shared_experts,
             stream_fork=stream_fork,
@@ -656,6 +658,8 @@ class TestDeepseekV4Config:
 
         moe = SimpleNamespace(
             use_mega_moe=True,
+            eplb_routing=None,
+            static_dispatch=None,
             config=SimpleNamespace(num_experts_per_tok=2, norm_topk_prob=True),
             n_shared_experts=1,
             shared_experts=shared_experts,

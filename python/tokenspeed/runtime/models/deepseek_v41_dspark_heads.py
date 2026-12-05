@@ -18,9 +18,13 @@ from tokenspeed_kernel.ops.sampling.triton import (
     dspark_block_greedy_resolve,
     dspark_block_greedy_step,
 )
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
-from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_exchange_input,
+    all_gather_single,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -60,9 +64,13 @@ def dspark_greedy_workspace(
         candidates they are still resolving -- and, when the head spans
         several ranks, the ``[max_rows, tiles]`` buffer this rank scores into
         before the gather. A single rank scores straight into its slot, so
-        ``partials`` is None.
+        ``partials`` is None. ``max_rows`` is rounded up to an even count, so
+        an odd batch's gather can carry a padding row (see
+        ``sample_dspark_block_greedy``).
     """
     tiles = dspark_block_candidate_tiles(local_vocab)
+    if tp_size > 1:
+        max_rows += max_rows % 2
     candidates = torch.empty(
         (2, tp_size, max_rows, tiles), dtype=torch.int64, device=device
     )
@@ -124,17 +132,29 @@ def sample_dspark_block_greedy(
         raise ValueError("DSpark greedy workspace does not cover the batch")
     if partials is not None and partials.shape != (capacity, tiles):
         raise ValueError("DSpark greedy workspace does not cover the batch")
-    slots = [
-        candidates[slot].view(-1)[: tp_size * rows * tiles].view(tp_size, rows, tiles)
+    gathered_rows = rows
+    sent = None
+    if partials is not None and current_platform().is_cdna4:
+        # Score into the group's Iris pull exchange input, which the gather
+        # then pulls in place instead of through RCCL. It takes 16-byte rank
+        # shares: an odd ``rows * tiles`` sends one padding row, which the
+        # kernels step over.
+        gathered_rows = min(capacity, rows + rows * tiles % 2)
+        sent = acquire_exchange_input(
+            gathered_rows * tiles * partials.element_size(), partials, tp_group
+        ).view(torch.int64)
+    elif partials is not None:
+        sent = partials.view(-1)[: rows * tiles]
+    gathered = [
+        candidates[slot]
+        .view(-1)[: tp_size * gathered_rows * tiles]
+        .view(tp_size, gathered_rows, tiles)
         for slot in range(2)
     ]
+    slots = [buffer[:, :rows] for buffer in gathered]
     for step in range(block):
         previous, current = slots[(step - 1) % 2], slots[step % 2]
-        scored = (
-            current[0]
-            if partials is None
-            else partials.view(-1)[: rows * tiles].view(rows, tiles)
-        )
+        scored = current[0] if sent is None else sent[: rows * tiles].view(rows, tiles)
         dspark_block_greedy_step(
             local_base_logits,
             step,
@@ -147,7 +167,7 @@ def sample_dspark_block_greedy(
             scored,
             output,
         )
-        if partials is not None:
-            all_gather_single(current.view(-1), scored.view(-1), tp_group)
+        if sent is not None:
+            all_gather_single(gathered[step % 2].view(-1), sent, tp_group)
     dspark_block_greedy_resolve(slots[(block - 1) % 2], output, block - 1)
     return output

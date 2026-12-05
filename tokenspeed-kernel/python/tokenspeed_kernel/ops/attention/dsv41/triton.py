@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import resolve_group_slot
 from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
@@ -643,7 +644,7 @@ def selected_attention(
 ):
     if attn_sink is not None:
         attn_sink = attn_sink[: q.shape[1]]
-    from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     if prefill_kv is not None:
         if prefill_indices is None:
@@ -652,7 +653,7 @@ def selected_attention(
         lengths = torch.full(
             (q.shape[0],), prefill_indices.shape[-1], dtype=torch.int32, device=q.device
         )
-        dsv4_prefill(
+        dense_prefill(
             q=q.contiguous(),
             kv=prefill_kv,
             indices=prefill_indices,
@@ -732,7 +733,7 @@ def selected_attention(
         ).view(end - start, width)
         indices = indices.masked_fill(~valid, -1)
         lens = torch.full((end - start,), width, dtype=torch.int32, device=q.device)
-        dsv4_prefill(
+        dense_prefill(
             q=q[start:end].contiguous(),
             kv=kv,
             indices=indices,
@@ -762,15 +763,42 @@ def _score(q, weights, cache, slots, process_group):
 
 
 def _index_inputs(q, weights, cache):
-    if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16 or q.shape[1] < 1:
+    """Validate scoring inputs and return the underlying query tensor."""
+    if isinstance(q, PreparedIndexQuery):
+        data = q.data
+        if (
+            data.shape[1:] != (32, 64)
+            or data.dtype != torch.uint8
+            or data.stride()[1:] != (64, 1)
+        ):
+            raise ValueError("Prepared index queries require native 32-head MXFP4 rows")
+        if (
+            q.scales.shape != data.shape[:2]
+            or q.scales.dtype != torch.int32
+            or q.scales.device != data.device
+            or q.scales.stride(1) != 1
+        ):
+            raise ValueError(
+                "Prepared index scales must be int32 [tokens, heads] on the query device"
+            )
+        q = data
+    elif (
+        q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16 or q.shape[1] < 1
+    ):
         raise ValueError("index_q must be BF16 [tokens, heads, 128]")
-    if weights.shape != q.shape[:2] or weights.dtype not in (
-        torch.bfloat16,
-        torch.float32,
+    if (
+        weights is None
+        or weights.shape != q.shape[:2]
+        or weights.dtype
+        not in (
+            torch.bfloat16,
+            torch.float32,
+        )
     ):
         raise ValueError("weights must be BF16/FP32 [tokens, heads], already scaled")
     _cache(cache, _paged_format(cache, "index"))
     _same_device(q, (weights, cache))
+    return q
 
 
 @register_kernel(
@@ -1124,15 +1152,15 @@ def _index_topk_outputs(
     out,
 ):
     """Validate the shared selection contract and obtain caller-owned outputs."""
-    _index_inputs(index_q, weights, index_cache)
-    tokens = index_q.shape[0]
+    query_data = _index_inputs(index_q, weights, index_cache)
+    tokens = query_data.shape[0]
     if page_table.ndim != 2 or page_table.shape[0] != tokens:
         raise ValueError(
             "page_table must be [tokens, logical pages], one request table per query"
         )
     _integers(page_table, page_table.shape, "page_table")
     _integers(visible_lens, (tokens,), "visible_lens")
-    _same_device(index_q, (page_table, visible_lens, candidate_blocks))
+    _same_device(query_data, (page_table, visible_lens, candidate_blocks))
     if (
         not 1 <= topk <= 512
         or not 0 <= candidate_topk <= 2048
@@ -1161,7 +1189,7 @@ def _index_topk_outputs(
     shapes = ((tokens, topk), (tokens,), (tokens, candidate_topk), (tokens,))
     if out is None:
         out = tuple(
-            torch.empty(shape, dtype=torch.int32, device=index_q.device)
+            torch.empty(shape, dtype=torch.int32, device=query_data.device)
             for shape in shapes
         )
     if len(out) != 4:
@@ -1169,7 +1197,7 @@ def _index_topk_outputs(
             "out must contain row IDs, row lengths, block IDs, block lengths"
         )
     for tensor, shape in zip(out, shapes, strict=True):
-        _output(tensor, shape, torch.int32, index_q.device)
+        _output(tensor, shape, torch.int32, query_data.device)
     return out
 
 
@@ -1473,8 +1501,71 @@ def _swa_rope_insert(
     VALUES: tl.constexpr,
     SCALE_BYTES: tl.constexpr,
     HAS_OUT: tl.constexpr,
+    PREFILL_COUNTS=None,
 ):
-    token = tl.program_id(0).to(tl.int64)
+    _swa_rope_insert_row(
+        tl.program_id(0).to(tl.int64),
+        X,
+        W,
+        EPS,
+        HAS_NORM,
+        POS,
+        CS,
+        CACHE,
+        SLOTS,
+        OUT,
+        X0,
+        X1,
+        POS0,
+        CS0,
+        C0,
+        S0,
+        O0,
+        O1,
+        P,
+        NP,
+        MAX_POS,
+        GROUP,
+        VALUES,
+        SCALE_BYTES,
+        HAS_OUT,
+        PREFILL_COUNTS,
+    )
+
+
+@triton.jit
+def _swa_rope_insert_row(
+    token,
+    X,
+    W,
+    EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    POS,
+    CS,
+    CACHE,
+    SLOTS,
+    OUT,
+    X0,
+    X1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    O0,
+    O1: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+    HAS_OUT: tl.constexpr,
+    PREFILL_COUNTS,
+):
+    """Token ``token``'s SWA row of :func:`_swa_rope_insert`."""
+    if PREFILL_COUNTS is not None:
+        if token >= tl.load(PREFILL_COUNTS + 1):
+            return
     d = tl.arange(0, 512)
     position = tl.maximum(tl.load(POS + token * POS0).to(tl.int64), 0)
     position_valid = position < MAX_POS
@@ -1518,12 +1609,16 @@ def _swa_rope_insert(
     scale = (exponent << 23).to(tl.float32, bitcast=True)
     quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(tl.float8e4nv)
     if HAS_OUT:
-        restored = quantized.to(tl.float32) * tl.reshape(
-            tl.broadcast_to(scale[:, None], (GROUPS, GROUP)), (512,)
-        )
-        if ROPE_BYTES > 0:
-            restored = tl.where(d < VALUES, restored, rotated.to(tl.float32))
-        tl.store(OUT + token * O0 + d * O1, restored.to(tl.bfloat16))
+        write_out = True
+        if PREFILL_COUNTS is not None:
+            write_out = token < tl.load(PREFILL_COUNTS)
+        if write_out:
+            restored = quantized.to(tl.float32) * tl.reshape(
+                tl.broadcast_to(scale[:, None], (GROUPS, GROUP)), (512,)
+            )
+            if ROPE_BYTES > 0:
+                restored = tl.where(d < VALUES, restored, rotated.to(tl.float32))
+            tl.store(OUT + token * O0 + d * O1, restored.to(tl.bfloat16))
     page = tl.maximum(slot, 0) // P
     row = tl.maximum(slot, 0) % P
     tl.store(
@@ -1564,7 +1659,15 @@ def triton_dsv41_swa_rope_scatter(
     out,
     norm_weight,
     norm_eps,
+    prefill_counts=None,
 ):
+    if prefill_counts is not None and (
+        prefill_counts.shape != (2,)
+        or prefill_counts.dtype != torch.int64
+        or not prefill_counts.is_contiguous()
+        or prefill_counts.device != values.device
+    ):
+        raise ValueError("prefill_counts must hold two contiguous device int64 counts")
     if cache_format not in _PAGED_FORMATS["swa"].values():
         raise ValueError(f"{cache_format!r} is not a SWA row format")
     dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
@@ -1622,6 +1725,7 @@ def triton_dsv41_swa_rope_scatter(
         value_bytes,
         _scale_bytes(cache_format),
         out is not None,
+        PREFILL_COUNTS=prefill_counts,
         num_warps=4,
         enable_fp_fusion=False,
         debug=True,
@@ -1754,8 +1858,42 @@ def _rope_pad_query(
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
 ):
-    token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    _rope_pad_query_head(
+        tl.program_id(0).to(tl.int64),
+        tl.program_id(1).to(tl.int64),
+        X,
+        POS,
+        CS,
+        OUT,
+        X0,
+        X1,
+        P0,
+        CS0,
+        H,
+        HP,
+        R,
+        MAX_POS,
+    )
+
+
+@triton.jit
+def _rope_pad_query_head(
+    token,
+    head,
+    X,
+    POS,
+    CS,
+    OUT,
+    X0: tl.constexpr,
+    X1: tl.constexpr,
+    P0: tl.constexpr,
+    CS0: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    R: tl.constexpr,
+    MAX_POS: tl.constexpr,
+):
+    """Head ``head`` of token ``token`` of :func:`_rope_pad_query`."""
     d = tl.arange(0, 512)
     position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
     valid_position = position < MAX_POS
@@ -1800,6 +1938,174 @@ def _launch_query(values, positions, cache, output, heads_to_write):
             hp,
             cache.shape[1],
             cache.shape[0],
+            num_warps=4,
+            enable_fp_fusion=False,
+            debug=True,
+        )
+    return output
+
+
+@triton.jit(
+    do_not_specialize=["NP"], do_not_specialize_on_alignment=["SWA_POS", "SLOTS"]
+)
+def _rope_pad_query_swa_insert(
+    Q,
+    Q_POS,
+    Q_CS,
+    Q_OUT,
+    Q0: tl.constexpr,
+    Q1: tl.constexpr,
+    QP0: tl.constexpr,
+    Q_CS0: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    R: tl.constexpr,
+    Q_MAX_POS: tl.constexpr,
+    HEADS: tl.constexpr,
+    X,
+    W,
+    EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    SWA_POS,
+    CS,
+    CACHE,
+    SLOTS,
+    X0,
+    X1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+):
+    """:func:`_rope_pad_query` (programs ``(t, h < HEADS)``) and
+    :func:`_swa_rope_insert` without ``out`` (programs ``(t, HEADS)``) in one
+    launch, each program bit for bit its kernel's."""
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    if head < HEADS:
+        _rope_pad_query_head(
+            token, head, Q, Q_POS, Q_CS, Q_OUT, Q0, Q1, QP0, Q_CS0, H, HP, R, Q_MAX_POS
+        )
+    else:
+        _swa_rope_insert_row(
+            token,
+            X,
+            W,
+            EPS,
+            HAS_NORM,
+            SWA_POS,
+            CS,
+            CACHE,
+            SLOTS,
+            X,
+            X0,
+            X1,
+            POS0,
+            CS0,
+            C0,
+            S0,
+            0,
+            0,
+            P,
+            NP,
+            MAX_POS,
+            GROUP,
+            VALUES,
+            SCALE_BYTES,
+            False,
+            None,
+        )
+
+
+@_register_rope("dsv41_rope_pad_query_swa_scatter")
+def rope_pad_query_swa_scatter(
+    values,
+    positions,
+    cache,
+    swa,
+    swa_positions,
+    swa_cos_sin_cache,
+    swa_cache,
+    slots,
+    cache_format,
+    norm_weight,
+    norm_eps,
+    heads_out,
+):
+    n, h, _ = values.shape
+    hp = (64 if h <= 64 else 128) if heads_out is None else heads_out
+    if hp < h:
+        raise ValueError(f"heads_out {hp} is below the query's {h} heads")
+    output = torch.empty((n, hp, 512), dtype=values.dtype, device=values.device)
+    if cache_format not in _PAGED_FORMATS["swa"].values():
+        raise ValueError(f"{cache_format!r} is not a SWA row format")
+    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
+    _cache(swa_cache, cache_format)
+    _same_device(swa, (swa_positions, swa_cos_sin_cache, swa_cache, slots, norm_weight))
+    if norm_weight is not None and (
+        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or norm_eps <= 0
+    ):
+        raise ValueError(
+            "SWA normalization requires contiguous [512] weights and positive epsilon"
+        )
+    if swa.dtype != torch.bfloat16 or swa.shape != (n, 512):
+        raise ValueError("SWA values must be BF16 [tokens,512], a row a query token")
+    _integers(swa_positions, swa.shape[:1], "positions")
+    _integers(slots, swa.shape[:1], "slots")
+    if (
+        swa_cos_sin_cache.ndim != 2
+        or swa_cos_sin_cache.shape[1] != 64
+        or swa_cos_sin_cache.dtype != torch.float32
+        or swa_cos_sin_cache.stride(1) != 1
+    ):
+        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
+    if swa_cache.stride(1) != row_bytes or swa_cache.stride(2) != 1:
+        raise ValueError("Fused SWA requires contiguous page bytes")
+    page_size = 64
+    swa_cache = swa_cache.as_strided(
+        (swa_cache.shape[0], page_size * row_bytes), (swa_cache.stride(0), 1)
+    )
+    if n:
+        _rope_pad_query_swa_insert[(n, hp + 1)](
+            values,
+            positions,
+            cache,
+            output,
+            values.stride(0),
+            values.stride(1),
+            positions.stride(0),
+            cache.stride(0),
+            h,
+            hp,
+            cache.shape[1],
+            cache.shape[0],
+            hp,
+            swa,
+            norm_weight,
+            norm_eps,
+            norm_weight is not None,
+            swa_positions,
+            swa_cos_sin_cache,
+            swa_cache,
+            slots,
+            swa.stride(0),
+            swa.stride(1),
+            swa_positions.stride(0),
+            swa_cos_sin_cache.stride(0),
+            swa_cache.stride(0),
+            slots.stride(0),
+            page_size,
+            swa_cache.shape[0],
+            swa_cos_sin_cache.shape[0],
+            group,
+            value_bytes,
+            _scale_bytes(cache_format),
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -2043,7 +2349,9 @@ def _dspark_row_value(
     return restored
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["X0", "POS0", "CS0", "S0", "W0", "W1", "O0", "PAGES"],
+)
 def _dspark_rows_kernel(
     X,
     W,
@@ -2090,7 +2398,7 @@ def _dspark_rows_kernel(
         tl.store(OUT + token * O0 + d, restored)
     if HAS_WINDOW:
         slot = tl.load(SLOTS + token * S0).to(tl.int64)
-        live = (slot >= 0) & (slot < PAGES * P)
+        live = (slot >= 0) & (slot // P < PAGES)
         page = tl.maximum(slot, 0) // P
         row = tl.maximum(slot, 0) % P
         tl.store(WINDOW + page * W0 + row * W1 + d, restored, live)
@@ -2973,10 +3281,18 @@ def pack_index_queries(values):
     return data, scales
 
 
+# Absorption tiles of the fused index-K write (mla_query_absorb_folds).
 _ABSORB_BLOCK_M = 16
 _ABSORB_BLOCK_N = 16
 # Larger batches absorb with the standalone bmm.
 _ABSORB_MAX_TOKENS = 64
+# Absorption tiles of the absorbing MLA prologue (mla_absorb_rope_set_kv_buffer)
+# and the rows it takes: 32x64 tiles beat 16x16 ones, and the standalone bmm
+# then prologue up to 1024 rows, with the same bytes; at 2048 the bmm is
+# faster.
+_ABSORB_PROLOGUE_BLOCK_M = 32
+_ABSORB_PROLOGUE_BLOCK_N = 64
+_ABSORB_PROLOGUE_MAX_TOKENS = 1024
 
 
 def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
@@ -3157,6 +3473,310 @@ def index_k_layernorm_scatter_and_pack_query(
             num_warps=1,
         )
     return data, scales
+
+
+@triton.jit
+def _absorb_query_rows(
+    A,
+    W,
+    O,
+    tile,
+    num_tokens,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    W2: tl.constexpr,
+    O0: tl.constexpr,
+    O1: tl.constexpr,
+    HEADS: tl.constexpr,
+    K_LO: tl.constexpr,
+    K_HI: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Output tile ``tile`` of ``O[t, h] = A[t, h] @ W[h]`` for ``W`` of any
+    strides (``W1`` along N, ``W2`` along K): one MFMA chain over K in order,
+    the leading power of two ``K_LO`` then the rest ``K_HI`` (192 = 128 + 64),
+    rounded to ``A``'s dtype before ``O``'s store converts it."""
+    blocks: tl.constexpr = N // BLOCK_N
+    m = tile // (HEADS * blocks) * BLOCK_M + tl.arange(0, BLOCK_M)
+    h = tile // blocks % HEADS
+    n = tile % blocks * BLOCK_N + tl.arange(0, BLOCK_N)
+    rows = m[:, None] < num_tokens
+    a_row = A + m[:, None].to(tl.int64) * A0 + h * A1
+    w_col = W + h * W0 + n[None, :] * W1
+    k = tl.arange(0, K_LO)
+    a = tl.load(a_row + k[None, :], mask=rows, other=0.0)
+    acc = tl.dot(a, tl.load(w_col + k[:, None] * W2))
+    if K_HI > 0:
+        k_hi = K_LO + tl.arange(0, K_HI)
+        a_hi = tl.load(a_row + k_hi[None, :], mask=rows, other=0.0)
+        acc = tl.dot(a_hi, tl.load(w_col + k_hi[:, None] * W2), acc)
+    tl.store(
+        O + m[:, None].to(tl.int64) * O0 + h * O1 + n[None, :],
+        acc.to(A.dtype.element_ty),
+        mask=rows,
+    )
+
+
+def _mla_absorb_rope_launch_metadata(grid, kernel, args):
+    """The absorption's rows and weight, the query's RoPE part, and the
+    latent rows read and written once each."""
+    tokens, heads = args["num_tokens"], args["num_q_heads"]
+    k = args["ABSORB_K_LO"] + args["ABSORB_K_HI"]
+    n, rope = args["ABSORB_N"], args["rope_dim"]
+    a_size = args["A"].element_size()
+    out_size = args["O"].element_size()
+    latent = args["nope_dim"] + rope
+    return {
+        "name": kernel.name,
+        "flops": 2 * tokens * heads * k * n,
+        "bytes": tokens * heads * k * a_size
+        + heads * k * n * args["W"].element_size()
+        + tokens * heads * (n + rope) * out_size
+        + tokens * heads * rope * a_size
+        + tokens * latent * (a_size + args["kv_buffer_ptr"].element_size()),
+    }
+
+
+@triton.jit(
+    launch_metadata=_mla_absorb_rope_launch_metadata,
+    do_not_specialize=["num_tokens"],
+)
+def _mla_absorb_rope_set_kv_buffer_kernel(
+    q_rope_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    q_out_rope_ptr,
+    kv_buffer_ptr,
+    loc_ptr,
+    cos_sin_cache_ptr,
+    positions_ptr,
+    q_nope_ptr,
+    num_tokens,
+    write_mask_ptr,
+    loc_stride: tl.constexpr,
+    q_rope_stride_t: tl.constexpr,
+    q_rope_stride_h: tl.constexpr,
+    k_nope_stride_t: tl.constexpr,
+    k_rope_stride_t: tl.constexpr,
+    q_out_rope_stride_t: tl.constexpr,
+    q_out_rope_stride_h: tl.constexpr,
+    kv_buffer_stride_t,
+    kv_buffer_stride_p,
+    PAGE_SIZE: tl.constexpr,
+    cos_sin_stride_p: tl.constexpr,
+    q_nope_stride_t: tl.constexpr,
+    q_nope_stride_h: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    nope_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    A,
+    W,
+    O,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    W2: tl.constexpr,
+    O0: tl.constexpr,
+    O1: tl.constexpr,
+    NOPE_BLOCK: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    ASSEMBLE_FULL_QUERY: tl.constexpr,
+    APPLY_ROPE: tl.constexpr,
+    INDEX_INT64: tl.constexpr,
+    SANITIZE: tl.constexpr,
+    MAX_FINITE: tl.constexpr,
+    ABSORB_K_LO: tl.constexpr,
+    ABSORB_K_HI: tl.constexpr,
+    ABSORB_N: tl.constexpr,
+    ABSORB_BLOCK_M: tl.constexpr,
+    ABSORB_BLOCK_N: tl.constexpr,
+):
+    """One program each: first the absorbed query's tiles
+    (:func:`_absorb_query_rows`), then a token's
+    ``_mla_rope_set_kv_buffer_kernel`` query head (its RoPE part) or latent
+    row."""
+    pid = tl.program_id(0)
+    tiles = (
+        tl.cdiv(num_tokens, ABSORB_BLOCK_M) * num_q_heads * (ABSORB_N // ABSORB_BLOCK_N)
+    )
+    if pid < tiles:
+        _absorb_query_rows(
+            A,
+            W,
+            O,
+            pid,
+            num_tokens,
+            A0,
+            A1,
+            W0,
+            W1,
+            W2,
+            O0,
+            O1,
+            num_q_heads,
+            ABSORB_K_LO,
+            ABSORB_K_HI,
+            ABSORB_N,
+            ABSORB_BLOCK_M,
+            ABSORB_BLOCK_N,
+        )
+        return
+    pid -= tiles
+    token_idx = pid // (num_q_heads + 1)
+    if INDEX_INT64:
+        token_idx = token_idx.to(tl.int64)
+    _mla_rope_set_kv_buffer_token(
+        token_idx,
+        (pid % (num_q_heads + 1)).to(tl.int64),
+        _mla_rope_set_kv_buffer_lanes(
+            nope_dim, rope_dim, NOPE_BLOCK, HALF_BLOCK, IS_NEOX
+        ),
+        q_rope_ptr,
+        k_nope_ptr,
+        k_rope_ptr,
+        q_out_rope_ptr,
+        kv_buffer_ptr,
+        loc_ptr,
+        cos_sin_cache_ptr,
+        positions_ptr,
+        q_nope_ptr,
+        write_mask_ptr,
+        loc_stride,
+        q_rope_stride_t,
+        q_rope_stride_h,
+        k_nope_stride_t,
+        k_rope_stride_t,
+        q_out_rope_stride_t,
+        q_out_rope_stride_h,
+        kv_buffer_stride_t,
+        kv_buffer_stride_p,
+        PAGE_SIZE,
+        cos_sin_stride_p,
+        q_nope_stride_t,
+        q_nope_stride_h,
+        num_q_heads,
+        nope_dim,
+        rope_dim,
+        IS_NEOX,
+        ASSEMBLE_FULL_QUERY,
+        APPLY_ROPE,
+        SANITIZE,
+        MAX_FINITE,
+    )
+
+
+def mla_absorb_prologue_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
+    """Whether :func:`mla_absorb_rope_set_kv_buffer` absorbs ``q_nope``
+    with ``w_kc`` in its launch: decode-sized BF16 rows on gfx950 (up to
+    ``_ABSORB_PROLOGUE_MAX_TOKENS``), a K of 64, 128, 192 or 256 and an N in
+    whole 64-column tiles; ``w_kc`` may take any strides.
+
+    The absorption sums each output as one MFMA chain over K in order, which
+    a GEMM library need not do: the absorbed query may differ from a
+    standalone ``bmm``'s by one BF16 step, so bitwise numerics (an
+    ``absorption_kernel_plan``) keep the standalone launches.
+
+    Args:
+        q_nope: ``[tokens, heads, K]`` BF16 query part with unit inner stride.
+        w_kc: ``[heads, K, N]`` BF16 absorption weight.
+    """
+    if q_nope.ndim != 3 or w_kc.ndim != 3:
+        return False
+    tokens, heads, k = q_nope.shape
+    return (
+        current_platform().is_cdna4
+        and 0 < tokens <= _ABSORB_PROLOGUE_MAX_TOKENS
+        and q_nope.dtype == w_kc.dtype == torch.bfloat16
+        and w_kc.shape[:2] == (heads, k)
+        and k in (64, 128, 192, 256)
+        and w_kc.shape[2] % _ABSORB_PROLOGUE_BLOCK_N == 0
+        and q_nope.stride(2) == 1
+    )
+
+
+def mla_absorb_rope_set_kv_buffer(
+    launch: MLARopeSetKVBufferLaunch,
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """:func:`apply_rope_mla_set_kv_buffer_triton`'s query RoPE part and
+    latent write, plus the query absorption ``out = bmm(q_nope.transpose(0,
+    1), w_kc).transpose(0, 1)`` rounded to ``q_nope``'s dtype before
+    ``out``'s store converts it, in one launch.
+
+    The RoPE part and the latent rows are the bytes
+    ``apply_rope_mla_set_kv_buffer_triton`` writes: the same per-token
+    function under the same compile options. The absorbed part is as
+    :func:`mla_absorb_prologue_folds` describes.
+
+    Args:
+        launch: ``mla_rope_set_kv_buffer_args`` of the write, whose
+            ``q_rope_out`` is the query's RoPE part and which assembles no
+            NoPE part (``q_nope=None``).
+        q_nope: ``[tokens, heads, K]`` BF16 rows, where
+            :func:`mla_absorb_prologue_folds` holds.
+        w_kc: ``[heads, K, N]`` BF16 absorption weight.
+        out: ``[tokens, heads, N]`` absorbed part of the query (unit inner
+            stride), usually its leading channels.
+    """
+    if launch.constexprs["ASSEMBLE_FULL_QUERY"]:
+        raise ValueError("the absorbing write takes the query's RoPE part only")
+    if not mla_absorb_prologue_folds(q_nope, w_kc):
+        raise ValueError(
+            "the absorbing MLA write needs rows where mla_absorb_prologue_folds holds"
+        )
+    tokens, heads, k = q_nope.shape
+    n = w_kc.shape[2]
+    if (
+        tokens != launch.num_tokens
+        or heads != launch.num_q_heads
+        or out.shape != (tokens, heads, n)
+        or out.stride(2) != 1
+    ):
+        raise ValueError(
+            f"absorbing {tuple(q_nope.shape)} by {tuple(w_kc.shape)} into "
+            f"{tuple(out.shape)} does not match the write's {launch.num_tokens} "
+            f"tokens and {launch.num_q_heads} heads"
+        )
+    tiles = (
+        triton.cdiv(tokens, _ABSORB_PROLOGUE_BLOCK_M)
+        * heads
+        * (n // _ABSORB_PROLOGUE_BLOCK_N)
+    )
+    kernel_launcher(
+        _mla_absorb_rope_set_kv_buffer_kernel, (tiles + tokens * (heads + 1),)
+    )(
+        *launch.args,
+        q_nope,
+        w_kc,
+        out,
+        q_nope.stride(0),
+        q_nope.stride(1),
+        w_kc.stride(0),
+        w_kc.stride(2),
+        w_kc.stride(1),
+        out.stride(0),
+        out.stride(1),
+        **launch.constexprs,
+        # K as its leading power of two and the rest (192 = 128 + 64).
+        ABSORB_K_LO=1 << (k.bit_length() - 1),
+        ABSORB_K_HI=k - (1 << (k.bit_length() - 1)),
+        ABSORB_N=n,
+        ABSORB_BLOCK_M=_ABSORB_PROLOGUE_BLOCK_M,
+        ABSORB_BLOCK_N=_ABSORB_PROLOGUE_BLOCK_N,
+        matrix_instr_nonkdim=16,
+        num_warps=4,
+        # The RoPE rows compile as apply_rope_mla_set_kv_buffer_triton's do:
+        # scalar rotations, each FMA folded with its store conversion.
+        llvm_cl_opts="vectorize-slp=false",
+    )
 
 
 @triton.jit(
@@ -4404,6 +5024,14 @@ def _global_slots_kernel(
 def global_slots(rows, positions, requests, table, ratio, pages):
     """Map selected logical rows, applying per-query causality and page bounds."""
     out = torch.empty(rows.shape, device=rows.device, dtype=torch.int32)
+    write_global_slots(rows, positions, requests, table, ratio, pages, out)
+    return out
+
+
+def write_global_slots(rows, positions, requests, table, ratio, pages, out):
+    """global_slots into a caller-owned contiguous int32 out shaped like rows."""
+    if out.shape != rows.shape or out.dtype != torch.int32 or not out.is_contiguous():
+        raise ValueError("out must be contiguous int32 shaped like rows")
     if rows.numel():
         _global_slots_kernel[(triton.cdiv(rows.numel(), 256),)](
             rows,
@@ -4422,7 +5050,6 @@ def global_slots(rows, positions, requests, table, ratio, pages):
             pages,
             BLOCK=256,
         )
-    return out
 
 
 @triton.jit(
@@ -5758,5 +6385,89 @@ def triton_dsv41_verify_layout(
         BLOCK=block,
         USE_LATEST=latest_scores is not None,
         HAS_ACTIVE_COUNT=active_count is not None,
+        num_warps=4,
+    )
+
+
+@triton.jit(do_not_specialize=["page_stride", "pages"])
+def _snapshot_swa_prefix(
+    cache,
+    descriptor,
+    page_stride,
+    pages,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    QUANTIZED: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+    FORMAT: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+):
+    slots = tl.load(descriptor).to(tl.pointer_type(tl.int64))
+    out = tl.load(descriptor + 1).to(tl.pointer_type(tl.bfloat16))
+    count = tl.load(descriptor + 2)
+    tl.device_assert(count <= tl.load(descriptor + 3), "SWA snapshot exceeds workspace")
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid
+    while row < count:
+        # _gather_kernel addresses its row by program_id(0).
+        offset = row - pid
+        _gather_kernel(
+            cache,
+            slots + offset,
+            out + offset * 512,
+            page_stride,
+            ROW_BYTES,
+            1,
+            512,
+            1,
+            64,
+            pages.to(tl.int64) * 64,
+            512,
+            GROUP,
+            VALUES,
+            QUANTIZED,
+            SCALE_BYTES,
+            FORMAT,
+            True,
+        )
+        row += tl.num_programs(0)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_snapshot_swa_prefix",
+    name="triton_dsv41_snapshot_swa_prefix",
+    solution="triton",
+    capability=_CAPABILITY,
+    signatures=_BYTE_SIGNATURES,
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_snapshot_swa_prefix(cache, descriptor, cache_format):
+    _cache(cache, cache_format)
+    if cache_format not in _PAGED_FORMATS["swa"].values() or cache.stride()[1:] != (
+        cache.shape[2],
+        1,
+    ):
+        raise ValueError("SWA snapshot requires contiguous SWA page bytes")
+    if (
+        descriptor.shape != (6,)
+        or descriptor.dtype != torch.int64
+        or not descriptor.is_contiguous()
+    ):
+        raise ValueError("SWA snapshot requires six contiguous int64 descriptor words")
+    _same_device(cache, (descriptor,))
+    _, group, values, row_bytes, quantized = _layout(cache_format)
+    _snapshot_swa_prefix[(256,)](
+        cache,
+        descriptor,
+        cache.stride(0),
+        cache.shape[0],
+        group,
+        values,
+        quantized,
+        _scale_bytes(cache_format),
+        cache_format,
+        row_bytes,
         num_warps=4,
     )

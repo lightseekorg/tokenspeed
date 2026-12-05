@@ -390,3 +390,46 @@ def test_attention_partition_accuracy_and_graph_replay(
     graph.replay()
     torch.testing.assert_close(captured, expected, atol=0, rtol=0)
     torch.testing.assert_close(captured_lse, expected_lse, atol=0, rtol=0)
+
+
+def _accelerator_device() -> str | None:
+    if torch.cuda.is_available():
+        return "cuda"
+    npu = getattr(torch, "npu", None)
+    if npu is not None and npu.is_available():
+        return "npu"
+    return None
+
+
+@pytest.mark.parametrize("page_size", [1, 3, 16, 64, 128])
+def test_chunk_kv_indices_unaligned_and_2d_grid(page_size):
+    device = _accelerator_device()
+    if device is None:
+        pytest.skip("requires CUDA or NPU")
+    g = torch.Generator().manual_seed(11)
+    starts = torch.tensor(
+        [13, 0, page_size - 1, 2 * page_size + 7], dtype=torch.int32, device=device
+    )
+    lens = torch.tensor([200, 0, 1, 4500], dtype=torch.int32, device=device)
+    max_end = int((starts.cpu() + lens.cpu()).max())
+    cols = (max_end + page_size - 1) // page_size + 2
+    table = torch.randint(1, 5000, (4, cols), dtype=torch.int32, generator=g).to(device)
+    cumulative = torch.zeros(5, dtype=torch.int32, device=device)
+    torch.cumsum(lens, dim=0, out=cumulative[1:])
+    total = int(cumulative[-1].item())
+
+    for grid in ((4,), (4, 1), (4, 4), (4, 12)):
+        out = torch.full((total,), -99, dtype=torch.int32, device=device)
+        create_chunked_cache_kv_indices_paged[grid](
+            table, starts, lens, cumulative, out, table.stride(0), page_size
+        )
+        for req in range(4):
+            length = int(lens[req].item())
+            start = int(starts[req].item())
+            c0, c1 = int(cumulative[req].item()), int(cumulative[req + 1].item())
+            got = out[c0:c1].cpu().long()
+            pos = torch.arange(start, start + length, dtype=torch.long)
+            ref = (
+                table[req].cpu().long()[pos // page_size] * page_size + pos % page_size
+            )
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)

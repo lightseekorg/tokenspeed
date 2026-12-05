@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify preinstalled ROCm CI package stacks before refreshing them."""
+"""Verify installed ROCm CI package stacks against their pins."""
 
 import importlib
 import importlib.metadata
@@ -80,16 +80,33 @@ def _verify_torch(
     return errors
 
 
+def _verify_mooncake(mooncake_version: str) -> list[str]:
+    # PyPI carries the CUDA build of each tokenspeed-mooncake post-release
+    # under the same public version, so only the local tag (+rocm7.2) of the
+    # lightseek ROCm nightly index's wheel identifies the ROCm build.
+    if "+" not in mooncake_version:
+        return [
+            f"tokenspeed-mooncake: pin {mooncake_version} must include the "
+            "local build tag, such as +rocm7.2"
+        ]
+    errors: list[str] = []
+    _require_exact(errors, "tokenspeed-mooncake", mooncake_version)
+    return errors
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "mi450-sdk":
         errors = _verify_mi450_sdk(argv[2], argv[3])
     elif len(argv) == 5 and argv[1] == "torch":
         errors = _verify_torch(argv[2], argv[3], argv[4])
+    elif len(argv) == 3 and argv[1] == "mooncake":
+        errors = _verify_mooncake(argv[2])
     else:
         print(
             "usage: verify_rocm_stack.py mi450-sdk <uv-version> <rocm-version>\n"
             "   or: verify_rocm_stack.py torch <torch-version> "
-            "<torchvision-version> <device-requirement>",
+            "<torchvision-version> <device-requirement>\n"
+            "   or: verify_rocm_stack.py mooncake <tokenspeed-mooncake-version>",
             file=sys.stderr,
         )
         return 2

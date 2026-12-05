@@ -309,7 +309,7 @@ def _build(
         patch.object(
             executor_module,
             "allocate_blob_arena",
-            side_effect=lambda rows, nbytes: torch.zeros(
+            side_effect=lambda rows, nbytes, numa_node: torch.zeros(
                 rows, nbytes, dtype=torch.uint8
             ),
         ),
@@ -1305,3 +1305,48 @@ def _round_trip_two_ranks(io_backend, executors):
         assert bool(slot_states[rank].flag[3]) and not bool(slot_states[rank].flag[1])
         assert slot_states[rank].table[0].tolist() == [200 + rank] * 5
         assert not bool(slot_states[rank].flag[0])
+
+
+def test_multi_op_l2_writeback_and_loadback_preserve_owned_rows():
+    """Verify multi-op L2 batches keep this rank's rows in op order per lane."""
+    layout = _layout(8, [("full", 4), ("state", 1)])
+    executor, _, lanes = _build(layout=layout, shard_counts=[2, 1], rank=0)
+
+    wb_op = _WriteBackOp(
+        [101, 102, 103],
+        [[0, 1, 0], [0, 0], [1]],
+        [[1, 2, 2], [3, 4], [5]],
+        [[3, 2, 4], [5, 6], [6]],
+        [False, True, False],
+    )
+    finish = Mock()
+    finish.query.return_value = True
+    lanes["ordered"].start_d2h.return_value = finish
+    lanes["pinned"].start_d2h.return_value = finish
+    with (
+        patch.object(executor_module.Cache, "WriteBackOp", _WriteBackOp, create=True),
+        patch.object(executor_module.Cache, "LoadBackOp", _LoadBackOp, create=True),
+        patch.object(executor_module.device_module, "Event", return_value=finish),
+    ):
+        executor.submit_write_backs(
+            [wb_op], prerequisite_stream="s", fence_stream=Mock()
+        )
+        ordered_batch = lanes["ordered"].start_d2h.call_args.args[0]
+        pinned_batch = lanes["pinned"].start_d2h.call_args.args[0]
+        assert ordered_batch == [(0, 1, 2), (1, 2, 2), (1, 5, 6)]
+        assert pinned_batch == [(0, 2, 3)]
+
+        lb_op = _LoadBackOp(
+            [201, 202], [[0, 1], [0, 0]], [[3, 2], [4, 5]], [[1, 2], [2, 3]]
+        )
+        loaded = []
+        with patch.object(
+            executor,
+            "_start_loading",
+            side_effect=lambda op_ids, transfers, **kw: loaded.append(
+                (op_ids, transfers)
+            )
+            or 0,
+        ):
+            executor.submit_load_backs([lb_op], prerequisite_stream="s")
+        assert loaded == [([201, 202], [(0, 1, 2), (0, 2, 3), (1, 2, 2)])]

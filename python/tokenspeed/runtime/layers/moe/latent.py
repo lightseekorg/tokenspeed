@@ -22,9 +22,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 
 import torch
 from tokenspeed_kernel.ops.gemm import (
@@ -52,6 +53,8 @@ from tokenspeed.runtime.execution.forward_step import get_is_cuda_graph_phase
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+logger = logging.getLogger(__name__)
 
 TensorReducer = Callable[[torch.Tensor], torch.Tensor]
 # Projects hidden states to router logits, routed latent, and the unreduced
@@ -126,6 +129,14 @@ def latent_moe_expert_shared_all_reduce(
     return routed_out, shared_out
 
 
+@cache
+def _log_decode_chain_needs_ep1(ep_size: int) -> None:
+    logger.info(
+        f"K3 decode MoE chain not bound: it requires MoE EP size 1, got {ep_size}; "
+        "small decode batches take the regular MoE path"
+    )
+
+
 @dataclass(frozen=True)
 class Kimi3MoEExecutionPlan:
     """Construction-time orchestration selected for Kimi-K3 latent MoE.
@@ -194,6 +205,14 @@ class Kimi3MoEExecutionPlan:
             and not use_marlin
             and moe_backend.is_flashinfer_cake()
         )
+        if (
+            mapping.moe.ep_size > 1
+            and use_trtllm
+            and current_platform().is_blackwell
+            and mapping.pp_size == 1
+            and mapping.attn.dp_size == 1
+        ):
+            _log_decode_chain_needs_ep1(mapping.moe.ep_size)
         return cls(
             use_native=use_native,
             use_trtllm=use_trtllm,

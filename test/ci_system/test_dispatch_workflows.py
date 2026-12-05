@@ -455,7 +455,6 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
             "-part-v",
             "-post-submit",
             "",
-            "-part-amd-gfx950",
             "-part-amd-monokernel",
             "-part-amd-ops",
         )
@@ -467,7 +466,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         "b200-1gpu",
         "gb200-1gpu",
         "b300-1gpu",
-        "amd-mi355-1gpu",
+        "amd-mi35x-1gpu-test",
     }
     for label in labels:
         executions = Counter()
@@ -1291,6 +1290,55 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
         "${{ matrix.runner == 'amd-mi45x-cpu-test'"
         " && 30 || inputs.timeout_minutes }}"
     )
+
+
+@pytest.mark.parametrize(
+    ("task_type", "runner", "task_name", "job_local_triton_cache"),
+    [
+        # AMD kernel unit tests share the warm Triton cache; AMD runtime unit
+        # tests, NVIDIA unit tests and eval jobs compile into a job-local one.
+        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel", False),
+        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel-part-amd-ops", False),
+        ("ut", "amd-mi35x-1gpu-test", "import-tokenspeed-kernel-mi350", False),
+        ("ut", "amd-mi355-1gpu", "ut-runtime-1gpu-part-i", True),
+        ("ut", "b200-1gpu", "ut-tokenspeed-kernel", True),
+        ("eval", "amd-mi355-1gpu", "ut-tokenspeed-kernel", True),
+        ("perf", "amd-mi355-1gpu", "kernel-benchmark-amd-gfx950", False),
+    ],
+)
+def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
+    tmp_path, task_type, runner, task_name, job_local_triton_cache
+):
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    setup = next(
+        step
+        for step in workflow["jobs"]["test"]["steps"]
+        if step["name"] == "Set work directory"
+    )
+    script = setup["run"]
+    for expression, value in {
+        "github.workspace": str(tmp_path),
+        "github.run_id": "1234",
+        "github.run_attempt": "1",
+        "matrix.name": task_name,
+        "matrix.runner": runner,
+        "matrix.workflow_stage": "unit-test",
+        "matrix.type": task_type,
+    }.items():
+        script = script.replace("${{ " + expression + " }}", value)
+    env_file = tmp_path / "env"
+    subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "GITHUB_ENV": str(env_file)},
+        check=True,
+    )
+    job_env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    if job_local_triton_cache:
+        assert Path(job_env["TRITON_CACHE_DIR"]).is_relative_to(
+            Path(job_env["WORK_DIR"])
+        )
+    else:
+        assert "TRITON_CACHE_DIR" not in job_env
 
 
 @pytest.mark.parametrize(

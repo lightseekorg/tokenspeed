@@ -812,6 +812,12 @@ Install `flash-linear-attention` for the KDA layers, as for
 [Kimi K3](#kimi-k3), then serve with the DSpark draft on 8 Blackwell GPUs.
 On 2 nodes of 4 Vera Rubin (SM107) GPUs it serves with
 `--kv-parallel-size 8 --decode-context-parallel-size 8` added.
+There, adding `--ep-size 2 --moe-tp-size 4`
+([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
+decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
+token of 8k- and 16k-token prompts by about 3.5%, but it turns off the Kimi-K3
+decode chain, which needs MoE EP 1, so 8 concurrent requests decode about 8%
+slower.
 For a deployment on 2 nodes with 4 GPUs each, start each node with the command
 below plus
 `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`, where
@@ -1270,6 +1276,76 @@ tokenspeed serve Qwen/Qwen3.8-27B-FP8 \
   --speculative-draft-model-path Qwen/Qwen3.8-27B-FP8 \
   --speculative-num-steps 3
 ```
+
+## Qwen4
+
+### Qwen4-35B-A3B
+
+Serve Qwen4-35B-A3B on a single NVIDIA Blackwell or Hopper GPU with a
+TokenSpeed build that supports Qwen4 MoE and NVFP4 KV cache. Use a checkpoint
+with QSA in both the target model and its MTP head. Host KVStore is enabled
+by default.
+
+#### FP8 weights
+
+The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
+`--moe-backend flashinfer_cutlass`.
+
+```bash
+ts serve \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization fp8 \
+    --moe-backend flashinfer_trtllm \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+#### BF16 weights
+
+```bash
+ts serve \
+    --model Qwen/Qwen4-35B-A3B \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --moe-backend flashinfer_cutlass \
+    --kv-cache-dtype nvfp4 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3
+```
+
+In both commands, replace `/path/to/Qwen4-35B-A3B...` with the local
+directory containing the corresponding FP8 or BF16 checkpoint.
+
+#### AMD
+
+On AMD MI350X/MI355X (gfx950), quantize the routed and shared experts to
+MXFP4 with AMD Quark, as the
+[Qwen3.8 Flash Next AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4)
+does; the rest, including the MTP layer, stays BF16. Serve one replica per
+GPU at TP1:
+
+```bash
+ts serve \
+    --model /path/to/Qwen4-35B-A3B-Quark-MXFP4 \
+    --trust-remote-code \
+    --tensor-parallel-size 1 \
+    --quantization mxfp4 \
+    --max-num-seqs 16 \
+    --max-cudagraph-capture-size 16 \
+    --mamba-ssm-dtype bfloat16 \
+    --speculative-algorithm MTP \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+    --speculative-draft-lm-head-quantization fp8_weight_only \
+    --speculative-draft-moe-quantization mxfp4
+```
+
+The draft quantization flags change only the draft steps (the FP8 LM head
+copy and MXFP4 draft experts); the target's verify is unchanged.
 
 ## Qwen3.8 Flash Next
 

@@ -28,6 +28,30 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexGeometry, IndexMetadata
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+
+def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
+    if cache_2d.ndim != 2 or cache_2d.dtype != torch.uint8:
+        raise ValueError(
+            "index_k_cache must be a 2-D uint8 page matrix, got "
+            f"{tuple(cache_2d.shape)} {cache_2d.dtype}"
+        )
+    if page_size <= 0 or cache_2d.shape[1] % page_size != 0:
+        raise ValueError(
+            "index-K cache row size must be divisible by page_size, got "
+            f"shape={tuple(cache_2d.shape)}, page_size={page_size}"
+        )
+    return cache_2d.shape[1] // page_size
+
+
+def _mxfp4_cache_view(cache_2d: torch.Tensor, page_size: int) -> torch.Tensor:
+    row_bytes = _cache_row_bytes(cache_2d, page_size)
+    return torch.as_strided(
+        cache_2d,
+        (cache_2d.shape[0], page_size, 1, row_bytes),
+        (cache_2d.stride(0), row_bytes, row_bytes, 1),
+    )
 
 
 @triton.jit(
@@ -442,7 +466,7 @@ def _sparse_geometry(
         ends = torch.empty(tokens, dtype=torch.int32, device=cache.device)
         sparse = torch.empty_like(normalized)
         context = torch.empty_like(ends)
-        _normalize_candidate_blocks[(tokens,)](
+        kernel_launcher(_normalize_candidate_blocks, (tokens,))(
             candidates,
             visible,
             page_table,
@@ -492,3 +516,11 @@ def _sparse_geometry(
     else:
         normalized, ends, schedule, *_ = geometry.acquire()
     return normalized, ends, schedule, blocks
+
+
+# Candidate budgets up to 2048 bucket via next_power_of_2(blocks).
+_NORMALIZE_BLOCKS = tuple(1 << bit for bit in range(12))
+register_triton_warmup(
+    _normalize_candidate_blocks,
+    variants=({"BLOCK": _NORMALIZE_BLOCKS},),
+)

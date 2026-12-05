@@ -80,16 +80,20 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 logger = get_colorful_logger(__name__)
 
 # Sampling backends whose verify runs a draft-prob chain kernel
-# (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP): the
-# FlashInfer backends over whole rows, sonic over its top-128 candidates.
-# greedy verifies by exact match and the Triton backends by target-sampled
-# exact match; the step drafters' dense recorded distribution never enters
-# either.
-SPECULATIVE_SAMPLING_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
+# (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
+# DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
+# sonic over its top-128 candidates. greedy verifies by exact match and
+# triton_full by target-sampled exact match; the step drafters' dense
+# recorded distribution never enters either.
+SPECULATIVE_SAMPLING_BACKENDS = frozenset(
+    {"flashinfer", "flashinfer_full", "sonic", "triton"}
+)
 # The one backend whose verify reads the DFlash2 candidate selector's sparse
 # draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
-# draft records the dense q and takes SPECULATIVE_SAMPLING_BACKENDS; DFlash.
-# bind_sampling_backend checks the pairing once the draft is loaded.
+# draft or a v2 Domino corrector records the dense q and takes
+# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
+# records the dense q, on either. DFlash.bind_sampling_backend checks the
+# pairing once the draft is loaded.
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -144,7 +148,10 @@ STEP_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4", "MTP")
 EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Drafters whose topk=1 chain can record sampled proposals for block
 # verification (flashinfer or triton) or synthetic rejection (flashinfer).
-BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3")
+# Block verification reads a dense q, which every DFLASH draft records under
+# it: a base draft's rows, a v2 Domino corrector's candidate pool and a DFlash2
+# walk's candidates.
+BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
 # Draft sampling, named as vLLM's draft_sample_method; "probabilistic" is
@@ -235,6 +242,7 @@ def _checkpoint_architectures(
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
+    "DeepseekV41ForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -244,10 +252,13 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
-# quantization and --speculative-draft-moe-quantization.
+# quantization and --speculative-draft-moe-quantization. Qwen4 MoE targets
+# run the Qwen4-Exp runtime and share its MTP draft.
 DRAFT_QUANTIZATION_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
 )
 # Draft architectures with decode monokernels, and the target architectures
 # whose drafts they serve. Under --decode-monokernel such a draft of such a
@@ -491,7 +502,7 @@ class ServerArgs:
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
     model_loader_extra_config: str | dict | None = None
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
     kv_cache_quant_method: str = "none"
@@ -605,7 +616,6 @@ class ServerArgs:
     log_level: str = "info"
     enable_async_logging: bool = False
     enable_log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     enable_metrics: bool = False
     decode_log_interval: int = 40
     metrics_reporters: list[str] | None = None
@@ -672,10 +682,12 @@ class ServerArgs:
     # 'stat': int64 route counters per physical expert, read by the
     # EXPERT_LOAD profile activity and by --enable-eplb.
     expert_distribution_recorder_mode: Literal["stat"] | None = None
-    # Online expert rebalancing; the two knobs below are required with it.
+    # Online expert rebalancing requires a positive snapshot interval.
     enable_eplb: bool = False
     eplb_rebalance_num_iterations: int | None = None
     eplb_rebalance_layers_per_chunk: int | None = None
+    eplb_window_size: int | None = None
+    eplb_balance_draft: bool | None = None
 
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
@@ -1035,6 +1047,7 @@ class ServerArgs:
     dense_tp_size: int | None = None
     moe_tp_size: int | None = None
     moe_weight_sharing_size: int | None = None
+    dense_weight_sharing_size: int | None = None
     mapping: Mapping | None = None
     emulate_rank_zero: bool = False
 
@@ -1804,6 +1817,7 @@ class ServerArgs:
             moe_ep_size=moe_ep_size,
             moe_dp_size=moe_dp_size,
             moe_weight_sharing_size=self.moe_weight_sharing_size,
+            dense_weight_sharing_size=self.dense_weight_sharing_size,
             vision_tp_size=vision_tp_size,
             vision_dp_size=vision_dp_size,
             pp_size=pp_size,
@@ -1814,6 +1828,13 @@ class ServerArgs:
             gpu_id_step=self.gpu_id_step,
         )
 
+        if self.dense_weight_sharing_size is not None:
+            if self.device != "cuda":
+                raise ValueError("Dense weight sharing requires CUDA peer storage")
+            if not self.enforce_eager or not self.disable_prefill_graph:
+                raise ValueError(
+                    "Dense weight sharing currently requires eager prefill"
+                )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
@@ -1874,8 +1895,16 @@ class ServerArgs:
             moe_tp_ep_size=self.mapping.moe.tp_ep_size,
             enable_mixed_batch=self.enable_mixed_batch,
         )
-        if self.mapping.moe.has_tp and self.mapping.moe.has_ep:
-            raise ValueError("MoE TP and EP cannot be both > 1")
+        # Mixed MoE TP x EP masks experts, so every rank must hold every token.
+        if (
+            self.mapping.moe.has_tp
+            and self.mapping.moe.has_ep
+            and (self.all2all_backend != "none" or self.mapping.attn.has_dp)
+        ):
+            raise ValueError(
+                "MoE TP and EP can both be > 1 only with --all2all-backend none "
+                "and without attention DP"
+            )
         self._validate_decode_tp_layouts()
 
         if self.mm_encoder_tp_mode == "data":
@@ -2438,7 +2467,7 @@ class ServerArgs:
                 raise ValueError(
                     f"--speculative-rejection-sample-method "
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
-                    "requires a DSPARK or EAGLE3 chain "
+                    "requires a DSPARK, EAGLE3 or DFLASH chain "
                     "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
                     "the flashinfer sampling backend (or triton for block), and "
                     "aggregate TP without attention DP, DP sampling, pipeline "
@@ -2531,20 +2560,20 @@ class ServerArgs:
         distribution q, so the drafter must propose one token per step from
         its own logits (the Eagle family, the multi-depth MTP drafter, and
         DSpark's Markov steps) and the verifier must be a backend that runs
-        the draft-prob chain kernel:
-        ``greedy`` verifies by exact match, so a dense q never enters it, and
-        ``triton`` by a target-sampled exact match unless it runs block
-        verification, which reads the dense q. DFLASH is admitted with either
-        ``triton`` (a DFlash2 draft's sparse q) or a draft-prob backend (a base
-        draft's dense q); only the loaded checkpoint says which, so the drafter
-        refuses the wrong pairing when it binds the verifier. The prefill role of a
-        disaggregated deployment never verifies a chain of its own and its
-        drafted candidates ship to the decode node without q, so there the
-        flag would only allocate the per-slot distribution buffer; it is
-        refused. The sentinel threshold is validated here once for every
-        layer below: at least 1.0 so no real probability reads as the
-        sentinel, and at most 2**20 so the fp32 sentinel ``threshold + 1.0``
-        stays distinguishable from it.
+        the draft-prob chain rule:
+        ``greedy`` verifies by exact match and ``triton_full`` by a
+        target-sampled exact match, so a dense q never enters either. DFLASH
+        is admitted with either ``triton`` (a DFlash2 draft's sparse q, or
+        under block verification the dense q every DFLASH draft then records)
+        or a draft-prob backend (a dense q); only the loaded checkpoint says
+        which, so the drafter refuses the wrong pairing when it binds the
+        verifier. The prefill role of a disaggregated deployment never
+        verifies a chain of its own and its drafted candidates ship to the
+        decode node without q, so there the flag would only allocate the
+        per-slot distribution buffer; it is refused. The sentinel threshold is
+        validated here once for every layer below: at least 1.0 so no real
+        probability reads as the sentinel, and at most 2**20 so the fp32
+        sentinel ``threshold + 1.0`` stays distinguishable from it.
         """
         if self.disaggregation_mode == "prefill":
             raise ValueError(
@@ -2576,18 +2605,13 @@ class ServerArgs:
                     f"(DFlash2) or one of {sorted(SPECULATIVE_SAMPLING_BACKENDS)} "
                     f"(base draft); got --sampling-backend {self.sampling_backend}"
                 )
-        elif (
-            self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS
-            and not self._block_verifies_on_triton
-        ):
+        elif self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS:
             if self.sampling_backend == "greedy":
                 why = "verifies by exact match, so the draft distribution never enters"
-            elif self.sampling_backend in ("triton", "triton_full"):
+            elif self.sampling_backend == "triton_full":
                 why = (
                     "verifies by target-sampled exact match and has no dense "
-                    "draft-prob rejection kernel (triton reads only the DFlash2 "
-                    "selector's sparse q, under DFLASH, and the dense q under "
-                    "--speculative-rejection-sample-method block)"
+                    "draft-prob rejection rule"
                 )
             else:
                 why = "has no draft-prob rejection kernel"
@@ -3102,6 +3126,47 @@ class ServerArgs:
             self.peer_prefix_landing_tier,
             ("device", "host"),
         )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (self.device == "npu", "Ascend"),
+                    (
+                        self.disaggregation_mode in ("prefill", "decode"),
+                        "a Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.peer_prefix_landing_tier == "device",
+                        "--peer-prefix-landing-tier device",
+                    ),
+                    (
+                        self.weight_memory_policy == "discard",
+                        "--weight-memory-policy discard",
+                    ),
+                    (self.model_update_config is not None, "--model-update-config"),
+                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
+                    (
+                        self.model_update_draft_weights == "retain",
+                        "--model-update-draft-weights retain",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (
@@ -3129,10 +3194,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused
@@ -3645,15 +3706,18 @@ class ServerArgs:
                 f"--emulate-rank-zero does not support {', '.join(unsupported)}"
             )
 
+    def effective_eplb_layers_per_chunk(self, num_layers: int) -> int:
+        """Resolve the default once the target's MoE layer count is known."""
+        return self.eplb_rebalance_layers_per_chunk or min(8, num_layers)
+
     def validate_expert_placement_options(self):
         """Check the expert placement flags (redundant experts, recorded load).
 
         A placement needs an explicit dispatch algorithm, and under rl-bitwise
         a deterministic one: the replicated-input EP path relies on every rank
         choosing the same replica for a route. Online rebalancing
-        (``--enable-eplb``) spells out every choice it depends on -- the load
-        counters, a static dispatch algorithm, the snapshot interval and the
-        layers switched per round -- rather than auto-setting any of them.
+        (``--enable-eplb``) requires the load counters, a static dispatch
+        algorithm and the snapshot interval.
         """
         if self.enable_eplb:
             if self.expert_distribution_recorder_mode != "stat":
@@ -3676,11 +3740,11 @@ class ServerArgs:
                     "the forwards between two load snapshots."
                 )
             if (
-                self.eplb_rebalance_layers_per_chunk is None
-                or self.eplb_rebalance_layers_per_chunk < 1
+                self.eplb_rebalance_layers_per_chunk is not None
+                and self.eplb_rebalance_layers_per_chunk < 1
             ):
                 raise ValueError(
-                    "--enable-eplb requires --eplb-rebalance-layers-per-chunk L >= 1: "
+                    "--eplb-rebalance-layers-per-chunk must be positive: "
                     "the MoE layers whose experts move in one scheduling round "
                     "(at most the model's MoE layer count)."
                 )
@@ -3689,6 +3753,12 @@ class ServerArgs:
                     "--enable-eplb balances expert load across expert-parallel "
                     f"ranks, but the MoE layers run with ep_size="
                     f"{self.mapping.moe.ep_size}; enable expert parallelism."
+                )
+            if self.eplb_window_size is not None and not (
+                1 <= self.eplb_window_size <= self.eplb_rebalance_num_iterations
+            ):
+                raise ValueError(
+                    "--eplb-window-size must be in [1, --eplb-rebalance-num-iterations]"
                 )
             if self.numerics != "auto" and self.moe_combine_order != "slot":
                 # Under a bitwise envelope the rank-order MoE combine makes the
@@ -3704,11 +3774,11 @@ class ServerArgs:
         elif (
             self.eplb_rebalance_num_iterations is not None
             or self.eplb_rebalance_layers_per_chunk is not None
+            or self.eplb_window_size is not None
+            or self.eplb_balance_draft is not None
         ):
             raise ValueError(
-                "--eplb-rebalance-num-iterations and "
-                "--eplb-rebalance-layers-per-chunk have no effect without "
-                "--enable-eplb."
+                "Online EPLB options have no effect without --enable-eplb."
             )
         if self.expert_distribution_recorder_mode not in (None, "stat"):
             raise ValueError(
@@ -3790,13 +3860,6 @@ class ServerArgs:
         self.validate_prefix_cache_eviction()
         self.validate_engram_group()
         self.validate_decode_extra_slots()
-        if (
-            type(self.ttft_trace_sampling_percentage) is not int
-            or not 0 <= self.ttft_trace_sampling_percentage <= 100
-        ):
-            raise ValueError(
-                "--ttft-trace-sampling-percentage must be an integer in [0, 100]"
-            )
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
@@ -4136,7 +4199,7 @@ class ServerArgs:
         parser.add_argument(
             "--trust-remote-code",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=ServerArgs.trust_remote_code,
             help="Whether or not to allow for custom models defined on the Hub in their own modeling files.",
         )
         parser.add_argument(
@@ -4157,13 +4220,16 @@ class ServerArgs:
             "--kv-cache-dtype",
             type=str,
             default=ServerArgs.kv_cache_dtype,
-            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8"],
+            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
             help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
             'rows (fp16 activations convert on write). "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
-            "requires an MHA attention backend.",
+            "requires an MHA attention backend. "
+            '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
+            "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
+            "stores the scales inline. The plane-based layout uses separate scales.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",
@@ -4851,12 +4917,6 @@ class ServerArgs:
             help="The logging level of all loggers.",
         )
         parser.add_argument(
-            "--ttft-trace-sampling-percentage",
-            type=int,
-            default=ServerArgs.ttft_trace_sampling_percentage,
-            help="Log engine TTFT phases for this percentage of PD bootstrap rooms (0 disables).",
-        )
-        parser.add_argument(
             "--enable-log-request-stats",
             "--enable-request-time-stats-logging",
             action=argparse.BooleanOptionalAction,
@@ -5032,7 +5092,7 @@ class ServerArgs:
             "--enable-eplb",
             action="store_true",
             help="Online expert rebalancing: every --eplb-rebalance-num-iterations "
-            "forwards the routing load since the previous snapshot is balanced "
+            "forwards the sampled routing load is balanced "
             "with the EPLB algorithm and the expert weights move between slots, "
             "--eplb-rebalance-layers-per-chunk layers per scheduling round. "
             "Requires --expert-distribution-recorder-mode stat and a static "
@@ -5050,9 +5110,22 @@ class ServerArgs:
             "--eplb-rebalance-layers-per-chunk",
             type=int,
             default=ServerArgs.eplb_rebalance_layers_per_chunk,
-            help="MoE layers whose experts move in one scheduling round under "
-            "--enable-eplb (required with it; at most the MoE layer count). "
-            "Fewer layers per chunk bound the per-round stall.",
+            help="Maximum MoE layers moved per scheduling round under --enable-eplb. "
+            "Defaults to 8 or the target's MoE layer count, whichever is smaller.",
+        )
+        parser.add_argument(
+            "--eplb-window-size",
+            type=int,
+            default=ServerArgs.eplb_window_size,
+            help="Take the first snapshot after W forwards and sample the last W "
+            "forwards of each subsequent interval (default: the full interval).",
+        )
+        parser.add_argument(
+            "--eplb-balance-draft",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.eplb_balance_draft,
+            help="Choose whether to rebalance the draft. Required with --enable-eplb "
+            "when the draft supports online expert placement.",
         )
         parser.add_argument(
             "--enable-fp8-attn-proj",
@@ -5282,10 +5355,10 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             dest="qwen4_exp_flat_kv",
             default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp layout (on by default): target/draft KV, recurrent, PLE "
-            "and QSA caches share one plane, preserving logical groups. "
-            "Full-history block IDs translate to contiguous atom pages; state "
-            "and recent windows use explicit strides. Requires PP=1 and non-MXFP8 KV. "
+            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
+            "one plane per pipeline stage by default. Full-history block IDs "
+            "translate to contiguous atom pages. State and recent windows use "
+            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
             "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(
@@ -5650,21 +5723,21 @@ class ServerArgs:
             type=str,
             default=ServerArgs.speculative_draft_lm_head_quantization,
             choices=["none", "fp8_weight_only"],
-            help="Qwen3.8 MTP: the draft steps project through a copy of the "
-            "target's LM head with E4M3 rows and one FP32 scale per vocabulary "
-            "row (fp8_weight_only), made at startup; the target's verify keeps "
-            "its BF16 head. A draft numerics change. none shares the target's "
-            "head.",
+            help="Qwen3.8 and Qwen4 MoE MTP: the draft steps project through a "
+            "copy of the target's LM head with E4M3 rows and one FP32 scale per "
+            "vocabulary row (fp8_weight_only), made at startup; the target's "
+            "verify keeps its BF16 head. A draft numerics change. none shares "
+            "the target's head.",
         )
         parser.add_argument(
             "--speculative-draft-moe-quantization",
             type=str,
             default=ServerArgs.speculative_draft_moe_quantization,
             choices=["none", "mxfp4"],
-            help="Qwen3.8 MTP: quantize the draft layer's BF16 routed experts "
-            "to MXFP4 at load, with the Quark scheme of the target's experts "
-            "(mxfp4), so the draft runs the target's MXFP4 MoE kernels. A "
-            "draft numerics change. none keeps them BF16.",
+            help="Qwen3.8 and Qwen4 MoE MTP: quantize the draft layer's BF16 "
+            "routed experts to MXFP4 at load, with the Quark scheme of the "
+            "target's experts (mxfp4), so the draft runs the target's MXFP4 MoE "
+            "kernels. A draft numerics change. none keeps them BF16.",
         )
         parser.add_argument(
             "--speculative-num-steps",
@@ -6263,6 +6336,14 @@ class ServerArgs:
             help="Share immutable expert weights across this many workers while executing "
             "each batch locally (DWDP). Omission keeps resident weights. Requires "
             "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+        )
+        parser.add_argument(
+            "--dense-weight-sharing-size",
+            type=int,
+            default=ServerArgs.dense_weight_sharing_size,
+            help="Share processed dense weights across the expert DWDP group. "
+            "Requires the same --moe-weight-sharing-size and eager prefill; "
+            "omission keeps dense weights resident.",
         )
         parser.add_argument(
             "--moe-tp-size",

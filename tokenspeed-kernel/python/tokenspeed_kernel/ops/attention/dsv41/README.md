@@ -1,5 +1,11 @@
 # DeepSeek V4.1 indexer scores
 
+Staged prefill prepares index Q and head weights before `index_topk`, while
+decode can pass `IndexQueryInput` to defer preparation to the scorer. The
+native Blackwell kernel applies RoPE to Q, packs it as MXFP4 and rounds the
+scaled head weights once to BF16. A Reindex window can use the same rounded
+values for Full or native sparse scoring.
+
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
 through masking, alignment, candidate gathering, and DeepSelect. Full dense and
 paged scoring reduce heads in FP32 by default. Set
@@ -20,6 +26,10 @@ view's [0, end) using the padded row stride; dense Full, including
 candidate-source Full, does not copy a cleaned matrix and sets invalid pages
 inside [0, end) to -inf in place (`mask_invalid_pages`). The sparse candidate
 scorer already produces BF16 logits.
+The AMD Gluon gfx950 scorer instead tiles each call's FP32 logits: the same
+`TOKENSPEED_PREFILL_INDEX_LOGITS_MB` bounds one live `[query rows, history]`
+tile (`tiled_index_logit_rows`), with a 512 MiB default when the variable is
+unset; gfx1250 keeps fixed 32 MiB tiles and 256-query chunks.
 Kernel warmup uses the same weight and output dtypes as execution and compiles both
 independent and request-grouped paged scoring before capture.
 

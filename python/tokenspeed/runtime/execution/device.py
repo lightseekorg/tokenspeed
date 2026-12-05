@@ -174,6 +174,11 @@ from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
 from tokenspeed.runtime.cache.transfer.observations import (
     cache_observation_capacity_from_env,
 )
+from tokenspeed.runtime.distributed.comm_backend.registry import (
+    CommLifecycleOwner,
+    comm_lifecycle_owners,
+    unregister_comm_lifecycle_owner,
+)
 from tokenspeed.runtime.distributed.cuda_stack import (
     restore_cuda_stack,
     trim_cuda_stack,
@@ -194,6 +199,7 @@ from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
 from tokenspeed.runtime.moe.expert_location import (
     ExpertLoadSnapshot,
     get_global_expert_location_metadata,
+    preserve_expert_load_for_warmup,
 )
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -215,7 +221,45 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
+    from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
     from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+def _any_rank(flag: bool) -> bool:
+    """Agree on a lifecycle transition even on ranks without local workspaces."""
+    if not torch.distributed.is_initialized():
+        return flag
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    world = tuple(range(torch.distributed.get_world_size()))
+    process_group_manager.init_process_group(world, backend="gloo")
+    group = process_group_manager.get_process_group("gloo", world)
+    value = torch.tensor(int(flag), device="cpu")
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
+    return bool(value.item())
+
+
+def _collect_lifecycle_error(
+    action: Callable[[], None], errors: list[Exception]
+) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        errors.append(exc)
+
+
+def _raise_lifecycle_errors(
+    phase: str, errors: list[Exception], any_failed: bool
+) -> None:
+    if not any_failed:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup(f"communication lifecycle {phase} failed", errors)
+    raise RuntimeError(f"peer rank failed during communication lifecycle {phase}")
 
 
 @dataclass(frozen=True)
@@ -315,6 +359,7 @@ class DeviceSpecs:
         expert_rebalance: The expert placement's geometry and this rank's
             position in its EP group, for the online rebalance controller;
             None unless the server started with ``--enable-eplb``.
+        draft_expert_rebalance: Geometry of a separately placed draft, when enabled.
         cache_observation_capacity: Startup capacity of optional completed
             CPU copy observations; zero when diagnostics are disabled.
     """
@@ -338,6 +383,7 @@ class DeviceSpecs:
     max_retracted_requests: int
     expert_rebalance: ExpertRebalanceSpecs | None
     cache_observation_capacity: int = 0
+    draft_expert_rebalance: ExpertRebalanceSpecs | None = None
 
 
 def speculative_widths(
@@ -438,9 +484,29 @@ class DeviceHandle:
         host_cache_executor=None,
         kv_transfer=None,
         weight_memory: WeightMemoryState | None = None,
+        rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
+        fence_l2_transfers_before_forward: bool,
     ) -> None:
+        """Bind the device-side executors behind the control-plane handle.
+
+        Args:
+            executor: The model executor owning streams, pools, and forwards.
+            host_cache_executor: Optional Host L2 / snapshot or Shared L2
+                cache executor.
+            kv_transfer: Optional PD transfer peer execution handle.
+            weight_memory: Optional memory-saver weight state tracker.
+            rebuild_peer_geometry: Optional callback rebuilding peer KV
+                geometry after an online weight update.
+            forward_reloader: Optional dev forward-path reloader.
+            peer_outbox: Optional peer prefix-sharing outbox.
+            fence_l2_transfers_before_forward: Whether to order the default
+                stream behind unretired kernel-IO L2 transfers right before
+                launching a forward (needed for cooperative all-SM kernels
+                such as MegaMoE and Gluon Petit).
+        """
+        self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
@@ -454,7 +520,9 @@ class DeviceHandle:
         # distributed init set: torch starts every new thread on device 0.
         self._forward_device = _thread_device(executor.device)
         self._awake_cuda_stack_limit: int | None = None
+        self._released_comm_owners: tuple[CommLifecycleOwner, ...] = ()
         self._released_dp_projections: tuple[tuple[ModelRunner, int], ...] | None = None
+        self._comm_workspaces_released: bool = False
         # The compact Host cache -- the L2 prefix tier, the retraction
         # snapshot pool, or both -- or None with neither. Behind the handle
         # for the same reason the pools are: its submit path launches
@@ -472,6 +540,9 @@ class DeviceHandle:
         # With peer prefix sharing, where the host learns that a plan's
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
+        self._fence_l2_transfers_before_forward: bool = (
+            fence_l2_transfers_before_forward
+        )
 
     def bind_forward_thread(self) -> None:
         """Make the calling thread the forward thread: give it the rank's
@@ -720,8 +791,10 @@ class DeviceHandle:
             if l2 is not None and cache_ops:
                 fence_streams.append(l2.load_stream)
             # Keep the Host-load fence separate: putting its wait on the
-            # default stream would stall this plan's forward behind the
-            # entire load instead of its ordinary layerwise waits.
+            # default stream would stall ordinary (and DMA-backed cooperative)
+            # forwards behind the entire load instead of layerwise waits.
+            # Cooperative all-SM forwards still fence pending kernel-IO loads
+            # right before launch via ``_fence_l2_before_forward``.
             for stream in fence_streams:
                 fence = executor.device_module.Event()
                 fence.record(stream)
@@ -743,6 +816,9 @@ class DeviceHandle:
             # pages this plan admitted (and may be zeroing). The slots are
             # prepared here; the pull follows the round's forward below.
             self._prepare_remote_prefill_slots(remote_prefill)
+
+        if planned is not None:
+            self._fence_l2_before_forward()
 
         if planned is None:
             result = None
@@ -872,15 +948,33 @@ class DeviceHandle:
         return self._l2.poll_cache_observations()
 
     def shutdown_model(self) -> None:
-        """Drain local readers, then release shared model weights
-        collectively. Called by the forward thread as its last task, after
-        the last forward's readers: the release joins the other weight
-        owners, who must all reach it."""
+        """Drain readers and close registered communication lifecycle owners.
+
+        The forward thread releases shared peer weights collectively as its last task.
+        """
         from tokenspeed.runtime.layers.moe.peer_weights import PeerWeightOwner
+
+        close_errors: list[Exception] = []
+        if owners := comm_lifecycle_owners():
+            with allow_host_sync("close communication lifecycle owners"):
+                _collect_lifecycle_error(self.synchronize, close_errors)
+                _collect_lifecycle_error(self._executor.release_graphs, close_errors)
+                for owner in owners:
+                    try:
+                        _collect_lifecycle_error(owner.close, close_errors)
+                    finally:
+                        unregister_comm_lifecycle_owner(owner)
 
         model = self._executor.model_runner.model
         if isinstance(model, PeerWeightOwner):
-            model.close_peer_weights()
+            try:
+                model.close_peer_weights()
+            except Exception as exc:
+                if not close_errors:
+                    raise
+                close_errors.append(exc)
+        if close_errors:
+            raise ExceptionGroup("model shutdown failed", close_errors)
 
     def shutdown_cache(self) -> None:
         """Close the Host cache (the L2 tier and the snapshot pool), once the
@@ -888,6 +982,11 @@ class DeviceHandle:
         round; a no-op without one."""
         if self._l2 is not None:
             self._l2.shutdown()
+
+    def _fence_l2_before_forward(self) -> None:
+        """Order cooperative forwards behind in-flight kernel-IO L2 work."""
+        if self._l2 is not None and self._fence_l2_transfers_before_forward:
+            self._l2.fence_pending_transfers(self._executor.default_stream)
 
     def run_idle_forward(self, dp_metadata: DpForwardMetadata) -> None:
         """Run a zero-token forward so this DP rank joins the round's collectives.
@@ -898,6 +997,7 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.require_usable()
         self.settle()
+        self._fence_l2_before_forward()
         self._executor.execute_idle_forward(dp_metadata)
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
@@ -981,6 +1081,13 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
 
+    def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
+        """Fence restored KV and describe the mappings the peer will register."""
+        if self._rebuild_peer_geometry is None:
+            raise RuntimeError("Peer KV re-registration is unavailable")
+        self.synchronize()
+        return self._rebuild_peer_geometry(weight_version)
+
     def before_kv_resume(self) -> None:
         """Keep KV unmapped while discarded or partially updated weights are invalid."""
         if self._weight_memory is not None:
@@ -1057,38 +1164,44 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_resumed()
 
+    @allow_host_sync("drain device work and release communication workspaces")
     def suspend_nccl(self) -> None:
-        """Drain GPU work and release projection workspaces and NCCL buffers."""
+        """Release registered communication owners and DP workspaces before suspending NCCL."""
         self.synchronize()
-        if self._released_dp_projections is None:
+        if not self._comm_workspaces_released:
             executor = self._executor
-            projections = tuple(
-                (runner, capacity)
-                for runner in (executor.model_runner, executor.draft_model_runner)
-                if runner is not None
-                if (capacity := runner.dp_linear_max_tokens) is not None
-            )
-            rebuild_graphs = bool(projections)
-            if torch.distributed.is_initialized():
-                from tokenspeed.runtime.distributed.process_group_manager import (
-                    process_group_manager,
+            if self._released_dp_projections is not None:
+                owners = self._released_comm_owners
+                projections = self._released_dp_projections
+                rebuild_graphs = True
+            else:
+                owners = comm_lifecycle_owners()
+                projections = tuple(
+                    (runner, capacity)
+                    for runner in (executor.model_runner, executor.draft_model_runner)
+                    if runner is not None
+                    if (capacity := runner.dp_linear_max_tokens) is not None
                 )
-
-                # Some ranks may lack a local projection, but graph capture
-                # uses the whole world. All ranks agree before dropping graphs.
-                world = tuple(range(torch.distributed.get_world_size()))
-                process_group_manager.init_process_group(world, backend="gloo")
-                group = process_group_manager.get_process_group("gloo", world)
-                needs_rebuild = torch.tensor(int(rebuild_graphs), device="cpu")
-                torch.distributed.all_reduce(
-                    needs_rebuild, op=torch.distributed.ReduceOp.MAX, group=group
-                )
-                rebuild_graphs = bool(needs_rebuild.item())
+                rebuild_graphs = _any_rank(bool(projections or owners))
             if rebuild_graphs:
-                executor.release_graphs()
+                self._released_dp_projections = projections
+                self._released_comm_owners = owners
+                # A peer with live graphs cannot safely join collective owner hooks.
+                graph_errors: list[Exception] = []
+                _collect_lifecycle_error(executor.release_graphs, graph_errors)
+                _raise_lifecycle_errors(
+                    "graph release", graph_errors, _any_rank(bool(graph_errors))
+                )
+                owner_errors: list[Exception] = []
+                for owner in owners:
+                    _collect_lifecycle_error(owner.release, owner_errors)
+                _raise_lifecycle_errors(
+                    "release", owner_errors, _any_rank(bool(owner_errors))
+                )
+                # Coordinated retry ends here: projection release cannot retry rank-locally.
                 for runner, _ in projections:
                     runner.release_dp_linear_communication()
-                self._released_dp_projections = projections
+                self._comm_workspaces_released = True
         suspend_nccl_communicators()
         self.empty_cache()
         if self._forward_device.type == "cuda" and torch.version.hip is None:
@@ -1103,12 +1216,19 @@ class DeviceHandle:
         resume_nccl_communicators()
 
     def finish_memory_resume(self) -> None:
-        """Rebind projection workspaces and capture graphs on fully awake ranks."""
+        """Restore registered communication owners and DP workspaces before graph capture."""
         if self._released_dp_projections is None:
             return
         from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
 
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
+            owner_errors: list[Exception] = []
+            for owner in self._released_comm_owners:
+                _collect_lifecycle_error(owner.restore, owner_errors)
+            _raise_lifecycle_errors(
+                "restore", owner_errors, _any_rank(bool(owner_errors))
+            )
+            # Coordinated retry ends here: projection setup and capture cannot retry rank-locally.
             for runner, capacity in self._released_dp_projections:
                 runner.prepare_dp_linear_communication(capacity)
             with torch.random.fork_rng(devices=[self._forward_device.index]):
@@ -1117,6 +1237,8 @@ class DeviceHandle:
                     entries=None, observer=NULL_MEMORY_DELTA_OBSERVER
                 )
         self._released_dp_projections = None
+        self._released_comm_owners = ()
+        self._comm_workspaces_released = False
 
     def run_remote_prefill_landing(
         self,
@@ -1179,13 +1301,13 @@ class DeviceHandle:
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load dump"):
                 physical = placement.physical_load.cpu()
-        record = placement.load_record(physical)
+                record = placement.load_record(physical)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(record, path)
         return record
 
-    def snapshot_expert_load(self) -> ExpertLoadSnapshot:
-        """Read this rank's expert load since the previous snapshot and start a new window.
+    def snapshot_expert_load(self, *, draft: bool) -> ExpertLoadSnapshot:
+        """Read this rank's sampled expert load and reset the window's counters.
 
         The online rebalance's recording window: the counters are copied to
         the host (the one deliberate host wait) and zeroed on the execution
@@ -1194,21 +1316,43 @@ class DeviceHandle:
         ``dump_expert_load``; the caller reduces the result over the EP group
         where that is needed (inside the same-round gate, never here).
 
+        Args:
+            draft: Read and reset the draft runner's counters when true, or
+                the target's recording placement when false.
+
         Returns:
-            The host counters with the placement they were counted under.
+            Per-slot counts, the current placement and per-expert counts at dispatch.
         """
         self.settle()
-        placement = _recording_expert_placement()
+        placement = (
+            self._executor.draft_model_runner.expert_placement
+            if draft
+            else _recording_expert_placement()
+        )
         executor = self._executor
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load snapshot"):
                 return placement.snapshot_load()
+
+    def set_expert_recording(self, enabled: bool) -> None:
+        """Toggle expert-load recording at the edges of a short window."""
+        self.settle()
+        executor = self._executor
+        with executor.device_module.stream(executor.execution_stream):
+            for runner in (executor.model_runner, executor.draft_model_runner):
+                if runner is not None and runner.expert_location_updater is not None:
+                    placement = runner.expert_placement
+                    if enabled:
+                        placement.reset_load()
+                    placement.load_rows.recording_enabled.fill_(enabled)
 
     def apply_expert_placement(
         self,
         layer_ids: Sequence[int],
         new_rows: torch.Tensor,
         moves_by_layer: Mapping[int, SlotMoves],
+        *,
+        draft: bool,
     ) -> None:
         """Move one chunk of layers' expert weights and switch their routing tables.
 
@@ -1224,12 +1368,17 @@ class DeviceHandle:
             new_rows: ``[len(layer_ids), num_physical]`` host rows of the
                 committed placement.
             moves_by_layer: This rank's ``SlotMoves`` per layer.
+            draft: Apply the chunk to the draft runner when true or the target
+                runner when false. Layer IDs are relative to that runner.
 
         Raises:
             RuntimeError: The server did not start with ``--enable-eplb``.
         """
         self.settle()
-        updater = self._executor.model_runner.expert_location_updater
+        runner = (
+            self._executor.draft_model_runner if draft else self._executor.model_runner
+        )
+        updater = runner.expert_location_updater
         if updater is None:
             raise RuntimeError(
                 "expert placement updates need the server to start with --enable-eplb"
@@ -1400,7 +1549,11 @@ class DeviceHandle:
             executor.forget_served_inputs()
             recapture_graphs(executor, server_args)
 
-        with allow_host_sync("a forward reload warms kernels and captures graphs"):
+        with allow_host_sync(
+            "a forward reload warms kernels and captures graphs"
+        ), preserve_expert_load_for_warmup(
+            _warmup_expert_placements(executor), executor.execution_stream
+        ):
             return self._forward_reloader.reload(
                 req.modules, warm=warm, recapture=recapture
             )
@@ -1437,8 +1590,21 @@ def _recording_expert_placement():
     return placement
 
 
-def start_expert_load_window(executor) -> None:
-    """Zero the expert load counters once the startup forwards are done.
+def _warmup_expert_placements(
+    executor: ModelExecutor,
+) -> tuple[ExpertLocationMetadata, ...]:
+    """Placements whose load counters a synthetic forward can change."""
+    target = get_global_expert_location_metadata()
+    if target is None or target.physical_load is None:
+        return ()
+    draft = executor.draft_model_runner
+    if draft is not None and draft.expert_placement is not None:
+        return target, draft.expert_placement
+    return (target,)
+
+
+def start_expert_load_window(executor: ModelExecutor) -> None:
+    """Clear startup routes and open the first serving window.
 
     Autotune, warm-up and graph capture route tokens through the MoE layers,
     and none of that is traffic: the first window a rebalance
@@ -1447,12 +1613,15 @@ def start_expert_load_window(executor) -> None:
     is still bumping the counters, then the reset rides the execution stream
     like the serving-time resets. A no-op without load recording.
     """
-    placement = get_global_expert_location_metadata()
-    if placement is None or placement.physical_load is None:
+    placements = _warmup_expert_placements(executor)
+    if not placements:
         return
     executor.device_module.synchronize()
     with executor.device_module.stream(executor.execution_stream):
-        placement.reset_load()
+        for placement in placements:
+            placement.reset_load()
+            if placement.load_rows.recording_enabled is not None:
+                placement.load_rows.recording_enabled.fill_(True)
 
 
 def arm_data_plane_sync_debug(device: str) -> None:
@@ -1536,10 +1705,8 @@ def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -
             )
 
 
-def _capture_serving_graphs(
-    executor, server_args: ServerArgs, replays_prefill_graphs: bool
-) -> None:
-    """Capture every graph and leave the generator and expert-load state serving starts from."""
+def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
+    """Capture serving graphs, release unused startup cache, and reset the generator."""
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
     from tokenspeed.runtime.utils import set_random_seed
 
@@ -1547,19 +1714,17 @@ def _capture_serving_graphs(
     if executor.drafter is not None:
         with startup_phase("drafter.profile"):
             executor.drafter.profile_startup(executor)
-    if replays_prefill_graphs and not executor.prefill_graph.disable:
-        # Release capture-stream cache no forward reuses; graph pools are not freed.
-        device_module = torch.get_device_module(server_args.device)
-        before = device_module.memory_reserved() - device_module.memory_allocated()
-        device_module.empty_cache()
-        after = device_module.memory_reserved() - device_module.memory_allocated()
-        logger.info(
-            f"post-capture allocator cache: {before / 2**30:.2f} -> "
-            f"{after / 2**30:.2f} GiB"
-        )
+    # Release unused startup blocks; live graph pools retain their addresses.
+    device_module = torch.get_device_module(server_args.device)
+    before = device_module.memory_reserved() - device_module.memory_allocated()
+    device_module.empty_cache()
+    after = device_module.memory_reserved() - device_module.memory_allocated()
+    logger.info(
+        f"post-capture allocator cache: {before / 2**30:.2f} -> "
+        f"{after / 2**30:.2f} GiB"
+    )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
-    start_expert_load_window(executor)
 
 
 def recapture_graphs(executor, server_args: ServerArgs) -> None:
@@ -1570,11 +1735,7 @@ def recapture_graphs(executor, server_args: ServerArgs) -> None:
     _warm_rebound_draft(
         executor, server_args, has_draft=executor.draft_model_runner is not None
     )
-    _capture_serving_graphs(
-        executor,
-        server_args,
-        _replays_prefill_graphs(server_args, executor.model_runner.model_config),
-    )
+    _capture_serving_graphs(executor, server_args)
 
 
 def _cudagraph_probe_refusal(server_args: ServerArgs) -> str | None:
@@ -1790,6 +1951,29 @@ def _retraction_pool_request(
         ratio=server_args.retraction_snapshot_ratio,
         max_retracted_requests=server_args.retraction_snapshot_max_requests,
         tail_lcm_blocks_per_request=tail_lcm_blocks,
+    )
+
+
+def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
+    """Check whether target or draft MoE runs cooperative all-SM kernels.
+
+    Covers CUDA MegaMoE and AMD Gluon Petit MegaMoE, whose persistent all-SM
+    kernels synchronize across the whole grid and cannot share compute units
+    with concurrent L2 transfer streams.
+
+    Args:
+        server_args: Parsed server arguments selecting the MoE backends.
+
+    Returns:
+        True when target or draft MoE uses a cooperative MegaMoE backend.
+    """
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
+    backends = [MoeBackend(server_args.moe_backend)]
+    if server_args.draft_moe_backend is not None:
+        backends.append(MoeBackend(server_args.draft_moe_backend))
+    return any(
+        backend.is_mega_moe() or backend.is_gluon_petit() for backend in backends
     )
 
 
@@ -2286,7 +2470,8 @@ def build_device_side(
         )
 
     with startup_phase("graph.capture"):
-        _capture_serving_graphs(executor, server_args, replays_prefill_graphs)
+        _capture_serving_graphs(executor, server_args)
+        start_expert_load_window(executor)
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).
     if attn_tp_rank == 0:
@@ -2327,6 +2512,7 @@ def build_device_side(
         )
 
     peer_geometry = None
+    rebuild_peer_geometry = None
     peer_deployment_id = None
     if peer_outbox is not None:
         from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
@@ -2353,13 +2539,25 @@ def build_device_side(
         from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
         state_abi = attention.peer_state_abi
-        semantic_id = peer_semantic_id(
-            server_args.served_model_name,
-            model_config.revision,
-            server_args.weight_version,
-            state_abi,
-            paired_weights=draft_model_config is not None,
-        )
+        if server_args.enable_memory_saver:
+            if not state_abi:
+                raise ValueError(
+                    "Peer memory saver requires a versioned cache state ABI"
+                )
+            # Dynamic peers require positive retirement evidence from both
+            # ends. Static peers can release early or use an expiry bound.
+            state_abi = {**state_abi, "requires_explicit_peer_read_retirement": True}
+
+        def identity_for_version(version: str) -> bytes:
+            return peer_semantic_id(
+                server_args.served_model_name,
+                model_config.revision,
+                version,
+                state_abi,
+                paired_weights=draft_model_config is not None,
+            )
+
+        semantic_id = identity_for_version(server_args.weight_version)
         if semantic_id and (
             draft_model_config is None or server_args.speculative_algorithm == "DFLASH"
         ):
@@ -2385,31 +2583,39 @@ def build_device_side(
         transfer_contract = CacheTransferContract(
             arena.plan, tuple(arena.cache_group_specs), schema
         ).to_wire_bytes()
-        peer_geometry = build_peer_geometry(
-            scheduler_group_ids=tuple(
-                spec.group_id for spec in arena.runtime_contract.group_specs
-            ),
-            groups=layout.groups,
-            field_addresses={
-                field.field_id: arena.field_address(field.field_id)
-                for group in layout.groups
-                for field in group.fields
-            },
-            device_regions=arena.registration_regions(),
-            host_storage=host_cache.storage if host_cache is not None else None,
-            transfer_contract=transfer_contract,
-            semantic_id=semantic_id,
-            host_virtual_bounds=(
-                host_cache.ownership.host_virtual_counts
-                if host_cache is not None
-                else ()
-            ),
-            host_region_planner=(
-                get_peer_host_region_planner(server_args.device)
-                if host_cache is not None
-                else None
-            ),
-        )
+
+        def describe_peer_geometry(digest: bytes) -> PeerGeometry:
+            return build_peer_geometry(
+                scheduler_group_ids=tuple(
+                    spec.group_id for spec in arena.runtime_contract.group_specs
+                ),
+                groups=layout.groups,
+                field_addresses={
+                    field.field_id: arena.field_address(field.field_id)
+                    for group in layout.groups
+                    for field in group.fields
+                },
+                device_regions=arena.registration_regions(),
+                host_storage=host_cache.storage if host_cache is not None else None,
+                transfer_contract=transfer_contract,
+                semantic_id=digest,
+                host_virtual_bounds=(
+                    host_cache.ownership.host_virtual_counts
+                    if host_cache is not None
+                    else ()
+                ),
+                host_region_planner=(
+                    get_peer_host_region_planner(server_args.device)
+                    if host_cache is not None
+                    else None
+                ),
+            )
+
+        peer_geometry = describe_peer_geometry(semantic_id)
+        if server_args.enable_memory_saver:
+
+            def rebuild_peer_geometry(weight_version: str) -> PeerGeometry:
+                return describe_peer_geometry(identity_for_version(weight_version))
 
     kv_transfer = kv_transfer_builder(
         server_args,
@@ -2481,6 +2687,11 @@ def build_device_side(
             if target.expert_location_updater is not None
             else None
         ),
+        draft_expert_rebalance=(
+            draft.expert_location_updater.specs
+            if draft is not None and draft.expert_location_updater is not None
+            else None
+        ),
     )
 
     def encoder_model_facts() -> EncoderModelFacts:
@@ -2518,12 +2729,14 @@ def build_device_side(
             host_cache_executor=host_cache_executor,
             kv_transfer=kv_transfer,
             weight_memory=weight_memory,
+            rebuild_peer_geometry=rebuild_peer_geometry,
             forward_reloader=(
                 _forward_reloader(server_args, global_rank)
                 if server_args.allow_reload_forward
                 else None
             ),
             peer_outbox=peer_outbox,
+            fence_l2_transfers_before_forward=_uses_cooperative_mega_moe(server_args),
         ),
     )
 

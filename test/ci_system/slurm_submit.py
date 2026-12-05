@@ -18,7 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -28,6 +29,7 @@ from pipeline import (
     resolve_optional_for_label,
     validate_gb300_runner_alias,
 )
+from slurm_pack_admission import BORROW_COMMENT, gb300_pack_slot, pack_started
 
 GPU_RE = re.compile(r"(?:^|-)([1-9]\d*)gpu(?:-|$)")
 TASK_TYPES = {"ut", "eval", "perf"}
@@ -72,6 +74,7 @@ class Submission:
     job_id: str
     log: Path
     slot: int | None = None
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -783,12 +786,21 @@ def render_pack_script(
 set -euo pipefail
 run={shlex.quote(str(run_root))}/"$SLURM_JOB_ID"
 mkdir -p "$run"
+touch "$run/started"
 export pack_cpus_per_task=$((SLURM_CPUS_ON_NODE / {slots_per_node}))
 node_memory=$(scontrol show node "$SLURMD_NODENAME" -o | awk '
   {{ for (i=1; i<=NF; i++) if ($i ~ /^RealMemory=/) {{ split($i, a, "="); print a[2] }} }}')
 export pack_mem_per_task=$((node_memory / {slots_per_node}))
 ((pack_cpus_per_task > 0 && pack_mem_per_task > 0))
 pids=()
+"""
+    if packed[0].task.runner.startswith("gb300-"):
+        # Concurrent cold imports race in the GB300 Enroot cache. Populate it
+        # once on this exclusive node before starting the independent steps.
+        script += f"""
+srun --nodes=1 --ntasks=1 --gres=none --kill-on-bad-exit=1 \\
+  --container-image={shlex.quote(image)} --no-container-entrypoint \\
+  --no-container-mount-home --container-remap-root true
 """
     for slot, item in enumerate(packed):
         child = render_script(
@@ -824,6 +836,8 @@ def submit(
     artifact_root: Path,
     args: argparse.Namespace,
     commit: str,
+    *,
+    comment: str | None = None,
 ) -> Submission:
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", task.name).strip("-")
     unique = f"{commit[:12]}-{time.time_ns()}"
@@ -853,6 +867,8 @@ def submit(
         command.append(f"--time={args.time}")
     if args.nodelist:
         command.append(f"--nodelist={args.nodelist}")
+    if comment is not None:
+        command.extend([f"--comment={comment}", "--no-requeue"])
     command.append(f"--wrap={shlex.join(['bash', str(script_path)])}")
 
     if args.render:
@@ -975,9 +991,40 @@ def queued_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
     return states
 
 
+def task_state(
+    submission: Submission, state: dict[str, str], run_root: Path
+) -> dict[str, str]:
+    if submission.slot is None:
+        return state
+    directory = run_root / submission.job_id / str(submission.slot)
+    try:
+        result = json.loads((directory / "result.json").read_text())
+        exit_code = (directory / "exit-code").read_text().strip()
+    except (OSError, ValueError):
+        if state["state"] not in TERMINAL_STATES:
+            return state
+        return {
+            **state,
+            "state": "FAILED" if state["state"] == "COMPLETED" else state["state"],
+            "exit_code": "",
+            "reason": f"Allocation {state['state']}; task result or exit code missing",
+        }
+    # A sibling's failure must not overwrite this task's own result. The exit
+    # code is recorded after waiting for earlier slots, so progress may lag.
+    return {
+        **state,
+        "state": (
+            "COMPLETED" if result.get("ok") is True and exit_code == "0" else "FAILED"
+        ),
+        "exit_code": f"{exit_code}:0",
+        "reason": "",
+    }
+
+
 def print_progress(
     submissions: list[Submission],
     states: dict[str, dict[str, str]],
+    run_root: Path,
 ) -> None:
     print(f"\nSlurm progress ({time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())})")
     for submission in submissions:
@@ -986,6 +1033,7 @@ def print_progress(
             "elapsed": "",
             "reason": "",
         }
+        state = task_state(submission, state, run_root)
         status = {
             "COMPLETED": "PASS",
             "FAILED": "FAIL",
@@ -1044,7 +1092,28 @@ def table_cell(value: object, limit: int = 120) -> str:
     return line.replace("\\", "\\\\").replace("|", "\\|")
 
 
-def detail_block(job_id: str, task_name: str, detail: str) -> list[str]:
+def failure_excerpt(log: Path) -> str:
+    if not log.exists():
+        return "No task log was produced."
+    # Keep memory and output bounded even when compilation logs are large.
+    tail: deque[str] = deque(maxlen=40)
+    failures: list[str] = []
+    errors: list[str] = []
+    with log.open(errors="replace") as stream:
+        for raw in stream:
+            line = clean_report_text(raw).rstrip()[:1000]
+            if line:
+                tail.append(line)
+            if line.startswith(("FAILED ", "ERROR ")) and len(failures) < 10:
+                failures.append(line)
+            elif (line.startswith("error: ") or re.match(r"^E\s{3,}", line)) and len(
+                errors
+            ) < 20:
+                errors.append(line)
+    return "\n".join(dict.fromkeys(failures + errors) if failures or errors else tail)
+
+
+def detail_block(artifact_id: str, task_name: str, detail: str) -> list[str]:
     text = clean_report_text(detail)
     lines = text.splitlines()[:40]
     body = "\n".join(lines)
@@ -1052,10 +1121,10 @@ def detail_block(job_id: str, task_name: str, detail: str) -> list[str]:
     if len(body) > 4000:
         body = body[:4000].rstrip()
     if truncated:
-        body += f"\n[truncated; see {job_id}.log in the artifact]"
+        body += f"\n[truncated; see {artifact_id}.log in the artifact]"
     longest_tilde_run = max((len(run) for run in re.findall(r"~+", body)), default=0)
     fence = "~" * max(3, longest_tilde_run + 1)
-    title = html.escape(f"Job {job_id} — {task_name}")
+    title = html.escape(f"{task_name} — {artifact_id}.log")
     return [
         "<details>",
         f"<summary>{title}</summary>",
@@ -1085,8 +1154,8 @@ def write_report(
         summary.extend([source_pr_summary(source_pr), ""])
     summary.extend(
         [
-            "| Job | Type | Runner | Task | State | Elapsed | Result |",
-            "|---:|---|---|---|---|---:|---|",
+            "| Job | Type | Runner | Task | State | Elapsed | Result | Log file |",
+            "|---:|---|---|---|---|---:|---|---|",
         ]
     )
     details = []
@@ -1101,22 +1170,24 @@ def write_report(
             result_dir /= str(submission.slot)
             artifact_id += f"-{submission.slot}"
         result_path = result_dir / "result.json"
-        if submission.slot is not None:
-            # A sibling's failure must not overwrite this task's own result.
-            ok = False
-            exit_code = "1"
-            try:
-                result = json.loads(result_path.read_text())
-                exit_code = (result_dir / "exit-code").read_text().strip()
-                ok = result.get("ok") is True and exit_code == "0"
-            except (OSError, ValueError):
-                pass
-            state = {
-                **state,
-                "state": "COMPLETED" if ok else "FAILED",
-                "exit_code": f"{exit_code}:0",
-            }
+        state = task_state(submission, state, run_root)
         detail = result_detail(result_path)
+        failed = state["state"] in TERMINAL_STATES and state["state"] != "COMPLETED"
+        if failed:
+            excerpt = failure_excerpt(submission.log)
+            detail = "\n".join(
+                part for part in (state.get("reason", ""), excerpt, detail) if part
+            )
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                message = (
+                    f"{submission.task.name}: {state['state']} "
+                    f"(exit {state.get('exit_code') or 'unknown'}). "
+                    f"{table_cell(detail, limit=1000)} See {artifact_id}.log in the artifact."
+                )
+                message = clean_report_text(message).replace("%", "%25")
+                message = message.replace("\r", "%0D").replace("\n", "%0A")
+                level = "warning" if submission.optional else "error"
+                print(f"::{level} title=Slurm task failed::{message}", flush=True)
         row = {
             "job_id": submission.job_id,
             "task": {
@@ -1145,12 +1216,11 @@ def write_report(
             display_state,
             state["elapsed"],
             detail,
+            f"{artifact_id}.log",
         ]
         summary.append("| " + " | ".join(table_cell(cell) for cell in cells) + " |")
-        if table_cell(detail) != detail:
-            details.extend(
-                detail_block(submission.job_id, submission.task.name, detail)
-            )
+        if failed or table_cell(detail) != detail:
+            details.extend(detail_block(artifact_id, submission.task.name, detail))
         if submission.log.exists():
             shutil.copy2(submission.log, report_dir / f"{artifact_id}.log")
         if result_path.exists():
@@ -1196,7 +1266,7 @@ def wait_all(
             )
             now = time.monotonic()
             if snapshot != previous_snapshot or now - last_update >= 60:
-                print_progress(submissions, states)
+                print_progress(submissions, states, run_root)
                 previous_snapshot = snapshot
                 last_update = now
             if not active:
@@ -1228,6 +1298,12 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "--task-pack",
         type=Path,
         help="JSON list of up to four B200 1-GPU or two B200 2-GPU unit tests per GB200 node.",
+    )
+    parser.add_argument(
+        "--pack-cluster",
+        choices=("gb200", "gb300"),
+        default="gb200",
+        help="GB300 packs borrow idle capacity with a shared two-node limit.",
     )
     parser.add_argument("--runner", action="append")
     parser.add_argument(
@@ -1296,7 +1372,9 @@ def commit_worktree(repo: Path, commit: str):
             git(repo, "worktree", "remove", "--force", str(checkout))
 
 
-def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
+def capacity_available(
+    tasks: list[Task], args: argparse.Namespace, *, estimate_start: bool = True
+) -> bool:
     # Deduplicate nodes repeated across partitions. A scheduler probe also checks
     # account/QOS/reservations without allocating or submitting a real job.
     rows = subprocess.run(
@@ -1319,6 +1397,10 @@ def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
         suitable = [n for n, gpus in idle.items() if gpus >= task.gpus]
         if len(suitable) < task.nodes:
             return False
+        for node in suitable[: task.nodes]:
+            del idle[node]
+        if not estimate_start:
+            continue
         probe = subprocess.run(
             [
                 "sbatch",
@@ -1342,8 +1424,6 @@ def capacity_available(tasks: list[Task], args: argparse.Namespace) -> bool:
             > time.time() + 60
         ):
             return False
-        for node in suitable[: task.nodes]:
-            del idle[node]
     return True
 
 
@@ -1378,10 +1458,30 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
     ):
         raise ValueError("--task-pack cannot be combined with task selection filters")
     packed = load_task_pack(repo, args.task_pack) if args.task_pack else None
+    borrow = args.pack_cluster == "gb300"
+    if borrow:
+        if not packed or not args.wait or args.render:
+            raise ValueError("GB300 borrowing requires --task-pack and --wait")
+        packed = [
+            replace(
+                item,
+                task=load_task(
+                    repo,
+                    item.task.config,
+                    item.task.runner,
+                    f"gb300-{item.task.gpus}gpu",
+                ),
+            )
+            for item in packed
+        ]
     tasks = [item.task for item in packed] if packed else select_tasks(args, repo)
     if packed:
         allocation = Task(
-            "task-pack", f"ut-{packed[0].task.gpus}gpu-pack", "ut", "gb200-4gpu", 4
+            "task-pack",
+            f"ut-{packed[0].task.gpus}gpu-pack",
+            "ut",
+            f"{args.pack_cluster}-4gpu",
+            4,
         )
     if args.list:
         print_tasks(tasks)
@@ -1398,14 +1498,26 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
                 base=git(repo, "rev-parse", "HEAD^1"),
             )
         report_dir.joinpath("source.json").write_text(json.dumps(provenance))
-    if args.require_idle and not capacity_available(
-        [allocation] if packed else tasks, args
-    ):
+
+    def unavailable() -> int:
+        print(
+            "No opportunistic capacity; continue through the fallback routes.",
+            flush=True,
+        )
         if report_dir:
             report_dir.joinpath("availability.json").write_text(
                 json.dumps({"source_sha": commit, "availability": "unavailable"})
             )
         return 0
+
+    if (
+        args.require_idle
+        and not borrow
+        and not capacity_available(
+            [allocation] if packed else tasks, args, estimate_start=not packed
+        )
+    ):
+        return unavailable()
     print_target(repo, source_pr, commit)
     print(f"Selected tasks: {len(tasks)}", flush=True)
     for task in tasks:
@@ -1418,21 +1530,42 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
         source = snapshot(repo, artifact_root, commit)
         cache.mkdir(parents=True, exist_ok=True)
     if packed:
-        allocation_job = submit(
-            allocation,
-            render_pack_script(
-                packed, source, artifact_root / "runs", cache, args.container_image
-            ),
-            artifact_root,
-            args,
-            commit,
-        )
+        with (
+            gb300_pack_slot(artifact_root) if borrow else contextlib.nullcontext(True)
+        ) as slot:
+            # Slurm's test-only estimate can be hours late even when a real
+            # submission starts in the next backfill cycle. Use idle nodes and
+            # a bounded real admission window for borrowed packs instead.
+            if not slot or (
+                borrow
+                and not capacity_available([allocation], args, estimate_start=False)
+            ):
+                return unavailable()
+            allocation_job = submit(
+                allocation,
+                render_pack_script(
+                    packed, source, artifact_root / "runs", cache, args.container_image
+                ),
+                artifact_root,
+                args,
+                commit,
+                comment=BORROW_COMMENT if borrow else None,
+            )
+        if (
+            (borrow or args.require_idle)
+            and not args.render
+            and not pack_started(
+                allocation_job.job_id, artifact_root / "runs", timeout=60
+            )
+        ):
+            return unavailable()
         submitted = [
             Submission(
                 item.task,
                 allocation_job.job_id,
                 artifact_root / "runs" / allocation_job.job_id / str(slot) / "task.log",
                 slot,
+                item.optional,
             )
             for slot, item in enumerate(packed)
         ]

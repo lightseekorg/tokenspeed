@@ -189,6 +189,7 @@ def marlin_mxfp4_moe_weights(plan: dict, w: torch.nn.Module) -> None:
         "supports_deferred_finalize": frozenset({False}),
         "supports_ep": frozenset({True}),
         "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
         "ispp_alignment": frozenset({MXFP4_BLOCK}),
         "internal_activation_dtype": frozenset({"input"}),
         "supports_bias": frozenset({False}),

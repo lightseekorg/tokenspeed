@@ -1001,6 +1001,7 @@ class MRotaryEmbedding(RotaryEmbedding):
                         "qwen3_5",
                         "qwen3_5_moe",
                         "qwen4_exp",
+                        "qwen4_moe",
                     ):
                         t_index = (
                             torch.arange(llm_grid_t)

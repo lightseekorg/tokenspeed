@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Copy-engine peer fetch. A worker thread per store submits each layer's
+// Copy-engine peer fetch. A worker thread per copy stream submits each layer's
 // copies with cudaMemcpyBatchAsync; the call blocks once the copy stream's
 // queue is full, so it runs off the forward thread. A layer goes in batches of
 // a fixed number of copies: the driver may hold a batch's copies until the call
@@ -80,7 +80,8 @@ struct Layer {
 };
 
 struct Job {
-  const Layer *layer;
+  std::shared_ptr<const Layer> layer;
+  size_t batch_copies;
   CUdeviceptr wait_flag;
   uint64_t wait_value;
   CUdeviceptr ready_flag;
@@ -89,8 +90,11 @@ struct Job {
 
 class Worker {
 public:
-  Worker(int device, cudaStream_t stream, size_t batch_copies)
-      : device_(device), stream_(stream), batch_copies_(batch_copies), thread_([this] { run(); }) {}
+  Worker(int device, cudaStream_t stream)
+      : device_(device), stream_(stream), thread_([this] { run(); }) {}
+
+  int device() const { return device_; }
+  cudaStream_t stream() const { return stream_; }
 
   ~Worker() {
     {
@@ -101,19 +105,14 @@ public:
     thread_.join();
   }
 
-  void set_layer(int64_t index, Layer layer) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    layers_[index] = std::make_unique<Layer>(std::move(layer));
-  }
-
-  int64_t push(int64_t index, CUdeviceptr wait_flag, uint64_t wait_value, CUdeviceptr ready_flag,
+  int64_t push(std::shared_ptr<const Layer> layer, size_t batch_copies,
+               CUdeviceptr wait_flag, uint64_t wait_value, CUdeviceptr ready_flag,
                uint64_t ready_value) {
     int64_t job;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      auto layer = layers_.find(index);
-      TVM_FFI_ICHECK(layer != layers_.end()) << "no copy schedule for layer " << index;
-      jobs_.push_back(Job{layer->second.get(), wait_flag, wait_value, ready_flag, ready_value});
+      jobs_.push_back(Job{std::move(layer), batch_copies, wait_flag, wait_value,
+                         ready_flag, ready_value});
       job = ++pushed_;
     }
     cv_.notify_one();
@@ -125,12 +124,6 @@ public:
     std::unique_lock<std::mutex> lock(mutex_);
     TVM_FFI_ICHECK(job <= pushed_) << "peer copy job " << job << " was never queued";
     submitted_cv_.wait(lock, [&] { return submitted_ >= job; });
-  }
-
-  // Blocks until every previously pushed job has been submitted to the copy stream.
-  void drain() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    submitted_cv_.wait(lock, [&] { return submitted_ >= pushed_; });
   }
 
 private:
@@ -158,8 +151,8 @@ private:
         fail("cuStreamWaitValue64", result);
       const Layer &layer = *job.layer;
       const size_t copies = layer.size.size();
-      for (size_t begin = 0; begin < copies; begin += batch_copies_) {
-        const size_t count = std::min(batch_copies_, copies - begin);
+      for (size_t begin = 0; begin < copies; begin += job.batch_copies) {
+        const size_t count = std::min(job.batch_copies, copies - begin);
 #if CUDART_VERSION < 13000
         // CUDA 13 removed the per-copy failure index from this API.
         size_t failed_index = 0;
@@ -188,27 +181,37 @@ private:
 
   int device_;
   cudaStream_t stream_;
-  const size_t batch_copies_;
   std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable submitted_cv_;
   std::deque<Job> jobs_;
   int64_t pushed_ = 0;
   int64_t submitted_ = 0;
-  std::unordered_map<int64_t, std::unique_ptr<Layer>> layers_;
   bool stop_ = false;
   std::thread thread_;
 };
 
+struct Endpoint {
+  Endpoint(std::shared_ptr<Worker> worker, size_t batch_copies)
+      : worker(std::move(worker)), batch_copies(batch_copies) {}
+
+  std::shared_ptr<Worker> worker;
+  const size_t batch_copies;
+  std::mutex mutex;
+  std::unordered_map<int64_t, std::shared_ptr<const Layer>> layers;
+  int64_t last_job = 0;
+  bool closed = false;
+};
+
 std::mutex registry_mutex;
-std::unordered_map<int64_t, std::unique_ptr<Worker>> registry;
+std::unordered_map<int64_t, std::shared_ptr<Endpoint>> registry;
 int64_t next_handle = 1;
 
-Worker &worker(int64_t handle) {
+std::shared_ptr<Endpoint> endpoint(int64_t handle) {
   std::lock_guard<std::mutex> lock(registry_mutex);
   auto found = registry.find(handle);
-  TVM_FFI_ICHECK(found != registry.end()) << "unknown peer copy worker " << handle;
-  return *found->second;
+  TVM_FFI_ICHECK(found != registry.end()) << "unknown peer copy endpoint " << handle;
+  return found->second;
 }
 
 CUdeviceptr flag_address(TensorView flags, int64_t index) {
@@ -228,22 +231,39 @@ int64_t create_worker(int64_t device, int64_t stream, int64_t batch_copies) {
   TVM_FFI_ICHECK(batch_copies > 0) << "copies per batch must be positive";
   driver();
   std::lock_guard<std::mutex> lock(registry_mutex);
+  std::shared_ptr<Worker> shared;
+  for (const auto &[id, existing] : registry) {
+    if (existing->worker->device() == device &&
+        existing->worker->stream() == reinterpret_cast<cudaStream_t>(stream)) {
+      shared = existing->worker;
+      break;
+    }
+  }
+  if (!shared)
+    shared = std::make_shared<Worker>(static_cast<int>(device),
+                                     reinterpret_cast<cudaStream_t>(stream));
   int64_t handle = next_handle++;
-  registry[handle] =
-      std::make_unique<Worker>(static_cast<int>(device), reinterpret_cast<cudaStream_t>(stream),
-                               static_cast<size_t>(batch_copies));
+  registry[handle] = std::make_shared<Endpoint>(std::move(shared),
+                                              static_cast<size_t>(batch_copies));
   return handle;
 }
 
 void destroy_worker(int64_t handle) {
-  std::unique_ptr<Worker> owned;
+  std::shared_ptr<Endpoint> owned;
   {
     std::lock_guard<std::mutex> lock(registry_mutex);
     auto found = registry.find(handle);
-    TVM_FFI_ICHECK(found != registry.end()) << "unknown peer copy worker " << handle;
+    TVM_FFI_ICHECK(found != registry.end()) << "unknown peer copy endpoint " << handle;
     owned = std::move(found->second);
     registry.erase(found);
   }
+  int64_t last_job;
+  {
+    std::lock_guard<std::mutex> lock(owned->mutex);
+    owned->closed = true;
+    last_job = owned->last_job;
+  }
+  owned->worker->wait_submitted(last_job);
 }
 
 void set_layer(int64_t handle, int64_t layer, TensorView dst, TensorView src, TensorView size) {
@@ -252,32 +272,52 @@ void set_layer(int64_t handle, int64_t layer, TensorView dst, TensorView src, Te
   check_int64(size);
   const int64_t count = dst.numel();
   TVM_FFI_ICHECK(src.numel() == count && size.numel() == count);
-  Layer value;
+  auto value = std::make_shared<Layer>();
   auto *d = static_cast<const int64_t *>(dst.data_ptr());
   auto *s = static_cast<const int64_t *>(src.data_ptr());
   auto *n = static_cast<const int64_t *>(size.data_ptr());
-  value.dst.reserve(count);
-  value.src.reserve(count);
-  value.size.reserve(count);
+  value->dst.reserve(count);
+  value->src.reserve(count);
+  value->size.reserve(count);
   for (int64_t i = 0; i < count; ++i) {
     TVM_FFI_ICHECK(n[i] > 0);
-    value.dst.push_back(reinterpret_cast<void *>(d[i]));
-    value.src.push_back(reinterpret_cast<void *>(s[i]));
-    value.size.push_back(static_cast<size_t>(n[i]));
+    value->dst.push_back(reinterpret_cast<void *>(d[i]));
+    value->src.push_back(reinterpret_cast<void *>(s[i]));
+    value->size.push_back(static_cast<size_t>(n[i]));
   }
-  worker(handle).set_layer(layer, std::move(value));
+  auto state = endpoint(handle);
+  std::lock_guard<std::mutex> lock(state->mutex);
+  TVM_FFI_ICHECK(!state->closed) << "peer copy endpoint is closed";
+  state->layers[layer] = std::move(value);
 }
 
 int64_t fetch(int64_t handle, int64_t layer, TensorView flags, int64_t wait_index,
               int64_t wait_value, int64_t ready_index, int64_t ready_value) {
-  return worker(handle).push(layer, flag_address(flags, wait_index),
-                             static_cast<uint64_t>(wait_value), flag_address(flags, ready_index),
-                             static_cast<uint64_t>(ready_value));
+  auto state = endpoint(handle);
+  std::lock_guard<std::mutex> lock(state->mutex);
+  TVM_FFI_ICHECK(!state->closed) << "peer copy endpoint is closed";
+  auto found = state->layers.find(layer);
+  TVM_FFI_ICHECK(found != state->layers.end()) << "no copy schedule for layer " << layer;
+  state->last_job = state->worker->push(
+      found->second, state->batch_copies, flag_address(flags, wait_index),
+      static_cast<uint64_t>(wait_value), flag_address(flags, ready_index),
+      static_cast<uint64_t>(ready_value));
+  return state->last_job;
 }
 
-void wait_submitted(int64_t handle, int64_t job) { worker(handle).wait_submitted(job); }
+void wait_submitted(int64_t handle, int64_t job) {
+  endpoint(handle)->worker->wait_submitted(job);
+}
 
-void drain(int64_t handle) { worker(handle).drain(); }
+void drain(int64_t handle) {
+  auto state = endpoint(handle);
+  int64_t last_job;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    last_job = state->last_job;
+  }
+  state->worker->wait_submitted(last_job);
+}
 
 void wait_flag(TensorView flags, int64_t index, int64_t value, int64_t stream) {
   CUresult result = driver().wait(reinterpret_cast<CUstream>(stream), flag_address(flags, index),

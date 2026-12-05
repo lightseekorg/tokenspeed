@@ -1243,7 +1243,9 @@ class _SituLaunchDouble:
         output,
         enable_pdl,
         do_finalize,
+        routing_metadata,
     ):
+        assert routing_metadata is None
         assert x is self.prepared_x
         assert hidden_states_scale.data_ptr() == self.prepared_scales.data_ptr()
         mode = "kernel_routing" if topk_ids is None else "precomputed_topk"
@@ -1286,6 +1288,8 @@ def _situ_backend(monkeypatch, calls, fail, tuning):
     monkeypatch.setattr(mxfp4_module, "_call_mxfp4_situ_moe", launch)
     monkeypatch.setattr(mxfp4_module, "mxfp8_quantize", quantizer)
     monkeypatch.setattr(mxfp4_module, "is_autotuning", lambda: tuning)
+    # The doubles keep routing inside the launch, as FlashInfer does without a tile.
+    monkeypatch.setattr(mxfp4_module, "_mxfp4_situ_routing_slot", lambda *args: None)
     return quantizer
 
 
@@ -1562,6 +1566,7 @@ def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
         output=output,
         enable_pdl=True,
         do_finalize=finalize,
+        routing_metadata=None,
     )
     assert len(fi.calls) == 1
     args = fi.calls[0]
@@ -2226,6 +2231,39 @@ def test_mm_runs_the_pinned_tgv_tile_only_before_serving(
     routed = asked and tactic is not None
     assert tgv_calls == ([tactic] if routed else [])
     assert len(generic_calls) == int(not routed)
+
+
+@pytest.mark.parametrize("tactic", [None, 21])
+@pytest.mark.parametrize("serving", [False, True])
+def test_qkvfab_projection_runs_the_pinned_tgv_tile_only_before_serving(
+    monkeypatch, tactic, serving
+):
+    """K3's KDA input projection asks the TGV policy about the rows its own
+    dispatch leaves to torch.mm, only before serving, and runs the tactic
+    the adapter picks."""
+    decisions, tgv_calls = [], []
+    monkeypatch.setattr(gemm_module, "autotune_bf16_gemm", lambda *args: None)
+    monkeypatch.setattr(
+        gemm_module,
+        "flashinfer_tgv_decode_tactic",
+        lambda a, b, out: decisions.append((a, b, out)) or tactic,
+    )
+    monkeypatch.setattr(
+        gemm_module,
+        "flashinfer_tgv_decode_gemm",
+        lambda a, b, out, chosen: tgv_calls.append(chosen) or a @ b.T,
+    )
+    monkeypatch.setattr(gemm_module, "is_serving", lambda: serving)
+    x = torch.randn(48, 16, dtype=torch.bfloat16)
+    w = torch.randn(24, 16, dtype=torch.bfloat16)
+    result = gemm_module.kimi3_qkvfab_projection(x, w)
+    torch.testing.assert_close(result, x @ w.T)
+    if serving:
+        assert decisions == []
+    else:
+        ((a, weight, destination),) = decisions
+        assert a is x and weight is w and destination is None
+    assert tgv_calls == ([tactic] if not serving and tactic is not None else [])
 
 
 # ---------------------------------------------------------------------------

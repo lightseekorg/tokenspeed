@@ -425,7 +425,6 @@ class RecoverSsmVerify:
         capacity: int,
         bounded_gate: bool,
         factored: bool,
-        has_metadata: bool,
     ) -> None:
         # The value channels' history sums split the CTA into THREADS / VT
         # groups of threads; history block b lands in key split b's partial.
@@ -438,7 +437,6 @@ class RecoverSsmVerify:
         self.capacity = capacity
         self.bounded_gate = bounded_gate
         self.factored = factored
-        self.has_metadata = has_metadata
         self.padded_columns = _round_up(2 * window, 4)
         self.column_vectors = self.padded_columns // 4
         # Factored rows come in multiples of 16 so every lane group owns whole rows.
@@ -570,21 +568,13 @@ class RecoverSsmVerify:
         a_log: cute.Tensor,
         dt_bias: cute.Tensor,
         retained: tuple,
-        ring_capacity: Int64,
         correction: cute.Tensor,
         out: cute.Tensor,
         query_start_loc: cute.Tensor,
         state_indices: cute.Tensor,
-        metadata: cute.Tensor | None,
-        stamps: cute.Tensor | None,
         lower_bound: Float32,
         stream: CUstream,
     ):
-        metadata_ptr = None
-        stamps_ptr = None
-        if const_expr(self.has_metadata):
-            metadata_ptr = metadata.iterator
-            stamps_ptr = stamps.iterator
         self.kernel(
             q.iterator,
             k.iterator,
@@ -594,13 +584,10 @@ class RecoverSsmVerify:
             a_log.iterator,
             dt_bias.iterator,
             retained,
-            ring_capacity,
             correction.iterator,
             out.iterator,
             query_start_loc.iterator,
             state_indices.iterator,
-            metadata_ptr,
-            stamps_ptr,
             lower_bound,
             q.stride[0],
             k.stride[0],
@@ -633,13 +620,10 @@ class RecoverSsmVerify:
         a_log,
         dt_bias,
         retained: tuple,
-        ring_capacity: Int64,
         correction,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         lower_bound: Float32,
         q_token_stride: Int64,
         k_token_stride: Int64,
@@ -739,13 +723,6 @@ class RecoverSsmVerify:
                     retained, slot, head, value_start, count, warp, lane
                 )
 
-            stamp_slot = Int64(request)
-            generation = Int64(0)
-            start = Int64(0)
-            if const_expr(self.has_metadata):
-                stamp_slot = Int64(_load(metadata, request * 3))
-                generation = Int64(_load(metadata, request * 3 + 1))
-                start = Int64(_load(metadata, request * 3 + 2))
             gate_scale = _exp(_load(a_log, head).to(Float32))
             gate_bias = Float32(0.0)
             if tidx < K:
@@ -756,12 +733,6 @@ class RecoverSsmVerify:
                 shared.sums[self.sums.beta + tidx] = _div(
                     Float32(1.0), Float32(1.0) + _exp(-raw_beta)
                 )
-            if const_expr(self.has_metadata):
-                # One CTA per request stamps the positions this window records.
-                if (value_tile == 0) & (head == 0) & (tidx < W) & (tidx < valid_tokens):
-                    self._stamp_position(
-                        stamps, stamp_slot, ring_capacity, start, generation, tidx
-                    )
             cute.arch.mbarrier_wait(shared.token_barrier, 0)
             if const_expr(not self.early_history_loads):
                 count = applied_length(count, self.capacity - W)
@@ -1447,33 +1418,6 @@ class RecoverSsmVerify:
             _store_if(
                 stored, (row + t * decay.stride[2]).toint(), _exp(steps[t]), False
             )
-
-    @cute.jit
-    def _stamp_position(
-        self,
-        stamps,
-        stamp_slot: Int64,
-        ring_capacity: Int64,
-        start: Int64,
-        generation: Int64,
-        tidx: Int32,
-    ):
-        """Stamp window position ``tidx``'s ring entry with its position and generation.
-
-        The ring usually has the history's capacity, a compile-time modulus; a
-        64-bit remainder by a runtime value takes a long software sequence.
-        """
-        position = start + Int64(tidx)
-        ring = Int64(0)
-        if ring_capacity == Int64(self.capacity):
-            ring = position % Int64(self.capacity)
-        else:
-            ring = position % ring_capacity
-        stamp = cute.make_tensor(
-            stamps + (stamp_slot * ring_capacity + ring) * 2, cute.make_layout((2,))
-        )
-        stamp[0] = position
-        stamp[1] = generation
 
     def _early_history_registers(self):
         """Registers for the records' channels loaded at the CTA's start.
@@ -2183,7 +2127,6 @@ def _compile(
     slot_dtype: torch.dtype,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     beta_dtype: torch.dtype,
     param_dtype: torch.dtype,
     bias_dtype: torch.dtype,
@@ -2217,10 +2160,6 @@ def _compile(
     )
     query_start_loc = make_fake_tensor(_DTYPES[start_dtype], (cute.sym_int(),))
     state_indices = make_fake_tensor(_DTYPES[index_dtype], (batch,))
-    metadata = stamps = None
-    if has_metadata:
-        metadata = make_fake_tensor(Int64, (batch, 3))
-        stamps = make_fake_tensor(Int64, (cute.sym_int(), cute.sym_int(), 2))
     retained = fake_retained_arguments(
         state,
         correction,
@@ -2237,7 +2176,6 @@ def _compile(
         capacity,
         bounded_gate,
         factored,
-        has_metadata,
     )
     return cute.compile(
         kernel,
@@ -2249,13 +2187,10 @@ def _compile(
         a_log,
         dt_bias,
         retained,
-        Int64(0),
         correction,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         Float32(0.0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
@@ -2349,8 +2284,6 @@ def recoverssm_verify(
     state_indices: torch.Tensor,
     spec_query_len: int,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
 ) -> torch.Tensor:
     """Run the CuTe DSL verify; arguments and results match ``kda_recoverssm_verify``."""
     from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
@@ -2363,8 +2296,6 @@ def recoverssm_verify(
         state_indices,
         query_start_loc,
         spec_query_len,
-        record_metadata,
-        record_stamps,
     )
     correction_cache = retained_history.correction
     _, total_tokens, heads, key_dim = q.shape
@@ -2401,7 +2332,6 @@ def recoverssm_verify(
         retained_history.record_slots.dtype,
         bounded,
         bounded and spec_query_len * abs(lower_bound) <= FACTORED_DECAY,
-        record_metadata is not None,
         raw_beta.dtype,
         A_log.dtype,
         dt_bias.dtype,
@@ -2417,17 +2347,10 @@ def recoverssm_verify(
         A_log,
         dt_bias.reshape(-1),
         retained_arguments(checkpoint_state, retained_history),
-        (
-            record_stamps.shape[1]
-            if record_stamps is not None
-            else correction_cache.shape[2]
-        ),
         correction_cache,
         out[0],
         query_start_loc,
         state_indices,
-        record_metadata,
-        record_stamps,
         float(lower_bound) if bounded else 0.0,
     )
     return out

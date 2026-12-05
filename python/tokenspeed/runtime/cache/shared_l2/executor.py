@@ -349,6 +349,14 @@ class SharedL2LoadExecutor:
             first_ready_word += num_layers
             tracker.set_consumers(load_index)
 
+    def fence_pending_transfers(self, fence_stream) -> None:
+        """No-op: shared L2 reads run off-SM over RDMA without a stream fence.
+
+        Args:
+            fence_stream: Unused; shared L2 loads do not occupy GPU SMs.
+        """
+        del fence_stream
+
     def shutdown(self) -> None:
         # The client's threads end first: a load in flight sets ready words,
         # and the pool's writes read the Device cache.

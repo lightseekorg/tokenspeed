@@ -986,4 +986,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         return Qwen4ExpForCausalLM.get_model_config_for_expert_location(config)
 
 
-EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4ExpForCausalLM]
+class Qwen4MoeForCausalLM(Qwen4ExpForCausalLM):
+    """Text-only entry for Qwen4 MoE checkpoints."""
+
+
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    """Multimodal entry for Qwen4 MoE checkpoints."""
+
+
+EntryClass = [
+    Qwen4ExpForConditionalGeneration,
+    Qwen4ExpForCausalLM,
+    Qwen4MoeForConditionalGeneration,
+    Qwen4MoeForCausalLM,
+]

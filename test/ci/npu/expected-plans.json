@@ -1035,7 +1035,7 @@
   },
   "schema_version": 2,
   "source_sha256": {
-    "test/ci/npu/tests/scatter-test.py": "0e6f760f185dbfe5380cfa55fe55828bdef94984e7bd1cb585a201ed9ed3e19a",
-    "test/ci/npu/tests/virtual_slots_to_local-test.py": "5b3065251e71235afa046de3cba8a30ff23a677c904dea0f632b730583cea4ed"
+    "test/ci/npu/tests/scatter-test.py": "32f8226cd702d69f6fb67cab54c0e10e62c77fee8f1b2208489bffc0598676e2",
+    "test/ci/npu/tests/virtual_slots_to_local-test.py": "389dada1460dc462a9b91e1e78b3f1e7689feb8aa4223668cda7dd210f151b8d"
   }
 }

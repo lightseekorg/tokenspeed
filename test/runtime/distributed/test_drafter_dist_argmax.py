@@ -55,6 +55,8 @@ def _drafter(head, processor, draft_sampler):
     drafter.logits_processor = processor
     drafter.draft_sampler = draft_sampler
     drafter.input_buffers = SimpleNamespace(max_bs=_MAX_BS)
+    drafter._head_max_bs = _MAX_BS
+    drafter._shares_dp_head = False
     drafter.spec_num_tokens = _SPEC_NUM_TOKENS
     drafter._dist_argmax_state = None
     drafter._greedy_gathered_max = None

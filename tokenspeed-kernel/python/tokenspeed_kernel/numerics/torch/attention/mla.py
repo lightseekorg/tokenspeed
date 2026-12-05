@@ -20,7 +20,8 @@
 
 """PyTorch references for ``tokenspeed_kernel.ops.attention.mla``: multi-head
 latent attention, where every head reads one shared latent cache row whose
-first ``kv_lora_rank`` features double as the value."""
+first ``kv_lora_rank`` features double as the value, and the
+decode-context-parallel merge of per-shard partials."""
 
 from __future__ import annotations
 
@@ -145,3 +146,40 @@ def torch_mla_value_projection(
     if gate is not None:
         out = out * torch.sigmoid(gate.float())
     return out
+
+
+@register_kernel(
+    "attention",
+    "mla_dcp_merge_partials",
+    name="torch_mla_dcp_merge_partials",
+    solution="torch",
+    signatures=format_signatures("lse", "dense", {torch.float32}),
+    priority=Priority.REFERENCE,
+)
+def torch_mla_dcp_merge_partials(
+    partials: list[torch.Tensor], lses: list[torch.Tensor], sink: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combine per-shard no-sink partials by their LSE, then apply the sink.
+
+    Non-finite shard LSEs count as empty shards. The merged output scales by
+    ``sigmoid(total_lse - sink)``, zero where every shard is empty.
+
+    Args:
+        partials: Per shard ``[tokens, heads, dim]`` normalized outputs.
+        lses: Per shard ``[tokens, heads]`` no-sink LSEs.
+        sink: ``[heads]`` sink logits.
+
+    Returns:
+        FP32 ``(out [tokens, heads, dim], total_lse [tokens, heads])``.
+    """
+    stacked = torch.stack(lses, dim=0)
+    finite = torch.where(torch.isfinite(stacked), stacked, -torch.inf)
+    total = torch.logsumexp(finite, dim=0)
+    weights = torch.nan_to_num(torch.exp(finite - total), nan=0.0)
+    merged = sum(
+        w[..., None] * p.float() for w, p in zip(weights, partials, strict=True)
+    )
+    factor = torch.where(
+        torch.isinf(total), torch.zeros_like(total), torch.sigmoid(total - sink)
+    )
+    return merged * factor[..., None], total

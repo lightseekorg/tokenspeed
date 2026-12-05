@@ -20,10 +20,17 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
 from tokenspeed_kernel.ops.gemm.flashinfer import cublas_fp8_gemm
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import (
     ScaleFormat,
@@ -202,6 +209,56 @@ def ll_bf16_router_supported(
     )
 
 
+def warm_ll_bf16_splitk(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    has_bias: bool,
+    enable_pdl: bool,
+) -> None:
+    """Precompile every ``LLBf16SplitK`` stage variant reachable by ``weight``.
+
+    Safe to call at any ``M`` (including ``M > MAX_M`` during prefill startup
+    warmup) so serving batches with ``5 <= M <= 32`` never trigger a split-K
+    CuTe compilation. Does nothing on non-Hopper+ NVIDIA platforms or while
+    the current stream is capturing.
+
+    Args:
+        hidden_states: ``[M, K]`` activation tensor (only device, dtype, and
+            ``K`` are checked).
+        weight: ``[N, K]`` contiguous BF16 weight tensor.
+        out_dtype: Output dtype of the router projection.
+        has_bias: Whether the router epilogue adds a bias vector.
+        enable_pdl: PDL policy for compilation.
+    """
+    platform = current_platform()
+    if (
+        not (platform.is_nvidia and platform.is_hopper_plus)
+        or hidden_states.device.type != "cuda"
+        or weight.device != hidden_states.device
+        or hidden_states.ndim != 2
+        or hidden_states.dtype is not torch.bfloat16
+        or weight.dtype is not torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_contiguous()
+        or weight.shape[0] <= 0
+        or weight.shape[1] <= 0
+        or weight.shape[1] % 8 != 0
+        or weight.data_ptr() % 16 != 0
+        or hidden_states.shape[-1] != weight.shape[1]
+        or not ll_bf16_router.supports_splitk_k(weight.shape[1])
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    ll_bf16_router.warm_splitk(
+        hidden_states.device,
+        out_dtype=out_dtype,
+        has_bias=has_bias,
+        enable_pdl=enable_pdl,
+    )
+
+
 @register_kernel(
     "gemm",
     "dsv4_linear_fp32",
@@ -236,9 +293,179 @@ def cute_dsl_dsv4_linear_fp32(
     return ll_bf16_router(hidden_states, weight, None, enable_pdl=enable_pdl)
 
 
+# ===-----------------------------------------------------------------------===#
+# Cluster split-K projection (NVIDIA SM107 decode widths)
+# ===-----------------------------------------------------------------------===#
+
+_platform = current_platform()
+_SM107 = ArchVersion(10, 7)
+# Widest weight measured against cuBLASLt (README "Cluster split-K projection").
+_SPLITK_MAX_N = 1536
+_SPLITK_WEIGHT_TILE, _SPLITK_TOKEN_TILES, _SPLITK_K_TILE = 64, 4, 128
+# K3's latent and shared gate/up projections run side by side, each on half the SMs.
+SPLITK_PROJECTION_CTAS = _platform.sm_count // 2
+# Startup-warmed tactics; serving declines others so the forward thread never compiles.
+_splitk_compiled: set[tuple[int, int, int, int]] = set()
+
+_splitk_project = error_fn
+_splitk_deepest_stages = error_fn
+if _platform.is_nvidia and _platform.arch_version == _SM107:
+    try:
+        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.projection import (
+            deepest_stages as _splitk_deepest_stages,
+        )
+        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.projection import (
+            project as _splitk_project,
+        )
+    except ImportError:
+        # Older optional FlashInfer builds keep cuBLASLt.
+        pass
+
+
+@functools.cache
+def _splitk_tactic(
+    m: int, n: int, k: int, max_ctas: int
+) -> tuple[int, int, int, int] | None:
+    """Four token tiles, one 64-row weight tile per CTA, and the deepest K split
+    whose grid stays within ``max_ctas``."""
+    if n % _SPLITK_WEIGHT_TILE or n > _SPLITK_MAX_N or k % _SPLITK_K_TILE:
+        return None
+    rows_per_tile = -(-m // _SPLITK_TOKEN_TILES)
+    mma_n = -(-rows_per_tile // 16) * 16
+    grid = n // _SPLITK_WEIGHT_TILE * -(-m // mma_n)
+    k_tiles = k // _SPLITK_K_TILE
+    split = next(
+        (s for s in (4, 2, 1) if k_tiles % s == 0 and grid * s <= max_ctas), None
+    )
+    if split is None:
+        return None
+    stages = _splitk_deepest_stages(_SPLITK_WEIGHT_TILE, mma_n, split)
+    return _SPLITK_WEIGHT_TILE, mma_n, split, stages
+
+
+def _splitk_operand(tensor: torch.Tensor) -> bool:
+    """A 2-D matrix the compiled kernel addresses: unit inner stride, a row
+    pitch divisible by 64 elements (as `compile_projection` declares) and a
+    16-byte aligned base."""
+    return (
+        tensor.ndim == 2
+        and tensor.stride(1) == 1
+        and tensor.stride(0) % 64 == 0
+        and tensor.data_ptr() % 16 == 0
+    )
+
+
+def splitk_projection_tactic(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor | None,
+    *,
+    rows: range,
+    max_ctas: int,
+) -> tuple[int, int, int, int] | None:
+    """The cluster split-K tactic for ``out = x @ weight.T`` on SM107, or None.
+
+    Once serving, a tactic that startup did not compile is declined, so no
+    batch shape compiles on the forward thread.
+
+    Args:
+        x: ``[M, K]`` BF16 activations.
+        weight: ``[N, K]`` BF16 weight.
+        out: ``[M, N]`` BF16 destination whose rows may be strided, or None for a
+            fresh contiguous one.
+        rows: The batch widths at which the caller measured the split-K winning.
+        max_ctas: Grid budget in CTAs; K3's latent and shared projections run side
+            by side and pass ``SPLITK_PROJECTION_CTAS``.
+
+    Returns:
+        ``(mma_m, mma_n, split_k, ab_stages)``, or None when M is outside
+        ``rows`` or the operands are unsupported.
+    """
+    if not (
+        _splitk_project is not error_fn
+        and x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.device == weight.device
+        and _splitk_operand(x)
+        and _splitk_operand(weight)
+        and x.shape[0] in rows
+        and x.shape[1] == weight.shape[1]
+        and (
+            out is None
+            or (
+                out.dtype == torch.bfloat16
+                and out.device == x.device
+                and out.shape == (x.shape[0], weight.shape[0])
+                and _splitk_operand(out)
+            )
+        )
+    ):
+        return None
+    tactic = _splitk_tactic(x.shape[0], weight.shape[0], weight.shape[1], max_ctas)
+    if tactic is None or (is_serving() and tactic not in _splitk_compiled):
+        return None
+    return tactic
+
+
+@register_kernel(
+    "gemm",
+    "splitk_projection",
+    name="cute_dsl_splitk_projection",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=_SM107,
+        max_arch_version=_SM107,
+        vendors=frozenset({"nvidia"}),
+    ),
+    signatures=format_signatures(("x", "weight"), "dense", {torch.bfloat16}),
+    priority=Priority.SPECIALIZED,
+)
+def cute_dsl_splitk_projection(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    tactic: tuple[int, int, int, int],
+) -> torch.Tensor:
+    """``out = x @ weight.T`` in one cluster split-K launch, reduced through DSMEM.
+
+    Args:
+        x: ``[M, K]`` BF16 activations.
+        weight: ``[N, K]`` BF16 weight.
+        out: ``[M, N]`` BF16 destination; rows may be strided.
+        tactic: A tactic from :func:`splitk_projection_tactic`.
+
+    Returns:
+        ``out``: the FP32 accumulator rounded once, stored in whole 32-bit words.
+
+    Raises:
+        ValueError: The operands disagree with each other or with ``tactic``.
+    """
+    (m, k), n = x.shape, weight.shape[0]
+    mma_m, _, split, _ = tactic
+    if (
+        weight.shape[1] != k
+        or out.shape != (m, n)
+        or out.dtype != torch.bfloat16
+        or n % mma_m
+        or k % (_SPLITK_K_TILE * split)
+    ):
+        raise ValueError(
+            f"split-K projection of x {tuple(x.shape)} by weight "
+            f"{tuple(weight.shape)} into {out.dtype} {tuple(out.shape)} does not "
+            f"fit tactic {tactic}"
+        )
+    _splitk_project(x, weight, out, tactic)
+    _splitk_compiled.add(tactic)
+    return out
+
+
 __all__ = [
     "MAX_M",
+    "SPLITK_PROJECTION_CTAS",
     "cute_dsl_dsv4_linear_fp32",
     "cute_dsl_ll_bf16_router",
+    "cute_dsl_splitk_projection",
     "ll_bf16_router_supported",
+    "splitk_projection_tactic",
+    "warm_ll_bf16_splitk",
 ]

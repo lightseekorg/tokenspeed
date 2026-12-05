@@ -64,7 +64,13 @@ _IMPLEMENTED_KV_CACHE_DTYPES = {
     "bfloat16": torch.bfloat16,
     "float8_e4m3fn": torch.float8_e4m3fn,
 }
-_IMPLEMENTED_MODEL_PROFILES = frozenset({"glm53_flash_tp4"})
+# GLM-5.3-Flash runs the KPool indexer and the sparse attention cores.
+_KPOOL_MODEL_PROFILES = frozenset({"glm53_flash_tp4"})
+# Full GLM-5.3 runs the same sparse attention cores over single-token
+# selections (``pool_size`` 1) with a 64-dim RoPE tail, but no KPool kernels.
+_SPARSE_ATTENTION_MODEL_PROFILES = _KPOOL_MODEL_PROFILES | frozenset(
+    {"glm53_tp4", "glm53_tp8"}
+)
 _POOL_PERMUTATION_STRIDE = 1_000_003
 _TOKEN_PERMUTATION_STRIDE = 7_919
 
@@ -171,6 +177,7 @@ def _validate_config(config: _DSAConfig) -> None:
 
 def _resolve_config(
     request: BenchmarkRequest,
+    model_profiles: Collection[str],
 ) -> _DSAConfig:
     if request.parameters.get("validation") is not None:
         raise BenchmarkCaseError(
@@ -182,7 +189,7 @@ def _resolve_config(
         model_profile=_implemented_value(
             "model_profile",
             parameters["model_profile"],
-            _IMPLEMENTED_MODEL_PROFILES,
+            model_profiles,
         ),
         dtype=_parse_dtype("dtype", parameters["dtype"], _IMPLEMENTED_DTYPES),
         kv_cache_dtype=_parse_dtype(
@@ -506,7 +513,7 @@ def prepare_kpool_prefill_write(
 ) -> PreparedBenchmark:
     """Prepare one completed-pool compression call."""
 
-    config = _resolve_config(request)
+    config = _resolve_config(request, _KPOOL_MODEL_PROFILES)
     rows = request.parameters["rows"]
     load_builtin_kernels()
     spec = _select_registration(
@@ -572,7 +579,7 @@ def prepare_kpool_decode_append(
 ) -> PreparedBenchmark:
     """Prepare one decode KPool append call."""
 
-    config = _resolve_config(request)
+    config = _resolve_config(request, _KPOOL_MODEL_PROFILES)
     batch = request.parameters["batch"]
     q_len_per_req = request.parameters["q_len_per_req"]
     sequence_length = request.parameters["sequence_length"]
@@ -675,14 +682,14 @@ def _prepare_kpool_topk(
     prefill: bool,
 ) -> PreparedBenchmark:
     if prefill:
-        config = _resolve_config(request)
+        config = _resolve_config(request, _KPOOL_MODEL_PROFILES)
         batch = request.parameters["batch"]
         prefix_tokens = request.parameters["prefix_tokens"]
         query_tokens_per_sequence = request.parameters["query_tokens_per_sequence"]
         sequence_length = prefix_tokens + query_tokens_per_sequence
         q_len_per_req = 1
     else:
-        config = _resolve_config(request)
+        config = _resolve_config(request, _KPOOL_MODEL_PROFILES)
         batch = request.parameters["batch"]
         q_len_per_req = request.parameters["q_len_per_req"]
         sequence_length = request.parameters["sequence_length"]
@@ -846,7 +853,7 @@ def _prepare_dsa_attention(
     prefill: bool,
 ) -> PreparedBenchmark:
     if prefill:
-        config = _resolve_config(request)
+        config = _resolve_config(request, _SPARSE_ATTENTION_MODEL_PROFILES)
         batch = request.parameters["batch"]
         prefix_tokens = request.parameters["prefix_tokens"]
         query_tokens_per_sequence = request.parameters["query_tokens_per_sequence"]
@@ -862,7 +869,7 @@ def _prepare_dsa_attention(
         causal_lens = metadata["causal_lens"]
         req_ids = metadata["req_ids"]
     else:
-        config = _resolve_config(request)
+        config = _resolve_config(request, _SPARSE_ATTENTION_MODEL_PROFILES)
         batch = request.parameters["batch"]
         q_len_per_req = request.parameters["q_len_per_req"]
         sequence_length = request.parameters["sequence_length"]
@@ -1000,22 +1007,25 @@ def prepare_dsa_decode(
 
 
 # ===-----------------------------------------------------------------------===#
-# Indexer DSA (Kimi-K3.1)
+# Indexer DSA (Kimi-K3.1, GLM-5.3)
 # ===-----------------------------------------------------------------------===#
 #
-# Kimi-K3.1's lightning indexer scores every history token (no KPool pooling)
-# from an mxfp4 Index-K plane and keeps its top-k for the MLA core. Decode
-# without KV parallelism scores the whole history (``dsa_decode_topk``) and
-# attends it through the projected-value core. Under KV parallelism each rank
-# scores its owned pages (``dsa_index_candidates``), selects its share of the
-# group's top-k from every rank's gathered scores
-# (``dsa_select_owned_candidates``), and attends that share for every rank's
-# heads (``dsa_decode_dcp_records``). The cases time one rank (rank 0).
+# Kimi-K3.1's and GLM-5.3's lightning indexers score every history token (no
+# KPool pooling) and keep their top-k for the MLA core. Kimi-K3.1 stores an
+# mxfp4 Index-K plane and scores it with mxfp4 queries; GLM-5.3 stores FP8
+# keys with one FP32 scale per row (``fp8_scaled``) and scores them with BF16
+# queries. Decode without KV parallelism scores the whole history
+# (``dsa_decode_topk``); Kimi-K3.1 attends it through the projected-value
+# core. Under KV parallelism each rank scores its owned pages
+# (``dsa_index_candidates``), selects its share of the group's top-k from
+# every rank's gathered scores (``dsa_select_owned_candidates``), and attends
+# that share for every rank's heads (``dsa_decode_dcp_records``). The cases
+# time one rank (rank 0).
 
-_INDEXER_MODEL_PROFILES = frozenset({"kimi_k31_tp8"})
+_INDEXER_MODEL_PROFILES = frozenset({"glm53_tp4", "kimi_k31_tp8"})
 _INDEXER_DTYPES = {"bfloat16": torch.bfloat16}
 _INDEXER_KV_CACHE_DTYPES = {"float8_e4m3fn": torch.float8_e4m3fn}
-_INDEXER_INDEX_K_FORMATS = frozenset({"mxfp4"})
+_INDEXER_INDEX_K_FORMATS = frozenset({"fp8_scaled", "mxfp4"})
 _MXFP4_GROUP_SIZE = 32
 # UE8M0 exponents [low, high) of the generated key scales (2^-3 to 2^0), so
 # generated scores stay finite; 255 would encode NaN.
@@ -1049,8 +1059,11 @@ class _IndexerConfig:
 
     @property
     def index_row_bytes(self) -> int:
-        """Bytes of one mxfp4 Index-K row: E2M1 code pairs, then UE8M0 scales."""
-        return self.index_head_dim // 2 + self.index_head_dim // _MXFP4_GROUP_SIZE
+        """Bytes of one Index-K row: mxfp4 E2M1 code pairs, then UE8M0
+        scales; or ``fp8_scaled`` E4M3 keys, then one FP32 scale."""
+        if self.index_k_format == "mxfp4":
+            return self.index_head_dim // 2 + self.index_head_dim // _MXFP4_GROUP_SIZE
+        return self.index_head_dim + torch.float32.itemsize
 
     @property
     def index_score_scale(self) -> float:
@@ -1103,7 +1116,7 @@ def _resolve_indexer_config(request: BenchmarkRequest) -> _IndexerConfig:
         topk_tokens=parameters["topk_tokens"],
         max_context=parameters["max_context"],
     )
-    if config.index_head_dim % _MXFP4_GROUP_SIZE:
+    if config.index_k_format == "mxfp4" and config.index_head_dim % _MXFP4_GROUP_SIZE:
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
             f"mxfp4 index_head_dim must be a multiple of {_MXFP4_GROUP_SIZE}",
@@ -1273,12 +1286,53 @@ def _mxfp4_index_plane(
     return plane.view(pages * config.kv_page_size, config.index_row_bytes)
 
 
+def _fp8_scaled_index_plane(
+    pages: int, *, config: _IndexerConfig, generator: torch.Generator
+) -> torch.Tensor:
+    """Random fp8_scaled Index-K pages as the runtime plane: uint8 ``[pages *
+    page_size, row_bytes]``, each page its rows' E4M3 keys, then their FP32
+    scales (page planar)."""
+    key_bytes = config.kv_page_size * config.index_head_dim
+    plane = torch.empty(
+        (pages, config.kv_page_size * config.index_row_bytes),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    plane[:, :key_bytes] = (
+        _randn((pages, key_bytes), generator=generator, dtype=config.dtype)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    plane[:, key_bytes:] = (
+        torch.rand(
+            (pages, config.kv_page_size),
+            generator=generator,
+            dtype=torch.float32,
+            device="cuda",
+        )
+        .add_(0.5)
+        .view(torch.uint8)
+    )
+    return plane.view(pages * config.kv_page_size, config.index_row_bytes)
+
+
+def _index_plane(
+    pages: int, *, config: _IndexerConfig, generator: torch.Generator
+) -> torch.Tensor:
+    """Random Index-K pages in the configured ``index_k_format``."""
+    if config.index_k_format == "mxfp4":
+        return _mxfp4_index_plane(pages, config=config, generator=generator)
+    return _fp8_scaled_index_plane(pages, config=config, generator=generator)
+
+
 def _index_queries(
     rows: int, *, config: _IndexerConfig, generator: torch.Generator
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """mxfp4 index query codes and scale words, and the per-head score
-    weights as a strided view of the indexer's ``[wk; weights_proj]``
-    projection rows."""
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """The index queries as the scorers take them, their scales, and the
+    per-head score weights as a strided view of the indexer's ``[wk;
+    weights_proj]`` projection rows. An mxfp4 plane takes mxfp4 query codes
+    and scale words; an fp8_scaled plane takes BF16 queries without scales,
+    as GLM-5.3 hands them over."""
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
     q = _randn(
@@ -1286,13 +1340,15 @@ def _index_queries(
         generator=generator,
         dtype=config.dtype,
     )
-    codes, scales = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+    q_scales = None
+    if config.index_k_format == "mxfp4":
+        q, q_scales = dsa_ops.dsa_quantize_index_query_mxfp4(q)
     key_weights = _randn(
         (rows, config.index_head_dim + config.index_heads),
         generator=generator,
         dtype=config.dtype,
     )
-    return codes, scales, key_weights[:, config.index_head_dim :]
+    return q, q_scales, key_weights[:, config.index_head_dim :]
 
 
 def _select_indexer_registration(
@@ -1325,12 +1381,17 @@ def _select_indexer_registration(
 def _index_scorer_selection(
     config: _IndexerConfig,
 ) -> tuple[object, dict[str, object]]:
-    """The scorers' signature and the traits they share (mxfp4 queries over
-    the packed ``[slots, row_bytes]`` plane)."""
+    """The scorers' signature and the traits they share (``_index_queries``'
+    queries over the packed ``[slots, row_bytes]`` plane)."""
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
+    query_format = (
+        dsa_ops.MXFP4_INDEX_QUERY_FORMAT
+        if config.index_k_format == "mxfp4"
+        else dense_tensor_format(config.dtype)
+    )
     signature = format_signature(
-        q=dsa_ops.MXFP4_INDEX_QUERY_FORMAT, weights=dense_tensor_format(config.dtype)
+        q=query_format, weights=dense_tensor_format(config.dtype)
     )
     return signature, {
         "logits_dtype": torch.float32,
@@ -1365,7 +1426,7 @@ def _owned_candidates(
         kvp_rank=0,
     )
     local_pages = int(local_table.max()) + 1
-    plane = _mxfp4_index_plane(local_pages, config=config, generator=generator)
+    plane = _index_plane(local_pages, config=config, generator=generator)
     q, q_scales, weights = _index_queries(
         requests.numel(), config=config, generator=generator
     )
@@ -1515,12 +1576,16 @@ def prepare_dsa_decode_topk(
     block_table = _scheduler_page_table(
         batch, sequence_length, config=config, device="cuda"
     )
-    plane = _mxfp4_index_plane(
-        int(block_table.max()) + 1, config=config, generator=generator
-    )
+    plane = _index_plane(int(block_table.max()) + 1, config=config, generator=generator)
     rows = batch * q_len_per_req
     q, q_scales, weights = _index_queries(rows, config=config, generator=generator)
     seq_lens = torch.full((batch,), sequence_length, dtype=torch.int32, device="cuda")
+    # The runtime builds the per-row request lengths and their plan once per forward.
+    seq_lens_2d = seq_lens.repeat_interleave(q_len_per_req).unsqueeze(1)
+    plan = dsa_ops.dsa_plan(
+        page_size=config.kv_page_size,
+        seq_lens_2d=seq_lens_2d.view(batch, q_len_per_req),
+    )
     out = torch.empty((rows, config.topk_tokens), dtype=torch.int32, device="cuda")
     lens_out = torch.empty(rows, dtype=torch.int32, device="cuda")
 
@@ -1537,6 +1602,8 @@ def prepare_dsa_decode_topk(
             q_len_per_req=q_len_per_req,
             index_k_cache=plane,
             q_scales=q_scales,
+            seq_lens_2d=seq_lens_2d,
+            plan=plan,
             out=out,
             lens_out=lens_out,
             slot_order=_SLOT_ORDER,

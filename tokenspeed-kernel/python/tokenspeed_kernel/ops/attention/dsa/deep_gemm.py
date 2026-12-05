@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import os
 from collections.abc import Callable
 
 import torch
@@ -23,8 +22,9 @@ from tokenspeed_kernel.ops.attention.dsa.cuda import (
     ragged_decode_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-    cute_dsl_decode_topk,
-    has_cute_dsl_decode_topk,
+    gvr_decode_topk,
+    gvr_prefill_topk,
+    has_gvr_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     deterministic_decode_topk,
@@ -36,7 +36,7 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     mark_forced_initial_local_logits,
     quantize_index_query_weights,
 )
-from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import _mxfp4_cache_view
+from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import _mxfp4_cache_view
 from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
 from tokenspeed_kernel.platform import (
@@ -60,16 +60,6 @@ if platform.is_hopper:
         )
     except ImportError:
         pass
-
-# Default the DSA decode top-k to the CuTe DSL cluster kernel; set
-# ``TS_DSA_DECODE_TOPK_CUTEDSL=0`` to fall back to the ragged/persistent path.
-_CUTE_DSL_DECODE_TOPK_ENABLED = os.environ.get("TS_DSA_DECODE_TOPK_CUTEDSL", "1") == "1"
-
-
-def _use_cute_dsl_decode_topk() -> bool:
-    """Whether the DSA decode top-k should use the CuTe DSL cluster kernel."""
-    return _CUTE_DSL_DECODE_TOPK_ENABLED and has_cute_dsl_decode_topk()
-
 
 _LOGITS_DTYPES = (
     frozenset({torch.float32, torch.bfloat16})
@@ -118,11 +108,11 @@ def _widen_logits_rows(logits: torch.Tensor) -> torch.Tensor:
     DeepGEMM's ``fp8_fp4_mqa_logits`` family allocates ``[rows, aligned_cols]``
     and returns the slice ``[:, :cols]``, which is non-contiguous whenever
     ``cols < aligned_cols`` and would force a copy inside kernels that
-    require compact rows (e.g. the CuTe DSL top-k). When the input is such a
-    row slice of one owned allocation, return the full ``[rows, aligned_cols]``
-    view — safe for length-aware consumers that never read a row past its
-    seq_len bound, since the extra columns are allocation padding. Any other
-    tensor is returned as is.
+    require compact rows (e.g. the ragged CUDA top-k of the KVP candidates).
+    When the input is such a row slice of one owned allocation, return the full
+    ``[rows, aligned_cols]`` view — safe for length-aware consumers that never
+    read a row past its seq_len bound, since the extra columns are allocation
+    padding. Any other tensor is returned as is.
     """
     if logits.dim() == 2 and logits.stride(-1) == 1:
         rows, cols = logits.shape
@@ -232,6 +222,32 @@ def _dcp_ragged_rows(scores: torch.Tensor, topk: int) -> torch.Tensor | None:
     return view
 
 
+def _dcp_gvr_rows(scores: torch.Tensor) -> torch.Tensor | None:
+    """Return a row-major view of ``scores`` GVR's prefill entry reads in place.
+
+    GVR loads FP32 or BF16 rows with 16-byte vectors from a 16-byte aligned
+    base, rows a multiple of four (FP32) or eight (BF16) elements apart. A
+    contiguous matrix is used as is; DeepGEMM's ``[:, :width]`` slice is
+    widened to its padded rows. Other layouts keep the remaining selectors.
+    """
+    if (
+        not has_gvr_topk()
+        or scores.dtype not in (torch.float32, torch.bfloat16)
+        or not scores.is_cuda
+        or scores.ndim != 2
+        or scores.stride(1) != 1
+    ):
+        return None
+    view = _widen_logits_rows(scores)
+    if (
+        not view.is_contiguous()
+        or view.shape[1] % (16 // view.element_size())
+        or view.data_ptr() % 16
+    ):
+        return None
+    return view
+
+
 def _select_dcp_index_candidates(
     scores: torch.Tensor,
     positions: torch.Tensor,
@@ -244,9 +260,10 @@ def _select_dcp_index_candidates(
     local_tokens: int,
     scores_out: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    use_cute = scores.dtype == torch.bfloat16 and _use_cute_dsl_decode_topk()
-    deep_select = _dcp_topk_supports_lengths(scores, topk)
-    ragged_rows = None if deep_select else _dcp_ragged_rows(scores, topk)
+    gvr_rows = _dcp_gvr_rows(scores)
+    use_gvr = gvr_rows is not None
+    deep_select = not use_gvr and _dcp_topk_supports_lengths(scores, topk)
+    ragged_rows = None if use_gvr or deep_select else _dcp_ragged_rows(scores, topk)
     index_candidates.mask_index_scores(
         scores,
         positions,
@@ -255,12 +272,24 @@ def _select_dcp_index_candidates(
         page_size,
         initial_tokens,
         local_tokens,
-        mask_tail=not (use_cute or deep_select) and ragged_rows is None,
+        mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
     )
     values = None
-    if use_cute:
-        offsets = cute_dsl_decode_topk(
-            _widen_logits_rows(scores), lengths.reshape(-1), topk, next_n=1
+    if use_gvr:
+        # Each row's candidates are its [0, length) range. GVR's prefill plans
+        # follow the row count's tier and a power-of-two bucket of the width,
+        # all compiled under kernel warmup, so the per-forward widths of KVP
+        # prefill tiles and the decode batch sizes never compile.
+        row_ends = lengths.reshape(-1)
+        offsets = torch.empty(
+            (scores.shape[0], topk), dtype=torch.int32, device=scores.device
+        )
+        gvr_prefill_topk(
+            gvr_rows,
+            torch.zeros_like(row_ends),
+            row_ends,
+            max_row_keys=scores.shape[1],
+            out=offsets,
         )
     elif deep_select:
         selector = _dcp_deep_select
@@ -396,20 +425,22 @@ def _query_scales(q_fp8: torch.Tensor) -> torch.Tensor | None:
     return words.view(q_fp8.shape[:-1])
 
 
-def _request_rows(rows: int, device: torch.device) -> torch.Tensor | None:
-    """The request of every query row for the sm100 paged scheduler.
-
-    sm100 schedules one query row per request entry and takes each row's
-    request through ``indices``; the flattened rows scored here are each
-    their own request. sm90 takes no ``indices``.
-    """
+def _request_rows(
+    rows: int, device: torch.device, query_group_size: int
+) -> torch.Tensor | None:
+    """Contiguous request IDs for sm100's per-token paged scheduler."""
     if not _MX_SCORING:
         return None
-    return _grown_constant(
+    indices = _grown_constant(
         _request_row_ids,
         device,
         rows,
         lambda size: torch.arange(size, dtype=torch.int32, device=device),
+    )
+    return (
+        indices
+        if query_group_size == 1
+        else indices.div(query_group_size, rounding_mode="floor")
     )
 
 
@@ -506,10 +537,12 @@ if _HAS_DEEP_GEMM:
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
         refreshed = deep_gemm.get_paged_mqa_logits_metadata(
-            seq_lens_2d,
+            seq_lens_2d.reshape(-1, 1),
             page_size,
             deep_gemm.get_num_sms(),
-            indices=_request_rows(seq_lens_2d.shape[0], seq_lens_2d.device),
+            indices=_request_rows(
+                seq_lens_2d.numel(), seq_lens_2d.device, seq_lens_2d.shape[1]
+            ),
         )
         if out is None:
             with torch.inference_mode(False):
@@ -614,17 +647,8 @@ if _HAS_DEEP_GEMM:
             device=device,
         )
 
-        # This DeepGEMM build's paged MQA logits kernel only supports next_n == 1:
-        # for a grouped q ([num_reqs, next_n>1, ...]) it derives num_kv_multicast
-        # from next_n but the schedule_meta was built for multicast 1, tripping an
-        # internal size assertion. So flatten the verify window into per-token
-        # rows -- each spec token becomes its own request row with next_n == 1 --
-        # exactly the layout DeepSeek-V4's indexer uses. The caller builds the
-        # per-token ``seq_lens_2d`` ([tokens, 1]) and matching ``plan`` (so the
-        # plan buffer stays graph-managed by the backend); here we only expand the
-        # per-request block table to per-token. Row order is unchanged (token t =
-        # req t // q_len_per_req), so the downstream top-k and slot mapping, which
-        # read the per-request block_table + seq_lens + q_len_per_req, are untouched.
+        # DeepGEMM takes per-token rows; repeated request IDs preserve KV reuse
+        # across a request's speculative queries in both the plan and scorer.
         logits_block_table = (
             block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
             if q_len_per_req > 1
@@ -636,23 +660,23 @@ if _HAS_DEEP_GEMM:
             queries,
             index_k_cache,
             weights,
-            seq_lens_2d,
+            seq_lens_2d.reshape(-1, 1),
             logits_block_table,
             plan,
             max_seq_len,
-            indices=_request_rows(tokens, device),
+            indices=_request_rows(tokens, device, q_len_per_req),
         )
         logits_full = _widen_logits_rows(logits)
-        use_cute = not batch_invariant and _use_cute_dsl_decode_topk()
+        use_gvr = not batch_invariant and has_gvr_topk()
         use_ragged = (
-            not (batch_invariant or use_cute)
+            not (batch_invariant or use_gvr)
             and logits.dtype == torch.float32
             and has_ragged_decode_topk()
         )
         # Per-row lengths only where a consumer reads them, built once.
         row_lengths = (
             _causal_row_lengths(seq_lens, q_len_per_req)
-            if initial_tokens + local_tokens > 0 or not (use_cute or use_ragged)
+            if initial_tokens + local_tokens > 0 or not (use_gvr or use_ragged)
             else None
         )
         if initial_tokens + local_tokens > 0:
@@ -663,17 +687,14 @@ if _HAS_DEEP_GEMM:
                 local_tokens=local_tokens,
             )
         local_topk_offsets = torch.empty_like(out)
-        if use_cute:
-            # CuTe DSL cluster radix top-k: length-aware via seq_lens/q_len_per_req,
-            # so no pre-masking needed; same local offsets as the ragged path.
-            # The widened view is safe: rows never read past their seq_len bound.
-            cute_dsl_decode_topk(
-                logits_full,
+        if use_gvr:
+            # Length-aware like the ragged path below: no pre-masking needed.
+            gvr_decode_topk(
+                logits,
                 seq_lens,
-                topk,
-                next_n=q_len_per_req,
+                q_len_per_req=q_len_per_req,
+                max_seq_len=max_seq_len,
                 out=local_topk_offsets,
-                scan_cols=max_seq_len,
             )
         elif use_ragged:
             ragged_decode_topk(
@@ -1127,12 +1148,21 @@ if _HAS_DEEP_GEMM:
         if tokens == 0:
             return out, lens_out
 
-        seq_len_sum = max(int(keys[0].shape[0]), 1)
+        max_row_keys = _resolve_prefill_tile_max_seqlen_k(
+            candidate_lens,
+            candidate_lens_cpu,
+            start=0,
+            end=tokens,
+            max_seqlen_k=max_seqlen_k,
+        )
         if max_logits_bytes is None:
             max_query_rows = tokens
         else:
+            # Each logits row holds its own history, not the whole KV workspace.
             max_query_rows = max(
-                1, int(max_logits_bytes) // (seq_len_sum * weights.element_size())
+                1,
+                int(max_logits_bytes)
+                // (max(max_row_keys, 1) * weights.element_size()),
             )
         local_starts_i32 = torch.zeros_like(row_starts)
         fused = _fused_scoring_topk(
@@ -1143,13 +1173,7 @@ if _HAS_DEEP_GEMM:
             row_ends,
             out,
             dense_rows=max_query_rows,
-            max_row_keys=_resolve_prefill_tile_max_seqlen_k(
-                candidate_lens,
-                candidate_lens_cpu,
-                start=0,
-                end=tokens,
-                max_seqlen_k=max_seqlen_k,
-            ),
+            max_row_keys=max_row_keys,
             ranks_every_candidate=(
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
@@ -1193,6 +1217,14 @@ if _HAS_DEEP_GEMM:
                 tile_out = out[start:end]
                 _row_invariant_topk(logits, tile_lens, tile_out, topk)
                 tile_out.masked_fill_(tile_out >= tile_lens.view(-1, 1), -1)
+            elif has_gvr_topk():
+                gvr_prefill_topk(
+                    logits,
+                    local_starts_i32[start:end],
+                    tile_lens.to(torch.int32).contiguous(),
+                    max_row_keys=tile_max_seqlen_k,
+                    out=out[start:end],
+                )
             else:
                 indexer_topk_prefill(
                     logits,
@@ -1250,7 +1282,7 @@ if _HAS_DEEP_GEMM:
         # owns no rows. Read the reserved null page for empty rows, then mask
         # every dummy score using the original (zero) lengths below.
         scoring_lengths = lengths.clamp_min(1)
-        rows = _request_rows(queries[0].shape[0], queries[0].device)
+        rows = _request_rows(queries[0].shape[0], queries[0].device, 1)
         plan = deep_gemm.get_paged_mqa_logits_metadata(
             scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
         )

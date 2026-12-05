@@ -147,8 +147,6 @@ if current_platform().is_amd:
             read_indices=read_indices,
             query_start_loc=retained_records.query_start_loc,
             retained_history=retained_records.history,
-            record_metadata=retained_records.metadata,
-            record_stamps=retained_records.stamps,
             num_heads=num_heads,
             head_dim=head_dim,
             draft_token_num=draft_token_num,
@@ -215,8 +213,6 @@ if current_platform().is_amd:
             read_indices=read_indices,
             query_start_loc=retained_records.query_start_loc,
             retained_history=retained_records.history,
-            record_metadata=retained_records.metadata,
-            record_stamps=retained_records.stamps,
             num_heads=num_heads,
             head_dim=head_dim,
             draft_token_num=draft_token_num,
@@ -248,9 +244,7 @@ if current_platform().is_amd:
         return _gluon_kda_fused_paged_verify_vmajor_gfx1250(*args, **kwargs)
 
 
-def _validate_retained_request(
-    history, reads, starts, metadata, stamps, *, heads, dim, window, device
-):
+def _validate_retained_request(history, reads, starts, *, heads, dim, window, device):
     """Check current request geometry; immutable storage was checked at construction."""
     batch = reads.numel()
     if (
@@ -271,19 +265,6 @@ def _validate_retained_request(
         raise ValueError("retained KDA candidate window exceeds history capacity")
     if any(x.device != device for x in (history.correction, reads, starts)):
         raise ValueError("retained history and requests must use the checkpoint device")
-    if (metadata is None) != (stamps is None):
-        raise ValueError("retained KDA metadata and stamps must be supplied together")
-    if metadata is not None:
-        if (
-            metadata.shape != (batch, 3)
-            or stamps.ndim != 3
-            or (stamps.shape[1] < window or stamps.shape[2] != 2)
-            or any(
-                x.dtype != torch.int64 or not x.is_contiguous() or x.device != device
-                for x in (metadata, stamps)
-            )
-        ):
-            raise ValueError("retained KDA metadata must match requests and capacity")
 
 
 def gluon_kda_retained_verify_gfx950(
@@ -302,8 +283,6 @@ def gluon_kda_retained_verify_gfx950(
     read_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     retained_history: KdaRetainedHistory,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     num_heads: int,
     head_dim: int,
     draft_token_num: int,
@@ -317,7 +296,6 @@ def gluon_kda_retained_verify_gfx950(
     writes candidates after the accepted prefix, without publishing length.
     original_qkv optionally retains input rows for commit. raw_g excludes
     f_a_out/f_b_weight; otherwise both projection inputs are required.
-    record_metadata and record_stamps are both tensors or both None.
     num_heads/head_dim describe the checkpoint; draft_token_num bounds each
     packed interval in query_start_loc. lower_bound selects the decay formula.
     Return attention output with shape [1, tokens, heads, dim], or with
@@ -335,8 +313,6 @@ def gluon_kda_retained_verify_gfx950(
         retained_history,
         read_indices,
         query_start_loc,
-        record_metadata,
-        record_stamps,
         heads=num_heads,
         dim=head_dim,
         window=draft_token_num,
@@ -365,8 +341,6 @@ def gluon_kda_retained_verify_gfx950(
         retained_length=retained_history.length,
         live_indices=retained_history.live_state_indices,
         record_slots=retained_history.record_slots,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
@@ -398,8 +372,6 @@ def gluon_kda_retained_verify_gfx1250(
     read_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     retained_history: KdaRetainedHistory,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     num_heads: int,
     head_dim: int,
     draft_token_num: int,
@@ -412,7 +384,6 @@ def gluon_kda_retained_verify_gfx1250(
     writes candidates after the accepted prefix, without publishing length.
     original_qkv optionally retains input rows for commit. raw_g excludes
     f_a_out/f_b_weight; otherwise both projection inputs are required.
-    record_metadata and record_stamps are both tensors or both None.
     num_heads/head_dim describe the checkpoint; draft_token_num bounds each
     packed interval in query_start_loc. lower_bound selects the decay formula.
     Return attention output with shape [1, tokens, heads, dim].
@@ -429,8 +400,6 @@ def gluon_kda_retained_verify_gfx1250(
         retained_history,
         read_indices,
         query_start_loc,
-        record_metadata,
-        record_stamps,
         heads=num_heads,
         dim=head_dim,
         window=draft_token_num,
@@ -456,8 +425,6 @@ def gluon_kda_retained_verify_gfx1250(
         retained_length=retained_history.length,
         live_indices=retained_history.live_state_indices,
         record_slots=retained_history.record_slots,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
@@ -489,3 +456,26 @@ if current_platform().is_amd:
         from tokenspeed_kernel.ops.attention.kda._retained import batched_commit
 
         batched_commit(**kwargs)
+
+    @register_kernel(
+        "attention",
+        "kda_retained_materialize",
+        name="gluon_kda_batched_retained_materialize",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}), min_arch_version=ArchVersion(9, 5)
+        ),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "batched_layers": frozenset({True}),
+            "retained_history": frozenset({True}),
+            "head_dim": frozenset({128}),
+            "recurrent_layout": frozenset({"v_major"}),
+        },
+    )
+    def gluon_kda_batched_retained_materialize(**kwargs) -> None:
+        """Fold every AMD layer's retracted victim records in one launch."""
+        from tokenspeed_kernel.ops.attention.kda._retained import batched_materialize
+
+        batched_materialize(**kwargs)

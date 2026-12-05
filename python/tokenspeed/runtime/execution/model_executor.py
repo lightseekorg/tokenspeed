@@ -897,11 +897,8 @@ class ModelExecutor:
         )
 
         # A backend that defers dense state writes completes them in the
-        # decode commit of the forward that ends a request, and reports a row
-        # whose state it could not complete in request_ends.
-        self.attn_backend.bind_request_stop_flags(
-            self.runtime_states.stopped, self.request_ends
-        )
+        # decode commit of the forward that ends a request.
+        self.attn_backend.bind_request_stop_flags(self.runtime_states.stopped)
         # Each forward row's execution slot; padding rows hold max_bs + 1.
         self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
@@ -2506,6 +2503,7 @@ class ModelExecutor:
             device=self.device,
         )
 
+    @maybe_inference_mode()
     def execute_idle_forward(self, dp_metadata: DpForwardMetadata):
         """Run a zero-token forward so this rank participates in NCCL collectives.
 
@@ -2552,8 +2550,8 @@ class ModelExecutor:
                             0, 0, padded_bs, self.config.output_length
                         ),
                     )
-                # IDLE doesn't produce tokens, so no sampler/drafter call here —
-                # only the model forward, which still participates in collectives.
+                # Replay includes the captured sampler and drafter collectives.
+                # Dummy rows participate without publishing output tokens.
                 # The draft router's idle refresh zeroes its history stack rows,
                 # so the captured drafter steps' KV writes land on the dummy
                 # page (#955's aliasing hazard is handled at the table source).
@@ -2600,15 +2598,12 @@ class ModelExecutor:
                     block_tables=self.forward_step.placeholder_block_tables(0),
                     for_graph_replay=True,
                 )
-                # Eager breaks write the handoff tensors allocated at capture.
-                # Match the active target's inference mode on the idle entry.
-                with maybe_inference_mode():
-                    self.prefill_graph.replay(
-                        ctx,
-                        empty,
-                        buckets=buckets,
-                        model_kwargs=kwargs,
-                    )
+                self.prefill_graph.replay(
+                    ctx,
+                    empty,
+                    buckets=buckets,
+                    model_kwargs=kwargs,
+                )
             else:
                 self.model_runner.forward(
                     ctx,
@@ -2668,6 +2663,7 @@ class ModelExecutor:
                         spec_step_idx=step_idx,
                         **draft_kwargs,
                     )
+                self.drafter.finish_idle_forward(ctx)
 
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob

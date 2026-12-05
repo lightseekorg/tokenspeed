@@ -1,0 +1,443 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The MXFP8 quantize that also plans precomputed routes, against FlashInfer.
+
+The quantization must match FlashInfer's ``mxfp8_quantize`` byte for byte, the
+routing slot a reference plan entry for entry, and the SiTU expert call that
+uses both must return what it returns when FlashInfer routes the same routes.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+if not torch.cuda.is_available():
+    pytest.skip("CUDA required", allow_module_level=True)
+
+from utils import (  # noqa: E402
+    assert_no_triton_compile,
+    is_nvidia,
+    kernel_supported,
+    make_mxfp4_moe_weights,
+)
+
+if not is_nvidia():
+    pytest.skip("NVIDIA trtllm-gen routing", allow_module_level=True)
+
+import tokenspeed_kernel.ops.moe._triton.mxfp8_routing as mxfp8_routing  # noqa: E402
+import tokenspeed_kernel.ops.moe.flashinfer as flashinfer_moe  # noqa: E402
+
+if not kernel_supported("flashinfer_trtllm_mxfp4_situ_moe_apply"):
+    pytest.skip(
+        "requires the FlashInfer TRTLLM-Gen MXFP4 SiTU MoE kernel",
+        allow_module_level=True,
+    )
+from flashinfer import mxfp8_quantize  # noqa: E402
+from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (  # noqa: E402
+    triton_mxfp8_quantize_routing,
+)
+
+
+def _routes(rows, top_k, num_experts, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    scores = torch.rand(rows, num_experts, device="cuda", generator=generator)
+    ids = scores.topk(top_k, dim=1).indices.to(torch.int32).contiguous()
+    weights = torch.rand(rows, top_k, device="cuda", generator=generator)
+    return ids, weights.to(torch.bfloat16)
+
+
+def _repeated_routes(rows, top_k, num_experts, expert, seed):
+    """Routes repeat ``expert`` in the last 64 rows and half of row 0.
+
+    Row 1 is unrouted.
+    """
+    ids, weights = _routes(rows, top_k, num_experts, seed)
+    ids[-64:] = expert
+    ids[0, : top_k // 2] = expert
+    ids[1] = -1
+    return ids, weights
+
+
+def _slot(rows, top_k, num_experts, tile, weights):
+    """A slot sized as flashinfer's, every entry poisoned until written."""
+    routes = rows * top_k
+    reached = min(num_experts, routes)
+    max_ctas = reached + (routes - reached) // tile
+
+    def ints(size):
+        return torch.full((size,), -7, dtype=torch.int32, device="cuda")
+
+    return TrtllmMoERoutingMetadataSlot(
+        tile_n=tile,
+        total_num_padded_tokens=ints(1),
+        expanded_idx_to_permuted_idx=ints(routes),
+        permuted_idx_to_token_idx=ints(max_ctas * tile + 1),
+        expert_weights=weights,
+        expert_count_histogram=ints(max(2 * num_experts, 512)),
+        num_tokens_per_expert=ints(num_experts),
+        cta_idx_xy_to_batch_idx=ints(max_ctas),
+        cta_idx_xy_to_mn_limit=ints(max_ctas),
+        num_non_exiting_ctas=ints(1),
+    )
+
+
+def _reference_plan(ids, num_experts, local_offset, num_local, tile):
+    """trtllm-gen's routing of ``ids``, routes within an expert in token order."""
+    rows, top_k = ids.shape
+    flat = ids.view(-1).long() - local_offset
+    local = (flat >= 0) & (flat < num_local)
+    counts = torch.bincount(flat[local], minlength=num_local)
+    ctas = (counts + tile - 1) // tile
+    first_cta = torch.cumsum(ctas, 0) - ctas
+    total_ctas = int(ctas.sum())
+    tokens_per_expert = torch.zeros(num_experts, dtype=torch.int64, device="cuda")
+    tokens_per_expert[local_offset : local_offset + num_local] = counts
+    expanded = torch.full_like(flat, -1)
+    permuted = torch.full((total_ctas * tile + 1,), -1, dtype=torch.int64)
+    batch, limit = [], []
+    for expert in range(num_local):
+        routes = torch.nonzero(local & (flat == expert)).view(-1)
+        rows_of_expert = int(first_cta[expert]) * tile + torch.arange(
+            routes.numel(), device="cuda"
+        )
+        expanded[routes] = rows_of_expert
+        permuted[rows_of_expert.cpu()] = (routes // top_k).cpu()
+        for cta in range(int(ctas[expert])):
+            slot = int(first_cta[expert]) + cta
+            batch.append(expert)
+            limit.append(
+                min(
+                    (slot + 1) * tile,
+                    int(first_cta[expert]) * tile + int(counts[expert]),
+                )
+            )
+    return {
+        "total": total_ctas * tile,
+        "ctas": total_ctas,
+        "tokens_per_expert": tokens_per_expert,
+        "expanded": expanded,
+        "permuted": permuted.cuda(),
+        "batch": torch.tensor(batch, dtype=torch.int64, device="cuda"),
+        "limit": torch.tensor(limit, dtype=torch.int64, device="cuda"),
+    }
+
+
+def _activations(rows, hidden, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(rows, hidden, device="cuda", generator=generator) * 3.0
+    x[0, :32] = 0.0
+    x[-1, 32:64] *= 1e-30
+    x[rows // 2, 64:96] *= 1e4
+    return x.bfloat16()
+
+
+@pytest.mark.parametrize("rows", [1, 7, 128, 512])
+@pytest.mark.parametrize("hidden", [256, 3584])
+@pytest.mark.parametrize("strided", [False, True])
+def test_quantize_matches_flashinfer_byte_for_byte(rows, hidden, strided):
+    wide = _activations(rows, hidden + 64, seed=rows + hidden)
+    x = wide[:, :hidden] if strided else wide[:, :hidden].contiguous()
+    ids, weights = _routes(rows, 2, 8, seed=1)
+    x_fp8, x_scale = triton_mxfp8_quantize_routing(
+        x,
+        ids,
+        num_experts=8,
+        local_expert_offset=0,
+        num_local_experts=8,
+        routing=_slot(rows, 2, 8, 8, weights),
+        enable_pdl=False,
+    )
+    ref_fp8, ref_scale = mxfp8_quantize(x.contiguous(), False, alignment=hidden)
+    assert torch.equal(
+        x_fp8.view(torch.uint8), ref_fp8.view(torch.uint8).reshape(rows, hidden)
+    )
+    assert torch.equal(x_scale, ref_scale.view(torch.uint8).reshape(rows, -1))
+
+
+@pytest.mark.parametrize(
+    ("rows", "top_k", "num_experts", "local_offset", "num_local", "tile"),
+    [
+        (1, 16, 896, 0, 896, 8),
+        (7, 16, 896, 0, 896, 8),
+        (128, 16, 896, 0, 896, 8),
+        (300, 16, 896, 0, 896, 16),
+        (512, 16, 896, 0, 896, 32),
+        (512, 16, 896, 0, 896, 8),
+        (64, 8, 256, 64, 64, 16),
+        (33, 6, 128, 0, 128, 8),
+    ],
+)
+def test_routing_slot_matches_reference_plan(
+    rows, top_k, num_experts, local_offset, num_local, tile
+):
+    ids, weights = _routes(rows, top_k, num_experts, seed=rows * top_k)
+    ids[0, -1] = -1
+    slot = _slot(rows, top_k, num_experts, tile, weights)
+    triton_mxfp8_quantize_routing(
+        _activations(rows, 256, seed=3),
+        ids,
+        num_experts=num_experts,
+        local_expert_offset=local_offset,
+        num_local_experts=num_local,
+        routing=slot,
+        enable_pdl=False,
+    )
+    _assert_slot_matches(
+        slot, _reference_plan(ids, num_experts, local_offset, num_local, tile)
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "num_experts", "local_offset", "num_local", "tile"),
+    [
+        (448, 896, 0, 896, 8),
+        (504, 896, 0, 896, 16),
+        (512, 896, 0, 896, 32),
+        (512, 896, 0, 896, 8),
+        (448, 256, 64, 64, 8),
+    ],
+)
+def test_routing_slot_plans_an_expert_repeated_within_rows(
+    rows, num_experts, local_offset, num_local, tile
+):
+    ids, weights = _repeated_routes(rows, 16, num_experts, local_offset + 3, rows)
+    slot = _slot(rows, 16, num_experts, tile, weights)
+    triton_mxfp8_quantize_routing(
+        _activations(rows, 256, seed=3),
+        ids,
+        num_experts=num_experts,
+        local_expert_offset=local_offset,
+        num_local_experts=num_local,
+        routing=slot,
+        enable_pdl=False,
+    )
+    ref = _reference_plan(ids, num_experts, local_offset, num_local, tile)
+    assert int(ref["tokens_per_expert"].max()) > rows
+    _assert_slot_matches(slot, ref)
+
+
+def _assert_slot_matches(slot, ref):
+    total, ctas = ref["total"], ref["ctas"]
+    assert int(slot.total_num_padded_tokens[0]) == total
+    assert int(slot.num_non_exiting_ctas[0]) == ctas
+    assert torch.equal(slot.num_tokens_per_expert.long(), ref["tokens_per_expert"])
+    assert torch.equal(slot.expanded_idx_to_permuted_idx.long(), ref["expanded"])
+    assert torch.equal(
+        slot.permuted_idx_to_token_idx[: total + 1].long(), ref["permuted"]
+    )
+    assert torch.equal(slot.cta_idx_xy_to_batch_idx[:ctas].long(), ref["batch"])
+    assert torch.equal(slot.cta_idx_xy_to_mn_limit[:ctas].long(), ref["limit"])
+
+
+@pytest.mark.parametrize(
+    ("first", "rest", "repeated"),
+    [(65, (66, 77, 100, 127, 128), False), (257, (300, 448, 504, 512), True)],
+)
+def test_routing_compiles_once_per_route_bucket(first, rest, repeated):
+    """Rows only size the grid inside a power-of-two bucket of routes."""
+
+    def plan(rows):
+        if repeated:
+            ids, weights = _repeated_routes(rows, 16, 896, 0, seed=rows)
+        else:
+            ids, weights = _routes(rows, 16, 896, seed=rows)
+        triton_mxfp8_quantize_routing(
+            _activations(rows, 3584, seed=rows),
+            ids,
+            num_experts=896,
+            local_expert_offset=0,
+            num_local_experts=896,
+            routing=_slot(rows, 16, 896, 8, weights),
+            enable_pdl=False,
+        )
+
+    plan(first)
+    with assert_no_triton_compile(mxfp8_routing._mxfp8_quantize_routing_kernel):
+        for rows in rest:
+            plan(rows)
+
+
+class _Experts(torch.nn.Module):
+    """The weight module the SiTU preprocessor and apply read."""
+
+    def __init__(self, raw, num_experts, top_k, hidden):
+        super().__init__()
+        self.w13_weight = torch.nn.Parameter(raw["w13_weight"], requires_grad=False)
+        self.w13_weight_scale = torch.nn.Parameter(
+            raw["w13_scale"], requires_grad=False
+        )
+        self.w2_weight = torch.nn.Parameter(raw["w2_weight"], requires_grad=False)
+        self.w2_weight_scale = torch.nn.Parameter(raw["w2_scale"], requires_grad=False)
+        self.w13_input_layout = "concatenated"
+        self.num_experts = num_experts
+        self.num_local_experts = num_experts
+        self.top_k = top_k
+        self.hidden_size = hidden
+        self.activation_situ_beta = 4.0
+        self.activation_situ_linear_beta = 25.0
+
+
+@pytest.fixture(scope="module")
+def k3_experts():
+    """K3's routing geometry (896 experts, top 16) on narrow experts."""
+    num_experts, top_k, hidden, ispp = 896, 16, 256, 128
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    raw = make_mxfp4_moe_weights(num_experts, hidden, ispp, generator, device="cuda")
+    w = _Experts(raw, num_experts, top_k, hidden)
+    flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_weights({}, w)
+    return w
+
+
+def _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl):
+    """The expert call with FlashInfer quantizing and routing the routes."""
+    rows, hidden = x.shape
+    x_fp8, x_scale = mxfp8_quantize(x, False, alignment=hidden)
+    output = (
+        torch.empty(rows, hidden, dtype=torch.bfloat16, device="cuda")
+        if do_finalize
+        else None
+    )
+    return flashinfer_moe._call_mxfp4_situ_moe(
+        w=w,
+        router_logits=None,
+        topk_weights=weights,
+        topk_ids=ids,
+        x=x_fp8,
+        hidden_states_scale=x_scale.view(torch.float8_e4m3fn).reshape(rows, -1),
+        output=output,
+        enable_pdl=enable_pdl,
+        do_finalize=do_finalize,
+        routing_metadata=None,
+    )
+
+
+def _assert_same_experts(actual, expected, do_finalize, routes):
+    if do_finalize:
+        assert torch.equal(actual, expected)
+        return
+    gemm2, route_weights, expanded = actual
+    ref_gemm2, ref_weights, ref_expanded = expected
+    assert torch.equal(route_weights, ref_weights)
+    routed = ref_expanded[:routes] >= 0
+    assert torch.equal(expanded[:routes] >= 0, routed)
+    assert torch.equal(
+        gemm2[expanded[:routes][routed].long()],
+        ref_gemm2[ref_expanded[:routes][routed].long()],
+    )
+
+
+def _k3_routes(w, rows, repeated, seed):
+    if repeated:
+        return _repeated_routes(rows, w.top_k, w.num_experts, 0, seed)
+    return _routes(rows, w.top_k, w.num_experts, seed)
+
+
+_APPLY_ROUTES = [(128, False), (512, False), (448, True), (512, True)]
+
+
+@pytest.mark.parametrize(("rows", "repeated"), _APPLY_ROUTES)
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_situ_apply_with_planned_routes_matches_flashinfer_routing(
+    k3_experts, rows, repeated, do_finalize, monkeypatch
+):
+    w = k3_experts
+    x = _activations(rows, w.hidden_size, seed=rows) * 4
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 1)
+    expected = _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl=False)
+
+    def unplanned(*args, **kwargs):
+        raise AssertionError("the routes were not planned beside the quantize")
+
+    monkeypatch.setattr(flashinfer_moe, "mxfp8_quantize", unplanned)
+    actual = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply(
+        {}, x, w, None, topk_weights=weights, topk_ids=ids, do_finalize=do_finalize
+    )
+    _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
+
+
+@pytest.mark.parametrize(("rows", "repeated"), _APPLY_ROUTES)
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
+    k3_experts, rows, repeated, do_finalize
+):
+    """Under PDL the expert GEMM reads the tile metadata before its own wait.
+
+    Graph replay launches the GEMM as soon as the plan releases it, and the
+    slot is poisoned before each launch, so a GEMM released before the plan's
+    stores would read the poison instead of the routes.
+    """
+    w = k3_experts
+    x = _activations(rows, w.hidden_size, seed=rows) * 4
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 2)
+    expected = _flashinfer_routed(w, x, ids, weights, do_finalize, enable_pdl=True)
+    output = (
+        torch.empty(rows, w.hidden_size, dtype=torch.bfloat16, device="cuda")
+        if do_finalize
+        else None
+    )
+    slot = flashinfer_moe._mxfp4_situ_routing_slot(
+        w, x, ids, weights, output, do_finalize
+    )
+    metadata = (
+        slot.total_num_padded_tokens,
+        slot.expanded_idx_to_permuted_idx,
+        slot.permuted_idx_to_token_idx,
+        slot.num_tokens_per_expert,
+        slot.cta_idx_xy_to_batch_idx,
+        slot.cta_idx_xy_to_mn_limit,
+        slot.num_non_exiting_ctas,
+    )
+
+    def poisoned_launch():
+        for tensor in metadata:
+            tensor.fill_(-7)
+        x_fp8, x_scale = triton_mxfp8_quantize_routing(
+            x,
+            ids,
+            num_experts=w.num_experts,
+            local_expert_offset=0,
+            num_local_experts=w.num_experts,
+            routing=slot,
+            enable_pdl=True,
+        )
+        return flashinfer_moe._call_mxfp4_situ_moe(
+            w=w,
+            router_logits=None,
+            topk_weights=weights,
+            topk_ids=ids,
+            x=x_fp8,
+            hidden_states_scale=x_scale.view(torch.float8_e4m3fn).reshape(rows, -1),
+            output=output,
+            enable_pdl=True,
+            do_finalize=do_finalize,
+            routing_metadata=slot,
+        )
+
+    _assert_same_experts(poisoned_launch(), expected, do_finalize, rows * w.top_k)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = poisoned_launch()
+    for _ in range(5):
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)

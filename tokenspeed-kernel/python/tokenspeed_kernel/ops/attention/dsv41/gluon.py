@@ -42,7 +42,13 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_selected_attention_gfx950 as _dsv41_selected_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
+        launch_gluon_dsv41_dense_prefill_gfx1250 as _dsv41_dense_prefill_gfx1250,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         launch_gluon_dsv41_selected_attention_gfx1250 as _dsv41_selected_gfx1250,
@@ -55,6 +61,72 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out.
+    _GFX950_INDEX_TRAITS = {
+        **_INDEX_TRAITS,
+        "supports_selection_slots": frozenset({True}),
+    }
+
+    @register_kernel(
+        "attention",
+        "dsv41_dense_prefill",
+        name="gluon_dsv41_dense_prefill_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    kv=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({512}),
+            "selected_width": frozenset({128, 384, 512, 640, 768, 1024, 1152}),
+            "cache_layout": frozenset({"dense_workspace"}),
+            "metadata_dtypes": frozenset({torch.int32}),
+            "sinks": frozenset({True}),
+        },
+    )
+    def gluon_dsv41_dense_prefill_gfx950(*args, **kwargs):
+        return _dsv41_dense_prefill_gfx950(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "dsv41_dense_prefill",
+        name="gluon_dsv41_dense_prefill_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    kv=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({512}),
+            # 133: DSpark draft attention, a 128-row window plus the 5-row block.
+            "selected_width": frozenset({128, 133, 384, 512, 640, 768, 1024, 1152}),
+            "cache_layout": frozenset({"dense_workspace"}),
+            "metadata_dtypes": frozenset({torch.int32}),
+            "sinks": frozenset({True}),
+        },
+    )
+    def gluon_dsv41_dense_prefill_gfx1250(*args, **kwargs):
+        return _dsv41_dense_prefill_gfx1250(*args, **kwargs)
 
     @register_kernel(
         "attention",
@@ -129,7 +201,7 @@ if current_platform().is_amd:
             vendors=frozenset({"amd"}),
         ),
         signatures=_SIGNATURES,
-        traits=_INDEX_TRAITS,
+        traits=_GFX950_INDEX_TRAITS,
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_index_topk_gfx950(*args, **kwargs):
@@ -139,6 +211,7 @@ if current_platform().is_amd:
             launch_logits=launch_gfx950_logits,
             select_rows=select_rows_gfx950,
             select_blocks=select_blocks_gfx950,
+            legacy_tiles=False,
         )
 
     @register_kernel(
@@ -224,4 +297,5 @@ if current_platform().is_amd:
             launch_logits=launch_gfx1250_logits,
             select_rows=select_rows_gfx1250,
             select_blocks=index_block_select,
+            legacy_tiles=True,
         )

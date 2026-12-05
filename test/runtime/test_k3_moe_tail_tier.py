@@ -146,14 +146,16 @@ def test_model_prepares_routed_workspace_at_serving_limit(monkeypatch):
         layer.is_moe_layer = True
         layer.block_sparse_moe = moe
         layer.k3_comm = SimpleNamespace(
-            iris_state=None, prepare_staged_projection=Mock(return_value=True)
+            iris_state=None,
+            prepare_staged_projection=Mock(return_value=True),
+            prepare_attnres_junction=Mock(return_value=True),
         )
         layers.append(layer)
     group = tuple(range(8))
     owner = SimpleNamespace(
         model=SimpleNamespace(layers=layers, iris_states={}),
         mapping=SimpleNamespace(
-            attn=SimpleNamespace(tp_group=group),
+            attn=SimpleNamespace(tp_group=group, dp_size=1),
             moe=SimpleNamespace(tp_ep_group=group),
             lm_head=SimpleNamespace(tp_group=group),
         ),
@@ -164,12 +166,21 @@ def test_model_prepares_routed_workspace_at_serving_limit(monkeypatch):
         _prepare_moe_tail=Mock(return_value=False),
     )
     monkeypatch.setattr(kimi_k3, "prepare_k3_all_reduce_buffers", lambda **kw: False)
+    monkeypatch.setitem(kimi_k3.global_server_args_dict, "max_num_seqs", 64)
     assert kimi_k3.KimiLinearForCausalLM.prepare_communication_runtime(owner, 32768)
     layers[0].block_sparse_moe.comm.prepare.assert_called_once_with(32768)
     layers[1].block_sparse_moe.comm.prepare.assert_not_called()
     # Layers share the o-projection staging; the first prepares it.
     layers[0].k3_comm.prepare_staged_projection.assert_called_once_with(32768)
     layers[1].k3_comm.prepare_staged_projection.assert_not_called()
+    # The AttnRes junction mailboxes hold the decode rows only.
+    decode_rows = (
+        kimi_k3.global_server_args_dict["max_num_seqs"] * kimi_k3._decode_verify_width()
+    )
+    layers[0].k3_comm.prepare_attnres_junction.assert_called_once_with(
+        min(32768, decode_rows)
+    )
+    layers[1].k3_comm.prepare_attnres_junction.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -212,7 +223,7 @@ def test_routed_implementations_use_same_second_stage(monkeypatch, enabled, defe
     )
     values = (local_routed, object(), object())
     routed_latent = comm.routed_ar_fusion(values if deferred else local_routed, m)
-    result = comm.up_proj_inject_ar(routed_latent, shared, residual)
+    result = comm.up_proj_inject_ar(routed_latent, shared, residual, attention_mix=None)
     if enabled:
         fused_reduce.assert_called_once_with(
             local_routed,
@@ -273,7 +284,9 @@ def test_up_proj_inject_ar_selects_collective(monkeypatch, m, use_multimem, inje
         comm.inject_residual(shared, residual)
         assert torch.all(shared[:, 4:6] == 4)
         assert torch.all(shared[:, :4] == 1) and torch.all(shared[:, 6:] == 1)
-    output = comm.up_proj_inject_ar(latent, shared, None if injected else residual)
+    output = comm.up_proj_inject_ar(
+        latent, shared, None if injected else residual, attention_mix=None
+    )
     if use_multimem:
         ordinary.assert_not_called()
         multimem.assert_called_once()
@@ -320,6 +333,6 @@ def test_one_rank_tail_keeps_the_residual_in_add3():
     with pytest.raises(ValueError, match="add3"):
         comm.inject_residual(shared, torch.ones_like(shared))
     with pytest.raises(ValueError, match="add3"):
-        comm.up_proj_inject_ar(latent, shared, None)
+        comm.up_proj_inject_ar(latent, shared, None, attention_mix=None)
     comm.up_proj.forward_add3.assert_not_called()
     assert torch.all(shared == 1)

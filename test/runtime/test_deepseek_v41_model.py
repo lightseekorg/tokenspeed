@@ -34,6 +34,7 @@ import math
 import os
 import re
 import sys
+import time
 import weakref
 from contextlib import contextmanager
 from copy import copy
@@ -51,6 +52,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
 from tokenspeed_kernel.ops.gemm import (
+    dsv4_linear_fp32,
     fp8_projection,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
@@ -136,6 +138,7 @@ def _bind_engram_tables(model, weights, tmp_path):
 
 def _config():
     return SimpleNamespace(
+        decode_monokernel=False,
         vocab_size=128,
         max_position_embeddings=131072,
         hidden_size=128,
@@ -290,7 +293,10 @@ class _Backend:
     def decoder_view(self):
         return self.view
 
-    def compress(self, owner, content, scores, mode, norm_weight, norm_eps):
+    def compress(
+        self, owner, content, scores, mode, norm_weight, norm_eps, pair_plan=None
+    ):
+        assert pair_plan is None
         assert content.dtype == scores.dtype == torch.float32
         positions, requests = self.meta.positions, self.meta.request_indices
         self.projections[owner] = (content.clone(), scores.clone())
@@ -420,7 +426,9 @@ def test_lm_head_checkpoint_and_logits_follow_model_dtype(
     adapter.encoder_only = False
     adapter.vision = None
     adapter.model = nn.Module()
+    adapter.model.expert_placement = None
     adapter.model.config = config
+    adapter.model.engram_host_layout = None
     with set_default_torch_dtype(dtype), torch.device(device):
         adapter.lm_head = adapter.resolve_lm_head(
             SimpleNamespace(text_config=config), _quant(), ""
@@ -1171,12 +1179,12 @@ def test_scale_expansion_then_tp_and_merged_sharding():
     assert quant.weight_block_size == [1, 32]
 
 
-def _complete_layer(layer, *args):
+def _complete_layer(layer, *args, pending_post=None):
     """Materialize a standalone layer so tests compare its full HC output."""
     residual, pre, pending, tap = DeepseekV41DecoderLayer.forward(
         layer,
         *args,
-        pending_post=None,
+        pending_post=pending_post,
         allow_ffn_reduce_fusion=False,
         capture_input=False,
     )
@@ -1553,7 +1561,9 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             reduce_output,
             hidden_codes=None,
             hidden_scales=None,
+            decoder_view=None,
         ):
+            assert decoder_view is None
             assert reduce_output and hidden_codes is None and hidden_scales is None
             return x.sin() if keep is None else x[keep].sin()
 
@@ -1575,11 +1585,15 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         return torch.randn(24, 4 * hidden, device="cuda") * 0.03
 
     class Layer(SimpleNamespace):
+        _attention_sublayer = DeepseekV41DecoderLayer._attention_sublayer
         _forward_ffn = DeepseekV41DecoderLayer._forward_ffn
         _ffn_context = DeepseekV41DecoderLayer._ffn_context
 
     layer = Layer(
         layer_id=0,
+        monokernel=None,
+        hc_attn_packed_weight=None,
+        hc_ffn_packed_weight=None,
         ced_decoder_start=0 if kept is not None else 20,
         norm_eps=1e-20,
         hc_eps=1e-6,
@@ -1691,6 +1705,145 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                 eager = _complete_layer(*args)
                 for got, ref in zip(captured[:2], eager[:2], strict=True):
                     torch.testing.assert_close(got, ref, atol=0.03, rtol=0.02)
+
+
+def _require_packed_mhc():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires the Blackwell packed mHC kernel")
+    pytest.importorskip("tvm_ffi")
+    hardware_info = pytest.importorskip("cutlass.utils.hardware_info").HardwareInfo
+    torch.empty(1, device="cuda")  # Establish the CUDA context for the driver probe.
+    hardware = hardware_info(torch.cuda.current_device())
+    if hardware.get_max_active_clusters(16) == 0:
+        pytest.skip("requires 16-CTA cluster support")
+
+
+def _packed_mhc_layer_case(rows, kept, mode, has_stream):
+    torch.manual_seed(41)
+    config = _config()
+    config.hidden_size = 5120
+    config.hc_sinkhorn_iters = 20
+    # CED narrows the rows between attention and the FFN at its first decoder layer.
+    ced_start = 3 if kept is not None else 20
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        patch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+        layer = DeepseekV41DecoderLayer(
+            config,
+            _mapping(0, 1, 1),
+            3,
+            ced_start,
+            None,
+            "layers.3",
+            None,
+            torch.cuda.Stream() if has_stream else None,
+            None,
+        )
+        _initialize(layer)
+        residual = torch.randn(rows, 4, config.hidden_size)
+        pre, post = torch.rand(2, rows, 4, dtype=torch.float32)
+        pending = v41.V41HCPost(
+            residual[:, 0].contiguous(),
+            post,
+            torch.rand(rows, 4, 4, dtype=torch.float32),
+            None,
+        )
+        positions = torch.arange(rows)
+        requests = torch.zeros_like(positions)
+    view = None
+    if kept is not None:
+        tail = slice(rows - kept, rows)
+        metadata = SimpleNamespace(
+            positions=positions[tail], request_indices=requests[tail]
+        )
+        view = V41DecoderView(metadata, None, (), positions[tail], None)
+
+    def forward():
+        ctx = _ctx(_Backend(positions, requests, view), rows, mode)
+        return _complete_layer(
+            layer, residual, pre, positions, None, ctx, pending_post=pending
+        )[0]
+
+    return layer, forward
+
+
+def _capture_mhc_step(forward, saver):
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            forward()
+        stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        output = forward()
+    graph.replay()
+    return graph, output
+
+
+@pytest.mark.parametrize(
+    "rows,kept,mode,has_stream,expected",
+    [
+        (16, None, ForwardMode.DECODE, True, ["attn", "ffn"]),
+        (16, None, ForwardMode.DECODE, False, ["attn", "ffn"]),
+        (17, None, ForwardMode.DECODE, True, ["ffn"]),
+        (336, None, ForwardMode.DECODE, True, ["ffn"]),
+        (337, None, ForwardMode.DECODE, True, []),
+        (337, 336, ForwardMode.DECODE, True, ["ffn"]),
+        (16, None, ForwardMode.EXTEND, True, []),
+        (16, None, ForwardMode.MIXED, True, []),
+    ],
+)
+@torch.inference_mode()
+def test_packed_mhc_uses_consumer_decode_rows(rows, kept, mode, has_stream, expected):
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    _require_packed_mhc()
+    saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    layer, forward = _packed_mhc_layer_case(rows, kept, mode, has_stream)
+    layer.prepare_decode_mhc_weights()
+    graph, output = _capture_mhc_step(forward, saver)
+    reference = output.clone()
+    used = []
+    for name, weight in (
+        ("attn", layer.hc_attn_packed_weight),
+        ("ffn", layer.hc_ffn_packed_weight),
+    ):
+        if weight is not None:
+            saved = weight.clone()
+            weight.zero_()
+            graph.replay()
+            if not torch.equal(output, reference):
+                used.append(name)
+            weight.copy_(saved)
+    assert used == expected
+
+
+@pytest.mark.parametrize(
+    "role,numerics,dtype",
+    [
+        ("null", "auto", torch.float32),
+        ("prefill", "auto", torch.bfloat16),
+        ("decode", "rl-bitwise", torch.bfloat16),
+    ],
+)
+def test_unused_decode_mhc_weights_skip_packing(monkeypatch, role, numerics, dtype):
+    _require_packed_mhc()
+    layer, _ = _packed_mhc_layer_case(1, None, ForwardMode.DECODE, False)
+    layer.attn_norm.to(dtype)
+    layer.ffn_norm.to(dtype)
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
+    monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+    layer.prepare_decode_mhc_weights()
+    assert layer.hc_attn_packed_weight is layer.hc_ffn_packed_weight is None
 
 
 def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
@@ -2431,6 +2584,47 @@ def test_decoder_narrowing_projects_global_from_all_rows_then_runs_the_tail(
     assert torch.isfinite(actual).all()
 
 
+def test_published_ced_source_narrows_and_lands_decoder_rows(monkeypatch):
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    model = DeepseekV41Model(
+        _config(), _mapping(0, 1, 1), None, "model", host_table=False
+    )
+    model.dspark_capture_layers = (19, 20)
+    # Exercise the published-source branch on CPU without fused CUDA weights.
+    monkeypatch.setattr(model, "_decoder_starts_at_source", lambda ctx: True)
+    source = model.allocate_decoder_state(9)
+    target = model.allocate_decoder_state(9)
+    for activation in (source.hidden, source.pre_mix, *source.captured):
+        activation.normal_()
+    source.hashes = torch.arange(9).view(9, 1, 1)
+    source.engram_token_mask = torch.ones(9, dtype=torch.bool)
+
+    backend, tables = _backend("cpu", 2), _tables("cpu")
+    ctx = _ctx(backend, 7, ForwardMode.EXTEND)
+    ctx.bs = ctx.num_extends = 2
+    for prompts, outputs, keep in (
+        ([4, 3], 2, list(range(7))),
+        ([5, 3], 1, [3, 4, 5, 6]),
+        ([5, 4], 0, []),
+    ):
+        meta = _extend(backend, tables, [4, 3], [0, 0], [0, 0], prompts)
+        source.positions[:7].copy_(meta.positions)
+        ctx.output_layout = ForwardOutputLayout(2, outputs, 0, 1)
+        narrowed = model.narrowing_forward(source, ctx)
+        assert narrowed.rows == len(keep)
+        assert narrowed.hashes is None and narrowed.engram_token_mask is None
+        narrowed.land_into(target)
+        for original, landed in zip(
+            (source.hidden, source.pre_mix, source.positions, *source.captured),
+            (target.hidden, target.pre_mix, target.positions, *target.captured),
+            strict=True,
+        ):
+            torch.testing.assert_close(
+                landed[: len(keep)], original[keep], rtol=0, atol=0
+            )
+            assert not landed[len(keep) :].any()
+
+
 def test_staged_forward_pads_like_the_prefill_graph(monkeypatch):
     """The four stages compose to ``forward`` under the prefill graph's padding
     contract: the narrowing stage accepts an encoder state padded past the
@@ -2802,6 +2996,8 @@ class _TinyFp8WoAModel(BaseCausalLM):
             aux_stream=None,
         )
         self.model = nn.Module()
+        self.model.config = config
+        self.model.engram_host_layout = None
         self.model.layers = nn.ModuleList([layer])
 
     def post_load_weights(self):
@@ -3072,6 +3268,50 @@ def test_cuda_fp8_weight_update_preserves_graph(monkeypatch):
             torch.testing.assert_close(captured, expected, rtol=0, atol=0)
     finally:
         pdl_enabled(previous_pdl)
+
+
+def _capture_prefill_stage_with_pinned_allocator(_rank):
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+
+    backend = _backend("cuda", 1)
+    tables = _tables("cuda")
+    capacity = 16
+
+    def batch(rows):
+        _extend(backend, tables, [rows], [0], [0], [rows])
+        return _ctx(backend, rows, ForwardMode.EXTEND)
+
+    ctx = batch(capacity)
+    backend.prepare_prefill_stage(ctx, capacity, decoder=False)
+    counts = torch.empty_like(backend.prefill_stage.counts)
+    torch.cuda.synchronize()
+    graph = BreakableCapture(run_segments_while_capturing=True)
+    with active_forward(ctx), graph:
+        for _ in range(8):
+            # Queue work ahead of the upload, then leave the next capture
+            # segment open while the pinned allocator polls outstanding copies.
+            torch.cuda._sleep(5_000_000)
+            backend.prepare_prefill_stage(ctx, capacity, decoder=False)
+            time.sleep(0.005)
+            counts.copy_(backend.prefill_stage.counts)
+
+    with active_forward(batch(3)):
+        graph.replay()
+    assert counts.tolist() == [3, 3]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None, reason="requires CUDA"
+)
+def test_prefill_stage_descriptor_capture_with_pinned_allocator(monkeypatch):
+    # The spawned process reads the service's host allocator setting at startup.
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_HIP_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "pinned_use_background_threads:True")
+    torch.multiprocessing.spawn(_capture_prefill_stage_with_pinned_allocator, nprocs=1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -4017,12 +4257,11 @@ def test_moe_intermediate_alignment(
     assert config.n_shared_experts == 1
 
 
-def _loader_model(monkeypatch, config, rank, device):
-    mapping = _mapping(rank, 4, 4)
+def _loader_model(monkeypatch, config, rank, device, *, mapping=None):
+    if mapping is None:
+        mapping = _mapping(rank, 4, 4)
     _mock_loader_hardware(monkeypatch, mapping)
     wrapper = SimpleNamespace(text_config=config)
-    mapping = _mapping(rank, 4, 4)
-    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
     with torch.device(device):
         return DeepseekV41ForCausalLM(
             wrapper,
@@ -4497,6 +4736,11 @@ def test_checkpoint_rejects_duplicate_alias_and_shapes(monkeypatch):
     with pytest.raises(TypeError, match="FP8 E4M3"):
         model.load_weights([(name, weights[name].bfloat16())])
     name = "layers.0.ffn.experts.0.w1.weight"
+    alias = "layers.0.ffn.experts.00.w1.weight"
+    with pytest.raises(
+        ValueError, match=f"Unexpected V4.1 expert tensor: {re.escape(alias)}"
+    ):
+        model.load_weights([(name, weights[name]), (alias, weights[name])])
     with pytest.raises(TypeError, match="packed FP4"):
         model.load_weights([(name, weights[name].bfloat16())])
     name = "layers.0.attn.wo_a.scale"
@@ -5115,3 +5359,327 @@ def test_mega_moe_takes_the_shared_expert_once(monkeypatch, caplog, case):
         shared.down_proj.weight_scale_inv,
     )
     assert all(t.data_ptr() == p.data_ptr() for t, p in zip(tensors, params))
+
+
+def _eplb_mapping(rank, size):
+    return v41.Mapping(rank, size, attn_dp_size=size, dense_tp_size=1, moe_ep_size=size)
+
+
+def test_v41_loads_every_placed_mxfp4_replica_and_its_scales(monkeypatch, tmp_path):
+    from tokenspeed.runtime.moe import expert_location
+
+    config = _loader_config()
+    config.moe_intermediate_size = 512
+    rows = [[e, e, 0, 1, 2, 3, 0, 1] for e in (2, 3, 1)]
+    placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+        torch.tensor(rows), 4, ep_size=4, ep_rank=0, ep_rank_nodes=(0,) * 4
+    )
+    monkeypatch.setattr(expert_location, "_global_expert_location_metadata", placement)
+    monkeypatch.setitem(global_server_args_dict, "ep_dispatch_algorithm", "static")
+    with set_default_torch_dtype(torch.bfloat16):
+        mapping = _eplb_mapping(0, 4)
+        model = _loader_model(monkeypatch, config, 0, "cpu", mapping=mapping)
+    weights = _checkpoint(config)
+    model.load_weights(_bind_engram_tables(model, weights, tmp_path).items())
+    for layer, (w13, s13, w2, s2) in model.routed_experts_weights_of_layer.items():
+        prefix = f"layers.{layer}.ffn.experts.{rows[layer][0]}."
+        for field, pair, down in (("weight", w13, w2), ("scale", s13, s2)):
+            for proj, slots in zip(("w1", "w3", "w2"), (*pair.chunk(2, dim=1), down)):
+                raw = weights[f"{prefix}{proj}.{field}"].view(torch.uint8)
+                assert torch.equal(slots, raw.expand_as(slots))
+
+    # Layer 0 skips the remote expert 0 alias and rejects the local expert 2 alias.
+    prefix = "layers.0.ffn.experts."
+    with pytest.raises(ValueError, match=re.escape(f"{prefix}02.w1.weight")):
+        model.load_weights(
+            (f"{prefix}0{e}.w1.weight", weights[f"{prefix}{e}.w1.weight"])
+            for e in (0, 2)
+        )
+
+
+def _native_eplb_layer(monkeypatch, mapping, n):
+    from test.runtime.moe.test_expert_location_updater import _placement
+
+    from tokenspeed.runtime.moe import expert_location
+
+    slots = torch.tensor([[*range(n), 0, 1]], device="cuda")
+    placement = _placement(slots, mapping.rank, (0, 0), local_rows=True)
+    placement.reserve_load_rows(16)
+    monkeypatch.setattr(expert_location, "_global_expert_location_metadata", placement)
+    config = _config()
+    config.hidden_size, config.moe_intermediate_size = 512, 256
+    config.n_routed_experts, config.n_shared_experts = n, None
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        layer = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None)
+    local = placement.local_slot_logical_experts(0, mapping.rank)
+    rng = torch.Generator().manual_seed(n)
+    weights = {
+        name: param
+        for name, param in layer.experts.named_parameters()
+        if name.startswith(("w13_", "w2_"))
+    }
+    for name, param in weights.items():
+        low, high = (120, 124) if "scale" in name else (0, 256)
+        bank = torch.randint(
+            low, high, (n, *param.shape[1:]), dtype=torch.uint8, generator=rng
+        )
+        param.copy_(bank[local])
+    layer.experts.process_weights_after_loading(layer.experts)
+    layer.warmup()
+    rows = torch.arange(16, device="cuda")
+    ids = torch.stack((rows % n, (rows + 1) % n), dim=1).int()
+    scores = torch.tensor([0.3, 0.7], device="cuda").repeat(16, 1)
+    topk = v4.StandardTopKOutput(scores, ids, None)
+    x = (torch.randn(16, 512, generator=rng) * 0.25).bfloat16().cuda()
+
+    def forward():
+        return layer._forward_routed_experts(x, topk, 32, 16, do_finalize=True)
+
+    return forward, placement, tuple(weights.values())
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 2 or not current_platform().is_blackwell,
+    reason="requires torchrun with two Blackwell GPUs",
+)
+@torch.no_grad()
+def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
+    from test.runtime.moe.test_expert_location_updater import (
+        _moves,
+        _single_layer_updater,
+    )
+
+    from torch.distributed.nn.functional import all_gather
+
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    mapping = _eplb_mapping(int(os.environ["RANK"]), 2)
+    pg_manager.init_distributed(mapping, device_id=device)
+    try:
+        group = torch.distributed.group.WORLD
+        monkeypatch.setattr(pg_manager, "_process_groups", {})
+        pg_manager.register_process_group("nccl", mapping.moe.ep_group, group)
+        monkeypatch.setattr(moe_utils, "MOE_BACKEND", MoeBackend.MEGA_MOE)
+        for name, value in dict(
+            mapping=mapping,
+            ep_dispatch_algorithm="static",
+            enable_eplb=True,
+            deepseek_v4_mega_moe_max_num_tokens=32,
+        ).items():
+            monkeypatch.setitem(global_server_args_dict, name, value)
+        banks = [_native_eplb_layer(monkeypatch, mapping, n) for n in (8, 4)]
+        assert all(
+            not placement.physical_load.any().item() for _, placement, _ in banks
+        )
+        expected = [forward().clone() for forward, _, _ in banks]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = [forward() for forward, _, _ in banks]
+        for (_, p, weights), slots in zip(
+            banks, ([7, 5, 6, 7, 4, 0, 1, 2, 3, 7], [2, 3, 3, 0, 1, 3])
+        ):
+            reference = [torch.cat(all_gather(w)).cpu() for w in weights]
+            updater = _single_layer_updater(p, weights, group)
+            new = torch.tensor([slots])
+            updater.apply([0], new, _moves(p.physical_to_logical_map_cpu, new, p))
+            local = p.local_slot_logical_experts(0, mapping.rank)
+            for w, ref in zip(weights, reference):
+                assert torch.equal(w.cpu(), ref[local])
+            for _, placement, _ in banks:
+                placement.reset_load()
+            target, draft = (placement.load_rows for _, placement, _ in banks)
+            live = [16, 5]
+            target.mark_padded(
+                padded_global_num_tokens=[16, 16], live_global_num_tokens=live
+            )
+            draft_rows = 0 if mapping.rank else 8
+            with draft.local_replay(16, draft_rows):
+                graph.replay()
+            target.clear()
+            assert draft.rows(16).all()
+            for output, ref, (_, placement, _), rows in zip(
+                actual, expected, banks, (live[mapping.rank], draft_rows)
+            ):
+                assert torch.equal(output, ref)
+                assert placement.snapshot_load().physical_count.sum() == 2 * rows
+
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
+    """Real compressor and decoder layer behind V4.1 post_quant_warmup."""
+
+    def __init__(self, config):
+        mapping = _mapping(0, 1, 1)
+        super().__init__(config=SimpleNamespace(), mapping=mapping, encoder_only=True)
+        self.compressor = v41.DeepseekV41Compressor(config, 2, "compressor")
+        self.layer = DeepseekV41DecoderLayer(
+            config,
+            mapping,
+            0,
+            0,
+            None,
+            "layers.0",
+            None,
+            None,
+            None,
+        )
+        _initialize(self)
+
+    def post_load_weights(self):
+        DeepseekV41ForCausalLM.post_load_weights(self)
+
+    def post_quant_warmup(self):
+        DeepseekV41ForCausalLM.post_quant_warmup(self)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_post_quant_warmup_warms_mhc_and_caches_compressor_kernels(monkeypatch):
+    """Warm compressor and MegaMHC layers, checking zero compressor CuTe JITs.
+
+    Runs ``post_quant_warmup`` across a real ratio-2 compressor and decoder
+    layer, then verifies that subsequent off-bucket ``dsv4_linear_fp32``
+    compressor calls trigger zero CuTe-DSL compilations and match FP32
+    reference outputs. DeepGEMM MegaMHC calls are exercised during warmup and
+    separate unit tests; they are not tracked by ``assert_no_cute_compile``.
+    """
+    import importlib.util
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.thirdparty.cute_dsl.ll_bf16 import ll_bf16_router
+
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setitem(global_server_args_dict, "dense_gemm_backend", "auto")
+    monkeypatch.setattr(v41, "_max_forward_tokens", lambda: 64)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+
+    with torch.device("cuda"):
+        model = _TinyCompressorAndLayerWarmupModel(config)
+
+    compile_check = nullcontext()
+    if current_platform().is_nvidia and ll_bf16_router.is_available():
+        helper_path = (
+            Path(__file__).resolve().parents[2]
+            / "tokenspeed-kernel"
+            / "test"
+            / "utils.py"
+        )
+        helper_spec = importlib.util.spec_from_file_location(
+            "v41_model_kernel_test_utils", helper_path
+        )
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        ll_bf16_router._dotprod.clear()
+        ll_bf16_router._splitk.clear()
+        compile_check = helper.assert_no_cute_compile()
+
+    model.post_quant_warmup()
+
+    weight = model.compressor.wkv_wgate.weight
+    with compile_check:
+        for tokens in (1, 5, 16, 17, 24, 32, 64):
+            x = torch.randn(
+                (tokens, config.hidden_size), dtype=torch.bfloat16, device="cuda"
+            )
+            out = dsv4_linear_fp32(x, weight, override=None, solution=None)
+            ref = F.linear(x.float(), weight.float())
+            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mega_mhc_warmup_counts_cover_decode_and_dynamic_prefill_buckets():
+    """Verify MegaMHC warmup counts scale dynamically beyond 8192 tokens."""
+    assert v41._mega_mhc_warmup_counts(0) == []
+    assert v41._mega_mhc_warmup_counts(1) == [1]
+    assert v41._mega_mhc_warmup_counts(16) == list(range(1, 17))
+    assert v41._mega_mhc_warmup_counts(64) == [*range(1, 17), 24, 32, 48, 64]
+    counts_20k = v41._mega_mhc_warmup_counts(20000)
+    assert counts_20k == sorted(set(counts_20k))
+    assert counts_20k[0] == 1 and counts_20k[-1] == 20000
+    for expected in (
+        1,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        768,
+        4096,
+        6144,
+        8192,
+        12288,
+        16384,
+        20000,
+    ):
+        assert expected in counts_20k
+
+
+def test_warmup_mega_mhc_stops_after_ineligible_probe(monkeypatch):
+    """Stop MegaMHC warmup after m=1 when the kernel is ineligible."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    config = _config()
+    config.hidden_size = 1024
+    config.num_attention_heads = config.o_groups = 4
+    config.q_lora_rank = config.o_lora_rank = 64
+    config.moe_intermediate_size = 256
+    config.engram_layer_ids = []
+    model = _TinyCompressorAndLayerWarmupModel(config)
+    # CPU layers are ineligible for MegaMHC; a 10M-token limit would OOM if
+    # _warmup_mega_mhc allocated full buffers instead of probing m=1 first.
+    v41._warmup_mega_mhc([model.layer], max_tokens=10_000_000)
+
+
+@pytest.mark.parametrize("join", [False, True])
+def test_monokernel_launch_hands_on_its_outputs_in_order(join):
+    """A decode monokernel launch's outputs reach the next layer in order:
+    the FFN post pending, or (joined) the next attention boundary."""
+    outputs = tuple(torch.full((1,), float(i)) for i in range(12))
+    attn = (torch.zeros(1), torch.ones(1), (outputs[0], outputs[0], outputs[0]))
+    calls = []
+
+    class Monokernel:
+        def joins(self, layer_id):
+            return True
+
+        def run(self, *args):
+            calls.append(args)
+            return outputs if args[-1] else outputs[:5]
+
+    layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.layer_id = 3
+    layer.monokernel = Monokernel()
+    layer._attention_sublayer = lambda *args, **kwargs: (
+        attn[0],
+        attn[1],
+        attn[2],
+        True,
+        None,
+    )
+    residual, pre, pending, captured = layer._forward_monokernel(
+        None, None, None, None, None, None, False, join
+    )
+    assert calls[0][0] == 3 and calls[0][-1] == join
+    assert calls[0][1] is attn[0] and calls[0][2] is attn[1]
+    assert pre is outputs[1] and captured is None
+    if join:
+        assert residual is outputs[5]
+        assert isinstance(pending, v41.V41HCJoined)
+        got = (pending.pre, pending.post, pending.comb, pending.x)
+        got += (pending.codes, pending.scales)
+        assert all(a is b for a, b in zip(got, outputs[6:12]))
+    else:
+        assert residual is outputs[0]
+        assert isinstance(pending, v41.V41HCPost)
+        got = (pending.x, pending.post, pending.comb)
+        assert all(a is b for a, b in zip(got, (outputs[4], outputs[2], outputs[3])))
