@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GatedMLP runs separate kernels unless the model lists a fused one."""
+"""GatedMLP runs separate kernels unless the model lists a fused one, or a
+GEMV computes the separate kernels' bits in fewer launches."""
 
 import os
 import sys
@@ -27,6 +28,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.activation import torch_swiglu_oai
+from tokenspeed_kernel.ops.gemm import mv_silu_and_mul_supported
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -88,6 +90,38 @@ def test_bf16_matches_swiglu_reference(rows: int) -> None:
     expected = F.linear(act.to(torch.bfloat16), down)
     assert out.shape == (rows, _HIDDEN)
     torch.testing.assert_close(out, expected, atol=1e-3, rtol=2**-7)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna5, reason="the SwiGLU GEMV is gfx1250's"
+)
+@torch.no_grad()
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_bf16_decode_rows_apply_swiglu_in_the_gemv_bit_for_bit(rows: int) -> None:
+    # A TP8 DSpark drafter MLP's shard, whose gate/up GEMV splits K.
+    dense = Mapping(rank=0, world_size=1).dense
+    with torch.device("cuda"):
+        mlp = GatedMLP.tensor_parallel(
+            hidden_size=7168,
+            intermediate_size=1792,
+            activation=SiluAndMul(),
+            tp_rank=dense.tp_rank,
+            tp_size=dense.tp_size,
+            tp_group=dense.tp_group,
+            reduce_results=False,
+            fusions=(),
+            quant_config=None,
+            prefix="model.layers.0.mlp",
+        ).to(torch.bfloat16)
+    torch.manual_seed(0)
+    for proj in (mlp.gate_up_proj, mlp.down_proj):
+        proj.weight.data.normal_(0.0, 0.02)
+    x = torch.randn(rows, 7168, device="cuda", dtype=torch.bfloat16)
+    assert mv_silu_and_mul_supported(x, mlp.gate_up_proj.weight)
+
+    gate_up, _ = mlp.gate_up_proj(x)
+    expected, _ = mlp.down_proj(SiluAndMul()(gate_up))
+    assert torch.equal(mlp(x), expected)
 
 
 @torch.no_grad()
