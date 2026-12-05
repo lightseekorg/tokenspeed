@@ -38,12 +38,16 @@ from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_index_candidates,
     plan_dsa_index_candidates,
 )
+from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (  # noqa: E402
+    gather_index_candidates,
+)
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (  # noqa: E402
     encode_index_k_scale,
     index_k_scale_dtype,
     round_index_k_scale,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (  # noqa: E402
+    gluon_dsa_row_bounded_candidates_gfx1250,
     gluon_dsa_row_bounded_logical_topk_gfx1250,
 )
 
@@ -438,3 +442,50 @@ def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk, rows_p
     expected[torch.arange(topk, device="cuda") >= expected_counts[:, None]] = -1
     assert torch.equal(counts, expected_counts)
     assert torch.equal(offsets.sort(dim=1).values, expected.sort(dim=1).values)
+
+
+# The owned-row top-k writes its candidates' positions and scores as the
+# gather after it would: empty, short and exactly-topk rows, -inf scores (a
+# masked window, a row of them), and a scores buffer wider than the selection.
+@pytest.mark.parametrize("rows_per_cu,pages", [(0, 600), (3, 600), (0, 2100)])
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_row_bounded_candidates_match_the_gathered_selection(topk, rows_per_cu, pages):
+    compute_units = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = max(24, rows_per_cu * compute_units)
+    width = pages * _PAGE_SIZE
+    generator = torch.Generator(device="cuda").manual_seed(topk + rows)
+    logits = torch.randn((rows, width), device="cuda", generator=generator)
+    lengths = torch.randint(
+        topk + 1, width + 1, (rows,), device="cuda", generator=generator
+    ).int()
+    lengths[:4] = torch.tensor([0, 1, topk, topk - 3])
+    logits[4, : width // 2] = float("-inf")
+    logits[5] = float("-inf")
+    positions = torch.randint(
+        0, 1 << 20, (rows, pages), device="cuda", generator=generator
+    ).int()
+    offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx1250(
+        logits, None, lengths, topk=topk
+    )
+    expected_positions, expected_scores = gather_index_candidates(
+        offsets,
+        logits,
+        positions,
+        _PAGE_SIZE,
+        lengths=lengths,
+        scores_out=torch.full((rows, topk + 2), 7.0, device="cuda"),
+    )
+    scores_out = torch.full((rows, topk + 2), 7.0, device="cuda")
+
+    candidates, scores = gluon_dsa_row_bounded_candidates_gfx1250(
+        logits,
+        lengths,
+        positions,
+        page_size=_PAGE_SIZE,
+        topk=topk,
+        scores_out=scores_out,
+    )
+
+    assert scores is scores_out
+    assert torch.equal(candidates, expected_positions)
+    assert torch.equal(scores, expected_scores)
