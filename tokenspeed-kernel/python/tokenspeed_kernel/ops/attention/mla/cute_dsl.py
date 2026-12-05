@@ -285,8 +285,7 @@ class DcpValueTail:
 
         Args:
             partials: BF16 ``[rows, group_size * heads, 512]`` attention
-                partials for every rank's heads, with 0 < ``rows`` <= the
-                mailbox capacity.
+                partials for every rank's heads, with ``rows`` > 0.
             lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
                 partials, with unit inner stride.
 
@@ -298,7 +297,7 @@ class DcpValueTail:
             partials.dtype == torch.bfloat16
             and partials.dim() == 3
             and partials.shape[1:] == (box.size * box.heads, _LATENT)
-            and 0 < partials.shape[0] <= box.cap
+            and partials.shape[0] > 0
             and lse.dtype == torch.float32
             and lse.shape == partials.shape[:2]
             and lse.stride(-1) == 1
@@ -309,9 +308,10 @@ class DcpValueTail:
 
         ``partials`` and their natural-log ``lse`` merge into a new contiguous
         ``[rows, heads, 512]`` BF16 latent: the bits of the records all-to-all
-        and ``combine_dcp_attention_partials``. Calls share the mailbox with
-        :meth:`__call__`; every rank of the group makes the same calls; see
-        :meth:`serves_merge`.
+        and ``combine_dcp_attention_partials``. More rows than the mailbox
+        holds (a prefill's) stream through it in launches of its capacity.
+        Calls share the mailbox with :meth:`__call__`; every rank of the group
+        makes the same calls; see :meth:`serves_merge`.
 
         Args:
             partials: BF16 ``[rows, group_size * heads, 512]`` partials that
@@ -331,10 +331,15 @@ class DcpValueTail:
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_merge
 
         box = self.mailbox
-        out = partials.new_empty((partials.shape[0], box.heads, _LATENT))
-        if not _rows_addressable(partials, 8, 16):
+        rows = partials.shape[0]
+        out = partials.new_empty((rows, box.heads, _LATENT))
+        # Every launch addresses at most cap rows from its own base.
+        if not _rows_addressable(partials[: box.cap], 8, 16):
             raise ValueError("the DCP merge cannot address these partials")
-        dcp_merge(partials, lse, box, out, stream(out.device))
+        launch_stream = stream(out.device)
+        for start in range(0, rows, box.cap):
+            chunk = slice(start, min(start + box.cap, rows))
+            dcp_merge(partials[chunk], lse[chunk], box, out[chunk], launch_stream)
         return out
 
 

@@ -21,9 +21,10 @@
 """The DCP value tail (``DcpValue``) keeps the bits of the unfused chain.
 
 Its output equals the records all-to-all, ``combine_dcp_attention_partials``
-and ``mla_value``, and its merge alone the first two, call after call and under
-CUDA graph replay with new inputs; a peer that never calls traps the kernel at
-the timeout, and every refusal is voted on.
+and ``mla_value``, and its merge alone the first two (more rows than the
+mailbox holds streamed through it), call after call and under CUDA graph replay
+with new inputs; a peer that never calls traps the kernel at the timeout, and
+every refusal is voted on.
 """
 
 import os
@@ -170,8 +171,13 @@ def _worker(rank, degree, port):
         rows, lse = _partials(CAP + 1, degree, rank, device, 40)
         out = torch.empty((CAP + 1, HEADS * VALUE), dtype=torch.bfloat16, device=device)
         assert not tail.serves(rows, lse, w_uv, None, out)
-        assert not tail.serves_merge(rows, lse)
         assert not tail.serves_merge(rows[:CAP].float(), lse[:CAP])
+        # More rows than the mailbox holds stream through it, cap rows per launch.
+        for seed, batch in ((41, CAP + 1), (42, 3 * CAP + 5)):
+            rows, lse = _partials(batch, degree, rank, device, seed)
+            assert tail.serves_merge(rows, lse)
+            if not _same_bits(tail.merge(rows, lse), _merged(rows, lse, degree)):
+                failures.append(("streamed merge", batch, seed))
         # Graph replays with new inputs.
         batch = 24
         rows, lse = _partials(batch, degree, rank, device, 50)
