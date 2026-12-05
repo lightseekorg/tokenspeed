@@ -1,0 +1,1004 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Sparse MLA decode over MXFP4 latent cache rows on GFX950.
+
+The rows and the per-tile products are the MXFP4 prefill kernel's
+(``mxfp4_prefill``): the latent ``q . k`` on the block-scaled
+``v_mfma_scale_f32_16x16x128_f8f6f4`` (MXFP8 query x the cache's E2M1 codes
+and UE8M0 exponents, straight from the cache bytes), the RoPE ``q . k`` on a
+BF16 MFMA, an online softmax, and ``p . v`` as a BF16 MFMA over values the
+hardware decodes exactly (``scaled_upcast``). The schedule is the FP8 decode
+core's (``_dsa_dense_mfma_kv_kernel``) for a few query rows:
+
+- one launch for the attention: each CTA quantizes its 16 heads' query to
+  MXFP8 in registers (the Triton kernel's in-kernel quantization), so no
+  separate query kernel runs ahead of it -- or reads the packed MXFP8 query
+  the MLA prologue already quantized (``quantize_store_mla_latent_mxfp4``
+  with ``query_mxfp8``), so the key splits do not each quantize it again;
+- the selected 400-byte rows of the next 64-key tile are copied
+  asynchronously into a second LDS stage while the current tile computes;
+- the top-k range is split across CTAs so a batch of a few rows fills the
+  GPU, then the FP8 kernel's split-KV reduce merges the splits.
+
+This is the arithmetic of ``mxfp4_sparse_mla_attention`` with
+``qk_format="mxfp8"``.
+"""
+
+from __future__ import annotations
+
+import torch
+from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
+    _GFX950_COMPUTE_UNITS,
+    _GFX950_XCDS,
+    _dsa_dense_mfma_reduce_kernel,
+    _dsa_dense_mfma_reduce_project_kernel,
+    _dsa_online_softmax,
+    _dsa_store_output,
+    _load_selected,
+    _value_output_layout,
+)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
+    _row_offset,
+)
+
+__all__ = [
+    "gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950",
+    "launch_gluon_mxfp4_sparse_mla_decode_gfx950",
+    "launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950",
+    "mxfp4_sparse_mla_decode_num_kv_splits",
+]
+
+_KV_LORA_RANK = 512
+_ROPE_DIM = 64
+_CODE_BYTES = _KV_LORA_RANK // 2
+_GROUPS = _KV_LORA_RANK // 32
+_ROW_BYTES = _CODE_BYTES + _GROUPS + 2 * _ROPE_DIM
+_BLOCK_H = 16
+_TILE_K = 64
+_MAX_SPLITS = 64
+# A packed MXFP8 decode query row: 512 E4M3 codes, 16 UE8M0 exponents, then
+# the 64 BF16 RoPE channels (``mla_mxfp8_query_bytes``).
+_Q_PACKED_BYTES = _KV_LORA_RANK + _GROUPS + 2 * _ROPE_DIM
+
+
+@gluon.jit
+def _issue_tile(
+    topk_indices,
+    idx_row,
+    tile,
+    tile_end,
+    valid_len,
+    kv,
+    kv_rope,
+    page_size,
+    page_stride,
+    dst_codes,
+    dst_scales,
+    dst_krope,
+    TOPK: gl.constexpr,
+    TILE_K: gl.constexpr,
+    ROW_BYTES: gl.constexpr,
+    blk_codes: gl.constexpr,
+    blk_scales: gl.constexpr,
+    blk_krope: gl.constexpr,
+):
+    """Start the async copies of ``tile``'s selected rows into one LDS stage:
+    E2M1 codes, UE8M0 exponents and the BF16 RoPE key. Keys past the split's
+    end, past ``valid_len`` or at -1 slots copy in as zero bytes. Returns the
+    keys' row offsets, -1 where masked, which the tile's softmax mask reuses."""
+    D_V: gl.constexpr = 512
+    D_ROPE: gl.constexpr = 64
+    CODE_BYTES: gl.constexpr = D_V // 2
+    GROUPS: gl.constexpr = D_V // 32
+    ROPE_START: gl.constexpr = (CODE_BYTES + GROUPS) // 2
+    LAST_TILE: gl.constexpr = (TOPK + TILE_K - 1) // TILE_K - 1
+
+    live = tile < tile_end
+    idx_base = gl.minimum(tile, LAST_TILE) * TILE_K
+    local_s = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_scales))
+    # One load of the tile's slots; the three copies and the softmax mask
+    # share its row offsets (-1 marks a masked key).
+    idx = _load_selected(topk_indices, idx_row, idx_base + local_s, TOPK)
+    valid = live & ((tile * TILE_K + local_s) < valid_len) & (idx >= 0)
+    row = gl.where(
+        valid,
+        _row_offset(gl.where(valid, idx, 0), page_size, page_stride, ROW_BYTES),
+        -1,
+    )
+    row_c = gl.convert_layout(row, gl.SliceLayout(0, blk_codes))
+    row_r = gl.convert_layout(row, gl.SliceLayout(0, blk_krope))
+    valid_s = row >= 0
+    valid_c = row_c >= 0
+    valid_r = row_r >= 0
+    row_s = gl.multiple_of(gl.maximum(row, 0), [16])
+    row_c = gl.multiple_of(gl.maximum(row_c, 0), [16])
+    # The BF16 view's element offset; page strides are even.
+    row_r = gl.multiple_of(gl.maximum(row_r, 0), [16]) // 2
+    offs_b = gl.arange(0, CODE_BYTES, layout=gl.SliceLayout(1, blk_codes))
+    offs_g = gl.arange(0, GROUPS, layout=gl.SliceLayout(1, blk_scales))
+    offs_r = gl.arange(0, D_ROPE, layout=gl.SliceLayout(1, blk_krope))
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        dest=dst_codes,
+        ptr=kv,
+        offsets=row_c[None, :] + offs_b[:, None],
+        mask=valid_c[None, :],
+    )
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        dest=dst_scales,
+        ptr=kv,
+        offsets=row_s[None, :] + (CODE_BYTES + offs_g[:, None]),
+        mask=valid_s[None, :],
+    )
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        dest=dst_krope,
+        ptr=kv_rope,
+        offsets=row_r[None, :] + (ROPE_START + offs_r[:, None]),
+        mask=valid_r[None, :],
+    )
+    gl.amd.cdna4.async_copy.commit_group()
+    return row
+
+
+@gluon.jit(
+    do_not_specialize=(
+        "stride_lse_t",
+        "stride_lse_h",
+        "stride_lse_s",
+        "num_kv_splits",
+    )
+)
+def _mxfp4_sparse_decode_kernel(
+    q,  # bf16 [tokens, heads, 576], or uint8 packed MXFP8 rows (Q_PACKED)
+    q_bf16,  # bf16 view of q (its RoPE channels)
+    kv,  # uint8 rows
+    kv_rope,  # bf16 view of the same bytes
+    topk_indices,
+    topk_lens,
+    out,
+    partial_lse,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    stride_qr_t: tl.int64,
+    stride_qr_h: tl.int64,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    stride_o_s: tl.int64,
+    stride_lse_t: tl.int64,
+    stride_lse_h: tl.int64,
+    stride_lse_s: tl.int64,
+    stride_topk_t: tl.int64,
+    page_size: gl.constexpr,
+    page_stride: tl.int64,
+    scale: tl.float32,
+    num_heads: tl.int32,
+    num_kv_splits: tl.int32,
+    TOPK: gl.constexpr,
+    ROW_BYTES: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    TILE_K: gl.constexpr,
+    SPLIT_KV: gl.constexpr,
+    STORE_LSE: gl.constexpr,
+    Q_PACKED: gl.constexpr,
+):
+    D_V: gl.constexpr = 512
+    D_ROPE: gl.constexpr = 64
+    CODE_BYTES: gl.constexpr = D_V // 2
+    GROUPS: gl.constexpr = D_V // 32
+    PHASE: gl.constexpr = 128
+    PHASE_BYTES: gl.constexpr = PHASE // 2
+    PHASE_GROUPS: gl.constexpr = PHASE // 32
+
+    mfma_qk: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
+    )
+    mfma_rope: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4]
+    )
+    mfma_s: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[4, 1]
+    )
+    mfma_acc: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[1, 4],
+        tiles_per_warp=[1, 2],
+    )
+    softmax_layout: gl.constexpr = mfma_qk
+    softmax_scalar_layout: gl.constexpr = gl.SliceLayout(1, softmax_layout)
+    blk_out_phase: gl.constexpr = _value_output_layout(BLOCK_H)
+
+    dot_q_a: gl.constexpr = gl.DotOperandLayout(0, mfma_qk, 16)
+    dot_codes_b: gl.constexpr = gl.DotOperandLayout(1, mfma_qk, 16)
+    q_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_q_a, [BLOCK_H, GROUPS]
+    )
+    k_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_codes_b, [TILE_K, GROUPS]
+    )
+    dot_qrope_a: gl.constexpr = gl.DotOperandLayout(0, mfma_rope, 8)
+    dot_krope_b: gl.constexpr = gl.DotOperandLayout(1, mfma_rope, 8)
+    dot_p_a: gl.constexpr = gl.DotOperandLayout(0, mfma_acc, 8)
+    dot_v_b: gl.constexpr = gl.DotOperandLayout(1, mfma_acc, 8)
+
+    # The query, a row per (head, 32-channel group): a lane holds a group.
+    blk_q: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [4, 1], [1, 0])
+    blk_qrope: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])
+    # Async row copies: 16 code bytes, 4 exponent bytes, 8 RoPE values a lane.
+    blk_codes: gl.constexpr = gl.BlockedLayout([16, 1], [16, 4], [1, 4], [0, 1])
+    blk_scales: gl.constexpr = gl.BlockedLayout([4, 1], [4, 16], [1, 4], [0, 1])
+    blk_krope: gl.constexpr = gl.BlockedLayout([8, 1], [8, 8], [1, 4], [0, 1])
+    # The decode: a lane upcasts one 32-value group (16 code bytes) of a key.
+    blk_packed: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [4, 1], [1, 0])
+    blk_decoded: gl.constexpr = gl.BlockedLayout([1, 32], [16, 4], [4, 1], [1, 0])
+    blk_group_scale: gl.constexpr = gl.BlockedLayout([1, 1], [16, 4], [4, 1], [1, 0])
+
+    sh_codes: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[4 * CODE_BYTES, 16]], [CODE_BYTES, TILE_K], [0, 1]
+    )
+    sh_scales: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[16 * GROUPS, 4]], [GROUPS, TILE_K], [0, 1]
+    )
+    sh_krope: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[8 * D_ROPE, 8]], [D_ROPE, TILE_K], [0, 1]
+    )
+    sh_value: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[PHASE, 8]], [PHASE, TILE_K], [0, 1]
+    )
+    sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[TILE_K, 8]], [BLOCK_H, TILE_K], [1, 0]
+    )
+
+    token_idx = gl.program_id(axis=0)
+    hg_idx = gl.program_id(axis=1)
+    if SPLIT_KV:
+        split_idx = gl.program_id(axis=2)
+    else:
+        split_idx: gl.constexpr = 0
+    hg_offset = hg_idx * BLOCK_H
+    valid_len = gl.load(topk_lens + token_idx).to(tl.int32)
+    q_base = token_idx.to(tl.int64) * stride_q_t
+    idx_row = (token_idx.to(tl.int64) * stride_topk_t).to(tl.int32)
+    total_tiles = gl.cdiv(gl.minimum(gl.maximum(valid_len, 0), TOPK), TILE_K)
+    if SPLIT_KV:
+        tile_start = (split_idx * total_tiles) // num_kv_splits
+        tile_end = ((split_idx + 1) * total_tiles) // num_kv_splits
+        num_tiles = gl.maximum(tile_end - tile_start, 1)
+    else:
+        tile_start: gl.constexpr = 0
+        tile_end = total_tiles
+        num_tiles = gl.maximum(total_tiles, 1)
+
+    smem_codes = gl.allocate_shared_memory(
+        gl.uint8, [2, CODE_BYTES, TILE_K], layout=sh_codes
+    )
+    smem_scales = gl.allocate_shared_memory(
+        gl.uint8, [2, GROUPS, TILE_K], layout=sh_scales
+    )
+    smem_krope = gl.allocate_shared_memory(
+        gl.bfloat16, [2, D_ROPE, TILE_K], layout=sh_krope
+    )
+    smem_value = gl.allocate_shared_memory(
+        gl.bfloat16, [PHASE, TILE_K], layout=sh_value
+    )
+    smem_probs = gl.allocate_shared_memory(
+        gl.bfloat16, [BLOCK_H, TILE_K], layout=sh_probs
+    )
+    # The first tile's rows are in flight while the query is quantized.
+    row_next = _issue_tile(
+        topk_indices,
+        idx_row,
+        tile_start,
+        tile_end,
+        valid_len,
+        kv,
+        kv_rope,
+        page_size,
+        page_stride,
+        smem_codes.index(0),
+        smem_scales.index(0),
+        smem_krope.index(0),
+        TOPK,
+        TILE_K,
+        ROW_BYTES,
+        blk_codes,
+        blk_scales,
+        blk_krope,
+    )
+
+    # The latent query as MXFP8, in registers for the whole row: per 32
+    # channels the smallest power of two that brings the amax within E4M3's
+    # 448 (floored so the scale stays normal), as the Triton kernel does.
+    q_row = gl.arange(0, BLOCK_H * GROUPS, layout=gl.SliceLayout(1, blk_q))
+    offs_e_q = gl.arange(0, 32, layout=gl.SliceLayout(0, blk_q))
+    offs_h_q = hg_offset + q_row // GROUPS
+    q_head_base = q_base + offs_h_q.to(tl.int64) * stride_q_h
+    q_offs = q_head_base[:, None] + (
+        (q_row % GROUPS)[:, None] * 32 + offs_e_q[None, :]
+    ).to(tl.int64)
+    if Q_PACKED:
+        # Quantized by the prologue to these codes and exponents already.
+        q_codes = gl.amd.cdna4.buffer_load(
+            ptr=q,
+            offsets=q_offs.to(tl.int32),
+            mask=(offs_h_q < num_heads)[:, None],
+            other=0,
+        ).to(gl.float8e4nv, bitcast=True)
+        q_exponent = gl.amd.cdna4.buffer_load(
+            ptr=q,
+            offsets=(q_head_base + D_V + (q_row % GROUPS)).to(tl.int32),
+            mask=offs_h_q < num_heads,
+            other=127,
+        ).to(gl.int32)
+    else:
+        q_groups = gl.amd.cdna4.buffer_load(
+            ptr=q,
+            offsets=q_offs.to(tl.int32),
+            mask=(offs_h_q < num_heads)[:, None],
+            other=0.0,
+        ).to(gl.float32)
+        amax = gl.max(gl.abs(q_groups), axis=1)
+        scaled_max = gl.div_rn(gl.maximum(amax, 448.0 * 1.1754943508222875e-38), 448.0)
+        bits = scaled_max.to(gl.int32, bitcast=True)
+        q_exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        q_exponent = gl.minimum(q_exponent, 254)
+        q_group_scale = (q_exponent << 23).to(gl.float32, bitcast=True)
+        q_codes = gl.div_rn(q_groups, q_group_scale[:, None]).to(gl.float8e4nv)
+    q_lat = gl.convert_layout(gl.reshape(q_codes, [BLOCK_H, D_V]), dot_q_a)
+    q_exp = gl.convert_layout(
+        gl.reshape(q_exponent.to(gl.uint8), [BLOCK_H, GROUPS]), q_scale_layout
+    )
+
+    offs_h_qr = hg_offset + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, blk_qrope))
+    offs_r_qr = gl.arange(0, D_ROPE, layout=gl.SliceLayout(0, blk_qrope))
+    # BF16 channels: after the latent (576-channel query) or after the codes
+    # and exponents (packed rows).
+    Q_ROPE_START: gl.constexpr = (D_V + GROUPS) // 2 if Q_PACKED else D_V
+    q_rope = gl.amd.cdna4.buffer_load(
+        ptr=q_bf16,
+        offsets=(
+            token_idx.to(tl.int64) * stride_qr_t
+            + offs_h_qr[:, None].to(tl.int64) * stride_qr_h
+            + (Q_ROPE_START + offs_r_qr[None, :]).to(tl.int64)
+        ).to(tl.int32),
+        mask=(offs_h_qr < num_heads)[:, None],
+        other=0.0,
+    )
+    q_rope_dot = gl.convert_layout(q_rope.to(gl.bfloat16), dot_qrope_a)
+
+    offs_h_mma = hg_offset + gl.arange(0, BLOCK_H, layout=softmax_scalar_layout)
+    mask_h_mma = offs_h_mma < num_heads
+    m_i = gl.full(
+        [BLOCK_H], float("-inf"), dtype=gl.float32, layout=softmax_scalar_layout
+    )
+    l_i = gl.full([BLOCK_H], 0.0, dtype=gl.float32, layout=softmax_scalar_layout)
+    acc0 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
+    acc1 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
+    acc2 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
+    acc3 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
+    value_t = smem_value.permute([1, 0])
+    for i in range(num_tiles):
+        tile = tile_start + i
+        cur = i % 2
+        row_cur = row_next
+        # The next tile's rows land in the other stage behind this tile's
+        # products; past the split's end the copies are fully masked.
+        row_next = _issue_tile(
+            topk_indices,
+            idx_row,
+            tile + 1,
+            tile_end,
+            valid_len,
+            kv,
+            kv_rope,
+            page_size,
+            page_stride,
+            smem_codes.index(1 - cur),
+            smem_scales.index(1 - cur),
+            smem_krope.index(1 - cur),
+            TOPK,
+            TILE_K,
+            ROW_BYTES,
+            blk_codes,
+            blk_scales,
+            blk_krope,
+        )
+        valid_mma = gl.convert_layout(row_cur, gl.SliceLayout(0, softmax_layout)) >= 0
+        gl.amd.cdna4.async_copy.wait_group(1)
+
+        codes_cur = smem_codes.index(cur)
+        scales_cur = smem_scales.index(cur)
+        scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_qk)
+        scores = gl.amd.cdna4.mfma_scaled(
+            q_lat,
+            q_exp,
+            "e4m3",
+            codes_cur.load(dot_codes_b),
+            scales_cur.permute([1, 0]).load(k_scale_layout),
+            "e2m1",
+            scores,
+        )
+        rope_scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_rope)
+        rope_scores = gl.amd.cdna4.mfma(
+            q_rope_dot, smem_krope.index(cur).load(dot_krope_b), rope_scores
+        )
+        scores += gl.convert_layout(rope_scores, mfma_qk, assert_trivial=True)
+        probs, alpha, m_i, l_i = _dsa_online_softmax(
+            scores, valid_mma, mask_h_mma, m_i, l_i, scale
+        )
+
+        alpha_out = gl.convert_layout(alpha, gl.SliceLayout(1, blk_out_phase))
+        smem_probs.store(probs.to(gl.bfloat16))
+        probs_dot = smem_probs.load(dot_p_a)
+        for phase_idx in gl.static_range(4):
+            packed = (
+                codes_cur.slice(phase_idx * PHASE_BYTES, PHASE_BYTES, 0)
+                .permute([1, 0])
+                .load(blk_packed)
+            )
+            group_exp = (
+                scales_cur.slice(phase_idx * PHASE_GROUPS, PHASE_GROUPS, 0)
+                .permute([1, 0])
+                .load(blk_group_scale)
+            )
+            values = gl.amd.cdna4.scaled_upcast(packed, group_exp, gl.bfloat16, axis=1)
+            value_t.store(gl.convert_layout(values, blk_decoded, assert_trivial=True))
+            value_tile = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=mfma_acc)
+            value_tile = gl.amd.cdna4.mfma(probs_dot, value_t.load(dot_v_b), value_tile)
+            value_tile = gl.convert_layout(
+                value_tile, blk_out_phase, assert_trivial=True
+            )
+            if phase_idx == 0:
+                acc0 = acc0 * alpha_out[:, None] + value_tile
+            elif phase_idx == 1:
+                acc1 = acc1 * alpha_out[:, None] + value_tile
+            elif phase_idx == 2:
+                acc2 = acc2 * alpha_out[:, None] + value_tile
+            else:
+                acc3 = acc3 * alpha_out[:, None] + value_tile
+    gl.amd.cdna4.async_copy.wait_group(0)
+
+    if SPLIT_KV:
+        o_base = (
+            token_idx.to(tl.int64) * stride_o_t + split_idx.to(tl.int64) * stride_o_s
+        )
+    else:
+        o_base = token_idx.to(tl.int64) * stride_o_t
+    _dsa_store_output(
+        out,
+        acc0,
+        acc1,
+        acc2,
+        acc3,
+        l_i,
+        o_base,
+        stride_o_h,
+        hg_offset,
+        num_heads,
+        blk_out_phase,
+        BLOCK_H,
+        0,
+        0,
+    )
+    if SPLIT_KV or STORE_LSE:
+        lse = gl.where(l_i > 0.0, m_i + gl.log(l_i), -float("inf"))
+        lse = gl.convert_layout(lse, gl.SliceLayout(1, mfma_s))
+        offs_h_lse = hg_offset + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, mfma_s))
+        lse_offsets = (
+            token_idx.to(tl.int64) * stride_lse_t
+            + offs_h_lse.to(tl.int64) * stride_lse_h
+        )
+        if SPLIT_KV:
+            lse_offsets += split_idx.to(tl.int64) * stride_lse_s
+        gl.amd.cdna4.buffer_store(
+            stored_value=lse,
+            ptr=partial_lse,
+            offsets=lse_offsets.to(tl.int32),
+            mask=offs_h_lse < num_heads,
+        )
+
+
+def mxfp4_sparse_mla_decode_num_kv_splits(tokens: int, heads: int, topk: int) -> int:
+    """Key splits per row of a decode launch, at least one 64-key tile a
+    split: one CTA per CU for the smallest grids, two (the kernel's LDS
+    occupancy) once 32 head groups share the merge's cost. Measured at Kimi
+    TP8 (12 heads a rank, top-k 2048) on MI355X: 32 splits for 1-4 rows, 16
+    for 16-32 rows, 8 for 64 rows."""
+    tiles = triton.cdiv(topk, _TILE_K)
+    base_ctas = tokens * triton.cdiv(heads, _BLOCK_H)
+    target_ctas = (
+        2 * _GFX950_COMPUTE_UNITS if base_ctas >= 32 else _GFX950_COMPUTE_UNITS
+    )
+    return max(1, min(tiles, _MAX_SPLITS, triton.cdiv(target_ctas, base_ctas)))
+
+
+def _check_decode_inputs(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    row_stride: int,
+) -> tuple[int, int]:
+    """Validate a decode launch's query, cache view and top-k rows; returns
+    ``(tokens, heads)``."""
+    tokens, heads, head_dim = q.shape
+    if (q.dtype, head_dim) not in (
+        (torch.bfloat16, _KV_LORA_RANK + _ROPE_DIM),
+        (torch.uint8, _Q_PACKED_BYTES),
+    ):
+        raise ValueError(
+            f"q must be BF16 [tokens, heads, {_KV_LORA_RANK + _ROPE_DIM}] or packed "
+            f"MXFP8 uint8 [tokens, heads, {_Q_PACKED_BYTES}], got "
+            f"{tuple(q.shape)} {q.dtype}"
+        )
+    if q.stride(-1) != 1:
+        raise ValueError("q needs unit channel stride")
+    if (
+        row_stride != _ROW_BYTES
+        or page_stride < page_size * row_stride
+        or page_stride % 16
+        or kv_cache.data_ptr() % 16
+    ):
+        raise ValueError(
+            f"the gfx950 MXFP4 decode kernel reads 16-byte aligned pages of dense "
+            f"{_ROW_BYTES}-byte rows, got page_size={page_size} page_stride={page_stride} "
+            f"row_stride={row_stride}"
+        )
+    span = (kv_cache.shape[0] - 1) * page_stride + page_size * row_stride
+    if span >= 2**31:
+        raise ValueError(
+            f"the MXFP4 cache view ({span} bytes) exceeds the kernel's 32-bit "
+            "buffer offsets"
+        )
+    if topk_slots.dtype != torch.int32 or topk_slots.dim() != 2:
+        raise ValueError("topk_slots must be int32 [tokens, topk]")
+    if topk_slots.shape[0] != tokens or topk_slots.stride(1) != 1:
+        raise ValueError(
+            f"topk_slots {tuple(topk_slots.shape)} is not a dense [{tokens}, topk]"
+        )
+    if topk_lens.dtype != torch.int32 or topk_lens.shape != (tokens,):
+        raise ValueError(f"topk_lens must be int32 [{tokens}]")
+    if tokens * heads * head_dim >= 2**31:
+        raise ValueError("the query exceeds the kernel's 32-bit buffer offsets")
+    return tokens, heads
+
+
+def _launch_decode_core(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    stage_out: torch.Tensor,
+    stage_strides: tuple[int, int, int],
+    partial_lse: torch.Tensor,
+    lse_strides: tuple[int, int, int],
+    *,
+    page_size: int,
+    page_stride: int,
+    softmax_scale: float,
+    num_kv_splits: int,
+    store_lse: bool,
+    waves_per_eu: int,
+) -> None:
+    tokens, heads = q.shape[:2]
+    topk = topk_slots.shape[1]
+    q_bf16 = q.view(torch.bfloat16)
+    _mxfp4_sparse_decode_kernel[(tokens, triton.cdiv(heads, _BLOCK_H), num_kv_splits)](
+        q,
+        q_bf16,
+        kv_cache,
+        kv_cache.view(torch.bfloat16),
+        topk_slots,
+        topk_lens,
+        stage_out,
+        partial_lse,
+        q.stride(0),
+        q.stride(1),
+        q_bf16.stride(0),
+        q_bf16.stride(1),
+        *stage_strides,
+        *lse_strides,
+        topk_slots.stride(0),
+        page_size,
+        page_stride,
+        float(softmax_scale),
+        heads,
+        num_kv_splits,
+        TOPK=topk,
+        ROW_BYTES=_ROW_BYTES,
+        BLOCK_H=_BLOCK_H,
+        TILE_K=_TILE_K,
+        SPLIT_KV=num_kv_splits > 1,
+        STORE_LSE=store_lse,
+        Q_PACKED=q.dtype == torch.uint8,
+        num_warps=4,
+        waves_per_eu=waves_per_eu,
+    )
+
+
+def _launch_decode_partials(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    softmax_scale: float,
+    num_kv_splits: int,
+    waves_per_eu: int,
+    partial_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The decode core over ``num_kv_splits > 1`` key splits: the normalized
+    split partials ``[tokens, heads, splits, 512]`` and their FP32 LSEs
+    ``[tokens, heads, splits]``."""
+    tokens, heads = q.shape[:2]
+    stage_out = torch.empty(
+        (tokens, heads, num_kv_splits, _KV_LORA_RANK),
+        dtype=partial_dtype,
+        device=q.device,
+    )
+    partial_lse = torch.empty(
+        (tokens, heads, num_kv_splits), dtype=torch.float32, device=q.device
+    )
+    _launch_decode_core(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        stage_out,
+        stage_out.stride()[:3],
+        partial_lse,
+        partial_lse.stride(),
+        page_size=page_size,
+        page_stride=page_stride,
+        softmax_scale=softmax_scale,
+        num_kv_splits=num_kv_splits,
+        store_lse=False,
+        waves_per_eu=waves_per_eu,
+    )
+    return stage_out, partial_lse
+
+
+def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    row_stride: int,
+    softmax_scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor | None = None,
+    num_kv_splits: int | None = None,
+    waves_per_eu: int = 2,
+) -> torch.Tensor:
+    """Sparse MLA over MXFP4 latent rows for decode rows on gfx950.
+
+    Args:
+        q: ``[tokens, heads, 576]`` BF16 absorbed query (512 latent + 64 RoPE
+            channels), or the MLA prologue's packed MXFP8 decode query, uint8
+            ``[tokens, heads, 656]`` (512 E4M3 codes, 16 UE8M0 exponents, 64
+            BF16 RoPE channels; ``quantize_store_mla_latent_mxfp4``'s
+            ``query_mxfp8``), which the kernel reads as quantized; unit
+            channel stride.
+        kv_cache: the uint8 cache view, ``(page_size, page_stride,
+            row_stride)`` its ``mla_latent_mxfp4_geometry``; a page's rows
+            must be dense (``row_stride == 400``).
+        topk_slots: ``[tokens, topk]`` int32 cache slots; -1 is no key.
+        topk_lens: ``[tokens]`` int32 live leading entries per row.
+        softmax_scale: scale of ``q . k`` before the softmax.
+        out: ``[tokens, heads, 512]`` BF16 output, unit channel stride.
+        lse: optional ``[tokens, heads]`` FP32 natural-log LSE output.
+        num_kv_splits: key splits per row; default
+            ``mxfp4_sparse_mla_decode_num_kv_splits``.
+        waves_per_eu: the compiler's occupancy target.
+
+    Returns:
+        ``out``.
+    """
+    tokens, heads = _check_decode_inputs(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_stride=row_stride,
+    )
+    if (
+        out.shape != (tokens, heads, _KV_LORA_RANK)
+        or out.dtype != torch.bfloat16
+        or out.stride(-1) != 1
+    ):
+        raise ValueError(
+            f"out {tuple(out.shape)} {out.dtype} is not [{tokens}, {heads}, "
+            f"{_KV_LORA_RANK}] BF16 with dense channels"
+        )
+    if lse is not None and (lse.shape != (tokens, heads) or lse.dtype != torch.float32):
+        raise ValueError(f"lse must be FP32 [{tokens}, {heads}]")
+    if tokens == 0:
+        return out
+
+    topk = topk_slots.shape[1]
+    if num_kv_splits is None:
+        num_kv_splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
+    if not 1 <= num_kv_splits <= _MAX_SPLITS:
+        raise ValueError(f"num_kv_splits must be in [1, {_MAX_SPLITS}]")
+    if num_kv_splits == 1:
+        _launch_decode_core(
+            q,
+            kv_cache,
+            topk_slots,
+            topk_lens,
+            out,
+            (out.stride(0), out.stride(1), 0),
+            out if lse is None else lse,
+            (0, 0, 0) if lse is None else (*lse.stride(), 0),
+            page_size=page_size,
+            page_stride=page_stride,
+            softmax_scale=softmax_scale,
+            num_kv_splits=1,
+            store_lse=lse is not None,
+            waves_per_eu=waves_per_eu,
+        )
+        return out
+    stage_out, partial_lse = _launch_decode_partials(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        softmax_scale=softmax_scale,
+        num_kv_splits=num_kv_splits,
+        waves_per_eu=waves_per_eu,
+    )
+    _dsa_dense_mfma_reduce_kernel[(tokens, heads)](
+        stage_out,
+        partial_lse,
+        out,
+        out if lse is None else lse,
+        stage_out.stride(0),
+        stage_out.stride(1),
+        stage_out.stride(2),
+        partial_lse.stride(0),
+        partial_lse.stride(1),
+        partial_lse.stride(2),
+        out.stride(0),
+        out.stride(1),
+        0 if lse is None else lse.stride(0),
+        0 if lse is None else lse.stride(1),
+        num_kv_splits,
+        D_V=_KV_LORA_RANK,
+        MAX_SPLITS=triton.next_power_of_2(num_kv_splits),
+        STORE_LSE=lse is not None,
+        num_warps=4,
+    )
+    return out
+
+
+# The projected reduction's LDS: the split partials of its tokens, a value
+# column block and the 16-row BF16 latent tile, within gfx950's 160 KiB.
+_PROJECT_LDS_BYTES = 160 * 1024
+_PROJECT_HEADS = 12
+_PROJECT_VALUE_DIM = 128
+
+
+def _projected_value_block(
+    tokens: int, max_splits: int, partial_bytes: int
+) -> tuple[int, int] | None:
+    """``(BLOCK_T, BLOCK_N)`` of the projected reduction: the FP8 path's
+    choice (a token a program with the narrowest value block whose programs
+    fit one a CU, else two tokens a program) restricted to the blocks whose
+    staged partials fit the LDS with at least four partial rows a program
+    (one a warp). None when no block fits."""
+    candidates = []
+    for block_n in (32, 64):
+        if _PROJECT_HEADS * tokens * (_PROJECT_VALUE_DIM // block_n) <= (
+            _GFX950_COMPUTE_UNITS
+        ):
+            candidates.append((1, block_n))
+    candidates += [(2, 64), (1, 64), (1, 32)]
+    for block_t, block_n in candidates:
+        lds = (
+            max_splits * block_t * _KV_LORA_RANK * partial_bytes
+            + _KV_LORA_RANK * block_n * 2
+            + 16 * _KV_LORA_RANK * 2
+            + max_splits * block_t * 4
+        )
+        if max_splits * block_t >= 4 and lds <= _PROJECT_LDS_BYTES:
+            return block_t, block_n
+    return None
+
+
+def gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950(
+    *,
+    tokens: int,
+    heads: int,
+    topk: int,
+    kv_lora_rank: int,
+    value_head_dim: int,
+) -> bool:
+    """Whether :func:`launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950`
+    serves a decode of this size: Kimi TP8's value projection (12 heads of
+    128 values over the 512-channel latent) after at least four key splits
+    whose BF16 partials fit the projected reduction's LDS. With two or three
+    splits (more than 128 rows) the merge has too few partial rows a program
+    to hide the value GEMM, and the fused launch measured slower than the
+    unfused reduce + GEMM on MI355X (103 us vs 94 us at 256 rows). Host
+    values only."""
+    if (
+        tokens < 1
+        or (heads, value_head_dim, kv_lora_rank)
+        != (_PROJECT_HEADS, _PROJECT_VALUE_DIM, _KV_LORA_RANK)
+        or topk < 1
+    ):
+        return False
+    splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
+    return (
+        splits >= 4
+        and _projected_value_block(tokens, triton.next_power_of_2(splits), 2)
+        is not None
+    )
+
+
+def launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    page_size: int,
+    page_stride: int,
+    row_stride: int,
+    softmax_scale: float,
+    value_weight: torch.Tensor,
+    gate: torch.Tensor | None = None,
+    out: torch.Tensor,
+    num_kv_splits: int | None = None,
+    waves_per_eu: int = 2,
+    partial_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """:func:`launch_gluon_mxfp4_sparse_mla_decode_gfx950`, then the gated
+    value projection ``out[:, h] = (latent[:, h] @ W_UV[h]) * sigmoid(gate)``
+    with the split reduction and the projection in one launch: the FP8 path's
+    projected reduction (``_dsa_dense_mfma_reduce_project_kernel``) over the
+    MXFP4 core's split partials. The partials are staged in BF16 as the FP8
+    path stages them and the merge is all-FMA, so ``out`` matches the unfused
+    reduce (FP32 partials) + value GEMM to BF16 rounding, not bit for bit.
+
+    ``value_weight`` is the K-major ``[heads, 512, value_head_dim]`` view of a
+    contiguous ``[heads, value_head_dim, 512]`` BF16 weight; ``gate`` (raw, or
+    None) and ``out`` (contiguous) are BF16 ``[tokens, heads *
+    value_head_dim]`` with unit inner stride. ``partial_dtype`` is the split
+    partials' staging type (BF16, or FP32 where the LDS holds them). Returns
+    ``out``. Raises ``ValueError`` for a size
+    :func:`gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950`
+    refuses."""
+    tokens, heads = _check_decode_inputs(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_stride=row_stride,
+    )
+    weight = value_weight.transpose(1, 2)
+    value = weight.shape[1]
+    rows = (tokens, heads * value)
+    if (
+        tuple(value_weight.shape) != (heads, _KV_LORA_RANK, value)
+        or (heads, value) != (_PROJECT_HEADS, _PROJECT_VALUE_DIM)
+        or not weight.is_contiguous()
+        or value_weight.dtype != torch.bfloat16
+        or tuple(out.shape) != rows
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or (
+            gate is not None
+            and (
+                tuple(gate.shape) != rows
+                or gate.dtype != out.dtype
+                or gate.stride(1) != 1
+            )
+        )
+    ):
+        raise ValueError(
+            "MXFP4 projected decode needs a K-major BF16 value weight "
+            f"[{_PROJECT_HEADS}, {_KV_LORA_RANK}, {_PROJECT_VALUE_DIM}] and BF16 "
+            f"{rows} gate and out rows with unit inner stride"
+        )
+    if partial_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(f"partial_dtype must be FP32 or BF16, got {partial_dtype}")
+    if tokens == 0:
+        return out
+    topk = topk_slots.shape[1]
+    if num_kv_splits is None:
+        num_kv_splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
+    max_splits = triton.next_power_of_2(num_kv_splits)
+    block = _projected_value_block(tokens, max_splits, partial_dtype.itemsize)
+    if not 1 < num_kv_splits <= _MAX_SPLITS or block is None:
+        raise ValueError(
+            f"MXFP4 projected decode needs 2..{_MAX_SPLITS} key splits whose "
+            f"partials fit the LDS, got {num_kv_splits} "
+            "(check gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950 "
+            "first)"
+        )
+    stage_out, partial_lse = _launch_decode_partials(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        page_size=page_size,
+        page_stride=page_stride,
+        softmax_scale=softmax_scale,
+        num_kv_splits=num_kv_splits,
+        waves_per_eu=waves_per_eu,
+        partial_dtype=partial_dtype,
+    )
+    block_t, block_n = block
+    _dsa_dense_mfma_reduce_project_kernel[
+        (heads * triton.cdiv(tokens, block_t) * (value // block_n),)
+    ](
+        stage_out,
+        partial_lse,
+        weight,
+        out if gate is None else gate,
+        out,
+        tokens,
+        stage_out.stride(0),
+        stage_out.stride(1),
+        stage_out.stride(2),
+        partial_lse.stride(0),
+        partial_lse.stride(1),
+        partial_lse.stride(2),
+        weight.stride(0),
+        weight.stride(1),
+        0 if gate is None else gate.stride(0),
+        out.stride(0),
+        num_kv_splits,
+        # No FP8 output groups: the trailing FP8 arguments are placeholders.
+        out,
+        out,
+        0,
+        0,
+        HEADS=heads,
+        D_V=_KV_LORA_RANK,
+        N=value,
+        BLOCK_T=block_t,
+        BLOCK_N=block_n,
+        MAX_SPLITS=max_splits,
+        ROUNDED_EVEN=0,
+        ROUNDED_ODD=0,
+        GATE=gate is not None,
+        FP8_OUT=False,
+        NUM_XCDS=_GFX950_XCDS,
+        num_warps=4,
+    )
+    return out

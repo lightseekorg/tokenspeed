@@ -2193,8 +2193,9 @@ def _dsa_dense_mfma_reduce_project_kernel(
         other=-float("inf"),
     )
 
-    # Row s * BLOCK_T + t holds split s of token t0 + t.
-    p_copy: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [NUM_WARPS, 1], [1, 0])
+    # Row s * BLOCK_T + t holds split s of token t0 + t; each lane copies 16 bytes.
+    P_VEC: gl.constexpr = 128 // partial_out.dtype.element_ty.primitive_bitwidth
+    p_copy: gl.constexpr = gl.BlockedLayout([1, P_VEC], [1, 64], [NUM_WARPS, 1], [1, 0])
     smem_p = gl.allocate_shared_memory(
         partial_out.dtype.element_ty, [MAX_SPLITS * BLOCK_T, D_V], flat
     )
