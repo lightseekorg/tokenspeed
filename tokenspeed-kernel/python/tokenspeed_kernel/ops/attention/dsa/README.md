@@ -51,15 +51,29 @@ indices. `k_scale` multiplies the logit scale, as in the existing D576 facade;
 native MLA value storage stays at unit scale.
 
 Plans bucket request capacity to powers of two. Live rows and lengths remain
-runtime inputs. Scratch is separate per CUDA stream. Warm the geometry and
-row count on the capture stream before capture, inside the normal runtime
-warmup. Use `tokenspeed_kernel.workspace.capture_session(graph)` when capturing
-standalone calls. Captured plans live with their graph owner. Graphs sharing
-a plan must replay in order; concurrent streams need their own warmed plans.
-The runtime registers its CPU-backed workspace allocation region for retained
-plans and their lazily created row metadata. Weight release/resume preserves
-these buffers' addresses and contents; standalone kernel calls use the ordinary
-Torch allocator unless they register a region.
+runtime inputs. Scratch is separate per CUDA stream. Each plan preallocates its
+base offsets and clamped-offset scratch once at plan creation (and allocates its
+full-length table once on first `topk_lens=None` call), so partial-bucket
+serving row counts clamp on-device with no H2D sync and no per-shape
+allocations.
+
+During startup `kernel_warmup(enabled=True)`, each non-capturing launch warms
+every smaller power-of-two bucket (`1, 2, ..., bucket / 2`) in addition to the
+requested bucket and pins them in `_warmed_plans` so steady-state serving never
+triggers a cold CuTe DSL compilation or evicts warmed plans from the eager LRU.
+Under attention-TP row-sharded sparse prefill, startup warmup also warms the
+unsharded local-head path up to `_ROW_SHARD_MIN_ROWS` once per launch
+configuration so shorter serving prefills stay warm.
+
+Warm the geometry and row count on the capture stream before capture, inside the
+normal runtime warmup. Use `tokenspeed_kernel.workspace.capture_session(graph)`
+when capturing standalone calls. Captured plans live with their graph owner.
+Graphs sharing a plan must replay in order; concurrent streams need their own
+warmed plans. The runtime registers its CPU-backed workspace allocation region
+(`register_workspace_region`) for retained plans, offset/length metadata, and
+first eager runs. Weight release/resume preserves these buffers' addresses and
+contents; standalone kernel calls use the ordinary Torch allocator unless they
+register a region.
 
 The adapter tests check both solutions against an FP32 reference. From the
 repo root:
