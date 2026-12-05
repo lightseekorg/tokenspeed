@@ -1006,6 +1006,10 @@ def _launch_kda_verify_gfx1250(
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
         EARLY_GATE_ROWS=value_splits > 1,
         num_warps=8,
+        # Split programs schedule for four waves per SIMD: 2-6% at 1-8
+        # requests (one request 4.80 -> 4.62 us); whole-head programs keep
+        # the default, which measured 1% faster at 48.
+        waves_per_eu=4 if value_splits > 1 else 0,
         num_stages=2,
         debug=False,
         sanitize_overflow=False,
