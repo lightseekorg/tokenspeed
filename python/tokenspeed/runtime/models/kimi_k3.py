@@ -2273,6 +2273,13 @@ def _attnres_mlp_slot(layer_id: int) -> int:
     return 2 * (layer_id % 2)
 
 
+def _attnres_attn_slot(layer_id: int) -> int:
+    """Slot (1 or 3) for this layer's attn-side partial, which the previous
+    layer writes; alternates so the combine that reads it never shares a
+    buffer with the partial written beside it for the next layer."""
+    return 1 + 2 * (layer_id % 2)
+
+
 _ATTNRES_SCRATCH: list | None = None
 
 
@@ -2281,7 +2288,7 @@ def _attnres_scratch(
 ):
     """Shared (m, s, acc) scratch for the split attn_res mixing (bs <= cap).
 
-    slot 1 = the next layer's attn-side mix; slots 0/2 = the mlp-side mix,
+    slots 1/3 = the attn-side mix, slots 0/2 = the mlp-side mix, each pair
     ping-ponged on layer parity so the hoist needs no ordering edge.
     """
     global _ATTNRES_SCRATCH
@@ -2299,7 +2306,7 @@ def _attnres_scratch(
                     cap, like.shape[-1], dtype=torch.float32, device=like.device
                 ),
             )
-            for _ in range(3)
+            for _ in range(4)
         ]
         _ATTNRES_SCRATCH = sc
     return sc[slot]
@@ -4492,6 +4499,7 @@ class KimiLinearDecoderLayer(nn.Module):
         # Whether the next layer's mlp-side partial rides our sweep too.
         self._hoist_next_mlp = False
         self._mlp_slot = _attnres_mlp_slot(layer_id)
+        self._attn_slot = _attnres_attn_slot(layer_id)
         # Precomputed rms_w * res_w products (fold_attn_res_weights).
         self._attn_wp: torch.Tensor | None = None
         self._mlp_wp: torch.Tensor | None = None
@@ -4598,7 +4606,7 @@ class KimiLinearDecoderLayer(nn.Module):
             self._attn_wp,
             self.input_layernorm.weight,
             self.self_attention_res_norm.variance_epsilon,
-            _sliced_scratch(hidden_states, 1, hidden_states.shape[0]),
+            _sliced_scratch(hidden_states, self._attn_slot, hidden_states.shape[0]),
         )
 
     def _mix_into_attention(
@@ -4629,7 +4637,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 self._attn_wp,
                 self.input_layernorm.weight,
                 self.self_attention_res_norm.variance_epsilon,
-                _sliced_scratch(prefix_sum, 1, n_tok),
+                _sliced_scratch(prefix_sum, self._attn_slot, n_tok),
                 torch.empty_like(prefix_sum),
             )
             if partial_args is None:
@@ -4957,7 +4965,7 @@ class KimiLinearDecoderLayer(nn.Module):
         next_layer, valid_blocks = self._next_attn_mix
         if next_layer._fused_attnres_graph_available(hidden_states, block_residual):
             return None
-        attn_scratch = _sliced_scratch(hidden_states, 1, num_tokens)
+        attn_scratch = _sliced_scratch(hidden_states, next_layer._attn_slot, num_tokens)
         if self._hoist_next_mlp:
             return (
                 block_residual[:valid_blocks],
@@ -5072,7 +5080,9 @@ class KimiLinearDecoderLayer(nn.Module):
                 input_norm=next_layer.input_layernorm.weight,
                 # The next layer's attention-side block partial, which this
                 # layer's input projection produced above.
-                partial=_sliced_scratch(hidden_states, 1, hidden_states.shape[0]),
+                partial=_sliced_scratch(
+                    hidden_states, next_layer._attn_slot, hidden_states.shape[0]
+                ),
                 out=torch.empty_like(hidden_states),
             )
             next_layer._premixed_input = next_mix.out
@@ -5194,7 +5204,11 @@ class KimiLinearDecoderLayer(nn.Module):
             # The next layer mixes its input from the blocks and never reads
             # a partial precomputed here.
             next_mix = None
-        sc1 = _sliced_scratch(h, 1, num_tokens) if next_mix is not None else None
+        sc1 = (
+            _sliced_scratch(h, next_mix[0]._attn_slot, num_tokens)
+            if next_mix is not None
+            else None
+        )
         # The mlp-side combine (blocks partial + post-AR prefix) rides the
         # attention AR epilogue on the fused path.
         ar_combine = (
