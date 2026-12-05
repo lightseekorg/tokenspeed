@@ -262,6 +262,14 @@ impl DataPlane for InstantDevice {
         }))
     }
 
+    fn wait_for_launch(
+        &self,
+        _: &ForwardResult,
+        _: std::time::Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(pending)
     }

@@ -277,6 +277,24 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    fn wait_for_launch(
+        &self,
+        forward: ForwardId,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
+        let state = self.state();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.failure.is_none() && !state.launched.contains_key(&forward)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &state.failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(state.launched.contains_key(&forward)),
+        }
+    }
+
     /// The launched forward `forward`, once the forward thread launched it.
     fn take_launched(&self, forward: ForwardId) -> Result<Py<PyAny>, String> {
         let mut state = self.state();
@@ -501,6 +519,16 @@ impl DataPlane for PythonDataPlane {
             self.ask(|reply| Op::Barrier { reply })?;
         }
         Ok(forward)
+    }
+
+    fn wait_for_launch(
+        &self,
+        forward: &ForwardId,
+        timeout: std::time::Duration,
+    ) -> Result<bool, DataPlaneError> {
+        self.shared
+            .wait_for_launch(*forward, timeout)
+            .map_err(DataPlaneError)
     }
 
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {

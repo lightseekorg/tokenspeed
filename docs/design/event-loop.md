@@ -282,8 +282,15 @@ queries — a launched forward's results and the cache acknowledgments — read
 what landed and touch no stream, and the control thread calls them itself,
 taking the GIL for the call. If the queries were queued,
 the round head would wait for every forward still being launched. A commit
-waits for the forward thread to have launched its forward, then on the
-forward's copy event, which releases the GIL while it waits. Taking the GIL
+waits for the forward thread to have launched its forward in bounded intervals.
+Between those waits it services ordinary ingress, cache acknowledgments,
+shared L2 lookups and PD transfers through the same feedback helpers as the
+round, without planning or dispatching another forward. Replica members agree
+on launch readiness before leaving this progress loop. Resource controls and
+the inputs following them remain ordered at the next round boundary. The
+pending batch stays in the in-flight queue until issuing finishes, preserving
+the cache-write dependency count. The commit then waits on the forward's copy
+event, which releases the GIL while it waits. Taking the GIL
 can wait for the forward thread's Python, up to the interpreter's switch
 interval; its launches and NCCL waits release it. A round with nothing for
 the device (no batch, no cache op, no remote prefill: `plan.needs_device()`)
@@ -825,7 +832,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances through three explicit feedback paths in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -841,7 +848,7 @@ scheduler's state advances, and why:
   full round. With a shared L2 pool a finished write is one more kind of
   acknowledgment in the same batch. Its lookups' answers are applied after
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
-  (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
+  (`apply_shared_l2_answers`). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
@@ -854,6 +861,12 @@ scheduler's state advances, and why:
   the next plan or cache clear runs. Single-member replicas in autonomous mode
   apply holder exports directly on the peer worker thread without using this
   point.
+
+The launch-wait progress loop reuses the head and tail feedback helpers and
+the peer round. Each pass relays the same ordinary inputs to all replica
+members and publishes its completed outputs and load. It does not run the
+resource gate, build a plan, or commit the pending forward. The device-result
+copy fence remains a blocking completion boundary.
 
 Anything that produces scheduler events (a new transfer backend, a new async
 op kind) either returns events into one of these points or adds a new
@@ -933,6 +946,10 @@ each replica's leader (attention-TP rank 0 on the first pipeline stage) with a
 publishing backend (`None` or `"zmq"`) enables scheduler KV-event recording and
 draining; non-leader TP/PP ranks and `"null"` mirror the scheduler without
 KV-event tracking.
+
+A launch-wait progress pass has the same publication boundary: one drain after
+its scheduler mutations, so completed transfers need not await an unrelated
+forward. It never drains between individual mutations.
 
 The control thread drains an independent, contiguous event snapshot. The
 publisher takes ownership of that batch; its thread encodes MessagePack, frees

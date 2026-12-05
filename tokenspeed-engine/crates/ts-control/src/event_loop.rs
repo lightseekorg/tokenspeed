@@ -25,8 +25,9 @@
 //! without waiting on the device, commits the forwards that are more than
 //! `in_flight_depth` rounds old, and feeds the results back to the
 //! scheduler in one `advance`. Depth 0 commits a forward in the round that
-//! dispatched it; depth 1 is the overlap schedule. Those two advances are
-//! the scheduler's only feedback.
+//! dispatched it; depth 1 is the overlap schedule. While waiting for the
+//! forward thread to finish issuing, the same feedback helpers advance
+//! ingress, cache acknowledgments and transfers without planning a forward.
 //!
 //! Every rank of a replica -- an attention-TP group, across every pipeline
 //! stage -- runs the same scheduler. The replica's first member owns the
@@ -156,6 +157,8 @@ fn decode_rows(bytes: &[u8]) -> Option<Vec<Vec<i32>>> {
 
 /// How long an idle loop waits for a request before checking `stop` again.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
+
+const FORWARD_PROGRESS_WAIT: Duration = Duration::from_millis(10);
 
 /// How long the scheduler's active page count is reused before it is taken
 /// again.
@@ -311,6 +314,14 @@ pub trait DataPlane {
         plan: ExecutionPlan,
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<Self::Pending>, DataPlaneError>;
+
+    /// Wait up to `timeout` for the forward thread to finish issuing a forward.
+    /// This does not wait for device completion or consume the pending forward.
+    fn wait_for_launch(
+        &self,
+        pending: &Self::Pending,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError>;
 
     /// Wait for a forward's results.
     fn complete(&mut self, pending: Self::Pending) -> Result<ForwardResult, DataPlaneError>;
@@ -748,6 +759,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     scheduler: ArcMutexGuard<RawMutex, Scheduler>,
     data_plane: D,
     frontend: F,
+    /// Resource controls and following inputs stay ordered at the round boundary.
+    deferred_inputs: Vec<EngineRequest>,
     outputs: OutputProcessor,
     config: LoopConfig,
     ranks: Ranks,
@@ -924,6 +937,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             data_plane,
             replay_retirements,
             frontend,
+            deferred_inputs: Vec::new(),
             outputs,
             config,
             ranks,
@@ -1204,12 +1218,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut released: Vec<String> = Vec::new();
 
         let received = if self.owns_frontend() {
-            let wait = (submitted.is_empty()
+            let mut received = std::mem::take(&mut self.deferred_inputs);
+            received.extend(submitted);
+            let wait = (received.is_empty()
                 && (self.idle() || self.waiting_for_embeddings())
                 && self.dp_idle)
                 .then_some(IDLE_WAIT);
             let _span = profile::span("Frontend::receive");
-            let mut received = submitted;
             let frontend = &mut self.frontend;
             received.extend(match wait {
                 Some(_) => ArcMutexGuard::unlocked(&mut self.scheduler, || frontend.receive(wait)),
@@ -1247,11 +1262,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
-        self.admit(messages, &mut outputs, &mut released)?;
-        self.apply_pause_transitions(&mut outputs, &mut released)?;
-        self.promote_embeddings(decisions, &mut outputs, &mut released)?;
-        self.drain_grammar_queue(&mut outputs, &mut released)?;
-        self.drain_staged(&mut outputs, &mut released)?;
+        self.process_inputs(messages, decisions, &mut outputs, &mut released)?;
         // A reload past its timeout expires on every replica member in the same round.
         if self.controls.reload_pending() {
             let timed_out = self.controls.reload_timed_out(Instant::now());
@@ -1274,34 +1285,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             && !self.controls.forward_blocked()
             && self.cache_clear_started.is_none();
 
-        // The storage tick and the cache-op acknowledgments advance at the
-        // head of the round, so this round's plan sees them.
-        let storage = self.storage_round(&storage_reports, forward_allowed)?;
-        let mut ready = if self.cache_ops.open() > 0 {
-            let polled = self.data_plane.poll_cache_events()?;
-            self.cache_ops
-                .acknowledged(polled, &mut self.ranks.mesh, &self.ranks.replica)?
-        } else {
-            Vec::new()
-        };
-        // A shared L2 pool's finished writes are acknowledgments too: polled
-        // in every round, frozen or not.
-        if let Some(shared_l2) = self.shared_l2.as_mut() {
-            ready.extend(shared_l2.poll_writes()?);
-        }
-        if storage.tick.is_some() || storage.disk_degraded || !ready.is_empty() {
-            if !ready.is_empty() {
-                tracing::debug!(
-                    ?ready,
-                    open = self.cache_ops.open(),
-                    "cache ops acknowledged"
-                );
-            }
-            self.scheduler
-                .advance_head(&storage, &ready)
-                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        }
-        self.record_storage_metrics()?;
+        busy |= self.advance_head_feedback(&storage_reports, forward_allowed)?;
 
         let mut events = Vec::new();
         if !forward_allowed {
@@ -1391,41 +1375,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             )?;
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
         }
-        // The forward-result feedback point: everything committed this round
-        // reaches the scheduler before the next round plans.
-        if !events.is_empty() {
-            // An ended request's transfer stops; its pages wait for that
-            // (PdEvent::Stopped) unless it succeeds first.
-            if let Some(transfer) = self.transfer.as_mut() {
-                for event in &events {
-                    if event.kind == ForwardEventKind::Abort {
-                        transfer.cancel(&event.request_id);
-                    }
-                }
-            }
-            self.scheduler
-                .advance(&events)
-                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        }
-        // One drain per round, after its last scheduler mutation.
-        if self.config.kv_events {
-            let drained = self.scheduler.drain_kv_events();
-            if let Some(publisher) = &self.kv_events {
-                publisher.publish(drained);
-            }
-        }
-        // A storage operation's outcome is an acknowledgment too.
-        busy |= !ready.is_empty()
-            || !storage.done.is_empty()
-            || !storage.disk_done.is_empty()
-            || !events.is_empty()
-            || !outputs.is_empty()
-            || !released.is_empty();
-        if !released.is_empty() {
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane.release(&released, retirement_id)?;
-        }
-        self.send_outputs_and_load(outputs);
+        busy |= self.advance_forward_feedback(&mut events)?;
+        busy |= self.publish_progress(&mut outputs, &mut released)?;
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
         let replies = self.controls.take_replies();
@@ -1438,6 +1389,193 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             held_spans.keep();
         }
         Ok(stop)
+    }
+
+    fn process_inputs(
+        &mut self,
+        messages: Vec<EngineRequest>,
+        decisions: Vec<ts_pd::readiness::Decision>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        self.admit(messages, outputs, released)?;
+        self.apply_pause_transitions(outputs, released)?;
+        self.promote_embeddings(decisions, outputs, released)?;
+        self.drain_grammar_queue(outputs, released)?;
+        self.drain_staged(outputs, released)
+    }
+
+    fn advance_head_feedback(
+        &mut self,
+        storage_reports: &[Vec<u8>],
+        forward_allowed: bool,
+    ) -> Result<bool, LoopError> {
+        let storage = self.storage_round(storage_reports, forward_allowed)?;
+        let mut ready = if self.cache_ops.open() > 0 {
+            let polled = self.data_plane.poll_cache_events()?;
+            self.cache_ops
+                .acknowledged(polled, &mut self.ranks.mesh, &self.ranks.replica)?
+        } else {
+            Vec::new()
+        };
+        if let Some(shared_l2) = self.shared_l2.as_mut() {
+            ready.extend(shared_l2.poll_writes()?);
+        }
+        if storage.tick.is_some() || storage.disk_degraded || !ready.is_empty() {
+            if !ready.is_empty() {
+                tracing::debug!(
+                    ?ready,
+                    open = self.cache_ops.open(),
+                    "cache ops acknowledged"
+                );
+            }
+            self.scheduler
+                .advance_head(&storage, &ready)
+                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        }
+        self.record_storage_metrics()?;
+        Ok(!ready.is_empty() || !storage.done.is_empty() || !storage.disk_done.is_empty())
+    }
+
+    fn advance_forward_feedback(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+    ) -> Result<bool, LoopError> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        if let Some(transfer) = self.transfer.as_mut() {
+            for event in events.iter() {
+                if event.kind == ForwardEventKind::Abort {
+                    transfer.cancel(&event.request_id);
+                }
+            }
+        }
+        self.scheduler
+            .advance(events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        events.clear();
+        Ok(true)
+    }
+
+    fn publish_progress(
+        &mut self,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        let changed = !outputs.is_empty() || !released.is_empty();
+        if self.config.kv_events {
+            let drained = self.scheduler.drain_kv_events();
+            if let Some(publisher) = &self.kv_events {
+                publisher.publish(drained);
+            }
+        }
+        if !released.is_empty() {
+            let retirement_id = self.issue_replay_retirement();
+            self.data_plane.release(released, retirement_id)?;
+            released.clear();
+        }
+        self.send_outputs_and_load(std::mem::take(outputs));
+        Ok(changed)
+    }
+
+    fn progress_during_launch(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        let received = if self.owns_frontend() && self.deferred_inputs.is_empty() {
+            let mut received = self.frontend.receive(None);
+            if let Some(boundary) = received
+                .iter()
+                .position(|message| matches!(message, EngineRequest::Control(_)))
+            {
+                self.deferred_inputs = received.split_off(boundary);
+            }
+            received
+        } else {
+            Vec::new()
+        };
+        let storage_report = self
+            .l3
+            .as_ref()
+            .map(Tier::report)
+            .or_else(|| self.disk.as_mut().map(DiskTier::report));
+        let peer_report = self.peer.as_mut().map(Peer::report);
+        let replay_completed = self.poll_replay_retirements()?;
+        let Relayed {
+            messages,
+            decisions,
+            storage_reports,
+            peer_reports,
+            replay_completed,
+            ..
+        } = self.relay(
+            false,
+            received,
+            storage_report,
+            peer_report,
+            replay_completed,
+        )?;
+        let mut changed = !messages.is_empty() || !decisions.is_empty();
+        changed |= self.agree_replay_retirements(replay_completed);
+        changed |= self.peer_round(&peer_reports)?;
+        self.process_inputs(messages, decisions, outputs, released)?;
+        let forward_allowed =
+            !self.controls.forward_blocked() && self.cache_clear_started.is_none();
+        changed |= self.advance_head_feedback(&storage_reports, forward_allowed)?;
+        changed |= self.shared_l2_round()?;
+        self.poll_transfers(events, outputs, released)?;
+        changed |= self.advance_forward_feedback(events)?;
+        if changed || !outputs.is_empty() || !released.is_empty() {
+            self.publish_progress(outputs, released)?;
+        } else if self
+            .last_load_report
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            self.send_outputs_and_load(Vec::new());
+        }
+        Ok(())
+    }
+
+    fn wait_for_launch(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        let _span = profile::span("EventLoop::wait_for_launch");
+        loop {
+            let issued = {
+                let _window = self
+                    .peer
+                    .as_ref()
+                    .filter(|_| self.copies_confirmed_at.is_none())
+                    .and_then(|peer| {
+                        peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+                    });
+                let pending = &self.in_flight.front().expect("non-empty").2;
+                let data_plane = &self.data_plane;
+                let issued = ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                    data_plane.wait_for_launch(pending, FORWARD_PROGRESS_WAIT)
+                })?;
+                if self.ranks.replica.size() == 1 {
+                    issued
+                } else {
+                    let mesh = &mut self.ranks.mesh;
+                    let replica = &self.ranks.replica;
+                    ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                        mesh.all_reduce(replica, &[i64::from(issued)], Reduce::Min)
+                    })?[0]
+                        != 0
+                }
+            };
+            if issued {
+                return Ok(());
+            }
+            self.progress_during_launch(events, outputs, released)?;
+        }
     }
 
     fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) {
@@ -4428,6 +4566,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<(), LoopError> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
+            self.wait_for_launch(events, outputs, released)?;
             let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {
