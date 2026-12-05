@@ -32,6 +32,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
 from tokenspeed.runtime.distributed.mapping import Group, Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_count
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
 
 
 def gather_sampled_rows(
@@ -798,11 +799,48 @@ class CommManager:
         hidden_states = norm(hidden_states)
         return hidden_states, residual
 
+    def _deferred_combine_reduce_norm(
+        self,
+        norm: torch.nn.Module,
+        deferred: DeferredMoECombine,
+        residual: torch.Tensor,
+        *,
+        fuse_all_reduce: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused all-reduce + residual add + norm of a MoE output whose
+        finalize was deferred to it (``DeepseekV3DecoderLayer.defers_moe_combine``,
+        which defers only where this fusion runs). One kernel finalizes,
+        reduces and normalizes where it serves the group; otherwise the
+        finalize runs first and the add + norm follow as for a combined
+        output at this boundary (``fuse_all_reduce``, the caller's predicate)."""
+        fused = norm.forward_with_moe_combine_allreduce_fusion(
+            self.mapping.attn.tp_rank,
+            self.mapping.attn.tp_group,
+            deferred.route_outputs,
+            deferred.route_weights,
+            deferred.shared_outputs,
+            residual,
+        )
+        if fused is not None:
+            return fused
+        return self._fused_add_norm(
+            norm, deferred.finalize(), residual, fuse_all_reduce=fuse_all_reduce
+        )
+
     def input_reduce_norm(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor | DeferredMoECombine,
+        residual: torch.Tensor | None,
     ):
         """The norm that opens a physical layer, consuming the previous
         layer's output (``--layer-boundary-norm``)."""
+        if isinstance(hidden_states, DeferredMoECombine):
+            return self._deferred_combine_reduce_norm(
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=self.should_fuse_input(hidden_states.num_tokens),
+            )
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -858,7 +896,7 @@ class CommManager:
 
     def final_norm(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | DeferredMoECombine,
         residual: torch.Tensor,
         ctx: ForwardContext,
         norm: torch.nn.Module,
@@ -866,6 +904,13 @@ class CommManager:
 
         if ctx.forward_mode.is_idle():
             return hidden_states, None
+        if isinstance(hidden_states, DeferredMoECombine):
+            return self._deferred_combine_reduce_norm(
+                norm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=self.should_fuse(hidden_states.num_tokens),
+            )
 
         if self.layer_boundary_norm == "unfused":
             hidden_states, residual_out = self._unfused_add_norm(

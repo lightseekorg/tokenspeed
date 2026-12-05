@@ -229,6 +229,48 @@ def test_an_fp8_head_copy_projects_through_its_dequantized_rows() -> None:
     )
 
 
+def _bf16_head(vocab: int, hidden: int, seed: int):
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(
+        vocab, hidden, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    )
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight) * 0.05)
+    return head
+
+
+def test_a_live_target_update_requantizes_the_drafts_fp8_head_in_place() -> None:
+    """An Eagle / MTP drafter's refresh re-copies the shared head into the
+    FP8 tensors captured graphs read."""
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        Fp8WeightOnlyLMHead,
+        quantize_fp8_weight_rows,
+    )
+
+    head = _bf16_head(320, 64, seed=15)
+    draft = torch.nn.Module()
+    draft.lm_head = Fp8WeightOnlyLMHead(head)
+    weight, scale = draft.lm_head.weight, draft.lm_head.weight_scale
+    addresses = (weight.data_ptr(), scale.data_ptr())
+
+    class _DraftRunner:
+        model = draft
+
+    drafter = Eagle.__new__(Eagle)
+    drafter.draft_model_runner = _DraftRunner()
+    with torch.no_grad():
+        head.weight.mul_(-2.0)  # a live update writes the target's head in place
+    drafter.on_target_weights_updated()
+
+    expected_q, expected_scale = quantize_fp8_weight_rows(head.weight.data)
+    assert (weight.data_ptr(), scale.data_ptr()) == addresses
+    assert torch.equal(weight.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)
+
+
 @_needs_nvfp4
 def test_a_quantized_head_picks_candidates_through_the_padding_slice(
     monkeypatch,

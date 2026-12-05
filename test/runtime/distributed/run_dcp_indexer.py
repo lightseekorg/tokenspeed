@@ -30,7 +30,7 @@ from tokenspeed_kernel.ops.quantization import quantize_fp8
 def check_attention_merge(group) -> None:
     import torch
     import torch.distributed as dist
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         dcp_apply_sink,
         dcp_weight_for_reduce_scatter,
     )

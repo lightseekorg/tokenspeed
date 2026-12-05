@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek V4 prefill selected-attention kernel for AMD GFX950."""
+"""DeepSeek V4.1 prefill selected-attention kernel for AMD GFX950."""
 
 from __future__ import annotations
 
@@ -26,11 +26,11 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4.sparse_prefill import (
-    gluon_dsv4_sparse_prefill_gfx950,
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse import (
+    gluon_dsv41_dense_prefill_sparse_gfx950,
 )
 
-__all__ = ["launch_gluon_dsv4_prefill_gfx950"]
+__all__ = ["launch_gluon_dsv41_dense_prefill_gfx950"]
 
 
 def _use_sparse_prefill(q: torch.Tensor, indices: torch.Tensor) -> bool:
@@ -69,7 +69,7 @@ def _prefill_launch_metadata(grid, kernel, args):
     launch_metadata=_prefill_launch_metadata,
     do_not_specialize=("num_heads", "num_kv_rows"),
 )
-def gluon_dsv4_prefill_gfx950(
+def gluon_dsv41_dense_prefill_gfx950(
     q,
     kv,
     indices,
@@ -417,7 +417,7 @@ def _validate_inputs(
             raise ValueError(f"out must not alias {name}")
 
 
-def launch_gluon_dsv4_prefill_gfx950(
+def launch_gluon_dsv41_dense_prefill_gfx950(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
@@ -426,7 +426,7 @@ def launch_gluon_dsv4_prefill_gfx950(
     softmax_scale: float,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run dense-workspace selected attention for DeepSeek V4 on GFX950.
+    """Run dense-workspace selected attention for DeepSeek V4.1 on GFX950.
 
     Args:
         q: Contiguous BF16 queries shaped `[tokens, heads, 512]`.
@@ -465,7 +465,7 @@ def launch_gluon_dsv4_prefill_gfx950(
         return output
 
     if _use_sparse_prefill(q, indices):
-        return gluon_dsv4_sparse_prefill_gfx950(
+        return gluon_dsv41_dense_prefill_sparse_gfx950(
             q=q,
             kv=kv,
             indices=indices,
@@ -483,7 +483,7 @@ def launch_gluon_dsv4_prefill_gfx950(
     if kv_rows.shape[0] >= _OOB_ROW.value or q.numel() * q.element_size() >= 2**31:
         raise ValueError("q and kv must each be smaller than 2 GiB")
     grid = (q.shape[0], triton.cdiv(q.shape[1], _BLOCK_H))
-    gluon_dsv4_prefill_gfx950[grid](
+    gluon_dsv41_dense_prefill_gfx950[grid](
         q,
         kv_rows,
         indices,

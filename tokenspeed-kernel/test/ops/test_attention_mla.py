@@ -1653,3 +1653,101 @@ def test_fp8_swa_latent_1024_with_strided_pages(solution):
         torch.testing.assert_close(
             lse[row, 0], logits.logsumexp(-1), atol=1e-4, rtol=1e-4
         )
+
+
+@pytest.mark.skipif(
+    not platform.is_cdna4, reason="the split window MLA decode targets CDNA4"
+)
+@pytest.mark.parametrize(
+    "q_dtype,kv_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn),
+    ],
+    ids=["bf16", "fp8"],
+)
+@pytest.mark.parametrize(
+    "block,heads,window,lengths",
+    [
+        # A padded request (no keys), contexts shorter than the window, and
+        # windows cut mid-page or spread over several programs.
+        (6, 12, 1023, [0, 7, 300, 1029, 1030, 40_000]),
+        # All heads of a request on each rank, as KVP8 runs the draft: enough
+        # programs that each row reads its window in one pass.
+        (8, 96, 1023, [8, 9, 64, 65, 100, 1000, 1031, 1500, 2048, 3000, 5000]),
+        (1, 20, 127, [1, 128, 129, 4096]),
+    ],
+    ids=["dflash-block", "kvp8-heads", "decode-window"],
+)
+@pytest.mark.parametrize("return_lse", [False, True], ids=["output", "lse"])
+def test_mla_window_decode_matches_reference_and_captures(
+    device: str,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    block: int,
+    heads: int,
+    window: int,
+    lengths: list[int],
+    return_lse: bool,
+) -> None:
+    torch.manual_seed(7)
+    page_size, requests = 64, len(lengths)
+    pages_per_request = max(math.ceil(max(lengths) / page_size), 1)
+    pages = requests * pages_per_request
+    kv_cache = (torch.randn(pages, page_size, 1, 576, device=device) / 2).to(kv_dtype)
+    table = torch.randperm(pages, device=device, dtype=torch.int32).view(requests, -1)
+    table = table.repeat_interleave(block, 0)
+    lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+    lens = lens.repeat_interleave(block)
+    q = (torch.randn(requests * block, 1, heads, 576, device=device) / 4).to(q_dtype)
+    scale = 192**-0.5
+    out = torch.empty(q.shape[:-1] + (512,), device=device, dtype=torch.bfloat16)
+
+    def run() -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return mla_decode_with_kvcache(
+            q=q,
+            kv_cache=kv_cache,
+            page_table=table,
+            cache_seqlens=lens,
+            max_seqlen_k=max(lengths),
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            softmax_scale=scale,
+            return_lse=return_lse,
+            out=out,
+            window_left=window,
+            noncausal_block_size=block,
+            override="triton_mla_window_decode_with_kvcache",
+        )
+
+    result = run()
+    output, lse = result if return_lse else (result, None)
+    assert output.data_ptr() == out.data_ptr()
+
+    expected = torch.zeros(q.shape[:-1] + (512,), device=device)
+    expected_lse = torch.full(q.shape[:-1], float("-inf"), device=device)
+    for row in range(q.shape[0]):
+        length = int(lens[row])
+        start = max(0, length - block - window + row % block)
+        positions = torch.arange(start, length, device=device)
+        if positions.numel() == 0:
+            continue
+        keys = kv_cache[
+            table[row, positions // page_size].long(), positions % page_size, 0
+        ].float()
+        logits = q[row, 0].float() @ keys.T * scale
+        expected[row, 0] = logits.softmax(-1) @ keys[:, :512]
+        expected_lse[row, 0] = logits.logsumexp(-1)
+    torch.testing.assert_close(output.float(), expected, atol=1e-2, rtol=1e-2)
+    if return_lse:
+        torch.testing.assert_close(lse, expected_lse, atol=1e-4, rtol=1e-4)
+
+    eager = output.clone()
+    out.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, eager, atol=0, rtol=0)

@@ -496,6 +496,7 @@ def _prepare_routed_weights(
     situ_linear_beta: float | None,
     block_shape: tuple[int, int] | None,
     internal_activation_dtype: str,
+    requires_deferred_finalize: bool,
 ) -> tuple[dict, SimpleNamespace]:
     from tokenspeed_kernel.ops import moe as moe_ops
 
@@ -503,7 +504,7 @@ def _prepare_routed_weights(
         weight_dtype=weight_dtype_name,
         input_dtype=input_dtype,
         activation=activation,
-        requires_deferred_finalize=False,
+        requires_deferred_finalize=requires_deferred_finalize,
         routing_mode=routing_mode,
         a2a_backend="none",
         ep_size=ep_size,
@@ -947,6 +948,8 @@ def prepare_moe_apply(
         situ_linear_beta=situ_linear_beta,
         block_shape=block_shape,
         internal_activation_dtype=internal_activation_dtype,
+        # Like Muse Spark's deferring layers, so kernels that only defer qualify.
+        requires_deferred_finalize=not do_finalize,
     )
     spec = KernelRegistry.get().get_by_name(plan["apply_kernel_name"])
     if spec is None:
@@ -1255,6 +1258,7 @@ def prepare_latent_expert_shared(
         situ_linear_beta=situ_linear_beta,
         block_shape=None,
         internal_activation_dtype="input",
+        requires_deferred_finalize=False,
     )
     w13_weight, w13_scale, w2_weight, w2_scale = _latent_expert_shared_weights(weights)
     shared_input = _randn(
