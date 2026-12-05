@@ -3973,7 +3973,9 @@ if platform.is_amd:
             "latent_size": frozenset({3584}),
             "shared_size": frozenset({768}),
             "inputs_contiguous": frozenset({True}),
-            "tokens": frozenset(range(1, 512)),
+            # Two waves of its 64-row tiles beat the large-M kernel's one
+            # partial wave through 640 tokens (512: 58.5 -> 43.4 us).
+            "tokens": frozenset(range(1, 641)),
         },
     )
     def gluon_latent_input_decode_gfx1250(**kwargs):
@@ -4002,7 +4004,7 @@ if platform.is_amd:
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
         traits={
-            "tokens_min": frozenset({512}),
+            "tokens_min": frozenset({641}),
             "hidden_size": frozenset({7168}),
             "num_experts": frozenset({896}),
             "latent_size": frozenset({3584}),
