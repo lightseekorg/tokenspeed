@@ -1267,14 +1267,17 @@ _RMSNORM_DENSE_WARP_BASES = _WARP_BASES_N4
 
 def _rmsnorm_dense_buffers(n: int, k: int) -> int:
     """Return the RMSNorm GEMV's TDM ring for ``[n, k]`` weights, or 0 where
-    the normalized rows leave LDS no two weight stages."""
+    it would have fewer than two stages: a weight one K tile deep, or
+    normalized rows that leave LDS no two weight stages. The kernel's first
+    weight tile only arrives ahead of its K loop from a ring of two."""
     _, block_k, _, _, requested = _dense_m16_launch(k, n)
     rows_bytes = 16 * (triton.next_power_of_2(k) + 8) * 2
     stage_bytes = _RMSNORM_DENSE_BLOCK_N * (block_k + 8) * 2
     ctas = triton.cdiv(n, _RMSNORM_DENSE_BLOCK_N) + 1
     per_cta = _LDS_BYTES // min(triton.cdiv(ctas, _NUM_CUS), 2)
     stages = (per_cta - rows_bytes) // stage_bytes
-    return min(requested, k // block_k, stages) if stages >= 2 else 0
+    buffers = min(requested, k // block_k, stages)
+    return buffers if buffers >= 2 else 0
 
 
 def use_gluon_wmma_rmsnorm_dense_gfx1250(m: int, n: int, k: int) -> bool:
