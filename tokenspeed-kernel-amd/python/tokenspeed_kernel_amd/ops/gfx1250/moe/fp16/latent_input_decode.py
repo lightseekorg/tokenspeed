@@ -404,10 +404,10 @@ def gluon_latent_input_decode_nosplit_gfx1250(
         operand_index=1, parent=wmma_layout, k_width=8
     )
     shared_layout_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[256, 8]], [BLOCK_M, BLOCK_K], [1, 0]
+        [[BLOCK_K, 8]], [BLOCK_M, BLOCK_K], [1, 0]
     )
     shared_layout_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[256, 8]], [HALF_N, BLOCK_K], [1, 0]
+        [[BLOCK_K, 8]], [HALF_N, BLOCK_K], [1, 0]
     )
     a_smem = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_M, BLOCK_K], shared_layout_a
@@ -565,6 +565,9 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     128-column tiles keep the grid within one: 1.5x at 144-288 tokens (288:
     36.8 -> 24.5 us with cold weights) and 1.2x through 511. Row tiles of a
     column tile run on one XCD, so they read its weight slices through one L2.
+    The 64- and 128-column tiles stream 128-deep K tiles through an eight-
+    and a five-deep ring (1.1x at 65-511 tokens, 288: 24.2 -> 22.4 us); the
+    16-column ones keep 256-deep tiles (128-deep: 10-11 -> 14-15 us).
     """
     if tokens <= 16:
         return _SmallBatchConfig(16, 256, 8, 2)
@@ -573,8 +576,8 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     if tokens <= 64:
         return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)))
     if tokens <= 128:
-        return _NoSplitConfig(64, 32, 256, 3, ((0, 1), (1, 0)), _NUM_XCDS)
-    return _NoSplitConfig(64, 64, 256, 3, ((0, 1), (1, 0)), _NUM_XCDS)
+        return _NoSplitConfig(64, 32, 128, 8, ((0, 1), (1, 0)), _NUM_XCDS)
+    return _NoSplitConfig(64, 64, 128, 5, ((0, 1), (1, 0)), _NUM_XCDS)
 
 
 def _launch_small_batch(
