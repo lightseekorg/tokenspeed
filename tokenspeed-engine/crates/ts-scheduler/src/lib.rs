@@ -822,7 +822,7 @@ mod ffi {
     struct PeerEventView {
         /// What happened.
         kind: PeerEventKind,
-        /// The lease it concerns (all but FetchDone).
+        /// The lease identifying the lookup or transfer attempt.
         lease: PeerLeaseView,
         /// Lookup: the prompt's full-page chain hashes.
         prefix_hashes: Vec<String>,
@@ -837,13 +837,7 @@ mod ffi {
         /// Pin: the boundary the holder's answer named; LookupAnswered: the
         /// holder's boundary; FetchDone: the boundary confirmed.
         num_tokens: i32,
-        /// Reader-local monotonic times for adaptive Device feedback (zero when absent).
-        dispatch_us: i64,
-        /// First instant when the device fence and the fetch plan are both ready.
-        writable_us: i64,
-        /// RELEASE arrival on success, or protocol retirement on failure.
-        terminal_us: i64,
-        /// Reader-local original lookup answer.
+        /// LookupAnswered: the encoded offer, including its source pages, for later pinning.
         checkpoint: Vec<u8>,
         /// FetchDone: the landing request.
         request_id: String,

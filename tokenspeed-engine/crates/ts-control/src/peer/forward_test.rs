@@ -857,7 +857,9 @@ fn a_reserved_suffix_publishes_once_after_closure_or_freeze() {
 #[test]
 fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
     let disk = layout_at(4096, true);
-    let (a, k, offer, _, reply) = tiered_offer(&disk, [PeerTier::Device, PeerTier::Disk], 4);
+    let (mut a, k, offer, _, reply) = tiered_offer(&disk, [PeerTier::Device, PeerTier::Disk], 4);
+    let mut round = PeerRound::default();
+    a.answer(&reply, 1000, &mut round);
     let fetch = PeerFetchView {
         lease: a.lookup.lease.clone(),
         request_id: a.lookup.request_id.clone(),
@@ -867,7 +869,7 @@ fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
         tokens: a.lookup.tokens.clone(),
         destinations: vec![],
         prefix_hashes: vec![],
-        checkpoint: reply.encode(),
+        checkpoint: round.events.pop().unwrap().checkpoint,
     };
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), disk)).is_some());
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), layout())).is_none());

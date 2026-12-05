@@ -293,18 +293,12 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::Pin:
             case PeerEventKind::Release:
                 break;
-            case PeerEventKind::LookupAnswered: {
-                unsigned tiers = 0;
-                for (const auto& page : event.pages) {
-                    tiers |= 1u << static_cast<unsigned>(FromView(page.tier));
-                }
+            case PeerEventKind::LookupAnswered:
                 execution_event.With(tokenspeed::cache::PeerLookupAnswered{
                     .lease = FromView(event.lease),
                     .num_tokens = event.num_tokens,
-                    .source_mask = tiers,
                     .checkpoint = {event.checkpoint.begin(), event.checkpoint.end()}});
                 break;
-            }
             case PeerEventKind::TargetRetired:
                 execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
                 break;
@@ -312,9 +306,6 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
                                                                       .num_tokens = event.num_tokens,
-                                                                      .dispatch_us = event.dispatch_us,
-                                                                      .writable_us = event.writable_us,
-                                                                      .terminal_us = event.terminal_us,
                                                                       .lease = FromView(event.lease),
                                                                       .frozen = event.kind == PeerEventKind::FetchFrozen});
                 break;

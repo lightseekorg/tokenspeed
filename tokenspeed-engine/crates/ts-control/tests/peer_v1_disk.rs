@@ -47,6 +47,7 @@ use ts_control::{
         },
         read::Arena,
         registered::{Member, Replica as RegisteredReplica},
+        v1::Message,
         Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
@@ -818,7 +819,12 @@ impl MultiRankReplica {
             if r.rank == 0 {
                 for ev in &round.events {
                     if ev.kind == PeerEventKind::LookupAnswered && ev.num_tokens > 0 {
-                        self.last_offered_pages = ev.pages.clone();
+                        let Some(Message::Offered(_, Some((_, _, pages)))) =
+                            Message::decode(&ev.checkpoint, true)
+                        else {
+                            panic!("expected a positive lookup checkpoint");
+                        };
+                        self.last_offered_pages = pages;
                     }
                     if ev.kind == PeerEventKind::FetchFrozen {
                         self.saw_frozen = true;

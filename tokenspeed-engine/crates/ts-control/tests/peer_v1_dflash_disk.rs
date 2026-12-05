@@ -24,6 +24,7 @@ use ts_control::{
         push::{PagePusher, PageWriter, PushEndpoint, PushSource},
         read::Arena,
         registered::{Member, Replica as RegisteredReplica},
+        v1::Message,
         Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
@@ -771,7 +772,12 @@ impl DflashReplica {
             if r.rank == 0 {
                 for ev in &round.events {
                     if ev.kind == PeerEventKind::LookupAnswered && ev.num_tokens > 0 {
-                        self.last_offered_pages = ev.pages.clone();
+                        let Some(Message::Offered(_, Some((_, _, pages)))) =
+                            Message::decode(&ev.checkpoint, true)
+                        else {
+                            panic!("expected a positive lookup checkpoint");
+                        };
+                        self.last_offered_pages = pages;
                     }
                 }
             }
@@ -1394,9 +1400,6 @@ result = ts.Scheduler(cfg)
                 pages: Vec::new(),
                 demote: false,
                 num_tokens: 24,
-                dispatch_us: 0,
-                writable_us: 0,
-                terminal_us: 0,
                 checkpoint: Vec::new(),
                 request_id: String::new(),
             }],

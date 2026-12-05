@@ -223,7 +223,6 @@ impl Attempt {
                 })
             {
                 e.num_tokens = offer.end;
-                e.pages = pages.clone();
                 e.checkpoint = m.encode();
                 self.offer = Some(offer.clone());
                 self.pages = pages.clone();
