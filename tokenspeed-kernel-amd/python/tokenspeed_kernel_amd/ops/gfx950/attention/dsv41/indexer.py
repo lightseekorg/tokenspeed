@@ -1011,14 +1011,21 @@ _SELECT_WARPS = 16
 
 
 def _select_launch_metadata(grid, kernel, args):
-    """Each pass re-reads the logits row; candidates add one id load per pick."""
-    queries = grid[0]
-    width = args["width"]
+    """Each pass re-reads the program's row or chunk; candidates or ids add
+    one id load per pick."""
+    programs = grid[0]
+    width = args["chunk_width"] if args["SPLIT"] else args["width"]
     topk = args["topk"]
     return {
         "name": kernel.name,
-        "bytes": queries * (4 * width * 4 + topk * (4 + 8)),
+        "bytes": programs * (4 * width * 4 + topk * (4 + 8)),
     }
+
+
+def _select_gather_launch_metadata(grid, kernel, args):
+    """A program reads a chunk's picks and their logits (and candidate
+    blocks) and writes them as candidates and ids."""
+    return {"name": kernel.name, "bytes": grid[0] * args["topk"] * (4 + 4 + 4 + 8)}
 
 
 @gluon.jit
@@ -1699,7 +1706,10 @@ def _launch_select(
     )
 
 
-@gluon.jit(do_not_specialize=("chunk_width", "topk", "chunks"))
+@gluon.jit(
+    launch_metadata=_select_gather_launch_metadata,
+    do_not_specialize=("chunk_width", "topk", "chunks"),
+)
 def _select_gather_gfx950(
     logits,
     local,
