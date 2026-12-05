@@ -39,7 +39,7 @@ def tanh(x):
 _FOLDED_MAX_KV_SPLITS = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["kv_splits"])
 def _fwd_folded_kernel_stage1(
     Q,
     K_Buffer,
@@ -49,7 +49,7 @@ def _fwd_folded_kernel_stage1(
     cache_seqlens,
     Att_Out,
     Att_Lse,
-    num_kv_splits,
+    kv_splits,
     stride_qbs,
     stride_qh,
     stride_buf_kbs,
@@ -113,7 +113,6 @@ def _fwd_folded_kernel_stage1(
     else:
         row_start = tl.zeros([BLOCK_M], dtype=tl.int32)
         kv_lo = 0
-    kv_splits = tl.load(num_kv_splits)
     sink_len = tl.minimum(WINDOW_SINK, kv_lo)
     visible_len = sink_len + seq_len - kv_lo
     kv_len_per_split = tl.cdiv(tl.cdiv(visible_len, kv_splits), BLOCK_N) * BLOCK_N
@@ -207,13 +206,13 @@ def _fwd_folded_kernel_stage1(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["kv_splits"])
 def _fwd_folded_kernel_stage2(
     Mid_O,
     Mid_Lse,
     O,
     Lse,
-    num_kv_splits,
+    kv_splits,
     sink_ptr,
     stride_mid_ob,
     stride_mid_oh,
@@ -233,7 +232,6 @@ def _fwd_folded_kernel_stage2(
     cur_head = tl.program_id(1)
     offs_d = tl.arange(0, BLOCK_DV)
     mask_d = offs_d < Lv
-    kv_splits = tl.load(num_kv_splits)
 
     e_max = -float("inf")
     e_sum = 0.0
@@ -371,7 +369,6 @@ def decode_attention_fwd_folded(
     row_blocks = triton.cdiv(folded_rows, block_m)
 
     splits = _folded_kv_splits(bs, kv_head_num * row_blocks, tiles["programs_per_cu"])
-    num_kv_splits = torch.full((1,), splits, dtype=torch.int32, device=q.device)
     att_out = torch.empty(
         (total_q, head_num, splits, lv), dtype=torch.float32, device=q.device
     )
@@ -396,7 +393,7 @@ def decode_attention_fwd_folded(
             cache_seqlens,
             att_out,
             att_lse,
-            num_kv_splits,
+            splits,
             q.stride(0),
             q.stride(1),
             k_buffer.stride(-3),
@@ -442,7 +439,7 @@ def decode_attention_fwd_folded(
             att_lse,
             o,
             lse_out,
-            num_kv_splits,
+            splits,
             sinks,
             att_out.stride(0),
             att_out.stride(1),
