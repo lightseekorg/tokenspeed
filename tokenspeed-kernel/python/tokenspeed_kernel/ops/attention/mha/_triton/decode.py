@@ -35,8 +35,10 @@ def tanh(x):
 # query row of the request, so a request's keys are read once per KV head
 # rather than once per query row. Keys are split until the stage-1 grid has
 # ``programs_per_cu`` (see ``_folded_tiles``) programs per compute unit, at
-# most this many splits.
+# most this many splits. CDNA5 merges every split in one pass, so a short
+# batch splits its keys further.
 _FOLDED_MAX_KV_SPLITS = 16
+_FOLDED_MAX_KV_SPLITS_CDNA5 = 64
 
 
 @triton.jit(do_not_specialize=["kv_splits"])
@@ -309,6 +311,14 @@ def _folded_tiles(folded_rows: int, head_dim: int) -> dict:
     )
 
 
+def _folded_max_kv_splits() -> int:
+    return (
+        _FOLDED_MAX_KV_SPLITS_CDNA5
+        if current_platform().is_cdna5
+        else _FOLDED_MAX_KV_SPLITS
+    )
+
+
 def _folded_kv_splits(bs: int, programs_per_split: int, programs_per_cu: int) -> int:
     """Key splits of the folded decode: the batch shape alone decides, so one
     captured graph keeps one count; the count is a runtime argument."""
@@ -316,7 +326,8 @@ def _folded_kv_splits(bs: int, programs_per_split: int, programs_per_cu: int) ->
     return max(
         1,
         min(
-            _FOLDED_MAX_KV_SPLITS, triton.cdiv(target, max(bs * programs_per_split, 1))
+            _folded_max_kv_splits(),
+            triton.cdiv(target, max(bs * programs_per_split, 1)),
         ),
     )
 
@@ -375,7 +386,9 @@ def decode_attention_fwd_folded(
     # Sized for the most splits whatever the count, so its strides (kernel
     # arguments) stay fixed and never fall into Triton's stride-1 specialization.
     att_lse = torch.empty(
-        (total_q, head_num, _FOLDED_MAX_KV_SPLITS), dtype=torch.float32, device=q.device
+        (total_q, head_num, _folded_max_kv_splits()),
+        dtype=torch.float32,
+        device=q.device,
     )
     extra_kargs = {}
     if current_platform().is_amd:
@@ -433,7 +446,15 @@ def decode_attention_fwd_folded(
             num_stages=tiles["num_stages"],
             **extra_kargs,
         )
-    if total_q > 0:
+    if total_q > 0 and current_platform().is_cdna5:
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.folded_merge import (
+            launch_gluon_mha_folded_merge_gfx1250,
+        )
+
+        launch_gluon_mha_folded_merge_gfx1250(
+            att_out, att_lse, o, lse_out, sinks, splits
+        )
+    elif total_q > 0:
         _fwd_folded_kernel_stage2[(total_q, head_num)](
             att_out,
             att_lse,

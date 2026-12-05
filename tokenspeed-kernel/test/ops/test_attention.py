@@ -787,6 +787,8 @@ def _paged_decode_problem(
         pytest.param(16, 24, 4, 256, id="r16-gqa6-d256"),
         pytest.param(4, 8, 8, 128, id="r4-mha-d128"),
         pytest.param(1, 8, 2, 128, id="r1-gqa4-d128"),
+        # Kimi-K3.1 DSpark's drafter on one TP8 rank.
+        pytest.param(8, 12, 2, 64, id="r8-gqa6-d64"),
     ],
 )
 @pytest.mark.parametrize("window_left", [-1, 100], ids=["full", "sliding"])
@@ -891,6 +893,19 @@ def test_triton_mha_decode_grouped_heads_read_their_kv_head(
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
 
+def _folded_merge_kernels() -> tuple:
+    """The folded decode's CDNA5 key-split merge, where it runs."""
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna5:
+        return ()
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.folded_merge import (
+        gluon_mha_folded_merge_gfx1250,
+    )
+
+    return (gluon_mha_folded_merge_gfx1250,)
+
+
 def test_triton_mha_decode_folded_no_recompile_across_batches(
     device: str, require
 ) -> None:
@@ -929,7 +944,9 @@ def test_triton_mha_decode_folded_no_recompile_across_batches(
     shapes = ((8, True), (16, True), (1, False))
     for rows, return_lse in shapes:
         run(1, rows, return_lse)
-    with assert_no_triton_compile(_fwd_folded_kernel_stage1, _fwd_folded_kernel_stage2):
+    with assert_no_triton_compile(
+        _fwd_folded_kernel_stage1, _fwd_folded_kernel_stage2, *_folded_merge_kernels()
+    ):
         for bs in (2, 3, 8, 17, 32, 64, 256):
             for rows, return_lse in shapes:
                 run(bs, rows, return_lse)
@@ -1011,7 +1028,11 @@ def test_triton_mha_decode_returns_lse_at_every_batch_size(
     # Warm both alignment classes of the page-table stride (16 and 2 pages).
     check([1000, 1])
     check([100])
-    kernels = (decode._fwd_folded_kernel_stage1, decode._fwd_folded_kernel_stage2)
+    kernels = (
+        decode._fwd_folded_kernel_stage1,
+        decode._fwd_folded_kernel_stage2,
+        *_folded_merge_kernels(),
+    )
     with assert_no_triton_compile(*kernels):
         # One request: its keys split across programs.
         check([2049])
