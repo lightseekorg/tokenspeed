@@ -78,34 +78,24 @@ def _rows_wmma_layout(NUM_WARPS, INSTR_K, ROWS):
 
 
 @gluon.constexpr_function
-def _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N, HEAD_SUM=False):
-    """``[ROWS, BLOCK_N]`` head-summed scores, warps placed as in
-    :func:`_rows_wmma_layout`. HEAD_SUM: as the head sum leaves them, a
-    16-column tile's columns over lanes 0-15 and again over lanes 16-31, so
-    they reach the stores without a pass through LDS."""
+def _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N):
+    """``[ROWS, BLOCK_N]`` head-summed scores as the head sum over
+    :func:`_rows_wmma_layout` leaves them: a 16-column tile's columns over
+    lanes 0-15 and again over lanes 16-31, so they reach the stores without a
+    pass through LDS."""
     row_warps = _row_warps(NUM_WARPS, ROWS)
     column_warps = NUM_WARPS // row_warps
-    if HEAD_SUM:
-        column_tiles = BLOCK_N // (16 * column_warps)
-        return gl.DistributedLinearLayout(
-            reg_bases=[
-                [0, (16 * column_warps) << i]
-                for i in range(column_tiles.bit_length() - 1)
-            ]
-            + [
-                [row_warps << i, 0] for i in range((ROWS // row_warps).bit_length() - 1)
-            ],
-            lane_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 0]],
-            warp_bases=[[1 << i, 0] for i in range(row_warps.bit_length() - 1)]
-            + [[0, 16 << i] for i in range(column_warps.bit_length() - 1)],
-            block_bases=[],
-            shape=[ROWS, BLOCK_N],
-        )
-    return gl.BlockedLayout(
-        [1, BLOCK_N // (32 * column_warps)],
-        [1, 32],
-        [row_warps, column_warps],
-        [1, 0],
+    column_tiles = BLOCK_N // (16 * column_warps)
+    return gl.DistributedLinearLayout(
+        reg_bases=[
+            [0, (16 * column_warps) << i] for i in range(column_tiles.bit_length() - 1)
+        ]
+        + [[row_warps << i, 0] for i in range((ROWS // row_warps).bit_length() - 1)],
+        lane_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 0]],
+        warp_bases=[[1 << i, 0] for i in range(row_warps.bit_length() - 1)]
+        + [[0, 16 << i] for i in range(column_warps.bit_length() - 1)],
+        block_bases=[],
+        shape=[ROWS, BLOCK_N],
     )
 
 
@@ -205,14 +195,12 @@ def _store_tile_scores(
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     MXFP4: gl.constexpr,
-    HEAD_SUM: gl.constexpr = False,
 ):
     """Store one key tile's head-weighted ReLU scores for a block of ROWS of
     the group's rows at ``positions``, each row within its ``[begins, ends)``.
-    FP8 ``key_scales`` hold one FP32 scale per key. The row and column
-    vectors are in the layout :func:`_rows_out_layout` gives for HEAD_SUM."""
+    FP8 ``key_scales`` hold one FP32 scale per key."""
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
-    out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N, HEAD_SUM)
+    out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N)
     ROW_WARPS: gl.constexpr = _row_warps(NUM_WARPS, ROWS)
     if MXFP4:
         head_scores = gl.amd.cdna5.wmma_scaled(
@@ -388,7 +376,7 @@ def _pick_rows(
         gl.where(index[None, :] == wanted[:, None], group[None, :], 0), axis=1
     )
     return gl.convert_layout(
-        picked, gl.SliceLayout(1, _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N, True))
+        picked, gl.SliceLayout(1, _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N))
     )
 
 
@@ -452,9 +440,7 @@ def _score_run(
     MAIN_ROWS: gl.constexpr = ROWS // 2 if TAIL_ROWS else ROWS
     operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64, MAIN_ROWS)
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, operand_layout, k_width=16)
-    out_layout: gl.constexpr = _rows_out_layout(
-        NUM_WARPS, MAIN_ROWS, BLOCK_N, TAIL_ROWS > 0
-    )
+    out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, MAIN_ROWS, BLOCK_N)
     col_layout: gl.constexpr = gl.SliceLayout(0, out_layout)
     # A row's code bytes; an mxfp4 row also has one UE8M0 scale per group.
     KEY_BYTES: gl.constexpr = HEAD_DIM // 2 if MXFP4 else HEAD_DIM
@@ -591,9 +577,7 @@ def _score_run(
         tail_columns = gl.arange(
             0,
             BLOCK_N,
-            layout=gl.SliceLayout(
-                0, _rows_out_layout(NUM_WARPS, TAIL_ROWS, BLOCK_N, True)
-            ),
+            layout=gl.SliceLayout(0, _rows_out_layout(NUM_WARPS, TAIL_ROWS, BLOCK_N)),
         )
         row_offsets = _pick_rows(row_offsets, 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
         row_valid = (
@@ -602,6 +586,12 @@ def _score_run(
         )
         begins = _pick_rows(begins, 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
         ends = _pick_rows(ends, 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+    else:
+        row_layout: gl.constexpr = gl.SliceLayout(1, out_layout)
+        row_offsets = gl.convert_layout(row_offsets, row_layout)
+        row_valid = gl.convert_layout(row_valid, row_layout)
+        begins = gl.convert_layout(begins, row_layout)
+        ends = gl.convert_layout(ends, row_layout)
     if code_ring is not None:
         for tile in range(num_tiles):
             # The slot refilled held the previous tile, already scored.
@@ -644,7 +634,6 @@ def _score_run(
                 BLOCK_N,
                 NUM_WARPS,
                 MXFP4,
-                TAIL_ROWS > 0,
             )
             if TAIL_ROWS:
                 tail_operand_layout: gl.constexpr = _rows_wmma_layout(
@@ -673,7 +662,6 @@ def _score_run(
                     BLOCK_N,
                     NUM_WARPS,
                     MXFP4,
-                    True,
                 )
         gl.amd.cdna5.tdm.async_wait(0)
     else:
