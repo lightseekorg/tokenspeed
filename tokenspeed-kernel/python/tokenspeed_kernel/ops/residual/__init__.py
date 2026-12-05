@@ -24,6 +24,10 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
+    gated_residual_prefill_packed_rows,
+    try_gated_residual_prefill,
+)
 from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
@@ -1250,6 +1254,7 @@ __all__ = [
     "boundary_gathers_mailbox",
     "gated_residual_combine",
     "gated_residual_mix",
+    "gated_residual_prefill_packed_rows",
     "mhc_apply_pre",
     "mhc_apply_pre_quantize_fp8",
     "mhc_fused_hc",
@@ -1264,6 +1269,7 @@ __all__ = [
     "prepare_mhc_decode_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
+    "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
