@@ -43,14 +43,31 @@ _MAX_GROUP = 8
 # Programs per compute unit sharing a decode call's key tiles: two beat one
 # and four on MI455X from 4 to 48 requests.
 _PROGRAMS_PER_CU = 2
+# From this many 6-row requests on, mxfp4 calls stream page tiles through a
+# TDM ring of _KEY_RING slots per program, _RING_PROGRAMS_PER_CU programs per
+# compute unit.
+_RING_MIN_REQUESTS = 20
+_KEY_RING = 4
+_RING_PROGRAMS_PER_CU = 4
 
 
 @gluon.constexpr_function
-def _rows_wmma_layout(NUM_WARPS: gl.constexpr, INSTR_K: gl.constexpr):
-    """``[ROWS * 32, BLOCK_N]`` scores with 16-row tile ``t`` in warp
-    ``t % NUM_WARPS``. INSTR_K is 64 for the FP8 WMMA and for packed E2M1
-    operands, 128 for the scaled WMMA's accumulator."""
-    warp_bases = [[1 << i, 0] for i in range(NUM_WARPS.bit_length() - 1)]
+def _row_warps(NUM_WARPS, ROWS):
+    """The warps a ``ROWS``-row score block spreads its rows over; any others
+    split its columns."""
+    return min(NUM_WARPS, ROWS)
+
+
+@gluon.constexpr_function
+def _rows_wmma_layout(NUM_WARPS, INSTR_K, ROWS):
+    """``[ROWS * 32, BLOCK_N]`` scores with 16-row tile ``t`` in row warp
+    ``t % W`` of ``W = _row_warps(NUM_WARPS, ROWS)`` and 16-column tile ``u``
+    in column warp ``u % (NUM_WARPS // W)``. INSTR_K is 64 for the FP8 WMMA
+    and for packed E2M1 operands, 128 for the scaled WMMA's accumulator."""
+    row_warps = _row_warps(NUM_WARPS, ROWS)
+    column_warps = NUM_WARPS // row_warps
+    warp_bases = [[1 << i, 0] for i in range(row_warps.bit_length() - 1)]
+    warp_bases += [[0, 1 << i] for i in range(column_warps.bit_length() - 1)]
     return gl.amd.AMDWMMALayout(
         version=3,
         transposed=False,
@@ -60,12 +77,26 @@ def _rows_wmma_layout(NUM_WARPS: gl.constexpr, INSTR_K: gl.constexpr):
     )
 
 
+@gluon.constexpr_function
+def _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N):
+    """``[ROWS, BLOCK_N]`` head-summed scores, warps placed as in
+    :func:`_rows_wmma_layout`."""
+    row_warps = _row_warps(NUM_WARPS, ROWS)
+    column_warps = NUM_WARPS // row_warps
+    return gl.BlockedLayout(
+        [1, BLOCK_N // (32 * column_warps)],
+        [1, 32],
+        [row_warps, column_warps],
+        [1, 0],
+    )
+
+
 @gluon.jit
 def _query_heads(m, NUM_WARPS: gl.constexpr):
     """Score row ``m``'s query row and head: tile ``t = m // 16`` with
     ``t // NUM_WARPS = 2 * a + b`` holds heads ``16 * b + m % 16`` of query
     ``t % NUM_WARPS + NUM_WARPS * a``, so a query's 32 heads share one warp
-    and its head sum never leaves it."""
+    and its head sum never leaves it. NUM_WARPS counts the row warps."""
     tile = m // 16
     repeat = tile // NUM_WARPS
     return tile % NUM_WARPS + NUM_WARPS * (repeat // 2), 16 * (repeat % 2) + m % 16
@@ -139,6 +170,209 @@ def _group_rows(
 
 
 @gluon.jit
+def _store_tile_scores(
+    query,
+    query_scales,
+    key,
+    key_scales,
+    head_weights,
+    logits,
+    row_offsets,
+    row_valid,
+    begins,
+    ends,
+    positions,
+    model_scale,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    MXFP4: gl.constexpr,
+):
+    """Store one key tile's head-weighted ReLU scores for a block of ROWS of
+    the group's rows at ``positions``, each row within its ``[begins, ends)``.
+    FP8 ``key_scales`` hold one FP32 scale per key."""
+    wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
+    out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N)
+    ROW_WARPS: gl.constexpr = _row_warps(NUM_WARPS, ROWS)
+    if MXFP4:
+        head_scores = gl.amd.cdna5.wmma_scaled(
+            query,
+            query_scales,
+            "e2m1",
+            key,
+            key_scales,
+            "e2m1",
+            gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
+        )
+    else:
+        head_scores = gl.amd.cdna5.wmma(
+            query,
+            key,
+            gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
+        )
+    head_scores = gl.maximum(head_scores, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    contributions = gl.reshape(
+        head_scores * head_weights[:, None],
+        [ROWS // ROW_WARPS, 2, ROW_WARPS, 16, BLOCK_N],
+    )
+    scores = gl.sum(gl.sum(contributions, axis=3), axis=1)
+    scores = gl.convert_layout(gl.reshape(scores, [ROWS, BLOCK_N]), out_layout)
+    if MXFP4:
+        scores = scores * model_scale
+    else:
+        scores = scores * (key_scales * model_scale)[None, :]
+    finite = (scores == scores) & (gl.abs(scores) != float("inf"))
+    scores = gl.where(finite, scores, -float("inf"))
+    gl.amd.cdna5.buffer_store(
+        scores,
+        logits,
+        row_offsets[:, None] + positions[None, :],
+        mask=row_valid[:, None]
+        & (positions[None, :] >= begins[:, None])
+        & (positions[None, :] < ends[:, None]),
+    )
+
+
+@gluon.jit
+def _issue_key_page(
+    code_desc,
+    scale_desc,
+    code_ring,
+    scale_ring,
+    slot,
+    page,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_ROWS: gl.constexpr,
+):
+    # The descriptors view the plane as rows of one key's code bytes, so a
+    # page is PAGE_ROWS of them: its keys' codes, then their scale words.
+    gl.amd.cdna5.tdm.async_load(code_desc, [page * PAGE_ROWS, 0], code_ring.index(slot))
+    gl.amd.cdna5.tdm.async_load(
+        scale_desc, [page * PAGE_ROWS + PAGE_SIZE, 0], scale_ring.index(slot)
+    )
+
+
+@gluon.jit
+def _query_block(
+    q,
+    q_scales,
+    weights,
+    request,
+    group_size,
+    num_rows,
+    stride_q_row,
+    stride_q_head,
+    stride_w_row,
+    stride_w_head,
+    stride_qs_row,
+    stride_qs_head,
+    BASE: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    MXFP4: gl.constexpr,
+):
+    """Return the query operand, its scales (MXFP4; FP8 has none and returns
+    the weights in their place) and the head weights of group rows ``[BASE,
+    BASE + ROWS)`` in the layouts :func:`_store_tile_scores` scores them in."""
+    operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64, ROWS)
+    wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
+    dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, operand_layout, k_width=16)
+    m_layout: gl.constexpr = gl.SliceLayout(1, wmma_layout)
+    ROW_WARPS: gl.constexpr = _row_warps(NUM_WARPS, ROWS)
+    KEY_BYTES: gl.constexpr = HEAD_DIM // 2 if MXFP4 else HEAD_DIM
+    GROUPS: gl.constexpr = HEAD_DIM // 32
+    q_load_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 16], [32 // (KEY_BYTES // 16), KEY_BYTES // 16], [NUM_WARPS, 1], [1, 0]
+    )
+    m = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, q_load_layout))
+    dims = gl.arange(0, KEY_BYTES, layout=gl.SliceLayout(0, q_load_layout))
+    q_local, q_heads = _query_heads(m, ROW_WARPS)
+    q_local += BASE
+    q_rows = request * group_size + q_local
+    q_valid = (q_local < group_size) & (q_rows < num_rows)
+    query = gl.amd.cdna5.buffer_load(
+        q,
+        (
+            q_rows[:, None] * stride_q_row
+            + q_heads[:, None] * stride_q_head
+            + dims[None, :]
+        ).to(gl.int32),
+        mask=q_valid[:, None],
+        other=0.0,
+    )
+    query = gl.convert_layout(query, dot_a_layout)
+    w_local, w_heads = _query_heads(gl.arange(0, ROWS * 32, layout=m_layout), ROW_WARPS)
+    w_local += BASE
+    w_rows = request * group_size + w_local
+    w_valid = (w_local < group_size) & (w_rows < num_rows)
+    head_weights = gl.amd.cdna5.buffer_load(
+        weights,
+        (w_rows * stride_w_row + w_heads * stride_w_head).to(gl.int32),
+        mask=w_valid,
+        other=0.0,
+    ).to(gl.float32)
+    if MXFP4:
+        query_scale_layout: gl.constexpr = gl.amd.cdna5.get_wmma_scale_layout(
+            dot_a_layout, [ROWS * 32, GROUPS]
+        )
+        s_local, s_heads = _query_heads(
+            gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, query_scale_layout)),
+            ROW_WARPS,
+        )
+        s_local += BASE
+        s_rows = request * group_size + s_local
+        s_valid = (s_local < group_size) & (s_rows < num_rows)
+        s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, query_scale_layout))
+        query_scales = gl.amd.cdna5.buffer_load(
+            q_scales,
+            (
+                (s_rows * stride_qs_row + s_heads * stride_qs_head)[:, None]
+                + s_groups[None, :]
+            ).to(gl.int32),
+            mask=s_valid[:, None],
+            other=0,
+        )
+    else:
+        # Positive FP8 query scales fold into the head weights; padding rows
+        # weigh nothing.
+        head_weights *= gl.amd.cdna5.buffer_load(
+            q_scales,
+            (w_rows * stride_qs_row + w_heads * stride_qs_head).to(gl.int32),
+            mask=w_valid,
+            other=0.0,
+        )
+        query_scales = head_weights
+    return query, query_scales, head_weights
+
+
+@gluon.jit
+def _pick_rows(
+    values,
+    BASE: gl.constexpr,
+    ROWS: gl.constexpr,
+    GROUP_ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Entries ``[BASE, BASE + ROWS)`` of the group's per-row ``values`` in the
+    row layout of a ROWS-row block's scores."""
+    pick_layout: gl.constexpr = gl.BlockedLayout(
+        [1, GROUP_ROWS], [32, 1], [NUM_WARPS, 1], [1, 0]
+    )
+    group = gl.convert_layout(values, gl.SliceLayout(0, pick_layout))
+    index = gl.arange(0, GROUP_ROWS, layout=gl.SliceLayout(0, pick_layout))
+    wanted = BASE + gl.arange(0, ROWS, layout=gl.SliceLayout(1, pick_layout))
+    picked = gl.sum(
+        gl.where(index[None, :] == wanted[:, None], group[None, :], 0), axis=1
+    )
+    return gl.convert_layout(
+        picked, gl.SliceLayout(1, _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N))
+    )
+
+
+@gluon.jit
 def _score_run(
     request,
     candidate_start,
@@ -174,21 +408,32 @@ def _score_run(
     NUM_WARPS: gl.constexpr,
     WORKSPACE: gl.constexpr,
     MXFP4: gl.constexpr,
+    code_desc=None,
+    scale_desc=None,
+    code_ring=None,
+    scale_ring=None,
+    TAIL_ROWS: gl.constexpr = 0,
 ):
     """Score request ``request``'s group rows over keys ``[candidate_start,
     candidate_end)``, each row storing the keys in its ``[begins, ends)``.
     MXFP4: ``q`` holds E2M1 code bytes, ``q_scales`` their UE8M0 scale bytes
     (strides in bytes), and ``index_k_fp8`` and ``index_k_scale`` the plane's
-    bytes."""
-    operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64)
-    wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64)
-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, operand_layout, k_width=16)
+    bytes.
+
+    With ``code_ring`` (mxfp4 page tiles, no WORKSPACE), TDM streams each
+    page's codes and scale words through the LDS rings of ``code_desc`` and
+    ``scale_desc`` blocks, every slot but the one being scored in flight;
+    otherwise each tile's keys are gathered straight into registers.
+
+    TAIL_ROWS > 0 (with ``code_ring``): the group has only ``ROWS // 2 +
+    TAIL_ROWS`` rows, so its first ROWS // 2 rows and the TAIL_ROWS after
+    them score as two blocks rather than as ROWS rows, of which the padding
+    would take a quarter or more of every tile's work."""
+    MAIN_ROWS: gl.constexpr = ROWS // 2 if TAIL_ROWS else ROWS
+    operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64, MAIN_ROWS)
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, operand_layout, k_width=16)
-    out_layout: gl.constexpr = gl.BlockedLayout(
-        [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
-    )
+    out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, MAIN_ROWS, BLOCK_N)
     col_layout: gl.constexpr = gl.SliceLayout(0, out_layout)
-    m_layout: gl.constexpr = gl.SliceLayout(1, wmma_layout)
     # A row's code bytes; an mxfp4 row also has one UE8M0 scale per group.
     KEY_BYTES: gl.constexpr = HEAD_DIM // 2 if MXFP4 else HEAD_DIM
     GROUPS: gl.constexpr = HEAD_DIM // 32
@@ -216,118 +461,15 @@ def _score_run(
         scale_base: gl.constexpr = (PAGE_SIZE * HEAD_DIM) // 4
         scale_page_units: gl.constexpr = PAGE_STRIDE_BYTES // 4
         scale_row_units: gl.constexpr = 1
-    # Every tile's key and scale offsets come from page lookups. Each tile's
-    # lookups are issued a tile ahead, the first before the query, so a tile
-    # waits on one round of loads (keys and scales together) rather than on
-    # the lookups before them.
-    key_offsets = _key_page_offsets(
-        pages,
-        candidate_start + key_columns,
-        candidate_start + key_columns < candidate_end,
-        table_row,
-        pages_stride,
-        PAGE_SIZE,
-        PAGE_STRIDE_BYTES,
-        KEY_BYTES,
-        WORKSPACE,
-    )
-    scale_offsets = _key_page_offsets(
-        pages,
-        candidate_start + scale_columns,
-        candidate_start + scale_columns < candidate_end,
-        table_row,
-        pages_stride,
-        PAGE_SIZE,
-        scale_page_units,
-        scale_row_units,
-        WORKSPACE,
-    )
-
-    q_load_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 16], [32 // (KEY_BYTES // 16), KEY_BYTES // 16], [NUM_WARPS, 1], [1, 0]
-    )
-    m = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, q_load_layout))
-    dims = gl.arange(0, KEY_BYTES, layout=gl.SliceLayout(0, q_load_layout))
-    q_local, q_heads = _query_heads(m, NUM_WARPS)
-    q_rows = request * group_size + q_local
-    q_valid = (q_local < group_size) & (q_rows < num_rows)
-    query = gl.amd.cdna5.buffer_load(
-        q,
-        (
-            q_rows[:, None] * stride_q_row
-            + q_heads[:, None] * stride_q_head
-            + dims[None, :]
-        ).to(gl.int32),
-        mask=q_valid[:, None],
-        other=0.0,
-    )
-    query = gl.convert_layout(query, dot_a_layout)
-    w_local, w_heads = _query_heads(gl.arange(0, ROWS * 32, layout=m_layout), NUM_WARPS)
-    w_rows = request * group_size + w_local
-    w_valid = (w_local < group_size) & (w_rows < num_rows)
-    head_weights = gl.amd.cdna5.buffer_load(
-        weights,
-        (w_rows * stride_w_row + w_heads * stride_w_head).to(gl.int32),
-        mask=w_valid,
-        other=0.0,
-    ).to(gl.float32)
-    if MXFP4:
-        query_scale_layout: gl.constexpr = gl.amd.cdna5.get_wmma_scale_layout(
-            dot_a_layout, [ROWS * 32, GROUPS]
-        )
-        s_local, s_heads = _query_heads(
-            gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, query_scale_layout)),
-            NUM_WARPS,
-        )
-        s_rows = request * group_size + s_local
-        s_valid = (s_local < group_size) & (s_rows < num_rows)
-        s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, query_scale_layout))
-        query_scales = gl.amd.cdna5.buffer_load(
-            q_scales,
-            (
-                (s_rows * stride_qs_row + s_heads * stride_qs_head)[:, None]
-                + s_groups[None, :]
-            ).to(gl.int32),
-            mask=s_valid[:, None],
-            other=0,
-        )
-    else:
-        # Positive FP8 query scales fold into the head weights; padding rows
-        # weigh nothing.
-        head_weights *= gl.amd.cdna5.buffer_load(
-            q_scales,
-            (w_rows * stride_qs_row + w_heads * stride_qs_head).to(gl.int32),
-            mask=w_valid,
-            other=0.0,
-        )
-
-    row_offsets = rows * logits_stride
-    for tile_start in range(candidate_start, candidate_end, BLOCK_N):
-        key_valid = tile_start + key_columns < candidate_end
-        positions = tile_start + columns
-        valid = positions < candidate_end
-        key = gl.amd.cdna5.buffer_load(
-            index_k_fp8,
-            key_offsets[None, :] + key_dims,
-            mask=key_valid[None, :],
-            other=0.0,
-        )
-        if MXFP4:
-            key_scales = gl.amd.cdna5.buffer_load(
-                index_k_scale,
-                scale_base + scale_offsets[:, None] + scale_groups,
-                mask=(tile_start + scale_columns < candidate_end)[:, None],
-                other=0,
-            )
-        else:
-            key_scales = gl.amd.cdna5.buffer_load(
-                index_k_scale, scale_base + scale_offsets, mask=valid, other=0.0
-            )
-        next_start = tile_start + BLOCK_N
+    if code_ring is None:
+        # Every tile's key and scale offsets come from page lookups. Each
+        # tile's lookups are issued a tile ahead, the first before the query,
+        # so a tile waits on one round of loads (keys and scales together)
+        # rather than on the lookups before them.
         key_offsets = _key_page_offsets(
             pages,
-            next_start + key_columns,
-            next_start + key_columns < candidate_end,
+            candidate_start + key_columns,
+            candidate_start + key_columns < candidate_end,
             table_row,
             pages_stride,
             PAGE_SIZE,
@@ -337,8 +479,8 @@ def _score_run(
         )
         scale_offsets = _key_page_offsets(
             pages,
-            next_start + scale_columns,
-            next_start + scale_columns < candidate_end,
+            candidate_start + scale_columns,
+            candidate_start + scale_columns < candidate_end,
             table_row,
             pages_stride,
             PAGE_SIZE,
@@ -346,43 +488,236 @@ def _score_run(
             scale_row_units,
             WORKSPACE,
         )
-        if MXFP4:
-            head_scores = gl.amd.cdna5.wmma_scaled(
+    else:
+        gl.static_assert(MXFP4 and not WORKSPACE, "the TDM ring streams mxfp4 pages")
+        gl.static_assert(BLOCK_N == PAGE_SIZE, "a ring tile is one page")
+        RING: gl.constexpr = code_ring.shape[0]
+        PAGE_ROWS: gl.constexpr = PAGE_STRIDE_BYTES // KEY_BYTES
+        num_tiles = (candidate_end - candidate_start + BLOCK_N - 1) // BLOCK_N
+        page_ids = pages + table_row * pages_stride + candidate_start // PAGE_SIZE
+        # Slots past the run load page 0, so every tile waits on the same
+        # count of outstanding loads.
+        for ahead in gl.static_range(RING - 1):
+            _issue_key_page(
+                code_desc,
+                scale_desc,
+                code_ring,
+                scale_ring,
+                ahead,
+                gl.load(page_ids + ahead, mask=ahead < num_tiles, other=0),
+                PAGE_SIZE,
+                PAGE_ROWS,
+            )
+        # Page ids are read two tiles before their loads are issued.
+        next_page = gl.load(page_ids + RING - 1, mask=RING - 1 < num_tiles, other=0)
+        later_page = gl.load(page_ids + RING, mask=RING < num_tiles, other=0)
+
+    query, query_scales, head_weights = _query_block(
+        q,
+        q_scales,
+        weights,
+        request,
+        group_size,
+        num_rows,
+        stride_q_row,
+        stride_q_head,
+        stride_w_row,
+        stride_w_head,
+        stride_qs_row,
+        stride_qs_head,
+        0,
+        MAIN_ROWS,
+        BLOCK_N,
+        HEAD_DIM,
+        NUM_WARPS,
+        MXFP4,
+    )
+    row_offsets = rows * logits_stride
+    if TAIL_ROWS:
+        gl.static_assert(code_ring is not None, "a tail block scores ring tiles")
+        tail_query, tail_query_scales, tail_weights = _query_block(
+            q,
+            q_scales,
+            weights,
+            request,
+            group_size,
+            num_rows,
+            stride_q_row,
+            stride_q_head,
+            stride_w_row,
+            stride_w_head,
+            stride_qs_row,
+            stride_qs_head,
+            MAIN_ROWS,
+            TAIL_ROWS,
+            BLOCK_N,
+            HEAD_DIM,
+            NUM_WARPS,
+            MXFP4,
+        )
+        tail_offsets = _pick_rows(
+            row_offsets, MAIN_ROWS, TAIL_ROWS, ROWS, BLOCK_N, NUM_WARPS
+        )
+        tail_valid = (
+            _pick_rows(
+                row_valid.to(gl.int32), MAIN_ROWS, TAIL_ROWS, ROWS, BLOCK_N, NUM_WARPS
+            )
+            != 0
+        )
+        tail_begins = _pick_rows(begins, MAIN_ROWS, TAIL_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+        tail_ends = _pick_rows(ends, MAIN_ROWS, TAIL_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+        tail_columns = gl.arange(
+            0,
+            BLOCK_N,
+            layout=gl.SliceLayout(0, _rows_out_layout(NUM_WARPS, TAIL_ROWS, BLOCK_N)),
+        )
+        row_offsets = _pick_rows(row_offsets, 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+        row_valid = (
+            _pick_rows(row_valid.to(gl.int32), 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+            != 0
+        )
+        begins = _pick_rows(begins, 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+        ends = _pick_rows(ends, 0, MAIN_ROWS, ROWS, BLOCK_N, NUM_WARPS)
+    if code_ring is not None:
+        raw_scale_layout: gl.constexpr = gl.BlockedLayout(
+            [1, KEY_BYTES // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
+        )
+        for tile in range(num_tiles):
+            # The slot refilled held the previous tile, already scored.
+            _issue_key_page(
+                code_desc,
+                scale_desc,
+                code_ring,
+                scale_ring,
+                (tile + RING - 1) % RING,
+                next_page,
+                PAGE_SIZE,
+                PAGE_ROWS,
+            )
+            next_page = later_page
+            later_page = gl.load(
+                page_ids + tile + RING + 1,
+                mask=tile + RING + 1 < num_tiles,
+                other=0,
+            )
+            gl.amd.cdna5.tdm.async_wait(2 * (RING - 1))
+            slot = tile % RING
+            key = code_ring.index(slot).permute([1, 0]).load(layout=dot_b_layout)
+            raw_scales = gl.reshape(
+                scale_ring.index(slot).load(raw_scale_layout), [BLOCK_N, GROUPS]
+            )
+            key_scales = gl.convert_layout(raw_scales, key_scale_layout)
+            tile_start = candidate_start + tile * BLOCK_N
+            _store_tile_scores(
                 query,
                 query_scales,
-                "e2m1",
                 key,
                 key_scales,
-                "e2m1",
-                gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
+                head_weights,
+                logits,
+                row_offsets,
+                row_valid,
+                begins,
+                ends,
+                tile_start + columns,
+                model_scale,
+                MAIN_ROWS,
+                BLOCK_N,
+                NUM_WARPS,
+                MXFP4,
             )
-        else:
-            head_scores = gl.amd.cdna5.wmma(
+            if TAIL_ROWS:
+                tail_operand_layout: gl.constexpr = _rows_wmma_layout(
+                    NUM_WARPS, 64, TAIL_ROWS
+                )
+                tail_key_layout: gl.constexpr = gl.DotOperandLayout(
+                    1, tail_operand_layout, k_width=16
+                )
+                tail_scale_layout: gl.constexpr = gl.amd.cdna5.get_wmma_scale_layout(
+                    tail_key_layout, [BLOCK_N, GROUPS]
+                )
+                _store_tile_scores(
+                    tail_query,
+                    tail_query_scales,
+                    code_ring.index(slot).permute([1, 0]).load(layout=tail_key_layout),
+                    gl.convert_layout(raw_scales, tail_scale_layout),
+                    tail_weights,
+                    logits,
+                    tail_offsets,
+                    tail_valid,
+                    tail_begins,
+                    tail_ends,
+                    tile_start + tail_columns,
+                    model_scale,
+                    TAIL_ROWS,
+                    BLOCK_N,
+                    NUM_WARPS,
+                    MXFP4,
+                )
+        gl.amd.cdna5.tdm.async_wait(0)
+    else:
+        for tile_start in range(candidate_start, candidate_end, BLOCK_N):
+            key_valid = tile_start + key_columns < candidate_end
+            positions = tile_start + columns
+            valid = positions < candidate_end
+            key = gl.amd.cdna5.buffer_load(
+                index_k_fp8,
+                key_offsets[None, :] + key_dims,
+                mask=key_valid[None, :],
+                other=0.0,
+            )
+            if MXFP4:
+                key_scales = gl.amd.cdna5.buffer_load(
+                    index_k_scale,
+                    scale_base + scale_offsets[:, None] + scale_groups,
+                    mask=(tile_start + scale_columns < candidate_end)[:, None],
+                    other=0,
+                )
+            else:
+                key_scales = gl.amd.cdna5.buffer_load(
+                    index_k_scale, scale_base + scale_offsets, mask=valid, other=0.0
+                )
+            next_start = tile_start + BLOCK_N
+            key_offsets = _key_page_offsets(
+                pages,
+                next_start + key_columns,
+                next_start + key_columns < candidate_end,
+                table_row,
+                pages_stride,
+                PAGE_SIZE,
+                PAGE_STRIDE_BYTES,
+                KEY_BYTES,
+                WORKSPACE,
+            )
+            scale_offsets = _key_page_offsets(
+                pages,
+                next_start + scale_columns,
+                next_start + scale_columns < candidate_end,
+                table_row,
+                pages_stride,
+                PAGE_SIZE,
+                scale_page_units,
+                scale_row_units,
+                WORKSPACE,
+            )
+            _store_tile_scores(
                 query,
+                query_scales if MXFP4 else None,
                 key,
-                gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
+                key_scales,
+                head_weights,
+                logits,
+                row_offsets,
+                row_valid,
+                begins,
+                ends,
+                positions,
+                model_scale,
+                MAIN_ROWS,
+                BLOCK_N,
+                NUM_WARPS,
+                MXFP4,
             )
-        head_scores = gl.maximum(head_scores, 0.0, propagate_nan=tl.PropagateNan.ALL)
-        contributions = gl.reshape(
-            head_scores * head_weights[:, None],
-            [ROWS // NUM_WARPS, 2, NUM_WARPS, 16, BLOCK_N],
-        )
-        scores = gl.sum(gl.sum(contributions, axis=3), axis=1)
-        scores = gl.convert_layout(gl.reshape(scores, [ROWS, BLOCK_N]), out_layout)
-        if MXFP4:
-            scores = scores * model_scale
-        else:
-            scores = scores * (key_scales * model_scale)[None, :]
-        finite = (scores == scores) & (gl.abs(scores) != float("inf"))
-        scores = gl.where(finite, scores, -float("inf"))
-        gl.amd.cdna5.buffer_store(
-            scores,
-            logits,
-            row_offsets[:, None] + positions[None, :],
-            mask=row_valid[:, None]
-            & (positions[None, :] >= begins[:, None])
-            & (positions[None, :] < ends[:, None]),
-        )
 
 
 @gluon.jit(do_not_specialize=("num_rows", "width", "group_size"))
@@ -491,7 +826,9 @@ def _owned_rows_logits_kernel(
     )
 
 
-@gluon.jit(do_not_specialize=("num_rows", "num_requests", "width", "group_size"))
+@gluon.jit(
+    do_not_specialize=("num_rows", "num_requests", "width", "group_size", "plane_rows")
+)
 def _balanced_rows_logits_kernel(
     q,
     q_scales,
@@ -505,6 +842,7 @@ def _balanced_rows_logits_kernel(
     num_requests,
     width,
     group_size,
+    plane_rows,
     stride_q_row,
     stride_q_head,
     stride_w_row,
@@ -523,14 +861,50 @@ def _balanced_rows_logits_kernel(
     SEQ_LENS: gl.constexpr,
     REQUESTS: gl.constexpr,
     MXFP4: gl.constexpr,
+    KEY_RING: gl.constexpr = 0,
+    TAIL_ROWS: gl.constexpr = 0,
 ):
     # Every program scores an equal share of all requests' key tiles, taken
     # in request order, so a share may finish one request's span and start
     # the next: a long request no longer holds the launch on its own
     # programs. Rows and pages as in _owned_rows_logits_kernel without
     # WORKSPACE. Each warp holds the whole per-request vector, so its scan
-    # and sums stay within the warp.
+    # and sums stay within the warp. KEY_RING > 0 streams mxfp4 page tiles
+    # through that many LDS slots; ``plane_rows`` counts the plane's rows of
+    # one key's code bytes.
     program = gl.program_id(0)
+    if KEY_RING > 0:
+        KEY_BYTES: gl.constexpr = HEAD_DIM // 2
+        SCALE_ROWS: gl.constexpr = PAGE_SIZE * (HEAD_DIM // 32) // KEY_BYTES
+        code_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[KEY_BYTES, 16]], [PAGE_SIZE, KEY_BYTES], [1, 0]
+        )
+        scale_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        code_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+            base=index_k_fp8,
+            shape=(plane_rows, KEY_BYTES),
+            strides=(KEY_BYTES, 1),
+            block_shape=(PAGE_SIZE, KEY_BYTES),
+            layout=code_layout,
+        )
+        scale_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+            base=index_k_fp8,
+            shape=(plane_rows, KEY_BYTES),
+            strides=(KEY_BYTES, 1),
+            block_shape=(SCALE_ROWS, KEY_BYTES),
+            layout=scale_layout,
+        )
+        code_ring = gl.allocate_shared_memory(
+            gl.uint8, [KEY_RING, PAGE_SIZE, KEY_BYTES], code_layout
+        )
+        scale_ring = gl.allocate_shared_memory(
+            gl.uint8, [KEY_RING, SCALE_ROWS, KEY_BYTES], scale_layout
+        )
+    else:
+        code_desc = None
+        scale_desc = None
+        code_ring = None
+        scale_ring = None
     vector_layout: gl.constexpr = gl.BlockedLayout(
         [REQUESTS // 32], [32], [NUM_WARPS], [0]
     )
@@ -639,6 +1013,11 @@ def _balanced_rows_logits_kernel(
                 NUM_WARPS,
                 False,
                 MXFP4,
+                code_desc,
+                scale_desc,
+                code_ring,
+                scale_ring,
+                TAIL_ROWS,
             )
         before += (span_end + BLOCK_N - 1) // BLOCK_N
 
@@ -751,10 +1130,13 @@ def _launch_rows_logits(
     device_index = q.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    programs = _PROGRAMS_PER_CU * _device_compute_units(device_index)
     operands, q_scale_strides, row_bytes, mxfp4 = _plane_inputs(
         q, q_scales, index_k_cache
     )
+    ring = mxfp4 and group_size == 6 and requests >= _RING_MIN_REQUESTS
+    programs = (
+        _RING_PROGRAMS_PER_CU if ring else _PROGRAMS_PER_CU
+    ) * _device_compute_units(device_index)
     inputs = (*operands, weights)
     scalars = (
         q.stride(0),
@@ -795,6 +1177,8 @@ def _launch_rows_logits(
             **meta,
         )
     else:
+        if ring:
+            meta.update(BLOCK_N=page_size, KEY_RING=_KEY_RING, TAIL_ROWS=2)
         _balanced_rows_logits_kernel[(programs,)](
             *inputs,
             lengths,
@@ -804,6 +1188,7 @@ def _launch_rows_logits(
             requests,
             width,
             group_size,
+            index_k_cache.numel() // (_HEAD_DIM // 2),
             *scalars,
             REQUESTS=max(32, triton.next_power_of_2(requests)),
             **meta,
