@@ -194,9 +194,13 @@ def test_a_provider_that_finds_no_mooncake_library_does_not_start(
         stop=threading.Event(),
     )
     monkeypatch.delenv("TOKENSPEED_MOONCAKE_LIBRARY", raising=False)
-    # No tokenspeed-mooncake is installed: the import system finds no package.
+    # No Mooncake build is installed: the import system finds no package.
     monkeypatch.setitem(sys.modules, "mooncake", None)
-    with pytest.raises(RuntimeError, match="provider needs tokenspeed-mooncake"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"provider needs tokenspeed-mooncake \(CUDA\) or "
+        r"tokenspeed-mooncake-rocm \(ROCm\)",
+    ):
         run_provider(**provider)
     # A Mooncake package without the library.
     (tmp_path / "mooncake").mkdir()

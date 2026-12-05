@@ -176,20 +176,24 @@ def mooncake_protocol() -> str:
 
 def mooncake_library() -> str:
     """The Mooncake library the host loads: ``TOKENSPEED_MOONCAKE_LIBRARY``,
-    else the one the tokenspeed-mooncake wheel installs."""
+    else the one the installed Mooncake wheel ships."""
     override = envs.TOKENSPEED_MOONCAKE_LIBRARY.get()
     if override:
         return override
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
-        raise RuntimeError("PD on the Rust engine host needs tokenspeed-mooncake")
+        raise RuntimeError(
+            "PD on the Rust engine host needs tokenspeed-mooncake (CUDA) or "
+            "tokenspeed-mooncake-rocm (ROCm)"
+        )
     path = os.path.join(
         spec.submodule_search_locations[0], "libtokenspeed_transfer_engine.so"
     )
     if not os.path.exists(path):
         raise RuntimeError(
-            f"{path} is missing: PD on the Rust engine host needs a "
-            "tokenspeed-mooncake build with the TokenSpeed C entry points"
+            f"{path} is missing: PD on the Rust engine host needs a Mooncake "
+            "build with the TokenSpeed C entry points, such as "
+            "tokenspeed-mooncake (CUDA) or tokenspeed-mooncake-rocm (ROCm)"
         )
     return path
 
