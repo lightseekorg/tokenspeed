@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "cache/core/cache_config.h"
+#include "cache/core/cache_types.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -300,6 +301,11 @@ struct SchedulerConfig {
     // D role: maximum Submitted prompts admitted remotely into plan.remote_prefill
     // in one scheduling round (default 1; positive, > 1 for D role only).
     std::int32_t max_remote_admissions_per_round{1};
+    // Device physical placement policy for eligible packed non-State groups
+    // (docs/design/cache-concepts.md). Defaults to kHoleFirst; set to
+    // kRequestAware to opt into ParentAffinity placement. Lives on
+    // SchedulerConfig so mirrored ranks place identically.
+    BlockPlacementPolicy block_placement_policy{BlockPlacementPolicy::kHoleFirst};
 
     // The single validation entry point for a scheduler configuration: every
     // scheduler scalar, every group's own invariants, and the cross-checks

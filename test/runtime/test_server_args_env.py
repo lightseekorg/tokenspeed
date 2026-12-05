@@ -464,3 +464,31 @@ def test_gds_refuses_disabled_prefix_cache(flags):
         ["--model", "x", "--disable-prefix-caching", "--disable-kvstore"]
     )
     assert not args.enable_prefix_caching
+
+
+@pytest.mark.parametrize("policy", ["hole-first", "request-aware"])
+def test_block_placement_policy_is_preserved_from_cli_and_programmatic_args(policy):
+    cli_args = prepare_server_args(["--model", "x", "--block-placement-policy", policy])
+    direct_args = ServerArgs(model="x", block_placement_policy=policy)
+    assert (
+        cli_args.block_placement_policy == direct_args.block_placement_policy == policy
+    )
+
+
+def test_block_placement_policy_defaults_to_hole_first():
+    assert prepare_server_args(["--model", "x"]).block_placement_policy == "hole-first"
+    assert ServerArgs(model="x").block_placement_policy == "hole-first"
+
+
+@pytest.mark.parametrize(
+    "policy", ["unknown", "HoleFirst", "RequestAware", "hole_first", "request_aware"]
+)
+def test_block_placement_policy_rejects_unsupported_selection(policy):
+    with pytest.raises(ValueError, match="--block-placement-policy"):
+        ServerArgs(model="x", block_placement_policy=policy)
+    with pytest.raises(SystemExit):
+        prepare_server_args(["--model", "x", "--block-placement-policy", policy])
+    args = ServerArgs(model="x")
+    args.block_placement_policy = policy
+    with pytest.raises(ValueError, match="--block-placement-policy"):
+        args.validate()

@@ -263,6 +263,7 @@ def test_load_back_acks_become_payloads():
 def _config(**overrides):
     fields = dict(
         prefix_cache_evict_policy="lru",
+        block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         num_device_pages=32,

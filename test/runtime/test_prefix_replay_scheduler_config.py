@@ -24,6 +24,7 @@ def _make_config(*, prefix_replay_tokens: int | None = None):
         kwargs["prefix_replay_tokens"] = prefix_replay_tokens
     return make_config(
         prefix_cache_evict_policy="lru",
+        block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         num_device_pages=32,
@@ -156,6 +157,7 @@ def test_resolve_dspark_prefix_replay_rejects_unsupported_cache_modes(
 def test_make_config_preserves_explicit_l3_storage(enable_l3_storage: bool) -> None:
     config = make_config(
         prefix_cache_evict_policy="lru",
+        block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         num_device_pages=32,
