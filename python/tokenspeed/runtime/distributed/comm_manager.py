@@ -857,6 +857,46 @@ class CommManager:
             )
         return hidden_states, residual
 
+    def input_reduce_norm_group_fp8(
+        self,
+        hidden_states: torch.Tensor | DeferredMoECombine,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """``input_reduce_norm`` for a layer whose first projection takes rows
+        its producer quantized (``takes_group_fp8_rows``): a fused all-reduce
+        + norm also returns the normalized rows as E4M3 codes and FP32
+        per-128-column scales.
+
+        Returns ``(hidden_states, residual, (codes, scales))``, with None in
+        place of the pair where no fused kernel ran (the first layer, an
+        unfused boundary, a launch past the fusion's token limit, a
+        one-rank group); the projection then quantizes the BF16 rows.
+        """
+        norm = self.input_layernorm
+        if isinstance(hidden_states, DeferredMoECombine):
+            fused = norm.forward_with_moe_combine_allreduce_fusion_group_fp8(
+                self.mapping.attn.tp_rank,
+                self.mapping.attn.tp_group,
+                hidden_states.route_outputs,
+                hidden_states.route_weights,
+                hidden_states.shared_outputs,
+                residual,
+            )
+            if fused is not None:
+                return fused
+            hidden_states = hidden_states.finalize()
+        elif residual is None or self.layer_boundary_norm == "unfused":
+            return (*self.input_reduce_norm(hidden_states, residual), None)
+        if self.should_fuse(hidden_states.shape[0]):
+            return norm.forward_with_allreduce_fusion_group_fp8(
+                self.mapping.attn.tp_rank,
+                self.mapping.attn.tp_group,
+                hidden_states,
+                residual,
+            )
+        hidden_states, residual = norm(hidden_states, residual)
+        return hidden_states, residual, None
+
     def intra_layer_add_norm(self, hidden_states: torch.Tensor, residual: torch.Tensor):
         """An add+norm inside a physical layer on ``input_layernorm`` (LongCat's
         second attention branch). Not a layer boundary, so it keeps the fused

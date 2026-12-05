@@ -3564,8 +3564,9 @@ def _recording_dsa_core(calls: list, *, write_rows: int, gather: bool):
         )
 
     class Indexer:
-        def __call__(self, hidden_states, q_norm, positions):
-            record("indexer", hidden_states, q_norm, positions)
+        def __call__(self, hidden_states, q_norm, positions, q_norm_fp8):
+            # q_norm_fp8: q_norm as its producer quantized it, narrowed with it.
+            record("indexer", hidden_states, q_norm, positions, q_norm_fp8)
             return GlmDsaIndexerOutput(
                 query=q_norm * 2,
                 key=hidden_states[:, :8],

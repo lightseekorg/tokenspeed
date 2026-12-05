@@ -49,6 +49,7 @@ from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
@@ -1885,9 +1886,25 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         residual: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden_states, residual = self.comm_manager.input_reduce_norm(
-            hidden_states, residual
+        attn_inputs = {}
+        rows = (
+            hidden_states.num_tokens
+            if isinstance(hidden_states, DeferredMoECombine)
+            else hidden_states.shape[0]
         )
+        if self.attention_takes_group_fp8_rows(rows):
+            # The input norm also hands the first projection its rows quantized.
+            hidden_states, residual, hidden_fp8 = (
+                self.comm_manager.input_reduce_norm_group_fp8(hidden_states, residual)
+            )
+            # A frozen dataclass: the breakable graph rebinds its tensors.
+            attn_inputs["hidden_fp8"] = (
+                None if hidden_fp8 is None else GroupFp8Rows(*hidden_fp8)
+            )
+        else:
+            hidden_states, residual = self.comm_manager.input_reduce_norm(
+                hidden_states, residual
+            )
         capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)
         # The attention runs its own communication.
         hidden_states = self.self_attn(
@@ -1895,12 +1912,20 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             hidden_states=hidden_states,
             ctx=ctx,
             comm_manager=self.comm_manager,
+            **attn_inputs,
         )
         residual = self.narrow_residual(residual, ctx)
         hidden_states, residual = self.comm_manager.post_attn_reduce_norm(
             hidden_states, residual, ctx
         )
         return hidden_states, residual
+
+    def attention_takes_group_fp8_rows(self, rows: int) -> bool:
+        """Whether the attention's first projection takes the input norm's
+        ``rows`` rows quantized per 128 columns (a ``hidden_fp8`` attention
+        argument, ``GroupFp8Rows``). The attention's GEMM quantizes them
+        otherwise; GLM DSA layers override this."""
+        return False
 
     def forward_idle_attn(
         self,
