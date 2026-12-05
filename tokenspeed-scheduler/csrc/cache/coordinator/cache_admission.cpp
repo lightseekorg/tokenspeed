@@ -149,6 +149,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
                                                   std::optional<CopyInPoint> copy_in_point,
                                                   std::optional<std::uint64_t> request_access_epoch,
                                                   const std::string& session_id, const std::string& cache_group_id) {
+    const RecoveryIndex::MutationBatch updates{store_.RecoveryDependencies()};
     if (request_access_epoch.has_value()) {
         _assert(*request_access_epoch > 0 && *request_access_epoch <= history_.LatestAccessEpoch(),
                 "request access epoch was not issued by this coordinator");

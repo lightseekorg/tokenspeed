@@ -25,11 +25,12 @@
 #include <limits>
 #include <optional>
 #include <span>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "cache/coordinator/recovery_index.h"
+#include "cache/prefix/flat_pointer_index.h"
+#include "core/profile_span.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -42,31 +43,48 @@ struct RecoveryInterval {
 // history/window path becomes O(log(leaves)) intervals, not one edge per KV.
 // Coordinates are plan-local; cache residency and dependencies remain indexed.
 class RecoveryLayout {
+    struct KeyOf {
+        const CacheKey& operator()(const CacheKey* key) const { return *key; }
+    };
+
 public:
-    explicit RecoveryLayout(std::span<const RecoveryIndex::Leaf> leaves) : positions_(leaves.size()) {
+    explicit RecoveryLayout(std::vector<RecoveryIndex::Leaf> leaves) : positions_(leaves.size()), by_key_{nullptr} {
+        ProfileSpan profile_span{"RecoveryLayout::Build"};
         const auto n = leaves.size();
-        std::vector<std::vector<std::size_t>> children(n);
+        // Preserve child order without allocating a vector for every KV leaf.
+        std::vector<std::size_t> first_child(n, n), last_child(n, n), next_sibling(n, n);
         parents_.assign(n, n);
         heads_.resize(n);
-        for (std::size_t i = 0; i < n; ++i) by_key_.emplace(leaves[i].key, i);
+        // The index points into keys_, so keep these addresses stable.
+        keys_.reserve(n);
+        for (auto& leaf : leaves) {
+            const auto& key = keys_.emplace_back(std::move(leaf.key));
+            by_key_.FindOrInsert(key, [&] { return &key; });
+        }
         std::vector<std::size_t> roots;
         for (std::size_t i = 0; i < n; ++i) {
-            auto parent = leaves[i].previous ? by_key_.find(*leaves[i].previous) : by_key_.end();
-            if (parent == by_key_.end())
+            const auto* parent = leaves[i].previous ? by_key_.Find(*leaves[i].previous) : nullptr;
+            if (!parent)
                 roots.push_back(i);
             else {
-                parents_[i] = parent->second;
-                children[parent->second].push_back(i);
+                const auto p = static_cast<std::size_t>(parent - keys_.data());
+                parents_[i] = p;
+                if (first_child[p] == n)
+                    first_child[p] = i;
+                else
+                    next_sibling[last_child[p]] = i;
+                last_child[p] = i;
             }
         }
         std::vector<std::size_t> order = roots;
+        order.reserve(n);
         for (std::size_t i = 0; i < order.size(); ++i)
-            order.insert(order.end(), children[order[i]].begin(), children[order[i]].end());
+            for (auto child = first_child[order[i]]; child != n; child = next_sibling[child]) order.push_back(child);
         FatalCheck(order.size() == n, "recovery dependencies form a forest");
         std::vector<std::size_t> sizes(n, 1), heavy(n, n);
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const auto v = *it;
-            for (auto child : children[v]) {
+            for (auto child = first_child[v]; child != n; child = next_sibling[child]) {
                 sizes[v] += sizes[child];
                 if (heavy[v] == n || sizes[child] > sizes[heavy[v]]) heavy[v] = child;
             }
@@ -80,24 +98,27 @@ public:
             for (; v != n; v = heavy[v]) {
                 heads_[v] = head;
                 positions_[v] = position++;
-                for (auto child : children[v])
+                for (auto child = first_child[v]; child != n; child = next_sibling[child])
                     if (child != heavy[v]) stack.emplace_back(child, child);
             }
         }
-        keys_.resize(n);
-        for (std::size_t i = 0; i < n; ++i) keys_[positions_[i]] = leaves[i].key;
+        indices_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) indices_[positions_[i]] = i;
     }
+    RecoveryLayout(const RecoveryLayout&) = delete;
+    RecoveryLayout& operator=(const RecoveryLayout&) = delete;
+
     std::size_t Size() const { return positions_.size(); }
-    const CacheKey& KeyAt(std::size_t position) const { return keys_[position]; }
+    const CacheKey& KeyAt(std::size_t position) const { return keys_[indices_[position]]; }
     std::optional<std::size_t> Position(const CacheKey& key) const {
-        const auto it = by_key_.find(key);
-        return it == by_key_.end() ? std::nullopt : std::optional{positions_[it->second]};
+        const auto* found = by_key_.Find(key);
+        return found ? std::optional{positions_[static_cast<std::size_t>(found - keys_.data())]} : std::nullopt;
     }
     std::vector<RecoveryInterval> Intervals(std::span<const RecoveryIndex::Path> paths) const {
         std::vector<RecoveryInterval> result;
         for (const auto& path : paths) {
-            const auto first = by_key_.at(path.first);
-            auto last = by_key_.at(path.last);
+            const auto first = indexOf(path.first);
+            auto last = indexOf(path.last);
             while (heads_[first] != heads_[last]) {
                 result.push_back({positions_[heads_[last]], positions_[last] + 1});
                 last = parents_[heads_[last]];
@@ -119,9 +140,14 @@ public:
     }
 
 private:
-    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> by_key_;
-    std::vector<std::size_t> positions_, parents_, heads_;
+    std::size_t indexOf(const CacheKey& key) const {
+        const auto* found = by_key_.Find(key);
+        FatalCheck(found != nullptr, "a selected recovery path has an indexed endpoint");
+        return static_cast<std::size_t>(found - keys_.data());
+    }
+    std::vector<std::size_t> positions_, parents_, heads_, indices_;
     std::vector<CacheKey> keys_;
+    FlatPointerIndex<const CacheKey*, CacheKey, KeyOf, CacheKeyHash> by_key_;
 };
 
 // Count and XOR of live users over the layout. Lazy range subtraction skips

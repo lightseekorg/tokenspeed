@@ -320,6 +320,7 @@ std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(std::span<
 std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(const PlannedEviction& plan, bool write_back,
                                                                       const VictimReasons& reasons) {
     if (!plan.gds) return EvictPlanned(plan.victims, write_back, reasons);
+    const RecoveryIndex::MutationBatch updates{store_.RecoveryDependencies()};
     const auto& commit = *plan.gds;
     if (commit.tiered) prepareTieredPlan(*commit.tiered);
     for (const auto& hash : commit.fresh_rejections) store_.Checkpoints().RejectFreshProduction(hash);

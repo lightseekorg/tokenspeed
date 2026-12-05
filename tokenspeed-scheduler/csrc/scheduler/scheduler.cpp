@@ -560,14 +560,25 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
         pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }
 
-    // With prefix caching, every first admission reads the prompt's page
-    // hashes (the request keeps them). Hash them in the round the request
-    // arrives, not in the prefill round, which admits many long prompts at
-    // once. Without it, admission hashes nothing, and neither does this. Only
-    // a batch that passed validation is hashed, so a rejected one stays cheap.
+    // Overlap long GDS prompt preparation with control-plane work already
+    // ahead of admission. Only validated requests can enqueue. A full
+    // queue keeps the ordinary eager hashing path and an unfinished job
+    // never delays a probe.
     if (!config_.disable_prefix_cache) {
-        for (const std::unique_ptr<Request>& request : pending_requests) {
-            request->PromptPrefixHashes();
+        constexpr std::size_t min_async_prompt_tokens = 8192;
+        for (std::size_t i = 0; i < pending_requests.size(); ++i) {
+            Request& request = *pending_requests[i];
+            const auto& tokens = request_specs[i].tokens;
+            if (coordinator_.Store().UsesGds() && tokens.size() >= min_async_prompt_tokens) {
+                if (!prompt_preparation_) {
+                    prompt_preparation_.emplace(coordinator_.Prober());
+                }
+                if (prompt_preparation_->Submit(request, tokens, config_.prefix_granularity,
+                                                config_.role == Role::kD)) {
+                    continue;
+                }
+            }
+            request.PromptPrefixHashes();
         }
     }
 
@@ -934,8 +945,16 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // Boundary publications of live requests: their owners hold the pages,
         // and the ticket pins them until the ACK, so the copy stays off the
         // forward's critical path.
-        if (auto store =
-                tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication)) {
+        // Bound the cost of optional mirrors and their source pins. Drain
+        // after required admissions so publication cannot hold up choosing
+        // this round's work or reserve pages ahead of a waiting request.
+        constexpr std::size_t candidates_per_round = 2048;
+        constexpr std::size_t blocks_in_flight = 4096;
+        auto store =
+            buffersLocalHostStores()
+                ? tier_transfers_.StartOptionalStores(candidates_per_round, blocks_in_flight)
+                : tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+        if (store) {
             write_back_operations.push_back(std::move(*store));
         }
     }

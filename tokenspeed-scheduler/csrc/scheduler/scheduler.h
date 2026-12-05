@@ -55,6 +55,7 @@
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
 #include "scheduler/prefill_policy.h"
+#include "scheduler/prompt_preparation.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
 
@@ -232,7 +233,8 @@ public:
     bool StorageProgressPending() const {
         return (storage_transfers_ && storage_transfers_->HasProgressPending()) ||
                (disk_transfers_ && disk_transfers_->HasProgressPending()) ||
-               (peer_host_landings_ && peer_host_landings_->HasProgressPending());
+               (peer_host_landings_ && peer_host_landings_->HasProgressPending()) ||
+               (forward_allowed_ && buffersLocalHostStores() && coordinator_.Host().HasPendingStores());
     }
     std::size_t StorageBlockingQuarantined() const {
         return storage_transfers_ ? storage_transfers_->NumBlockingQuarantined() : 0;
@@ -607,6 +609,11 @@ private:
     // events, so a request that finished quiescent settles with its Finish
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
+    // Only optional local mirrors can wait with their Device keys unpinned.
+    bool buffersLocalHostStores() const {
+        return config_.StreamsDeviceCacheToHost() && coordinator_.Store().UsesGds() && !storage_transfers_ &&
+               !disk_transfers_ && !shared_l2_proxy_;
+    }
     void settleFinishedRequests();
     std::optional<WriteBackOperation> publishCompletedPages(Request& request);
     // (group, kernel page id) of State blocks whose deferred decode state
@@ -1066,6 +1073,7 @@ private:
     // batches. The unique_ptr keeps each Request's address stable across
     // vector reshuffles, so the id index below never dangles.
     std::vector<std::unique_ptr<Request>> requests_;
+    std::optional<PromptPreparation> prompt_preparation_;
     // What a request no other one holds pages beside does when its admission
     // or restore fails (docs/design/scheduler.md §1.4).
     LoneRequestRecovery lone_requests_{coordinator_, tier_transfers_, requests_, config_, cache_group_ids_};

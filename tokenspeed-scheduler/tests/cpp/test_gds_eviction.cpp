@@ -1196,6 +1196,44 @@ TEST(GdsCapacityCompleteness, PinnedStateDoesNotReserveUnownedHistory) {
     }
 }
 
+TEST(GdsCapacityCompleteness, WriteThroughFallbackPreservesUnrelatedHeldBranch) {
+    BlockPool device{32, {1, 1}}, host{32, {1, 1}};
+    auto cache = MakeCoordinator(Specs(), kPage, device, false, &host, nullptr, nullptr, true, false, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
+    const Point root{8}, child{16};
+    Point other{12};
+    other.tokens[0] = 100;
+    other.Rehash();
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    std::vector<CacheBlockRef> pins;
+    for (const auto* point : std::array<const Point*, 3>{&root, &child, &other}) {
+        PublishPoint(cache, *point);
+        auto state = cache.GroupPrefixIndex(1).Find(device, {.group_id = 1, .content_hash = point->Hash()});
+        ASSERT_TRUE(state);
+        pins.push_back(std::move(state));
+    }
+    for (const auto& hash : other.hashes) {
+        auto kv = cache.GroupPrefixIndex(0).Find(device, {.group_id = 0, .content_hash = ContentHash{hash}});
+        ASSERT_TRUE(kv);
+        pins.push_back(std::move(kv));
+    }
+    while (device.NumEmptyLcmBlocks()) pins.push_back(device.AcquireBlock(0));
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 4;
+    auto plan = PlanTieredDeviceEviction(store, constraints, demand, &arena);
+    ASSERT_TRUE(plan);
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    EXPECT_EQ(cache.GdsStats().fallback_blocks, 4u);
+    EXPECT_EQ(cache.GdsStats().fallback_units, 2u);
+    EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0.0);
+    EXPECT_FALSE(store.RecoveryDependencies().At(root.Hash()).Available());
+    EXPECT_FALSE(store.RecoveryDependencies().At(child.Hash()).Available());
+    EXPECT_TRUE(store.RecoveryDependencies().At(other.Hash()).Available());
+}
+
 TEST_F(GdsWriteBack, PhysicalFallbackAccountsForSharedLossesAndPreservesProtectedKeys) {
     const Point r4{16}, r8{32};
     Publish(r4);
@@ -1350,6 +1388,46 @@ protected:
     GdsWriteThrough() : GdsEviction(false, true) {}
     TierTransferManager transfers{cache};
 };
+
+TEST_F(GdsWriteThrough, OptionalHostStoresAdvanceInBoundedAckedBatches) {
+    Point point{24};
+    Publish(point);
+    ASSERT_TRUE(cache.Host().HasPendingStores());
+
+    const auto key_for = [](const CacheTransfer& row) {
+        return CacheKey{
+            .group_id = row.group_id, .content_hash = ContentHash{row.content_hash}, .page_offset = row.page_offset};
+    };
+    const auto first = transfers.StartOptionalStores(1, 1);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->transfers.size(), 1u);
+    const auto first_key = key_for(first->transfers.front());
+    EXPECT_TRUE(first->source_pinned);
+    EXPECT_TRUE(cache.Host().HasPendingStores());
+    EXPECT_FALSE(cache.Host().ContainsHostCachedBlock(first_key));
+    EXPECT_FALSE(transfers.StartOptionalStores(2, 1));
+
+    transfers.CompleteWriteBack(first->op_id);
+    EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(first_key));
+
+    const auto second = transfers.StartOptionalStores(2, 2);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->transfers.size(), 2u);
+    for (const CacheTransfer& row : second->transfers) {
+        EXPECT_NE(key_for(row), first_key);
+        EXPECT_FALSE(cache.Host().ContainsHostCachedBlock(key_for(row)));
+    }
+    transfers.CompleteWriteBack(second->op_id);
+    for (const CacheTransfer& row : second->transfers) {
+        EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(key_for(row)));
+    }
+    EXPECT_EQ(cache.GdsStats().logical_evictions, 0u);
+
+    ASSERT_TRUE(cache.Host().HasPendingStores());
+    EXPECT_TRUE(cache.ClearDeviceCache());
+    EXPECT_FALSE(cache.Host().HasPendingStores());
+    EXPECT_FALSE(transfers.StartOptionalStores(2, 2));
+}
 
 TEST(GdsHostPlacement, RejectionsDoNotHideOtherBucketsOrCapacityInTheNextPlan) {
     for (const bool allow_loss : {false, true}) {
@@ -1532,6 +1610,156 @@ TEST(GdsHostPlacement, OptionalRowsRespectPackedParentsAndBucketsAfterRollback) 
     EXPECT_EQ(cache.GdsStats().host_copy_rejections, 1u);
     EXPECT_EQ(cache.GdsStats().logical_evictions, 0u);
     EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
+}
+
+TEST_F(GdsWriteThrough, SharedWriteThroughMirrorsKeepEveryCheckpointRecoverableAfterCommit) {
+    const std::array points{Point{16}, Point{24}, Point{31}};
+    for (const auto& point : points) {
+        Publish(point);
+        auto copy = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+        ASSERT_TRUE(copy);
+        transfers.CompleteWriteBack(copy->op_id);
+        Use(point);
+    }
+    Fill();
+    auto plan = Plan(5);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(Blocks(*plan), 5u);
+    for (const auto& point : points) EXPECT_TRUE(Holds(point));
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 5);
+    EXPECT_EQ(cache.GdsStats().logical_evictions, 0u);
+    for (const auto& point : points) {
+        EXPECT_TRUE(CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies().At(point.Hash()).ready);
+        CheckIndexedRoute(cache, point);
+    }
+}
+
+TEST_F(GdsWriteThrough, PlacementRespectsLastHostHoleAcrossSharedHistoryAndExactTail) {
+    Point prior{12}, point{31};
+    Publish(prior);
+    Publish(point);
+    auto copy = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+    ASSERT_TRUE(copy);
+    transfers.CompleteWriteBack(copy->op_id);
+    const auto& store = cache.Store();
+    const auto key = [&](std::size_t page) {
+        return CacheKey{.group_id = 0, .content_hash = ContentHash{point.hashes[page]}};
+    };
+    const auto hole = key(3);
+    const auto loc = store.LocationOf(host, 0, hole);
+    ASSERT_TRUE(loc);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, hole));
+    {
+        RecoveryIndex::PlacementProtection plan{store.RecoveryDependencies(), CacheTier::kDevice};
+        EXPECT_TRUE(plan.Required(key(0)));
+        EXPECT_TRUE(plan.Required(hole));
+        EXPECT_FALSE(plan.Required(key(4)));
+        EXPECT_FALSE(plan.Required(CacheKey{.group_id = 1, .content_hash = point.Hash()}));
+    }
+    for (auto page : {4u, 5u}) {
+        const auto loc = store.LocationOf(device, 0, key(page));
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *loc,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    }
+    CheckIndexedRoute(cache, prior);
+    CheckIndexedRoute(cache, point);
+    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).ready);
+    RecoveryIndex::PlacementProtection plan{store.RecoveryDependencies(), CacheTier::kHost};
+    EXPECT_FALSE(plan.Required(key(0)));
+    EXPECT_TRUE(plan.Required(key(4)));
+    EXPECT_TRUE(plan.Required(CacheKey{.group_id = 0, .content_hash = point.Hash()}));
+}
+
+TEST_F(GdsWriteThrough, ReusingRangesAfterClearKeepsOnlyTheNewHostRouteProtected) {
+    for (int branch = 1; branch <= 3; ++branch) {
+        Point point{31};
+        point.tokens.front() = branch;
+        point.Rehash();
+        Publish(point);
+        auto write = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+        ASSERT_TRUE(write);
+        transfers.CompleteWriteBack(write->op_id);
+        const auto& store = cache.Store();
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+        {
+            RecoveryIndex::PlacementProtection device_plan{store.RecoveryDependencies(), CacheTier::kDevice};
+            RecoveryIndex::PlacementProtection host_plan{store.RecoveryDependencies(), CacheTier::kHost};
+            EXPECT_FALSE(device_plan.Required(key));
+            EXPECT_FALSE(host_plan.Required(key));
+        }
+        const auto location = store.LocationOf(device, 0, key);
+        ASSERT_TRUE(location);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *location,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+        {
+            RecoveryIndex::PlacementProtection host_plan{store.RecoveryDependencies(), CacheTier::kHost};
+            EXPECT_TRUE(host_plan.Required(key));
+            CheckIndexedRoute(cache, point);
+        }
+        ASSERT_TRUE(cache.ClearCache());
+    }
+}
+
+TEST_F(GdsWriteThrough, ChangesBeyondFirstDeviceHolePreserveTheRouteUntilItIsRepaired) {
+    Point point{31};
+    Publish(point);
+    auto copy = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+    ASSERT_TRUE(copy);
+    transfers.CompleteWriteBack(copy->op_id);
+    const auto& store = cache.Store();
+    const auto key = [&](int page) { return CacheKey{.group_id = 0, .content_hash = ContentHash{point.hashes[page]}}; };
+    const auto evict = [&](int page) {
+        auto loc = store.LocationOf(device, 0, key(page));
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *loc,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    };
+    const auto restore = [&](int page) {
+        auto block = device.AcquireBlock(0);
+        cache.CacheDeviceBlock(block, key(page), page, CacheBoundaryKind::kEndpoint, 1);
+    };
+    evict(1);
+    const auto count = store.RecoveryDependencies().GetStats().route_updates;
+    evict(5);
+    CheckIndexedRoute(cache, point);
+    restore(5);
+    CheckIndexedRoute(cache, point);
+    EXPECT_EQ(store.RecoveryDependencies().GetStats().route_updates, count);
+    restore(1);
+    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).device_ready);
+    CheckIndexedRoute(cache, point);
+}
+
+TEST_F(GdsWriteThrough, BatchedEvictionExposesCurrentRoutesToProbesAndStats) {
+    Point point{31};
+    Publish(point);
+    auto copy = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+    ASSERT_TRUE(copy);
+    transfers.CompleteWriteBack(copy->op_id);
+    auto& store = cache.Store();
+    const auto& index = store.RecoveryDependencies();
+    RecoveryIndex::View probe{index};
+    const auto remove = [&](const CacheKey& key) {
+        auto loc = store.LocationOf(device, key.group_id, key);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, key.group_id, *loc,
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    };
+    {
+        RecoveryIndex::MutationBatch outer{index};
+        remove({.group_id = 0, .content_hash = ContentHash{point.hashes[2]}});
+        EXPECT_FALSE(probe.At(point.Hash()).device_ready);
+        EXPECT_TRUE(index.At(point.Hash()).ready);
+        {
+            RecoveryIndex::MutationBatch inner{index};
+            remove({.group_id = 1, .content_hash = point.Hash()});
+        }
+        EXPECT_EQ(index.GetStats().ready, 1u);
+        CheckIndexedRoute(cache, point);
+    }
+    CheckIndexedRoute(cache, point);
 }
 
 TEST_F(GdsWriteThrough, SourceRemainsPinnedUntilAckAndCopiesAreNotResubmitted) {
@@ -1793,5 +2021,359 @@ TEST(PersistentRecovery, SafeDeviceRemovalMatchesIndependentTrialOverlay) {
     }
 }
 
+TEST_F(GdsWriteBack, CommittedSafeDeviceRemovalRemainsUndoableByTheOuterTrial) {
+    const Point point{19};
+    Publish(point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    const RecoveryIndex::View::Change backup{state, CacheTier::kHost, true};
+    view.Apply(std::span{&backup, 1});
+    const auto before = view.At(point.Hash());
+    {
+        RecoveryIndex::View::Transaction outer{view};
+        {
+            RecoveryIndex::View::Transaction inner{view};
+            ASSERT_TRUE(view.TryRemoveDeviceCopy(state));
+            EXPECT_TRUE(view.At(point.Hash()).ready);
+            EXPECT_FALSE(view.At(point.Hash()).device_ready);
+            inner.Commit();
+        }
+        EXPECT_FALSE(view.Present(state, CacheTier::kDevice));
+    }
+    EXPECT_EQ(view.At(point.Hash()), before);
+    EXPECT_TRUE(view.Present(state, CacheTier::kDevice));
+    EXPECT_TRUE(view.Present(state, CacheTier::kHost));
+    EXPECT_TRUE(index.At(point.Hash()).device_ready);
+}
+
+TEST_F(GdsWriteBack, OverlayReportsOnlyRecoveryRoutesThatActuallyChange) {
+    const Point ancestor{16}, point{32};
+    Publish(ancestor);
+    Publish(point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    const CacheKey state{.group_id = 1, .content_hash = ancestor.Hash()};
+    const auto apply = [&](CacheTier tier, bool present) {
+        const RecoveryIndex::View::Change change{state, tier, present};
+        return view.ApplyAndReport(std::span{&change, 1});
+    };
+    EXPECT_TRUE(apply(CacheTier::kHost, true).empty());
+    EXPECT_EQ(apply(CacheTier::kDevice, false), std::vector<ContentHash>{ancestor.Hash()});
+    EXPECT_TRUE(view.At(ancestor.Hash()).ready);
+    EXPECT_TRUE(apply(CacheTier::kDevice, false).empty());
+    EXPECT_EQ(apply(CacheTier::kHost, false), std::vector<ContentHash>{ancestor.Hash()});
+    EXPECT_FALSE(view.At(ancestor.Hash()).Available());
+    EXPECT_EQ(view.At(point.Hash()), index.At(point.Hash()));
+}
+
+TEST_F(GdsWriteBack, RequiredDevicePrefixIsRecheckedAfterOverlayRepair) {
+    const Point ancestor{16}, point{32};
+    Publish(ancestor);
+    Publish(point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    EXPECT_FALSE(view.TryRemoveDeviceCopy(last));
+    EXPECT_FALSE(view.TryRemoveDeviceCopy(first));
+    std::vector<RecoveryIndex::View::Change> backups;
+    for (const auto& leaf : index.Leaves()) backups.push_back({leaf.key, CacheTier::kHost, true});
+    view.Apply(backups);
+    EXPECT_TRUE(view.TryRemoveDeviceCopy(first));
+    EXPECT_TRUE(view.At(ancestor.Hash()).Available());
+    EXPECT_TRUE(view.At(point.Hash()).Available());
+    EXPECT_TRUE(index.At(point.Hash()).device_ready);
+}
+
+TEST_F(GdsWriteBack, RequiredDevicePrefixIsRecheckedAfterResidentRepair) {
+    const Point point{32};
+    Publish(point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    EXPECT_FALSE(view.TryRemoveDeviceCopy(last));
+    EXPECT_FALSE(view.TryRemoveDeviceCopy(first));
+    for (const auto& leaf : index.Leaves()) {
+        auto block = host.AcquireBlock(leaf.key.group_id);
+        cache.Host().CacheHostBlock(block, leaf.key, std::nullopt);
+    }
+    EXPECT_TRUE(view.TryRemoveDeviceCopy(first));
+    EXPECT_TRUE(view.At(point.Hash()).Available());
+    CheckIndexedRoute(cache, point);
+}
+
+TEST_F(GdsWriteBack, RollbackDiscardsRequiredPrefixesFromARepairedPoint) {
+    const Point ancestor{16}, point{32};
+    Publish(ancestor);
+    Publish(point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    const RecoveryIndex::View::Change remove{state, CacheTier::kDevice, false};
+    view.Apply(std::span{&remove, 1});
+    EXPECT_FALSE(view.At(point.Hash()).Available());
+    {
+        RecoveryIndex::View::Transaction trial{view};
+        const RecoveryIndex::View::Change repair{state, CacheTier::kHost, true};
+        view.Apply(std::span{&repair, 1});
+        ASSERT_TRUE(view.At(point.Hash()).Available());
+        EXPECT_FALSE(view.TryRemoveDeviceCopy(last));
+    }
+    EXPECT_FALSE(view.At(point.Hash()).Available());
+    EXPECT_TRUE(view.TryRemoveDeviceCopy(last));
+    EXPECT_EQ(view.At(ancestor.Hash()), index.At(ancestor.Hash()));
+}
+
 }  // namespace
+
+TEST_F(GdsWriteBack, NestedTrialsRestoreSharedRoutesAndPartialTails) {
+    const Point ancestor{16}, left{19};
+    Point right{19};
+    right.tokens[17] = 100;
+    right.Rehash();
+    Publish(ancestor);
+    Publish(left);
+    Publish(right);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    const CacheKey shared{.group_id = 0, .content_hash = ContentHash{left.hashes.front()}};
+    const CacheKey state{.group_id = 1, .content_hash = left.Hash()};
+    const CacheKey tail{.group_id = 0, .content_hash = left.Hash()};
+    const auto apply = [&](const CacheKey& key, CacheTier tier, bool present) {
+        const RecoveryIndex::View::Change change{key, tier, present};
+        view.Apply(std::span{&change, 1});
+    };
+    {
+        RecoveryIndex::View::Transaction outer{view};
+        apply(shared, CacheTier::kDevice, false);
+        EXPECT_FALSE(view.At(ancestor.Hash()).Available());
+        EXPECT_FALSE(view.At(right.Hash()).Available());
+        {
+            RecoveryIndex::View::Transaction inner{view};
+            const std::array repair{RecoveryIndex::View::Change{shared, CacheTier::kDevice, true},
+                                    RecoveryIndex::View::Change{state, CacheTier::kHost, true},
+                                    RecoveryIndex::View::Change{state, CacheTier::kDevice, false},
+                                    RecoveryIndex::View::Change{tail, CacheTier::kHost, true},
+                                    RecoveryIndex::View::Change{tail, CacheTier::kDevice, false}};
+            view.Apply(repair);
+            EXPECT_TRUE(view.At(left.Hash()).ready);
+            EXPECT_FALSE(view.At(left.Hash()).device_ready);
+            EXPECT_TRUE(view.At(right.Hash()).device_ready);
+            inner.Commit();
+        }
+        EXPECT_TRUE(view.Present(tail, CacheTier::kHost));
+        EXPECT_FALSE(view.Present(state, CacheTier::kDevice));
+    }
+    for (const auto* point : std::array<const Point*, 3>{&ancestor, &left, &right})
+        EXPECT_EQ(view.At(point->Hash()), index.At(point->Hash()));
+    EXPECT_FALSE(view.Present(tail, CacheTier::kHost));
+    EXPECT_FALSE(view.Present(state, CacheTier::kHost));
+    EXPECT_TRUE(view.Present(shared, CacheTier::kDevice));
+    {
+        RecoveryIndex::View::Transaction committed{view};
+        apply(state, CacheTier::kHost, true);
+        apply(state, CacheTier::kDevice, false);
+        const auto saved = view.At(left.Hash());
+        {
+            RecoveryIndex::View::Transaction failed{view};
+            apply(shared, CacheTier::kDevice, false);
+            apply(state, CacheTier::kHost, false);
+            EXPECT_FALSE(view.At(left.Hash()).Available());
+        }
+        EXPECT_EQ(view.At(left.Hash()), saved);
+        committed.Commit();
+    }
+    EXPECT_TRUE(view.At(left.Hash()).ready);
+    EXPECT_FALSE(view.At(left.Hash()).device_ready);
+    EXPECT_TRUE(index.At(left.Hash()).device_ready);
+}
+
+TEST_F(GdsWriteBack, CopyingAnActiveOverlayDoesNotCopyItsRollbackLifetime) {
+    const Point point{19};
+    Publish(point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    RecoveryIndex::View view{index};
+    std::optional<RecoveryIndex::View> independent;
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    {
+        RecoveryIndex::View::Transaction trial{view};
+        const std::array migrate{RecoveryIndex::View::Change{state, CacheTier::kHost, true},
+                                 RecoveryIndex::View::Change{state, CacheTier::kDevice, false}};
+        view.Apply(migrate);
+        independent.emplace(view);
+    }
+    EXPECT_EQ(view.At(point.Hash()), index.At(point.Hash()));
+    ASSERT_TRUE(independent);
+    const auto saved = independent->At(point.Hash());
+    {
+        RecoveryIndex::View::Transaction trial{*independent};
+        const RecoveryIndex::View::Change remove{state, CacheTier::kHost, false};
+        independent->Apply(std::span{&remove, 1});
+        EXPECT_FALSE(independent->At(point.Hash()).Available());
+    }
+    EXPECT_EQ(independent->At(point.Hash()), saved);
+    EXPECT_TRUE(independent->At(point.Hash()).ready);
+    EXPECT_FALSE(independent->At(point.Hash()).device_ready);
+}
+
+TEST_F(GdsWriteBack, MirroredDeviceReleasesStopAtCapacityWithoutLogicalLoss) {
+    const std::array points{Point{8}, Point{16}, Point{24}, Point{32}};
+    for (const auto& point : points) {
+        Publish(point);
+        Use(point);
+    }
+    for (const auto& hash : points.back().hashes) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, std::nullopt);
+    }
+    for (const auto& point : points) {
+        auto block = host.AcquireBlock(1);
+        cache.Host().CacheHostBlock(block, {.group_id = 1, .content_hash = point.Hash()}, std::nullopt);
+    }
+    Fill();
+    auto plan = Plan(5);
+    ASSERT_TRUE(plan);
+    ASSERT_TRUE(plan->gds->tiered);
+    EXPECT_EQ(Blocks(*plan), 5u);
+    EXPECT_TRUE(plan->gds->tiered->losses.empty());
+    EXPECT_TRUE(plan->gds->tiered->host_copies.empty());
+    EXPECT_TRUE(plan->gds->tiered->host_removals.empty());
+    EXPECT_DOUBLE_EQ(plan->gds->tiered->stats.watermark, 0);
+    EXPECT_DOUBLE_EQ(plan->gds->tiered->stats.host_watermark, 0);
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 5);
+    EXPECT_FALSE(transfers.StartEvictionStores());
+    for (const auto& point : points) {
+        EXPECT_TRUE(CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies().At(point.Hash()).ready);
+        CheckIndexedRoute(cache, point);
+    }
+}
+
+TEST_F(GdsWriteBack, IncompleteHostBackupRollsBackBeforePhysicalFallback) {
+    const Point point{32};
+    Publish(point);
+    auto held_state = cache.GroupPrefixIndex(1).Find(device, {.group_id = 1, .content_hash = point.Hash()});
+    ASSERT_TRUE(held_state);
+    const CacheKey missing{.group_id = 0, .content_hash = ContentHash{point.hashes[6]}};
+    {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, missing, std::nullopt);
+    }
+    Fill();
+    std::vector<CacheBlockRef> host_pins;
+    while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    RecoveryIndex::View checked{store.RecoveryDependencies()};
+    EXPECT_FALSE(checked.TryRemoveDeviceCopy(missing));
+    AdmissionCandidateConstraints constraints{&arena};
+    for (const auto& hash : point.hashes) {
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{hash}};
+        if (key != missing) constraints.protected_locations.insert(*store.LocationOf(device, 0, key));
+    }
+    std::array<BlockPlacementDemand, 2> demand{};
+    for (auto& group : demand) group.blocks_by_bucket = {0};
+    demand[0].any_bucket_blocks = 1;
+    CacheEvictionPlan capacity{device, store.Groups()};
+    auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(Blocks(*plan), 1u);
+    ASSERT_TRUE(plan->gds->tiered);
+    EXPECT_TRUE(plan->gds->tiered->host_copies.empty());
+    EXPECT_TRUE(plan->gds->tiered->host_removals.empty());
+    EXPECT_EQ(plan->gds->tiered->stats.fallback_units, 1u);
+    EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 1u);
+    EXPECT_DOUBLE_EQ(plan->gds->tiered->stats.watermark, 0);
+    EXPECT_DOUBLE_EQ(plan->gds->tiered->stats.host_watermark, 0);
+    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).device_ready);
+    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 1);
+    EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(host, missing));
+    EXPECT_TRUE(Holds(point));
+    EXPECT_FALSE(store.RecoveryDependencies().At(point.Hash()).Available());
+    EXPECT_FALSE(transfers.StartEvictionStores());
+}
+
+TEST_F(GdsEviction, RecoveryLayoutPreservesBranchesAndTails) {
+    const Point shared{16}, left{32};
+    Point right{35}, separate{12};
+    right.tokens[20] = 100;
+    right.Rehash();
+    separate.tokens[0] = 200;
+    separate.Rehash();
+    const std::array<const Point*, 4> points{&shared, &left, &right, &separate};
+    for (const auto* point : points) Publish(*point);
+    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
+    const auto leaves = index.Leaves();
+    RecoveryLayout layout{leaves};
+    std::unordered_map<CacheKey, std::optional<CacheKey>, CacheKeyHash> previous;
+    for (const auto& leaf : leaves) {
+        previous.emplace(leaf.key, leaf.previous);
+        const auto position = layout.Position(leaf.key);
+        ASSERT_TRUE(position);
+        EXPECT_EQ(layout.KeyAt(*position), leaf.key);
+    }
+    for (const auto* point : points) {
+        CheckIndexedRoute(cache, *point);
+        const auto& paths = index.At(point->Hash()).device_paths;
+        std::unordered_set<CacheKey, CacheKeyHash> wanted, found;
+        for (const auto& path : paths) {
+            auto key = path.last;
+            for (;;) {
+                wanted.insert(key);
+                if (key == path.first) break;
+                ASSERT_TRUE(previous.at(key));
+                key = *previous.at(key);
+            }
+        }
+        for (const auto range : layout.Intervals(paths))
+            for (auto position = range.first; position < range.past_end; ++position)
+                found.insert(layout.KeyAt(position));
+        EXPECT_EQ(found, wanted);
+    }
+}
+
+TEST_F(GdsWriteBack, RepeatedHostLossUpdatesCoverageAndOnlyTheHostWatermark) {
+    const Point first{16};
+    Point second{32}, survivor{64};
+    second.tokens[0] = 100;
+    second.Rehash();
+    survivor.tokens[0] = 200;
+    survivor.Rehash();
+    const std::array<const Point*, 3> points{&first, &second, &survivor};
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    for (const auto* point : points) {
+        Publish(*point);
+        Use(*point);
+        for (const auto& hash : point->hashes) {
+            auto block = host.AcquireBlock(0);
+            cache.Host().CacheHostBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, std::nullopt);
+        }
+        const CacheKey state{.group_id = 1, .content_hash = point->Hash()};
+        {
+            auto block = host.AcquireBlock(1);
+            cache.Host().CacheHostBlock(block, state, std::nullopt);
+        }
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 1, *store.LocationOf(device, 1, state),
+                                                               &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    }
+    std::vector<CacheBlockRef> host_pins;
+    while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
+    const std::vector<std::uint32_t> groups(30, 0);
+    const std::vector<std::int32_t> buckets(30, 0);
+    auto allocated = cache.Host().AcquireHostBlocks(groups, buckets);
+    ASSERT_EQ(allocated.blocks.size(), 30u);
+    for (const auto& block : allocated.blocks) EXPECT_TRUE(block);
+    EXPECT_EQ(cache.GdsStats().logical_evictions, 2u);
+    EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 8);
+    EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
+    EXPECT_EQ(cache.Prober().ProbePrefix(first.hashes).host.num_common_tokens, 0);
+    EXPECT_EQ(cache.Prober().ProbePrefix(second.hashes).host.num_common_tokens, 0);
+    EXPECT_EQ(cache.Prober().ProbePrefix(survivor.hashes).host.num_common_tokens, 64);
+    EXPECT_TRUE(store.RecoveryDependencies().At(survivor.Hash()).ready);
+    CheckIndexedRoute(cache, survivor);
+}
+
 }  // namespace tokenspeed::test

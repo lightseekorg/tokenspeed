@@ -669,14 +669,11 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
     const std::int32_t device_kv_tokens =
         std::min(closed_device_tokens - closed_device_tokens % store_.PrefixGranularity(),
                  num_prefix_pages * store_.PrefixGranularity());
-    const std::int32_t host_kv_end_tokens =
-        probeTierWithKeys<CacheTier::kHost>(group_keys, closed_order, num_prefix_pages, device_kv_tokens, extra_hits)
-            .num_common_tokens;
+    auto closed_host =
+        probeTierWithKeys<CacheTier::kHost>(group_keys, closed_order, num_prefix_pages, device_kv_tokens, extra_hits);
+    const auto host_kv_end_tokens = closed_host.num_common_tokens;
     host = PrefixProbe::Tier{};
     host.per_group.resize(store_.Groups().size());
-    std::vector<ContentHash> recovery_hashes;
-    recovery_hashes.reserve(prompt.prefix_hashes.size());
-    for (const auto& hash : prompt.prefix_hashes) recovery_hashes.emplace_back(hash);
     bool kv_settled = !has_kv;
     const auto visit = [&](std::int32_t page_tokens, std::int32_t tail_tokens, const ContentHash& published_hash) {
         const std::int32_t boundary = page_tokens + tail_tokens;
@@ -684,12 +681,39 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
                                                      published_hash, /*allow_host=*/true, extra_hits)) {
             return true;
         }
-        const auto route = ResolveRecoveryRoute(
-            store_, recovery_hashes, published_hash, boundary, /*allow_host=*/true, /*include_state=*/false,
-            [&](const CacheKey& key, CacheTier tier) {
-                const auto& index = store_.Groups()[key.group_id].Index();
-                return tier == CacheTier::kDevice ? index.Contains(store_.DevicePool(), key)
-                                                  : PrefixKeyIsHit(index, *store_.HostPool(), key, extra_hits);
+        // Reuse the checked closed-group runs and the prompt's prepared keys.
+        // This probe needs the split and tail tier; materializing every KV
+        // dependency would repeat a whole prompt walk at each candidate.
+        const auto route = ResolveRecoveryRanges(
+            store_, boundary, /*allow_host=*/true, /*include_state=*/false,
+            [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
+                if (first >= end) return end;
+                const auto grain = store_.Geometry()[group].BlockGranularity();
+                const auto full_blocks = page_tokens / grain;
+                const auto per_page = store_.BlocksPerBoundary(static_cast<std::int32_t>(group));
+                const auto device_end = std::min(full_blocks, device_kv_tokens / grain);
+                const auto host_end = std::min(full_blocks, host_kv_end_tokens / grain);
+                const bool checked = std::ranges::find(closed_order, group) != closed_order.end();
+                const auto& index = store_.Groups()[group].Index();
+                while (first < end) {
+                    if (checked && tier == CacheTier::kDevice && first < device_end) {
+                        first = std::min(end, device_end);
+                        continue;
+                    }
+                    if (checked && tier == CacheTier::kHost && first >= device_end && first < host_end) {
+                        first = std::min(end, host_end);
+                        continue;
+                    }
+                    const auto key = first < full_blocks ? group_keys[group][first]
+                                                         : CacheKey{.group_id = static_cast<std::uint32_t>(group),
+                                                                    .content_hash = published_hash,
+                                                                    .page_offset = first % per_page};
+                    if (!(tier == CacheTier::kDevice ? index.Contains(store_.DevicePool(), key)
+                                                     : PrefixKeyIsHit(index, *store_.HostPool(), key, extra_hits)))
+                        break;
+                    ++first;
+                }
+                return first;
             });
         if (!route) return true;
         // State-only routes have no Device KV prefix, even when every empty
@@ -801,6 +825,16 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
         const auto holds_tail = [](const PrefixProbe::TailHit& tail) {
             return std::ranges::any_of(tail.group_keys, [](const auto& keys) { return !keys.empty(); });
         };
+        // Keep the already matched locations for admission. A lowered window
+        // split changes the start of Host offsets, so use key lookup there.
+        for (const auto i : closed_order) {
+            device_hits[i].location_pool = device.per_group[i].location_pool;
+            device_hits[i].locations = std::move(device.per_group[i].locations);
+            if (split_tokens == device_kv_tokens) {
+                host_hits[i].location_pool = closed_host.per_group[i].location_pool;
+                host_hits[i].locations = std::move(closed_host.per_group[i].locations);
+            }
+        }
         device.num_common_tokens = kv_tail_on_device ? boundary : split_tokens;
         device.full_page_tokens = split_tokens;
         device.per_group = std::move(device_hits);

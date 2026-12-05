@@ -244,6 +244,12 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
                 std::span<const std::string>{&progress.prefix_hashes[page], 1});
         }
     }
+    if (buffersLocalHostStores()) {
+        // The finished request can release its tables now. The cache index
+        // retains its published rows until pressure evicts them. A later
+        // drain acquires only the keys still resident.
+        return std::nullopt;
+    }
     if (shared_l2_proxy_) {
         // The request's pages are released right after this: the pool writes
         // start here to pin them, and the next plan carries them.

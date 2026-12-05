@@ -45,6 +45,23 @@ TierTransferManager::TierTransferManager(CacheCoordinator& coordinator) : coordi
 
 std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreSourceGuard guard,
                                                                           HostStoreCause cause) {
+    constexpr auto unlimited = std::numeric_limits<std::size_t>::max();
+    return startPendingStores(guard, cause, unlimited, unlimited, unlimited);
+}
+
+std::optional<WriteBackOperation> TierTransferManager::StartOptionalStores(std::size_t candidates_per_round,
+                                                                           std::size_t blocks_in_flight) {
+    return startPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication, candidates_per_round,
+                              candidates_per_round, blocks_in_flight);
+}
+
+std::optional<WriteBackOperation> TierTransferManager::startPendingStores(StoreSourceGuard guard, HostStoreCause cause,
+                                                                          std::size_t max_candidates,
+                                                                          std::size_t max_sources,
+                                                                          std::size_t max_in_flight) {
+    if (!coordinator_.Host().HasPendingStores()) {
+        return std::nullopt;
+    }
     ProfileSpan profile_span{"TierTransferManager::StartPendingStores"};
     _assert(cause == HostStoreCause::kPublication || cause == HostStoreCause::kFinish,
             "only publication and finish drain the pending-store queue");
@@ -55,6 +72,15 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     // Derived from write_backs_ on demand rather than mirrored in a second
     // container that would have to be kept in step with it. Candidates join
     // the same set so a key queued twice in one round is stored once.
+    std::size_t blocks_in_flight = 0;
+    for (const auto& [op_id, write_back] : write_backs_) {
+        if (write_back.publishes_at_ack && write_back.guard == StoreSourceGuard::kPinnedUntilAck) {
+            blocks_in_flight += write_back.tickets.size();
+        }
+    }
+    if (blocks_in_flight >= max_in_flight) {
+        return std::nullopt;
+    }
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
     for (const auto& [op_id, write_back] : write_backs_) {
         if (!write_back.publishes_at_ack) {
@@ -64,8 +90,8 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             storing_keys.insert(ticket.key);
         }
     }
-    auto [keys, device_block_refs, group_ids, buckets] =
-        acquireStoreSources(stats, storing_keys, std::numeric_limits<std::size_t>::max());
+    auto [keys, device_block_refs, group_ids, buckets] = acquireStoreSources(
+        stats, storing_keys, std::min(max_sources, max_in_flight - blocks_in_flight), max_candidates);
     if (keys.empty()) {
         return std::nullopt;
     }
@@ -123,10 +149,13 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
 }
 
 TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
-    WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys, std::size_t max_sources) {
+    WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys, std::size_t max_sources,
+    std::size_t max_candidates) {
     StoreSources sources;
-    while (sources.keys.size() < max_sources && coordinator_.Host().HasPendingStores()) {
-        for (auto& candidate : coordinator_.Host().TakePendingStores(max_sources - sources.keys.size())) {
+    while (sources.keys.size() < max_sources && max_candidates > 0 && coordinator_.Host().HasPendingStores()) {
+        const std::size_t count = std::min(max_candidates, max_sources - sources.keys.size());
+        max_candidates -= count;
+        for (auto& candidate : coordinator_.Host().TakePendingStores(count)) {
             if (coordinator_.Host().ContainsHostCachedBlock(candidate.key)) {
                 ++stats.host_cached;
                 continue;
@@ -163,7 +192,8 @@ std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(con
     std::vector<SharedL2WriteOperation> writes;
     while (shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight)) {
         StoreSources sources =
-            acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write));
+            acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write),
+                                std::numeric_limits<std::size_t>::max());
         if (sources.keys.empty()) {
             break;
         }
@@ -257,6 +287,7 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     // ticket's own block goes unindexed; the returned publication names the
     // canonical block so the images pinned on the ticket's block follow.
     std::vector<HostPublication> published;
+    const RecoveryIndex::MutationBatch updates{coordinator_.Store().RecoveryDependencies()};
     published.reserve(stores.size());
     for (StoreTicket& ticket : stores) {
         coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key, /*inherited_metadata=*/std::nullopt);

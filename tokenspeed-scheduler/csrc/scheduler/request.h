@@ -22,6 +22,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <optional>
 #include <span>
@@ -287,6 +288,14 @@ public:
     // retry against changing cache contents without hashing the input again.
     // Every returned span stays valid, with unchanged contents, for the
     // request's lifetime: later calls only append to the same storage.
+    struct PreparedPrompt {
+        std::vector<std::string> hashes;
+        PreparedPrefixKeys keys;
+    };
+    using PromptPreparationTask = std::packaged_task<PreparedPrompt()>;
+    void SetPromptPreparation(std::shared_ptr<PromptPreparationTask> task);
+    PreparedPrefixKeys TakePreparedPrefixKeys() { return std::exchange(prepared_prefix_keys_, {}); }
+
     std::span<const std::string> PromptPrefixHashes();
     // Compute only the requested prompt prefix; storage can be bounded below
     // the admission frontier. Later calls extend the same immutable chain.
@@ -453,6 +462,9 @@ private:
     bool destination_ready_{false};
     std::int32_t prefix_granularity_{};
     std::optional<std::vector<std::string>> prompt_prefix_hashes_{};
+    PreparedPrefixKeys prepared_prefix_keys_;
+    std::shared_ptr<PromptPreparationTask> prompt_task_;
+    std::future<PreparedPrompt> prompt_result_;
     std::vector<std::uint64_t> kv_event_block_hashes_;
     fsm::State state_;
 };

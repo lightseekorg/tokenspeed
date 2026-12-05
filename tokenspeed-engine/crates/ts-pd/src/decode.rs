@@ -131,6 +131,7 @@ struct Landed {
     spec_candidate_ids: Option<Vec<i32>>,
     bootstrap_logprob: Option<f64>,
     bootstrap_topk_row: Option<Vec<u8>>,
+    ready_at: Option<(SystemTime, Instant)>,
 }
 
 /// What a route's registered targets are kept by: the bootstrap address,
@@ -297,7 +298,7 @@ impl State {
                     );
                     return;
                 }
-                let landed = self.pending.remove(&room).unwrap_or_default();
+                let mut landed = self.pending.remove(&room).unwrap_or_default();
                 if landed.bootstrap_token.is_none() {
                     // The first decode feeds on that token: without it the
                     // request cannot run here.
@@ -307,6 +308,8 @@ impl State {
                     );
                     return;
                 }
+                // All source ranks have reported KV completion to this receiver.
+                landed.ready_at = Some((SystemTime::now(), Instant::now()));
                 self.landed.insert(room, landed);
                 self.rooms.update(room, TransferPoll::Success);
             }
@@ -1708,10 +1711,12 @@ impl TransferPeer for DecodePeer {
                 })?;
                 let wait_started = state.waiting_since.get(&receiver.room).copied();
                 drop(state);
-                let kv_ready_at = (SystemTime::now(), Instant::now());
+                let kv_ready_at = landed.ready_at.ok_or_else(|| {
+                    PdError::Peer(format!("{rid}'s KV landed without a completion timestamp"))
+                })?;
                 if replica.index() == 0 {
                     if let (Some(metrics), Some(started)) = (&self.shared.metrics, wait_started) {
-                        let waited = kv_ready_at.1.duration_since(started);
+                        let waited = Instant::now().duration_since(started);
                         metrics.observe_decode_kv_wait(waited.as_secs_f64());
                     }
                 }
