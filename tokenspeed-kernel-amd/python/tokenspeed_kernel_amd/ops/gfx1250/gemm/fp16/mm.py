@@ -240,6 +240,10 @@ def _wmma_tdm_dense_kernel(
     stride_og,
     gate_ptr,
     stride_gate_m,
+    sigmoid_ptr,
+    stride_sigmoid_m,
+    sigmoid_start,
+    sigmoid_end,
     ACTUAL_M,
     N,
     BLOCK_M: gl.constexpr,
@@ -255,6 +259,7 @@ def _wmma_tdm_dense_kernel(
     GATE: gl.constexpr = False,
     NUM_XCDS: gl.constexpr = 1,
     PARTITIONED: gl.constexpr = False,
+    SIGMOID_COLUMNS: gl.constexpr = False,
 ):
     """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
 
@@ -273,6 +278,11 @@ def _wmma_tdm_dense_kernel(
     ``GATE`` multiplies the output-dtype product by the sigmoid of the gate
     element at its position (rows ``stride_gate_m`` apart, group g at
     g * stride_og), in FP32.
+
+    ``SIGMOID_COLUMNS`` also stores the FP32 sigmoid of the output-dtype
+    product of columns [sigmoid_start, sigmoid_end), as ``tl.sigmoid`` of the
+    stored value computes it, at ``sigmoid_ptr`` (column sigmoid_start first,
+    rows ``stride_sigmoid_m`` apart).
     """
     pid_n = gl.program_id(0)
     pid_split = gl.program_id(1)
@@ -321,6 +331,10 @@ def _wmma_tdm_dense_kernel(
     gl.static_assert((K // BLOCK_K) % SPLIT_K == 0, "split-K must divide the K tiles")
     gl.static_assert(not ADD3 or SPLIT_K == 1, "add3 needs the complete K sum")
     gl.static_assert(not GATE or SPLIT_K == 1, "the gate needs the complete K sum")
+    gl.static_assert(
+        not SIGMOID_COLUMNS or (SPLIT_K == 1 and GROUPS == 1 and not ADD3 and not GATE),
+        "the sigmoid columns take one unsplit product's stored values",
+    )
 
     layouts: gl.constexpr = _dense_layouts(
         BLOCK_M, BLOCK_N, BLOCK_K, WARP_BASES, PARTITIONED
@@ -441,6 +455,20 @@ def _wmma_tdm_dense_kernel(
             gl.int32
         )
         result = acc.to(out_ptr.dtype.element_ty)
+        if SIGMOID_COLUMNS:
+            first = pid_n * BLOCK_N
+            if (first + BLOCK_N > sigmoid_start) & (first < sigmoid_end):
+                gl.amd.cdna5.buffer_store(
+                    1 / (1 + gl.exp(-result.to(gl.float32))),
+                    sigmoid_ptr,
+                    (
+                        tile_m[:, None] * stride_sigmoid_m
+                        + (tile_n[None, :] - sigmoid_start)
+                    ).to(gl.int32),
+                    mask=mask
+                    & (tile_n[None, :] >= sigmoid_start)
+                    & (tile_n[None, :] < sigmoid_end),
+                )
         if ADD3:
             # Preserve the materialized BF16 projection boundary used by torch.mm.
             addend_a = gl.amd.cdna5.buffer_load(
@@ -699,6 +727,7 @@ def _launch_wmma_tdm_dense_tiles(
     gate: torch.Tensor | None = None,
     partitioned: bool = False,
     silu_and_mul_out: torch.Tensor | None = None,
+    sigmoid_columns: tuple[torch.Tensor, int] | None = None,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -716,6 +745,9 @@ def _launch_wmma_tdm_dense_tiles(
     the split-K reduction, so it needs more than one K split.
     ``gate`` (``[M, G * N]`` with unit column stride) scales the product
     stored in ``out``'s dtype by its sigmoid in FP32, and needs one K split.
+    ``sigmoid_columns`` ``(sigmoids, start)`` also stores the FP32 sigmoid
+    of the stored product's columns ``[start, start + W)`` in the FP32
+    ``[M, W]`` ``sigmoids``, and needs one K split of one product.
     """
     grouped = A.ndim == 3
     groups = A.shape[1] if grouped else 1
@@ -758,6 +790,18 @@ def _launch_wmma_tdm_dense_tiles(
     ):
         raise ValueError(
             "silu_and_mul is applied by the split-K reduction of one product"
+        )
+    if sigmoid_columns is not None and (
+        split_k != 1
+        or grouped
+        or addends is not None
+        or fp8_out is not None
+        or gate is not None
+        or sigmoid_columns[0].stride(-1) != 1
+    ):
+        raise ValueError(
+            "the sigmoid columns need one unsplit product without another "
+            "epilogue and a unit column stride"
         )
     num_buffers = _dense_num_buffers(
         num_buffers,
@@ -811,6 +855,16 @@ def _launch_wmma_tdm_dense_tiles(
         *group_strides,
         gate,
         0 if gate is None else gate.stride(0),
+        *(
+            (None, 0, 0, 0)
+            if sigmoid_columns is None
+            else (
+                sigmoid_columns[0],
+                sigmoid_columns[0].stride(0),
+                sigmoid_columns[1],
+                sigmoid_columns[1] + sigmoid_columns[0].shape[1],
+            )
+        ),
         ACTUAL_M=m,
         N=n,
         BLOCK_M=block_m,
@@ -826,6 +880,7 @@ def _launch_wmma_tdm_dense_tiles(
         GATE=gate is not None,
         NUM_XCDS=num_xcds,
         PARTITIONED=partitioned,
+        SIGMOID_COLUMNS=sigmoid_columns is not None,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -1561,6 +1616,292 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
     return out
 
 
+@gluon.jit(do_not_specialize=["ACTUAL_M"])
+def _wmma_tdm_gated_norm_dense_kernel(
+    x_ptr,
+    sigmoid_ptr,
+    norm_w_ptr,
+    b_ptr,
+    out_ptr,
+    stride_xm,
+    stride_sm,
+    stride_bn,
+    stride_om,
+    eps,
+    ACTUAL_M,
+    N,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    K: gl.constexpr,
+    BLOCK_X: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    NORM_M: gl.constexpr,
+    WARP_BASES: gl.constexpr,
+    EVEN_N: gl.constexpr,
+):
+    """``_wmma_tdm_dense_kernel``'s unsplit 16-row tile on the gated norm of x.
+
+    The activations are ``rmsnorm_gated_sigmoid(x, gate, norm_w)`` over
+    ``HEAD_DIM``-wide heads, with the gate given as its FP32 sigmoid. Every
+    column program loads the first ``NORM_M`` rows of x and the sigmoids
+    ahead of its first weight tiles, normalizes and gates them into LDS in
+    that Triton kernel's tile (each head's sum of squares over eight values a
+    lane, then sixteen lanes) and operation order, and runs the dense
+    kernel's K loop on them, so the result is bit for bit the separate norm
+    and projection. Rows from ACTUAL_M on are not stored; LDS rows from
+    NORM_M on stay unwritten, as they only feed those.
+    """
+    BLOCK_M: gl.constexpr = 16
+    pid_n = gl.program_id(0)
+    lanes_per_head: gl.constexpr = HEAD_DIM // 8
+    norm_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [32 // lanes_per_head, lanes_per_head], [gl.num_warps(), 1], [1, 0]
+    )
+    rows = gl.arange(0, NORM_M, gl.SliceLayout(1, norm_layout))[:, None]
+    cols = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, norm_layout))[None, :]
+    mask = (rows < ACTUAL_M) & (cols < HEAD_DIM)
+    # The rows load ahead of the weight tiles, which would otherwise queue in
+    # front of them.
+    x_heads = ()
+    sigmoid_heads = ()
+    for head in gl.static_range(K // HEAD_DIM):
+        x_heads += (
+            gl.amd.cdna5.buffer_load(
+                x_ptr,
+                (rows * stride_xm + head * HEAD_DIM + cols).to(gl.int32),
+                mask=mask,
+                other=0.0,
+            ),
+        )
+        sigmoid_heads += (
+            gl.amd.cdna5.buffer_load(
+                sigmoid_ptr,
+                (rows * stride_sm + head * HEAD_DIM + cols).to(gl.int32),
+                mask=mask,
+                other=0.0,
+            ),
+        )
+    norm_w = gl.amd.cdna5.buffer_load(norm_w_ptr, cols.to(gl.int32))
+    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=WARP_BASES,
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+    )
+    dot_layout_a: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=wmma_layout, k_width=8
+    )
+    dot_layout_b: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=wmma_layout, k_width=8
+    )
+    shared_layout_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_X, 8]], [BLOCK_M, BLOCK_X], [1, 0]
+    )
+    shared_layout_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_K, 8]], [BLOCK_N, BLOCK_K], [1, 0]
+    )
+    num_k_tiles: gl.constexpr = K // BLOCK_K
+    a_smem = gl.allocate_shared_memory(
+        x_ptr.dtype.element_ty, [BLOCK_M, BLOCK_X], shared_layout_a
+    )
+    b_smem = gl.allocate_shared_memory(
+        b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_N, BLOCK_K], shared_layout_b
+    )
+    if EVEN_N:
+        b_rows = BLOCK_N
+    else:
+        b_rows = N - pid_n * BLOCK_N
+    b_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=b_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bn,
+        shape=(b_rows, K),
+        strides=(stride_bn, 1),
+        block_shape=(BLOCK_N, BLOCK_K),
+        layout=shared_layout_b,
+    )
+    prefetched: gl.constexpr = min(NUM_BUFFERS - 1, num_k_tiles)
+    for tile in gl.static_range(prefetched):
+        gl.amd.cdna5.tdm.async_load(b_desc, [0, tile * BLOCK_K], b_smem.index(tile))
+
+    weight = norm_w.to(gl.float32)
+    for head in gl.static_range(K // HEAD_DIM):
+        values = x_heads[head].to(gl.float32)
+        variance = gl.sum(values * values, axis=1) / HEAD_DIM
+        gated = (
+            values * gl.rsqrt(variance + eps)[:, None] * weight * sigmoid_heads[head]
+        )
+        a_smem.slice(0, NORM_M, 0).slice(head * HEAD_DIM, HEAD_DIM, 1).store(
+            gated.to(x_ptr.dtype.element_ty)
+        )
+    gl.barrier()
+
+    # The dense kernel's K loop, reading A from the normalized rows: tile t + 1
+    # loads from LDS while tile t's WMMAs run, each K tile in two halves with
+    # separate accumulators.
+    half_k: gl.constexpr = BLOCK_K // 2
+    acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    acc_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    gl.amd.cdna5.tdm.async_wait(prefetched - 1)
+    a_lo = a_smem.slice(0, half_k, 1).load(layout=dot_layout_a)
+    b_lo = b_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
+    a_hi = a_smem.slice(half_k, half_k, 1).load(layout=dot_layout_a)
+    b_hi = (
+        b_smem.index(0)
+        .slice(half_k, half_k, 1)
+        .permute([1, 0])
+        .load(layout=dot_layout_b)
+    )
+    for tile in gl.static_range(num_k_tiles):
+        if tile + NUM_BUFFERS - 1 < num_k_tiles:
+            # This buffer held tile - 1, which is already in registers.
+            gl.amd.cdna5.tdm.async_load(
+                b_desc,
+                [0, (tile + NUM_BUFFERS - 1) * BLOCK_K],
+                b_smem.index((tile + NUM_BUFFERS - 1) % NUM_BUFFERS),
+            )
+        if tile + 1 < num_k_tiles:
+            gl.amd.cdna5.tdm.async_wait(
+                min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1
+            )
+            buffer = (tile + 1) % NUM_BUFFERS
+            next_a_lo = a_smem.slice((tile + 1) * BLOCK_K, half_k, 1).load(
+                layout=dot_layout_a
+            )
+            next_b_lo = (
+                b_smem.index(buffer)
+                .slice(0, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            next_a_hi = a_smem.slice((tile + 1) * BLOCK_K + half_k, half_k, 1).load(
+                layout=dot_layout_a
+            )
+            next_b_hi = (
+                b_smem.index(buffer)
+                .slice(half_k, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+        acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+        acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
+        if tile + 1 < num_k_tiles:
+            a_lo = next_a_lo
+            b_lo = next_b_lo
+            a_hi = next_a_hi
+            b_hi = next_b_hi
+    acc = acc + acc_hi
+    gl.amd.cdna5.tdm.async_wait(0)
+
+    tile_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
+    tile_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
+    out_mask = tile_m[:, None] < ACTUAL_M
+    if not EVEN_N:
+        out_mask = out_mask & (tile_n[None, :] < N)
+    gl.amd.cdna5.buffer_store(
+        acc.to(out_ptr.dtype.element_ty),
+        out_ptr,
+        (tile_m[:, None] * stride_om + tile_n[None, :]).to(gl.int32),
+        mask=out_mask,
+    )
+
+
+# rmsnorm_gated_sigmoid's heads are 128 wide; its tile spreads a head's row
+# over sixteen lanes of eight values.
+_GATED_NORM_HEAD_DIM = 128
+
+
+def use_gluon_wmma_gated_norm_dense_gfx1250(
+    m: int, n: int, k: int, head_dim: int
+) -> bool:
+    """Return whether the gated-norm dense kernel takes this shape: 2-16 rows
+    of 128-wide heads whose ``gluon_wmma_tdm_dense_gfx1250`` GEMV runs
+    unsplit, with the rows fitting in LDS beside two weight stages."""
+    return (
+        head_dim == _GATED_NORM_HEAD_DIM
+        and k % head_dim == 0
+        and use_gluon_wmma_rmsnorm_dense_gfx1250(m, n, k)
+    )
+
+
+def gluon_wmma_tdm_gated_norm_dense_gfx1250(
+    x: torch.Tensor,
+    gate_sigmoid: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Compute ``rmsnorm_gated_sigmoid(x, gate, norm_weight) @ weight.T`` on
+    CDNA5 in one launch from the gate's FP32 sigmoid, bit for bit the Triton
+    norm followed by ``gluon_wmma_tdm_dense_gfx1250``.
+
+    Args:
+        x: Contiguous BF16 rows ``[M, K]`` for M in 2-16.
+        gate_sigmoid: FP32 ``tl.sigmoid`` of the BF16 gate logits, x's shape,
+            unit inner stride.
+        norm_weight: Contiguous ``[128]`` RMSNorm weight of every head.
+        weight: Contiguous BF16 ``[N, K]`` weight.
+        out: BF16 ``[M, N]`` destination with a unit inner stride.
+        eps: Epsilon added to each head's variance.
+
+    Returns:
+        ``out``.
+    """
+    m, k = x.shape
+    n = weight.shape[0]
+    if (
+        any(t.dtype != torch.bfloat16 for t in (x, weight, out))
+        or gate_sigmoid.dtype != torch.float32
+        or not x.is_contiguous()
+        or gate_sigmoid.shape != x.shape
+        or gate_sigmoid.stride(1) != 1
+        or norm_weight.ndim != 1
+        or not norm_weight.is_contiguous()
+        or not weight.is_contiguous()
+        or weight.shape[1] != k
+        or out.shape != (m, n)
+        or out.stride(1) != 1
+        or any(t.device != x.device for t in (gate_sigmoid, norm_weight, weight, out))
+        or not use_gluon_wmma_gated_norm_dense_gfx1250(m, n, k, norm_weight.shape[0])
+    ):
+        raise ValueError(
+            "gated-norm dense projection needs BF16 x [2-16, K] with its gate's "
+            "FP32 sigmoid, a 128-wide norm and an unsplit GEMV; got x "
+            f"{tuple(x.shape)}, sigmoid {gate_sigmoid.dtype} "
+            f"{tuple(gate_sigmoid.shape)}, norm {tuple(norm_weight.shape)}, "
+            f"weight {tuple(weight.shape)}"
+        )
+    _, block_k, _, _, _ = _dense_m16_launch(k, n)
+    _wmma_tdm_gated_norm_dense_kernel[(triton.cdiv(n, _RMSNORM_DENSE_BLOCK_N),)](
+        x,
+        gate_sigmoid,
+        norm_weight,
+        weight,
+        out,
+        x.stride(0),
+        gate_sigmoid.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        eps,
+        ACTUAL_M=m,
+        N=n,
+        BLOCK_N=_RMSNORM_DENSE_BLOCK_N,
+        BLOCK_K=block_k,
+        NUM_BUFFERS=_rmsnorm_dense_buffers(n, k),
+        K=k,
+        BLOCK_X=triton.next_power_of_2(k),
+        HEAD_DIM=_GATED_NORM_HEAD_DIM,
+        NORM_M=8 if m <= 8 else 16,
+        WARP_BASES=_RMSNORM_DENSE_WARP_BASES,
+        EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
+        num_warps=_RMSNORM_WARPS,
+        num_stages=1,
+        waves_per_eu=1,
+    )
+    return out
+
+
 def gluon_wmma_tdm_mla_qkv_gate_gfx1250(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1608,8 +1949,14 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
     B: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
+    gate_sigmoid: tuple[torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
-    """Run the CDNA5 KDA QKVFAB projection candidate."""
+    """Run the CDNA5 KDA QKVFAB projection candidate.
+
+    ``gate_sigmoid`` ``(sigmoids, start)`` also stores the FP32 sigmoid of
+    the output gate's columns ``[start, start + W)`` in ``[M, W]``
+    ``sigmoids``, from 1-16 rows' projection launch.
+    """
     _check_projection_rows(A.shape[0])
     for name, tensor, shape in (
         ("A", A, (A.shape[0], 7168)),
@@ -1638,6 +1985,17 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
         raise ValueError(
             f"out must be contiguous GPU BF16 ({A.shape[0]}, 6288) " "colocated with A"
         )
+    if gate_sigmoid is not None and not (
+        A.shape[0] < _DENSE_M64_MIN_M
+        and gate_sigmoid[0].dtype == torch.float32
+        and gate_sigmoid[0].shape[0] == A.shape[0]
+        and gate_sigmoid[0].device == A.device
+        and 0 <= gate_sigmoid[1] <= 6288 - gate_sigmoid[0].shape[1]
+    ):
+        raise ValueError(
+            "the QKVFAB gate sigmoids need 1-16 rows and FP32 [M, W] storage "
+            "for output columns inside the projection"
+        )
     if _use_dense_m64_tile(A.shape[0]):
         # 6288 columns leave a 16-column tail in the last 32-column tile.
         _launch_wmma_tdm_dense_tiles(
@@ -1663,6 +2021,7 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
         warp_bases=warp_bases,
         split_k=split_k,
         num_buffers=_DENSE_BUFFERS,
+        sigmoid_columns=gate_sigmoid,
     )
     return out
 
