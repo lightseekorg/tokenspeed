@@ -333,6 +333,7 @@ def _emit_topk_tile(
     IS_DECODE: gl.constexpr,
     SCAN_EMIT: gl.constexpr,
     IS_TAIL: gl.constexpr,
+    TOPK: gl.constexpr,
 ):
     """Write one tile's selected keys and return the running output counts.
 
@@ -369,30 +370,29 @@ def _emit_topk_tile(
         )
         greater_position = reservation
         equal_rank = reservation
-    greater_write = greater & (greater_position < count_greater)
-    equal_write = equal & (equal_rank < remaining)
+    write = (greater & (greater_position < count_greater)) | (
+        equal & (equal_rank < remaining)
+    )
+    position = gl.where(greater, greater_position, count_greater + equal_rank)
     logical_offsets = candidate_start + offsets.to(gl.int32)
     if IS_DECODE:
         block_idx = logical_offsets // page_size
         block_offset = logical_offsets - block_idx * page_size
         page = gl.load(
             block_table + req * block_table_cols + block_idx,
-            mask=(greater_write | equal_write) & (block_idx < block_table_cols),
+            mask=write & (block_idx < block_table_cols),
             other=0,
         ).to(gl.int32)
         output_values = page * page_size + block_offset
     else:
         output_values = logical_offsets
-    gl.store(
-        out + row * out_stride + greater_position,
-        output_values,
-        mask=greater_write,
-    )
-    gl.store(
-        out + row * out_stride + count_greater + equal_rank,
-        output_values,
-        mask=equal_write,
-    )
+    if SCAN_EMIT:
+        # Unwritten keys land past the row's outputs, a lane's in its own word.
+        lane_slot = offsets.to(gl.int32) // (BLOCK_N // (32 * gl.num_warps()))
+        slot = gl.where(write, position, TOPK + (lane_slot & (TOPK - 1)))
+        shared_output_counters.slice(0, 2 * TOPK).scatter(output_values, slot, axis=0)
+    else:
+        gl.store(out + row * out_stride + position, output_values, mask=write)
     return written_greater, written_equal
 
 
@@ -417,8 +417,16 @@ def _emit_topk(
     PREFIX_SHIFT: gl.constexpr,
     IS_DECODE: gl.constexpr,
     SCAN_EMIT: gl.constexpr,
+    TOPK: gl.constexpr,
 ):
-    """Emit keys above the threshold and the remaining ties into the row's output."""
+    """Emit keys above the threshold and the remaining ties into the row's output.
+
+    SCAN_EMIT stages the row's outputs in the histogram's LDS, idle once the
+    passes end, and stores them once after the last tile: a masked global
+    store per key would branch around each element.
+    """
+    if SCAN_EMIT:
+        gl.barrier()
     written_greater = gl.full([], 0, gl.int32)
     written_equal = gl.full([], 0, gl.int32)
     full_end = candidate_len & -BLOCK_N
@@ -447,6 +455,7 @@ def _emit_topk(
             IS_DECODE,
             SCAN_EMIT,
             False,
+            TOPK,
         )
     if full_end < candidate_len:
         _emit_topk_tile(
@@ -473,6 +482,17 @@ def _emit_topk(
             IS_DECODE,
             SCAN_EMIT,
             True,
+            TOPK,
+        )
+    if SCAN_EMIT:
+        output_layout: gl.constexpr = _vector_layout(
+            gl.num_warps(), TOPK // (32 * gl.num_warps())
+        )
+        output_offsets = gl.arange(0, TOPK, layout=output_layout)
+        gl.barrier()
+        gl.store(
+            out + row * out_stride + output_offsets,
+            shared_output_counters.slice(0, TOPK).load(output_layout),
         )
 
 
@@ -713,6 +733,10 @@ def _dsa_wave32_radix_topk_kernel(
         COMPACT_CAP == 0 or RADIX0_BITS == _RADIX0_BITS,
         "compaction follows the default first pass",
     )
+    if SCAN_EMIT:
+        gl.static_assert(
+            histogram_slots >= 2 * topk, "the emit stages outputs in the histogram"
+        )
     slot_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), histogram_slots // (32 * gl.num_warps())
     )
@@ -938,6 +962,7 @@ def _dsa_wave32_radix_topk_kernel(
                     shift,
                     IS_DECODE,
                     SCAN_EMIT,
+                    topk,
                 )
                 return
 
@@ -961,6 +986,7 @@ def _dsa_wave32_radix_topk_kernel(
         0,
         IS_DECODE,
         SCAN_EMIT,
+        topk,
     )
 
 
