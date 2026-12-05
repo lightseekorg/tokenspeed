@@ -34,23 +34,30 @@ The weights are BF16, read in place (``bf16.py``).
 
 Two stages run it:
 
-* reduce (A1 / M1), ``80 + 8 rows`` tasks. Task ``4 p + b`` (``p < 20``)
-  runs low-rank outputs ``16 p .. 16 p + 15`` over stream ``b`` for every
-  row: one 16-row block of ``W_down`` over one stream's K (80 KiB). It
-  publishes the FP32 partial sums. Each weight byte is thus read once for
-  all rows. Task ``80 + 8 q + 4 h + r`` publishes row ``q``'s partial inject
-  logit ``r`` over stream half ``h``. Consumers add the partials.
-* mix (A2 / M2), 80 tasks. Task ``t`` runs the up projection of columns
-  ``32 t .. 32 t + 31`` of every stream (8 blocks, one per wave). The task
-  publishes that slice of ``mixed`` as BF16 (for the BF16 projections) and,
-  for the MLP mixer, as MXFP4 (for the experts).
+The plan's dimensions (``dims.Dims``) give the widths: ``HIDDEN`` values a
+stream, ``LOWRANK`` low-rank values, ``GROUPS = HIDDEN / 32`` groups of 32
+values a stream (Qwen3.8-Flash-Next: 2560, 320, 80; Qwen4-35B-A3B: 2048, 256,
+64).
+
+* reduce (A1 / M1), ``LOWRANK / 4 + 8 rows`` tasks. Task ``4 p + b`` runs
+  low-rank outputs ``16 p .. 16 p + 15`` over stream ``b`` for every row: one
+  16-row block of ``W_down`` over one stream's K (``2 HIDDEN`` bytes a row).
+  It publishes the FP32 partial sums. Each weight byte is thus read once for
+  all rows. Task ``LOWRANK / 4 + 8 q + 4 h + r`` publishes row ``q``'s
+  partial inject logit ``r`` over stream half ``h``. Consumers add the
+  partials.
+* mix (A2 / M2), ``GROUPS`` tasks. Task ``t`` runs the up projection of
+  columns ``32 t .. 32 t + 31`` of every stream (8 blocks, one per wave).
+  The task publishes that slice of ``mixed`` as BF16 (for the BF16
+  projections) and, for the MLP mixer, as MXFP4 (for the experts).
 
 Every reduce task normalizes the streams that it reads by itself (the norm is
 per stream). The tasks of block 0 also publish each stream's inverse RMS for
 the mix stage. The mix stage needs only its own columns of the streams. A
-stream is a ``[128, 32]`` tile with groups 80-127 masked. Thus a normalized
-stream sits in LDS as 128 k-iterations of 32 values, 80 of them used, which
-the GEMV reads in place.
+stream is a ``[GP, 32]`` tile (``GP``: ``GROUPS`` rounded up to a power of
+two) with the groups past ``GROUPS`` masked. Thus a normalized stream sits in
+LDS as ``GP`` k-iterations of 32 values, ``GROUPS`` of them used, which the
+GEMV reads in place.
 
 The streams come from global memory or from a mailbox region of BF16 pairs.
 The attention mixer reads global memory: the previous launch wrote the
@@ -70,40 +77,28 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     trace,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    EPS,
-    HIDDEN,
-    WIDTH,
-)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS, Dims
 
-LOWRANK = gl.constexpr(320)
-GROUPS = gl.constexpr(80)  # 32-value groups per stream
-DOWN_TASKS = gl.constexpr(80)  # 20 low-rank blocks x 4 streams, all rows
 INJ_TASKS = gl.constexpr(8)  # per row: 4 inject rows x 2 stream halves
-MIX_TASKS = gl.constexpr(80)
-DOWN_KP = gl.constexpr(128)  # a stream's k-iterations (GROUPS) in LDS
-UP_KITS = gl.constexpr(10)  # LOWRANK / 32
+# LDS slots of the up projection's k-iterations (Dims.up_kits, at most 16):
+# wave w of the mix stage's low-rank poll holds slots 2 w and 2 w + 1.
 UP_KP = gl.constexpr(16)
 
-# Mailbox regions of one mixer (prefix "a_" attention, "m_" MLP).
-REGIONS = (
-    ("lr", 1280),  # y_b @ W_down[:, stream b].T (f32), [4, 320]
-    ("inj", 8),  # inject logits over each stream half (f32), [2, 4]
-    ("inv", 4),  # inverse RMS of each stream (f32)
-    ("xbf", 1280),  # BF16 pairs of the mixed row
-)
-# The mixed row as MXFP4, for a mixer whose sublayer quantizes its input.
-MXFP4_REGIONS = (
-    ("x4", 320),  # MXFP4 words of the mixed row
-    ("xe", 80),  # its exponents
-)
 
-
-def regions(prefix: str, mxfp4: bool) -> tuple[tuple[str, int], ...]:
+def regions(prefix: str, mxfp4: bool, dims: Dims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of the mixer whose region names have the prefix
-    ``prefix``. With ``mxfp4``, the mixer also publishes ``mixed`` as
-    MXFP4."""
-    names = REGIONS + (MXFP4_REGIONS if mxfp4 else ())
+    ``prefix`` ("a_" attention, "m_" MLP, "f_" final). With ``mxfp4``, the
+    mixer also publishes ``mixed`` as MXFP4."""
+    names = (
+        ("lr", 4 * dims.lowrank),  # y_b @ W_down[:, stream b].T (f32), [4, LOWRANK]
+        ("inj", 8),  # inject logits over each stream half (f32), [2, 4]
+        ("inv", 4),  # inverse RMS of each stream (f32)
+        ("xbf", dims.hidden // 2),  # BF16 pairs of the mixed row
+    )
+    if mxfp4:
+        # The mixed row as MXFP4, for a mixer whose sublayer quantizes its
+        # input: its words and its exponents.
+        names += (("x4", dims.hidden // 8), ("xe", dims.hidden // 32))
     return tuple((prefix + name, pairs) for name, pairs in names)
 
 
@@ -113,6 +108,7 @@ def stages(
     rows: int,
     reads: tuple[str, ...],
     mxfp4: bool,
+    dims: Dims,
 ) -> tuple[Stage, ...]:
     """The reduce and mix stages of the mixer whose region names have the
     prefix ``prefix``. ``bases`` names and places the stages (reduce first).
@@ -125,14 +121,14 @@ def stages(
     return (
         Stage(
             reduce_name,
-            int(DOWN_TASKS) + int(INJ_TASKS) * rows,
+            dims.lowrank_tasks + int(INJ_TASKS) * rows,
             reduce_base,
             reads=reads,
             writes=(prefix + "lr", prefix + "inj", prefix + "inv"),
         ),
         Stage(
             mix_name,
-            int(MIX_TASKS),
+            dims.mix_tasks,
             mix_base,
             reads=(prefix + "lr", prefix + "inv") + reads,
             writes=(prefix + "xbf",) + quantized,
@@ -144,34 +140,36 @@ def stages(
 class Streams:
     """A launch's input streams: BF16 ``[rows, ...]`` at ``ptr`` with the
     streams ``stride`` elements apart (see :meth:`element`), or mailbox
-    region ``src`` (``""``: global memory)."""
+    region ``src`` (``""``: global memory). ``hidden`` is a stream's width
+    (``Dims.hidden``)."""
 
     ptr: gl.tensor | gl.constexpr
     stride: gl.tensor | gl.constexpr
     src: gl.constexpr
+    hidden: gl.constexpr
 
     @gluon.jit
     def element(self, r, e):
-        """Address of element ``e`` (of ``4 * HIDDEN``) of row ``r``. Rows
-        are ``3 * stride + HIDDEN`` elements apart: ``4 * HIDDEN`` for four
-        streams, ``HIDDEN`` for one row that stands for all four (stride 0:
+        """Address of element ``e`` (of ``4 * hidden``) of row ``r``. Rows
+        are ``3 * stride + hidden`` elements apart: ``4 * hidden`` for four
+        streams, ``hidden`` for one row that stands for all four (stride 0:
         the first layer's input, an embedding)."""
         return self.row_ptr(r) + self.offset(e)
 
     @gluon.jit
     def row_ptr(self, r):
         """Address of row ``r``'s element 0."""
-        return self.ptr + r * (3 * self.stride + HIDDEN)
+        return self.ptr + r * (3 * self.stride + self.hidden)
 
     @gluon.jit
     def offset(self, e):
         """Offset of element ``e`` from its row's element 0."""
-        return (e // HIDDEN) * self.stride + e % HIDDEN
+        return (e // self.hidden) * self.stride + e % self.hidden
 
     @gluon.jit
     def row(self, r):
         """These streams as seen by row ``r`` (its row 0)."""
-        return Streams(self.element(r, 0), self.stride, self.src)
+        return Streams(self.element(r, 0), self.stride, self.src, self.hidden)
 
 
 @aggregate
@@ -185,20 +183,46 @@ class Mixer:
 
 
 @gluon.constexpr_function
-def _stream_layout(num_warps):
-    """``[streams, 128, 32]``: 8 consecutive values per lane (the scaled
-    downcast needs 8), 4 lanes per 32-value group, groups over lanes and waves.
-    """
-    return gl.BlockedLayout([1, 1, 8], [1, 16, 4], [1, num_warps, 1], [2, 1, 0])
+def stream_layout(num_warps, GP):
+    """``[streams, GP, 32]`` (``GP`` groups of 32 values, a power of two):
+    the groups over lanes and waves, 4 lanes per 32-value group (8
+    consecutive values a lane) at 128 groups, more lanes per group for fewer
+    groups."""
+    rows = max(1, GP // num_warps)
+    lanes = min(rows, 16)
+    return gl.BlockedLayout(
+        [1, rows // lanes, 32 // (64 // lanes)],
+        [1, lanes, 64 // lanes],
+        [1, num_warps, 1],
+        [2, 1, 0],
+    )
+
+
+@gluon.constexpr_function
+def _pair_layout(num_warps, GP):
+    """:func:`stream_layout` of ``[streams, GP, 16]`` BF16 pairs."""
+    rows = max(1, GP // num_warps)
+    lanes = min(rows, 16)
+    return gl.BlockedLayout(
+        [1, rows // lanes, 16 // (64 // lanes)],
+        [1, lanes, 64 // lanes],
+        [1, num_warps, 1],
+        [2, 1, 0],
+    )
 
 
 @gluon.jit
-def _stream_index(first, NS: gl.constexpr):
-    """Element indices ``[NS, 128, 32]`` of ``NS`` streams from stream element
-    ``first`` (groups past 80 clamped to a valid group), and the group mask."""
-    layout: gl.constexpr = _stream_layout(gl.num_warps())
+def _stream_index(first, NS: gl.constexpr, PLAN: gl.constexpr):
+    """Element indices ``[NS, GP, 32]`` of ``NS`` streams from stream element
+    ``first`` (groups past ``GROUPS`` clamped to a valid group), and the
+    group mask."""
+    D: gl.constexpr = schedule.dims(PLAN)
+    HIDDEN: gl.constexpr = D.hidden
+    GROUPS: gl.constexpr = D.groups
+    GP: gl.constexpr = D.group_slots
+    layout: gl.constexpr = stream_layout(gl.num_warps(), GP)
     s = gl.arange(0, NS, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
-    g = gl.arange(0, 128, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
+    g = gl.arange(0, GP, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
     j = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, layout)))
     g_valid = gl.minimum(g, GROUPS - 1)
     k = (
@@ -211,17 +235,18 @@ def _stream_index(first, NS: gl.constexpr):
 
 
 @gluon.jit
-def _load_streams(ptr, first, NS: gl.constexpr):
-    """BF16 ``[NS, 128, 32]`` streams of ``[4 * HIDDEN]`` values at ``ptr``
+def _load_streams(ptr, first, NS: gl.constexpr, PLAN: gl.constexpr):
+    """BF16 ``[NS, GP, 32]`` streams of ``[4 * HIDDEN]`` values at ``ptr``
     from element ``first``."""
-    k, valid = _stream_index(first, NS)
+    k, valid = _stream_index(first, NS, PLAN)
     return gl.load(ptr + k, mask=valid, other=0.0)
 
 
 @gluon.jit
-def _load_row_streams(streams, r, first, NS: gl.constexpr):
+def _load_row_streams(streams, r, first, NS: gl.constexpr, PLAN: gl.constexpr):
     """:func:`_load_streams` of row ``r`` of ``streams``."""
-    k, valid = _stream_index(first, NS)
+    HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
+    k, valid = _stream_index(first, NS, PLAN)
     # The code adds the terms to the pointer one by one. This order compiles
     # to a faster QSA layer (by about 0.4 us) than the order of Streams.element.
     return gl.load(
@@ -234,6 +259,12 @@ def _load_row_streams(streams, r, first, NS: gl.constexpr):
 @gluon.jit
 def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr):
     """A low-rank task of :func:`reduce_stage`, for every row."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    WIDTH: gl.constexpr = D.width
+    GROUPS: gl.constexpr = D.groups
+    LOWRANK: gl.constexpr = D.lowrank
+    DOWN_KP: gl.constexpr = D.group_slots  # a stream's k-iterations in LDS
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     block = task // 4
@@ -244,8 +275,8 @@ def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
     h_raw = ()
     if streams.src == "":
         for r in gl.static_range(R):
-            h_raw += (_load_row_streams(streams, r, first, 1),)
-    w_raw = _load_streams(mixer.norm_w, first, 1)
+            h_raw += (_load_row_streams(streams, r, first, 1, mb.plan),)
+    w_raw = _load_streams(mixer.norm_w, first, 1, mb.plan)
     tiles = bf16.load_weight_tiles(
         mixer.w_down,
         nb0=block,
@@ -265,7 +296,7 @@ def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
     )
     xs = _stream_rows(mb, h_raw, streams.src, first, 1, R)
     mb.stamp(STAGE, trace.READY)
-    invs = _inverse_rms_rows(xs)
+    invs = _inverse_rms_rows(xs, HIDDEN)
     for r in gl.static_range(R):
         inv = invs[r]
         y = xs[r] * inv[:, None, None] * (1.0 + w_raw.to(gl.float32))
@@ -290,6 +321,10 @@ def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
 @gluon.jit
 def _reduce_inject(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr):
     """An inject task of :func:`reduce_stage`: one row."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    WIDTH: gl.constexpr = D.width
+    DOWN_TASKS: gl.constexpr = D.lowrank_tasks
     # One row per inject task: the rows' norms run on their own
     # CTAs, not one after another.
     req, local = (task - DOWN_TASKS) // INJ_TASKS, (task - DOWN_TASKS) % INJ_TASKS
@@ -298,13 +333,13 @@ def _reduce_inject(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexp
     first = half * (2 * HIDDEN)
     h_raw = ()
     if streams.src == "":
-        h_raw = (_load_row_streams(streams, req, first, 2),)
-    w_raw = _load_streams(mixer.norm_w, first, 2)
-    wi_raw = _load_streams(mixer.w_inj + row * WIDTH, first, 2)
+        h_raw = (_load_row_streams(streams, req, first, 2, mb.plan),)
+    w_raw = _load_streams(mixer.norm_w, first, 2, mb.plan)
+    wi_raw = _load_streams(mixer.w_inj + row * WIDTH, first, 2, mb.plan)
     gl.amd.hint.sched_barrier()
     xs = _stream_rows(mb.row(req), h_raw, streams.src, first, 2, 1)
     mb.stamp(STAGE, trace.READY)
-    y, _ = _normalize(xs[0], w_raw)
+    y, _ = _normalize(xs[0], w_raw, HIDDEN)
     logit = gl.sum(gl.sum(gl.sum(y * wi_raw.to(gl.float32), axis=2), axis=1), axis=0)
     _put_scalar(mb.row(req), P + "inj", half * 4 + row, logit)
     mb.stamp(STAGE, trace.COMPUTED)
@@ -314,19 +349,21 @@ def _reduce_inject(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexp
 def _stream_rows(
     mb, h_raw, SRC: gl.constexpr, first, NS: gl.constexpr, R: gl.constexpr
 ):
-    """FP32 ``[NS, 128, 32]`` streams from element ``first`` of every row:
+    """FP32 ``[NS, GP, 32]`` streams from element ``first`` of every row:
     the global streams already loaded in ``h_raw``, or polled from mailbox
     ``SRC`` (one poll per BF16 pair, the rows in shared round trips)."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    GROUPS: gl.constexpr = D.groups
+    GP: gl.constexpr = D.group_slots
     xs = ()
     if SRC == "":
         for r in gl.static_range(R):
             xs += (h_raw[r].to(gl.float32),)
     else:
-        pl: gl.constexpr = gl.BlockedLayout(
-            [1, 1, 4], [1, 16, 4], [1, gl.num_warps(), 1], [2, 1, 0]
-        )
+        pl: gl.constexpr = _pair_layout(gl.num_warps(), GP)
         s = gl.arange(0, NS, gl.SliceLayout(1, gl.SliceLayout(2, pl)))
-        g = gl.arange(0, 128, gl.SliceLayout(0, gl.SliceLayout(2, pl)))
+        g = gl.arange(0, GP, gl.SliceLayout(0, gl.SliceLayout(2, pl)))
         j = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, pl)))
         pair = (
             first // 2
@@ -335,25 +372,26 @@ def _stream_rows(
             + j[None, None, :]
         )
         words = mb.poll_rows((SRC,), (pair,), R)
-        _, valid = _stream_index(first, NS)
+        _, valid = _stream_index(first, NS, mb.plan)
         for r in gl.static_range(R):
             lo = (words[r][0] << 16).to(gl.float32, bitcast=True)
             hi = (words[r][0] & -65536).to(gl.float32, bitcast=True)
-            x = gl.reshape(gl.join(lo, hi), [NS, 128, 32])
-            x = gl.convert_layout(x, _stream_layout(gl.num_warps()))
+            x = gl.reshape(gl.join(lo, hi), [NS, GP, 32])
+            x = gl.convert_layout(x, stream_layout(gl.num_warps(), GP))
             xs += (gl.where(valid, x, 0.0),)
     return xs
 
 
 @gluon.jit
-def _inverse_rms_rows(xs):
+def _inverse_rms_rows(xs, HIDDEN: gl.constexpr):
     """The per-stream inverse RMS of each of the streams ``xs`` (a tuple of
-    rows), as :func:`_normalize` computes it. Up to 4 rows share one
-    reduction across waves; more rows take one such reduction per 4."""
+    rows of ``HIDDEN`` values), as :func:`_normalize` computes it. Up to 4
+    rows share one reduction across waves; more rows take one such
+    reduction per 4."""
     R: gl.constexpr = len(xs)
     invs = ()
     for q in gl.static_range((R + 3) // 4):
-        invs += _inverse_rms_quad(xs, 4 * q, _quad_rows(R, q))
+        invs += _inverse_rms_quad(xs, 4 * q, _quad_rows(R, q), HIDDEN)
     return invs
 
 
@@ -364,7 +402,7 @@ def _quad_rows(rows, q):
 
 
 @gluon.jit
-def _inverse_rms_quad(xs, FIRST: gl.constexpr, N: gl.constexpr):
+def _inverse_rms_quad(xs, FIRST: gl.constexpr, N: gl.constexpr, HIDDEN: gl.constexpr):
     """:func:`_inverse_rms_rows` of rows ``FIRST .. FIRST + N - 1`` (``N``
     at most 4) of ``xs``, in one reduction across waves."""
     sq = ()
@@ -400,7 +438,7 @@ def _add4(a0, a1, a2, a3, b0, b1, b2, b3):
 
 
 @gluon.jit
-def _normalize(x, w_raw):
+def _normalize(x, w_raw, HIDDEN: gl.constexpr):
     """``(y, inv)``: BF16-rounded normalized streams and per-stream inverse RMS."""
     inv = gl.rsqrt(gl.sum(gl.sum(x * x, axis=2), axis=1) * (1.0 / HIDDEN) + EPS)
     y = x * inv[:, None, None] * (1.0 + w_raw.to(gl.float32))
@@ -426,6 +464,7 @@ def reduce_stage(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
         P: Region name prefix of the mixer.
         STAGE: Plan name of this stage (for tracing).
     """
+    DOWN_TASKS: gl.constexpr = schedule.dims(mb.plan).lowrank_tasks
     mb.stamp(STAGE, trace.START)
     if task < DOWN_TASKS:
         _reduce_down(mb, task, streams, mixer, P, STAGE)
@@ -456,12 +495,17 @@ def mix_stage(
             ``stages(mxfp4=True)``).
     """
     SRC: gl.constexpr = streams.src
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    LOWRANK: gl.constexpr = D.lowrank
+    UP_KITS: gl.constexpr = D.up_kits
+    gl.static_assert(UP_KITS <= UP_KP)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     mb.stamp(STAGE, trace.START)
-    # Wave v = 2 b + half reads block b * 160 + 2 task + half. Thus result
-    # column n = 32 b + c is column 32 task + c of stream b. The epilogue
-    # runs in the GEMV result layout, 4 columns per lane.
+    # Wave v = 2 b + half reads block b * HIDDEN / 16 + 2 task + half. Thus
+    # result column n = 32 b + c is column 32 task + c of stream b. The
+    # epilogue runs in the GEMV result layout, 4 columns per lane.
     tiles = bf16.load_weight_tiles(
         mixer.w_up,
         nb0=task * 2,
@@ -471,7 +515,7 @@ def mix_stage(
         SPLIT=1,
         NW=8,
         GROUP=2,
-        GROUP_STRIDE=160,
+        GROUP_STRIDE=HIDDEN // 16,
     )
     el: gl.constexpr = bf16.gemv_template(1, 8, RP).type.layout
     r = gl.arange(0, RP, gl.SliceLayout(1, el))
