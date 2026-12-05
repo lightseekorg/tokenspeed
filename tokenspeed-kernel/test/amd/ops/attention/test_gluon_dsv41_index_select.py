@@ -164,7 +164,7 @@ def test_split_select_keeps_the_whole_row_ties_and_order(monkeypatch, candidates
     # Few distinct scores tie across chunk boundaries at the take boundary:
     # the chunks' picks keep the lowest columns, as the one-program select.
     generator = torch.Generator(device=DEVICE).manual_seed(7)
-    queries, width, topk = 12, 120000, 512
+    queries, width, topk = 6, 120000, 512
     logits = _logits(queries, width, generator, levels=2)
     blocks = (
         None

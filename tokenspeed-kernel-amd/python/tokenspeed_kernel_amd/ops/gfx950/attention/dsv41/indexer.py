@@ -1655,9 +1655,11 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
 
 def _select_chunks(queries: int, width: int, topk: int) -> int:
     """Chunks a row of the select splits into: one for a row of at most 64K
-    columns (the split's extra launches cost more there), else about 256
-    programs, each at least 2048 columns."""
-    if width <= 65536:
+    columns or for more than 6 rows (one request's verify block; the split's
+    extra launches cost more there: a row's live width is not known on the
+    host, and a wide-capacity tile of more rows is mostly past it), else
+    about 256 programs, each at least 2048 columns."""
+    if width <= 65536 or queries > 6:
         return 1
     return max(1, min(triton.cdiv(width, 2048), 256 // queries))
 
