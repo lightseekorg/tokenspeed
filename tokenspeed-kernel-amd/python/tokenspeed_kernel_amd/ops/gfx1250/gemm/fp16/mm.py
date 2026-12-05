@@ -524,6 +524,53 @@ def gluon_wmma_dense_reduce_gfx1250(
     )
 
 
+@gluon.jit(launch_metadata=_gluon_wmma_dense_reduce_gfx1250_launch_metadata)
+def gluon_wmma_dense_reduce_silu_and_mul_gfx1250(
+    partial_ptr,
+    out_ptr,
+    split_stride,
+    row_stride,
+    out_stride,
+    n,
+    SPLIT_K: gl.constexpr,
+    BLOCK: gl.constexpr,
+):
+    """Sum split-K fp32 partials of ``[gate | up]`` rows ``2 * n`` wide in
+    split order, round both halves to ``out_ptr``'s dtype as the plain
+    reduction stores them, and store ``silu_and_mul``'s
+    ``gate * sigmoid(gate) * up`` of one row tile."""
+    row = gl.program_id(0)
+    tile = gl.program_id(1)
+    gl.static_assert(BLOCK == 512, "vectorized reduction tile is 512 columns")
+    layout: gl.constexpr = gl.BlockedLayout([4], [32], [4], [0])
+    offs = tile * BLOCK + gl.arange(0, BLOCK, layout=layout)
+    mask = offs < n
+    gate = gl.zeros([BLOCK], gl.float32, layout)
+    up = gl.zeros([BLOCK], gl.float32, layout)
+    base = row * row_stride
+    for split in range(0, SPLIT_K):
+        gate += gl.amd.cdna5.buffer_load(
+            partial_ptr + split * split_stride + base,
+            offs.to(gl.int32),
+            mask=mask,
+            other=0.0,
+        )
+        up += gl.amd.cdna5.buffer_load(
+            partial_ptr + split * split_stride + base + n,
+            offs.to(gl.int32),
+            mask=mask,
+            other=0.0,
+        )
+    gate = gate.to(out_ptr.dtype.element_ty).to(gl.float32)
+    up = up.to(out_ptr.dtype.element_ty).to(gl.float32)
+    gl.amd.cdna5.buffer_store(
+        (gate * (1 / (1 + gl.exp(-gate))) * up).to(out_ptr.dtype.element_ty),
+        out_ptr + row * out_stride,
+        offs.to(gl.int32),
+        mask=mask,
+    )
+
+
 def _gluon_wmma_dense_reduce_fp8_gfx1250_launch_metadata(grid, kernel, args):
     """Report the FP32 partial reduction and the codes and scales it stores."""
     rows = grid[0]
@@ -651,12 +698,16 @@ def _launch_wmma_tdm_dense_tiles(
     num_xcds: int = 1,
     gate: torch.Tensor | None = None,
     partitioned: bool = False,
+    silu_and_mul_out: torch.Tensor | None = None,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
     ``warp_bases`` places the warps on 16x16 WMMA tiles. ``addends`` fuses
     ``bf16(A @ B.T) + addends[0] + addends[1]`` and needs one K split.
     The result is stored in ``out``'s dtype.
+    ``silu_and_mul_out`` (``[M, N / 2]``) replaces ``out`` with
+    ``silu_and_mul`` of the result's ``[gate | up]`` halves, applied by the
+    split-K reduction, so it needs more than one K split.
 
     A ``[M, G, K]`` ``A`` with ``[G, N, K]`` ``B`` and contiguous
     ``[M, G, N]`` ``out`` runs the G group products in the same grid.
@@ -698,6 +749,16 @@ def _launch_wmma_tdm_dense_tiles(
         raise ValueError("the add3 epilogue needs split_k=1")
     if fp8_out is not None and split_k == 1:
         raise ValueError("the FP8 output is quantized by the split-K reduction")
+    if silu_and_mul_out is not None and (
+        split_k == 1
+        or grouped
+        or addends is not None
+        or fp8_out is not None
+        or gate is not None
+    ):
+        raise ValueError(
+            "silu_and_mul is applied by the split-K reduction of one product"
+        )
     num_buffers = _dense_num_buffers(
         num_buffers,
         k_tiles // split_k,
@@ -780,6 +841,21 @@ def _launch_wmma_tdm_dense_tiles(
             partial.stride(0),
             partial.stride(1),
             groups * n,
+            SPLIT_K=split_k,
+            BLOCK=_REDUCE_BLOCK_N,
+            num_warps=4,
+            num_stages=1,
+        )
+    elif silu_and_mul_out is not None:
+        gluon_wmma_dense_reduce_silu_and_mul_gfx1250[
+            (m, triton.cdiv(n // 2, _REDUCE_BLOCK_N))
+        ](
+            partial,
+            silu_and_mul_out,
+            partial.stride(0),
+            partial.stride(1),
+            silu_and_mul_out.stride(0),
+            n // 2,
             SPLIT_K=split_k,
             BLOCK=_REDUCE_BLOCK_N,
             num_warps=4,
@@ -1045,6 +1121,67 @@ def gluon_wmma_tdm_dense_gfx1250(
         warp_bases=warp_bases,
         split_k=m16_split if split_k is None else split_k,
         num_buffers=num_buffers,
+    )
+    return out
+
+
+def use_gluon_wmma_dense_silu_and_mul_gfx1250(m: int, n: int, k: int) -> bool:
+    """Return whether the SiLU-and-mul GEMV takes this shape: 2-16 rows of a
+    ``[gate | up]`` projection whose ``gluon_wmma_tdm_dense_gfx1250`` GEMV
+    splits K, so that its reduction can apply the activation."""
+    return (
+        2 <= m < _DENSE_M64_MIN_M
+        and n % 8 == 0
+        and use_gluon_wmma_dense_gfx1250(m, k, n)
+        and _dense_m16_launch(k, n)[3] > 1
+    )
+
+
+def gluon_wmma_tdm_dense_silu_and_mul_gfx1250(
+    A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """Compute ``silu_and_mul(A @ B.T)`` on CDNA5 in the GEMV's launches, bit
+    for bit ``gluon_wmma_tdm_dense_gfx1250`` followed by ``silu_and_mul``:
+    the split-K reduction rounds the gate and up halves and applies the
+    activation.
+
+    Args:
+        A: Contiguous BF16 activations ``[M, K]`` for M in 2-16.
+        B: Contiguous BF16 ``[N, K]`` weight, gate rows above up rows.
+        out: BF16 ``[M, N / 2]`` destination with a unit inner stride.
+
+    Returns:
+        ``out``.
+    """
+    m, k = A.shape
+    n = B.shape[0]
+    if (
+        any(t.dtype != torch.bfloat16 for t in (A, B, out))
+        or not A.is_contiguous()
+        or not B.is_contiguous()
+        or B.shape[1] != k
+        or out.shape != (m, n // 2)
+        or out.stride(1) != 1
+        or any(t.device != A.device for t in (B, out))
+        or not use_gluon_wmma_dense_silu_and_mul_gfx1250(m, n, k)
+    ):
+        raise ValueError(
+            "the SiLU-and-mul GEMV needs BF16 A [2-16, K], a [gate | up] weight "
+            f"whose GEMV splits K and out [M, N / 2]; got A {tuple(A.shape)}, "
+            f"weight {tuple(B.shape)}, out {tuple(out.shape)}"
+        )
+    block_n, block_k, warp_bases, split_k, num_buffers = _dense_m16_launch(k, n)
+    _launch_wmma_tdm_dense_tiles(
+        A,
+        B,
+        None,
+        block_m=16,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=split_k,
+        num_buffers=num_buffers,
+        silu_and_mul_out=out,
     )
     return out
 
