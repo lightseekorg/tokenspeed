@@ -25,6 +25,7 @@ import functools
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.ops.communication.triton import (
     TritonRSAGState,
     all_gather_inner,
@@ -1586,7 +1587,7 @@ class LogitsProcessor(nn.Module):
                 safe=False,
             ).view(logits.dtype)
         elif (
-            current_platform().is_cdna4
+            iris_kernels_supported(current_platform())
             and not require_full_vocab
             and (
                 iris := get_global_backend().get_prepared_all_gather(
