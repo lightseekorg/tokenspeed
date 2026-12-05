@@ -2491,9 +2491,9 @@ attention TP above 1.
 `--peer-prefix-port PORT` lets replicas reuse each other's cached prefixes
 (design: [RFC 0004](../rfcs/0004-peer-prefix-sharing.md)). A request the
 router sends with a holder (`peer_holder`, the holder's `host:port`) asks
-that replica how much of its prompt it caches, in its GPU or Host cache, and
-reads those pages over RDMA (Mooncake TransferEngine, one-sided READ) into
-its own GPU cache instead of computing them. Every replica serves its own
+that replica for a recoverable prefix. The reader fetches missing pages into
+Host cache. Ordinary prefill admission allocates Device pages for load-back
+and the remaining prompt. Every replica serves its own
 cache the same way. If the holder does not answer, or a read fails, the
 request computes the prefix itself.
 
@@ -2502,8 +2502,9 @@ request computes the prefix itself.
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
-| `--peer-prefix-min-fetch-tokens` | 256 | The fewest tokens past the local prefix hit worth reading from a peer. |
-| `--peer-prefix-landing-tier` | required | `device` reads the prefix into the GPU pages the request's admission allocates, which wait out the transfer; `host` reads it into Host blocks before the admission, which then takes it as a Host hit, at the cost of Host capacity and one host-to-device copy ([RFC 0006](../rfcs/0006-disk-tier.md)). |
+| `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
+| `--peer-prefix-landing-tier` | required on readers | Prefill and fused readers use `host`. Omit on decode-only holders. Older Decode launchers may still pass `device` or `host`. |
+| `--peer-prefix-max-host-landing-size` | half the usable Host L2 size | Maximum decimal GB per reader rank (1 GB = 10⁹ bytes). In-flight and ready landings share this budget. Values at or above the usable L2 capacity allow the full pool. Omit on decode-only holders. |
 
 Peer sharing requires prefix caching. Prefill and fused workers also require
 Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through
@@ -2512,7 +2513,7 @@ generated tokens to subsequent Prefill requests. With Host L2 enabled, use
 `--kvstore-write-policy write_back` to retain pages evicted from Device.
 
 A TP1/KVP1 Decode worker can serve device-resident prefixes with
-`--disable-kvstore --peer-prefix-landing-tier device` and a configured
+`--disable-kvstore` and a configured
 `--peer-prefix-port`. Omit the Host write-back policy in this mode. A
 TP8/KVP8 Prefill worker can read the resident history, including draft cache
 fields. Once the Decode worker evicts those pages, it cannot serve them.

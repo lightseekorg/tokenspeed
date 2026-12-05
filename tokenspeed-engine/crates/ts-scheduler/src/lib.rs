@@ -873,7 +873,7 @@ mod ffi {
         landing_requests: usize,
         /// Reader: landings currently frozen pending DMA retirement.
         frozen_targets: usize,
-        /// Reader: Device blocks currently held by frozen landings.
+        /// Reader: Host blocks currently held by frozen landings.
         frozen_blocks: usize,
         /// Reader: tokens landed so far.
         landed_tokens: u64,
@@ -1066,7 +1066,6 @@ mod ffi {
         ) -> SharedPtr<PeerPinRelease>;
         fn release_peer_pin(handle: &SharedPtr<PeerPinRelease>) -> bool;
         fn enable_async_host_peer(scheduler: Pin<&mut Scheduler>) -> bool;
-        fn enable_async_device_peer(scheduler: Pin<&mut Scheduler>, adaptive: bool) -> bool;
         fn reserve_peer_host(
             scheduler: Pin<&mut Scheduler>,
             lease: &PeerLeaseView,
@@ -1493,10 +1492,6 @@ impl Scheduler {
         ffi::advance_peer(self.pinned(), now_us, events)
     }
 
-    /// Enable independent Device reads with the supplied admission behavior.
-    pub fn enable_async_device_peer(&mut self, adaptive: bool) -> bool {
-        ffi::enable_async_device_peer(self.pinned(), adaptive)
-    }
     /// Enable independent reservations into the Host landing tier.
     pub fn enable_async_host_peer(&mut self) -> bool {
         ffi::enable_async_host_peer(self.pinned())
