@@ -26,18 +26,24 @@ column blocks must equal the staged multimem all-reduce followed by
 sources, with partials whose sums round in FP32, at row counts that leave ranks
 without rows, split unevenly, or give the grid one row per CTA and one more.
 The row gather must return every rank's rows. Under load (many rows per CTA at
-capacity, 12 sources, column blocks stored), every rank's copy of the mix must
-stay the mix of the residual rows the ranks kept, launch after launch. Run with
-8 ranks, for example ``torchrun --nproc-per-node=8`` or one srun task per GPU
-with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and MASTER_PORT set.
+capacity, 12 sources), every rank's copy of the mix must stay the mix of the
+residual rows the ranks kept, launch after launch: with the column blocks
+stored, without them, and without them while every rank also stores into its
+peers' memory from another stream. A wrong copy prints, per bad row, which
+known value its wrong 16-byte vectors hold. Run with 8 ranks, for example
+``torchrun --nproc-per-node=8`` or one srun task per GPU with WORLD_SIZE, RANK,
+LOCAL_RANK, MASTER_ADDR and MASTER_PORT set.
 """
 
+import json
 import os
+import time
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 from tokenspeed_kernel.ops.communication.multimem import (
     multimem_all_reduce_staged,
     multimem_available,
@@ -146,6 +152,67 @@ def _same_bits(a, b):
     return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+def _vectors(rows):
+    """BF16 ``[n, H]`` rows as their 16-byte vectors, ``[n, H / 8, 2]`` int64."""
+    return rows.contiguous().view(torch.int64).view(rows.shape[0], H // 8, 2)
+
+
+def _diagnose(hidden, expected, known, rows_per_rank, ctas, launch):
+    """Print, per row whose copy differs from ``expected``, what its wrong vectors hold.
+
+    ``known`` maps a name to a ``[rows, H]`` tensor (or None) to compare the
+    same row against; the neighbouring rows of ``expected`` (the row before and
+    after, the owner CTA's previous and next row, and the same row of the
+    neighbouring ranks) are compared too. Reads ``hidden`` again after a pause:
+    vectors that changed landed after the launch and the barriers.
+    """
+    first_read = hidden.clone()
+    time.sleep(0.2)
+    torch.cuda.synchronize()
+    again = hidden.clone()
+    rows = expected.shape[0]
+    bad_rows = torch.nonzero(
+        (first_read.view(torch.int16) != expected.view(torch.int16)).any(dim=1)
+    ).flatten()
+    for row in bad_rows.tolist():
+        got = _vectors(first_read[row : row + 1])[0]
+        later = _vectors(again[row : row + 1])[0]
+        want = _vectors(expected[row : row + 1])[0]
+        bad = (got != want).any(dim=1)
+        elements = first_read[row].view(torch.int16) != expected[row].view(torch.int16)
+        report = {
+            "rank": dist.get_rank(),
+            "launch": launch,
+            "row": row,
+            "owner": row // rows_per_rank,
+            "bad_elements": int(elements.sum()),
+            "bad_vectors": int(bad.sum()),
+            "changed_after_check": int((bad & (got != later).any(dim=1)).sum()),
+            "right_after_pause": int((bad & (later == want).all(dim=1)).sum()),
+        }
+        offsets = {
+            "row-1": -1,
+            "row+1": 1,
+            "cta-prev": -ctas,
+            "cta-next": ctas,
+            "rank-prev": -rows_per_rank,
+            "rank-next": rows_per_rank,
+        }
+        candidates = dict(known)
+        for name, offset in offsets.items():
+            other = row + offset
+            candidates[f"expected[{name}]"] = (
+                expected[other : other + 1] if 0 <= other < rows else None
+            )
+        for name, tensor in candidates.items():
+            if tensor is None:
+                continue
+            reference = tensor[row : row + 1] if tensor.shape[0] == rows else tensor
+            same = (got == _vectors(reference)[0]).all(dim=1)
+            report[name] = int((bad & same).sum())
+        print(f"row junction diagnosis: {json.dumps(report)}", flush=True)
+
+
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("sources", [2, 5, 9, 12])
 @pytest.mark.parametrize("has_delta", [True, False])
@@ -165,6 +232,8 @@ def test_row_junction_keeps_the_bits_of_the_all_reduce_and_attn_res(
         :, dist.get_rank() * width : (dist.get_rank() + 1) * width
     ]
     for scatter in (True, False):
+        torch.cuda.synchronize()
+        before = junction.hidden[:rows].clone()
         junction.columns.fill_(0)
         layer = (
             prefix[first : first + count].clone()
@@ -189,7 +258,17 @@ def test_row_junction_keeps_the_bits_of_the_all_reduce_and_attn_res(
         _agree(
             _same_bits(layer, residual[first : first + count]), f"residual at {what}"
         )
-        _agree(_same_bits(hidden, mixed), f"mix at {what}")
+        mixed_ok = _same_bits(hidden, mixed)
+        if not mixed_ok:
+            _diagnose(
+                hidden,
+                mixed,
+                {"pre-launch": before, "residual": residual, "partial": partial},
+                -(-rows // AttnResRowJunction.RANKS),
+                min(SMS // 2, -(-rows // AttnResRowJunction.RANKS)),
+                f"{what}",
+            )
+        _agree(mixed_ok, f"mix at {what}")
         columns = junction.columns[:rows]
         _agree(
             _same_bits(columns, expected_columns) == scatter,
@@ -217,14 +296,39 @@ def test_gather_returns_every_rank_rows(group, junction, rows):
     _agree(_same_bits(gathered, full), f"gather of {rows} rows")
 
 
+@pytest.fixture(scope="module")
+def peer_scratch(group):
+    """A symmetric ``[CAPACITY, H / 8]`` buffer and every rank's view of it, for the peer stores."""
+    scratch = symm_mem.empty(
+        (CAPACITY, H // AttnResRowJunction.RANKS),
+        dtype=torch.bfloat16,
+        device=torch.device("cuda", torch.cuda.current_device()),
+    )
+    handle = symm_mem.rendezvous(scratch, group)
+    return [
+        handle.get_buffer(r, tuple(scratch.shape), torch.bfloat16)
+        for r in range(AttnResRowJunction.RANKS)
+    ]
+
+
+@pytest.mark.parametrize(
+    "scatter, peer_stores",
+    [(True, False), (False, False), (False, True)],
+    ids=["columns", "no-columns", "no-columns-peer-stores"],
+)
 @pytest.mark.parametrize("has_delta", [False, True])
-def test_every_rank_keeps_every_mixed_row_under_load(group, loaded_junction, has_delta):
+def test_every_rank_keeps_every_mixed_row_under_load(
+    group, loaded_junction, peer_scratch, has_delta, scatter, peer_stores
+):
     rows, sources = CAPACITY, 12
     blocks, prefix, weights, _ = _inputs(rows, sources, 5, 0)
     rank = dist.get_rank()
     first, count = AttnResRowJunction.owned_rows(rows, rank)
     share = -(-rows // AttnResRowJunction.RANKS)
     width = H // AttnResRowJunction.RANKS
+    side = torch.cuda.Stream()
+    noise = torch.randn((count, width), device=prefix.device).to(torch.bfloat16)
+    previous = None
     for launch in range(8):
         local = torch.Generator(device=prefix.device).manual_seed(100 * launch + rank)
         partial = torch.randn((rows, H), generator=local, device=prefix.device)
@@ -235,6 +339,10 @@ def test_every_rank_keeps_every_mixed_row_under_load(group, loaded_junction, has
             else torch.empty((count, H), dtype=torch.bfloat16, device=prefix.device)
         )
         staged = multimem_stage(partial, group.group_name)
+        before = loaded_junction.hidden[:rows].clone()
+        torch.cuda.synchronize()
+        dist.barrier()
+        side.wait_stream(torch.cuda.current_stream())
         hidden = loaded_junction(
             staged,
             multimem_multicast_address(staged, group.group_name),
@@ -244,9 +352,17 @@ def test_every_rank_keeps_every_mixed_row_under_load(group, loaded_junction, has
             sources - 1,
             *weights,
             EPS,
-            scatter_columns=True,
+            scatter_columns=scatter,
         )
+        if peer_stores:
+            # Unicast stores into every peer, from another stream, while the launch multicasts.
+            with torch.cuda.stream(side):
+                for _ in range(8):
+                    for peer, buffer in enumerate(peer_scratch):
+                        if peer != rank:
+                            buffer[first : first + count].copy_(noise)
         torch.cuda.synchronize()
+        dist.barrier()
         # The reference sees the kept residual rows through NCCL, not through the multicast.
         owned = torch.zeros((share, H), dtype=torch.bfloat16, device=prefix.device)
         owned[:count] = layer
@@ -262,10 +378,27 @@ def test_every_rank_keeps_every_mixed_row_under_load(group, loaded_junction, has
             out_norm_weight=weights[2],
             num_blocks=sources - 1,
         )[:, 0]
-        what = f"launch {launch}, delta {has_delta}"
-        _agree(_same_bits(hidden, mixed), f"mix of {what}")
-        columns = loaded_junction.columns[:rows]
-        _agree(
-            _same_bits(columns, residual[:, rank * width : (rank + 1) * width]),
-            f"columns of {what}",
-        )
+        what = f"launch {launch}, delta {has_delta}, columns {scatter}, peer stores {peer_stores}"
+        mixed_ok = _same_bits(hidden, mixed)
+        if not mixed_ok:
+            _diagnose(
+                hidden,
+                mixed,
+                {
+                    "pre-launch": before,
+                    "previous-launch": previous,
+                    "residual": residual,
+                    "partial": partial,
+                },
+                share,
+                LOADED_CTAS,
+                what,
+            )
+        _agree(mixed_ok, f"mix of {what}")
+        if scatter:
+            columns = loaded_junction.columns[:rows]
+            _agree(
+                _same_bits(columns, residual[:, rank * width : (rank + 1) * width]),
+                f"columns of {what}",
+            )
+        previous = mixed
