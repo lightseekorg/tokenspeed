@@ -26,13 +26,14 @@ index query in one launch, handing the decode top-k ``scaled_query``: the
 E4M3 query and per-head scales the pool's
 ``set_index_k_buffer_rotate_and_quantize_query`` returns, over the same plane
 bytes the rotating write leaves. Without it, and under the bitwise envelope,
-the round hands the top-k the rotated BF16 query.
+the round hands the top-k the rotated BF16 query. A bf16 plane, which the
+rotating write does not take, keeps the indexer's own LayerNorm and RoPE.
 """
 
 from __future__ import annotations
 
 from test.ci_system.ci_register import register_cuda_ci
-from test.runtime.dsa_index_k_test_utils import index_k_pool
+from test.runtime.dsa_index_k_test_utils import empty_index_k_plane, index_k_pool
 from types import SimpleNamespace
 
 import pytest
@@ -67,7 +68,9 @@ class _AfterTopK(Exception):
     """Raised by ``q_b_proj``, the first step past the decode top-k."""
 
 
-def _decode_round(index_query_fp8: bool) -> tuple[GlmDsaIndexerOutput, torch.Tensor]:
+def _decode_round(
+    index_query_fp8: bool, index_k_format: str = "fp8_scaled"
+) -> tuple[GlmDsaIndexerOutput, torch.Tensor]:
     """One decode round of ``forward_dsa_core`` up to its decode top-k.
 
     Returns the indexer output the top-k received and the index-K plane.
@@ -96,6 +99,15 @@ def _decode_round(index_query_fp8: bool) -> tuple[GlmDsaIndexerOutput, torch.Ten
                 key_rope=rope.as_rotary(positions),
             )
 
+        def __call__(self, hidden_states, q_norm, positions, q_lora_fp8=None):
+            # The keys and query as GlmDsaIndexer.forward leaves them: normed
+            # and rotated, here stand-ins.
+            return GlmDsaIndexerOutput(
+                query=query.bfloat16(),
+                key=keys.bfloat16(),
+                weights=weights.bfloat16(),
+            )
+
     received = []
 
     def compute_decode_topk(indexer_output, ctx, *, query_rider, rider_ready):
@@ -115,9 +127,11 @@ def _decode_round(index_query_fp8: bool) -> tuple[GlmDsaIndexerOutput, torch.Ten
     core.decode_topk_fork = StreamFork(None)
     core._compute_decode_topk_indices = compute_decode_topk
     core.q_b_proj = q_b_proj
-    plane = torch.zeros((4 * PAGE, HEAD_DIM + 4), dtype=torch.uint8, device="cuda")
+    plane = empty_index_k_plane(
+        index_k_format, head_dim=HEAD_DIM, slots=4 * PAGE, device="cuda"
+    )
     pool = index_k_pool(plane, head_dim=HEAD_DIM, page_size=PAGE)
-    pool.index_k_format = "fp8_scaled"
+    pool.index_k_format = index_k_format
     backend = SimpleNamespace(
         sparse_topk=SimpleNamespace(prefill=None, decode=None),
         write_locations=lambda layer, mode: loc,
@@ -156,7 +170,12 @@ def _decode_round(index_query_fp8: bool) -> tuple[GlmDsaIndexerOutput, torch.Ten
     # The same write through the pool, for the expected bytes and queries.
     expected_plane = torch.zeros_like(plane)
     expected_pool = index_k_pool(expected_plane, head_dim=HEAD_DIM, page_size=PAGE)
-    expected_pool.index_k_format = "fp8_scaled"
+    expected_pool.index_k_format = index_k_format
+    if index_k_format == "bf16":
+        plain = Indexer()(None, None, positions)
+        expected_pool.set_index_k_buffer(0, loc, plain.key, write_mask=None)
+        assert torch.equal(plane, expected_plane)
+        return output, plain.query
     unrotated = Indexer().forward_unrotated(None, None, positions)
     expected = (
         expected_pool.set_index_k_buffer_rotate_and_quantize_query(
@@ -204,3 +223,10 @@ def test_decode_round_hands_the_rotated_bf16_query_otherwise(
     assert output.scaled_query is None and output.quantized_query is None
     assert output.query.dtype == torch.bfloat16
     assert torch.equal(output.query, rotated)
+
+
+def test_bf16_plane_keeps_the_indexers_own_layernorm_and_rope() -> None:
+    output, query = _decode_round(index_query_fp8=False, index_k_format="bf16")
+
+    assert output.scaled_query is None and output.quantized_query is None
+    assert torch.equal(output.query, query)

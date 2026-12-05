@@ -524,9 +524,10 @@ class GlmDsaSparseAttentionMixin:
     output over them without projecting the attention input.
 
     ``index_k_write_rotates`` (default off) takes the indexer output of
-    ``forward_unrotated`` and leaves the key LayerNorm and the key and query
-    RoPE to the index-K write's launch; a host sets it only where its indexer
-    has ``forward_unrotated`` and its plane is ``fp8_scaled``.
+    ``forward_unrotated`` on an ``fp8_scaled`` plane and leaves the key
+    LayerNorm and the key and query RoPE to the index-K write's launch; other
+    planes take the indexer's own. A host sets it only where its indexer has
+    ``forward_unrotated``.
 
     ``group_value_weight`` (default None) holds every KVP rank's
     ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
@@ -1942,7 +1943,12 @@ class GlmDsaSparseAttentionMixin:
                     (hidden_states,) = slice_to_real_tokens(
                         num_attn_tokens, hidden_states
                     )
-                if self.index_k_write_rotates:
+                # The rotating write takes only fp8_scaled planes; a plugin's
+                # bf16 plane keeps the indexer's own LayerNorm and RoPE.
+                if (
+                    self.index_k_write_rotates
+                    and ctx.token_to_kv_pool.index_k_format == "fp8_scaled"
+                ):
                     indexer_output = self.indexer.forward_unrotated(
                         hidden_states, q_norm, positions, q_norm_fp8
                     )
@@ -2488,8 +2494,8 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                 quant_config=quant_config,
                 prefix=add_prefix("indexer", prefix),
             )
-        # GLM planes are fp8_scaled: the key LayerNorm and the key and query
-        # RoPE ride the index-K write's launch.
+        # On an fp8_scaled plane, GLM's own, the key LayerNorm and the key
+        # and query RoPE ride the index-K write's launch.
         self.index_k_write_rotates = self.indexer is not None
         # FP8 E4M3 index queries, as DeepSeek-V3.2's indexer quantizes its
         # query, where the platform registers both paged top-k scorers for

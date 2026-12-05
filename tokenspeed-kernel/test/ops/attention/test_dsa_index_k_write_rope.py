@@ -364,3 +364,35 @@ def test_quantizing_write_does_not_recompile_across_token_counts() -> None:
     ):
         for rows in (1, 32, 255, 512):
             run(rows)
+
+
+@pytest.mark.parametrize("quantize", [False, True])
+def test_far_pages_past_int32_offsets(quantize: bool) -> None:
+    """Pages past 2**31 bytes of the plane take the bytes a near plane takes.
+
+    Nothing lands before them, and the returned query is the same.
+    """
+    rows, pages = 40, 2
+    write = _write_and_quantize if quantize else _write
+    keys, query, weight, bias, positions, cos_sin = _inputs(rows, seed=9)
+    loc = torch.randperm(pages * PAGE, device="cuda")[:rows]
+    near = _plane(pages)
+    near_query = write(
+        near, keys, query, weight, bias, positions, cos_sin, loc, neox=False
+    )
+    first = 2**31 // (PAGE_BYTES + 64) + 1
+    backing = _plane(first + pages)
+    far_loc = loc + first * PAGE
+    assert int(far_loc.min()) // PAGE * backing.stride(0) > 2**31
+    far_query = write(
+        backing, keys, query, weight, bias, positions, cos_sin, far_loc, neox=False
+    )
+
+    assert torch.equal(backing[first:], near)
+    assert (backing[first - 1] == 0xA5).all()  # the page before the written ones
+    if quantize:
+        for got, expected in zip(far_query, near_query, strict=True):
+            assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+    else:
+        # The rotating write writes only the rotated lanes of its output.
+        assert torch.equal(far_query[..., :ROT], near_query[..., :ROT])
