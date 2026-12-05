@@ -98,6 +98,11 @@ _DENSE_MID_M_MIN_PROGRAMS = 150
 # Through these many columns the 64-row tile keeps streaming B fastest
 # (1536-deep 2304 columns at 72-192 rows: 3.9-4.7 us, 128-row tiles 4.9-5.6).
 _DENSE_MID_M_NARROW_N = 2304
+# 128-row tiles this deep or deeper read A and B from separate LDS partitions
+# (_dense_layouts): 1.00-1.10x on the 3584- and 7168-deep K3 projections at
+# 160-511 rows (MLA qkv_a 288 rows 19.0 -> 17.8 us, latent up 15.7 -> 15.2 us).
+# The 1536-deep ones measured 6-10% slower.
+_DENSE_MID_M_PARTITIONED_MIN_K = 3584
 # This package runs on gfx1250, and that part has 256 CUs.
 _NUM_CUS = 256
 _REDUCE_BLOCK_N = 512
@@ -165,6 +170,43 @@ def _wmma_tdm_dense_launch_metadata(grid, kernel, args):
     }
 
 
+@gluon.constexpr_function
+def _dense_layouts(block_m, block_n, block_k, warp_bases, partitioned):
+    """Return the A and B LDS layouts and the WMMA layout of a dense tile.
+
+    ``partitioned`` puts each half of the A rows and of the B columns in its
+    own LDS partition and lets the WMMA layout place the warps, so paired
+    waves read both partitions in the same instruction; it needs at least 64
+    rows and 32 columns. Otherwise ``warp_bases`` places the warps.
+    """
+    padded_a = gl.PaddedSharedLayout.with_identity_for(
+        [[block_k, 8]], [block_m, block_k], [1, 0]
+    )
+    padded_b = gl.PaddedSharedLayout.with_identity_for(
+        [[block_k, 8]], [block_n, block_k], [1, 0]
+    )
+    if partitioned:
+        return gl.amd.cdna5.make_partitioned_dot_layouts(
+            block_m,
+            block_n,
+            padded_a,
+            padded_b,
+            1 << len(warp_bases),
+            [16, 16, 32],
+            a_transposed=False,
+            b_transposed=True,
+            transposed=True,
+        )
+    wmma_layout = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=warp_bases,
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+    )
+    return padded_a, padded_b, wmma_layout
+
+
 @gluon.jit(
     launch_metadata=_wmma_tdm_dense_launch_metadata,
     do_not_specialize=["ACTUAL_M", "split_stride"],
@@ -205,6 +247,7 @@ def _wmma_tdm_dense_kernel(
     GROUPS: gl.constexpr,
     GATE: gl.constexpr = False,
     NUM_XCDS: gl.constexpr = 1,
+    PARTITIONED: gl.constexpr = False,
 ):
     """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
 
@@ -272,24 +315,17 @@ def _wmma_tdm_dense_kernel(
     gl.static_assert(not ADD3 or SPLIT_K == 1, "add3 needs the complete K sum")
     gl.static_assert(not GATE or SPLIT_K == 1, "the gate needs the complete K sum")
 
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        version=3,
-        transposed=True,
-        warp_bases=WARP_BASES,
-        reg_bases=[],
-        instr_shape=[16, 16, 32],
+    layouts: gl.constexpr = _dense_layouts(
+        BLOCK_M, BLOCK_N, BLOCK_K, WARP_BASES, PARTITIONED
     )
+    shared_layout_a: gl.constexpr = layouts[0]
+    shared_layout_b: gl.constexpr = layouts[1]
+    wmma_layout: gl.constexpr = layouts[2]
     dot_layout_a: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=wmma_layout, k_width=8
     )
     dot_layout_b: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=wmma_layout, k_width=8
-    )
-    shared_layout_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_K, 8]], [BLOCK_M, BLOCK_K], [1, 0]
-    )
-    shared_layout_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_K, 8]], [BLOCK_N, BLOCK_K], [1, 0]
     )
 
     a_smem = gl.allocate_shared_memory(
@@ -607,6 +643,7 @@ def _launch_wmma_tdm_dense_tiles(
     fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_xcds: int = 1,
     gate: torch.Tensor | None = None,
+    partitioned: bool = False,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -720,6 +757,7 @@ def _launch_wmma_tdm_dense_tiles(
         GROUPS=groups,
         GATE=gate is not None,
         NUM_XCDS=num_xcds,
+        PARTITIONED=partitioned,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -886,6 +924,7 @@ def _launch_dense_mid_m(
         # weights at 96-288 rows: 1.06-1.44x on 17 of 21 K3.1 projection cases
         # (qkvfab 288 rows 33.4 -> 23.2 us), at most 3% slower on the others.
         num_xcds=_LARGEM_NUM_XCDS,
+        partitioned=block_m == 128 and A.shape[1] >= _DENSE_MID_M_PARTITIONED_MIN_K,
     )
 
 
