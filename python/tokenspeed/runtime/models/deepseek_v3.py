@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
     mla_project_value_prefers_contiguous_weight,
+    select_mla_query_fp8_kernel,
 )
 from tokenspeed_kernel.ops.attention.mla.tokenspeed_mla import mla_kv_pack_quantize_fp8
 from tokenspeed_kernel.ops.attention.prologue import MLAExpandedKV, MLAPrologueOutput
@@ -1408,8 +1409,24 @@ class DeepseekV3AttentionMLA(nn.Module):
         (no head TP, or the replicated decode rows of a query-sharding
         engine) the rows are this rank's own from the start.
         """
-        Q, q_pe = self.absorb_query(q, absorbed_query)
-        if self.head_tp_exchanges(ctx):
+        exchanges = self.head_tp_exchanges(ctx)
+        projected = None
+        if (
+            ctx.query_shard is None
+            and not exchanges
+            and absorbed_query is None
+            and self.absorption_kernel_plan is None
+            and self.rotary_emb is None
+            and self.attn_mqa.uses_fp8_latent_cache(ctx, out_cache_loc)
+        ):
+            weight = self.w_kc.transpose(1, 2)
+            projection = select_mla_query_fp8_kernel(q, weight, self.qk_rope_head_dim)
+            if projection is not None:
+                projected = projection(q, weight, self.qk_rope_head_dim)
+        Q, q_pe = (
+            self.absorb_query(q, absorbed_query) if projected is None else projected
+        )
+        if exchanges:
             # The RoPE part travels inside the query through the exchange;
             # the prologue then rotates the query's own RoPE channels.
             Q[..., self.kv_lora_rank :] = q_pe

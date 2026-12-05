@@ -12,6 +12,11 @@ may fold that absorption into the Triton solution's launch
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
+For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
+can write the query prefix directly from FP32 accumulation to FP8. The same
+MLA prologue entry completes its activation-dtype tail and writes latent KV
+directly in one row-parallel launch, without an intermediate key tensor.
+
 ## One entry per attention shape
 
 `tokenspeed_kernel.ops.attention.prologue` exposes two operations, dispatched
@@ -107,7 +112,8 @@ The entries validate each request once, from metadata only, and raise
 `ValueError` when it breaks one of these rules:
 
 * the inputs are fp16 or bf16 and share one dtype and one row count (q, k, and
-  v; or query, `q_pe`, and the latent), and a native cache holds rows of that
+  v; or query, `q_pe`, and the latent), except a prepared FP8 NoPE query keeps
+  `q_pe` and the latent in the activation dtype. A native cache holds rows of that
   dtype, or bf16 rows for fp16 inputs (the fused solutions round them once from
   fp32; the composite casts its fp16 result, as the pool did);
 * GQA query heads are dense and `head_dim` wide in 2-D or 3-D rows, keys and

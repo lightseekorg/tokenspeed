@@ -53,6 +53,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import (
     multicast_backend_available,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
 
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
@@ -67,6 +68,8 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import K3IrisState
 
+    from tokenspeed.runtime.models.kimi_k3 import _AttentionBankPremix
+
 logger = logging.getLogger(__name__)
 
 _MULTIMEM_AR_MIN_TOKENS = 1024
@@ -79,6 +82,10 @@ _IRIS_ATTN_SHARDED_PREFIX_MIN_TOKENS = 200
 
 # Widest reduce this instance is built for; it becomes the collective's max_m.
 ATTN_AR_MAX_TOKENS = 8
+
+# AttnRes junction parities: attention and MoE junctions alternate, so another collective separates each parity's uses.
+_ATTENTION_JUNCTION = 0
+_MOE_JUNCTION = 1
 
 
 def attn_ar_eligible(
@@ -161,6 +168,10 @@ class K3AttnComm:
     # Target and draft execute sequentially and share each group's fixed buffers.
     iris_states: ClassVar[dict[tuple[int, ...], K3IrisState]] = _kept(
         "K3AttnComm", "iris_states", {}
+    )
+    # Mailboxes fusing each decode all-reduce with the AttnRes mix after it (NVIDIA), or None.
+    attnres_junction: ClassVar[AttnResJunction | None] = _kept(
+        "K3AttnComm", "attnres_junction", None
     )
 
     def __init__(self, *, mapping, hidden_size: int) -> None:
@@ -245,6 +256,104 @@ class K3AttnComm:
             f"K3 o-projection multimem staging prepared through M={max_num_tokens}"
         )
         return True
+
+    def prepare_attnres_junction(self, max_rows: int) -> bool:
+        """Reserve the mailboxes that fuse each decode all-reduce with its AttnRes mix.
+
+        Collective over the attention group, before graph capture. The junction
+        replaces FlashInfer's BT all-reduce, so it takes the same support probe.
+
+        Args:
+            max_rows: Most rows a junction reduces.
+
+        Returns:
+            Whether the mailboxes serve this group.
+        """
+        from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+            plain_all_reduce_support_error,
+        )
+
+        if not self._attnres_junction_eligible():
+            return False
+        if self.attnres_junction is not None:
+            if max_rows > self.attnres_junction.max_rows:
+                raise RuntimeError("Cannot grow prepared AttnRes junction mailboxes")
+            return True
+        group = _get_process_group(self.mapping.attn.tp_group)
+        error = plain_all_reduce_support_error(
+            group, self.hidden_size, max_rows, torch.bfloat16
+        )
+        supported = torch.tensor(
+            [int(error is None)],
+            dtype=torch.int32,
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=group)
+        if supported.item() == 0:
+            logger.info(f"K3 AttnRes junctions not armed: {error}")
+            return False
+        K3AttnComm.attnres_junction = AttnResJunction(group, max_rows, self.hidden_size)
+        logger.info(f"K3 AttnRes junctions prepared through M={max_rows}")
+        return True
+
+    def _attnres_junction_eligible(self) -> bool:
+        """Whether this group's decode all-reduces may take the AttnRes junction."""
+        deterministic = global_server_args_dict.get(
+            "force_deterministic_rsag", False
+        ) or global_server_args_dict.get("batch_invariant_collectives", False)
+        # The MoE output all-reduce uses the attention group's mailboxes too.
+        same_group = self.mapping.attn.tp_group == self.mapping.moe.tp_ep_group
+        return current_platform().is_nvidia and not deterministic and same_group
+
+    @classmethod
+    def junction_mix(
+        cls,
+        partial: torch.Tensor,
+        parity: int,
+        prefix: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce ``partial`` and mix it in one launch where BT would reduce it.
+
+        Args:
+            partial: This rank's contiguous BF16 ``[T, H]`` partial.
+            parity: ``_ATTENTION_JUNCTION`` or ``_MOE_JUNCTION``.
+            prefix: Residual the sum is added to in place, or None to use the
+                sum itself as the residual.
+            block_residual: Block-major ``[blocks, T, H]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization and output-normalization weights.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+
+        Returns:
+            ``(residual, hidden)``, bit for bit the BT all-reduce followed by
+            ``attn_res_fwd``, or None where the junction does not serve.
+        """
+        junction = cls.attnres_junction
+        if (
+            junction is None
+            or eps != out_norm_eps
+            or not junction.serves(partial, num_valid_blocks + 1)
+        ):
+            return None
+        residual = torch.empty_like(partial) if prefix is None else prefix
+        hidden = junction(
+            partial,
+            parity,
+            residual,
+            prefix is not None,
+            block_residual[:num_valid_blocks],
+            num_valid_blocks,
+            *weights,
+            eps,
+        )
+        return residual, hidden
 
     def acquire_projection_output(
         self,
@@ -375,9 +484,19 @@ class K3AttnComm:
             ``(residual, hidden)``, or None where the separate reduce and mix
             are faster.
         """
+        if self.iris_state is None:
+            return self.junction_mix(
+                partial,
+                _ATTENTION_JUNCTION,
+                prefix,
+                block_residual,
+                num_valid_blocks,
+                weights,
+                eps=eps,
+                out_norm_eps=out_norm_eps,
+            )
         if (
-            self.iris_state is None
-            or self.iris_state.attnres is None
+            self.iris_state.attnres is None
             or global_server_args_dict.get("force_deterministic_rsag", False)
             or global_server_args_dict.get("batch_invariant_collectives", False)
         ):
@@ -850,7 +969,9 @@ class K3MoeTailComm:
             for M1..5 and TensorCore for M6..32.
         """
         if self.mapping.moe.tp_ep_size == 1:
-            return self.up_proj_inject_ar(routed_latent, shared_shard, prefix_sum)
+            return self.up_proj_inject_ar(
+                routed_latent, shared_shard, prefix_sum, attention_mix=None
+            )
         capacity = self._stage2_capacity
         if capacity is None:
             raise RuntimeError("K3 MoE tail must be prepared before forward")
@@ -908,6 +1029,7 @@ class K3MoeTailComm:
         routed_latent: torch.Tensor,
         shared_partial: torch.Tensor,
         prefix_sum: torch.Tensor | None,
+        attention_mix: _AttentionBankPremix | None,
     ) -> torch.Tensor:
         """Inject the projection block and residual, then all-reduce after the join.
 
@@ -917,6 +1039,8 @@ class K3MoeTailComm:
                 output, in the ``acquire_shared_output`` view for M>1024.
             prefix_sum: Replicated BF16 [M,H] attention residual, or None
                 when inject_residual already added it to ``shared_partial``.
+            attention_mix: The next layer's input mix, whose ``out`` receives
+                the mixed input where the reduce applies it, or None.
 
         Returns:
             BF16 [M,H] combined output on every rank. M33..1024 uses ordinary
@@ -943,7 +1067,25 @@ class K3MoeTailComm:
             return multimem_all_reduce_staged(
                 shared_partial, self._multimem_group_name
             ).clone()
-        return all_reduce(shared_partial, self.mapping.moe.tp_ep_group)
+        spec = None if attention_mix is None else attention_mix.mix
+        mixed = (
+            None
+            if spec is None or spec.block_write_idx >= 0
+            else K3AttnComm.junction_mix(
+                shared_partial,
+                _MOE_JUNCTION,
+                None,
+                spec.block_residual,
+                spec.num_valid_blocks,
+                (spec.res_weight, spec.rms_weight, spec.out_norm_weight),
+                eps=spec.eps,
+                out_norm_eps=spec.out_norm_eps,
+            )
+        )
+        if mixed is None:
+            return all_reduce(shared_partial, self.mapping.moe.tp_ep_group)
+        output, attention_mix.out = mixed
+        return output
 
 
 def draft_all_reduce(hidden_states: torch.Tensor, tp_group) -> torch.Tensor:
