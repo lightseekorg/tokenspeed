@@ -1169,6 +1169,9 @@ def _select_lds_digit(
         "width",
         "topk",
         "take",
+        "ids_stride",
+        "chunk_width",
+        "chunks",
     ),
 )
 def gluon_dsv41_index_topk_select_gfx950(
@@ -1186,12 +1189,13 @@ def gluon_dsv41_index_topk_select_gfx950(
     take,  # min(topk, width)
     ids,  # [Q, width] int32 output ids by column (HAS_IDS), or logits when unused
     ids_stride,
-    chunk_width,  # columns of a chunk (CHUNKS > 1)
+    chunk_width,  # columns of a chunk (SPLIT)
+    chunks,  # programs a query row (SPLIT), else 1
     TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
     HAS_CANDIDATES: gl.constexpr,
     HAS_LIMITS: gl.constexpr,
     HAS_IDS: gl.constexpr,
-    CHUNKS: gl.constexpr,  # programs a query row, each a chunk_width chunk
+    SPLIT: gl.constexpr,  # chunks programs a query row, each a chunk_width chunk
     RADIX_BITS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     REGION: gl.constexpr,  # LDS entries per warp, a power of two > SEGMENT
@@ -1209,8 +1213,8 @@ def gluon_dsv41_index_topk_select_gfx950(
     alone. A region overflow falls back to a three-pass MSD radix select
     over the row. Positions >= K are written as -1.
 
-    With ``CHUNKS`` > 1, program ``q CHUNKS + s`` selects in chunk ``s``
-    (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q CHUNKS
+    With ``SPLIT``, program ``q chunks + s`` selects in chunk ``s``
+    (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q chunks
     + s`` of ``row_out`` and ``row_lens`` with chunk-local columns. With
     ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
     """
@@ -1227,7 +1231,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
 
     pid = gl.program_id(0).to(gl.int64)
-    q = pid // CHUNKS
+    q = pid // chunks
     row = logits + q * logits_stride
     if HAS_LIMITS:
         # Columns at or past the row's live width are -inf: skip them.
@@ -1235,8 +1239,8 @@ def gluon_dsv41_index_topk_select_gfx950(
             width,
             gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
         ).to(gl.int32)
-    if CHUNKS > 1:
-        first = (pid % CHUNKS).to(gl.int32) * chunk_width
+    if SPLIT:
+        first = (pid % chunks).to(gl.int32) * chunk_width
         row = row + first
         width = gl.minimum(gl.maximum(width - first, 0), chunk_width)
     hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
@@ -1632,7 +1636,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         0 if candidates is None else candidates.stride(0),
         chunk_width,
         topk,
-        CHUNKS=chunks,
+        chunks,
         HAS_CANDIDATES=candidates is not None,
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
@@ -1680,11 +1684,12 @@ def _launch_select(
         logits if ids is None else ids,
         0 if ids is None else ids.stride(0),
         chunk_width,
+        chunks,
         TOPK=max(512, triton.next_power_of_2(topk)),
         HAS_CANDIDATES=candidates is not None,
         HAS_LIMITS=live_widths is not None,
         HAS_IDS=ids is not None,
-        CHUNKS=chunks,
+        SPLIT=chunks > 1,
         RADIX_BITS=_SELECT_RADIX_BITS,
         NUM_WARPS=_SELECT_WARPS,
         REGION=512,
@@ -1694,7 +1699,7 @@ def _launch_select(
     )
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("chunk_width", "topk", "chunks"))
 def _select_gather_gfx950(
     logits,
     local,
@@ -1706,7 +1711,7 @@ def _select_gather_gfx950(
     cand_stride,
     chunk_width,
     topk,
-    CHUNKS: gl.constexpr,
+    chunks,
     HAS_CANDIDATES: gl.constexpr,
     BLOCK: gl.constexpr,
 ):
@@ -1714,8 +1719,8 @@ def _select_gather_gfx950(
     candidates of the final select: their logits (-inf when unpicked) and
     their output ids (the logical row, through ``candidates`` when given)."""
     pid = gl.program_id(0).to(gl.int64)
-    q = pid // CHUNKS
-    s = pid % CHUNKS
+    q = pid // chunks
+    s = pid % chunks
     L: gl.constexpr = gl.BlockedLayout([4], [64], [gl.num_warps()], [0])
     j = gl.arange(0, BLOCK, layout=L)
     m = j < topk
@@ -1728,7 +1733,7 @@ def _select_gather_gfx950(
         logical = (block.to(gl.int64) * 8 + col % 8).to(gl.int32)
     else:
         logical = col.to(gl.int32)
-    at = q * (CHUNKS * topk) + s * topk + j
+    at = q * (chunks * topk) + s * topk + j
     gl.store(picks + at, gl.where(live, value, -float("inf")), mask=m)
     gl.store(ids + at, gl.where(live, logical, -1), mask=m)
 

@@ -172,10 +172,27 @@ def test_select_batch_shapes_share_one_binary():
     def limits(queries, width):
         return torch.full((queries,), width // 2, dtype=torch.int32, device=DEVICE)
 
-    _select(select, _logits(3, 1000, generator), None, 512)
-    _select(select, _logits(3, 1000, generator), None, 512, limits(3, 1000))
+    # One row count and width each for the one-program and the split selects
+    # (rows past 64K columns split over many programs).
+    for queries, width in ((3, 1000), (3, 70000)):
+        _select(select, _logits(queries, width, generator), None, 512)
+        _select(
+            select,
+            _logits(queries, width, generator),
+            None,
+            512,
+            limits(queries, width),
+        )
     with assert_no_triton_compile(select_kernel):
-        for queries, width in ((2, 64), (32, 2048), (192, 4608), (7, 16384)):
+        for queries, width in (
+            (2, 64),
+            (32, 2048),
+            (192, 4608),
+            (7, 16384),
+            (5, 90000),
+            (24, 151000),
+            (6, 302000),
+        ):
             logits = _logits(queries, width, generator)
             _select(select, logits, None, 512)
             _select(select, logits, None, 512, limits(queries, width))
