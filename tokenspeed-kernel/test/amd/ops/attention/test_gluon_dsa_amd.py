@@ -1960,10 +1960,11 @@ def test_dsa_decode_topk_split_rows_rearm_across_calls_and_graph_replays() -> No
         lengths = [seq_len - 97 * req for req in range(rows // 4)]
         return _split_topk_inputs(rows, cols, distribution, lengths, 4, gen)
 
-    first = inputs(8, 50004)
-    for _ in range(3):
-        _run_split_topk(first, 4)
-        _check_split_topk(first, 4)
+    # Launches of 8 or more rows and of fewer run different warp counts.
+    for first in (inputs(8, 50004), inputs(4, 50004)):
+        for _ in range(3):
+            _run_split_topk(first, 4)
+            _check_split_topk(first, 4)
     with assert_no_triton_compile(
         dsa_topk_backend._dsa_split_topk_histogram_kernel,
         dsa_topk_backend._dsa_split_topk_select_kernel,

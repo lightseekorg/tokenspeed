@@ -95,6 +95,12 @@ _SPLIT_TOPK_MIN_COLS = 16384
 _SPLIT_TOPK_BLOCK_N = 4096
 # Every tile scans the 4096-bin histogram; more threads shorten that scan.
 _SPLIT_TOPK_NUM_WARPS = 32
+# From this many rows 16-warp programs finish sooner (16K-217K-key rows: 8
+# rows 11.1-14.1 -> 10.4-12.9 us, 16 and 32 rows 0.7-1.6 us faster); fewer
+# rows keep 32 warps, which the longest rows need (one 217K-key row: 11.8 us,
+# 12.3 on 16 warps).
+_SPLIT_TOPK_MANY_ROWS = 8
+_SPLIT_TOPK_MANY_ROWS_NUM_WARPS = 16
 # A row's programs take its tiles in turn, as many across the rows as give each
 # compute unit this many: buffers as wide as a 1M max-model-len, mostly past
 # the rows' ends, would otherwise launch a program for each of their tiles.
@@ -1926,7 +1932,11 @@ def _dsa_split_topk(
         IS_DECODE=is_decode,
         BLOCK_N=_SPLIT_TOPK_BLOCK_N,
         WORKSPACE_STRIDE=_SPLIT_TOPK_WORKSPACE_STRIDE,
-        num_warps=_SPLIT_TOPK_NUM_WARPS,
+        num_warps=(
+            _SPLIT_TOPK_MANY_ROWS_NUM_WARPS
+            if rows >= _SPLIT_TOPK_MANY_ROWS
+            else _SPLIT_TOPK_NUM_WARPS
+        ),
     )
     _dsa_split_topk_histogram_kernel[grid](
         logits, row_starts, row_ends, workspace, logits.stride(0), **common
