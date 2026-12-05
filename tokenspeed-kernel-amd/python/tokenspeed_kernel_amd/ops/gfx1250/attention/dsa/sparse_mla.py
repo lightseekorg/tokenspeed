@@ -75,9 +75,10 @@ _ROW_BOUNDED_TOPK_RADIX0_BITS = 8
 _ROW_BOUNDED_TOPK_HIST_REPLICAS = 32
 _TOPK_WAVES_PER_EU = 1
 _TOPK_HIST_REPLICAS = 4
-_TOPK_SHORT_HIST_REPLICAS = 2
-_TOPK_SHORT_MAX_COLS = 8192
-_TOPK_COMPACT_MIN_COLS = 32768
+# The wide plan compacts its first pass's bucket only from this width; below
+# it, the row-bounded plan's per-lane first pass is faster (prefill tiles of
+# real scores, 8192 x 16384: 232.5 -> 185.1 us, 4096 x 32768: 225.4 -> 195.2).
+_TOPK_COMPACT_MIN_COLS = 65536
 _DECODE_TOPK_BLOCK_N = 8192
 _DECODE_TOPK_NUM_WARPS = 32
 _DECODE_TOPK_WAVES_PER_EU = 1
@@ -1886,16 +1887,13 @@ def _dsa_topk_indices(
         block_n = _TOPK_BLOCK_N
         num_warps = _TOPK_NUM_WARPS
         waves_per_eu = _TOPK_WAVES_PER_EU
-        hist_replicas = (
-            _TOPK_SHORT_HIST_REPLICAS
-            if logits.shape[1] <= _TOPK_SHORT_MAX_COLS
-            else _TOPK_HIST_REPLICAS
-        )
-        compact_cap = (
-            _compact_cap(hist_replicas)
-            if logits.shape[1] >= _TOPK_COMPACT_MIN_COLS
-            else 0
-        )
+        if logits.shape[1] >= _TOPK_COMPACT_MIN_COLS:
+            hist_replicas = _TOPK_HIST_REPLICAS
+            compact_cap = _compact_cap(hist_replicas)
+        else:
+            hist_replicas = _ROW_BOUNDED_TOPK_HIST_REPLICAS
+            compact_cap = 0
+            radix0_bits = _ROW_BOUNDED_TOPK_RADIX0_BITS
     rows = logits.shape[0]
     _dsa_wave32_radix_topk_kernel[(rows,)](
         logits,
