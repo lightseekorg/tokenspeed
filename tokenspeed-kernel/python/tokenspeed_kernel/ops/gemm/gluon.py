@@ -2310,6 +2310,56 @@ def gluon_wmma_dense_gemv_gfx1250(
     return gluon_wmma_tdm_dense_gfx1250(x, weight, out=out, split_k=None)
 
 
+def _gfx1250_rmsnorm_dense_problem(m: int, n: int, k: int) -> bool:
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        use_gluon_wmma_rmsnorm_dense_gfx1250,
+    )
+
+    return use_gluon_wmma_rmsnorm_dense_gfx1250(m, n, k)
+
+
+@register_kernel(
+    "gemm",
+    "mv_rmsnorm",
+    name="gluon_wmma_dense_rmsnorm_gemv_gfx1250",
+    solution="gluon",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 5),
+        max_arch_version=ArchVersion(12, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                x=dense_tensor_format(torch.bfloat16),
+                weight=dense_tensor_format(torch.bfloat16),
+            )
+        }
+    ),
+    traits={"mnk_problem_filter": frozenset({_gfx1250_rmsnorm_dense_problem})},
+    priority=Priority.SPECIALIZED,
+)
+def gluon_wmma_dense_rmsnorm_gemv_gfx1250(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    x_norm: torch.Tensor,
+    eps: float,
+    kv: torch.Tensor | None = None,
+    kv_norm_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``gluon_wmma_dense_gemv_gfx1250`` on ``rmsnorm_fused_parallel``'s rows
+    of 2-16 decode rows, normalized inside the projection's launch."""
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        gluon_wmma_tdm_rmsnorm_dense_gfx1250,
+    )
+
+    return gluon_wmma_tdm_rmsnorm_dense_gfx1250(
+        x, norm_weight, weight, out, x_norm, eps, kv, kv_norm_weight
+    )
+
+
 # ===-----------------------------------------------------------------------===#
 # FP32 decode GEMM: Gluon SIMT (NVIDIA)
 # ===-----------------------------------------------------------------------===#

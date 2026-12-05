@@ -816,6 +816,20 @@ def _dense_m16_tiles(
     return 16, block_k, _WARP_BASES_1, None
 
 
+def _dense_m16_launch(
+    k: int, n: int
+) -> tuple[int, int, tuple[tuple[int, int], ...], int, int]:
+    """Return ``(block_n, block_k, warp_bases, split_k, num_buffers)``, the
+    tiles ``gluon_wmma_tdm_dense_gfx1250`` runs 1-16 rows on unless the
+    caller fixes the split, with ``num_buffers`` the TDM ring it requests."""
+    if _use_128_column_tiles(16, n):
+        return 128, 128, _WARP_BASES_N8, _dense_split_k(n, 128, k // 128, 6), 6
+    block_n, block_k, warp_bases, split_k = _dense_m16_tiles(k, n)
+    if split_k is None:
+        split_k = _dense_split_k(n, block_n, k // block_k, _DENSE_BUFFERS)
+    return block_n, block_k, warp_bases, split_k, _DENSE_BUFFERS
+
+
 def _dense_mid_m_tiles(
     m: int, k: int, n: int
 ) -> tuple[int, int, int, tuple[tuple[int, int], ...], int]:
@@ -972,20 +986,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             num_buffers=_DENSE_BUFFERS,
         )
         return out
-    if _use_128_column_tiles(16, n):
-        _launch_wmma_tdm_dense_tiles(
-            A,
-            B,
-            out,
-            block_m=16,
-            block_n=128,
-            block_k=128,
-            warp_bases=_WARP_BASES_N8,
-            split_k=split_k,
-            num_buffers=6,
-        )
-        return out
-    block_n, block_k, warp_bases, m16_split = _dense_m16_tiles(k, n)
+    block_n, block_k, warp_bases, m16_split, num_buffers = _dense_m16_launch(k, n)
     _launch_wmma_tdm_dense_tiles(
         A,
         B,
@@ -995,7 +996,352 @@ def gluon_wmma_tdm_dense_gfx1250(
         block_k=block_k,
         warp_bases=warp_bases,
         split_k=m16_split if split_k is None else split_k,
-        num_buffers=_DENSE_BUFFERS,
+        num_buffers=num_buffers,
+    )
+    return out
+
+
+@gluon.jit
+def _rmsnorm_rows(
+    ptr,
+    norm_w_ptr,
+    M,
+    stride_m,
+    eps,
+    WIDTH: gl.constexpr,
+    BLOCK: gl.constexpr,
+    NORM_M: gl.constexpr,
+):
+    """RMS-normalize the first ``NORM_M`` of the ``[M, WIDTH]`` rows at ``ptr``
+    as ``rmsnorm_fused_parallel``'s one-row program does, bit for bit: each
+    row spread as its Triton 1-D layout spreads it (up to 8 values a lane,
+    then the lanes, then the warps), so every sum of squares runs in its
+    order. Returns the normalized FP32 rows with their row and column
+    indices and mask; rows past M are zero.
+
+    Buffer loads mask lanes by offset: a masked global load runs under its
+    own EXEC branch, whose exit waits for the load's address, one at a time.
+    """
+    per_lane: gl.constexpr = max(1, min(8, BLOCK // (32 * gl.num_warps())))
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, per_lane], [1, 32], [1, gl.num_warps()], [1, 0]
+    )
+    rows = gl.arange(0, NORM_M, gl.SliceLayout(1, layout))[:, None]
+    cols = gl.arange(0, BLOCK, gl.SliceLayout(0, layout))[None, :]
+    mask = (rows < M) & (cols < WIDTH)
+    values = gl.amd.cdna5.buffer_load(
+        ptr, (rows * stride_m + cols).to(gl.int32), mask=mask, other=0.0
+    )
+    values = values.to(gl.float32)
+    inverse_rms = gl.rsqrt(gl.sum(values * values, axis=1) / WIDTH + eps)
+    norm_w = gl.amd.cdna5.buffer_load(
+        norm_w_ptr, cols.to(gl.int32), mask=cols < WIDTH, other=0.0
+    )
+    normed = values * inverse_rms[:, None] * norm_w.to(gl.float32)
+    return normed, rows, cols, mask
+
+
+@gluon.jit(do_not_specialize=["ACTUAL_M"])
+def _wmma_tdm_rmsnorm_dense_kernel(
+    x_ptr,
+    norm_w_ptr,
+    b_ptr,
+    out_ptr,
+    x_norm_ptr,
+    kv_ptr,
+    kv_norm_w_ptr,
+    stride_xm,
+    stride_bn,
+    stride_om,
+    stride_nm,
+    stride_kvm,
+    eps,
+    ACTUAL_M,
+    N,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    K: gl.constexpr,
+    BLOCK_X: gl.constexpr,
+    KV: gl.constexpr,
+    BLOCK_KV: gl.constexpr,
+    NORM_M: gl.constexpr,
+    WARP_BASES: gl.constexpr,
+    EVEN_N: gl.constexpr,
+):
+    """``_wmma_tdm_dense_kernel``'s unsplit 16-row tile on ``rmsnorm(x)``.
+
+    Every column program issues its first weight tiles, normalizes the first
+    ``NORM_M`` rows of x into LDS as ``rmsnorm_fused_parallel`` rounds them,
+    and runs the dense kernel's K loop on them, whose K tiles fix every
+    output's summation order, so the result is bit for bit the separate norm
+    and projection. Program 0 also stores the normalized rows to x_norm. With
+    ``KV > 0`` one more program normalizes the ``[M, KV]`` rows of kv in place
+    instead. Rows from ACTUAL_M on are not stored; LDS rows from NORM_M on stay
+    unwritten, as they only feed those.
+    """
+    BLOCK_M: gl.constexpr = 16
+    pid_n = gl.program_id(0)
+    if KV > 0:
+        if pid_n == gl.num_programs(0) - 1:
+            normed, rows, cols, mask = _rmsnorm_rows(
+                kv_ptr, kv_norm_w_ptr, ACTUAL_M, stride_kvm, eps, KV, BLOCK_KV, NORM_M
+            )
+            gl.amd.cdna5.buffer_store(
+                normed.to(kv_ptr.dtype.element_ty),
+                kv_ptr,
+                (rows * stride_kvm + cols).to(gl.int32),
+                mask=mask,
+            )
+            return
+    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=WARP_BASES,
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+    )
+    dot_layout_a: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=wmma_layout, k_width=8
+    )
+    dot_layout_b: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=wmma_layout, k_width=8
+    )
+    # One 16-byte pad a row, as the dense kernel's K tiles have: the WMMA
+    # operand reads of 16 rows at one K offset then fall in distinct banks.
+    shared_layout_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_X, 8]], [BLOCK_M, BLOCK_X], [1, 0]
+    )
+    shared_layout_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_K, 8]], [BLOCK_N, BLOCK_K], [1, 0]
+    )
+    num_k_tiles: gl.constexpr = K // BLOCK_K
+    a_smem = gl.allocate_shared_memory(
+        x_ptr.dtype.element_ty, [BLOCK_M, BLOCK_X], shared_layout_a
+    )
+    b_smem = gl.allocate_shared_memory(
+        b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_N, BLOCK_K], shared_layout_b
+    )
+    if EVEN_N:
+        b_rows = BLOCK_N
+    else:
+        b_rows = N - pid_n * BLOCK_N
+    b_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=b_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bn,
+        shape=(b_rows, K),
+        strides=(stride_bn, 1),
+        block_shape=(BLOCK_N, BLOCK_K),
+        layout=shared_layout_b,
+    )
+    prefetched: gl.constexpr = min(NUM_BUFFERS - 1, num_k_tiles)
+    for tile in gl.static_range(prefetched):
+        gl.amd.cdna5.tdm.async_load(b_desc, [0, tile * BLOCK_K], b_smem.index(tile))
+
+    normed, rows, cols, mask = _rmsnorm_rows(
+        x_ptr, norm_w_ptr, ACTUAL_M, stride_xm, eps, K, BLOCK_X, NORM_M
+    )
+    normed = normed.to(x_ptr.dtype.element_ty)
+    if pid_n == 0:
+        gl.amd.cdna5.buffer_store(
+            normed, x_norm_ptr, (rows * stride_nm + cols).to(gl.int32), mask=mask
+        )
+    a_smem.slice(0, NORM_M, 0).store(normed)
+    gl.barrier()
+
+    # The dense kernel's K loop, reading A from the normalized rows: tile t + 1
+    # loads from LDS while tile t's WMMAs run, each K tile in two halves with
+    # separate accumulators.
+    half_k: gl.constexpr = BLOCK_K // 2
+    acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    acc_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
+    gl.amd.cdna5.tdm.async_wait(prefetched - 1)
+    a_lo = a_smem.slice(0, half_k, 1).load(layout=dot_layout_a)
+    b_lo = b_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
+    a_hi = a_smem.slice(half_k, half_k, 1).load(layout=dot_layout_a)
+    b_hi = (
+        b_smem.index(0)
+        .slice(half_k, half_k, 1)
+        .permute([1, 0])
+        .load(layout=dot_layout_b)
+    )
+    for tile in gl.static_range(num_k_tiles):
+        if tile + NUM_BUFFERS - 1 < num_k_tiles:
+            # This buffer held tile - 1, which is already in registers.
+            gl.amd.cdna5.tdm.async_load(
+                b_desc,
+                [0, (tile + NUM_BUFFERS - 1) * BLOCK_K],
+                b_smem.index((tile + NUM_BUFFERS - 1) % NUM_BUFFERS),
+            )
+        if tile + 1 < num_k_tiles:
+            gl.amd.cdna5.tdm.async_wait(
+                min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1
+            )
+            buffer = (tile + 1) % NUM_BUFFERS
+            next_a_lo = a_smem.slice((tile + 1) * BLOCK_K, half_k, 1).load(
+                layout=dot_layout_a
+            )
+            next_b_lo = (
+                b_smem.index(buffer)
+                .slice(0, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            next_a_hi = a_smem.slice((tile + 1) * BLOCK_K + half_k, half_k, 1).load(
+                layout=dot_layout_a
+            )
+            next_b_hi = (
+                b_smem.index(buffer)
+                .slice(half_k, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+        acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+        acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
+        if tile + 1 < num_k_tiles:
+            a_lo = next_a_lo
+            b_lo = next_b_lo
+            a_hi = next_a_hi
+            b_hi = next_b_hi
+    acc = acc + acc_hi
+    gl.amd.cdna5.tdm.async_wait(0)
+
+    tile_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
+    tile_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
+    out_mask = tile_m[:, None] < ACTUAL_M
+    if not EVEN_N:
+        out_mask = out_mask & (tile_n[None, :] < N)
+    gl.amd.cdna5.buffer_store(
+        acc.to(out_ptr.dtype.element_ty),
+        out_ptr,
+        (tile_m[:, None] * stride_om + tile_n[None, :]).to(gl.int32),
+        mask=out_mask,
+    )
+
+
+# rmsnorm_fused_parallel's one-row programs run 4 warps, which the norm's sums
+# need; they take one 16-column WMMA tile each. The GEMV's K tiles, not its
+# column tiles, set every output's summation order.
+_RMSNORM_WARPS = 4
+_RMSNORM_DENSE_BLOCK_N = 64
+_RMSNORM_DENSE_WARP_BASES = _WARP_BASES_N4
+
+
+def _rmsnorm_dense_buffers(n: int, k: int) -> int:
+    """Return the RMSNorm GEMV's TDM ring for ``[n, k]`` weights, or 0 where
+    the normalized rows leave LDS no two weight stages."""
+    _, block_k, _, _, requested = _dense_m16_launch(k, n)
+    rows_bytes = 16 * (triton.next_power_of_2(k) + 8) * 2
+    stage_bytes = _RMSNORM_DENSE_BLOCK_N * (block_k + 8) * 2
+    ctas = triton.cdiv(n, _RMSNORM_DENSE_BLOCK_N) + 1
+    per_cta = _LDS_BYTES // min(triton.cdiv(ctas, _NUM_CUS), 2)
+    stages = (per_cta - rows_bytes) // stage_bytes
+    return min(requested, k // block_k, stages) if stages >= 2 else 0
+
+
+def use_gluon_wmma_rmsnorm_dense_gfx1250(m: int, n: int, k: int) -> bool:
+    """Return whether the RMSNorm dense kernel takes this shape: 2-16 rows
+    whose ``gluon_wmma_tdm_dense_gfx1250`` GEMV runs unsplit, with the rows
+    fitting in LDS beside two weight stages."""
+    if not (2 <= m <= 16 and use_gluon_wmma_dense_gfx1250(m, k, n)):
+        return False
+    return _dense_m16_launch(k, n)[3] == 1 and _rmsnorm_dense_buffers(n, k) > 0
+
+
+def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    x_norm: torch.Tensor,
+    eps: float,
+    kv: torch.Tensor | None = None,
+    kv_norm_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute ``rmsnorm_fused_parallel(x, norm_weight, x_norm, kv,
+    kv_norm_weight, kv, eps)`` and then ``x_norm @ weight.T`` on CDNA5 in
+    one launch, bit for bit the Triton norm followed by
+    ``gluon_wmma_tdm_dense_gfx1250``.
+
+    Args:
+        x: BF16 rows ``[M, K]`` for M in 2-16, unit inner stride.
+        norm_weight: Contiguous ``[K]`` RMSNorm weight.
+        weight: Contiguous BF16 ``[N, K]`` weight.
+        out: BF16 ``[M, N]`` destination with a unit inner stride.
+        x_norm: BF16 ``[M, K]`` destination of the normalized rows.
+        eps: Epsilon added to each row's variance (both norms).
+        kv: Optional BF16 ``[M, KV]`` rows normalized in place.
+        kv_norm_weight: ``[KV]`` RMSNorm weight of ``kv``.
+
+    Returns:
+        ``out``.
+    """
+    m, k = x.shape
+    n = weight.shape[0]
+    kv_width = 0 if kv is None else kv.shape[1]
+    tensors = (x, norm_weight, weight, out, x_norm) + (
+        () if kv is None else (kv, kv_norm_weight)
+    )
+    if (
+        any(t.dtype != torch.bfloat16 for t in (x, weight, out, x_norm))
+        or x.stride(1) != 1
+        or norm_weight.shape != (k,)
+        or not norm_weight.is_contiguous()
+        or not weight.is_contiguous()
+        or weight.shape[1] != k
+        or out.shape != (m, n)
+        or out.stride(1) != 1
+        or x_norm.shape != (m, k)
+        or x_norm.stride(1) != 1
+        or (kv is None) != (kv_norm_weight is None)
+        or (
+            kv is not None
+            and (
+                kv.dtype != torch.bfloat16
+                or kv.shape[0] != m
+                or kv.stride(1) != 1
+                or kv_norm_weight.shape != (kv_width,)
+                or not kv_norm_weight.is_contiguous()
+            )
+        )
+        or any(t.device != x.device for t in tensors)
+        or not use_gluon_wmma_rmsnorm_dense_gfx1250(m, n, k)
+    ):
+        raise ValueError(
+            "RMSNorm dense projection needs BF16 x [2-16, K] and an unsplit GEMV; "
+            f"got x {tuple(x.shape)}, weight {tuple(weight.shape)}, kv "
+            f"{None if kv is None else tuple(kv.shape)}"
+        )
+    _, block_k, _, _, _ = _dense_m16_launch(k, n)
+    columns = triton.cdiv(n, _RMSNORM_DENSE_BLOCK_N)
+    _wmma_tdm_rmsnorm_dense_kernel[(columns + (kv is not None),)](
+        x,
+        norm_weight,
+        weight,
+        out,
+        x_norm,
+        x if kv is None else kv,
+        norm_weight if kv is None else kv_norm_weight,
+        x.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        x_norm.stride(0),
+        x.stride(0) if kv is None else kv.stride(0),
+        eps,
+        ACTUAL_M=m,
+        N=n,
+        BLOCK_N=_RMSNORM_DENSE_BLOCK_N,
+        BLOCK_K=block_k,
+        NUM_BUFFERS=_rmsnorm_dense_buffers(n, k),
+        K=k,
+        BLOCK_X=triton.next_power_of_2(k),
+        KV=kv_width,
+        BLOCK_KV=triton.next_power_of_2(max(kv_width, 1)),
+        NORM_M=8 if m <= 8 else 16,
+        WARP_BASES=_RMSNORM_DENSE_WARP_BASES,
+        EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
+        num_warps=_RMSNORM_WARPS,
+        num_stages=1,
+        waves_per_eu=1,
     )
     return out
 
