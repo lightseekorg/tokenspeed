@@ -81,7 +81,11 @@ class ValueProjection:
     """An MLA decode's value projection, which a KVP combine may apply as it merges.
 
     ``out = (latent @ weight) * sigmoid(gate)`` per local head, as
-    ``mla_project_value`` computes it.
+    ``mla_project_value`` computes it. With ``fp8_out`` and ``fp8_scales_out``
+    (given together; see ``dsa_decode_projected_value``) the projected BF16
+    rows are also quantized per 128-column group for an FP8 block-scale GEMM:
+    E4M3 codes of ``out``'s shape and FP32 scales ``[rows, out_cols / 128]``,
+    as the token-group quantizer's reciprocal form computes them.
     """
 
     weight: torch.Tensor
@@ -91,6 +95,8 @@ class ValueProjection:
     # (``gather_group_value_weight``), for a tail that projects before it
     # merges; None takes the merge-first path.
     group_weight: torch.Tensor | None
+    fp8_out: torch.Tensor | None = None
+    fp8_scales_out: torch.Tensor | None = None
 
 
 def prepare_decode_exchange(

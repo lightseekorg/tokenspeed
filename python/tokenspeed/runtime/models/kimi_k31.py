@@ -82,6 +82,7 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
 from tokenspeed.runtime.layers.attention.dcp.comm import gather_group_value_weight
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.layernorm import LayerNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -180,6 +181,7 @@ class KimiK31Indexer(nn.Module):
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
         positions: torch.Tensor,
+        q_lora_fp8: GroupFp8Rows | None = None,
     ) -> GlmDsaIndexerOutput:
         """Project the index query, key and head weights.
 
@@ -187,6 +189,10 @@ class KimiK31Indexer(nn.Module):
             hidden_states: ``[T, hidden]`` attention input.
             q_lora: ``[T, q_lora_rank]`` normalized MLA q latent.
             positions: Unused: the indexer has no positional part.
+            q_lora_fp8: ``q_lora`` as its producer quantized it; the shared
+                DSA attention passes it to every indexer. K3.1 projects the
+                BF16 latent, and no K3.1 producer quantizes it, so it must be
+                None.
 
         Returns:
             The index query (``q_lora`` with ``query_proj`` to project it on
@@ -195,6 +201,8 @@ class KimiK31Indexer(nn.Module):
             apply, and raw ``weights`` ``[T, index_n_heads]``.
         """
         del positions
+        if q_lora_fp8 is not None:
+            raise ValueError("the K3.1 indexer takes its q latent in BF16 only")
         if self.wk_weights_proj_weight is not None:
             return self.from_key_weights(
                 q_lora, mm(hidden_states, self.wk_weights_proj_weight)

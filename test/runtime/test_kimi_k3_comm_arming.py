@@ -107,6 +107,8 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
     )
     monkeypatch.setattr(K3AttnComm, "iris_states", {})
+    # Server args resolve max_num_seqs before the model prepares communication.
+    monkeypatch.setitem(kimi_k3.global_server_args_dict, "max_num_seqs", 128)
     mapping = Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8)
     config = SimpleNamespace(
         hidden_size=7168, routed_expert_hidden_size=3584, num_experts=None
@@ -130,6 +132,8 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         layer.is_moe_layer = True
         layer.block_sparse_moe = moe()
         layer.k3_comm = K3AttnComm.__new__(K3AttnComm)
+        layer.k3_comm.mapping = mapping
+        layer.k3_comm.hidden_size = config.hidden_size
         layer.k3_comm.iris_state = None
         layers.append(layer)
     prepare_tail = Mock(return_value=True)

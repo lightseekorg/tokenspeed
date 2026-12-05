@@ -40,9 +40,11 @@ std::int64_t ceilDiv(std::int64_t value, std::int64_t divisor) {
     return (value + divisor - 1) / divisor;
 }
 
-// A State group's table: the checkpoint the next forward reads and the
-// block it writes.
-constexpr std::int64_t kStateSlots = 2;
+// A State group's steady-state working set: one live block per request.
+// A transient input slot is used only when resuming a prefix hit or rotating
+// to publish a checkpoint, and degrades to in-place evolution when no spare
+// block is available.
+constexpr std::int64_t kStateLiveBlocksPerRequest = 1;
 
 }  // namespace
 
@@ -135,9 +137,9 @@ std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t to
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         const CacheGroupConfig& group = config_.cache_groups[i];
         if (group.attn_kind == AttnKind::kState) {
-            // Two slots on every role and in every phase: the checkpoint the
-            // next forward reads and the block it writes.
-            group_pages[i] = token_limit == 0 ? 0 : kStateSlots;
+            // One live block on every role; cold start leaves slot 0 null and
+            // checkpoint publication degrades to in-place when tight.
+            group_pages[i] = token_limit == 0 ? 0 : kStateLiveBlocksPerRequest;
             continue;
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
@@ -194,9 +196,9 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         const CacheGroupConfig& group = config_.cache_groups[i];
         if (group.attn_kind == AttnKind::kState) {
-            // A State group's working set is two slots per live request,
-            // whatever history the request carries.
-            group_pages[i] = live_requests * kStateSlots;
+            // A State group's steady-state working set is one live block per
+            // live request, whatever history the request carries.
+            group_pages[i] = live_requests * kStateLiveBlocksPerRequest;
             continue;
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;

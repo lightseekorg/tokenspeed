@@ -49,6 +49,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     LatentKVCache,
     RopeStyle,
 )
+from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
 from tokenspeed_kernel.ops.metadata import expand_k_row_requests
@@ -82,6 +83,11 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
 )
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
+)
+from tokenspeed.runtime.layers.dense.fp8 import (
+    GroupFp8Rows,
+    apply_on_rows,
+    takes_group_fp8_rows,
 )
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
@@ -353,8 +359,13 @@ class GlmDsaIndexer(nn.Module):
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
         positions: torch.Tensor,
+        q_lora_fp8: GroupFp8Rows | None = None,
     ) -> GlmDsaIndexerOutput:
-        index_q = self.wq_b(q_lora)[0]
+        index_q = apply_on_rows(
+            self.wq_b,
+            q_lora,
+            (q_lora_fp8 if takes_group_fp8_rows(self.wq_b, q_lora.shape[0]) else None),
+        )
         index_q = index_q.view(-1, self.index_n_heads, self.index_head_dim)
         if self._wk_weights_proj_loaded:
             key_weights = self.wk_weights_proj(hidden_states)[0]
@@ -1640,6 +1651,8 @@ class GlmDsaSparseAttentionMixin:
         index_query: torch.Tensor | None = None,
         index_key_weights: torch.Tensor | None = None,
         written_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        q_norm_fp8: GroupFp8Rows | None = None,
+        output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
         """DSA sparse MLA after the a-projections.
 
@@ -1677,11 +1690,19 @@ class GlmDsaSparseAttentionMixin:
                 caller's ``index_key_weights``. Under KV placement the launch
                 wrote only this rank's keys and the KV-parallel top-k
                 quantizes its own index queries. None writes the keys here.
+            q_norm_fp8: ``q_norm`` as its producer quantized it
+                (``takes_group_fp8_rows`` of ``q_b_proj``), or None; ``q_b_proj``
+                and the indexer's ``wq_b`` then skip their quantization.
+            output_fp8: Buffers for the returned rows quantized per 128
+                columns (``GroupFp8Rows``), for ``o_proj``; decode rounds only
+                (no extend rows). None leaves them to ``o_proj``.
 
         Returns:
             ``[T, num_local_heads * v_head_dim]`` attention output before
             ``o_proj`` (gated when ``output_gate`` is given).
         """
+        if output_fp8 is not None and ctx.num_extends > 0:
+            raise ValueError("the DSA value projection quantizes decode rounds only")
         if written_index_query is not None and (
             ctx.num_extends > 0
             or not self.index_k_write_quantizes_query
@@ -1723,6 +1744,10 @@ class GlmDsaSparseAttentionMixin:
                 index_query,
                 index_key_weights,
             )
+            if q_norm_fp8 is not None:
+                q_norm_fp8 = q_norm_fp8.head(valid_rows)
+            if output_fp8 is not None:
+                output_fp8 = output_fp8.head(valid_rows)
             num_attn_tokens = valid_rows
         decode_window = self._resolve_decode_window(
             ctx,
@@ -1799,7 +1824,7 @@ class GlmDsaSparseAttentionMixin:
             if q is None and not self.dcp_gather_projects_query(
                 q_norm[decode_start:decode_end], decode_ctx
             ):
-                q = self.q_b_proj(q_norm)[0]
+                q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
             # Absorbed on the fork's stream, beside the indexer on main.
             with self.decode_topk_fork.branch_after_main():
                 gathered = self.dcp_gathered_decode_query(
@@ -1813,7 +1838,7 @@ class GlmDsaSparseAttentionMixin:
                     decode_query, gathered_query = gathered
                 else:
                     if q is None:
-                        q = self.q_b_proj(q_norm)[0]
+                        q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
                     decode_query = self.forward_absorb_qkv_proj(
                         q[decode_start:decode_end],
                         latent_cache[decode_start:decode_end],
@@ -1831,7 +1856,9 @@ class GlmDsaSparseAttentionMixin:
                     (hidden_states,) = slice_to_real_tokens(
                         num_attn_tokens, hidden_states
                     )
-                indexer_output = self.indexer(hidden_states, q_norm, positions)
+                indexer_output = self.indexer(
+                    hidden_states, q_norm, positions, q_norm_fp8
+                )
             else:
                 indexer_output = self.indexer.from_key_weights(
                     q_norm, index_key_weights
@@ -1947,7 +1974,11 @@ class GlmDsaSparseAttentionMixin:
                 shared_topk.decode = decode_topk
 
         if q is None and decode_query is None:
-            q = self.q_b_proj(q_norm)[0] if projected_q is None else projected_q
+            q = (
+                apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
+                if projected_q is None
+                else projected_q
+            )
         attn_output = torch.empty(
             num_attn_tokens,
             self.num_local_heads * self.v_head_dim,
@@ -2034,6 +2065,14 @@ class GlmDsaSparseAttentionMixin:
                 ),
                 topk_owned=topk_owned,
                 gathered_query=gathered_query,
+                output_fp8=(
+                    None
+                    if output_fp8 is None
+                    else GroupFp8Rows(
+                        output_fp8.codes[decode_start:decode_end],
+                        output_fp8.scales[decode_start:decode_end],
+                    )
+                ),
             )
 
         return attn_output
@@ -2110,7 +2149,14 @@ class GlmDsaSparseAttentionMixin:
         output_gate: torch.Tensor | None = None,
         topk_owned: bool = False,
         gathered_query: torch.Tensor | None = None,
+        output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
+        """The decode attention and its value projection into ``output``.
+
+        ``output_fp8``: buffers for ``output`` quantized per 128 columns
+        (``GroupFp8Rows``, for ``o_proj``), filled by the merged projection's
+        epilogue, or by the token-group quantizer after an unmerged one.
+        """
         # Backends that neither take an owned top-k nor project decode values
         # keep their signature.
         owned = {"topk_owned": True} if topk_owned else {}
@@ -2138,6 +2184,8 @@ class GlmDsaSparseAttentionMixin:
                 gate=output_gate,
                 out=output,
                 group_weight=self.group_value_weight,
+                fp8_out=None if output_fp8 is None else output_fp8.codes,
+                fp8_scales_out=None if output_fp8 is None else output_fp8.scales,
             )
         attn_output = self.attn_mqa(
             Q,
@@ -2153,6 +2201,9 @@ class GlmDsaSparseAttentionMixin:
             return output
         attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
         self.project_latent_values(attn_output, output, output_gate)
+        if output_fp8 is not None and output.shape[0] > 0:
+            # The reciprocal form the merged projection's epilogue writes.
+            fp8_group_quantize_into(output, output_fp8.codes, output_fp8.scales)
         return output
 
     def owned_decode_value_weight(self) -> torch.Tensor | None:
@@ -2303,6 +2354,11 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         self._retired_decode_workspaces: list[torch.Tensor] = []
         self.decode_topk_fork = StreamFork(None)
 
+    def input_takes_group_fp8_rows(self, rows: int) -> bool:
+        """The fused q_a/kv_a projection takes the input norm's quantized rows
+        where ``takes_group_fp8_rows`` selects producer quantization."""
+        return takes_group_fp8_rows(self.fused_qkv_a_proj_with_mqa, rows)
+
     @break_point
     def forward(
         self,
@@ -2311,8 +2367,14 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         ctx: ForwardContext,
         comm_manager: CommManager,
         block_scale: torch.Tensor | None = None,
+        hidden_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
         """GLM-5 DSA attention, one COARSE breakable-graph break point.
+
+        ``hidden_fp8``: ``hidden_states`` as the input norm quantized them,
+        or None; see
+        :meth:`input_takes_group_fp8_rows`. The indexer still reads the BF16
+        rows.
 
         Like DeepSeek V4.1 it does cache-group writes, a data-dependent indexer
         -> top-k stage and the FlashMLA sparse kernel (plus pre-attn
@@ -2323,11 +2385,20 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         # Empty (idle / DP-idle) batch: explicit skip, like the sibling MLP/MoE forwards.
         if hidden_states.shape[0] == 0:
             return hidden_states
-        qkv = self.fused_qkv_a_proj_with_mqa(
-            hidden_states,
-            block_scale,
-            torch.bfloat16,
-        )
+        if hidden_fp8 is not None and block_scale is not None:
+            raise ValueError(
+                "hidden_fp8 and block_scale are exclusive quantized inputs"
+            )
+        if hidden_fp8 is not None:
+            qkv = self.fused_qkv_a_proj_with_mqa(
+                hidden_fp8.codes, hidden_fp8.scales, torch.bfloat16
+            )
+        else:
+            qkv = self.fused_qkv_a_proj_with_mqa(
+                hidden_states,
+                block_scale,
+                torch.bfloat16,
+            )
         # Drop the FP8 block-scale padding columns of the fused QKV-A output, if any.
         _qkv_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
         if qkv.shape[-1] != _qkv_width:
@@ -2340,14 +2411,54 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         )
         kv_a = latent_cache[..., : self.kv_lora_rank]
         q_norm = torch.empty_like(q_a)
-        if q_a.size(0) > 0:
-            self.fused_qk_layernorm(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
-
-        attn_output = self.forward_dsa_core(
-            positions, hidden_states, q_norm, latent_cache, ctx, comm_manager
+        # The q latent's norm quantizes it once for q_b_proj and wq_b.
+        q_norm_fp8 = (
+            GroupFp8Rows.empty(q_a.shape[0], self.q_lora_rank, q_a.device)
+            if takes_group_fp8_rows(self.q_b_proj, q_a.shape[0])
+            else None
         )
+        if q_a.size(0) > 0:
+            self.fused_qk_layernorm(
+                input_q_a=q_a,
+                input_kv_a=kv_a,
+                output_q_a=q_norm,
+                group_fp8_out_q_a=(
+                    None
+                    if q_norm_fp8 is None
+                    else (q_norm_fp8.codes, q_norm_fp8.scales)
+                ),
+            )
+
+        # A decode round's value projection also quantizes o_proj's input.
+        output_fp8 = (
+            GroupFp8Rows.empty(
+                q_a.shape[0], self.num_local_heads * self.v_head_dim, q_a.device
+            )
+            if ctx.num_extends == 0 and takes_group_fp8_rows(self.o_proj, q_a.shape[0])
+            else None
+        )
+        attn_output = self.forward_dsa_core(
+            positions,
+            hidden_states,
+            q_norm,
+            latent_cache,
+            ctx,
+            comm_manager,
+            q_norm_fp8=q_norm_fp8,
+            output_fp8=output_fp8,
+        )
+        if output_fp8 is not None:
+            output_fp8 = output_fp8.head(attn_output.shape[0])
         if ctx.draft_narrowing is not None:
             attn_output = attn_output.index_select(0, ctx.gather_ids)
+            if output_fp8 is not None:
+                output_fp8 = GroupFp8Rows(
+                    output_fp8.codes.index_select(0, ctx.gather_ids),
+                    output_fp8.scales.index_select(0, ctx.gather_ids),
+                )
+        if output_fp8 is not None:
+            # A row-parallel linear: E4M3 rows with their scales give BF16.
+            return self.o_proj(output_fp8.codes, output_fp8.scales)[0]
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -2360,6 +2471,9 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
     @property
     def dense_batch_invariant(self) -> bool:
         return False
+
+    def attention_takes_group_fp8_rows(self, rows: int) -> bool:
+        return self.self_attn.input_takes_group_fp8_rows(rows)
 
     def attention_kwargs(self, prefix: str) -> dict:
         return {**super().attention_kwargs(prefix), "is_nextn": self.is_nextn}

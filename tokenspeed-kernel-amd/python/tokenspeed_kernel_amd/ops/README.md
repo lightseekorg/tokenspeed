@@ -778,7 +778,11 @@ projection.
   unquantized, and the kernel wrapper quantizes them first only for shapes
   where that measured faster.
   `mm_activation_scale_layout` reports `"online"` for it, so block-FP8 linear
-  layers pass their BF16 input straight through.
+  layers pass their BF16 input straight through. A producer that already
+  wrote E4M3 rows with K-major FP32 group scales (the GLM attention's input
+  norm, q-latent norm and value projection, see the runtime's
+  `takes_group_fp8_rows`) hands those instead; measured no slower than the
+  in-kernel quantization at any row count.
 - Split-K FP32 partials are per-stream scratch cached across launches
   (`tokenspeed_kernel_amd._scratch.stream_scratch`), allocated inside the
   region the runtime registers with `tokenspeed_kernel.workspace`
