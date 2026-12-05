@@ -233,9 +233,11 @@ def test_decode_and_verify_compile_once_across_batch_sizes():
             run(batch)
 
 
+@pytest.mark.parametrize("pool_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 8])
-def test_output_only_verify_reads_bf16_pool(tokens):
-    """ReplaySSM verify at TP1: BF16 pool read in place, outputs only.
+def test_output_only_verify_reads_pool(tokens, pool_dtype):
+    """ReplaySSM verify at TP1: BF16 or FP32 pool (one wave or four per
+    head) read in place, outputs only.
 
     Outputs must match an fp64 recurrence to BF16 rounding; a negative read
     row starts from a zero state, and the pool is left untouched.
@@ -245,7 +247,9 @@ def test_output_only_verify_reads_bf16_pool(tokens):
         batch, tokens, seed=tokens, heads=H_TP1, value_heads=HV_TP1
     )
     gen = torch.Generator(device=DEVICE).manual_seed(100 + tokens)
-    pool = (torch.randn(9, HV_TP1, D, D, device=DEVICE, generator=gen) * 0.3).bfloat16()
+    pool = (torch.randn(9, HV_TP1, D, D, device=DEVICE, generator=gen) * 0.3).to(
+        pool_dtype
+    )
     committed = pool.clone()
     reads = torch.tensor([3, -1, 0, 8, 5, 1], device=DEVICE, dtype=torch.int32)
     out = gdn_decode_mtp(
@@ -259,6 +263,38 @@ def test_output_only_verify_reads_bf16_pool(tokens):
     # BF16 output rounding is 2^-9 relative; the FP32 math stays far below it.
     torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-5)
     assert torch.equal(pool, committed)
+
+
+def test_output_only_verify_without_qk_l2norm_fp32_pool():
+    """T = 8 verify of an FP32 pool with the q/k L2 norm off: the unit key
+    and query scales of the T x T algebra must match an fp64 recurrence of the
+    raw rows."""
+    batch, tokens = 3, 8
+    q, k, v, a, b, A_log, dt_bias = _packed_inputs(
+        batch, tokens, seed=21, heads=H_TP1, value_heads=HV_TP1
+    )
+    # Unit-norm-sized rows keep the delta rule stable without the L2 norm.
+    q, k = (q.float() * D**-0.5).bfloat16(), (k.float() * D**-0.5).bfloat16()
+    gen = torch.Generator(device=DEVICE).manual_seed(22)
+    pool = torch.randn(4, HV_TP1, D, D, device=DEVICE, generator=gen) * 0.3
+    reads = torch.tensor([2, 0, 3], device=DEVICE, dtype=torch.int32)
+    out = gdn_decode_mtp(
+        q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
+        initial_state=pool, initial_state_indices=reads, use_qk_l2norm=False,
+        disable_state_update=True, tree_ancestors=None, pending_replay=None,
+    )  # fmt: skip
+    expected, _ = torch_gdn_recurrence(
+        q.double(),
+        k.double(),
+        v,
+        gdn_gate(a.double(), dt_bias.double(), A_log.double()),
+        torch.sigmoid(b.double()),
+        pool[reads.long()].double(),
+        scale=D**-0.5,
+        parents=None,
+        compute_dtype=torch.float64,
+    )
+    torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-5)
 
 
 def test_output_only_verify_far_pool_rows():
