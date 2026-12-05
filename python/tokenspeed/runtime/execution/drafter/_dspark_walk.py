@@ -32,11 +32,17 @@ first-index max does.
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.utils.triton import tl, triton
 
 _BLOCK_V = 64
 _BLOCK_K = 128
+# On CDNA5 each dot step takes 256 latent columns: K3's rank-256 bias is one
+# step, whose loads all issue at once, 0.6-0.8 us a round faster on MI455X
+# than two 128-wide steps. The K steps accumulate in the same order either
+# way, so the logits keep their bits.
+_CDNA5_BLOCK_K = 256
 
 
 @triton.jit(do_not_specialize=["rows", "column", "vocab_start"])
@@ -138,6 +144,9 @@ def dspark_walk_round(
     """
     rows, num_org = base_logits.shape
     rank = int(latent_table.shape[1])
+    block_k = min(_BLOCK_K, rank)
+    if current_platform().is_cdna5 and rank % _CDNA5_BLOCK_K == 0:
+        block_k = _CDNA5_BLOCK_K
     _dspark_walk_round_kernel[(triton.cdiv(num_org, _BLOCK_V),)](
         base_logits,
         latent_table,
@@ -155,7 +164,7 @@ def dspark_walk_round(
         RANK=rank,
         ROWS=max(16, triton.next_power_of_2(rows)),
         BLOCK_V=_BLOCK_V,
-        BLOCK_K=min(_BLOCK_K, rank),
+        BLOCK_K=block_k,
         FROM_GATHER=gathered is not None,
         FINISH=False,
         num_warps=4,
