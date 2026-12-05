@@ -43,7 +43,11 @@ therefore remains eligible for optimized GEMM; prequantized strided FP8 operands
 still require a compatible fallback.
 The same applies to UE8M0 group-32 online quantization when the dense input
 has unit inner stride; that quantizer supports row strides and emits contiguous
-FP8 values.
+FP8 values. A kernel with the `a16_activations` feature takes the 16-bit rows
+instead and `mm` skips the quantizer: on gfx950 the FP32-scaled block GEMM
+(`gluon_mm_fp8_blockscale_gfx950`) quantizes them itself, bitwise as the
+token-group quantizer does, in its decode kernel at the shapes where that
+measured faster (AMD ops README).
 
 Output and scale constraints differ by backend. CuTe-DSL and DeepGEMM require
 a contiguous output; CuTe-DSL also requires 16-byte alignment. Triton writes

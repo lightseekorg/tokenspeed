@@ -607,7 +607,37 @@ which MFMA supports. Rounding the scales to E8M0 would change the numerical
 contract. Each block product receives its activation scale and then its
 weight scale before accumulation. This order avoids requiring a product of
 scales that could overflow or underflow even when the scaled block result
-is representable.
+is representable. One path is an exception: this kernel's 256x256 tiles,
+when each 128-column half of the tile shares one weight scale (`N` a
+multiple of 128), multiply each block product by the precomputed product of
+the two scales, which measured faster. The results differ only when
+`a_scale * b_scale` leaves the FP32 normal range, which needs an activation
+group maximum times a weight block maximum above ~10^43 or below ~10^-33
+(the token-group quantizer floors activation scales at 1e-10/448), and by at
+most one FP32 rounding per term otherwise. Smaller tiles keep the order above.
+
+#### FP32 block scales at large M
+
+The FP32 configuration (tile, waves, K splits) comes from a shape-derived
+policy with measured overrides for the GLM-5.3 attention projections
+(`_FP32_TUNED_CONFIGS`, inclusive row ranges per `(N, K)`). With `N` a
+multiple of 128, every 128- and 256-column tile, including the shifted last
+one, starts on a weight-scale block, so each column half uses one scalar
+weight scale per K group from a table staged in LDS once (K up to 8192)
+instead of per-column scale loads, which measured faster for 128x128 tiles
+(the 64x64 four-wave pipeline has no such path).
+
+A 256x256 launch whose last wave of workgroups is mostly idle still costs
+about one full tile time for that wave. When the rows past the last whole
+wave need at most half a wave of tiles and the single launch would need that
+extra wave, the launcher runs the whole-wave rows as one 256x256 launch and
+dispatches the remaining rows separately through the same selection (often a
+128x128 or split-K launch); see `_fp32_full_wave_rows`.
+
+At full waves the 256x256 tiles are bound by the eight-wave schedule rather
+than by one unit: the MFMA pipe is far from saturated, LDS bank conflicts
+stall the waves, and the waves spend much of their lifetime waiting on
+dependencies.
 
 ### gfx950 per-token x per-channel FP8 projection
 
@@ -668,8 +698,9 @@ to E8M0 or inherit the native path's exact-upcast arithmetic. Scale strides
 are unrestricted. Values require unit inner stride; unaligned rows use
 ordinary loads into the same shared-memory ring instead of direct-to-LDS
 copies. Neither form rearranges weights or creates a persistent weight copy.
-Public FP32 selection uses decode for measured short and moderate reductions;
-longer reductions retain the existing GEMM selection.
+Public FP32 selection prefers the block-scale decode projection below where
+it is measured faster; otherwise it uses this decode kernel for short and
+moderate reductions, and longer reductions retain the existing GEMM selection.
 This selection policy does not restrict the raw decoder's supported shapes
 or change native E8M0 selection.
 
@@ -705,6 +736,88 @@ dense BF16 decode protocol above: write-through FP32 partials, a relaxed
 arrival counter, and a reduction in split order by the last arrival, so
 results are deterministic and the launch is HIP-graph safe. An XCD remap
 keeps the M tiles that share a weight tile on one XCD's L2.
+
+### gfx950 FP8 block-scale decode projection
+
+`gluon_mm_fp8_blockscale_decode_gfx950` serves the canonical FP32 block-scale
+contract (DeepSeek block FP8: E4M3 weights with one FP32 scale per 128x128
+block, activations with one FP32 scale per row and 128-column group) for
+decode batches, such as the GLM-5.3 attention projections; it supports up to
+512 rows, but `mm` selects it only up to 16 or 32 rows (its measured buckets
+on the GLM-5.3 shapes, 32 rows otherwise). It can take the activations as
+BF16 and quantize them itself, which removes the standalone quantization
+launch ahead of every such projection.
+
+#### Contract
+
+- The operation computes BF16 `A @ B.T` for an E4M3 weight `[N, K]` with FP32
+  scales `[ceil(N/128), K/128]` and `1 <= M <= 512` activation rows, `K` a
+  multiple of 128, `N * K < 2**31`, and one row tile's activation rows over
+  one K slice fitting the 144 KiB LDS staging budget.
+- `A` is E4M3 `[M, K]` with FP32 scales `[M, K/128]`, or BF16 `[M, K]`
+  without scales. BF16 rows are quantized per 128-column group exactly as the
+  standalone token-group quantizer's reciprocal form does (scale
+  `max(amax, 1e-10) / 448`, codes `clamp(x * (1 / scale))`); the quantizer's
+  division form, which it uses below 8192 groups, can differ by one code step
+  in rare elements.
+- Values need unit inner stride and 16-byte aligned rows; scale strides are
+  unrestricted. Output is BF16 with unit inner stride and any row stride.
+- `M` is a runtime argument and is not specialized. The configuration comes
+  from the smallest M bucket (4, 8, ..., 512) covering `M`: measured per
+  bucket for the GLM-5.3 projection shapes, a heuristic up to 64 rows
+  otherwise; the measured table also records which buckets quantize BF16 rows
+  in the kernel and which ones are faster on the other FP32 kernels. `K` is a
+  compile-time model constant; the split-K count is a per-bucket constant.
+- Split-K launches need zeroed int32 arrival counters
+  (`gluon_mm_fp8_blockscale_decode_num_counters_gfx950`) and leave them
+  zeroed (`splitk.py` protocol), so they are HIP-graph safe.
+- Through `mm(quant="mxfp8", block_size=[128, 128])`, the registered
+  `gluon_mm_fp8_blockscale_gfx950` declares the `a16_activations` feature
+  (as the per-channel FP8 GEMV does): `mm` passes BF16 activations through
+  unquantized, and the kernel wrapper quantizes them first only for shapes
+  where that measured faster.
+  `mm_activation_scale_layout` reports `"online"` for it, so block-FP8 linear
+  layers pass their BF16 input straight through.
+- Split-K FP32 partials are per-stream scratch cached across launches
+  (`tokenspeed_kernel_amd._scratch.stream_scratch`), allocated inside the
+  region the runtime registers with `tokenspeed_kernel.workspace`
+  (`set_zeroed_state_region`, forwarded by `add_state_region_setter`), so a
+  memory release leaves no ordinary allocator segment behind; captured
+  launches take theirs from the graph's pool. The general FP32-scale path's
+  `[splits, M, N]` partials, whose size follows M, use one per-stream buffer
+  that grows to the largest launch (`growing_stream_scratch`).
+
+#### Algorithm
+
+A workgroup owns 16 to 128 output columns of one row tile and one K slice
+(all of K unless split). Its waves split the slice and the columns: in step
+`i` the waves of K slice `w` take the 128-column K tile `i * WAVES + w`, each
+for its own 16-32 columns, so a workgroup reads several adjacent tiles of
+each weight row per step and its column waves share the staged activations.
+Weight tiles load from global memory straight into the scaled MFMA operand
+registers (32 bytes of one row a lane), a configurable number of steps ahead
+of their use, so no LDS round trip or barrier sits on the weight
+path; decode projections are weight-latency bound and the 16-column tiles put
+a workgroup on (nearly) every CU.
+
+A prologue stages the activation rows in LDS once per workgroup. Their loads
+are issued before the first weight steps, so the in-order load counter lets
+the prologue run while the weight is in flight. BF16 rows are quantized on
+the way: each lane holds 8 values of one row, a 16-lane reduction gives the
+group maximum, and only the row bucket's rows are processed. E4M3 rows and
+their scales are copied with 16-byte loads.
+
+Each K tile is one `v_mfma_scale_f32_16x16x128_f8f6f4` (unit scales) per
+16x16 output tile. Its FP32 partial is multiplied by the row's activation
+scale and then by the weight block scale before joining the wave's
+accumulator, in the same order as the other FP32 kernels. A batched MFMA
+layout with the waves on the batch axis keeps the waves' partial sums apart,
+and one cross-wave sum in a fixed order produces the output: results are
+deterministic and do not depend on the other rows of the launch. Larger
+batches split K across workgroups so the staged rows fit LDS and every CU has
+work: each split writes its FP32 partial through to memory and bumps the
+tile's counter, and the last arrival sums the partials in split order and
+writes BF16 (no second launch).
 
 ### gfx950 dense MXFP4 linear (dynamic MXFP4 activations)
 
