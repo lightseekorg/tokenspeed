@@ -169,7 +169,7 @@ def _run_tail(comm, routed, shared, prefix, m, aux):
     if m <= 32:
         return comm.up_proj_ag(routed_latent, shared_shard, prefix)
     return comm.up_proj_inject_ar(
-        routed_latent, shared_partial, prefix, attention_mix=None
+        routed_latent, shared_partial, prefix, attention_mix=None, next_mix=None
     )
 
 

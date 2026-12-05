@@ -64,3 +64,32 @@ struct JunctionArgs {
 // Launches on the current device ``dev``; the sum is a delta for ``layer_residual`` with ``has_delta``.
 cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
                                   cudaStream_t stream, bool enable_pdl);
+
+// One row-owned junction launch: rank ``rank`` sums, mixes and multicasts rows [first_row, first_row + rows).
+struct RowsJunctionArgs {
+  long long partial_multicast;    // multicast address of the staged partial's row 0
+  long long hidden_multicast;     // multicast address of every rank's mixed rows [>= T, H]
+  const long long* flag_peers;    // every rank's barrier flags, by rank, a slot per rank per CTA
+  const long long* column_peers;  // every rank's residual column block [>= T, H / 8], or null
+  int rank;
+  int first_row;
+  int rows;
+  int ctas;  // the same on every rank, at most the device keeps resident
+  const bf16_t* block_residual;  // snapshot 0's row ``first_row``
+  bf16_t* layer_residual;        // this rank's residual rows [rows, H]
+  const bf16_t* res_weight;
+  const bf16_t* rms_weight;
+  const bf16_t* output_norm_weight;
+  int block_stride_m;
+  int block_stride_r;
+  float rms_eps;
+};
+
+// Launches on the current device ``dev`` without PDL, so peers store into this rank's buffers only after its earlier kernels.
+cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool has_delta,
+                                       int dev, cudaStream_t stream);
+
+// Multicasts this rank's ``rows`` rows at ``first_row`` into every rank's copy, with the row junction's barrier.
+cudaError_t run_rows_gather(const bf16_t* owned, long long gathered_multicast,
+                            const long long* flag_peers, int rank, int first_row, int rows,
+                            int ctas, cudaStream_t stream);
