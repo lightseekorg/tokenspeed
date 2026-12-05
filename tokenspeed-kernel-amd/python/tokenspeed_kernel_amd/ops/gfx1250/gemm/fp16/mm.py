@@ -1070,6 +1070,24 @@ def _rmsnorm_rows(
     Buffer loads mask lanes by offset: a masked global load runs under its
     own EXEC branch, whose exit waits for the load's address, one at a time.
     """
+    values, norm_w, rows, cols, mask = _load_rmsnorm_rows(
+        ptr, norm_w_ptr, M, stride_m, WIDTH, BLOCK, NORM_M
+    )
+    return _apply_rmsnorm(values, norm_w, eps, WIDTH), rows, cols, mask
+
+
+@gluon.jit
+def _load_rmsnorm_rows(
+    ptr,
+    norm_w_ptr,
+    M,
+    stride_m,
+    WIDTH: gl.constexpr,
+    BLOCK: gl.constexpr,
+    NORM_M: gl.constexpr,
+):
+    """``_rmsnorm_rows``' loads: the raw rows and the weight in its layout,
+    with the row and column indices and mask."""
     per_lane: gl.constexpr = max(1, min(8, BLOCK // (32 * gl.num_warps())))
     layout: gl.constexpr = gl.BlockedLayout(
         [1, per_lane], [1, 32], [1, gl.num_warps()], [1, 0]
@@ -1080,13 +1098,17 @@ def _rmsnorm_rows(
     values = gl.amd.cdna5.buffer_load(
         ptr, (rows * stride_m + cols).to(gl.int32), mask=mask, other=0.0
     )
-    values = values.to(gl.float32)
-    inverse_rms = gl.rsqrt(gl.sum(values * values, axis=1) / WIDTH + eps)
     norm_w = gl.amd.cdna5.buffer_load(
         norm_w_ptr, cols.to(gl.int32), mask=cols < WIDTH, other=0.0
     )
-    normed = values * inverse_rms[:, None] * norm_w.to(gl.float32)
-    return normed, rows, cols, mask
+    return values, norm_w, rows, cols, mask
+
+
+@gluon.jit
+def _apply_rmsnorm(values, norm_w, eps, WIDTH: gl.constexpr):
+    values = values.to(gl.float32)
+    inverse_rms = gl.rsqrt(gl.sum(values * values, axis=1) / WIDTH + eps)
+    return values * inverse_rms[:, None] * norm_w.to(gl.float32)
 
 
 @gluon.jit(do_not_specialize=["ACTUAL_M"])
@@ -1142,6 +1164,11 @@ def _wmma_tdm_rmsnorm_dense_kernel(
                 mask=mask,
             )
             return
+    # The rows load ahead of the weight tiles, which would otherwise queue in
+    # front of them.
+    x_rows, x_norm_w, rows, cols, mask = _load_rmsnorm_rows(
+        x_ptr, norm_w_ptr, ACTUAL_M, stride_xm, K, BLOCK_X, NORM_M
+    )
     wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
@@ -1185,10 +1212,7 @@ def _wmma_tdm_rmsnorm_dense_kernel(
     for tile in gl.static_range(prefetched):
         gl.amd.cdna5.tdm.async_load(b_desc, [0, tile * BLOCK_K], b_smem.index(tile))
 
-    normed, rows, cols, mask = _rmsnorm_rows(
-        x_ptr, norm_w_ptr, ACTUAL_M, stride_xm, eps, K, BLOCK_X, NORM_M
-    )
-    normed = normed.to(x_ptr.dtype.element_ty)
+    normed = _apply_rmsnorm(x_rows, x_norm_w, eps, K).to(x_ptr.dtype.element_ty)
     if pid_n == 0:
         gl.amd.cdna5.buffer_store(
             normed, x_norm_ptr, (rows * stride_nm + cols).to(gl.int32), mask=mask
