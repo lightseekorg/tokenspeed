@@ -514,7 +514,12 @@ class DcpValueMailbox:
         Past one round, merging CTAs take half the SMs and pushers the rest."""
         if batch > self.cap:
             tiles = min(-(-self.cap // ROWS), max(1, self.sms // 2 // self.heads))
-            return tiles, self.sms // (self.heads * tiles)
+            pushers = self.sms // (self.heads * tiles)
+            if pushers < 2:
+                raise ValueError(
+                    f"A {batch}-row merge needs a push plane: {self.heads} heads on {self.sms} SMs"
+                )
+            return tiles, pushers
         tiles = min(-(-batch // ROWS), max(1, self.sms // self.heads))
         merge = self.heads * tiles
         chunks = batch * self.size * self.heads * CHUNKS

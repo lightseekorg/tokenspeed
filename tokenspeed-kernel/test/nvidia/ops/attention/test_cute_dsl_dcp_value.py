@@ -356,6 +356,16 @@ def _refusal_worker(rank, degree, port):
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         heads = sms // 2 + 1
         assert create_dcp_value_tail(group, device, **dict(common, heads=heads)) is None
+        # Called directly, such a mailbox fails a multi-round merge at launch, not at the timeout.
+        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import (
+            DcpValueMailbox,
+        )
+
+        box = DcpValueMailbox(
+            group, device, heads=heads, cap=CAP, timeout_ns=TIMEOUT_NS
+        )
+        with pytest.raises(ValueError, match="push plane"):
+            box.grid(CAP + 1)
         dist.barrier()
     finally:
         dist.destroy_process_group()
