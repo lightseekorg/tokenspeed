@@ -240,6 +240,7 @@ def _checkpoint_architectures(
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
+    "DeepseekV41ForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",

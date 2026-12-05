@@ -112,6 +112,7 @@ __all__ = [
     "rope_inplace",
     "rope_weights_inplace",
     "rope_pad_query",
+    "rope_pad_query_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
     "dspark_rows",
@@ -1392,6 +1393,64 @@ def rope_pad_query(
         solution=solution,
     )
     return kernel(values, positions, cos_sin_cache)
+
+
+def rope_pad_query_swa_scatter(
+    values: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    swa: torch.Tensor,
+    swa_positions: torch.Tensor,
+    swa_cos_sin_cache: torch.Tensor,
+    swa_cache: torch.Tensor,
+    slots: torch.Tensor,
+    cache_format: str,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    heads_out: int | None,
+    solution: str | None,
+) -> torch.Tensor:
+    """:func:`rope_pad_query` and :func:`swa_rope_scatter` (without ``out``)
+    of the same decode tokens in one launch, each bit for bit.
+
+    Args:
+        values, positions, cos_sin_cache: As :func:`rope_pad_query`.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As :func:`swa_rope_scatter`'s ``values``,
+            ``positions``, ``cos_sin_cache``, ``cache``, ``slots``,
+            ``cache_format``, ``norm_weight`` and ``norm_eps``; a SWA row a
+            query token.
+        heads_out: None for :func:`rope_pad_query`'s 64 or 128 heads, or the
+            heads of the output (at least the query's; past them, zeros).
+        solution: Optional registered implementation restriction.
+
+    Returns:
+        :func:`rope_pad_query`'s padded queries.
+    """
+    _validate_rope(values, positions, cos_sin_cache)
+    if values.ndim != 3 or values.shape[-1] != 512 or not 1 <= values.shape[1] <= 128:
+        raise ValueError("Padded V4.1 queries require [tokens,1..128 heads,512]")
+    kernel = select_kernel(
+        "attention",
+        "dsv41_rope_pad_query_swa_scatter",
+        format_signature(values=dense_tensor_format(values.dtype)),
+        traits={},
+        solution=solution,
+    )
+    return kernel(
+        values,
+        positions,
+        cos_sin_cache,
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
+        heads_out,
+    )
 
 
 def rope_quantize_fp8_grouped(
