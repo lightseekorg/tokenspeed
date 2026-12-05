@@ -312,6 +312,25 @@ def test_launch_options_distinguish_triton_specializations(device, installed, ca
     assert "(num_warps: 4 -> 8)" in message
 
 
+def test_backend_launch_options_distinguish_triton_specializations(
+    device, installed, caplog
+):
+    if torch.version.hip is None:
+        pytest.skip("waves_per_eu is a HIP launch option")
+    x = torch.empty(64, device=device)
+    scale = float(torch.randint(1, 1 << 20, ()).item())
+    _fill_kernel[(1,)](x, 64, 33, scale, 64, waves_per_eu=0)
+    compile_monitor.mark_serving()
+    with caplog.at_level(logging.INFO, logger=compile_monitor.__name__):
+        # Alternating between two values compiles the second once and reports
+        # no recompiled specialization.
+        for _ in range(6):
+            _fill_kernel[(1,)](x, 64, 33, scale, 64, waves_per_eu=2)
+            _fill_kernel[(1,)](x, 64, 33, scale, 64, waves_per_eu=0)
+    (message,) = [r.message for r in caplog.records]
+    assert "(waves_per_eu: 0 -> 2)" in message
+
+
 def test_error_mode_raises_from_the_launch(device):
     compile_monitor.install_compile_monitor("error")
     try:
