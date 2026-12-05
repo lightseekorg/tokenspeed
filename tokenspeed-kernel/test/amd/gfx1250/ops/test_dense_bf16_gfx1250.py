@@ -28,10 +28,12 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _WARP_BASES_8,
     _dense_m16_tiles,
     _dense_m64_tiles,
     _dense_mid_m_tiles,
     _dense_num_buffers,
+    _launch_wmma_tdm_dense_tiles,
     _wmma_tdm_dense_kernel,
     gluon_wmma_tdm_dense_gfx1250,
     gluon_wmma_tdm_kda_qkvfab_gfx1250,
@@ -253,11 +255,37 @@ def test_dense_mid_m_tiles_and_band():
     # Narrow outputs keep the 64-row tile through 192 rows.
     assert _dense_mid_m_tiles(192, 1536, 2304)[:3] == (64, 32, 256)
     # Past one wave of every candidate, 128-row tiles widen columns only
-    # while 150 programs remain.
+    # while 150 programs remain; 128 x 128 tiles take four warps.
     assert _dense_mid_m_tiles(384, 7168, 6288)[:2] == (128, 128)
+    assert len(_dense_mid_m_tiles(384, 7168, 6288)[3]) == 2
     # The large-M kernel owns 512 rows; wide vocab shards stay on rocBLAS.
     assert not use_gluon_wmma_dense_gfx1250(512, 7168, 6288)
     assert not use_gluon_wmma_dense_gfx1250(96, 7168, 20480)
+
+
+@pytest.mark.parametrize("m", [321, 384, 511])
+def test_dense_mid_m_four_warp_128_column_tiles_keep_the_bits(m):
+    """The warps split the output tile, not the K sum, so eight warps' tiles
+    give the same bits."""
+    k, n = 7168, 6288
+    torch.manual_seed(m)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    eight = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        eight,
+        block_m=128,
+        block_n=128,
+        block_k=128,
+        warp_bases=_WARP_BASES_8,
+        split_k=1,
+        num_buffers=4,
+        num_xcds=8,
+        partitioned=True,
+    )
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), eight)
 
 
 def test_dense_mid_m_batch_sizes_reuse_compilation():
