@@ -63,6 +63,10 @@ _TOPK_NUM_WARPS = 16
 # tiles and warps twice the wide plan's, halving the dependent loads per pass.
 _ROW_BOUNDED_TOPK_BLOCK_N = 8192
 _ROW_BOUNDED_TOPK_NUM_WARPS = 32
+# Two of those 32-warp programs fill a compute unit. Past this many rows per
+# unit, the wide plan's tiles and warps keep twice the rows resident (4608
+# owned rows of 27k columns: 241.9 -> 191.1 us).
+_ROW_BOUNDED_TOPK_ROWS_PER_CU = 2
 # Its first pass buckets 8 bits into one histogram copy per lane, so no two
 # lanes of a wave meet on an LDS word however the exponents cluster; the two
 # later passes take 12 bits each (c48's 288 owned rows of 27k columns: 31.7
@@ -1865,8 +1869,15 @@ def _dsa_topk_indices(
         hist_replicas = _DECODE_TOPK_HIST_REPLICAS
         compact_cap = 0
     elif row_bounded:
-        block_n = _ROW_BOUNDED_TOPK_BLOCK_N
-        num_warps = min(_ROW_BOUNDED_TOPK_NUM_WARPS, topk // 32)
+        device_index = logits.device.index
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        rows_per_cu = logits.shape[0] / _device_compute_units(device_index)
+        if rows_per_cu > _ROW_BOUNDED_TOPK_ROWS_PER_CU:
+            block_n, num_warps = _TOPK_BLOCK_N, _TOPK_NUM_WARPS
+        else:
+            block_n, num_warps = _ROW_BOUNDED_TOPK_BLOCK_N, _ROW_BOUNDED_TOPK_NUM_WARPS
+        num_warps = min(num_warps, topk // 32)
         waves_per_eu = _TOPK_WAVES_PER_EU
         hist_replicas = _ROW_BOUNDED_TOPK_HIST_REPLICAS
         compact_cap = 0
