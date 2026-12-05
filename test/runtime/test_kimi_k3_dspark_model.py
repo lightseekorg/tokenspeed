@@ -852,6 +852,7 @@ def test_stacked_fc_norm_weights_follow_each_weight_load():
     assert torch.equal(stacked, torch.stack([norm.weight for norm in model.fc_norm]))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernels")
 def test_stacked_kv_rows_follow_each_weight_load():
     """The context write's stacked KV rows are every layer's, refreshed in
     place on reload so captured graphs read the new weights."""
