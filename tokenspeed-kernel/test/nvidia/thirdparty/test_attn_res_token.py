@@ -116,7 +116,7 @@ def test_online_v2_repeats_the_token_kernel_bits_at_prefill_rows(
     tokens, num_blocks = 16384, 11
     inputs = _inputs(tokens, num_blocks, has_delta, seed=tokens)
     expected, expected_layer = _run(1, inputs, num_blocks, True)
-    bad_rows = set()
+    bad_rows: set[int] = set()
     for _ in range(ONLINE_V2_REPEATS):
         actual, actual_layer = _run(ONLINE_V2, inputs, num_blocks, True)
         for got, want in ((actual, expected), (actual_layer, expected_layer)):
