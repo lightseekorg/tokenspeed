@@ -597,31 +597,30 @@ not a position-indexed row:
 
 ```
 slot 0  input checkpoint   a claimed prefix hit (shared, immutable) |
-                           the block the request's previous forward wrote |
-                           a fresh zeroed block: no history, the zero state |
-                           null: read slot 1 instead
+                           a published checkpoint rotated out of slot 1 |
+                           null: start from zero (no history) or read slot 1
 slot 1  live               the block this request's forwards write
 ```
 
-A forward reads slot 0 when it holds a block and slot 1 otherwise, and always
-writes slot 1; the rule is the same for prefill, decode, and verify, so the
-runtime needs no "first chunk" or "first decode" signal
+A forward reads slot 0 when it holds a block and slot 1 otherwise (or the zero
+state when the request has no history), and always writes slot 1; the rule is
+the same for prefill, decode, and verify, so the runtime needs no "first chunk"
+or "first decode" signal
 (`layers/attention/backends/state/checkpoint.py`, `compute_state_block_indices`;
 the decode prep tape and `verify_state_blocks` spell the same `where`). A
-prefill chunk therefore reads one block and writes another ("write-to-new"),
-and a request holds its two blocks from its first admission on: a prompt with
-no checkpoint to resume from gets a fresh block in slot 0, zeroed by the plan
-like any fresh page, so the zero state is a block like any other and no
-rotation ever needs a block the admission did not already grant. At the next
-admission the scheduler **rotates**: slot 0 leaves the table (the prefix
-index keeps it alive if it was published), slot 1 moves to slot 0, and a
-fresh block becomes slot 1. When the prompt end is published (the prefix
-cache is on), the first decode step still sees the prompt-end state in slot 0
-and writes a fresh slot 1; from the second step on -- from the first, with
-nothing to publish -- slot 0 is null and decode evolves slot 1 in place. A
-null slot 0 also means "read slot 1" for the rows the runtime fabricates
-(capture dummies) and for the decode role's landing row. Speculative verify
-commits the accepted state into slot 1 unconditionally
+cold-start prompt leaves slot 0 null and acquires only slot 1; non-publishing
+intermediate prefill chunks release slot 0 and evolve slot 1 in place
+(`kRelease`). When a chunk end (junction or checkpoint boundary) or a fused
+prompt end publishes its state (prefix caching on), the scheduler **rotates**
+(`kRotate`): slot 0 leaves the table (the prefix index keeps it alive if it was
+published), slot 1 moves to slot 0, and a fresh block becomes slot 1; if the
+pool has no spare State block, the rotation degrades to `kRelease` and skips
+State publication at that boundary so a pool sized at one State block per live
+request never wedges. From the second decode step on -- from the first, with
+nothing to publish or after a tight-pool fallback -- slot 0 is null and decode
+evolves slot 1 in place. A null slot 0 also means "read slot 1" for the rows
+the runtime fabricates (capture dummies) and for the decode role's landing row.
+Speculative verify commits the accepted state into slot 1 unconditionally
 (`commit_state_pages`).
 
 A slot's state block is a whole snapshot, so the token count that keys it
@@ -2782,7 +2781,7 @@ to the scheduler's own `CapacityModel` (`recipes/scheduler_bridge.py` →
 group's demand at the configured concurrency and whose `LcmBlocksNeededFor`
 folds it by packing. The per-request working set — decode reservation,
 overlap-protected step, the blocks a tail handover holds for one admission, a
-State group's two slots, a sliding group's lookback and resident window — is
+State group's live slot, a sliding group's lookback and resident window — is
 therefore defined once, in
 C++, and the `Scheduler` bounds single requests against the pool with the
 same model (`docs/design/scheduler.md` §1.4). No recipe restates any of it.

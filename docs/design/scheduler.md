@@ -353,8 +353,9 @@ It picks the rule by the group's kind, never by call site:
   admission is left to the victim policy's empty-round retraction (§2).
   Broadcasting the headroom to them once kept a 54K-token DeepSeek-V4 prompt
   waiting on a pool that had room for it.
-- *State* groups reserve nothing: their table is two slots whatever the
-  prompt length, and a decode step writes the live slot in place (§1.2).
+- *State* groups reserve nothing: their two-slot table holds one live block in
+  steady state whatever the prompt length, and non-publishing intermediate
+  prefill chunks and decode steps write the live slot in place (§1.2).
 
 The decode slot is reserved on **every** role, the P role included. A P node
 never decodes locally, but with speculation configured the forward that
@@ -534,31 +535,35 @@ cached across rounds because publication, eviction and transfers can change them
 
 A State group (a recurrent layer's state, `AttnKind::kState`) keeps no
 history: one block holds the whole state after some prefix, so the group has
-no token span (`block_granularity = 0`) and its table is **two slots**
-whatever the prompt length. Slot 0 is the input checkpoint a forward reads,
-slot 1 the output it writes. A prefill row reads slot 0 and writes slot 1; a
-decode row reads slot 0 when it holds a block and slot 1 otherwise, and
-writes slot 1 — the row contract the runtime's `block_tables` carry. Every
-admission states what the pair does through the group's `StateStep`
-(`MakeGroupDemands` sets it for all State groups at once):
+no token span (`block_granularity = 0`) and its table has **two slots**
+whatever the prompt length. Slot 0 is the input checkpoint a forward reads
+(null when starting from the zero state or evolving slot 1 in place), and
+slot 1 is the live output block it writes. A forward reads slot 0 when it holds
+a block and slot 1 otherwise (or the zero state when the request has no
+history), and always writes slot 1 — the row contract the runtime's
+`block_tables` carry. Every admission states what the pair does through the
+group's `StateStep` (`MakeGroupDemands` sets it for all State groups at once):
 
-- `kRotate` — a prefill chunk, or the first decode of a fused request whose
-  prompt end is a publication point: the previous output becomes the input
-  (slot 1 → slot 0) and a fresh block is acquired for slot 1. The input it
-  displaces is released, which only frees it when nothing published it. On a
-  prompt's first admission the pair is shaped instead: slot 0 is the
-  checkpoint the probe matched or, with none, a **fresh zeroed block** — the
-  zero state — and slot 1 is fresh. A request therefore holds its two blocks
-  from its first admission on, and every later rotation swaps the released
-  input for the fresh live slot; a pool sized at two blocks per live request
-  (§1.4) back-pressures at admission instead of wedging at the first decode,
-  when the rotation would otherwise need a block the pool no longer has.
-- `kRelease` — every later decode step, and a fused first decode whose
-  prompt end is not one (prefix caching off, or a dead prompt end the
-  in-forward checkpoint skips, below): slot 0 is let go and slot 1 is
-  written in place. Nothing is acquired, so a decode consumes no state
-  capacity (`ConsumeReservedTokens` skips State groups; the in-place fast
-  path releases the input through `ReleaseStateInputs`).
+- `kRotate` — a first local/peer prefill chunk, an intermediate prefill chunk
+  publishing a junction or checkpoint boundary, or the first decode of a fused
+  request whose prompt end is a publication point: the previous output becomes
+  the input (slot 1 → slot 0) and a fresh block is acquired for slot 1. The
+  input it displaces is released, which only frees it when nothing published
+  it. On a prompt's first admission the pair is shaped instead: slot 0 is the
+  checkpoint the probe matched or **null** on a cold start (the forward starts
+  from the zero state without allocating an input block), and slot 1 is fresh.
+  When a chunk-end or fused prompt-end rotation cannot fit because the pool has
+  no spare State block, the step degrades to `kRelease` and skips State
+  publication at that boundary (on fused first decode, also skipping prompt-end
+  tail publication and releasing any unused copy-in blocks), so a pool sized at
+  one State block per live request (§1.4) never wedges at a publication point.
+- `kRelease` — every non-publishing intermediate prefill chunk, every later
+  decode step, a fused first decode whose prompt end is not published (prefix
+  caching off, a dead prompt end the in-forward checkpoint skips below, or the
+  tight-pool fallback above), and a chunk-end publication fallback: slot 0 is
+  let go and slot 1 is written in place. Nothing is acquired, so these steps
+  consume no State capacity (`ConsumeReservedTokens` skips State groups; the
+  in-place decode fast path releases slot 0 through `ReleaseStateInputs`).
 - `kKeep` — a restore and the D role's first decode: the pair is left as it
   is (the landed or restored slot 1 is the state the decode continues from).
 - `kLand` — the D role's remote landing: slot 0 is the claimed prompt-end
@@ -650,10 +655,11 @@ cache pools, acquired once when the input checkpoint becomes available; decode
 does not scan or refresh it each step. Retention requires a nonzero input
 checkpoint boundary, including when publishing completed pages from a prior
 chunk. At finish, its entries become recent without counting as a cache hit,
-then ownership is released. An admission that
-cannot fit drops its own optional hold before retrying, and retraction drops
-it before imaging the request. Neither an incomplete checkpoint nor a partial
-set of sliding-window dependencies is retained.
+then ownership is released. An admission that cannot fit drops its own optional
+hold before retrying, then drops peer residents' optional holds oldest-first
+(`access_epoch`) before failing or triggering retraction; retraction also drops
+the victim's hold before imaging the request. Neither an incomplete checkpoint
+nor a partial set of sliding-window dependencies is retained.
 
 **Dead checkpoints.** A next turn that re-renders the end of the previous
 prompt and its reply resumes at neither that prompt end nor its finish. That
@@ -873,14 +879,18 @@ A decode step reaching an aligned position creates no checkpoint. The grain cons
 each request's logical position, independently of its packed batch offset.
 Unrestricted groups preserve their original scheduling and publication.
 
-**Capacity.** A State group holds at most two blocks per live request on
-every role — the pair, never a page per token — so `ReservePrefillDemands`
-reserves nothing for it and the capacity model (§1.4) charges `2` per request.
-An in-forward checkpoint's block is a third only between its forward and the
-next publication point, and only when the pool holds it then (otherwise the
-chunk is cut at the boundary); the bound charges nothing for it.
-On the D role the landing writes slot 1 and slot 0 stays null unless this
-node already holds the prompt-end checkpoint (§3.2).
+**Capacity.** A State group's steady-state working set is one live block per
+live request on every role — never a page per token — so `ReservePrefillDemands`
+reserves nothing for it and the capacity model (§1.4) charges `1` per request.
+Slot 0 is occupied transiently only when resuming a prefix hit (released on the
+next chunk or decode step), restoring a retracted request (`kKeep` rebuilds the
+pair and the next step releases slot 0), or rotating to publish a checkpoint
+(skipped via in-place `kRelease` fallback when no spare State block exists). An
+in-forward checkpoint's block is an extra block only between its forward and
+the next publication point, and only when the pool holds it then (otherwise the
+chunk is cut at the boundary); the bound charges nothing for it. On the D role
+the landing writes slot 1 and slot 0 stays null unless this node already holds
+the prompt-end checkpoint (§3.2).
 
 **Retraction and restore.** A victim publishes its frontier like a finish, so
 its slot 1 rides the L2 leg of the image when there is a Host cache and the
@@ -1003,7 +1013,8 @@ that input reserve is not subtracted again from the remaining output budget.
 `CapacityModel::SingleRequestGroupPages` (`csrc/scheduler/capacity_model.h`):
 the largest prompt whose worst-case working set — dense or sliding history
 with its decode reserve and overlap-depth protection, the blocks a tail
-handover holds for one admission, two slots per State group — fits the pool.
+handover holds for one admission, one live block per State group — fits the
+pool.
 However large the pool, it stops at `CapacityModel::MaxRequestTokenLimit`,
 the int32 token range less what the scheduler adds past a token limit (the
 decode windows and the rounding to a block or prefix page), which
@@ -1218,7 +1229,7 @@ bound requests against the pool they sized. The per-request working set —
 `decode_width + overlap_schedule_depth * decode_width` protected tokens, the
 next verify window a speculative decode's draft steps write on the roles that
 decode (`DraftWindowTokens`, which `scheduleDecode` reserves from), the
-two slots of a State group (`kStateSlots`), the most blocks a sliding
+live State block of a request (`kStateLiveBlocksPerRequest`), the most blocks a sliding
 window can need behind a boundary (one more than behind a page-aligned one,
 `SlidingWindowBlocks`) — exists in that one file; neither side restates it. The two answers are tied by an
 invariant the model's tests sweep: for one live request of `L` tokens,
@@ -1226,7 +1237,7 @@ invariant the model's tests sweep: for one live request of `L` tokens,
 any group, so a pool sized for the configured concurrency admits every
 request the bound accepts.
 
-Per group, `ConcurrentGroupPages` charges: a State group two slots per live
+Per group, `ConcurrentGroupPages` charges: a State group one live block per live
 request (the working set does not grow with history); a prefix-closed history
 group `ceil(T / g)` dense pages plus,
 per request, `ceil((g - 1 + protected) / g)` for the unaligned tail and the
@@ -1262,11 +1273,18 @@ cover that extent first. A prefill interruption must not charge the same
 speculative slots again when decode resumes; otherwise rejected draft tokens
 accumulate in the logical tables beyond the context-length bound.
 
-A State group's working set is the pair, on every role and in every state
-of the request: a chunk reads slot 0 and writes slot 1, a decode writes slot
-1 in place, the D role lands into slot 1, and a restore rebuilds the pair
-(§1.2). Tests cover small pools that must reject an oversized request instead
-of accepting a request that can never produce a forward.
+A State group's steady-state working set is one live block on every role: a
+cold-start chunk leaves slot 0 null and writes slot 1, ordinary intermediate
+prefill chunks and decodes write slot 1 in place (`kRelease`), the D role lands
+into slot 1, and optional checkpoint rotations retry after temporarily unpinning
+peers' optional Device input-checkpoint holds before degrading to in-place
+`kRelease` when no spare block is free (§1.2). When a lone, quiescent
+first-chunk admission (no load-backs, pinned stores, pending shared-L2 stores,
+or same-plan compaction in flight) matches a State checkpoint that cannot fit
+alongside slot 1 under the 1x bound, it retries as a cold start so the cached
+checkpoint can be evicted to fund slot 1. Tests cover small pools that must
+reject an oversized request instead of accepting a request that can never
+produce a forward.
 
 ## 2. Retraction: when admission fails
 
@@ -2365,8 +2383,10 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   groups at most one window lookback of, and only while another request holds
   pages: the growth recycling cannot fund on a first chunk (1). A request
   alone prepays nothing, so the prepay never makes a request the
-  single-request bound (1.4) accepts inadmissible on its own. A State group
-  holds two slots and nothing else (1.2).
+  single-request bound (1.4) accepts inadmissible on its own. A State group's
+  steady-state table holds one live block (slot 1), with slot 0 occupied
+  transiently only for a prefix hit, a restore (`kKeep`) or a checkpoint
+  rotation (1.2).
   A replayable group's private suffix starts at the replay window, which is
   inside the forward's input, not beyond it (1.3). A restore grants exactly
   the imaged shape plus the same reserve a first chunk of its resume shape
