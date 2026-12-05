@@ -4329,6 +4329,7 @@ def test_qsa_sparse_attention_selects_gluon_on_gfx950(
                 "q_len": 4 if is_decode else 1,
                 "num_q_heads": 12,
                 "num_kv_heads": 1,
+                "q_heads_per_kv": 12,
                 "head_dim": 256,
                 "value_head_dim": 256,
                 "selected_width": 2051,
