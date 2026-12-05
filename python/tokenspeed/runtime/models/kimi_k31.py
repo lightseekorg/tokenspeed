@@ -112,6 +112,11 @@ _INDEX_K_NORM_EPS = 1e-6
 # GB300 AL8: the front saves 2 us/DSA layer at 8-32 rows and costs 7 at 64.
 _DECODE_FRONT_MAX_ROWS = 32
 
+# The CDNA5 decode rounds that project the a-rows and the indexer's keys and
+# head weights in one GEMM: 16-row tiles, where the indexer's own split-K GEMV
+# and its reduction cost 4.3 us a layer more (MI455X, 8 rows).
+_PACKED_DECODE_MAX_ROWS = 16
+
 
 class KimiK31Indexer(nn.Module):
     """K3.1 lightning indexer: projections only, no RoPE, no Hadamard.
@@ -476,6 +481,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         self.q_b_wq_b_weight: torch.Tensor | None = None
         # [q_a | kv_a | gate | wk | weights_proj], once the decode chain packs it.
         self.decode_projection: torch.Tensor | None = None
+        # Whether forward's decode rounds project with decode_projection
+        # (pack_decode_round_projection).
+        self.packed_decode_rounds = False
         # The KVP group's query gather and every rank's K-major W_UK [ranks *
         # heads, kv_lora_rank, qk_nope_head_dim], once communication is prepared.
         self.query_gather: DcpQueryGather | None = None
@@ -584,6 +592,56 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         wq_b.data = fused[rows:]
         self.q_b_wq_b_weight = fused
 
+    def pack_decode_round_projection(self) -> None:
+        """Pack ``pack_decode_projection`` on CDNA5 for ``forward``'s decode
+        rounds of up to ``_PACKED_DECODE_MAX_ROWS`` rows to project the
+        a-rows and the indexer's keys and head weights in one GEMM, as the
+        decode chain does: the indexer's own skinny GEMM splits K deep and
+        reduces in a second launch. Bitwise numerics (which keep [wk;
+        weights_proj] unstacked) and sharded or quantized a-projections keep
+        the separate GEMMs. Call it after ``fuse_key_weight_projections``."""
+        if (
+            not current_platform().is_cdna5
+            or self.indexer.wk_weights_proj_weight is None
+            or self.qkv_parallel is not None
+            or self._fused_qkv_a_pad_rows
+            or any(
+                part.dtype != torch.bfloat16 for part in self.decode_projection_parts()
+            )
+        ):
+            return
+        self.pack_decode_projection()
+        self.packed_decode_rounds = True
+
+    def _project_packed_decode_round(
+        self,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        comm_manager: CommManager,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """``(q_a, latent_cache, gate, index_key_weights)`` of a decode round
+        from one GEMM over ``decode_projection``, or None where the round
+        takes the separate projections."""
+        if (
+            not self.packed_decode_rounds
+            or ctx.num_extends != 0
+            or hidden_states.shape[0] > _PACKED_DECODE_MAX_ROWS
+        ):
+            return None
+        indexer = self.indexer
+        packed = comm_manager.pre_attn_comm(
+            mm(hidden_states, self.decode_projection), ctx
+        )
+        return packed.split(
+            [
+                self.q_lora_rank,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+                self._gate_width,
+                indexer.index_head_dim + indexer.index_n_heads,
+            ],
+            dim=-1,
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -608,7 +666,17 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 attnres_partial_args=attnres_partial_args,
                 projection_out=projection_out,
             )
-        if precomputed_qkv_a is None:
+        index_key_weights = None
+        packed = (
+            self._project_packed_decode_round(hidden_states, ctx, comm_manager)
+            if precomputed_qkv_a is None
+            and block_scale is None
+            and attnres_partial_args is None
+            else None
+        )
+        if packed is not None:
+            q_a, latent_cache, gate, index_key_weights = packed
+        elif precomputed_qkv_a is None:
             q_a, latent_cache, gate = self._project_qkv_gate_a(
                 hidden_states, ctx, comm_manager, block_scale, attnres_partial_args
             )
@@ -633,7 +701,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             gate,
             ctx,
             comm_manager,
-            index_key_weights=None,
+            index_key_weights=index_key_weights,
         )
         return self._gate_project_output(
             attn_output, gate, ctx, projection_out=projection_out
@@ -1256,6 +1324,7 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
             if isinstance(layer.self_attn, KimiK31SparseMLAAttention):
                 layer.self_attn.indexer.fuse_key_weight_projections()
                 layer.self_attn.fuse_query_projections()
+                layer.self_attn.pack_decode_round_projection()
 
 
 EntryClass = [KimiK31ForConditionalGeneration]
