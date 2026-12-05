@@ -2954,6 +2954,10 @@ def test_dsa_glm53_bf16_split_schedule(
         # Short contexts and the rank-128 BF16 cap leave 8 splits per tile.
         (16, 16, 2048, 300, 32, 512, 8),
         (16, 16, 1024, 50000, 32, 128, 8),
+        # Past a token per CU, FP8 tiles take 32 heads; BF16 ones keep 16.
+        (256, 96, 2048, 217344, 64, 512, 16),
+        (288, 96, 2048, 217344, 64, 512, 32),
+        (288, 96, 2048, 217344, 32, 512, 16),
     ),
 )
 def test_dsa_gfx1250_decode_block_h(
@@ -2985,9 +2989,10 @@ def test_dsa_gfx1250_decode_block_h(
 # K3.1 under KVP8: a rank attends all 96 gathered query heads over the slots it
 # owns of a 2048-slot selection and hands the partials combine an output and
 # its natural-log LSE. 16 rows split, and the reduce writes both; 48 rows fill
-# the GPU unsplit, and the attention kernel writes both itself.
+# the GPU unsplit, and the attention kernel writes both itself; 264 rows do so
+# in 32-head tiles.
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense decode LSE")
-@pytest.mark.parametrize(("tokens", "expected_splits"), ((16, 4), (48, 1)))
+@pytest.mark.parametrize(("tokens", "expected_splits"), ((16, 4), (48, 1), (264, 1)))
 def test_dsa_gfx1250_decode_lse_split_and_unsplit(
     tokens: int, expected_splits: int
 ) -> None:

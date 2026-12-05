@@ -1332,10 +1332,14 @@ def _select_decode_block_h(
 
     A 16-head tile gathers each selected row once per token rather than once
     per 8 heads. Keep 8 heads while 16-head workgroups, at the split count they
-    would run with, leave CUs idle.
+    would run with, leave CUs idle. Past a token per CU, FP8 32-head tiles
+    gather it half as often again (K3.1 KVP8's 288 rows of 96 heads: 28.7 ->
+    26.9 us on MI455X; 192 rows lose 0.3 us, 48 rows 5 us).
     """
     if num_heads < 16:
         return 8
+    if block_k == 64 and num_heads >= 32 and num_tokens > _GFX1250_COMPUTE_UNITS:
+        return 32
     num_kv_splits = _select_num_kv_splits(
         num_tokens=num_tokens,
         num_heads=num_heads,
@@ -1453,7 +1457,8 @@ def _run_dense(
         KV_SPLITS=num_kv_splits,
         RETURN_LSE=return_lse,
         num_warps=4,
-        waves_per_eu=4 if is_fp8 else 0,
+        # 32-head tiles need more registers than four waves a SIMD leave.
+        waves_per_eu=4 if is_fp8 and block_h <= 16 else 0,
     )
     if value_projection is not None and needs_reduce:
         weight, gate, projected = value_projection
