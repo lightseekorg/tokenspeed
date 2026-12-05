@@ -458,6 +458,7 @@ class K3AttnComm:
         *,
         eps: float,
         out_norm_eps: float,
+        block_write_idx: int,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Reduce ``partial`` and mix it in one launch where BT would reduce it.
 
@@ -471,6 +472,7 @@ class K3AttnComm:
             weights: Score, score-normalization and output-normalization weights.
             eps: Epsilon of the score RMS normalization.
             out_norm_eps: Epsilon of the output RMS normalization.
+            block_write_idx: Snapshot that keeps the residual, or -1.
 
         Returns:
             ``(residual, hidden)``, bit for bit the BT all-reduce followed by
@@ -483,7 +485,12 @@ class K3AttnComm:
             or not junction.serves(partial, num_valid_blocks + 1)
         ):
             return None
-        residual = torch.empty_like(partial) if prefix is None else prefix
+        if block_write_idx >= 0:
+            residual = block_residual[block_write_idx]
+        elif prefix is None:
+            residual = torch.empty_like(partial)
+        else:
+            residual = prefix
         hidden = junction(
             partial,
             parity,
@@ -635,6 +642,7 @@ class K3AttnComm:
                 weights,
                 eps=eps,
                 out_norm_eps=out_norm_eps,
+                block_write_idx=-1,
             )
         if (
             self.iris_state.attnres is None
@@ -1284,7 +1292,7 @@ class K3MoeTailComm:
         spec = None if attention_mix is None else attention_mix.mix
         mixed = (
             None
-            if spec is None or spec.block_write_idx >= 0
+            if spec is None
             else K3AttnComm.junction_mix(
                 shared_partial,
                 _MOE_JUNCTION,
@@ -1294,6 +1302,7 @@ class K3MoeTailComm:
                 (spec.res_weight, spec.rms_weight, spec.out_norm_weight),
                 eps=spec.eps,
                 out_norm_eps=spec.out_norm_eps,
+                block_write_idx=spec.block_write_idx,
             )
         )
         if mixed is None:

@@ -895,13 +895,14 @@ def _recording_junction():
     return RecordingJunction()
 
 
-def _junction_mix(monkeypatch, rows, num_valid_blocks):
+def _junction_mix(monkeypatch, rows, num_valid_blocks, block_write_idx=-1):
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     junction = _recording_junction()
     monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
     partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
-    prefix = torch.empty_like(partial)
+    # Before a block-write layer the sum itself is the residual.
+    prefix = torch.empty_like(partial) if block_write_idx < 0 else None
     blocks = torch.empty((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
     weights = (Mock(), Mock(), Mock())
     mixed = K3AttnComm.junction_mix(
@@ -913,8 +914,9 @@ def _junction_mix(monkeypatch, rows, num_valid_blocks):
         weights,
         eps=1e-6,
         out_norm_eps=1e-6,
+        block_write_idx=block_write_idx,
     )
-    return junction, prefix, mixed
+    return junction, prefix, blocks, mixed
 
 
 @pytest.mark.parametrize(
@@ -922,7 +924,7 @@ def _junction_mix(monkeypatch, rows, num_valid_blocks):
 )
 def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served):
     """One launch replaces BT and the mix from BT's payload threshold to the mailboxes' rows."""
-    junction, prefix, mixed = _junction_mix(monkeypatch, rows, 2)
+    junction, prefix, _, mixed = _junction_mix(monkeypatch, rows, 2)
     assert (mixed is not None) == served
     assert len(junction.calls) == int(served)
     if served:
@@ -935,9 +937,21 @@ def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served)
 @pytest.mark.parametrize("sources, served", [(12, True), (13, False)])
 def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, served):
     """Past the kernel's source count the separate reduce and mix serve instead."""
-    junction, _, mixed = _junction_mix(monkeypatch, 128, sources - 1)
+    junction, _, _, mixed = _junction_mix(monkeypatch, 128, sources - 1)
     assert (mixed is not None) == served
     assert len(junction.calls) == int(served)
+
+
+def test_the_attnres_junction_keeps_the_sum_in_the_snapshot_slot(monkeypatch):
+    """Before a block-write layer the junction writes the sum into the snapshot it appends."""
+    junction, _, blocks, mixed = _junction_mix(monkeypatch, 128, 2, block_write_idx=2)
+    residual, hidden = mixed
+    assert hidden == "hidden"
+    assert residual.shape == (128, 7168)
+    assert residual.data_ptr() == blocks[2].data_ptr()
+    args = junction.calls[0]
+    assert args[2] is residual and args[3] is False and args[5] == 2
+    assert args[4].shape == (2, 128, 7168) and args[4].data_ptr() == blocks.data_ptr()
 
 
 def _recording_row_junction(rank):
