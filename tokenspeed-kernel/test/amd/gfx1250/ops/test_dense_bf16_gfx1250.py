@@ -215,10 +215,12 @@ def test_dense_split_64_column_tiles_match_torch(m, n):
 
 
 # K3.1 TP8 decode projections (N, K) past the 64-row tile: ragged 16-column
-# tails (6288), the narrow shared gate/up, the 768-deep shared down and the
-# 1536-deep o_proj.
+# tails (6288), the narrow shared gate/up, the 768-deep shared down, the
+# 1536-deep o_proj and the 3584-deep latent up, whose 128-row tiles (like the
+# 7168-deep ones') read partitioned LDS.
 @pytest.mark.parametrize(
-    "n,k", [(6288, 7168), (3808, 7168), (1536, 7168), (7168, 768), (7168, 1536)]
+    "n,k",
+    [(6288, 7168), (3808, 7168), (1536, 7168), (7168, 768), (7168, 1536), (7168, 3584)],
 )
 @pytest.mark.parametrize("m", [65, 96, 144, 288, 511])
 def test_dense_mid_m_rows_match_torch(m, n, k):
