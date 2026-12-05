@@ -30,9 +30,13 @@ _MODE = "gated_residual_prefill"
 _NAME = "cute_dsl_gated_residual_prefill"
 _SIGNATURE = format_signature(residual=dense_tensor_format(torch.bfloat16))
 _ARCH = ArchVersion(10, 7)
-_BRANCHES, _RANK = 4, 320
-# The two projection tiles cover 192 + 160 rows including the four inject logits.
-_PACKED_ROWS = 352
+_BRANCHES = 4
+_SUPPORTED_RANKS = (256, 320)
+
+
+def _packed_rows(rank: int) -> int:
+    # Both ranks fill whole 32-column MMA tiles. Four inject logits need one more.
+    return rank + 32
 
 
 def _enabled_on(device: torch.device) -> bool:
@@ -57,7 +61,8 @@ def gated_residual_prefill_packed_rows(
     `hc_count` branches with width `hidden_size` and rank `hc_lowrank`.
     """
     if (
-        (hc_count, hc_lowrank) != (_BRANCHES, _RANK)
+        hc_count != _BRANCHES
+        or hc_lowrank not in _SUPPORTED_RANKS
         or not _supports_hidden_size(hidden_size)
         or projection_weight.shape[1:] != (hc_count * hidden_size,)
         or projection_weight.shape[0] < hc_lowrank + hc_count
@@ -65,7 +70,7 @@ def gated_residual_prefill_packed_rows(
         or not _enabled_on(projection_weight.device)
     ):
         return None
-    return _PACKED_ROWS
+    return _packed_rows(hc_lowrank)
 
 
 def try_gated_residual_prefill(
@@ -88,14 +93,16 @@ def try_gated_residual_prefill(
     Returns the mixed input, updated residual, FP32 gate and BF16 inject logits.
     Returns None when the row count or tensor layout calls for the standard mixer.
     """
-    if block_output.ndim != 2:
+    if block_output.ndim != 2 or up_weight.ndim != 2:
         return None
     rows, hidden = block_output.shape
+    rank = up_weight.shape[1]
     # At small row counts the first projection needs enough work and four-way
     # split-K: each part gets an even number of 64-column tiles.
     min_rows = 1536 if hidden >= 2560 and hidden % 512 == 0 else 3072
     if (
         rows < min_rows
+        or rank not in _SUPPORTED_RANKS
         or not _supports_hidden_size(hidden)
         or not _enabled_on(block_output.device)
     ):
@@ -116,10 +123,10 @@ def try_gated_residual_prefill(
     if not (
         matches(block_output, (rows, hidden), torch.bfloat16)
         and matches(hyper_input, (rows, width), torch.bfloat16)
-        and matches(packed_projection, (_PACKED_ROWS, width), torch.bfloat16)
+        and matches(packed_projection, (_packed_rows(rank), width), torch.bfloat16)
         and matches(norm_weight, (width,), torch.bfloat16)
         and matches(packed_norm, (width,), torch.float32)
-        and matches(up_weight, (width, _RANK), torch.bfloat16)
+        and matches(up_weight, (width, rank), torch.bfloat16)
         and inject_logits.shape == (rows, _BRANCHES)
         and inject_logits.device == device
         and inject_logits.dtype == torch.bfloat16
@@ -176,7 +183,13 @@ def cute_dsl_gated_residual_prefill(
         gate = inject_logits.to(torch.float32, memory_format=torch.contiguous_format)
         gate.sigmoid_().mul_(2)
     combined, low, totals, rstd, next_gate = first_projection(
-        block_output, hyper_input, gate, packed_projection, norm_weight, eps
+        block_output,
+        hyper_input,
+        gate,
+        packed_projection,
+        norm_weight,
+        eps,
+        up_weight.shape[1],
     )
     mixed = up_gate_mean(low, up_weight.t(), combined, rstd, packed_norm, gate.shape[1])
     return mixed, combined, next_gate, (totals * (1.0 / gate.shape[1])).bfloat16()

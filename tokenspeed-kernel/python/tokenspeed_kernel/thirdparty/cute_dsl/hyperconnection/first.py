@@ -33,12 +33,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.hyperconnection.common import (
     _stg_v4,
 )
 
-# Each 2-CTA MMA requires a multiple of 32 output columns.
 BK = 64
-NH0 = 192
-NH1 = 160
-NCOL = NH0 + NH1
-_RANK = 320
 
 
 @dsl_user_op
@@ -185,9 +180,13 @@ def _add1(a, *, loc=None, ip=None):
 class HcFirstFusedKernel:
     """Inject the block output and produce per-branch logits and sums of squares."""
 
-    def __init__(self, branches: int, hidden: int, use_pdl: bool):
+    def __init__(
+        self, branches: int, hidden: int, rank: int, packed_rows: int, use_pdl: bool
+    ):
         self.hc = branches
         self.hidden = hidden
+        self.rank = rank
+        self.packed_rows = packed_rows
         self.kt = hidden // BK
         self.use_pdl = use_pdl
         self.num_stages = 4
@@ -197,8 +196,10 @@ class HcFirstFusedKernel:
         self.io_dtype = cutlass.BFloat16
         self.cta_group = tcgen05.CtaGroup.TWO
         self.cluster_shape_mn = (2, 1)
-        self.mma_tiler = (256, NH0, BK)
-        self.mma_tiler1 = (256, NH1, BK)
+        # Balance the two accumulator widths in whole 32-column MMA tiles.
+        half_rank = rank // 2
+        self.mma_tiler = (256, packed_rows - half_rank, BK)
+        self.mma_tiler1 = (256, half_rank, BK)
         # Two groups of eight warps transform alternating K tiles. The first
         # eight warps also move the two MMA accumulators out of tensor memory.
         self.tw = 16
@@ -275,10 +276,11 @@ class HcFirstFusedKernel:
             hc_ptr, cute.make_layout((m, width, 1), stride=(width, 1, 0))
         )
         b = cute.make_tensor(
-            b_ptr, cute.make_layout((NH0, width, 1), stride=(width, 1, 0))
+            b_ptr, cute.make_layout((self.mma_tiler[1], width, 1), stride=(width, 1, 0))
         )
         b1 = cute.make_tensor(
-            b_ptr + NH0 * width, cute.make_layout((NH1, width, 1), stride=(width, 1, 0))
+            b_ptr + self.mma_tiler[1] * width,
+            cute.make_layout((self.mma_tiler1[1], width, 1), stride=(width, 1, 0)),
         )
         a_one = cute.slice_(self.a_smem_staged, (None, None, None, 0))
         # The raw A tile of a CTA: a plain 1-CTA TMA into the operand stage, transformed
@@ -634,7 +636,7 @@ class HcFirstFusedKernel:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc0 = cute.make_tensor(tmem_ptr, acc0_fake.layout)
-            tCtAcc1 = cute.make_tensor(tmem_ptr + NH0, acc1_fake.layout)
+            tCtAcc1 = cute.make_tensor(tmem_ptr + self.mma_tiler[1], acc1_fake.layout)
             acc_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, 1
             )
@@ -822,16 +824,16 @@ class HcFirstFusedKernel:
                 )
 
                 # Epilogue: warp w reads TMEM lanes 32 (w % 4).. of accumulator w // 4
-                # (columns [0, NH0) and [NH0, NH0 + NH1)).
+                # The second accumulator starts after the first MMA tile.
                 row = m_pair * 256 + v * 128 + lt
                 row64 = cutlass.Int64(row)
                 acc_pipeline.consumer_wait(acc_state)
                 epi_tile = (128, 16)
                 for hh in cutlass.range_constexpr(2):
                     if half == hh:
-                        nhh = NH0 if hh == 0 else NH1
+                        nhh = self.mma_tiler[1] if hh == 0 else self.mma_tiler1[1]
                         acc_t = cute.make_tensor(
-                            tmem_ptr + hh * NH0,
+                            tmem_ptr + hh * self.mma_tiler[1],
                             (acc0_fake if hh == 0 else acc1_fake).layout,
                         )
                         copy_atom_t2r = utils.sm100.get_tmem_load_op(
@@ -855,8 +857,8 @@ class HcFirstFusedKernel:
                         )
                         frag = cute.make_rmem_tensor(tTR_cE.shape, self.acc_dtype)
                         for c in cutlass.range_constexpr(nhh // 16):
-                            col = hh * NH0 + c * 16
-                            if cutlass.const_expr(col < _RANK + hc):
+                            col = hh * self.mma_tiler[1] + c * 16
+                            if cutlass.const_expr(col < self.rank + hc):
                                 cute.copy(
                                     tiled_copy_t2r,
                                     tTR_tAcc[(None, None, None, 0, c)],
@@ -867,7 +869,8 @@ class HcFirstFusedKernel:
                                     p_main = (
                                         out_base
                                         + (
-                                            (row64 * hc + cutlass.Int64(sp)) * NCOL
+                                            (row64 * hc + cutlass.Int64(sp))
+                                            * self.packed_rows
                                             + col
                                         )
                                         * 4
@@ -880,7 +883,7 @@ class HcFirstFusedKernel:
                                                 * cutlass.Int64(hc * (sub_s - 1))
                                                 + xslot
                                             )
-                                            * NCOL
+                                            * self.packed_rows
                                             + col
                                         )
                                         * 4
@@ -959,7 +962,12 @@ def _combine_first_projection(
 
 @cache
 def _compile_first_projection(
-    device_index: int, branches: int, hidden: int, use_pdl: bool
+    device_index: int,
+    branches: int,
+    hidden: int,
+    rank: int,
+    packed_rows: int,
+    use_pdl: bool,
 ):
     # Compile against pointer types and runtime scalars. The cache holds no
     # device storage and is shared by all row counts on this GPU.
@@ -968,7 +976,7 @@ def _compile_first_projection(
         bf16 = cute.runtime.make_ptr(cutlass.BFloat16, 16, gm, assumed_align=16)
         fp32 = cute.runtime.make_ptr(cutlass.Float32, 16, gm, assumed_align=16)
         return cute.compile(
-            HcFirstFusedKernel(branches, hidden, use_pdl),
+            HcFirstFusedKernel(branches, hidden, rank, packed_rows, use_pdl),
             cutlass.Int32(0),
             bf16,
             bf16,
@@ -996,6 +1004,7 @@ def first_projection(
     first_weight: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    rank: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Inject and project a contiguous four-branch BF16 residual.
 
@@ -1003,10 +1012,10 @@ def first_projection(
         block_output: BF16 [rows, hidden] contribution to every branch.
         residual: BF16 [rows, 4 * hidden] residual.
         gate: FP32 [rows, 4] injection gains.
-        first_weight: BF16 [352, 4 * hidden] projection with 320 down rows,
-            four injection rows and padding.
+        first_weight: BF16 down/inject projection padded to whole MMA tiles.
         norm_weight: Raw BF16 grouped RMSNorm weight with 4 * hidden elements.
         eps: Variance epsilon applied per branch.
+        rank: Number of down-projection rows before the four injection rows.
 
     Returns:
         BF16 combined residual and SiLU-activated low-rank projection, then
@@ -1014,9 +1023,10 @@ def first_projection(
     """
     rows, hidden = block_output.shape
     branches = gate.shape[1]
+    packed_rows = first_weight.shape[0]
     device = residual.device
     combined = torch.empty_like(residual)
-    low = residual.new_empty((rows, _RANK))
+    low = residual.new_empty((rows, rank))
     totals = torch.empty_like(gate)
     rstd = torch.empty_like(gate)
     next_gate = torch.empty_like(gate)
@@ -1039,11 +1049,11 @@ def first_projection(
     full_rows = rounds * pair_capacity * (256 // branches)
     tail_rows = tiles * 256 - full_rows
 
-    partials = gate.new_empty((rows, branches, NCOL))
+    partials = gate.new_empty((rows, branches, packed_rows))
     squares = gate.new_empty((branches, rows))
     if tail_rows and parts > 1:
         tail_slots = branches * (parts - 1)
-        tail_partials = gate.new_empty((tail_rows, tail_slots, NCOL))
+        tail_partials = gate.new_empty((tail_rows, tail_slots, packed_rows))
         tail_squares = gate.new_empty((tail_slots, tail_rows))
     else:
         # These pointers are unused when every branch has exactly one part.
@@ -1051,7 +1061,7 @@ def first_projection(
 
     with torch.cuda.device(device):
         kernel = _compile_first_projection(
-            device.index, branches, hidden, pdl_enabled()
+            device.index, branches, hidden, rank, packed_rows, pdl_enabled()
         )
         kernel(
             rows,
@@ -1085,11 +1095,11 @@ def first_projection(
             tail_rows,
             parts,
             eps,
-            _RANK,
+            rank,
             branches,
             hidden,
-            NCOL,
-            triton.next_power_of_2(_RANK + branches),
+            packed_rows,
+            triton.next_power_of_2(rank + branches),
             num_warps=2,
         )
     return combined, low, totals, rstd, next_gate

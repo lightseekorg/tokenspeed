@@ -47,7 +47,7 @@ directly. Other consumers receive ordinary BF16 injection logits.
 
 Select it explicitly with the existing kernel override
 `TOKENSPEED_KERNEL_OVERRIDE_RESIDUAL_GATED_RESIDUAL_PREFILL=cute_dsl_gated_residual_prefill`
-at server startup. On SM107 the kernel supports four branches, rank 320 and
+at server startup. On SM107 the kernel supports four branches, ranks 256 and 320, and
 hidden widths of at least 128 in multiples of 64. Eager prefill and mixed
 prefill/decode use fusion from 3,072 local rows. Widths of at least 2,560
 that are divisible by 512 can split K four ways and use fusion from 1,536
@@ -57,6 +57,7 @@ decode uses the standard mixer.
 With tensor parallelism, the MLP mixer consumes the rows returned by the
 attention all-reduce or reduce-scatter. An intervening all-gather or PLE
 keeps injection and the next attention mixer separate. Each rank packs weights
-only for eligible boundaries, about 6.9 MiB per boundary at hidden width 2,560,
-scaling linearly with width. The fused reduction changes BF16 rounding and
+only for eligible boundaries. Each uses about 4.5 MiB at hidden width 2,048 and
+rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
+The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.

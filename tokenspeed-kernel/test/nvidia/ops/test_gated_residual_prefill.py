@@ -37,13 +37,16 @@ from utils import assert_no_cute_compile, assert_no_triton_compile
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires SM107",
 )
-@pytest.mark.parametrize(("h", "min_rows"), [(128, 3072), (2624, 3072), (2560, 1536)])
-def test_gated_residual_prefill_entry_and_chained_tail(h, min_rows):
+@pytest.mark.parametrize(
+    ("h", "rank", "min_rows"),
+    [(128, 320, 3072), (2624, 320, 3072), (2560, 320, 1536), (2048, 256, 3072)],
+)
+def test_gated_residual_prefill_entry_and_chained_tail(h, rank, min_rows):
     from tokenspeed_kernel.thirdparty.cute_dsl.hyperconnection.first import (
         _combine_first_projection,
     )
 
-    c, rank = 4, 320
+    c = 4
     rows = 16385
     generator = torch.Generator(device="cuda").manual_seed(43)
 

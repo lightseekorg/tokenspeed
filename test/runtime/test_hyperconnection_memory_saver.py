@@ -170,7 +170,7 @@ def _check_mix_workspaces_survive_release(
 
 
 @torch.inference_mode()
-def _check_packed_prefill_weights_survive_release() -> None:
+def _check_packed_prefill_weights_survive_release(hidden: int, rank: int) -> None:
     from tokenspeed_kernel.selection import kernel_override
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -190,7 +190,7 @@ def _check_packed_prefill_weights_survive_release() -> None:
     global_server_args_dict["enable_memory_saver"] = True
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     register_workspace_region(saver)
-    rows, branches, hidden, rank = 16000, 4, 2560, 320
+    rows, branches = 16000, 4
     width = branches * hidden
     config = HyperConnectionConfig(
         hc_count=branches, hidden_size=hidden, hc_lowrank=rank
@@ -329,7 +329,8 @@ def test_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
     or torch.cuda.get_device_capability() != (10, 7),
     reason="requires SM107 and native CUDA memory-saver hooks",
 )
-def test_packed_prefill_weights_survive_release() -> None:
+@pytest.mark.parametrize(("hidden", "rank"), [(2560, 320), (2048, 256)])
+def test_packed_prefill_weights_survive_release(hidden, rank) -> None:
     memory_saver = pytest.importorskip("torch_memory_saver")
     with memory_saver.configure_subprocess():
         subprocess.run(
@@ -338,7 +339,7 @@ def test_packed_prefill_weights_survive_release() -> None:
                 "-c",
                 "from test.runtime.test_hyperconnection_memory_saver import "
                 "_check_packed_prefill_weights_survive_release; "
-                "_check_packed_prefill_weights_survive_release()",
+                f"_check_packed_prefill_weights_survive_release({hidden}, {rank})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,
