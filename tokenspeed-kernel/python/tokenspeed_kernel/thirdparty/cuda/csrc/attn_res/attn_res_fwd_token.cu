@@ -771,6 +771,516 @@ static void with_variant(int N, int cluster, bool has_delta, bool has_output_nor
   }
 }
 
+// Junction: the TP all-reduce producing the layer residual, then the token kernel's mix, in one launch.
+
+constexpr int JUNCTION_RANKS = 8;
+constexpr int JUNCTION_THREADS = WARPS * 32;  // one token per CTA, as CLUSTER = 1
+constexpr int ROW_FRAGMENTS = H / 8;          // 16-byte fragments per row
+constexpr int PUBLISH_DEPTH = 4;              // fragments each thread loads before storing
+constexpr uint32_t LAMPORT_EMPTY = 0x80008000u;  // -0.0 in both halves
+
+__device__ __forceinline__ bool has_negative_zero(uint32_t word) {
+  return (word & 0xffffu) == 0x8000u || (word >> 16) == 0x8000u;
+}
+
+__device__ __forceinline__ uint32_t clear_negative_zero(uint32_t word) {
+  if ((word & 0xffffu) == 0x8000u) word &= 0xffff0000u;
+  if ((word >> 16) == 0x8000u) word &= 0x0000ffffu;
+  return word;
+}
+
+__device__ __forceinline__ bool has_negative_zero(const uint4& v) {
+  return has_negative_zero(v.x) | has_negative_zero(v.y) | has_negative_zero(v.z) |
+         has_negative_zero(v.w);
+}
+
+__device__ __forceinline__ uint4 clear_negative_zero(const uint4& v) {
+  return make_uint4(clear_negative_zero(v.x), clear_negative_zero(v.y),
+                    clear_negative_zero(v.z), clear_negative_zero(v.w));
+}
+
+__device__ __forceinline__ uint4 load_volatile(const bf16_t* pointer) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(pointer));
+  return v;
+}
+
+__device__ __forceinline__ uint2 load_volatile_half(const bf16_t* pointer) {
+  uint2 v;
+  asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(pointer));
+  return v;
+}
+
+__device__ __forceinline__ void store_peer(long long address, const uint4& v) {
+  asm volatile("st.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(address), "r"(v.x), "r"(v.y),
+               "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ void store_multicast(long long address, const uint4& v) {
+  asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};" ::"l"(address),
+               "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+// This thread's columns of a multicast row once no half is -0.0; then re-armed.
+__device__ __forceinline__ Row poll_row(bf16_t* row, const int (&column)[SLICES]) {
+  uint4 words[SLICES - 1];
+  uint2 tail;
+  bool pending = true;
+  while (pending) {
+#pragma unroll
+    for (int si = 0; si < SLICES - 1; si++) words[si] = load_volatile(row + column[si]);
+    tail = load_volatile_half(row + column[SLICES - 1]);
+    pending = has_negative_zero(words[0]) | has_negative_zero(words[1]) |
+              has_negative_zero(words[2]) | has_negative_zero(tail.x) |
+              has_negative_zero(tail.y);
+  }
+  Row value;
+  const uint4 empty = make_uint4(LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY);
+#pragma unroll
+  for (int si = 0; si < SLICES - 1; si++) {
+    *reinterpret_cast<uint4*>(&value.pair[si * 4]) = words[si];
+    *reinterpret_cast<uint4*>(row + column[si]) = empty;
+  }
+  *reinterpret_cast<uint2*>(&value.pair[12]) = tail;
+  *reinterpret_cast<uint2*>(row + column[SLICES - 1]) = make_uint2(LAMPORT_EMPTY, LAMPORT_EMPTY);
+  return value;
+}
+
+// BT's owner-reduce all-reduce, then the CLUSTER = 1 token kernel's mix per row; the grid must be resident.
+template <int N, bool HAS_DELTA>
+__global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
+    const bf16_t* __restrict__ partial, bf16_t* recv, const long long* __restrict__ recv_peers,
+    bf16_t* gather, long long gather_multicast, int rank, int T, int recv_rows,
+    const bf16_t* __restrict__ block_res, bf16_t* __restrict__ layer_res,
+    const bf16_t* __restrict__ res_w, const bf16_t* __restrict__ rms_w,
+    bf16_t* __restrict__ output, int block_stride_m, int block_stride_r, float rms_eps,
+    const bf16_t* __restrict__ output_norm_weight, float output_norm_eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+  static_assert(N >= 1 && N <= 12);
+  constexpr int THREADS = JUNCTION_THREADS;
+  constexpr int NUM_CHUNKS = (N + CHUNK - 1) / CHUNK;
+  constexpr int NUM_GROUPS = (N + GROUP - 1) / GROUP;
+  __shared__ Exchange exchange;
+  extern __shared__ __align__(16) char staged[];
+  auto slot = [&](int n) { return Slot<THREADS>{staged + n * Slot<THREADS>::BYTES}; };
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int comp_wid = tid >> 5;
+  const int group = comp_wid >= 4 ? 1 : 0;
+  const int thread_in_group = tid & (THREADS_PER_GROUP - 1);
+  int column[SLICES];
+#pragma unroll
+  for (int si = 0; si < SLICES; si++) {
+    column[si] = slice_column(si, group, thread_in_group);
+  }
+
+  // Weights are not produced upstream, so they load before the PDL wait.
+  float q[PAIRS * 2];
+  {
+    const Row rms = load_row(rms_w, column);
+    const Row res = load_row(res_w, column);
+#pragma unroll
+    for (int p = 0; p < PAIRS; p++) {
+      float2 product = float2_mul_ftz(widen(rms.pair[p]), widen(res.pair[p]));
+      q[2 * p] = product.x;
+      q[2 * p + 1] = product.y;
+    }
+  }
+  const Row out_weight = load_row(output_norm_weight, column);
+  float eps_cache;
+  asm volatile("mov.b32 %0, %1;" : "=f"(eps_cache) : "f"(rms_eps));
+
+  // Without a delta the last source comes from the all-reduce, not a bulk copy.
+  constexpr int STAGED = HAS_DELTA ? N : N - 1;
+  auto arm = [&]() {
+    if (tid == 0) {
+#pragma unroll
+      for (int g = 0; g < NUM_GROUPS; g++) {
+        const int last = N - g * GROUP < GROUP ? N : (g + 1) * GROUP;
+        const int rows = (last < STAGED ? last : STAGED) - g * GROUP;
+        mbarrier_arm(&exchange.loaded[g], rows * Slot<THREADS>::BYTES);
+      }
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+  };
+  auto stage = [&](int token) {
+    if (tid < 32) {
+      for (int copy = lane; copy < 4 * STAGED; copy += 32) {
+        const int n = copy >> 2;
+        const int piece = copy & 3;
+        const bf16_t* row = n < N - 1 ? block_res + static_cast<long long>(token) * block_stride_m +
+                                            static_cast<long long>(n) * block_stride_r
+                                      : layer_res + static_cast<long long>(token) * H;
+        slot(n).stage(row, piece, slice_column(piece, 0, 0), &exchange.loaded[n / GROUP]);
+      }
+    }
+  };
+
+  arm();
+  cudaGridDependencySynchronize();
+  // Dependents launch only once every CTA here triggered, so all of this grid is resident first.
+  cudaTriggerProgrammaticLaunchCompletion();
+  if (blockIdx.x < T) stage(blockIdx.x);
+
+  const int threads = gridDim.x * THREADS;
+  const int thread = blockIdx.x * THREADS + tid;
+  // Publish every partial fragment into its row owner's receive slot for this rank.
+  const int fragments = T * ROW_FRAGMENTS;
+  for (int base = thread; base < fragments; base += PUBLISH_DEPTH * threads) {
+    uint4 value[PUBLISH_DEPTH];
+#pragma unroll
+    for (int k = 0; k < PUBLISH_DEPTH; k++) {
+      const int i = base + k * threads;
+      if (i < fragments) value[k] = reinterpret_cast<const uint4*>(partial)[i];
+    }
+#pragma unroll
+    for (int k = 0; k < PUBLISH_DEPTH; k++) {
+      const int i = base + k * threads;
+      if (i < fragments) {
+        const int token = i / ROW_FRAGMENTS;
+        const int fragment = i - token * ROW_FRAGMENTS;
+        const long long offset =
+            static_cast<long long>(rank * recv_rows + token / JUNCTION_RANKS) * H + fragment * 8;
+        store_peer(recv_peers[token % JUNCTION_RANKS] + offset * 2, clear_negative_zero(value[k]));
+      }
+    }
+  }
+  // Reduce every owned fragment and multicast the BF16 sum into every rank's gather row.
+  const int owned = (T - rank + JUNCTION_RANKS - 1) / JUNCTION_RANKS * ROW_FRAGMENTS;
+  const long long slot_stride = static_cast<long long>(recv_rows) * H;
+  for (int i = thread; i < owned; i += threads) {
+    const int local_token = i / ROW_FRAGMENTS;
+    const int fragment = i - local_token * ROW_FRAGMENTS;
+    bf16_t* mailbox = recv + static_cast<long long>(local_token) * H + fragment * 8;
+    uint4 value[JUNCTION_RANKS];
+    bool pending = true;
+    while (pending) {
+      pending = false;
+#pragma unroll
+      for (int r = 0; r < JUNCTION_RANKS; r++) {
+        value[r] = load_volatile(mailbox + r * slot_stride);
+        pending |= has_negative_zero(value[r]);
+      }
+    }
+    float sum[8] = {};
+#pragma unroll
+    for (int r = 0; r < JUNCTION_RANKS; r++) {
+      const uint32_t* words = reinterpret_cast<const uint32_t*>(&value[r]);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const float2 x = widen(words[j]);
+        sum[2 * j] = add_rn(sum[2 * j], x.x);
+        sum[2 * j + 1] = add_rn(sum[2 * j + 1], x.y);
+      }
+    }
+    uint4 reduced;
+    uint32_t* words = reinterpret_cast<uint32_t*>(&reduced);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const __nv_bfloat162 pair = __floats2bfloat162_rn(sum[2 * j], sum[2 * j + 1]);
+      words[j] = clear_negative_zero(*reinterpret_cast<const uint32_t*>(&pair));
+    }
+    const long long token = static_cast<long long>(local_token) * JUNCTION_RANKS + rank;
+    store_multicast(gather_multicast + (token * H + fragment * 8) * 2, reduced);
+#pragma unroll
+    for (int r = 0; r < JUNCTION_RANKS; r++) {
+      *reinterpret_cast<uint4*>(mailbox + r * slot_stride) =
+          make_uint4(LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY);
+    }
+  }
+
+  for (int token = blockIdx.x; token < T; token += gridDim.x) {
+    if (token != static_cast<int>(blockIdx.x)) {
+      __syncthreads();
+      arm();
+      stage(token);
+    }
+    bf16_t* layer_row = layer_res + static_cast<long long>(token) * H;
+    const Row update = poll_row(gather + static_cast<long long>(token) * H, column);
+    if constexpr (!HAS_DELTA) {
+      slot(N - 1).write(tid, update);
+      store_row(layer_row, column, update);
+    }
+
+    // From here on, the token kernel's CLUSTER = 1 path.
+    float2 reduce_pair[N];
+#pragma unroll
+    for (int g = 0; g < NUM_GROUPS; g++) {
+      const int n0 = g * GROUP;
+      const int count = N - n0 < GROUP ? N - n0 : GROUP;
+      mbarrier_wait_cta(&exchange.loaded[g]);
+      if constexpr (HAS_DELTA) {
+        if (n0 + count == N) {
+          Row layer = slot(N - 1).read(tid);
+#pragma unroll
+          for (int p = 0; p < PAIRS; p++) {
+            layer.pair[p] = __hadd2(layer.pair[p], update.pair[p]);
+          }
+          slot(N - 1).write(tid, layer);
+          store_row(layer_row, column, layer);
+        }
+      }
+      float2 sq_local[GROUP] = {};
+      float2 dot_local[GROUP] = {};
+#pragma unroll
+      for (int si = 0; si < SLICES; si++) {
+        uint4 words[GROUP];
+#pragma unroll
+        for (int k = 0; k < GROUP; k++) {
+          if (k < count) {
+            if (si < SLICES - 1) {
+              words[k] = *reinterpret_cast<const uint4*>(slot(n0 + k).slice(si, tid));
+            } else {
+              uint2 half = *reinterpret_cast<const uint2*>(slot(n0 + k).slice(si, tid));
+              words[k] = make_uint4(half.x, half.y, 0, 0);
+            }
+          }
+        }
+        const int pairs = si < SLICES - 1 ? 4 : 2;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          if (j < pairs) {
+            const int p = si * 4 + j;
+#pragma unroll
+            for (int k = 0; k < GROUP; k++) {
+              if (k < count) {
+                const uint32_t word = reinterpret_cast<const uint32_t*>(&words[k])[j];
+                float2 f = widen(word);
+                sq_local[k] = float2_fma(f, f, sq_local[k]);
+                dot_local[k] =
+                    float2_fma(f, make_float2(q[2 * p], q[2 * p + 1]), dot_local[k]);
+              }
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < GROUP; k++) {
+        if (k < count) {
+          reduce_pair[n0 + k] =
+              make_float2(sq_local[k].x + sq_local[k].y, dot_local[k].x + dot_local[k].y);
+        }
+      }
+    }
+    float stat[2 * N];
+#pragma unroll
+    for (int n = 0; n < N; n++) {
+      stat[2 * n] = reduce_pair[n].x;
+      stat[2 * n + 1] = reduce_pair[n].y;
+    }
+    int stat_index;
+    const float stat_sum = warp_scatter_sum(stat, lane, stat_index);
+    if (stat_index < 2 * N) {
+      (&exchange.stats[comp_wid][0].x)[stat_index] = stat_sum;
+    }
+    __syncthreads();
+
+    float logit[N];
+    const int stat_n = lane / WARPS;
+    const int stat_w = lane % WARPS;
+#pragma unroll
+    for (int n0 = 0; n0 < N; n0 += 4) {
+      float local_logit = 0.f;
+      float2 totals = {};
+      if (n0 + stat_n < N) {
+        totals = exchange.stats[stat_w][n0 + stat_n];
+      }
+#pragma unroll
+      for (int offset = WARPS / 2; offset > 0; offset >>= 1) {
+        totals.x += __shfl_down_sync(0xffffffff, totals.x, offset, WARPS);
+        totals.y += __shfl_down_sync(0xffffffff, totals.y, offset, WARPS);
+      }
+      if (n0 + stat_n < N && stat_w == 0) {
+        float local_rsig = rsqrtf(totals.x / H + eps_cache);
+        local_logit = totals.y * local_rsig;
+      }
+#pragma unroll
+      for (int n = n0; n < N && n < n0 + 4; n++) {
+        logit[n] = __shfl_sync(0xffffffff, local_logit, (n - n0) * WARPS);
+      }
+    }
+
+    float acc32[PAIRS * 2] = {};
+    float m_running = -FLT_MAX;
+    float s_running = 0.f;
+#pragma unroll
+    for (int ci = 0; ci < NUM_CHUNKS; ci++) {
+      const int ns = ci * CHUNK;
+      const int an = N - ns < CHUNK ? N - ns : CHUNK;
+      float m_chunk = -FLT_MAX;
+#pragma unroll
+      for (int n = 0; n < CHUNK; n++) {
+        if (n < an) m_chunk = fmaxf(m_chunk, logit[ns + n]);
+      }
+      float m_new = fmaxf(m_running, m_chunk);
+      float corr = exp2f((m_running - m_new) * LOG2_E);
+      float w_n[CHUNK] = {};
+      float w_sum = 0.f;
+#pragma unroll
+      for (int n = 0; n < CHUNK; n++) {
+        if (n < an) {
+          w_n[n] = exp2f((logit[ns + n] - m_new) * LOG2_E);
+          w_sum += w_n[n];
+        }
+      }
+      if (ci > 0) {
+        float2 corr2 = make_float2(corr, corr);
+#pragma unroll
+        for (int p = 0; p < PAIRS; p++) {
+          float2 a = float2_mul(make_float2(acc32[2 * p], acc32[2 * p + 1]), corr2);
+          acc32[2 * p] = a.x;
+          acc32[2 * p + 1] = a.y;
+        }
+      }
+#pragma unroll
+      for (int n = 0; n < CHUNK; n++) {
+        if (n < an) {
+          const Row value = slot(ns + n).read(tid);
+          float2 wn = make_float2(w_n[n], w_n[n]);
+#pragma unroll
+          for (int p = 0; p < PAIRS; p++) {
+            float2 a = float2_fma(wn, widen(value.pair[p]),
+                                  make_float2(acc32[2 * p], acc32[2 * p + 1]));
+            acc32[2 * p] = a.x;
+            acc32[2 * p + 1] = a.y;
+          }
+        }
+      }
+      s_running = s_running * corr + w_sum;
+      m_running = m_new;
+    }
+
+    float2 output_sq_pair = {};
+#pragma unroll
+    for (int p = 0; p < PAIRS; p++) {
+      float2 old = make_float2(acc32[2 * p], acc32[2 * p + 1]);
+      output_sq_pair = float2_fma(old, old, output_sq_pair);
+    }
+    float output_sq = output_sq_pair.x + output_sq_pair.y;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      output_sq += __shfl_xor_sync(0xffffffff, output_sq, offset);
+    }
+    if (lane == 0) {
+      exchange.norm[comp_wid] = output_sq;
+    }
+    __syncthreads();
+    float total_sq = lane < WARPS ? exchange.norm[lane] : 0.f;
+#pragma unroll
+    for (int offset = WARPS / 2; offset > 0; offset >>= 1) {
+      total_sq += __shfl_down_sync(0xffffffff, total_sq, offset, WARPS);
+    }
+    if (lane == 0) {
+      total_sq = rsqrtf(total_sq / H + output_norm_eps * s_running * s_running);
+    }
+    float output_rsigma = __shfl_sync(0xffffffff, total_sq, 0);
+    float2 rsigma2 = make_float2(output_rsigma, output_rsigma);
+    Row result;
+#pragma unroll
+    for (int p = 0; p < PAIRS; p++) {
+      float2 scaled = float2_mul_ftz(make_float2(acc32[2 * p], acc32[2 * p + 1]), rsigma2);
+      result.pair[p] = __float22bfloat162_rn(float2_mul_ftz(scaled, widen(out_weight.pair[p])));
+    }
+    store_row(output + static_cast<long long>(token) * H, column, result);
+  }
+#endif
+}
+
+template <int N, bool HAS_DELTA>
+struct Junction {
+  static constexpr int SMEM_BYTES = N * Slot<JUNCTION_THREADS>::BYTES;
+
+  static auto kernel() { return attn_res_junction_kernel<N, HAS_DELTA>; }
+
+  // CTAs device ``dev`` keeps resident at once, cached per device.
+  static cudaError_t resident_ctas(int dev, int* ctas) {
+    static int cached[64] = {};
+    if (dev >= 0 && dev < 64 && cached[dev] > 0) {
+      *ctas = cached[dev];
+      return cudaSuccess;
+    }
+    DeviceScope scope(dev);
+    cudaError_t status = scope.status();
+    if (status == cudaSuccess) {
+      status = cudaFuncSetAttribute(kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    SMEM_BYTES);
+    }
+    int blocks = 0;
+    int num_sm = 0;
+    if (status == cudaSuccess) {
+      status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel(), JUNCTION_THREADS,
+                                                             SMEM_BYTES);
+    }
+    if (status == cudaSuccess) {
+      status = cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, dev);
+    }
+    if (status != cudaSuccess) {
+      return status;
+    }
+    *ctas = blocks * num_sm;
+    if (dev >= 0 && dev < 64) {
+      cached[dev] = *ctas;
+    }
+    return cudaSuccess;
+  }
+
+  // Launches on the current device ``dev``: one CTA per row, at most a resident grid.
+  static cudaError_t launch(const JunctionArgs& a, int dev, cudaStream_t stream, bool enable_pdl) {
+    int ctas = 0;
+    cudaError_t status = resident_ctas(dev, &ctas);
+    if (status != cudaSuccess) {
+      return status;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(a.T < ctas ? a.T : ctas, 1, 1);
+    config.blockDim = dim3(JUNCTION_THREADS, 1, 1);
+    config.dynamicSmemBytes = SMEM_BYTES;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = attrs;
+    config.numAttrs = enable_pdl ? 1 : 0;
+    return cudaLaunchKernelEx(&config, kernel(), a.partial, a.recv, a.recv_peers, a.gather,
+                              a.gather_multicast, a.rank, a.T, a.recv_rows, a.block_residual,
+                              a.layer_residual, a.res_weight, a.rms_weight, a.output,
+                              a.block_stride_m, a.block_stride_r, a.rms_eps,
+                              a.output_norm_weight, a.rms_eps);
+  }
+};
+
+// Calls ``fn(Junction<...>{})`` for the runtime options.
+template <typename Fn>
+static void with_junction(int N, bool has_delta, Fn&& fn) {
+  auto with_delta = [&](auto nsrc) {
+    if (has_delta) {
+      fn(Junction<decltype(nsrc)::value, true>{});
+    } else {
+      fn(Junction<decltype(nsrc)::value, false>{});
+    }
+  };
+  switch (N) {
+    case 1: with_delta(std::integral_constant<int, 1>{}); break;
+    case 2: with_delta(std::integral_constant<int, 2>{}); break;
+    case 3: with_delta(std::integral_constant<int, 3>{}); break;
+    case 4: with_delta(std::integral_constant<int, 4>{}); break;
+    case 5: with_delta(std::integral_constant<int, 5>{}); break;
+    case 6: with_delta(std::integral_constant<int, 6>{}); break;
+    case 7: with_delta(std::integral_constant<int, 7>{}); break;
+    case 8: with_delta(std::integral_constant<int, 8>{}); break;
+    case 9: with_delta(std::integral_constant<int, 9>{}); break;
+    case 10: with_delta(std::integral_constant<int, 10>{}); break;
+    case 11: with_delta(std::integral_constant<int, 11>{}); break;
+    case 12: with_delta(std::integral_constant<int, 12>{}); break;
+  }
+}
+
 }  // namespace attn_res_token
 
 cudaError_t attn_res_fwd_token_resident_rows(int N, int cluster, bool has_delta,
@@ -798,5 +1308,14 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
                                            output, T, block_stride_m, block_stride_r,
                                            rms_eps, dev, stream, enable_pdl);
       });
+  return status;
+}
+
+cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
+                                  cudaStream_t stream, bool enable_pdl) {
+  cudaError_t status = cudaErrorInvalidValue;
+  attn_res_token::with_junction(N, has_delta, [&](auto variant) {
+    status = decltype(variant)::launch(args, dev, stream, enable_pdl);
+  });
   return status;
 }

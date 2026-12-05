@@ -87,7 +87,7 @@ def _decode_round(index_query_fp8: bool) -> tuple[GlmDsaIndexerOutput, torch.Ten
     loc = torch.randperm(4 * PAGE, device="cuda", generator=generator)[:ROWS]
 
     class Indexer:
-        def forward_unrotated(self, hidden_states, q_norm, positions):
+        def forward_unrotated(self, hidden_states, q_norm, positions, q_lora_fp8=None):
             return GlmDsaIndexerOutput(
                 query=query.bfloat16(),
                 key=keys.bfloat16(),

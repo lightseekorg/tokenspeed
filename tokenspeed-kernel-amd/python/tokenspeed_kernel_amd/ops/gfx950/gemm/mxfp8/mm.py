@@ -48,6 +48,11 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     launch_gluon_mm_fp8_blockscale_decode_gfx950,
     prefers_gluon_mm_fp8_blockscale_decode_gfx950,
 )
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
+    gluon_mm_fp8_blockscale_midm_num_counters_gfx950,
+    launch_gluon_mm_fp8_blockscale_midm_gfx950,
+    prefers_gluon_mm_fp8_blockscale_midm_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
@@ -2295,7 +2300,8 @@ def _fp32_reducer_tile(m: int, n: int, k: int):
 # Measured overrides of the shape-derived FP32 policy below, keyed by (N, K)
 # with inclusive row ranges: GLM-5.3 projections on MI355X under HIP graph
 # replay with cold weights. Row counts outside every range keep the derived
-# policy.
+# policy. (Aligned operands of these shapes take the moderate-M kernel up to
+# its last tuned bucket, 1024 to 2048 rows.)
 _FP32_TUNED_CONFIGS: dict[
     tuple[int, int], tuple[tuple[int, int, _FP32LaunchConfig], ...]
 ] = {
@@ -2304,7 +2310,8 @@ _FP32_TUNED_CONFIGS: dict[
         (1, 64, _FP32LaunchConfig(64, 64, 4, 8)),
         (65, 128, _FP32LaunchConfig(128, 128, 8, 8)),
         (129, 256, _FP32LaunchConfig(128, 128, 8, 6)),
-        # At most 77 (121) large tiles, so three (two) K splits fill the GPU.
+        # Past one wave of the moderate-M kernel's tiles: at most 77 (121)
+        # large tiles, so three (two) K splits fill the GPU.
         (1537, 1792, _FP32LaunchConfig(256, 256, 8, 3)),
         (1793, 2816, _FP32LaunchConfig(256, 256, 8, 2)),
         # Two whole waves of 128x128 tiles.
@@ -2843,11 +2850,13 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     decode kernel or the general matrix launcher; native E8M0 registration
     remains separate. BF16 ``A`` without ``A_scales`` is accepted where
     ``quantizes_gluon_mm_fp8_blockscale_gfx950`` holds: the decode kernel
-    quantizes it per row and 128-column group itself. Large-M launches whose
-    last wave of 256x256 tiles would be mostly idle run the whole-wave rows
-    first and dispatch the remaining rows separately
-    (``_fp32_full_wave_rows``). ``allocate_zeroed`` supplies
-    stream/capture-owned split-K counter workspace for the decode kernels.
+    quantizes it per row and 128-column group itself. Tuned moderate-M
+    shapes (up to 1024-2048 rows) select the moderate-M block-scale kernel.
+    Large-M launches whose last wave of 256x256 tiles would be mostly idle
+    run the whole-wave rows first and dispatch the remaining rows
+    separately (``_fp32_full_wave_rows``). ``allocate_zeroed`` supplies
+    stream/capture-owned split-K counter workspace for the decode and
+    moderate-M kernels.
     """
     quantize = A_scales is None and A.dtype == torch.bfloat16
     if (
@@ -2881,6 +2890,24 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             device=A.device,
         )
         return launch_gluon_mm_fp8_blockscale_decode_gfx950(
+            A,
+            B,
+            A_scales,
+            B_scales,
+            out_dtype,
+            alpha=alpha,
+            counters=counters,
+            out=out,
+        )
+    if prefers_gluon_mm_fp8_blockscale_midm_gfx950(
+        m, n, k
+    ) and _blockscale_decode_operands_aligned(A, B):
+        counters = allocate_zeroed(
+            gluon_mm_fp8_blockscale_midm_num_counters_gfx950(m, n, k),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return launch_gluon_mm_fp8_blockscale_midm_gfx950(
             A,
             B,
             A_scales,
