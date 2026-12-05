@@ -3800,20 +3800,21 @@ def kimi3_latent_projection_add3(
     """Project K3 latent rows and add the residual and shared-expert output.
 
     Args:
-        hidden_states: Contiguous BF16 latent rows shaped ``[M, K]``.
-        weight: Contiguous BF16 projection weight shaped ``[N, K]``.
+        hidden_states: BF16 latent rows shaped ``[M, K]``.
+        weight: BF16 projection weight shaped ``[N, K]``.
         prefix: BF16 residual rows shaped ``[M, N]``.
         shared_output: BF16 shared-expert rows shaped ``[M, N]``.
         norm_weight: Optional contiguous BF16 RMSNorm weight shaped ``[K]``.
             When provided, RMSNorm is applied to ``hidden_states`` before the
             projection.
         eps: Positive RMSNorm epsilon required with ``norm_weight``.
-        solution: ``"auto"`` selects the dual-residual skinny epilogue where
-            it holds a measured win (sm103, M <= 2), the fused row-CTA GEMV
+        solution: ``"auto"`` selects the CuTe fused GEMM on Blackwell BF16
+            inputs with 16-byte-aligned pointers and rows, the dual-residual
+            skinny epilogue where supported, the fused row-CTA GEMV
             for other one-token execution, the fused MFMA epilogue for CDNA4
             decode batches (2 <= M <= 32), the fused WMMA epilogue for CDNA5
             batches of 2 to 64 rows, and otherwise composes the
-            registered projection and add kernels. ``"rowcta_gemv"``, ``"skinny_add3"``,
+            projection and add kernels. ``"cute_dsl"``, ``"rowcta_gemv"``, ``"skinny_add3"``,
             ``"gluon_mfma_add3"``, ``"gluon_wmma_add3"``,
             ``"triton_wmma_add3"``, and ``"composed"`` force an implementation.
 
@@ -3845,6 +3846,7 @@ def kimi3_latent_projection_add3(
 
     if solution not in {
         "auto",
+        "cute_dsl",
         "rowcta_gemv",
         "skinny_add3",
         "gluon_mfma_add3",
@@ -3913,9 +3915,24 @@ def kimi3_latent_projection_add3(
     elif eps is not None:
         raise ValueError("Kimi K3 RMSNorm epsilon requires a norm weight")
 
+    cute_dsl_supported = (
+        current_platform().is_blackwell
+        and hidden_states.is_cuda
+        and hidden_states.dtype == weight.dtype == torch.bfloat16
+        and n % 8 == 0
+        and all(
+            tensor.stride(1) == 1
+            and tensor.stride(0) % 8 == 0
+            and tensor.data_ptr() % 16 == 0
+            for tensor in (hidden_states, weight, prefix, shared_output)
+        )
+    )
     if solution == "auto":
-        autotune_bf16_gemm(hidden_states, weight)
-        if specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
+        if not cute_dsl_supported:
+            autotune_bf16_gemm(hidden_states, weight)
+        if cute_dsl_supported:
+            solution = "cute_dsl"
+        elif specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
             # Dual-residual skinny epilogue: 1.06x over rowcta_gemv_add3.
             solution = "skinny_add3"
         elif m == 1 and specialized:
@@ -3937,6 +3954,16 @@ def kimi3_latent_projection_add3(
             solution = "gluon_wmma_add3"
         else:
             solution = "composed"
+    if solution == "cute_dsl":
+        if not cute_dsl_supported:
+            raise ValueError(
+                "cute_dsl projection-add3 requires Blackwell BF16 inputs with unit "
+                "inner strides, 16-byte-aligned pointers and rows, "
+                "and N divisible by 8"
+            )
+        from tokenspeed_kernel.thirdparty.cute_dsl.linear_add3 import linear_add3
+
+        return linear_add3(hidden_states, weight, prefix, shared_output)
     if solution == "skinny_add3":
         if not specialized:
             raise ValueError(
