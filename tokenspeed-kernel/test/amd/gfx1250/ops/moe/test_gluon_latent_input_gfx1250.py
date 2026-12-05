@@ -78,10 +78,11 @@ def _project(hidden, views, override):
 # 7 leaves a partial row tile in the small-batch kernel; 16 and 17 straddle
 # the change to the whole-reduction kernel; 33 leaves a partial row tile past
 # its row-tile change; 64 and 65 straddle the change to 64-column tiles, 128
-# and 129 the change to 128-column tiles, 288 and 511 leave partial row tiles,
-# and 640 is the last batch below the large-M kernel's 641.
+# and 129 the change to 128-column tiles, 320 and 321 the change to 128-row
+# tiles, 288 and 511 leave partial row tiles, and 640 is the last batch below
+# the large-M kernel's 641.
 @pytest.mark.parametrize(
-    "tokens", [1, 7, 16, 17, 32, 33, 64, 65, 128, 129, 288, 511, 640]
+    "tokens", [1, 7, 16, 17, 32, 33, 64, 65, 128, 129, 288, 320, 321, 511, 640]
 )
 def test_decode_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
@@ -96,17 +97,17 @@ def test_decode_batch_sizes_share_binaries() -> None:
     """Only the row-tile bucket specializes the decode kernels. Warm each
     bucket and integer class once; every other batch size reuses them."""
     _packed, views = _weights()
-    hidden = torch.randn(288, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(512, HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     def run(tokens):
         return _project(hidden[:tokens], views, "gluon_latent_input_decode_gfx1250")
 
-    for tokens in (1, 2, 16, 17, 32, 33, 48, 65, 129):
+    for tokens in (1, 2, 16, 17, 32, 33, 48, 65, 129, 321):
         run(tokens)
     with assert_no_triton_compile(
         gluon_latent_input_decode_gfx1250, gluon_latent_input_decode_nosplit_gfx1250
     ):
-        for tokens in (3, 4, 8, 15, 20, 31, 40, 63, 64, 72, 96, 288):
+        for tokens in (3, 4, 8, 15, 20, 31, 40, 63, 64, 72, 96, 288, 400, 512):
             run(tokens)
 
 
