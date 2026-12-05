@@ -405,11 +405,14 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
 # The owned-row top-k's first radix pass buckets the key's top byte, where
 # scores collide most: a few distinct values, scores that share all but the
 # low mantissa bits, and both signs. Ties at the k-th score keep the lowest
-# offsets.
+# offsets. Past two rows per compute unit it takes 16-warp programs over
+# 4096-key tiles.
+@pytest.mark.parametrize("rows_per_cu", [0, 3])
 @pytest.mark.parametrize("band", ["tied", "clustered", "signed"])
 @pytest.mark.parametrize("topk", [512, 2048])
-def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk):
-    rows, width = 12, 1 << 16
+def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk, rows_per_cu):
+    compute_units = torch.cuda.get_device_properties(0).multi_processor_count
+    rows, width = max(12, rows_per_cu * compute_units), 1 << 16
     generator = torch.Generator(device="cuda").manual_seed(topk + len(band))
     shape = (rows, width)
     if band == "tied":
@@ -428,12 +431,10 @@ def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk):
         logits.float().contiguous(), None, lengths, topk=topk
     )
 
-    for row in range(rows):
-        length = int(lengths[row])
-        count = min(topk, length)
-        assert int(counts[row]) == count, row
-        assert (offsets[row, count:] == -1).all(), row
-        expected = torch.sort(-logits[row, :length], stable=True).indices[:count]
-        assert torch.equal(
-            offsets[row, :count].sort().values, expected.int().sort().values
-        ), row
+    owned = torch.arange(width, device="cuda") < lengths[:, None]
+    keys = torch.where(owned, -logits, float("inf"))
+    expected = torch.sort(keys, dim=1, stable=True).indices[:, :topk].int()
+    expected_counts = lengths.clamp(max=topk)
+    expected[torch.arange(topk, device="cuda") >= expected_counts[:, None]] = -1
+    assert torch.equal(counts, expected_counts)
+    assert torch.equal(offsets.sort(dim=1).values, expected.sort(dim=1).values)
