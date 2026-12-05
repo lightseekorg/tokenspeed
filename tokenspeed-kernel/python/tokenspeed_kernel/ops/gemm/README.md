@@ -147,6 +147,20 @@ head. It stands in only where `mm` selects the GEMV it reproduces bit for bit
 on the normed rows; `mv_rmsnorm_gated_sigmoid_supported` tells callers when to
 keep the gated norm and `mm` as two calls.
 
+`mv_rmsnorm_gated`, through the `("gemm", "mv_rmsnorm_gated")` operation, is
+the same gated GEMV with the gate given as its FP32 sigmoid, which
+`kimi3_qkvfab_projection(..., gate_sigmoid=...)` stores beside the BF16 gate
+logits (`kimi3_qkvfab_projection_gates_sigmoid` says where): on gfx1250 a
+GEMV that also computed every sigmoid in each of its column programs would
+cost more than it saves, so K3's KDA layers compute them once in the input
+projection. `mv_rmsnorm_gated_supported` tells callers where it serves.
+
+`mv_silu_and_mul`, through the `("gemm", "mv_silu_and_mul")` operation,
+projects decode rows through a `[gate | up]` weight and returns
+`silu_and_mul` of the product, bit for bit, where the gfx1250 GEMV that `mm`
+selects splits K: its reduction rounds both halves as it would store them and
+applies the activation. `mv_silu_and_mul_supported` tells callers where.
+
 On SM107, BF16 projections run FlashInfer's CuTe DSL low-latency GEMM at
 M <= 32, as on SM100 and SM103, when `_sm107_cute_dsl_bf16_admits` admits the
 weight: K a multiple of 128, and either at most 8192 output columns or
