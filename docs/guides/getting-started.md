@@ -73,11 +73,6 @@ dependencies. You can pin `tokenspeed==0.1.1.postYYYYMMDD` once that date is
 present in both ROCm nightly package indexes. When upgrading, avoid
 accidentally choosing a newer CUDA-only PyPI release.
 
-Each kernel wheel requires its backend's Mooncake build from PyPI:
-`tokenspeed-mooncake` for CUDA and `tokenspeed-mooncake-rocm` for ROCm. Both
-install the same `mooncake` package, so never install both; uninstall any
-`tokenspeed-mooncake` that an earlier ROCm installation left behind.
-
 The **Publish nightly** workflow is the single nightly entry point. It runs
 daily at 01:00 UTC, or manually from `main`. It publishes, in order,
 `tokenspeed-kernel-amd`, the CUDA and ROCm `tokenspeed-kernel` wheels,

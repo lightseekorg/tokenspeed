@@ -2283,8 +2283,7 @@ Omitting `--kvstore-storage-backend` creates no L3 executor, workers or SDK
 client. `--kvstore-storage-backend memory` selects an in-process test store;
 it is separate from Mooncake's distributed DRAM mode. The engine host loads
 the Mooncake store client from the Mooncake wheel's `libmooncake_store.so`
-(the store's C ABI), which `tokenspeed-kernel` installs as
-`tokenspeed-mooncake` (CUDA) or `tokenspeed-mooncake-rocm` (ROCm);
+(the store's C ABI), which `tokenspeed-kernel` installs;
 `TOKENSPEED_MOONCAKE_STORE_LIBRARY` names another build. CPU tests cover the
 scheduler, executor and replica agreement; GPU tests cover packed-byte
 D2H/PUT/GET/H2D round trips. See the

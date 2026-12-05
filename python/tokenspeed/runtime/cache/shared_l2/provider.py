@@ -53,18 +53,14 @@ def run_provider(
     if not library:
         spec = importlib.util.find_spec("mooncake")
         if spec is None or not spec.submodule_search_locations:
-            raise RuntimeError(
-                "a shared L2 provider needs tokenspeed-mooncake (CUDA) or "
-                "tokenspeed-mooncake-rocm (ROCm)"
-            )
+            raise RuntimeError("a shared L2 provider needs Mooncake")
         library = os.path.join(
             spec.submodule_search_locations[0], "libtokenspeed_transfer_engine.so"
         )
         if not os.path.exists(library):
             raise RuntimeError(
                 f"{library} is missing: a shared L2 provider needs a Mooncake "
-                "build with the TokenSpeed C entry points, such as "
-                "tokenspeed-mooncake (CUDA) or tokenspeed-mooncake-rocm (ROCm)"
+                "build with the TokenSpeed C entry points"
             )
     # The engine host's transfer engine (``ts-mooncake``).
     engine = tokenspeed_engine.TransferEngine(

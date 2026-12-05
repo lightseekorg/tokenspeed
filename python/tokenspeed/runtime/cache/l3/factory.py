@@ -136,15 +136,13 @@ def mooncake_store_library() -> str:
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
         raise ImportError(
-            "Please install tokenspeed-mooncake (CUDA) or tokenspeed-mooncake-rocm "
-            "(ROCm) to use --kvstore-storage-backend mooncake."
+            "Please install Mooncake to use --kvstore-storage-backend mooncake."
         )
     path = os.path.join(spec.submodule_search_locations[0], "libmooncake_store.so")
     if not os.path.exists(path):
         raise RuntimeError(
             f"{path} is missing: the L3 store needs a Mooncake build with the "
-            "store's C ABI, such as tokenspeed-mooncake (CUDA) or "
-            "tokenspeed-mooncake-rocm (ROCm)"
+            "store's C ABI"
         )
     return path
 

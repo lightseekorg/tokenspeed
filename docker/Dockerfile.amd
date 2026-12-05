@@ -29,10 +29,7 @@ RUN python3 -m pip install --upgrade pip "setuptools<82" wheel && \
 COPY . /workspace
 
 # Install every TokenSpeed package from this checkout. tokenspeed-kernel-amd
-# must be present before tokenspeed-kernel resolves its ROCm requirements,
-# which also install Mooncake's ROCm build, tokenspeed-mooncake-rocm. The check
-# fails the build if it is missing or the CUDA tokenspeed-mooncake got
-# installed as well.
+# must be present before tokenspeed-kernel resolves its ROCm requirements.
 RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install --force-reinstall --no-deps \
         ./tokenspeed-kernel-amd --no-build-isolation && \

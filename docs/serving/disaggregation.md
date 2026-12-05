@@ -92,13 +92,10 @@ writing the destination pages, so leave it unset unless the platform is
 known to support it. `--disaggregation-ib-device` selects RDMA devices
 explicitly.
 
-On AMD GPUs, the ROCm `tokenspeed-kernel` installs Mooncake's ROCm build,
-`tokenspeed-mooncake-rocm` (see
-[nightly wheels](../guides/getting-started.md#nightly-wheels)). Between hosts
-it transfers over RDMA and registers device memory with the NICs through
-dma-buf, which needs a kernel with `CONFIG_PCI_P2PDMA` and
-`CONFIG_DMABUF_MOVE_NOTIFY`. Between engines on one host it uses its HIP IPC
-transport; `MC_DISABLE_HIP=1` forces RDMA there too.
+On AMD GPUs, Mooncake transfers between hosts over RDMA and registers device
+memory with the NICs through dma-buf, which needs a kernel with
+`CONFIG_PCI_P2PDMA` and `CONFIG_DMABUF_MOVE_NOTIFY`. Between engines on one
+host it uses its HIP IPC transport; `MC_DISABLE_HIP=1` forces RDMA there too.
 
 The CI launchers in `test/ci_system/` (`serve_qwen35_397b_nvfp4_pd_1p1d.sh`,
 `serve_qwen35_122b_nvfp4_epd_1e1p2d.sh`,

@@ -370,8 +370,7 @@ class Envs:
     TOKENSPEED_HOST_BINARY = EnvStr(None)
     # The Mooncake library the Rust host's PD peer loads
     # (libtokenspeed_transfer_engine.so); by default the one installed with
-    # the Mooncake wheel (tokenspeed-mooncake, or tokenspeed-mooncake-rocm on
-    # ROCm).
+    # the Mooncake wheel.
     TOKENSPEED_MOONCAKE_LIBRARY = EnvStr(None)
     # The Mooncake store library the Rust host's L3 executor loads
     # (libmooncake_store.so); by default the one installed with the Mooncake

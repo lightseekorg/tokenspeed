@@ -93,12 +93,8 @@ def _pinned_version(requirements_path: Path, distribution: str) -> str | None:
 
 
 def _verify_mooncake(requirements_path: str) -> list[str]:
-    # The ROCm build of Mooncake is its own distribution,
-    # tokenspeed-mooncake-rocm, pinned by tokenspeed-kernel's ROCm
-    # requirements. tokenspeed-mooncake is the CUDA build (and the name of the
-    # former ROCm nightly builds); both install the same mooncake package, so
-    # one present next to the other has overwritten its files. Check
-    # distributions: the mooncake module cannot tell them apart.
+    # Both Mooncake builds install the same mooncake package, so check
+    # distributions: the module cannot tell them apart.
     expected = _pinned_version(Path(requirements_path), "tokenspeed-mooncake-rocm")
     if expected is None:
         return [f"{requirements_path} must pin tokenspeed-mooncake-rocm==<version>"]
