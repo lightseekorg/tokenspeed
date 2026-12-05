@@ -15,7 +15,11 @@ import sys
 import pytest
 import torch
 
-from tokenspeed.runtime.models.kimi_k3 import _attnres_mlp_slot, _attnres_scratch
+from tokenspeed.runtime.models.kimi_k3 import (
+    _attnres_attn_slot,
+    _attnres_mlp_slot,
+    _attnres_scratch,
+)
 
 LAYERS = 93
 BLOCK = 12  # config.attn_res_block_size for Kimi-K3
@@ -32,10 +36,17 @@ class TestAttnResMlpHoist:
         for i in range(LAYERS - 1):
             assert (_attnres_mlp_slot(i)) != (_attnres_mlp_slot(i + 1))
 
-    def test_mlp_slots_never_take_the_attn_side_slot(self):
-        """Slot 1 belongs to the attn-side mix."""
+    def test_mlp_slots_never_take_an_attn_side_slot(self):
+        """Slots 1 and 3 belong to the attn-side mix."""
+        attn_slots = {_attnres_attn_slot(i) for i in range(LAYERS)}
         for i in range(LAYERS):
-            assert (_attnres_mlp_slot(i)) != (1)
+            assert (_attnres_mlp_slot(i)) not in (attn_slots)
+
+    def test_adjacent_layers_use_different_attn_slots(self):
+        """A layer's combine reads its own attn-side partial while the same
+        launch writes the next layer's; the two must not share a buffer."""
+        for i in range(LAYERS - 1):
+            assert (_attnres_attn_slot(i)) != (_attnres_attn_slot(i + 1))
 
     def test_hoist_keys_on_block_write_exactly_where_the_range_matches(self):
         """The wiring hoists iff not is_block_write_layer; that must coincide
@@ -50,7 +61,9 @@ class TestAttnResMlpHoist:
     def test_scratch_pool_serves_every_slot_without_aliasing(self):
         """Every slot in use must be a distinct buffer."""
         like = torch.zeros(1, 8)
-        used = {1} | {_attnres_mlp_slot(i) for i in range(LAYERS)}
+        used = {_attnres_attn_slot(i) for i in range(LAYERS)} | {
+            _attnres_mlp_slot(i) for i in range(LAYERS)
+        }
         ptrs = {s: _attnres_scratch(like, slot=s)[2].data_ptr() for s in sorted(used)}
         _pytest_first_1 = len(set(ptrs.values()))
         _pytest_second_2 = len(ptrs)
