@@ -1355,6 +1355,13 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
   }
 }
 
+// Peers read these stores at their own addresses, aliases of the ones stored to: fence the alias proxy first.
+__device__ __forceinline__ void release_to_ranks(const long long* __restrict__ flag_peers, int rank) {
+  asm volatile("fence.proxy.alias;" ::: "memory");
+  __syncthreads();
+  rank_barrier<true>(flag_peers, rank);
+}
+
 // In-switch sums of a staged partial's rows [first_row, first_row + rows), their CLUSTER = 1 mix, multicast to every rank.
 template <int N, bool HAS_DELTA>
 __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kernel(
@@ -1464,8 +1471,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
     const uint4 tail = pair_tail(*reinterpret_cast<const uint2*>(&result.pair[12]));
     if (even_lane) store_multicast(hidden_multicast + (offset + column[SLICES - 1]) * 2, tail);
   }
-  __syncthreads();
-  rank_barrier<true>(flag_peers, rank);
+  release_to_ranks(flag_peers, rank);
 #endif
 }
 
@@ -1483,8 +1489,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_gather_kernel(
        i < fragments; i += static_cast<long long>(gridDim.x) * JUNCTION_THREADS) {
     store_multicast(gathered_multicast + (first + i) * 16, owned[i]);
   }
-  __syncthreads();
-  rank_barrier<true>(flag_peers, rank);
+  release_to_ranks(flag_peers, rank);
 #endif
 }
 
@@ -1505,8 +1510,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_scatter_kernel(
         (first_row + row) * COLUMN_BLOCK + (fragment - block * BLOCK_FRAGMENTS) * 8;
     store_peer(column_peers[block] + offset * 2, owned[i]);
   }
-  __syncthreads();
-  rank_barrier<true>(flag_peers, rank);
+  release_to_ranks(flag_peers, rank);
 #endif
 }
 
