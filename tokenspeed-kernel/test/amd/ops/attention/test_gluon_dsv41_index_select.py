@@ -97,8 +97,10 @@ def _select(fn, logits, candidates, topk, live_widths=None):
         (8, 100, 512, None),
         (16, 3000, 300, "ordered"),
         (16, 777, 1, None),
-        # Rows past 64K columns: the gfx950 select splits them into chunks.
+        # Rows past 64K columns: the gfx950 select splits a call of at most 6
+        # rows into chunks, and selects more rows whole.
         (6, 151000, 512, None),
+        (6, 302000, 512, "shuffled"),
         (24, 302000, 512, "shuffled"),
     ],
 )
