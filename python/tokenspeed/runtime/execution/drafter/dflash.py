@@ -80,6 +80,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
@@ -171,6 +172,35 @@ _SHORT_CONTEXT_PROJECTION_ROWS = 8
 # rows need their scales applied first. Adding a dtype means verifying that
 # much, not just that the cast succeeds.
 _REPLICABLE_HEAD_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
+
+
+def _gqa_fused_kv_rows(layers) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Each GQA draft layer's K|V projection rows and k_norm weight."""
+    attns = [layer.self_attn for layer in layers]
+    return (
+        [
+            attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            for attn in attns
+        ],
+        [attn.k_norm.weight for attn in attns],
+    )
+
+
+def _mla_fused_kv_rows(
+    layers, kv_width: int
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Each MLA draft layer's latent KV down-projection rows and
+    kv_a_layernorm weight."""
+    attns = [layer.self_attn for layer in layers]
+    return (
+        [
+            attn.fused_qkv_a_proj_with_mqa.weight[
+                int(attn.q_lora_rank) : int(attn.q_lora_rank) + kv_width
+            ]
+            for attn in attns
+        ],
+        [attn.kv_a_layernorm.weight for attn in attns],
+    )
 
 
 class DFlash(BaseDrafter):
@@ -1132,6 +1162,35 @@ class DFlash(BaseDrafter):
             for group_id in pool.history_group_by_layer().values()
         )
 
+    @override
+    def on_target_weights_updated(self) -> None:
+        """Re-stack the fused context write's copies of the draft's K|V
+        weights: a ``--model-update-draft-weights refresh`` rewrites them."""
+        super().on_target_weights_updated()
+        self._restack_fused_kv_weights()
+
+    def _restack_fused_kv_weights(self) -> None:
+        """Rewrite the stacked K|V projection rows and norm weights from the
+        draft's current weights, in place: captured graphs read them."""
+        if not self._fused_kv_enabled:
+            return
+        layers = self.draft_model_runner.model.layers
+        if self._fused_kv_is_mla:
+            weight_rows, norm_rows = _mla_fused_kv_rows(
+                layers, self._fused_kv_layer_out_dim
+            )
+            self._fused_kv_flat_weight_t = bind_or_copy(
+                self._fused_kv_flat_weight_t, torch.cat(weight_rows, dim=0).t()
+            )
+        else:
+            weight_rows, norm_rows = _gqa_fused_kv_rows(layers)
+            self._fused_kv_flat_weight = bind_or_copy(
+                self._fused_kv_flat_weight, torch.cat(weight_rows, dim=0)
+            )
+        self._fused_kv_k_norm_weight = bind_or_copy(
+            self._fused_kv_k_norm_weight, torch.stack(norm_rows, dim=0)
+        )
+
     def _init_fused_kv_helper(self) -> None:
         """Pre-stack KV weights, k_norm, eps, and cos_sin_cache for the bound pool."""
         self._fused_kv_enabled = False
@@ -1216,16 +1275,10 @@ class DFlash(BaseDrafter):
             self._fused_kv_n_layers = n_layers
             self._fused_kv_layer_out_dim = 2 * kv_size
 
-            kv_weight_rows = []
-            k_norm_rows = []
-            eps_values = []
-            for layer in layers:
-                attn = layer.self_attn
-                kv_weight_rows.append(
-                    attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
-                )
-                k_norm_rows.append(attn.k_norm.weight)
-                eps_values.append(float(attn.k_norm.variance_epsilon))
+            kv_weight_rows, k_norm_rows = _gqa_fused_kv_rows(layers)
+            eps_values = [
+                float(layer.self_attn.k_norm.variance_epsilon) for layer in layers
+            ]
 
             self._fused_kv_flat_weight = torch.cat(kv_weight_rows, dim=0).contiguous()
             self._fused_kv_k_norm_weight = torch.stack(k_norm_rows, dim=0).contiguous()
@@ -1305,7 +1358,7 @@ class DFlash(BaseDrafter):
             return decline("the RoPE table does not cover the whole latent tail")
 
         ws_dtype = self.draft_model_runner.model.fc.weight.dtype
-        weight_rows, norm_rows, eps_values, latent_buffers = [], [], [], []
+        eps_values, latent_buffers = [], []
         for layer in layers:
             attn = layer.self_attn
             fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
@@ -1322,9 +1375,6 @@ class DFlash(BaseDrafter):
                 # The fused write norms the latent but applies no runtime
                 # scale (--mla-lora-scale runtime); the per-layer path does.
                 return decline("the latent carries a runtime LoRA norm scale")
-            start = int(attn.q_lora_rank)
-            weight_rows.append(weight[start : start + kv_width])
-            norm_rows.append(attn.kv_a_layernorm.weight)
             eps_values.append(float(attn.kv_a_layernorm.variance_epsilon))
             latent_buffers.append(pool.get_key_buffer(attn.attn_mqa.layer_id))
 
@@ -1342,6 +1392,7 @@ class DFlash(BaseDrafter):
         n_layers = len(layers)
         self._fused_kv_n_layers = n_layers
         self._fused_kv_layer_out_dim = kv_width
+        weight_rows, norm_rows = _mla_fused_kv_rows(layers, kv_width)
         self._fused_kv_flat_weight_t = torch.cat(weight_rows, dim=0).t().contiguous()
         self._fused_kv_k_norm_weight = torch.stack(norm_rows, dim=0).contiguous()
         self._fused_kv_eps = torch.tensor(

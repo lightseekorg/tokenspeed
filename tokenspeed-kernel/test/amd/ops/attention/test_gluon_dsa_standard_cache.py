@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 import torch
@@ -45,9 +46,13 @@ from tokenspeed_kernel.ops.kvcache.triton import (  # isort: skip
 
 if is_cdna4():
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
-        launch_gluon_dsa_decode_topk_standard_gfx950 as _decode_topk,
-        launch_gluon_dsa_prefill_topk_standard_gfx950 as _prefill_topk,
+        launch_gluon_dsa_decode_topk_standard_gfx950 as _decode_topk_gfx950,
+        launch_gluon_dsa_prefill_topk_standard_gfx950 as _prefill_topk_gfx950,
     )
+
+    # The shared tests check the selection itself, in either order.
+    _decode_topk = partial(_decode_topk_gfx950, slot_order="selection")
+    _prefill_topk = partial(_prefill_topk_gfx950, slot_order="selection")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.standard_cache_logits import (  # isort: skip
         gluon_dsa_decode_topk_standard_gfx950 as _decode_logits_kernel,
     )
@@ -372,6 +377,94 @@ def test_standard_cache_prefill_uses_workspace_rows_not_global_slots(
     assert (actual[-1] == -1).all()
 
 
+def _assert_same_selection_ascending(
+    selection: torch.Tensor,
+    selection_lens: torch.Tensor,
+    ordered: torch.Tensor,
+    ordered_lens: torch.Tensor,
+    positions: torch.Tensor,
+) -> None:
+    """``ordered`` holds each row of ``selection`` with ``positions`` (each
+    emitted id's token position, row by row) strictly ascending."""
+    assert torch.equal(ordered_lens, selection_lens)
+    for row, count in enumerate(selection_lens.tolist()):
+        assert torch.equal(
+            torch.sort(ordered[row, :count]).values,
+            torch.sort(selection[row, :count]).values,
+        )
+        assert (positions[row, :count].diff() > 0).all()
+        assert (ordered[row, count:] == -1).all()
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="slot_order='sorted' is gfx950's")
+def test_standard_cache_sorted_slot_order_reorders_the_same_selection() -> None:
+    # Decode emits global slots by ascending token position, prefill its
+    # workspace rows ascending, over the same selection as "selection".
+    generator = _generator(377)
+    q_len = 4
+    seq_lens = torch.tensor((515, 641), device=_DEVICE, dtype=torch.int32)
+    block_table = torch.randperm(22, device=_DEVICE, generator=generator)
+    block_table = block_table.reshape(2, 11).to(torch.int32)
+    keys = (
+        torch.randn(
+            (22 * _PAGE_SIZE, _HEAD_DIM),
+            device=_DEVICE,
+            dtype=torch.float32,
+            generator=generator,
+        )
+        * 0.15
+    )
+    cache, _, _, _ = _pack_standard_cache(keys)
+    query, _, _ = _prepared_query(2 * q_len, 32, torch.bfloat16, generator)
+    weights = _noncompact_weights(2 * q_len, 32, torch.float32, generator)
+    decode = {
+        order: _decode_topk_gfx950(
+            query,
+            weights,
+            seq_lens,
+            block_table,
+            page_size=_PAGE_SIZE,
+            topk=_TOPK,
+            softmax_scale=_SOFTMAX_SCALE,
+            q_len_per_req=q_len,
+            index_k_cache=cache,
+            slot_order=order,
+        )
+        for order in ("selection", "sorted")
+    }
+    ordered = decode["sorted"][0]
+    # A slot's position: its page's index in the request's table, then offset.
+    page_index = torch.empty(22, device=_DEVICE, dtype=torch.int64)
+    for req in range(2):
+        page_index[block_table[req].long()] = torch.arange(11, device=_DEVICE)
+    positions = page_index[ordered.long().clamp(min=0) // _PAGE_SIZE] * _PAGE_SIZE
+    positions += ordered.long().clamp(min=0) % _PAGE_SIZE
+    _assert_same_selection_ascending(*decode["selection"], *decode["sorted"], positions)
+
+    workspace_slots = torch.randperm(704, device=_DEVICE, generator=generator)
+    workspace_slots = workspace_slots.to(torch.int64) % (22 * _PAGE_SIZE)
+    row_starts = torch.tensor((7, 130, 0, 530), device=_DEVICE, dtype=torch.int32)
+    row_ends = torch.tensor((535, 642, 503, 530), device=_DEVICE, dtype=torch.int32)
+    prefill = {
+        order: _prefill_topk_gfx950(
+            query[:4],
+            weights[:4],
+            workspace_slots,
+            row_starts,
+            row_ends,
+            topk=_TOPK,
+            softmax_scale=_SOFTMAX_SCALE,
+            index_k_cache=cache,
+            page_size=_PAGE_SIZE,
+            slot_order=order,
+        )
+        for order in ("selection", "sorted")
+    }
+    _assert_same_selection_ascending(
+        *prefill["selection"], *prefill["sorted"], prefill["sorted"][0]
+    )
+
+
 def test_standard_cache_decode_accepts_block_split_writer_output() -> None:
     generator = _generator(301)
     num_slots = 11 * _PAGE_SIZE
@@ -482,40 +575,83 @@ def test_standard_cache_decode_logits_cover_empty_and_short_spans() -> None:
         dtype=torch.float32,
     )
 
-    _decode_logits_kernel[(seq_lens.numel(), 1)](
-        query,
-        weights,
-        cache.view(torch.float8_e4m3fn),
-        cache.view(torch.float32),
-        weights,
-        seq_lens,
-        block_table,
-        logits,
-        query.stride(0),
-        query.stride(1),
-        query.stride(2),
-        weights.stride(0),
-        weights.stride(1),
-        weights.stride(0),
-        weights.stride(1),
-        block_table.stride(0),
-        logits.stride(0),
-        _SOFTMAX_SCALE,
-        logits.shape[1],
-        1,
-        PAGE_SIZE=_PAGE_SIZE,
-        PAGE_STRIDE_BYTES=_PAGE_SIZE * cache.stride(0),
-        NUM_HEADS=32,
-        HEAD_DIM=_HEAD_DIM,
-        BLOCK_N=64,
-        CHUNK_N=256,
-        NUM_WARPS=2,
-        Q_IS_FP8=False,
-        USE_BUFFER_LOAD=True,
-        USE_BUFFER_STORE=True,
-        num_warps=2,
-        waves_per_eu=4,
-    )
+    if is_cdna4():
+        # The gfx950 scorer splits the batch's pages over a GPU-sized grid.
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import sparse_mla
+
+        shape = sparse_mla._standard_decode_shape(1, False)
+        _decode_logits_kernel[(3,)](
+            query,
+            weights,
+            cache.view(torch.float8_e4m3fn),
+            cache.view(torch.float32),
+            weights,
+            seq_lens,
+            block_table,
+            logits,
+            seq_lens.numel(),
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            weights.stride(0),
+            weights.stride(1),
+            weights.stride(0),
+            weights.stride(1),
+            block_table.stride(0),
+            logits.stride(0),
+            _SOFTMAX_SCALE,
+            logits.shape[1],
+            1,
+            PAGE_SIZE=_PAGE_SIZE,
+            PAGE_STRIDE_BYTES=_PAGE_SIZE * cache.stride(0),
+            NUM_HEADS=32,
+            HEAD_DIM=_HEAD_DIM,
+            ROWS=1,
+            WARPS_M=shape.warps_m,
+            WARPS_N=shape.warps_n,
+            NUM_STAGES=sparse_mla._STANDARD_DECODE_NUM_STAGES,
+            RUN_PAGES=sparse_mla._STANDARD_DECODE_RUN_PAGES,
+            BATCH_PAD=64,
+            Q_IS_FP8=False,
+            USE_BUFFER_STORE=True,
+            num_warps=shape.warps_m * shape.warps_n,
+            waves_per_eu=shape.waves_per_eu,
+        )
+    else:
+        _decode_logits_kernel[(seq_lens.numel(), 1)](
+            query,
+            weights,
+            cache.view(torch.float8_e4m3fn),
+            cache.view(torch.float32),
+            weights,
+            seq_lens,
+            block_table,
+            logits,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            weights.stride(0),
+            weights.stride(1),
+            weights.stride(0),
+            weights.stride(1),
+            block_table.stride(0),
+            logits.stride(0),
+            _SOFTMAX_SCALE,
+            logits.shape[1],
+            1,
+            PAGE_SIZE=_PAGE_SIZE,
+            PAGE_STRIDE_BYTES=_PAGE_SIZE * cache.stride(0),
+            NUM_HEADS=32,
+            HEAD_DIM=_HEAD_DIM,
+            BLOCK_N=64,
+            CHUNK_N=256,
+            NUM_WARPS=2,
+            Q_IS_FP8=False,
+            USE_BUFFER_LOAD=True,
+            USE_BUFFER_STORE=True,
+            num_warps=2,
+            waves_per_eu=4,
+        )
     torch.cuda.synchronize()
 
     assert logits[0].isnan().all()

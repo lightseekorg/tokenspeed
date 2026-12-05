@@ -110,7 +110,7 @@ class FakeGitHub:
         self,
         *,
         report_archive: bytes | None = None,
-        artifact_runner_label: str = "amd-mi350-1gpu-bench",
+        artifact_runner_label: str = "amd-mi355-1gpu",
         pull_state: str = "open",
         merged: bool = False,
         head_sha: str = CANDIDATE_SHA,

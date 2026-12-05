@@ -600,7 +600,7 @@ def _dsa_persistent_topk():
     }
     constexprs = dict(
         out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
-        TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
+        EMIT_POSITIONS=False, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
     )  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,
