@@ -2467,6 +2467,15 @@ def test_communication_owner_release_failure(monkeypatch, strict_sync_mode, retr
     monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
     handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
 
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.distributed.process_group_manager.process_group_manager",
+        mock.Mock(),
+    )
+    all_reduce = mock.Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
     with pytest.raises(RuntimeError, match="release failed"):
         handle.suspend_nccl()
     assert strict_sync_mode() == 2
@@ -2482,6 +2491,7 @@ def test_communication_owner_release_failure(monkeypatch, strict_sync_mode, retr
             mock.call.release_projection(),
         ]
 
+    all_reduce.assert_called_once()
     handle.finish_memory_resume()
     handle.finish_memory_resume()
     assert strict_sync_mode() == 2

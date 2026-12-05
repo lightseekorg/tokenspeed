@@ -66,8 +66,10 @@ def get_global_backend() -> CommBackend:
 class CommLifecycleOwner(Protocol):
     """Rank-local storage for a collective. Hooks run on the drained forward thread.
 
-    Register in the same collective order on participating ranks. Release and
-    restore must tolerate retries. Registration changes belong to quiescent
+    Register in the same collective order on participating ranks. Both release()
+    and restore() must be idempotent from any intermediate state. A failed
+    release() may be retried, and restore() may run on an owner whose release()
+    failed or never ran. Registration changes belong to quiescent
     setup/teardown, after disposing graphs that reference a removed owner.
     """
 

@@ -1134,31 +1134,34 @@ class DeviceHandle:
         self.synchronize()
         if not self._comm_workspaces_released:
             executor = self._executor
-            projections = self._released_dp_projections
-            if projections is None:
+            owners = comm_lifecycle_owners()
+            if self._released_dp_projections is not None:
+                # Ranks that finished releasing will not rejoin the collective.
+                projections = self._released_dp_projections
+                rebuild_graphs = True
+            else:
                 projections = tuple(
                     (runner, capacity)
                     for runner in (executor.model_runner, executor.draft_model_runner)
                     if runner is not None
                     if (capacity := runner.dp_linear_max_tokens) is not None
                 )
-            owners = comm_lifecycle_owners()
-            rebuild_graphs = bool(projections or owners)
-            if torch.distributed.is_initialized():
-                from tokenspeed.runtime.distributed.process_group_manager import (
-                    process_group_manager,
-                )
+                rebuild_graphs = bool(projections or owners)
+                if torch.distributed.is_initialized():
+                    from tokenspeed.runtime.distributed.process_group_manager import (
+                        process_group_manager,
+                    )
 
-                # Some ranks may lack a local projection, but graph capture
-                # uses the whole world. All ranks agree before dropping graphs.
-                world = tuple(range(torch.distributed.get_world_size()))
-                process_group_manager.init_process_group(world, backend="gloo")
-                group = process_group_manager.get_process_group("gloo", world)
-                needs_rebuild = torch.tensor(int(rebuild_graphs), device="cpu")
-                torch.distributed.all_reduce(
-                    needs_rebuild, op=torch.distributed.ReduceOp.MAX, group=group
-                )
-                rebuild_graphs = bool(needs_rebuild.item())
+                    # Some ranks may lack a local projection, but graph capture
+                    # uses the whole world. All ranks agree before dropping graphs.
+                    world = tuple(range(torch.distributed.get_world_size()))
+                    process_group_manager.init_process_group(world, backend="gloo")
+                    group = process_group_manager.get_process_group("gloo", world)
+                    needs_rebuild = torch.tensor(int(rebuild_graphs), device="cpu")
+                    torch.distributed.all_reduce(
+                        needs_rebuild, op=torch.distributed.ReduceOp.MAX, group=group
+                    )
+                    rebuild_graphs = bool(needs_rebuild.item())
             if rebuild_graphs:
                 executor.release_graphs()
                 self._released_dp_projections = projections
