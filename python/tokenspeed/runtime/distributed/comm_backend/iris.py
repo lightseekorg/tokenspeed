@@ -76,6 +76,8 @@ class IrisBackend(CommBackend):
             min(producer_direct_max_bytes, _DEFAULT_ALL_REDUCE_MAX_BYTES)
             // torch.bfloat16.itemsize
         )
+        # Staged payload bounds a model prepared above the default, per group.
+        self._staged_limits: dict[tuple[Group, torch.dtype], int] = {}
 
     @property
     def producer_direct_max_bytes(self) -> int:
@@ -303,7 +305,6 @@ class IrisBackend(CommBackend):
             return False
         if dtype != torch.bfloat16:
             return False
-        staged_max_numel = min(staged_max_numel, self._max_numel)
         requested = (staged_max_numel, producer_direct_max_numel)
         if min(requested) < 0 or not any(requested):
             raise ValueError(f"invalid all-reduce buffer capacities: {requested}")
@@ -317,6 +318,12 @@ class IrisBackend(CommBackend):
                     "all-reduce buffers were initialized below the requested "
                     f"capacities: available={available}, requested={requested}"
                 )
+        # Ordinary all-reduces up to the prepared capacity stay on Iris: its
+        # two-shot matches RCCL at prefill sizes (8192 x 5120 BF16 on 4x
+        # gfx950: 788 us against 811 us).
+        self._staged_limits[group, dtype] = max(
+            self._staged_limits.get((group, dtype), 0), staged_max_numel
+        )
         return True
 
     def can_run(self, tensor: torch.Tensor, group: Group, op=None) -> bool:
@@ -326,7 +333,9 @@ class IrisBackend(CommBackend):
         if self._prepared_reduction(tensor, group, op) is not None:
             return True
         state = self.state(group, tensor.dtype)
-        max_numel = self._max_numel
+        max_numel = max(
+            self._max_numel, self._staged_limits.get((group, tensor.dtype), 0)
+        )
         if state is not None:
             max_numel = min(max_numel, state.staged_max_numel)
         return (

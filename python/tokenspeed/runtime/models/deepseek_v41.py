@@ -985,18 +985,30 @@ _IRIS_PRODUCER_DIRECT_MAX_BYTES = 8 << 20
 
 
 def prepare_v41_all_reduce_buffers(
-    mapping: Mapping, hidden_size: int, max_num_tokens: int
+    mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> bool:
-    """Size the gfx950 Iris producer-direct all-reduce for V4.1's decode.
+    """Size the gfx950 Iris all-reduces for V4.1's largest forward.
 
     wo_b and the MoE sum write straight into the all-reduce's symmetric
     memory (``_all_reduce_output``), but only while the payload fits the
     producer-direct buffer; the 1 MiB default holds 102 rows of hidden 5120,
-    so larger verify batches took RCCL. Prepares the attention and MoE
-    groups for the largest decode forward, capped at
-    ``_IRIS_PRODUCER_DIRECT_MAX_BYTES``. Collective: every rank decides
-    alike, before cache sizing and graph capture. The target and the DSpark
-    draft share the groups; the second call finds the state large enough.
+    so larger verify batches took RCCL. The producer-direct buffer covers the
+    largest decode forward, capped at ``_IRIS_PRODUCER_DIRECT_MAX_BYTES``.
+    Every other all-reduce stages its input, and past the 512 KiB staged
+    default it took RCCL: prefill's wo_b and MoE sums, the Engram embedding
+    reduce (``engram_width`` columns on the attention TP group) from 43 decode
+    rows, and the vocab-parallel embeddings from 52. The staged buffers cover
+    ``max_num_tokens`` rows of each group's widest reduce. Collective: every
+    rank decides alike, before cache sizing and graph capture. The target and
+    the DSpark draft share the groups; the second call finds the state large
+    enough.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Hidden width of the attention and MoE reductions.
+        engram_width: Columns of the Engram embedding reduce, or 0 when no
+            Engram layer reduces across attention TP.
+        max_num_tokens: Most tokens one forward carries.
 
     Returns:
         Whether a group was prepared.
@@ -1015,22 +1027,24 @@ def prepare_v41_all_reduce_buffers(
         max_num_tokens,
         _IRIS_PRODUCER_DIRECT_MAX_BYTES // (hidden_size * dtype.itemsize),
     )
-    producer_numel = rows * hidden_size
-    if producer_numel * dtype.itemsize <= backend.iris.producer_direct_max_bytes:
-        # The default capacity already covers it.
-        return False
-    groups = []
+    producer_numel = max(
+        rows * hidden_size, backend.iris.producer_direct_max_bytes // dtype.itemsize
+    )
+    widths: dict[Group, int] = {}
     if mapping.attn.head_tp_size > 1:
-        groups.append(mapping.attn.head_tp_group)
-    if mapping.moe.tp_ep_size > 1 and mapping.moe.tp_ep_group not in groups:
-        groups.append(mapping.moe.tp_ep_group)
+        widths[mapping.attn.head_tp_group] = hidden_size
+    if mapping.moe.tp_ep_size > 1:
+        widths.setdefault(mapping.moe.tp_ep_group, hidden_size)
+    if mapping.attn.tp_size > 1:
+        group = mapping.attn.tp_group
+        widths[group] = max(widths.get(group, 0), hidden_size, engram_width)
     prepared = False
-    for group in groups:
-        # A state created earlier below this capacity raises: it cannot grow.
+    for group, width in widths.items():
+        # A state created earlier below these capacities raises: it cannot grow.
         prepared = (
             backend.prepare_all_reduce_buffers(
                 group,
-                staged_max_numel=max_num_tokens * hidden_size,
+                staged_max_numel=max_num_tokens * width,
                 producer_direct_max_numel=producer_numel,
                 dtype=dtype,
             )
@@ -1038,8 +1052,9 @@ def prepare_v41_all_reduce_buffers(
         )
     if prepared:
         logger.info(
-            f"V4.1 Iris producer-direct all-reduce prepared for {rows} rows "
-            f"({producer_numel * dtype.itemsize / (1 << 20):.2f} MiB)"
+            f"V4.1 Iris all-reduces prepared: producer-direct {rows} rows "
+            f"({producer_numel * dtype.itemsize / (1 << 20):.2f} MiB), staged "
+            f"{max_num_tokens} rows of widths {sorted(set(widths.values()))}"
         )
     return prepared
 
@@ -4211,7 +4226,17 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         if self.model is not None:
             prepared = (
                 prepare_v41_all_reduce_buffers(
-                    self.mapping, int(self.model.config.hidden_size), max_num_tokens
+                    self.mapping,
+                    int(self.model.config.hidden_size),
+                    max(
+                        (
+                            layer.engram.reduce_width
+                            for layer in self.model.layers
+                            if layer.engram is not None
+                        ),
+                        default=0,
+                    ),
+                    max_num_tokens,
                 )
                 or prepared
             )

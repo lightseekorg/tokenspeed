@@ -172,11 +172,11 @@ def test_installed_reduction_serves_its_group_past_the_staged_limit(monkeypatch)
     assert reduction.reduced == [draft_rows]
 
 
-def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
+def test_iris_preparation_keeps_requested_staging(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=256)
     group = (0, 1)
     state = SimpleNamespace(
-        staged_max_numel=128,
+        staged_max_numel=512,
         producer_direct_max_numel=512,
         dtype=torch.bfloat16,
     )
@@ -195,7 +195,7 @@ def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
         staged_max_numel=512, producer_direct_max_numel=512, dtype=torch.bfloat16
     )
     assert backend.prepare_all_reduce_buffers(group, **capacities)
-    assert created == [(group, torch.bfloat16, 128, 512)]
+    assert created == [(group, torch.bfloat16, 512, 512)]
     assert backend.prepare_all_reduce_buffers(group, **capacities)
     assert backend.state(group, torch.bfloat16) is state
     assert len(created) == 1
