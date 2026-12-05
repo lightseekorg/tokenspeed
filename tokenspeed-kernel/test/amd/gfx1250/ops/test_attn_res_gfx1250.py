@@ -302,6 +302,44 @@ def test_attn_res_combine_partial_dual_matches_split_launches(
         assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("valid_blocks", [1, 4, 11])
+@pytest.mark.parametrize("tokens", [1, 8, 32])
+def test_attn_res_combine_partial_dual_splits_without_changing_bits(
+    valid_blocks, tokens
+):
+    """A combine partial apart from both sides' buffers gives the combines
+    programs of their own; the mix and both partials keep their bits."""
+    blocks, weights = _partial_inputs(tokens, valid_blocks, seed=valid_blocks + 7)
+    combine = _combine_inputs(tokens, seed=tokens + 7)
+    results = []
+    for aliased in (False, True):
+        scratch_a, scratch_b = _partial_scratch(tokens)
+        if aliased:
+            for got, want in zip(scratch_b, combine["partial"], strict=True):
+                got.copy_(want)
+            combine_scratch = scratch_b
+        else:
+            combine_scratch = tuple(t.clone() for t in combine["partial"])
+        output = torch.full_like(combine["prefix"], float("nan"))
+        attn_res.attn_res_combine_partial_dual_gfx1250(
+            combine["prefix"],
+            combine["weight"],
+            combine["out_weight"],
+            1e-5,
+            1e-5,
+            combine_scratch,
+            output,
+            blocks,
+            *weights,
+            1e-6,
+            scratch_a,
+            scratch_b,
+        )
+        results.append((output, *scratch_a, *scratch_b))
+    for split, ordered in zip(*results, strict=True):
+        assert torch.equal(split, ordered)
+
+
 def test_attn_res_partial_dual_token_counts_reuse_compilation():
     valid_blocks = 4
     for tokens in (4, 64):

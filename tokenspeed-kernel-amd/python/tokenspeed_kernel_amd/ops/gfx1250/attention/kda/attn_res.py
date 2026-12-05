@@ -654,7 +654,7 @@ def _partial_launch_metadata(grid, kernel, args):
     two score vectors are read once. A combine also reads each token's prefix
     and FP32 partial and writes its mix, and reads two more vectors.
     """
-    tokens = grid[0]
+    tokens = grid[0] // 2 if args.get("SPLIT_COMBINE") else grid[0]
     hidden = args["H"]
     blocks = args["NUM_BLOCKS"]
     combine = args["COMBINE"]
@@ -826,6 +826,7 @@ def gluon_attn_res_partial_dual_gfx1250(
     BLOCK_ROWS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     COMBINE: gl.constexpr,
+    SPLIT_COMBINE: gl.constexpr = False,
 ):
     # Both block-side softmax partials of one token in the forward kernel's
     # tile: every snapshot load issues up front, one reduction yields each
@@ -836,7 +837,9 @@ def gluon_attn_res_partial_dual_gfx1250(
     # COMBINE also runs that combine for this token's own input, whose block
     # partial may sit in side B's buffers: its loads issue ahead of the
     # snapshots', so it finishes while they are in flight, and the barrier
-    # keeps the partial stores behind every wave's reads.
+    # keeps the partial stores behind every wave's reads. SPLIT_COMBINE (a
+    # combine partial in neither side's buffers) gives the combines the
+    # grid's second half instead, beside the sweeps.
     token = gl.program_id(0)
     tile_layout: gl.constexpr = gl.BlockedLayout(
         [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
@@ -845,7 +848,49 @@ def gluon_attn_res_partial_dual_gfx1250(
     row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
     pairs = gl.arange(0, _BLOCK_P, layout=pair_layout)
     pair_mask = pairs < H // 2
-    if COMBINE:
+    if SPLIT_COMBINE:
+        tokens = gl.num_programs(0) // 2
+        if token >= tokens:
+            combine_token = token - tokens
+            (
+                prefix_words,
+                combine_partial,
+                combine_partial_max,
+                combine_partial_sum,
+                combine_words,
+                out_words,
+            ) = _load_combine_operands(
+                prefix,
+                combine_weight,
+                output_rms_weight,
+                combine_max,
+                combine_sum,
+                combine_accumulator,
+                combine_token,
+                pairs,
+                pair_mask,
+                stride_prefix_t,
+                H,
+                NUM_WARPS,
+            )
+            _combine_prefix(
+                prefix_words,
+                combine_partial,
+                combine_partial_max,
+                combine_partial_sum,
+                combine_words,
+                out_words,
+                output,
+                combine_eps,
+                output_eps,
+                combine_token,
+                pairs,
+                pair_mask,
+                stride_output_t,
+                H,
+            )
+            return
+    if COMBINE and not SPLIT_COMBINE:
         (
             prefix_words,
             combine_partial,
@@ -878,7 +923,7 @@ def gluon_attn_res_partial_dual_gfx1250(
     )
     a_even, a_odd = _load_pairs(score_weight_a, pairs, pair_mask)
     b_even, b_odd = _load_pairs(score_weight_b, pairs, pair_mask)
-    if COMBINE:
+    if COMBINE and not SPLIT_COMBINE:
         _combine_prefix(
             prefix_words,
             combine_partial,
@@ -1045,11 +1090,14 @@ def attn_res_combine_partial_dual_gfx1250(
     scratch_b: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
 ) -> torch.Tensor:
     """``attnres_combine`` and then ``attn_res_partial_dual_gfx1250`` in one
-    launch, one workgroup per token.
+    launch.
 
     Each token folds ``prefix`` into ``combine_scratch``'s block partial and
     stores the out-normed mix in ``output`` before it overwrites
-    ``scratch_a``/``scratch_b``, so ``combine_scratch`` may be either of them.
+    ``scratch_a``/``scratch_b``, so ``combine_scratch`` may be either of them;
+    one workgroup per token then runs both. Otherwise every token's combine
+    runs on a workgroup of its own beside the token's partials, with the same
+    results.
 
     Args:
         prefix: BF16 residual rows ``[T, H]``.
@@ -1106,7 +1154,14 @@ def attn_res_combine_partial_dual_gfx1250(
     if tokens == 0:
         return output
     num_warps = _combine_partial_num_warps(num_blocks)
-    gluon_attn_res_partial_dual_gfx1250[(tokens,)](
+    # A combine partial apart from both sides' outputs needs no ordering
+    # against their stores, so its tokens take programs of their own.
+    split = not any(
+        _overlaps(read, written)
+        for read in combine_scratch
+        for written in (*scratch_a, *scratch_b)
+    )
+    gluon_attn_res_partial_dual_gfx1250[(2 * tokens if split else tokens,)](
         blocks,
         score_weight_a,
         score_weight_b,
@@ -1129,9 +1184,18 @@ def attn_res_combine_partial_dual_gfx1250(
         BLOCK_ROWS=triton.next_power_of_2(num_blocks),
         NUM_WARPS=num_warps,
         COMBINE=True,
+        SPLIT_COMBINE=split,
         num_warps=num_warps,
     )
     return output
+
+
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two tensors' storage spans share any byte."""
+    a_start, b_start = a.data_ptr(), b.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
 
 
 # This package runs on gfx1250, and that part has 256 CUs.
