@@ -1311,23 +1311,11 @@ __device__ __forceinline__ uint4 multimem_ld_reduce(long long address) {
   return v;
 }
 
-__device__ __forceinline__ uint2 multimem_ld_reduce_half(long long address) {
-  uint2 v;
-  asm volatile("multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v2.bf16x2 {%0,%1}, [%2];"
-               : "=r"(v.x), "=r"(v.y)
-               : "l"(address)
-               : "memory");
-  return v;
-}
-
-__device__ __forceinline__ void store_multicast_half(long long address, const uint2& v) {
-  asm volatile("multimem.st.relaxed.sys.global.v2.bf16x2 [%0], {%1,%2};" ::"l"(address), "r"(v.x),
-               "r"(v.y)
-               : "memory");
-}
-
-__device__ __forceinline__ void store_peer_half(long long address, const uint2& v) {
-  asm volatile("st.global.v2.u32 [%0], {%1,%2};" ::"l"(address), "r"(v.x), "r"(v.y) : "memory");
+// An even lane's 4 last-slice columns and its odd neighbour's, as the 16-byte vector they form.
+__device__ __forceinline__ uint4 pair_tail(const uint2& mine) {
+  const uint32_t upper_x = __shfl_xor_sync(0xffffffff, mine.x, 1);
+  const uint32_t upper_y = __shfl_xor_sync(0xffffffff, mine.y, 1);
+  return make_uint4(mine.x, mine.y, upper_x, upper_y);
 }
 
 // Pairs this CTA with the same CTA of every rank, as the multimem all-reduce's barrier; RELEASE publishes its stores.
@@ -1438,6 +1426,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
     }
   };
 
+  const bool even_lane = (lane & 1) == 0;
   arm();
   cudaTriggerProgrammaticLaunchCompletion();
   // The local sources load while the ranks meet.
@@ -1458,8 +1447,13 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
       *reinterpret_cast<uint4*>(&update.pair[si * 4]) =
           multimem_ld_reduce(partial_multicast + (offset + column[si]) * 2);
     }
+    // Lane pairs load the last slice's 4-column pieces as one 16-byte vector, as the multimem all-reduce does.
+    uint4 pair_sum = {};
+    if (even_lane) pair_sum = multimem_ld_reduce(partial_multicast + (offset + column[SLICES - 1]) * 2);
+    const uint32_t upper_x = __shfl_xor_sync(0xffffffff, pair_sum.z, 1);
+    const uint32_t upper_y = __shfl_xor_sync(0xffffffff, pair_sum.w, 1);
     *reinterpret_cast<uint2*>(&update.pair[12]) =
-        multimem_ld_reduce_half(partial_multicast + (offset + column[SLICES - 1]) * 2);
+        even_lane ? make_uint2(pair_sum.x, pair_sum.y) : make_uint2(upper_x, upper_y);
     const Row result =
         mix_staged_row<N, HAS_DELTA>(exchange, staged, update, layer_res + static_cast<long long>(row) * H,
                                      column, q, out_weight, eps_cache, output_norm_eps);
@@ -1468,8 +1462,8 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
       store_multicast(hidden_multicast + (offset + column[si]) * 2,
                       *reinterpret_cast<const uint4*>(&result.pair[si * 4]));
     }
-    store_multicast_half(hidden_multicast + (offset + column[SLICES - 1]) * 2,
-                         *reinterpret_cast<const uint2*>(&result.pair[12]));
+    const uint4 tail = pair_tail(*reinterpret_cast<const uint2*>(&result.pair[12]));
+    if (even_lane) store_multicast(hidden_multicast + (offset + column[SLICES - 1]) * 2, tail);
     if (column_peers != nullptr) {
       const Row residual = HAS_DELTA ? slot(N - 1).read(tid) : update;
       const long long block_offset = static_cast<long long>(first_row + row) * COLUMN_BLOCK;
@@ -1481,7 +1475,8 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
         if (si < SLICES - 1) {
           store_peer(address, *reinterpret_cast<const uint4*>(&residual.pair[si * 4]));
         } else {
-          store_peer_half(address, *reinterpret_cast<const uint2*>(&residual.pair[12]));
+          const uint4 tail = pair_tail(*reinterpret_cast<const uint2*>(&residual.pair[12]));
+          if (even_lane) store_peer(address, tail);
         }
       }
     }

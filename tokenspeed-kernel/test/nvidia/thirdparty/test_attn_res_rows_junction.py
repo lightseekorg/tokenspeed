@@ -25,9 +25,11 @@ column blocks must equal the staged multimem all-reduce followed by
 ``attn_res_fwd_packed`` over every row: with and without a delta, for 2 to 12
 sources, with partials whose sums round in FP32, at row counts that leave ranks
 without rows, split unevenly, or give the grid one row per CTA and one more.
-The row gather must return every rank's rows. Run with 8 ranks, for example
-``torchrun --nproc-per-node=8`` or one srun task per GPU with WORLD_SIZE, RANK,
-LOCAL_RANK, MASTER_ADDR and MASTER_PORT set.
+The row gather must return every rank's rows. Under load (many rows per CTA at
+capacity, 12 sources, column blocks stored), every rank's copy of the mix must
+stay the mix of the residual rows the ranks kept, launch after launch. Run with
+8 ranks, for example ``torchrun --nproc-per-node=8`` or one srun task per GPU
+with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and MASTER_PORT set.
 """
 
 import os
@@ -57,6 +59,8 @@ SMS = (
 )
 # Ranks without rows, an uneven split, one row per CTA (half the SMs) and one more, and capacity.
 ROWS = [9, 2047, 8 * (SMS // 2), 8 * (SMS // 2) + 1, 8113, CAPACITY]
+# 64 CTAs give each CTA 32 rows at capacity, more than the 27 of a 152-SM GPU's half-SM grid.
+LOADED_CTAS = CAPACITY // AttnResRowJunction.RANKS // 32
 
 pytestmark = pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != 8, reason="requires eight ranks"
@@ -85,6 +89,13 @@ def group():
 @pytest.fixture(scope="module")
 def junction(group):
     return AttnResRowJunction(group, CAPACITY, H)
+
+
+@pytest.fixture(scope="module")
+def loaded_junction(group):
+    junction = AttnResRowJunction(group, CAPACITY, H)
+    junction.flag_ctas = LOADED_CTAS
+    return junction
 
 
 def _inputs(rows, sources, seed, spread):
@@ -204,3 +215,57 @@ def test_gather_returns_every_rank_rows(group, junction, rows):
     torch.cuda.synchronize()
     dist.barrier()
     _agree(_same_bits(gathered, full), f"gather of {rows} rows")
+
+
+@pytest.mark.parametrize("has_delta", [False, True])
+def test_every_rank_keeps_every_mixed_row_under_load(group, loaded_junction, has_delta):
+    rows, sources = CAPACITY, 12
+    blocks, prefix, weights, _ = _inputs(rows, sources, 5, 0)
+    rank = dist.get_rank()
+    first, count = AttnResRowJunction.owned_rows(rows, rank)
+    share = -(-rows // AttnResRowJunction.RANKS)
+    width = H // AttnResRowJunction.RANKS
+    for launch in range(8):
+        local = torch.Generator(device=prefix.device).manual_seed(100 * launch + rank)
+        partial = torch.randn((rows, H), generator=local, device=prefix.device)
+        partial = (partial * 0.3).to(torch.bfloat16)
+        layer = (
+            prefix[first : first + count].clone()
+            if has_delta
+            else torch.empty((count, H), dtype=torch.bfloat16, device=prefix.device)
+        )
+        staged = multimem_stage(partial, group.group_name)
+        hidden = loaded_junction(
+            staged,
+            multimem_multicast_address(staged, group.group_name),
+            layer,
+            has_delta,
+            blocks,
+            sources - 1,
+            *weights,
+            EPS,
+            scatter_columns=True,
+        )
+        torch.cuda.synchronize()
+        # The reference sees the kept residual rows through NCCL, not through the multicast.
+        owned = torch.zeros((share, H), dtype=torch.bfloat16, device=prefix.device)
+        owned[:count] = layer
+        gathered = owned.new_empty((AttnResRowJunction.RANKS * share, H))
+        dist.all_gather_into_tensor(gathered, owned)
+        residual = gathered[:rows]
+        mixed = attn_res_fwd_packed(
+            residual.clone()[:, None],
+            blocks[:, :, None],
+            weights[0],
+            weights[1],
+            EPS,
+            out_norm_weight=weights[2],
+            num_blocks=sources - 1,
+        )[:, 0]
+        what = f"launch {launch}, delta {has_delta}"
+        _agree(_same_bits(hidden, mixed), f"mix of {what}")
+        columns = loaded_junction.columns[:rows]
+        _agree(
+            _same_bits(columns, residual[:, rank * width : (rank + 1) * width]),
+            f"columns of {what}",
+        )
