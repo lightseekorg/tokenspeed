@@ -30,8 +30,10 @@ state exactly once over the whole update instead of once per chunk.
 
 Complete updates require every model to provide its canonical checkpoint-name
 contract. The session validates all models before deriving any post-load state.
-Models outside ``BaseCausalLM`` (speculative draft shells, multimodal wrappers)
-take no hooks in partial mode and are rejected when completeness is required.
+A model outside ``BaseCausalLM`` takes no hooks itself: the session opens on
+the causal LMs a multimodal wrapper holds, a speculative draft shell (which
+holds none) takes none in partial mode, and both are rejected when
+completeness is required.
 """
 
 from __future__ import annotations
@@ -169,6 +171,12 @@ def weight_update_session(
                 # A wrapper (a multimodal entry class) streams its text weights
                 # into the causal LMs it holds; they derive once, at the end.
                 for causal_lm in _outermost_causal_lms(model):
+                    lm_controller = peer_weights_controller_for(causal_lm)
+                    if lm_controller is not None and all(
+                        lm_controller is not known for known in peer_controllers
+                    ):
+                        _require_owned_updates(causal_lm, lm_controller)
+                        peer_controllers.append(lm_controller)
                     _open_session(causal_lm, opened)
                 continue
             controller = peer_weights_controller_for(model)
