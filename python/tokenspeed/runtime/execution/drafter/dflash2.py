@@ -178,6 +178,11 @@ class DFlash2(DFlash):
         self._replicate_head_over_attention_dp()
 
     @override
+    def on_target_weights_updated(self) -> None:
+        super().on_target_weights_updated()
+        self.model.copy_target_head_fp8(self.target_model)
+
+    @override
     def wire_target(self, target_model) -> None:
         super().wire_target(target_model)
         # The target's LM-head layout, so a vocab-sharded head under attention
