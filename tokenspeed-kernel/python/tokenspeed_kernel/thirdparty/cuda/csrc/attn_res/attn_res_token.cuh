@@ -70,6 +70,7 @@ struct RowsJunctionArgs {
   long long partial_multicast;    // multicast address of the staged partial's row 0
   long long hidden_multicast;     // multicast address of every rank's mixed rows [>= T, H]
   const long long* flag_peers;    // every rank's barrier flags, by rank, a slot per rank per CTA
+  const long long* column_peers;  // every rank's residual column block [>= T, H / 8], or null
   int rank;
   int first_row;
   int rows;
@@ -92,8 +93,3 @@ cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool
 cudaError_t run_rows_gather(const bf16_t* owned, long long gathered_multicast,
                             const long long* flag_peers, int rank, int first_row, int rows,
                             int ctas, cudaStream_t stream);
-
-// Stores this rank's residual rows at ``first_row`` as 896-column blocks into every rank's [>= T, H / 8] copy.
-cudaError_t run_rows_scatter(const bf16_t* owned, const long long* column_peers,
-                             const long long* flag_peers, int rank, int first_row, int rows,
-                             int ctas, cudaStream_t stream);
