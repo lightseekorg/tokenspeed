@@ -35,6 +35,9 @@ _NUM_XCDS = gl.constexpr(8)
 # Accepted records the verify replays from LDS (1.5 KB each per program); a
 # multiple of the replay's four-record groups.
 _KDA_STAGED_RECORDS = 16
+# From this batch a head's panels take one program, and the chunked WMMA
+# verify (verify_wmma.py) replaces their steps.
+_KDA_WMMA_MIN_BATCH = 16
 _norm_arrival_counters: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
@@ -1102,6 +1105,45 @@ def _launch_kda_verify_gfx1250(
         raise ValueError(
             "fused KDA verify requires four-tap convolution and V-major state"
         )
+    if batch >= _KDA_WMMA_MIN_BATCH:
+        # Imported here: the WMMA verify builds on this module's helpers.
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.kda import verify_wmma
+
+        if verify_wmma.kda_wmma_verify_supported(
+            draft_token_num=draft_token_num,
+            capacity=correction.shape[2],
+            head_dim=head_dim,
+        ):
+            verify_wmma.launch_gluon_kda_wmma_verify_gfx1250(
+                output=output,
+                mixed_qkv=mixed_qkv,
+                original_qkv=original_qkv,
+                conv_weights=conv_weights,
+                conv_pool=conv_pool,
+                raw_g=raw_g,
+                beta_logits=beta_logits,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                state_pool=state_pool,
+                read_indices=read_indices,
+                correction=correction,
+                record_metadata=record_metadata,
+                record_stamps=record_stamps,
+                query_start_loc=query_start_loc,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                draft_token_num=draft_token_num,
+                lower_bound=lower_bound,
+                f_a_out=f_a_out,
+                f_b_weight=f_b_weight,
+                retained_key=retained_key,
+                retained_decay=retained_decay,
+                retained_length=retained_length,
+                live_indices=live_indices,
+                record_slots=record_slots,
+                output_norm=output_norm,
+            )
+            return result
     value_splits = _kda_value_splits(batch)
     head_programs = num_heads
     if value_splits > 1:

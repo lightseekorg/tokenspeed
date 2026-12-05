@@ -1035,3 +1035,60 @@ def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, nu
         replayed.zero_()
         graph.replay()
         assert torch.equal(replayed, expected)
+
+
+# From 16 requests the gfx1250 verify takes the chunked WMMA kernel; these
+# cases route smaller batches to it too: projected and raw gates, bounded and
+# unbounded decay, strided arenas, histories that fit or fold, partial and
+# empty windows, a null row, BF16 state and the fused output norm.
+@pytest.mark.skipif(not is_cdna5(), reason="the gfx1250 WMMA verify")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(dict(capacity=8, width=4, initial_length=2), id="fits"),
+        pytest.param(
+            dict(capacity=8, width=4, initial_length=6, strided=False),
+            id="folded",
+        ),
+        pytest.param(
+            dict(capacity=16, width=1, initial_length=5, lower_bound=None),
+            id="width1-unbounded",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=5,
+                lengths=[8, 5, 8, 1, 8, 8],
+                projected=False,
+                null_row=True,
+                accepted_rounds=(8,),
+            ),
+            id="raw-gate-null-row",
+        ),
+        pytest.param(
+            dict(capacity=16, width=6, initial_length=7, lengths=[6, 3, 0, 6] * 4),
+            id="partial-windows",
+        ),
+        pytest.param(
+            dict(capacity=8, width=4, initial_length=2, state_dtype=torch.bfloat16),
+            id="bf16-state",
+        ),
+        pytest.param(
+            dict(capacity=8, width=4, initial_length=2, output_norm=True),
+            id="output-norm",
+        ),
+    ],
+)
+def test_retained_gfx1250_wmma_verify(monkeypatch, case):
+    monkeypatch.setattr(DECODE, "_KDA_WMMA_MIN_BATCH", 1)
+    _case(
+        **{
+            "accepted_rounds": (2, 1),
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
