@@ -4199,13 +4199,21 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare the model's communication before cache sizing and capture.
 
-        Sizes the decode all-reduce buffers first: the greedy exchanges then
-        create the LM head group's Iris state, which cannot grow afterwards.
+        The decode monokernel goes first: it reserves its share of the Iris
+        heap, which must happen before the heap exists. Then the decode
+        all-reduce buffers are sized before the greedy exchanges create the LM
+        head group's Iris state, which cannot grow afterwards.
         """
         prepared = False
+        if self.monokernel is not None:
+            self.monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
+            prepared = True
         if self.model is not None:
-            prepared = prepare_v41_all_reduce_buffers(
-                self.mapping, int(self.model.config.hidden_size), max_num_tokens
+            prepared = (
+                prepare_v41_all_reduce_buffers(
+                    self.mapping, int(self.model.config.hidden_size), max_num_tokens
+                )
+                or prepared
             )
         return self._prepare_v41_greedy_exchanges() or prepared
 
@@ -4766,12 +4774,6 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             # One barrier after all Engram layers instead of per-layer barriers
             # so ranks owning different Engram subsets cannot deadlock.
             torch.distributed.barrier()
-
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
-        if self.monokernel is None:
-            return False
-        self.monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
-        return True
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
