@@ -175,16 +175,18 @@ def test_dense_m16_tiles():
     assert tiles(7168, 1536) == (64, 128, 8)
     assert tiles(7168, 2112) == (64, 256, 4)
     assert tiles(7168, 3808) == (64, 256, 4)
-    # Wider outputs take 32 columns from 6144 (ragged 6288 too), and shallow
-    # K 128-deep tiles.
+    # Wider outputs take 32 columns from 6144 (ragged 6288 too), 64 through
+    # 1536-deep K, and shallow K 128-deep tiles.
     assert tiles(7168, 6288) == (32, 256, None)
-    assert tiles(768, 7168) == (32, 128, None)
+    assert tiles(3584, 7168) == (32, 256, None)
+    assert tiles(1536, 7168) == (64, 256, None)
+    assert tiles(768, 7168) == (64, 128, None)
     assert tiles(1536, 2304) == (16, 256, None)
 
 
-# 16-row tiles on the ragged qkvfab, the 768-deep shared down and the
-# 512-deep MLA kv_b.
-@pytest.mark.parametrize("n,k", [(6288, 7168), (7168, 768), (3072, 512)])
+# 16-row tiles on the ragged qkvfab, the 1536-deep o_proj, the 768-deep
+# shared down and the 512-deep MLA kv_b.
+@pytest.mark.parametrize("n,k", [(6288, 7168), (7168, 1536), (7168, 768), (3072, 512)])
 @pytest.mark.parametrize("m", [1, 6, 16])
 def test_dense_m16_rows_match_torch(m, n, k):
     torch.manual_seed(m + n)
