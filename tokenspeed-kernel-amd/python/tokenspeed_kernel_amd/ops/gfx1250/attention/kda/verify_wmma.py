@@ -558,37 +558,72 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         )
     )
 
-    # M and P: each earlier key decayed through the later tokens, against the
-    # later token's key and query. They wait for the solve in LDS: kept in
-    # registers they would hold 36 VGPRs through the products.
-    MIX_SLOTS: gl.constexpr = 128
-    mix_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
-    mix_slots = gl.arange(0, MIX_SLOTS, layout=mix_layout)
-    mix_table = gl.zeros([MIX_SLOTS], gl.float32, mix_layout)
-    for token in gl.static_range(TOKENS_PER_SEQUENCE):
-        key = normalized_k.index(token).load(key_layout)
-        query = normalized_q.index(token).load(key_layout)
-        for earlier in gl.static_range(token):
-            carried = normalized_k.index(earlier).load(key_layout)
-            for step in gl.static_range(earlier + 1, token + 1):
-                carried *= (
-                    decays.index(step).slice(decay_column, D, dim=0).load(key_layout)
-                )
-            mix_table = gl.where(
-                mix_slots == token * 8 + earlier,
-                gl.sum(carried * key, axis=0),
-                mix_table,
+    # One 16 x 16 WMMA tile that every warp computes, for the window rows'
+    # products with the inverse keys and with the records' decayed keys.
+    small_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=[[1, 0], [2, 0], [4, 0]],
+        reg_bases=[],
+        instr_shape=[16, 16, 4],
+    )
+    small_lhs: gl.constexpr = gl.DotOperandLayout(0, small_layout, k_width=4)
+    small_rhs: gl.constexpr = gl.DotOperandLayout(1, small_layout, k_width=4)
+    SMALL_CHUNK: gl.constexpr = 32
+    # M[t, i] at t * 16 + i and P[t, i] at (8 + t) * 16 + i: token i's key
+    # decayed through token t against token t's key and query. They wait for
+    # the solve in LDS: kept in registers they would hold 36 VGPRs through
+    # the products.
+    mixes = gl.allocate_shared_memory(gl.float32, [256], shared_layout)
+    if HAS_LOWER_BOUND:
+        # A bounded decay keeps G_t away from zero, so M and P are the window
+        # rows against k_i / G_i: G_t / G_i decays token i's key through t.
+        inverse_keys = gl.allocate_shared_memory(gl.float32, [16, D], padded_rows)
+        inverse_keys.slice(0, TOKEN_WIDTH, dim=0).store(
+            normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).load(
+                window_layout
             )
-            mix_table = gl.where(
-                mix_slots == 64 + token * 8 + earlier,
-                gl.sum(carried * query, axis=0),
-                mix_table,
-            )
-        mix_table = gl.where(
-            mix_slots == 64 + token * 9, gl.sum(key * query, axis=0), mix_table
+            / window_decay
         )
-    mixes = gl.allocate_shared_memory(gl.float32, [MIX_SLOTS], shared_layout)
-    mixes.store(mix_table)
+        mix_tile = gl.zeros([16, 16], gl.float32, small_layout)
+        for chunk in gl.static_range(D // SMALL_CHUNK):
+            mix_tile = cdna5.wmma(
+                window_rows.slice(chunk * SMALL_CHUNK, SMALL_CHUNK, dim=1).load(
+                    small_lhs
+                ),
+                inverse_keys.slice(chunk * SMALL_CHUNK, SMALL_CHUNK, dim=1)
+                .permute([1, 0])
+                .load(small_rhs),
+                mix_tile,
+            )
+        mixes.reinterpret(gl.float32, [16, 16], rows_shared).store(mix_tile)
+    else:
+        mix_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
+        mix_slots = gl.arange(0, 256, layout=mix_layout)
+        mix_table = gl.zeros([256], gl.float32, mix_layout)
+        for token in gl.static_range(TOKENS_PER_SEQUENCE):
+            key = normalized_k.index(token).load(key_layout)
+            query = normalized_q.index(token).load(key_layout)
+            for earlier in gl.static_range(token + 1):
+                carried = normalized_k.index(earlier).load(key_layout)
+                for step in gl.static_range(earlier + 1, token + 1):
+                    carried *= (
+                        decays.index(step)
+                        .slice(decay_column, D, dim=0)
+                        .load(key_layout)
+                    )
+                if earlier < token:
+                    mix_table = gl.where(
+                        mix_slots == token * 16 + earlier,
+                        gl.sum(carried * key, axis=0),
+                        mix_table,
+                    )
+                mix_table = gl.where(
+                    mix_slots == (8 + token) * 16 + earlier,
+                    gl.sum(carried * query, axis=0),
+                    mix_table,
+                )
+        mixes.store(mix_table)
 
     rows_live = token_rows[:, None] < token_count
     cdna5.buffer_store(
@@ -679,6 +714,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     products.reinterpret(gl.float32, [16, D], rows_shared).store(acc)
 
     # The six-step solve: each lane owns value channels and walks the tokens.
+    scalar_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
     correction_base = (
         correction
         + slot * u_slot_stride
@@ -694,7 +730,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         residual = values[token] - products.index(token).load(compact_layout)
         for earlier in gl.static_range(token):
             residual -= (
-                gl.sum(mixes.slice(token * 8 + earlier, 1).load(mix_layout), axis=0)
+                gl.sum(mixes.slice(token * 16 + earlier, 1).load(scalar_layout), axis=0)
                 * deltas[earlier]
             )
         delta = (1.0 / (1.0 + gl.exp(-beta_logit_values[token]))) * residual
@@ -703,7 +739,8 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         for earlier in gl.static_range(token + 1):
             token_output += (
                 gl.sum(
-                    mixes.slice(64 + token * 8 + earlier, 1).load(mix_layout), axis=0
+                    mixes.slice((8 + token) * 16 + earlier, 1).load(scalar_layout),
+                    axis=0,
                 )
                 * deltas[earlier]
             )
