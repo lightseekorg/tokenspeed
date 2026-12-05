@@ -73,6 +73,13 @@ _DENSE_M16_SPLIT_MAX_N = 4096
 # Shallower K pipelines too few 256-deep tiles (768-deep shared down at 6-12
 # rows: 3.5 -> 3.2 us on 128-deep tiles).
 _DENSE_M16_MIN_K_256 = 1536
+# Unsplit outputs of 6144 or more columns through this K take 16 x 64 tiles
+# on four warps, half the programs of 16 x 32 tiles, each re-reading A
+# (2-16 rows, cold weights: 7168-column o_proj 3.56-4.31 -> 3.53-4.28 us,
+# 4.01 -> 3.78 at 8 rows; 768-deep shared down 3.21-3.80 -> 3.14-3.68).
+# Deeper K keeps 32 columns, as a doubled per-program B stream loses (latent
+# up at 8 rows 5.51 -> 5.73, qkvfab 8.17 -> 8.59).
+_DENSE_M16_WIDE_MAX_K = 1536
 # Mid-M (65-511 row) tiles as (block_m, block_n, block_k), in preference
 # order; the first whose grid fits one wave over the CUs with at least the
 # listed programs runs, on four warps and the deepest ring LDS allows. Through
@@ -850,6 +857,8 @@ def _dense_m16_tiles(
     block_k = 256 if k % 256 == 0 and k >= _DENSE_M16_MIN_K_256 else 128
     # One warp per 16-column WMMA tile along N.
     if n // 32 >= 192:
+        if k <= _DENSE_M16_WIDE_MAX_K:
+            return 64, block_k, _WARP_BASES_N4, None
         return 32, block_k, _WARP_BASES_2, None
     return 16, block_k, _WARP_BASES_1, None
 
