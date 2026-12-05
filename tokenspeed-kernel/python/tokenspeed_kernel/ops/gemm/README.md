@@ -3,6 +3,19 @@
 TRT-LLM's DeepSeek V3 fused-A projection and cuBLASLt NVFP4 GEMM provider are
 built into tokenspeed-kernel's CUDA extension, adapted from TensorRT-LLM.
 
+## BF16 projection-add3
+
+`kimi3_latent_projection_add3` selects `cute_dsl` automatically for Blackwell
+BF16 inputs with the TMA-required alignment. Explicit `solution="cute_dsl"`
+selects the same implementation. `thirdparty/cute_dsl/linear_add3.py` launches
+a CUTLASS-based projection with two residual additions, using the MLA GEMM+gate
+pipeline as its foundation.
+The projection rounds to BF16 before FP32 residual additions and the BF16 store.
+The launcher selects tiles and residual loads from the row count and GEMM aspect
+ratio. Startup kernel warmup compiles and loads the finite configurations for
+each model weight; row counts and strides remain runtime arguments. The launcher
+honors the process PDL setting.
+
 ## Blackwell block-FP8 automatic selection
 
 For standard FP32-scaled 128x128 block-FP8 GEMM on SM10x, automatic selection
@@ -43,7 +56,11 @@ therefore remains eligible for optimized GEMM; prequantized strided FP8 operands
 still require a compatible fallback.
 The same applies to UE8M0 group-32 online quantization when the dense input
 has unit inner stride; that quantizer supports row strides and emits contiguous
-FP8 values.
+FP8 values. A kernel with the `a16_activations` feature takes the 16-bit rows
+instead and `mm` skips the quantizer: on gfx950 the FP32-scaled block GEMM
+(`gluon_mm_fp8_blockscale_gfx950`) quantizes them itself, bitwise as the
+token-group quantizer does, in its decode kernel at the shapes where that
+measured faster (AMD ops README).
 
 Output and scale constraints differ by backend. CuTe-DSL and DeepGEMM require
 a contiguous output; CuTe-DSL also requires 16-byte alignment. Triton writes
@@ -149,59 +166,74 @@ tile instead of cuBLASLt when all of these hold:
   (`BF16_GEMM_MAX_M`), `mm` takes FlashInfer's joint BF16
   GEMM (`flashinfer_bf16_gemm`) instead, in which FlashInfer's tuner chooses
   among its TGV and CuTe DSL tactics (CuTe DSL only on SM107; above).
-- `TGV_DECODE_MIN_K <= K <=` the architecture's `max_k` in `TGV_DECODE_WINDOWS`
-  (2048 <= K <= 3072 on SM100 and SM103, up to 6144 on SM107; below)
-- This rank's weight takes at most the window's `max_weight_bytes` (16 MiB on
-  SM100 and SM103, 32 MiB on SM107).
-- On SM107, the weight has at least the window's `min_n` rows (512, the fewest
-  measured; below).
-- One of the pinned tiles covers the GEMM in one wave, or, on SM107, with at
-  most half as many CTAs as SMs (below).
+- `K >= TGV_DECODE_MIN_K` (2048), and this rank's weight fits in L2.
+- `select_tgv_decode_tile` finds a tile for the GEMM (below).
 - PDL is enabled (`pdl_enabled()`, which the server's `--disable-pdl` turns
   off).
 - The operands meet the joint BF16 contract (`flashinfer_joint_bf16_supported`):
   contiguous, 32-byte aligned, K a multiple of 8 (of 128 on SM107, where the
-  joint path pins CuTe DSL).
+  joint path pins CuTe DSL), and, on SM107, N <= 8192 or a weight of at most
+  96 MiB.
 - Serving has not started (`is_serving()`).
+
+`kimi3_qkvfab_projection`, K3's KDA input projection, sends the rows its own
+dispatch leaves to cuBLASLt through the same route.
 
 Under PDL, TGV loads weight tiles while the producer kernel still runs and
 waits only before loading activations; cuBLASLt starts loading after the
 producer finishes. FlashInfer's tactic profiling times each GEMM alone and
-cannot see that overlap, so `select_tgv_decode_tile` chooses the tile itself:
-of the 2-CTA tiles of 128 weight rows by 16, 32, or 64 activation rows, each
-with the most stages that fit in shared memory, the first whose grid has at
-most one CTA per SM. SM107's larger shared memory fits more stages (18, 16 and
-13 against 12, 11 and 9), and there the first tile whose grid has at most one
-CTA per two SMs wins. A GEMM for which none fits keeps cuBLASLt, and so does
-every GEMM without PDL, which has no overlap to gain. The choice depends only
-on the architecture, M, N, K, the weight size, the SM count, and the PDL
-setting.
+cannot see that overlap, so `select_tgv_decode_tile` chooses the tile itself.
+The choice depends only on M, N, K, the weight size, the SM count, the shared
+memory each TGV CTA launches with, the L2 size and the PDL setting:
 
-The K window is measured, not derived: on GB300, in a captured PDL chain of an
-RMSNorm and this GEMM on a weight cold in L2, TGV beat cuBLASLt on most shapes
-with K in the window, by up to 1.30x. Outside it TGV lost on many shapes, down
-to 0.73x cuBLASLt's speed, mainly at K of 512 to 1024 and at K >= 4096 with
-few weight rows; at K = 1536 it also lost on some shapes (down to 0.92x).
+- The tiles are 2-CTA tiles of 128 weight rows by 16, 32, 64 or 128
+  activation rows (`tgv_decode_tiles`), each with as many stages as the
+  shared memory holds: 12, 11, 9 and 7 in 227 KiB (SM100, SM103), and 18,
+  16, 13 and 10 in 327 KiB (SM107). A stage holds 128 K-columns of the CTA's
+  64 weight rows and of half the activation rows.
+- TGV has no split-K and gives each CTA a whole SM. While the producer runs,
+  each CTA stages the first `stages * 128` columns of its weight rows. When
+  the deepest tile stages at least half of K (K <= 3072 on SM100 and SM103,
+  K <= 4608 on SM107), the first of the 16-, 32- and 64-row tiles whose grid
+  fits in one wave and holds at most `TGV_DECODE_STAGED_BYTES` (36 MiB) of
+  pipelines wins: up to one wave on SM100 and SM103, 112 CTAs on a 212-SM
+  GPU.
+- Otherwise most of K streams after the producer, each weight tile's K on
+  one CTA. Weights of fewer than `TGV_DECODE_MIN_ROWS_PER_SM` (10) rows per
+  SM keep cuBLASLt. Others take the first of the four tiles within the same
+  pipeline bound; weights of at least twice as many rows may take the
+  one-wave tile whose grid has the fewest CTAs.
 
-SM107's window comes from the same chain on a 212-SM VR200, over M = 48 to 512,
-N = 512 to 8192 and K = 1536 to 8192. Below 512 weight rows TGV lost up to 26%
-at K = 5120 to 6144, so SM107 routes only measured row counts. With the SM107
-tiles and grids of at most half the SMs, TGV took 4.4% less time than cuBLASLt
-summed over the 96 shapes, up to 1.7x faster (2560 x 6144 at 96 rows), and lost
-at most 8% (1280 x 2560 at 192 rows). Grids of up to one wave instead lost up
-to 22% at many rows, and at K = 8192 with 512 weight rows TGV lost up to 28%.
-In the decode steps of a quantized model that keeps such projections in BF16,
-the routed GEMMs took 3.7% of the step less time at 64 rows and 1.9% at 128
-rows.
+A GEMM for which none fits keeps cuBLASLt, and so does every GEMM without
+PDL, which has no overlap to gain.
 
-The weight limit and the K window are bounds on shape, not a list of layers.
-On a quantized checkpoint, the BF16 GEMMs that reach them are the small
-projections the checkpoint leaves unquantized; the route was measured end to
-end only in such a model's decode graphs. On a BF16 checkpoint they also admit
-dense projection shards under tensor parallelism, not measured in a model: at
-TP4, a model with hidden size 3072 and 8 KV heads of 128 has a 7.5 MiB fused
-QKV shard (K = 3072), routed up to M = 448 on 148 SMs, while its output
-projection shard (K = 768) keeps cuBLASLt.
+The bounds are measured in a captured PDL chain of an RMSNorm and the GEMM on
+a weight cold in L2. On GB300, TGV beat cuBLASLt on most shapes with
+2048 <= K <= 3072 and weights up to 16 MiB, by up to 1.30x. It lost on many
+shapes at K of 512 to 1024, on some at K = 1536 (down to 0.92x), and at
+K >= 4096 with few weight rows, down to 0.73x at K = 7168 with 160 rows.
+There the rule routes the same GEMMs to the same tiles as the window it
+replaced; it adds weights above 16 MiB, and K above 3072 for weights of at
+least 10 rows per SM, which GB300 has not measured.
+
+On a 212-SM GPU the chain covered 92 weights, N = 64 to 12288 and K = 512 to
+8192, at M = 48 to 512. Over these 736 GEMMs the rule took 5.6% less time
+than cuBLASLt, against 1.9% for the window it replaced (K <= 6144, at most
+32 MiB and at least 512 rows, grids of half the SMs). Grids beyond the
+pipeline bound lost up to 26% when K was half staged (512 x 2560 at 384
+rows). Weights of fewer than 10 rows per SM lost up to 30% at K >= 6144,
+and a weight larger than L2 (12288 x 7168) lost too. K3.1's KDA input
+projection shard at TP8 (6288 x 7168, 86 MiB) takes the 64-row tile up to 64
+rows and the 128-row tile from 65 to 256 rows: 12.6 against 15.6 us at 128
+rows, 14.7 against 16.7 at 192 and 15.2 against 17.9 at 256. At 384 and 512
+rows no tile fits in one wave, and cuBLASLt, faster there, stays.
+
+These are bounds on shape, not a list of layers. On a quantized checkpoint,
+the BF16 GEMMs that reach them are the projections the checkpoint leaves
+unquantized. On a BF16 checkpoint they also admit dense projection shards
+under tensor parallelism: at TP4, a model with hidden size 3072 and 8 KV
+heads of 128 has a 7.5 MiB fused QKV shard (K = 3072), routed up to M = 448
+on 148 SMs, while its output projection shard (K = 768) keeps cuBLASLt.
 
 The serving gate has a different reason than the joint path's, which
 compiles once per row count. TGV compiles once per tile, but the route was
@@ -215,7 +247,7 @@ A TGV tactic id is a position in FlashInfer's tactic table, so
 `resolve_tgv_tactics` finds the tiles by shape. If the installed FlashInfer
 lacks one of them or its TGV launcher, a warning is logged once and these
 GEMMs keep cuBLASLt. TGV compiles once per tile, PDL setting, and operand
-layout, never per shape. `kernel_warmup` compiles the three tiles at startup.
+layout, never per shape. `kernel_warmup` compiles the four tiles at startup.
 Pipeline parallelism skips kernel warmup; there, the eager passes before each
 graph capture compile the tiles that graph uses. Either way, no tile compiles
 per row count, during capture, or while serving.

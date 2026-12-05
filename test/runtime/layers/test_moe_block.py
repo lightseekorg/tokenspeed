@@ -25,7 +25,9 @@ import sys
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
+from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution import forward_step
@@ -34,7 +36,9 @@ from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
+from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MoE
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -236,6 +240,135 @@ def test_graph_overlaps_shared_expert_bitwise(monkeypatch) -> None:
     graph.replay()
 
     assert torch.equal(out, expected)
+
+
+# GLM-5.3 MTP batches: drafts of 1-64 requests, and verifies of 4, 6 or 8
+# tokens a request (draft lengths 3, 5 and 7).
+_GLM_DRAFT_AND_VERIFY_TOKENS = sorted(
+    {
+        requests * tokens
+        for requests in (1, 2, 4, 8, 16, 32, 64)
+        for tokens in (1, 4, 6, 8)
+    }
+)
+# The fused router GEMM + top-k beats the router GEMM and the top-k kernel up
+# to 16 tokens and ties them to 32; beyond, its token tiles re-read the router
+# weight too often.
+_GLM_FUSED_ROUTER_MAX_TOKENS = 32
+
+
+def _glm_moe(tp_size: int) -> DeepseekV3MoE:
+    """GLM-5.3's MoE on rank 0 of a ``tp_size`` group, built and post-load
+    processed as the server builds it (amd/GLM-5.3-Quark-MXFP4-AttnFP8)."""
+    e8m0 = {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "ch_axis": -1,
+        "group_size": 32,
+        "scale_format": "e8m0",
+        "scale_calculation_mode": "even",
+    }
+    quant = Mxfp4Config.from_config(
+        {
+            "quant_method": "quark",
+            "global_quant_config": {
+                "input_tensors": {**e8m0, "is_dynamic": True},
+                "weight": {**e8m0, "is_dynamic": False},
+            },
+            "exclude": ["lm_head", "model.layers.3.mlp.gate"],
+            "export": {"pack_method": "reorder", "weight_format": "real_quantized"},
+        }
+    )
+    config = PretrainedConfig(
+        hidden_size=6144,
+        hidden_act="silu",
+        n_routed_experts=256,
+        n_shared_experts=1,
+        moe_intermediate_size=2048,
+        num_experts_per_tok=8,
+        topk_method="noaux_tc",
+        scoring_func="sigmoid",
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=2.5,
+        norm_topk_prob=True,
+    )
+    mapping = Mapping(
+        rank=0,
+        world_size=tp_size,
+        attn_tp_size=tp_size,
+        attn_kvp_size=1,
+        attn_qcp_size=1,
+        attn_dp_size=1,
+        dense_tp_size=tp_size,
+        dense_dp_size=1,
+        moe_tp_size=tp_size,
+        moe_ep_size=1,
+        moe_dp_size=1,
+        vision_tp_size=1,
+        vision_dp_size=tp_size,
+        linear_attn_tp_size=tp_size,
+        pp_size=1,
+        pp_layer_partition=None,
+        nprocs_per_node=tp_size,
+        nnodes=1,
+        base_gpu_id=0,
+        gpu_id_step=1,
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        block = DeepseekV3MoE(
+            config, mapping, quant, layer_index=3, prefix="model.layers.3.mlp"
+        )
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    for param in block.parameters():
+        if param.dtype == torch.uint8:
+            # E2M1 codes and E8M0 scales around 2**-6.
+            param.data.copy_(
+                torch.randint(
+                    118, 124, param.shape, device="cuda", generator=generator
+                ).to(torch.uint8)
+            )
+        else:
+            param.data.normal_(0, 0.02, generator=generator)
+    # The loader's post-load pass visits the block before its children.
+    for module in block.modules():
+        if module is block:
+            block.process_weights_after_loading(block)
+        elif getattr(module, "quant_method", None) is not None:
+            module.quant_method.process_weights_after_loading(module)
+    return block
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the A4W4 MoE kernels are gfx950-only"
+)
+@pytest.mark.parametrize("tp_size", [4, 8])
+@torch.no_grad()
+def test_glm_mtp_batches_take_the_a4w4_block(tp_size: int) -> None:
+    """Every GLM-5.3 draft and verify batch runs the A4W4 experts with the
+    shared expert in the routed launch, the combine left to the fused
+    all-reduce, and, where it is faster, the fused router, which also
+    prepares the experts' routing ahead of them. At TP4 (512 intermediate
+    values a rank) the deferred-finalize EP kernel also serves the layer, and
+    once took it for every batch size."""
+    block = _glm_moe(tp_size)
+    assert (
+        block.experts.plan["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    )
+    assert block.shared_expert_fused
+    assert block.router_topk_fused
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for tokens in _GLM_DRAFT_AND_VERIFY_TOKENS:
+        assert block.defers_combine(tokens), tokens
+        fused_router = tokens <= _GLM_FUSED_ROUTER_MAX_TOKENS
+        # Only the fused router fills the prepared routing.
+        prepared = block.experts.prepare_routing(tokens)
+        assert (prepared is not None) == fused_router, tokens
+        x = torch.randn(
+            tokens, 6144, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        fused = block.fused_router_topk_output(x, prepared)
+        assert (fused is not None) == fused_router, tokens
 
 
 if __name__ == "__main__":

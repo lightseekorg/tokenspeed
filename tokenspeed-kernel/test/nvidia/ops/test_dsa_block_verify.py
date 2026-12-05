@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Seven- and eight-row DSA verification matches independent causal queries."""
+"""Speculative DSA verification matches independent causal queries."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("width", [1, 7, 8])
+@pytest.mark.parametrize("width", [1, 5, 7, 8])
 def test_deep_gemm_block_verify_matches_expanded_queries(width):
     torch.manual_seed(91)
     page_size, pages, heads, topk = 64, 64, 32, 2048
@@ -72,7 +72,9 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
             index_k_cache=keys,
             seq_lens_2d=plan_lengths,
             plan=dsa_plan(
-                page_size=page_size, seq_lens_2d=plan_lengths, solution="deep_gemm"
+                page_size=page_size,
+                seq_lens_2d=plan_lengths.view(-1, width if grouped else 1),
+                solution="deep_gemm",
             ),
             solution="deep_gemm",
             slot_order="selection",

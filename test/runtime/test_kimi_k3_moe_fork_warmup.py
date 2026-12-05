@@ -52,6 +52,7 @@ class _SpyFork:
         self.events: list[str] = []
         self.inside_scope = False
         self.inside_branch = False
+        self.router_at: list[tuple[bool, bool]] = []
         self._active = False
 
     @contextmanager
@@ -72,6 +73,14 @@ class _SpyFork:
             yield
         finally:
             self.inside_branch = False
+
+    def record_checkpoint(self):
+        assert self.inside_scope and self.inside_branch
+        self.events.append("routes")
+
+    def join_checkpoint(self):
+        assert self.inside_scope and not self.inside_branch
+        self.events.append("join_routes")
 
 
 def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
@@ -101,13 +110,17 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         assert num_tokens > 32 and prefix_sum is not None
         fork.events.append("inject_residual")
 
-    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum):
+    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum, attention_mix):
         assert not fork.inside_scope
         assert num_tokens > 32 and shared_partial.shape == hidden.shape
         # The residual is added exactly once: in the branch or here.
         assert (prefix_sum is None) == ("inject_residual" in fork.events)
         fork.events.append("up_proj_inject_ar")
         return hidden
+
+    def router(hs):
+        fork.router_at.append((fork.inside_scope, fork.inside_branch))
+        return torch.zeros(num_tokens, 2)
 
     comm = SimpleNamespace(
         defer_finalize=False,
@@ -134,7 +147,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         # Stand in for TopKOutputFormat so the fake does not have to track the
         # enum; only is_standard() is consulted on this path.
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
-        gate=lambda hs: torch.zeros(num_tokens, 2),
+        gate=router,
         topk=lambda hs, logits, output_format=None: (
             torch.zeros(num_tokens, 1),
             torch.zeros(num_tokens, 1),
@@ -173,10 +186,12 @@ def _run(*, graph_phase: bool, capture_mode: bool, num_tokens: int) -> dict[str,
             prefix_is_sharded=False,
         )
     assert len(fork.calls) == 1
+    # The router runs on main before the scope records its fork event.
+    assert fork.router_at == [(False, False)]
     assert fork.events == (
-        ["fork"]
+        ["fork", "routes"]
         + (["shared_rs"] if num_tokens <= 32 else ["inject_residual"])
-        + ["routed_ar_fusion", "join"]
+        + ["join_routes", "routed_ar_fusion", "join"]
         + (["up_proj_ag"] if num_tokens <= 32 else ["up_proj_inject_ar"])
     )
     return fork.calls[0]
@@ -186,13 +201,13 @@ def _run(*, graph_phase: bool, capture_mode: bool, num_tokens: int) -> dict[str,
 @pytest.mark.parametrize(
     "graph_phase,capture_mode", [(False, False), (True, False), (True, True)]
 )
-def test_moe_preserves_stream_scheduling_in_eager_warmup_and_capture(
+def test_moe_overlaps_the_shared_branch_in_eager_warmup_and_capture(
     graph_phase, capture_mode, num_tokens
 ):
     call = _run(
         graph_phase=graph_phase, capture_mode=capture_mode, num_tokens=num_tokens
     )
-    assert call == {"enable": graph_phase, "overlap": capture_mode}
+    assert call == {"enable": True, "overlap": True}
 
 
 def test_one_rank_moe_adds_the_residual_after_the_join():
@@ -216,7 +231,14 @@ def test_one_rank_moe_adds_the_residual_after_the_join():
             max_num_tokens_per_gpu=33,
             prefix_is_sharded=False,
         )
-    assert fork.events == ["fork", "routed_ar_fusion", "join", "up_proj_inject_ar"]
+    assert fork.events == [
+        "fork",
+        "routes",
+        "join_routes",
+        "routed_ar_fusion",
+        "join",
+        "up_proj_inject_ar",
+    ]
 
 
 @pytest.mark.parametrize("prequantized", [False, True])

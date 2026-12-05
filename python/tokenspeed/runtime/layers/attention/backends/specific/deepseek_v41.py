@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather

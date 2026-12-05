@@ -389,13 +389,18 @@ def _online_quantize_mxfp8(
 
 
 def _kernel_handles_online_mxfp8(kernel_name: str) -> bool:
+    """Whether mm passes 16-bit activations to the kernel unquantized."""
     spec = KernelRegistry.get().get_by_name(kernel_name)
-    return spec is not None and spec.solution == "torch"
+    return spec is not None and (
+        spec.solution == "torch" or _kernel_reads_16bit_rows(kernel_name)
+    )
 
 
 def _kernel_reads_16bit_rows(kernel_name: str) -> bool:
     """Whether an FP8 kernel takes the 16-bit rows of an online-quantized
-    ``mm(quant="fp8")`` call as they are (feature ``a16_activations``)."""
+    ``mm(quant="fp8")`` or block-FP8 ``mm(quant="mxfp8")`` call itself
+    (feature ``a16_activations``): it multiplies them as they are or
+    quantizes them in the kernel, as its registration documents."""
     spec = KernelRegistry.get().get_by_name(kernel_name)
     return spec is not None and "a16_activations" in spec.features
 
@@ -719,8 +724,10 @@ def mm_activation_scale_layout(
         override: Kernel name, as passed to ``mm``.
 
     Returns:
-        ``"mn_major"`` when the kernel ``mm`` selects reads MN-major
-        activation scales, otherwise ``"k_major"``.
+        ``"online"`` when the kernel ``mm`` selects takes 16-bit ``A``
+        itself (feature ``a16_activations``; pass ``A`` unquantized),
+        ``"mn_major"`` when it reads MN-major activation scales, otherwise
+        ``"k_major"``.
     """
     override = resolve_kernel_override("gemm", "mm", override)
     out_dtype = out_dtype or (out.dtype if out is not None else A.dtype)
@@ -749,6 +756,8 @@ def mm_activation_scale_layout(
     kernel = select_kernel(
         "gemm", "mm", signature, traits=traits, solution=solution, override=override
     )
+    if _kernel_reads_16bit_rows(kernel.name):
+        return "online"
     return "mn_major" if _reads_mn_major_scales(kernel.name) else "k_major"
 
 
@@ -893,7 +902,9 @@ def mm(
     Quantization type is inferred from input dtype and the presence of
     scales, or can be set explicitly via ``quant``.  When ``A_scales``
     is ``None`` for a quantized mode (e.g. ``quant="mxfp8"``), online
-    activation quantization is performed here before calling the kernel.
+    activation quantization is performed here before calling the kernel,
+    unless the selected kernel has the ``a16_activations`` feature and takes
+    the 16-bit activations itself.
 
     Args:
         A: Activation matrix ``[M, K]``.
@@ -3214,10 +3225,10 @@ _KIMI3_SHAPES = {
     (KIMI3_HIDDEN_SIZE, KIMI3_LATENT_SIZE),
     (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE),
 }
-# Through the decode-verify rows one CDNA4 GEMM over the packed QKV/gate
-# weight beats two over its halves: hipBLASLt runs each half no faster than
+# Through the decode-verify rows one GEMM over the packed QKV/gate
+# weight beats two over its halves: cuBLAS and hipBLASLt run each half no faster than
 # the whole. Larger prefill keeps the split, which gathers only QKV rows.
-_KIMI3_MLA_CDNA4_FUSED_MAX_M = 512
+_KIMI3_MLA_FUSED_MAX_M = 512
 
 
 @dataclass(frozen=True)
@@ -3530,7 +3541,7 @@ def kimi3_mla_qkv_gate_projection(
     """Project K3 MLA QKV-a and gate rows with an architecture-selected schedule.
 
     ``packed`` is populated when communication should retain the fused row
-    layout. The split CDNA4 prefill schedule returns independent QKV and gate
+    layout. The split prefill schedule returns independent QKV and gate
     tensors so callers can communicate only the QKV rows.
     """
 
@@ -3591,8 +3602,7 @@ def kimi3_mla_qkv_gate_projection(
                 if gfx1250_largem
                 else (
                     "fused"
-                    if m <= 32
-                    or (Platform.get().is_cdna4 and m <= _KIMI3_MLA_CDNA4_FUSED_MAX_M)
+                    if m <= _KIMI3_MLA_FUSED_MAX_M
                     or _use_mv(hidden_states, weight, None)
                     else "split"
                 )
@@ -3790,20 +3800,21 @@ def kimi3_latent_projection_add3(
     """Project K3 latent rows and add the residual and shared-expert output.
 
     Args:
-        hidden_states: Contiguous BF16 latent rows shaped ``[M, K]``.
-        weight: Contiguous BF16 projection weight shaped ``[N, K]``.
+        hidden_states: BF16 latent rows shaped ``[M, K]``.
+        weight: BF16 projection weight shaped ``[N, K]``.
         prefix: BF16 residual rows shaped ``[M, N]``.
         shared_output: BF16 shared-expert rows shaped ``[M, N]``.
         norm_weight: Optional contiguous BF16 RMSNorm weight shaped ``[K]``.
             When provided, RMSNorm is applied to ``hidden_states`` before the
             projection.
         eps: Positive RMSNorm epsilon required with ``norm_weight``.
-        solution: ``"auto"`` selects the dual-residual skinny epilogue where
-            it holds a measured win (sm103, M <= 2), the fused row-CTA GEMV
+        solution: ``"auto"`` selects the CuTe fused GEMM on Blackwell BF16
+            inputs with 16-byte-aligned pointers and rows, the dual-residual
+            skinny epilogue where supported, the fused row-CTA GEMV
             for other one-token execution, the fused MFMA epilogue for CDNA4
             decode batches (2 <= M <= 32), the fused WMMA epilogue for CDNA5
             batches of 2 to 64 rows, and otherwise composes the
-            registered projection and add kernels. ``"rowcta_gemv"``, ``"skinny_add3"``,
+            projection and add kernels. ``"cute_dsl"``, ``"rowcta_gemv"``, ``"skinny_add3"``,
             ``"gluon_mfma_add3"``, ``"gluon_wmma_add3"``,
             ``"triton_wmma_add3"``, and ``"composed"`` force an implementation.
 
@@ -3835,6 +3846,7 @@ def kimi3_latent_projection_add3(
 
     if solution not in {
         "auto",
+        "cute_dsl",
         "rowcta_gemv",
         "skinny_add3",
         "gluon_mfma_add3",
@@ -3903,9 +3915,24 @@ def kimi3_latent_projection_add3(
     elif eps is not None:
         raise ValueError("Kimi K3 RMSNorm epsilon requires a norm weight")
 
+    cute_dsl_supported = (
+        current_platform().is_blackwell
+        and hidden_states.is_cuda
+        and hidden_states.dtype == weight.dtype == torch.bfloat16
+        and n % 8 == 0
+        and all(
+            tensor.stride(1) == 1
+            and tensor.stride(0) % 8 == 0
+            and tensor.data_ptr() % 16 == 0
+            for tensor in (hidden_states, weight, prefix, shared_output)
+        )
+    )
     if solution == "auto":
-        autotune_bf16_gemm(hidden_states, weight)
-        if specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
+        if not cute_dsl_supported:
+            autotune_bf16_gemm(hidden_states, weight)
+        if cute_dsl_supported:
+            solution = "cute_dsl"
+        elif specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
             # Dual-residual skinny epilogue: 1.06x over rowcta_gemv_add3.
             solution = "skinny_add3"
         elif m == 1 and specialized:
@@ -3927,6 +3954,16 @@ def kimi3_latent_projection_add3(
             solution = "gluon_wmma_add3"
         else:
             solution = "composed"
+    if solution == "cute_dsl":
+        if not cute_dsl_supported:
+            raise ValueError(
+                "cute_dsl projection-add3 requires Blackwell BF16 inputs with unit "
+                "inner strides, 16-byte-aligned pointers and rows, "
+                "and N divisible by 8"
+            )
+        from tokenspeed_kernel.thirdparty.cute_dsl.linear_add3 import linear_add3
+
+        return linear_add3(hidden_states, weight, prefix, shared_output)
     if solution == "skinny_add3":
         if not specialized:
             raise ValueError(
@@ -4315,7 +4352,8 @@ def kimi3_qkvfab_projection(
         weight_scale: f32 ``[N/128, 7168/128]`` block dequant multipliers
             (FP8 weights only).
         out: Optional contiguous BF16 output buffer shaped ``[M, N]``.
-        solution: ``"auto"`` selects the architecture-specific BF16 route;
+        solution: ``"auto"`` selects the architecture-specific BF16 route,
+            where decode rows may take the pinned TGV tile :func:`mm` takes;
             ``"triton_gemv"``, ``"gluon_wmma_gfx1250"``,
             ``"gluon_largem_gfx1250"``, ``"gluon_largem"`` (gfx950 prefill),
             and ``"torch"`` force one. (BF16 path only.)
@@ -4368,6 +4406,7 @@ def kimi3_qkvfab_projection(
     )
     if solution == "auto":
         autotune_bf16_gemm(hidden_states, weight)
+        warm_tgv_decode_gemm(hidden_states, weight)
         if (
             Platform.get().is_cdna5
             and hidden_states.is_cuda
@@ -4410,6 +4449,12 @@ def kimi3_qkvfab_projection(
         elif specialized or _use_mv(hidden_states, weight, None):
             # Let the registry pick per (M, N, K); unlisted shapes hit torch.mm.
             solution = "mv"
+        elif (
+            not is_serving()
+            and (tactic := flashinfer_tgv_decode_tactic(hidden_states, weight, out))
+            is not None
+        ):
+            return flashinfer_tgv_decode_gemm(hidden_states, weight, out, tactic)
         else:
             solution = "torch"
     if solution == "gluon_wmma_gfx1250":

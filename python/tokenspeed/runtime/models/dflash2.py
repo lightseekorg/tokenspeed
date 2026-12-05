@@ -46,7 +46,10 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
     Fp8WeightOnlyConfig,
 )
-from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.model_loader.weight_utils import (
+    bind_or_copy,
+    default_weight_loader,
+)
 from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.dflash import (
     DFlashDecoderLayer,
@@ -400,7 +403,8 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             reduce_attn_results=False,
         )
         # The draft's window is its compute visibility; storage is the
-        # cache plan's (bound at startup, the target's full-history group).
+        # cache plan's (bound at startup: the target's full-history group, or
+        # a window group of the draft's own when every layer slides).
         sliding_window = _get_dflash_layer_sliding_window(config, self.layer_id)
         for paged in (attention.attn_mqa, attention.attn_mha):
             paged.sliding_window_size = sliding_window
@@ -508,7 +512,19 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.final_logit_softcapping = float(
             nested.get("final_logit_softcapping") or 0.0
         )
-        self.candidate_selector = CandidateSelector(
+        self.candidate_selector = self._build_candidate_selector(dtype, prefix)
+        # The state that the monokernel layers share (--decode-monokernel),
+        # set when enable_draft_monokernels packs them after loading. None
+        # runs every forward on the regular code.
+        self.monokernel_state: DFlash2MonokernelState | None = None
+
+    def _build_candidate_selector(
+        self, dtype: torch.dtype, prefix: str
+    ) -> CandidateSelector | None:
+        """The head that scores each step's candidates; None for a draft
+        whose drafter proposes its block another way."""
+        config = self.config
+        return CandidateSelector(
             hidden_size=int(config.hidden_size),
             vocab_size=int(config.vocab_size),
             rank=int(_dflash2_config_value(config, "selector_rank")),
@@ -516,10 +532,28 @@ class DFlash2DraftModel(DFlashDraftModel):
             params_dtype=dtype,
             prefix=add_prefix("candidate_selector", prefix),
         )
-        # The state that the monokernel layers share (--decode-monokernel),
-        # set when enable_draft_monokernels packs them after loading. None
-        # runs every forward on the regular code.
-        self.monokernel_state: DFlash2MonokernelState | None = None
+
+    def set_block_size(self, block_size: int) -> None:
+        """Lay the convolutions out for the launch's verify width.
+
+        They are built at the checkpoint's block_size, but each one mixes the
+        rows of one request's block, and a launch may draft a shorter or a
+        wider block than the checkpoint's (``validate_block_widths``).
+        """
+        block_size = int(block_size)
+        convs = [
+            conv
+            for layer in self.layers
+            for conv in (layer.attention_conv, layer.mlp_conv)
+        ]
+        taps = max(conv.taps for conv in convs)
+        if taps > block_size:
+            raise ValueError(
+                f"conv_kernel_size={taps} must be in [1, block_size={block_size}]."
+            )
+        for conv in convs:
+            conv.block_size = block_size
+        self.block_size = block_size
 
     def run_decoder(
         self,
@@ -568,6 +602,15 @@ class DFlash2DraftModel(DFlashDraftModel):
                 scale=self.output_multiplier,
                 softcap=self.final_logit_softcapping,
             )
+        self.copy_target_head_fp8(target_model)
+
+    def copy_target_head_fp8(self, target_model: nn.Module) -> None:
+        """Copy the target's 16-bit head shard to FP8 under ``fp8_weight_only``.
+
+        A live target weight update re-runs this; the copy is written in
+        place, so captured CUDA graphs and the candidate top-k keep their
+        addresses.
+        """
         if not isinstance(self.quant_config, Fp8WeightOnlyConfig):
             return
         head = target_model.lm_head
@@ -579,9 +622,9 @@ class DFlash2DraftModel(DFlashDraftModel):
                 "fp8_weight_only drafting needs the target's 16-bit LM head, "
                 f"got {head.weight.dtype} with {type(head.quant_method).__name__}"
             )
-        self.fp8_head = quantize_fp8_weight_rows(
-            head.weight[: int(shard.num_org_elements)]
-        )
+        q, scale = quantize_fp8_weight_rows(head.weight[: int(shard.num_org_elements)])
+        existing = self.fp8_head if self.fp8_head is not None else (None, None)
+        self.fp8_head = (bind_or_copy(existing[0], q), bind_or_copy(existing[1], scale))
 
     def final_norm(
         self,

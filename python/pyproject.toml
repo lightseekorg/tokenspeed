@@ -53,6 +53,7 @@ dependencies = [
     "numpy",
     "openai>=2.24.1",
     "openai-harmony",
+    "opentelemetry-api<1.46",
     "orjson",
     "packaging",
     "partial-json-parser",
