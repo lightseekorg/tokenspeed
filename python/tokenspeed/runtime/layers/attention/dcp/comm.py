@@ -467,7 +467,7 @@ def combine_attention_partials(
         and isinstance(tail, DcpValueTail)
         and tail.serves_merge(local_output, local_lse)
     ):
-        # The prepared value tail's mailboxes exchange and merge, cap rows per launch.
+        # The prepared value tail's mailboxes exchange and merge in one launch.
         return tail.merge(local_output, local_lse)
     if (
         not keep_all_heads

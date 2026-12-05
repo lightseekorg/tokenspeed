@@ -22,9 +22,10 @@
 
 Where ``prepare_decode_exchange`` prepared the group's value tail,
 ``combine_attention_partials`` of BF16 latent partials without a sink runs
-the tail's merge: one launch per mailbox of rows with the bits of the records
-all-to-all and combine, eager and under CUDA graph replay with new inputs. A
-sink, the head-replicated form or another width keep the generic exchange.
+the tail's merge: one launch, one mailbox use per mailbox of rows, with the
+bits of the records all-to-all and combine, eager and under CUDA graph replay
+with new inputs. A sink, the head-replicated form or another width keep the
+generic exchange.
 """
 
 import gc
@@ -64,10 +65,11 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
     """One rank of the group; every rank makes the same collective calls.
 
     Each rank prepares the value tail, then checks that every partials size
-    merges through it, one launch per mailbox of rows, bit for bit with the
-    generic NCCL exchange, and that wider, sink and all-heads calls keep the
-    generic path without a tail call. Last, it captures a streamed merge in a
-    CUDA graph and replays it on fresh inputs against the generic exchange.
+    merges through it, one mailbox use per mailbox of rows, bit for bit with
+    the generic NCCL exchange, and that wider, sink and all-heads calls keep the
+    generic path without a tail call. Last, it captures a merge of several
+    rounds in a CUDA graph and replays it on fresh inputs against the generic
+    exchange.
     """
     torch.cuda.set_device(rank)
     from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
@@ -129,9 +131,10 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             )
 
         head_sharded = dict(sink=None, keep_all_heads=False)
-        # Every size takes it, bit for bit: one launch per mailbox of rows.
-        for tokens, seed in ((1, 10), (17, 20), (_ROWS, 30), (_ROWS + 1, 35), (5 * _ROWS - 3, 40)):  # fmt: skip
-            output, lse = _partials(tokens, degree, seed + rank, device)
+        # Every size takes it, bit for bit: one mailbox use per mailbox of rows.
+        sizes = (1, 17, _ROWS, _ROWS + 1, 5 * _ROWS - 3, 512, 513, 1024, 2014, 2048, 8192, 16384)  # fmt: skip
+        for seed, tokens in enumerate(sizes):
+            output, lse = _partials(tokens, degree, 100 + 10 * seed + rank, device)
             before = calls()
             combined = combine(output, lse, **head_sharded)
             assert calls() == before + -(-tokens // _ROWS)

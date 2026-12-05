@@ -88,18 +88,28 @@ all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
 the group prepared a tail, so a decode whose model projects after the merge
 still exchanges and merges in one launch. Merges and projecting calls share
 the mailbox and its call count. A merge of more rows than the mailbox holds,
-such as a prefill's, streams through it in launches of its capacity, so a
-prefill takes the same path without a larger mailbox.
+such as a prefill's, runs them in rounds of its capacity in the same launch,
+so a prefill takes the same path without a larger mailbox:
+
+- Each round is a use of the next parity. Half the SMs merge round after
+  round; the other CTAs push the next round while the current one merges.
+- A round refills the parity of the round two before it, so a rank sends it
+  to an owner only once that owner's credit, the last round it merged and
+  re-armed (raised in every peer's symmetric memory), reaches that round.
+- Such a call raises its credit when it starts and ends only once every peer
+  merged all of its rounds but the last, so the next call's first round, like
+  every single-round call, waits for no credit.
 
 On a 212-SM GPU, eight ranks over two nodes, 12 heads per rank, the
 decode-sized 512-row mailbox, CUDA graphs of back-to-back calls, microseconds
 per call:
 
-| rows | merge, streamed | dispatch, all-to-all, combine |
+| rows | merge | dispatch, all-to-all, combine |
 |-----:|-----:|-----:|
-| 2048 | 253 | 406 |
-| 4096 | 504 | 776 |
-| 8192 | 1016 | 1463 |
+| 2048 | 189 | 408 |
+| 4096 | 363 | 780 |
+| 8192 | 716 | 1463 |
+| 16384 | 1420 | 2823 |
 
 On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
 back-to-back calls, microseconds per call:

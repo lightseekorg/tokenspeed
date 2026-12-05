@@ -309,9 +309,9 @@ class DcpValueTail:
         ``partials`` and their natural-log ``lse`` merge into a new contiguous
         ``[rows, heads, 512]`` BF16 latent: the bits of the records all-to-all
         and ``combine_dcp_attention_partials``. More rows than the mailbox
-        holds (a prefill's) stream through it in launches of its capacity.
-        Calls share the mailbox with :meth:`__call__`; every rank of the group
-        makes the same calls; see :meth:`serves_merge`.
+        holds (a prefill's) stream through it in rounds of its capacity, in one
+        launch. Calls share the mailbox with :meth:`__call__`; every rank of the
+        group makes the same calls; see :meth:`serves_merge`.
 
         Args:
             partials: BF16 ``[rows, group_size * heads, 512]`` partials that
@@ -331,15 +331,11 @@ class DcpValueTail:
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_merge
 
         box = self.mailbox
-        rows = partials.shape[0]
-        out = partials.new_empty((rows, box.heads, _LATENT))
-        # Every launch addresses at most cap rows from its own base.
+        out = partials.new_empty((partials.shape[0], box.heads, _LATENT))
+        # Every round addresses at most cap rows from its own 64-bit base.
         if not _rows_addressable(partials[: box.cap], 8, 16):
             raise ValueError("the DCP merge cannot address these partials")
-        launch_stream = stream(out.device)
-        for start in range(0, rows, box.cap):
-            chunk = slice(start, min(start + box.cap, rows))
-            dcp_merge(partials[chunk], lse[chunk], box, out[chunk], launch_stream)
+        dcp_merge(partials, lse, box, out, stream(out.device))
         return out
 
 
@@ -386,6 +382,8 @@ def create_dcp_value_tail(
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
         and degree in (2, 4, 8)
         and 0 < heads
+        # A merge past the mailbox splits the SMs between merging and pushing CTAs.
+        and 2 * heads <= torch.cuda.get_device_properties(device).multi_processor_count
         and 0 < rows
         # The merge reads the local mailbox through int32 element offsets.
         and 2 * degree * rows * heads * _LATENT < 2**31
