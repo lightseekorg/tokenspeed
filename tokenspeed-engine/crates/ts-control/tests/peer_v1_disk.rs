@@ -1106,8 +1106,9 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
     holder.run_to_finish("seed", prefix.clone());
     let other_prefix: Vec<i32> = (200..200 + 2 * PAGE).collect();
     holder.run_to_finish("second-seed", other_prefix.clone());
-    // Push seed out of Device (4 state blocks) and Host (8 state blocks) onto Disk!
-    holder.evict_all_device_and_host(10_000, 8, 12);
+    // Push both seeds out of Device (4 state blocks) and Host (8 state blocks) onto Disk!
+    // With one live State slot per request, 8-page prompts leave the 2-page seed on Device.
+    holder.evict_all_device_and_host(10_000, 4, 24);
 
     // Reader requests `prefix` + 1 new page from TP8 holder.
     let mut prompt = prefix.clone();
