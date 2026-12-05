@@ -57,7 +57,7 @@ _WIDE_CONFIGS = (
     (128, GemmConfig(128, 128, 2, 128, True, "vector")),
     (256, GemmConfig(256, 96, 2, 96, False, "vector")),
     (4096, GemmConfig(256, 192, 2, 32, False, "tma")),
-    (None, GemmConfig(256, 256, 2, 64, True, "tma")),
+    (None, GemmConfig(256, 256, 2, 64, True, "vector")),
 )
 _NARROW_CONFIGS = (
     (256, GemmConfig(64, 32, 1, 32, True, "vector")),
