@@ -184,7 +184,12 @@ def _partial(rows, launch, rank, device, same):
 def _mm8(a, a_s, b, b_s):
     m, k = a.shape
     counters = torch.zeros(
-        max(gluon_mm_mxfp8_decode_num_counters_gfx950(m, b.shape[0], k), 1),
+        max(
+            gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, b.shape[0], k, fp32_scales=False
+            ),
+            1,
+        ),
         dtype=torch.int32,
         device=a.device,
     )
