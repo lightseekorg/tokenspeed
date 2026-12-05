@@ -40,6 +40,7 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_stores
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import _dense_layouts
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16._common import (
     _is_packed_projection_view,
 )
@@ -343,12 +344,15 @@ def gluon_latent_input_decode_nosplit_gfx1250(
     HAS_LINEAR_BETA: gl.constexpr,
     K: gl.constexpr,
     NUM_XCDS: gl.constexpr = 1,
+    PARTITIONED: gl.constexpr = False,
 ):
     """Project one column tile over the whole reduction.
 
     The tile is two ``HALF_N``-row slices of the packed weight: adjacent rows
     for the router and routed regions, and the matching gate and up rows for
     the shared region, so SiTU needs nothing from another workgroup.
+    ``PARTITIONED`` reads A and each slice from split LDS partitions, as
+    ``_dense_layouts`` lays them out.
     """
 
     BLOCK_N: gl.constexpr = 2 * HALF_N
@@ -390,24 +394,17 @@ def gluon_latent_input_decode_nosplit_gfx1250(
         lo_row = pid_n * BLOCK_N
         hi_row = lo_row + HALF_N
 
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        version=3,
-        transposed=True,
-        warp_bases=WARP_BASES,
-        reg_bases=[],
-        instr_shape=[16, 16, 32],
+    layouts: gl.constexpr = _dense_layouts(
+        BLOCK_M, HALF_N, BLOCK_K, WARP_BASES, PARTITIONED
     )
+    shared_layout_a: gl.constexpr = layouts[0]
+    shared_layout_b: gl.constexpr = layouts[1]
+    wmma_layout: gl.constexpr = layouts[2]
     dot_layout_a: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=wmma_layout, k_width=8
     )
     dot_layout_b: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=wmma_layout, k_width=8
-    )
-    shared_layout_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_K, 8]], [BLOCK_M, BLOCK_K], [1, 0]
-    )
-    shared_layout_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_K, 8]], [HALF_N, BLOCK_K], [1, 0]
     )
     a_smem = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_M, BLOCK_K], shared_layout_a
@@ -551,6 +548,7 @@ class _NoSplitConfig:
     num_buffers: int
     warp_bases: tuple[tuple[int, int], ...]
     num_xcds: int = 1
+    partitioned: bool = False
 
 
 def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
@@ -568,6 +566,9 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     The 64- and 128-column tiles stream 128-deep K tiles through an eight-
     and a five-deep ring (1.1x at 65-511 tokens, 288: 24.2 -> 22.4 us); the
     16-column ones keep 256-deep tiles (128-deep: 10-11 -> 14-15 us).
+    Past 320 tokens the 64-row tiles would take a second wave, so 128-row
+    tiles read from partitioned LDS keep one: 1.3x at 352-512 tokens (384:
+    38.9 -> 29.5 us).
     """
     if tokens <= 16:
         return _SmallBatchConfig(16, 256, 8, 2)
@@ -577,7 +578,9 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
         return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)))
     if tokens <= 128:
         return _NoSplitConfig(64, 32, 128, 8, ((0, 1), (1, 0)), _NUM_XCDS)
-    return _NoSplitConfig(64, 64, 128, 5, ((0, 1), (1, 0)), _NUM_XCDS)
+    if tokens <= 320:
+        return _NoSplitConfig(64, 64, 128, 5, ((0, 1), (1, 0)), _NUM_XCDS)
+    return _NoSplitConfig(128, 64, 128, 4, ((0, 1), (1, 0)), _NUM_XCDS, True)
 
 
 def _launch_small_batch(
@@ -661,6 +664,7 @@ def _launch_nosplit(
         HAS_LINEAR_BETA=linear_beta is not None,
         K=_HIDDEN,
         NUM_XCDS=config.num_xcds,
+        PARTITIONED=config.partitioned,
         num_warps=1 << len(config.warp_bases),
         num_stages=1,
         waves_per_eu=0,
