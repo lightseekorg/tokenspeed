@@ -199,10 +199,10 @@ workflows map that to GitHub Actions `continue-on-error`.
 # whole task can fail without blocking the workflow
 optional: true
 
-# only the MI35x 1-GPU entry is non-blocking; other entries of the same
+# only the MI355 1-GPU entry is non-blocking; other entries of the same
 # task still block on failure
 optional:
-  amd-mi35x-1gpu-test: true
+  amd-mi355-1gpu: true
 ```
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
