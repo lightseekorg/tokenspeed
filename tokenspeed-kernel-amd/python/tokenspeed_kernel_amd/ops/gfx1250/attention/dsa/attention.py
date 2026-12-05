@@ -1653,6 +1653,32 @@ def _prepare(
     return q, topk_slots, topk_lens.contiguous()
 
 
+def _dense_out_view(
+    out: torch.Tensor | None,
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    kv_lora_rank: int,
+) -> torch.Tensor | None:
+    """``out`` as the dense kernels' ``[tokens, heads, kv_lora_rank]`` result
+    when they can store into it directly, which spares ``_finish`` a copy,
+    else None."""
+    if (
+        out is not None
+        and out.is_contiguous()
+        and out.device == q.device
+        and out.dtype == (torch.bfloat16 if q.dtype in _FP8_DTYPES else q.dtype)
+        and out.numel() == q.shape[0] * q.shape[1] * kv_lora_rank
+        and all(
+            out.untyped_storage().data_ptr() != tensor.untyped_storage().data_ptr()
+            for tensor in (q, kv_cache, topk_slots, topk_lens)
+        )
+    ):
+        return out.view(q.shape[0], q.shape[1], kv_lora_rank)
+    return None
+
+
 def _finish(result: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
     if out is None:
         return result
@@ -1709,19 +1735,9 @@ def launch_gluon_dsa_decode_gfx1250(
             qk_rope_head_dim=qk_rope_head_dim,
         )
     elif kv_cache is not None:
-        out_view = None
-        if (
-            out is not None
-            and out.is_contiguous()
-            and out.device == q.device
-            and out.dtype == (torch.bfloat16 if q.dtype in _FP8_DTYPES else q.dtype)
-            and out.numel() == q.shape[0] * q.shape[1] * kv_lora_rank
-            and all(
-                out.untyped_storage().data_ptr() != tensor.untyped_storage().data_ptr()
-                for tensor in (q, kv_cache, topk_slots, topk_lens)
-            )
-        ):
-            out_view = out.view(q.shape[0], q.shape[1], kv_lora_rank)
+        out_view = _dense_out_view(
+            out, q, kv_cache, topk_slots, topk_lens, kv_lora_rank
+        )
         is_fp8 = q.dtype == kv_cache.dtype and q.dtype in _FP8_DTYPES
         block_h = _select_decode_block_h(
             num_tokens=q.shape[0],
@@ -1947,6 +1963,7 @@ def launch_gluon_dsa_prefill_gfx1250(
             block_h=16,
             max_seqlen_k=max_seqlen_k,
             split_kv=True,
+            out=_dense_out_view(out, q, kv_cache, topk_slots, topk_lens, kv_lora_rank),
         )
     else:
         raise ValueError("Gluon DSA requires kv_cache or sparse_kv_cache")
