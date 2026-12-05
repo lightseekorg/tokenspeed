@@ -101,7 +101,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         assert num_tokens > 32 and prefix_sum is not None
         fork.events.append("inject_residual")
 
-    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum):
+    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum, attention_mix):
         assert not fork.inside_scope
         assert num_tokens > 32 and shared_partial.shape == hidden.shape
         # The residual is added exactly once: in the branch or here.

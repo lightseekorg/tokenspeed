@@ -4192,8 +4192,13 @@ class KimiLinearMoE(nn.Module):
         if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
             return self.comm.up_proj_ag(routed_latent, shared_shard, prefix_sum)
         else:
+            bank = (
+                attention_mix
+                if isinstance(attention_mix, _AttentionBankPremix)
+                else None
+            )
             return self.comm.up_proj_inject_ar(
-                routed_latent, shared_partial, prefix_sum
+                routed_latent, shared_partial, prefix_sum, attention_mix=bank
             )
 
 
@@ -6042,6 +6047,15 @@ class KimiLinearForCausalLM(BaseCausalLM):
             prepared = moe_comm.prepare(max_num_tokens) or prepared
         if attn_comm is not None:
             prepared = attn_comm.prepare_staged_projection(max_num_tokens) or prepared
+            decode_rows = (
+                global_server_args_dict["max_num_seqs"]
+                // self.mapping.attn.dp_size
+                * _decode_verify_width()
+            )
+            prepared = (
+                attn_comm.prepare_attnres_junction(min(max_num_tokens, decode_rows))
+                or prepared
+            )
         prepared = self._prepare_decode_chain() or prepared
         prepared = self._prepare_moe_tail() or prepared
         return bool(shared_mlps) or prepared
