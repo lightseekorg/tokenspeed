@@ -229,11 +229,12 @@ def _regular_moe(x, x8, x8s, module, shared, gate_w, bias):
 
 
 def _check_boundary(
-    k, boundary, moe, res_out, post_out, comb_out, fn2, scale2, base2, norm2
+    k, boundary, moe, res_out, pre_out, post_out, comb_out, fn2, scale2, base2, norm2
 ):
     """A tail launch's next attention boundary against the regular boundary
     ops: res'' from the regular MoE output and the launch's FFN mixes, the
-    next mixes and x from the launch's res'', x's codes from its x."""
+    next mixes from the launch's res'', x from res'' and the FFN pre (V4.1's
+    shifted collapse), x's codes from its x."""
     res2, pre2, post2, comb2, x2, x8, x8s = boundary
     want_res2 = mhc_post(moe, res_out, post_out.unsqueeze(-1), comb_out)
     exact = (res2 == want_res2).float().mean().item()
@@ -245,7 +246,9 @@ def _check_boundary(
     torch.testing.assert_close(pre2, want_pre2, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(post2, want_post2, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(comb2, want_comb2, rtol=1e-4, atol=1e-5)
-    want_x2 = mhc_apply_pre(res2, pre2, norm_weight=norm2, norm_eps=layer.RMS_EPS)
+    want_x2 = mhc_apply_pre(
+        res2, pre_out, norm_weight=norm2, norm_eps=layer.RMS_EPS
+    )
     torch.testing.assert_close(x2, want_x2, rtol=2**-7, atol=0)
     codes, scales = quantize_fp8(
         x2, granularity="token_group", group_size=32, scale_encoding="ue8m0"
@@ -380,6 +383,7 @@ def _worker(rank, port, rows, chain, same, tail):
                     boundary,
                     want,
                     res_out,
+                    pre_out,
                     post_out,
                     comb_out,
                     fn2,
