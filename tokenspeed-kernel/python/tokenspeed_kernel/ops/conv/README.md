@@ -42,6 +42,13 @@ It loads its request metadata and pre-chunk ring taps before that wait; it follo
 
 ## Prefill convolution writing q, k and v
 
+`store_causal_conv_checkpoints` writes an intermediate window directly from
+packed input rows and the request's prior cached window. A checkpoint fewer
+than one window into a chunk takes its leading taps from that prior state;
+it must never read the preceding packed request or wrap negative indices.
+Padding destinations are skipped, and strided inputs and state pools need no
+layout copy.
+
 `causal_conv1d_qkv_fn` is `causal_conv1d_fn` for a packed `[q | k | v]` channel layout.
 It writes the output to contiguous `[tokens, key_dim]`, `[tokens, key_dim]` and `[tokens, value_dim]` rows instead of packed rows.
 The values are the ones the packed output followed by the GDN q/k/v split pass would hold, bit for bit, and the conv state update is the same.

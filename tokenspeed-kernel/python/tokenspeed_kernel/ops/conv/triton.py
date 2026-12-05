@@ -37,7 +37,7 @@ kernels are re-exported for the conv package entry points.
 import functools
 
 import torch
-from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.gdn.triton import (
     CausalConv1dPrefillMetadata,
 )
@@ -77,6 +77,7 @@ __all__ = [
     "triton_causal_conv1d_prefill_qkv",
     "triton_causal_conv1d_prefill_qkv_rows",
     "triton_causal_conv1d_update",
+    "triton_store_causal_conv_checkpoints",
 ]
 
 _CONV_DTYPES = {torch.bfloat16, torch.float16, torch.float32}
@@ -87,6 +88,114 @@ _PREFILL_BLOCK_CHANNELS = 256
 PREFILL_QKV_CHANNEL_MULTIPLE = _PREFILL_BLOCK_CHANNELS
 # Channels per program of the gfx950 q/k/v prefill: two per lane of one wave.
 _ROWS_BLOCK_CHANNELS = 128
+
+
+@triton.jit(
+    do_not_specialize=["num_blocks"],
+    do_not_specialize_on_alignment=[
+        "starts",
+        "rows",
+        "ends",
+        "sources",
+        "destinations",
+    ],
+)
+def _store_causal_conv_checkpoints_kernel(
+    x,
+    states,
+    starts,
+    rows,
+    ends,
+    sources,
+    destinations,
+    num_blocks,
+    x_stride_token,
+    x_stride_channel,
+    state_stride_block,
+    state_stride_channel,
+    state_stride_position,
+    CHANNELS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    checkpoint = tl.program_id(0).to(tl.int64)
+    feature = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    destination = tl.load(destinations + checkpoint).to(tl.int64)
+    valid = (destination > 0) & (destination < num_blocks)
+    row = tl.load(rows + checkpoint, mask=valid, other=0).to(tl.int64)
+    start = tl.load(starts + row, mask=valid, other=0).to(tl.int64)
+    end = tl.load(ends + checkpoint, mask=valid, other=0).to(tl.int64)
+    source = tl.load(sources + row, mask=valid, other=0).to(tl.int64)
+    channel, position = feature // WINDOW, end - WINDOW + feature % WINDOW
+    live = valid & (channel < CHANNELS)
+    from_input = position >= start
+    value = tl.load(
+        x + position * x_stride_token + channel * x_stride_channel,
+        mask=live & from_input,
+        other=0,
+    )
+    old = tl.load(
+        states
+        + source * state_stride_block
+        + channel * state_stride_channel
+        + (WINDOW + position - start) * state_stride_position,
+        mask=live & ~from_input & (source > 0) & (source < num_blocks),
+        other=0,
+    )
+    value = tl.where(from_input, value, old)
+    tl.store(
+        states
+        + destination * state_stride_block
+        + channel * state_stride_channel
+        + (feature % WINDOW) * state_stride_position,
+        value,
+        mask=live,
+    )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@register_kernel(
+    "conv",
+    "store_checkpoints",
+    name="triton_store_causal_conv_checkpoints",
+    solution="triton",
+    signatures=format_signatures("x", "dense", _CONV_DTYPES),
+    priority=Priority.PORTABLE,
+)
+def triton_store_causal_conv_checkpoints(
+    x,
+    states,
+    starts,
+    rows,
+    ends,
+    sources,
+    destinations,
+):
+    enable_pdl = pdl_enabled()
+    channels, window = states.shape[1:]
+    _store_causal_conv_checkpoints_kernel[
+        (destinations.numel(), triton.cdiv(channels * window, 256))
+    ](
+        x,
+        states,
+        starts,
+        rows,
+        ends,
+        sources,
+        destinations,
+        states.shape[0],
+        *x.stride(),
+        *states.stride(),
+        CHANNELS=channels,
+        WINDOW=window,
+        BLOCK=256,
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
 
 
 @functools.cache

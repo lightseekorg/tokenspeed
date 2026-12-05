@@ -43,6 +43,7 @@ from tokenspeed_kernel.signature import (
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     KdaPrefillPlan,
     build_kda_prefill_plan,
+    kda_prefill_checkpoint_plan,
     refresh_kda_prefill_plan,
 )
 
@@ -979,6 +980,7 @@ __all__ = [
     "resolve_kda_batched_retained_prepare",
     "kda_retained_supported",
     "build_kda_prefill_plan",
+    "kda_prefill_checkpoint_plan",
     "kda_prefill_takes_plan",
     "refresh_kda_prefill_plan",
     "kda_recurrent_layout",

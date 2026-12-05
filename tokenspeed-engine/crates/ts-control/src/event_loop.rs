@@ -468,7 +468,7 @@ impl Ranks {
 /// The scheduler's load as reported with each output batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Load {
-    /// Requests admitted and not ended.
+    /// Registered requests outside the scheduler's waiting queue.
     pub num_running: i64,
     /// Requests awaiting admission.
     pub num_waiting: i64,
@@ -1298,6 +1298,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         } else {
             busy |= self.shared_l2_round()?;
+            self.send_outputs_and_load(Vec::new());
             let allow_prefill = self.prefill_delay_allows_prefill();
             busy |= self.plan_and_dispatch(
                 &mut stop,
@@ -1342,31 +1343,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let retirement_id = self.issue_replay_retirement();
             self.data_plane.release(&released, retirement_id)?;
         }
-        if self.owns_frontend() {
-            let sizes = self.scheduler.sizes();
-            let load = Load {
-                num_running: self.outputs.num_running() as i64,
-                num_waiting: sizes.waiting as i64,
-                kv_active_pages: i64::from(self.active_pages()),
-                kv_total_pages: self.config.kv_total_pages,
-                kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
-                num_resident_tokens: self.outputs.num_resident_tokens(),
-                num_waiting_uncached_tokens: sizes.pending_prefill_tokens,
-            };
-            // Silent aborts must refresh load immediately; periodic heartbeats
-            // also keep an idle engine's load snapshot fresh at its frontend.
-            if !outputs.is_empty()
-                || self.reported_load != Some(load)
-                || self
-                    .last_load_report
-                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
-            {
-                let _span = profile::span("Frontend::send");
-                self.frontend.send(outputs, load);
-                self.reported_load = Some(load);
-                self.last_load_report = Some(Instant::now());
-            }
-        }
+        self.send_outputs_and_load(outputs);
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
         let replies = self.controls.take_replies();
@@ -1379,6 +1356,37 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             held_spans.keep();
         }
         Ok(stop)
+    }
+
+    fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) {
+        if !self.owns_frontend() {
+            return;
+        }
+        let sizes = self.scheduler.sizes();
+        let load = Load {
+            num_running: self
+                .outputs
+                .num_running()
+                .checked_sub(sizes.waiting)
+                .expect("waiting requests must be registered") as i64,
+            num_waiting: sizes.waiting as i64,
+            kv_active_pages: i64::from(self.active_pages()),
+            kv_total_pages: self.config.kv_total_pages,
+            kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
+            num_resident_tokens: self.outputs.num_resident_tokens(),
+            num_waiting_uncached_tokens: sizes.pending_prefill_tokens,
+        };
+        if !outputs.is_empty()
+            || self.reported_load != Some(load)
+            || self
+                .last_load_report
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            let _span = profile::span("Frontend::send");
+            self.frontend.send(outputs, load);
+            self.reported_load = Some(load);
+            self.last_load_report = Some(Instant::now());
+        }
     }
 
     /// The round's plan, dispatched, and the forwards older than the

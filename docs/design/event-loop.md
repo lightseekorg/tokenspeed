@@ -867,6 +867,11 @@ flight, and satisfying it meant draining the whole queue — under PP,
 emptying the chunk pipeline every time a prompt finished prefill. The
 dependency was real. The right fix was upstream, not a drain.
 
+A Prefill result's completion fence covers target and drafter KV writes.
+Once that result commits, the native host publishes its remote decode on
+the control thread, ahead of the forward FIFO. Decode receives still wait
+for destination preparation on the forward thread.
+
 Depth ≥ 1 also means the loop plans a round *before* the previous round's
 commit, so a batch can contain a request that commit is about to finish.
 Anything the data plane frees when a request ends — its grammar matcher, its
@@ -2002,8 +2007,13 @@ L3 store (the flush would delete its shared namespace) and a shared L2 pool
 
 ## Frontend load reports
 
-After the round's scheduler mutations and releases, the replica's frontend owner
-publishes its current request and cache load. Token outputs carry that snapshot;
+Running and waiting counts are disjoint: running excludes the scheduler's
+waiting queue, so their sum is the output processor's live request count.
+After ingress and shared-L2 lookups, the replica's frontend owner publishes its
+current request and cache load before planning can wait for a forward. This lets
+routing replace full-prompt dispatch estimates with cache-adjusted pending work
+while the device runs. After the round's scheduler mutations and releases,
+token outputs carry the updated snapshot;
 a changed snapshot is also sent in an empty output batch. Client cancellation
 can reap the final request without producing a final token, so reporting only
 nonempty outputs would leave routing and drain checks with a stale running
@@ -2015,9 +2025,12 @@ far inside the three seconds the frontend considers a report fresh.
 Token counts are independent of allocator occupancy. `num_resident_tokens`
 sums prompt plus committed output tokens over the output processor's live
 requests. `num_waiting_uncached_tokens` sums waiting prompts less the cache
-hit observed by their last admission probe, plus unscheduled local prefill
-tokens. Before the first probe a waiting prompt counts in full; reporting
-does not trigger a probe, and admission always rechecks cache residency.
+hit observed by cache lookup or admission, plus unscheduled local prefill
+tokens. Without shared L2, a local-prefill request's submission probes its
+local cache prefix once. With shared L2, the existing Device probe and the pool's
+answer update the estimate before admission; only a usable checkpoint hit
+counts, never KV coverage without its state. Reporting does not trigger a
+probe or claim cache pages, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 

@@ -257,6 +257,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         swap_ab: bool,
         mask_padding: bool,
         adaptive_n: bool,
+        offset_output_rows: bool,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -280,6 +281,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         if adaptive_n and not swap_ab:
             raise ValueError("Adaptive route widths require swapped operands")
         self.adaptive_n = adaptive_n
+        self.offset_output_rows = offset_output_rows
         self.native_columns = (
             tuple(range(64, mma_tiler_mn[1] + 1, 16))
             if adaptive_n
@@ -610,6 +612,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         output_scales: cute.Tensor,
         gather_indices: cute.Tensor,
         route_input_rows: cute.Tensor,
+        output_row_offset: cute.Tensor,
         source_rows: cutlass.Int64,
         tile_idx_to_group_idx: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
@@ -863,8 +866,22 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 self.epi_tile,
             )
         # Compute grid size
+        grid_c = c
+        if cutlass.const_expr(self.offset_output_rows):
+            grid_c = cute.make_tensor(
+                c.iterator,
+                cute.make_ordered_layout(
+                    (
+                        cute.size(c.shape[0]),
+                        cutlass.Int64(route_input_rows.shape[0])
+                        * self.cta_tile_shape_mnk[1],
+                        1,
+                    ),
+                    order=(0, 1, 2),
+                ),
+            )
         self.tile_sched_params, grid = self._compute_grid(
-            c,
+            grid_c,
             self.cta_tile_shape_mnk,
             self.cluster_shape_mn,
             max_active_clusters,
@@ -969,6 +986,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             output_scales,
             gather_indices,
             route_input_rows,
+            output_row_offset,
             a,
             sfa,
             source_rows,
@@ -1291,6 +1309,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         output_scales: cute.Tensor,
         gather_indices: cute.Tensor,
         route_input_rows: cute.Tensor,
+        output_row_offset: cute.Tensor,
         source_a: cute.Tensor,
         source_sfa: cute.Tensor,
         source_rows: cutlass.Int64,
@@ -1543,6 +1562,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         )
 
         # (bM, bN, loopM, loopN, loopL)
+        if cutlass.const_expr(self.offset_output_rows and not self.fuse_situ):
+            mC_mnl = cute.domain_offset(
+                (0, cutlass.Int64(output_row_offset[0]), 0), mC_mnl
+            )
         gC_mnl = cute.local_tile(
             mC_mnl, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
         )
@@ -2583,6 +2606,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 + real_group * 64
                                 + epi_tidx // 2
                             )
+                            if cutlass.const_expr(self.offset_output_rows):
+                                row += cutlass.Int64(output_row_offset[0])
                             if gather_indices[row] >= 0 and column < output_width:
                                 for j in cutlass.range_constexpr(32):
                                     up_reg[j] = scratch[
@@ -3219,6 +3244,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         route_input_rows_ptr: cute.Pointer,
         source_rows: cutlass.Int64,
         c_ptr: cute.Pointer,
+        output_row_offset_ptr: cute.Pointer,
+        output_capacity: cutlass.Int64,
         tile_idx_to_group_idx_ptr: cute.Pointer,
         num_non_exiting_tiles_ptr: cute.Pointer,
         m: cutlass.Int64,
@@ -3258,7 +3285,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             a_sf = cute.make_tensor(b_sf_ptr, cute.make_layout((1,)))
             b_sf = cute.make_tensor(a_sf_ptr, cute.make_layout((1,)))
             c = cute.make_tensor(
-                c_ptr, cute.make_ordered_layout((n, m, 1), order=(0, 1, 2))
+                c_ptr,
+                cute.make_ordered_layout((n, output_capacity, 1), order=(0, 1, 2)),
             )
         output_scales = cute.make_tensor(c_sf_ptr, cute.make_layout((m * n // 64,)))
         gather_rows = m if cutlass.const_expr(self.fuse_situ) else source_rows
@@ -3267,6 +3295,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         )
         route_input_rows = cute.make_tensor(
             route_input_rows_ptr, cute.make_layout((num_tiles,))
+        )
+        output_row_offset = cute.make_tensor(
+            output_row_offset_ptr, cute.make_layout((1,))
         )
         tile_idx_to_group_idx = cute.make_tensor(
             tile_idx_to_group_idx_ptr, layout=cute.make_layout((num_tiles,))
@@ -3283,6 +3314,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             output_scales,
             gather_indices,
             route_input_rows,
+            output_row_offset,
             source_rows,
             tile_idx_to_group_idx,
             num_non_exiting_tiles,

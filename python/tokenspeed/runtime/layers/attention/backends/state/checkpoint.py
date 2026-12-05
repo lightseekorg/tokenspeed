@@ -45,6 +45,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 
@@ -62,10 +63,22 @@ __all__ = [
     "STATE_LIVE_SLOT",
     "STATE_TABLE_SLOTS",
     "InForwardStateCheckpoints",
+    "StateCheckpointOutputs",
+    "ExactStateCheckpointOutputs",
     "compute_state_block_indices",
     "in_forward_state_checkpoints",
     "scan_checkpoint_plan",
 ]
+
+
+class StateCheckpointOutputs(Protocol):
+    @property
+    def states(self) -> torch.Tensor: ...
+
+
+@dataclass(frozen=True)
+class ExactStateCheckpointOutputs:
+    states: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -86,7 +99,7 @@ class InForwardStateCheckpoints:
     Args:
         rows: Host int64 batch rows that write a checkpoint.
         offsets: Host int64 tokens of each such row's chunk before its
-            checkpoint (a positive multiple of the prefix page).
+            checkpoint (a positive offset supported by its producer).
         device_rows: Device int64 mirror of ``rows`` for device-side indexing.
         device_offsets: Device int64 copy of ``offsets``.
         token_index: Device int64 packed-input index of the first token after

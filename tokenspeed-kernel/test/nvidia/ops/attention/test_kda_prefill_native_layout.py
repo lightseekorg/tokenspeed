@@ -27,10 +27,15 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaPrefillCapacity,
     build_kda_prefill_plan,
     kda_paged_prefill,
+    kda_prefill_checkpoint_plan,
     kda_prefill_takes_plan,
     refresh_kda_prefill_plan,
 )
-from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import _kda_prefill_plan
+from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
+    _kda_checkpoint_plan,
+    _kda_prefill_plan,
+    warm_kda_prefill_plan,
+)
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
 HEADS, DIM = 12, 128
@@ -384,3 +389,46 @@ def test_plan_rejects_state_other_than_128x128(native_cuda, heads):
     plan = build_kda_prefill_plan(bounds, heads=heads, layers=1)
     with pytest.raises(ValueError, match="128x128 state"):
         _actual(inputs, state, bounds, cpu, "v_major", plan)
+
+
+def test_persistent_checkpoint_handoffs_preserve_sparse_rows_without_compiling(
+    native_cuda,
+):
+    heads = 96
+    warm_kda_prefill_plan(heads)
+    for sequences in (1, 3, 33):
+        lengths = [65 + (row * 71) % 320 for row in range(sequences)]
+        inputs, state, bounds, cpu = _inputs("cuda", lengths, heads=heads)
+        base = build_kda_prefill_plan(bounds, heads=heads, layers=2)
+        if not base.persistent:
+            pytest.skip("device has too many SMs for this persistent shape")
+        rows = list(range(0, sequences, 2))
+        cuts = [(lengths[row] // 2) // 32 * 32 for row in rows]
+        offsets = torch.full((sequences,), -1, dtype=torch.int32, device="cuda")
+        indices = torch.full_like(offsets, -1)
+        offsets[rows] = torch.tensor(cuts, device="cuda", dtype=torch.int32)
+        indices[rows] = torch.arange(len(rows), device="cuda", dtype=torch.int32)
+        with assert_no_triton_compile(_kda_checkpoint_plan):
+            plan = kda_prefill_checkpoint_plan(
+                base,
+                checkpoint_offsets=offsets,
+                checkpoint_indices=indices,
+                num_checkpoints=len(rows),
+            )
+        expected = _actual(inputs, state, bounds, cpu, "v_major", base)
+        actual = _actual(inputs, state, bounds, cpu, "v_major", plan)
+        assert torch.equal(actual.out, expected.out)
+        assert torch.equal(actual.final_state, expected.final_state)
+        captured = plan.handoffs[: len(rows) * heads].view(len(rows), heads, DIM, DIM)
+        for index, (row, cut) in enumerate(zip(rows, cuts, strict=True)):
+            begin = int(cpu[row])
+            prefix = tuple(tensor[:, begin : begin + cut] for tensor in inputs[:5])
+            host = torch.tensor([0, cut], dtype=torch.int64)
+            reference = _actual(
+                (*prefix, *inputs[5:]),
+                state[row : row + 1],
+                host.cuda(),
+                host,
+                "v_major",
+            )
+            assert torch.equal(captured[index : index + 1], reference.final_state)

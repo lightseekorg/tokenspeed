@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     mla_absorb_rope_set_kv_buffer,
     mla_query_absorb_folds,
 )
+from tokenspeed_kernel.ops.attention.mla import select_mla_query_fp8_kernel
 from tokenspeed_kernel.ops.attention.prologue import mla_prologue_kernel
 from tokenspeed_kernel.ops.attention.prologue.checks import check_mla_request
 from tokenspeed_kernel.ops.attention.prologue.types import (
@@ -1499,11 +1500,23 @@ class GlmDsaSparseAttentionMixin:
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
         shape = (num_tokens, self.num_local_heads, rank + self.qk_rope_head_dim)
-        query = torch.empty(
-            shape, dtype=torch.float8_e4m3fn if fp8 else q.dtype, device=q.device
-        )
+        projected = None
+        if fp8 and self.absorption_kernel_plan is None:
+            weight = self.w_kc.transpose(1, 2)
+            projection = select_mla_query_fp8_kernel(q, weight, self.qk_rope_head_dim)
+            if projection is not None:
+                projected = projection(q, weight, self.qk_rope_head_dim)
+        if projected is None:
+            query = torch.empty(
+                shape, dtype=torch.float8_e4m3fn if fp8 else q.dtype, device=q.device
+            )
+        else:
+            query, q_pe = projected
         mla_absorb = None
-        if self.absorption_kernel_plan is None and mla_query_absorb_folds(
+        if projected is not None:
+            prologue_query = query
+            nope_source, rope_out = None, query[..., rank:]
+        elif self.absorption_kernel_plan is None and mla_query_absorb_folds(
             q_nope, self.w_kc
         ):
             # The check reads the layout of the BF16 query mla_prologue takes,

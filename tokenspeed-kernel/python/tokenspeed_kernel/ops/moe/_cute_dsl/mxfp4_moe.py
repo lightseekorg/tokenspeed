@@ -73,6 +73,7 @@ def _route_offsets(
     EXPERTS: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE_M: tl.constexpr,
+    ADAPTIVE_TILES: tl.constexpr,
 ):
     expert = tl.arange(0, BLOCK)
     shard = tl.arange(0, SHARDS)
@@ -82,8 +83,40 @@ def _route_offsets(
         other=0,
     )
     counts = tl.sum(shard_counts, 0)
-    padded = tl.cdiv(counts, TILE_M) * TILE_M
-    offsets = tl.cumsum(padded) - padded
+    if ADAPTIVE_TILES:
+        padded192 = tl.cdiv(counts, 192) * 192
+        padded256 = tl.cdiv(counts, 256) * 256
+        use192 = padded192 < padded256
+        narrow = tl.where(use192, padded192, 0)
+        wide = tl.where(use192, 0, padded256)
+        narrow_rows = tl.sum(narrow)
+        # Both regions start on a complete 128-row scale atom.
+        wide_start = tl.cdiv(narrow_rows, 384) * 384
+        offsets = tl.where(
+            use192,
+            tl.cumsum(narrow) - narrow,
+            wide_start + tl.cumsum(wide) - wide,
+        )
+        total = wide_start + tl.sum(wide)
+        tl.store(Count + 4, wide_start)
+        tl.store(Count + 8, narrow_rows)
+        tl.store(TileCount, narrow_rows // 192)
+        tl.store(TileCount + 4, tl.sum(wide) // 256)
+        tl.store(TileCount + 8, 0)
+        tl.store(TileCount + 12, wide_start)
+        tl.store(Fc2TileCount, narrow_rows // 192)
+        tl.store(Fc2TileCount + 4, tl.sum(wide) // 256)
+        tl.store(Fc2TileCount + 8, 0)
+        tl.store(Fc2TileCount + 12, wide_start)
+        fc2_offsets = offsets
+    else:
+        padded = tl.cdiv(counts, TILE_M) * TILE_M
+        offsets = tl.cumsum(padded) - padded
+        total = tl.sum(padded)
+        tl.store(TileCount, total // TILE_M)
+        fc2_padded = tl.cdiv(counts, FC2_TILE_ROWS) * FC2_TILE_ROWS
+        tl.store(Fc2TileCount, tl.sum(fc2_padded) // FC2_TILE_ROWS)
+        fc2_offsets = tl.cumsum(fc2_padded) - fc2_padded
     # Shards share each expert's padding; only their live rows get separate ranges.
     shard_offsets = tl.cumsum(shard_counts, 0) - shard_counts
     tl.store(
@@ -91,12 +124,8 @@ def _route_offsets(
         offsets[None, :] + shard_offsets,
         expert[None, :] < EXPERTS,
     )
-    total = tl.sum(padded)
     tl.store(Count, total)
-    tl.store(TileCount, total // TILE_M)
-    fc2_padded = tl.cdiv(counts, FC2_TILE_ROWS) * FC2_TILE_ROWS
-    tl.store(Fc2Offsets + expert, tl.cumsum(fc2_padded) - fc2_padded, expert < EXPERTS)
-    tl.store(Fc2TileCount, tl.sum(fc2_padded) // FC2_TILE_ROWS)
+    tl.store(Fc2Offsets + expert, fc2_offsets, expert < EXPERTS)
 
 
 @triton.jit(do_not_specialize=["routes"])
@@ -139,12 +168,15 @@ def _route_scatter(
 @triton.jit(do_not_specialize=["routes", "rows"])
 def _route_tiles(
     Counts,
+    Count,
     Offsets,
     Experts,
     Fc2Offsets,
     Fc2Experts,
     Fc2InputRows,
     Gather,
+    WideExperts,
+    WideInputRows,
     routes,
     rows,
     TOP_K: tl.constexpr,
@@ -152,79 +184,140 @@ def _route_tiles(
     SHARDS: tl.constexpr,
     EXPERTS: tl.constexpr,
     TILE_M: tl.constexpr,
+    ADAPTIVE_TILES: tl.constexpr,
 ):
     expert = tl.program_id(0)
     shard = tl.arange(0, SHARDS)
     count = tl.sum(tl.load(Counts + shard * EXPERTS + expert))
-    start = tl.load(Offsets + expert) // TILE_M
-    tiles = tl.cdiv(count, TILE_M)
+    if ADAPTIVE_TILES:
+        use192 = tl.cdiv(count, 192) * 192 < tl.cdiv(count, 256) * 256
+        tile_rows = tl.where(use192, 192, 256)
+        region_start = tl.where(use192, 0, tl.load(Count + 4))
+        if use192:
+            expert_output = Experts
+            input_output = Fc2InputRows
+        else:
+            expert_output = WideExperts
+            input_output = WideInputRows
+    else:
+        tile_rows = TILE_M
+        region_start = 0
+        expert_output = Experts
+    fc2_tile_rows = tile_rows if ADAPTIVE_TILES else FC2_TILE_ROWS
+    row_start = tl.load(Offsets + expert).to(tl.int64)
+    start = (row_start - region_start) // tile_rows
+    tiles = tl.cdiv(count, tile_rows)
     lane = tl.arange(0, 128)
     for base in range(0, tiles, 128):
-        tl.store(Experts + start + base + lane, expert, base + lane < tiles)
+        tl.store(expert_output + start + base + lane, expert, base + lane < tiles)
+        if ADAPTIVE_TILES:
+            tl.store(
+                input_output + start + base + lane,
+                (row_start + (base + lane).to(tl.int64) * tile_rows).to(tl.int32),
+                base + lane < tiles,
+            )
     # Only the expert tail needs a padding sentinel; live rows were scattered.
-    padding = count + tl.arange(0, triton.next_power_of_2(TILE_M))
+    padding = count + tl.arange(
+        0, 256 if ADAPTIVE_TILES else triton.next_power_of_2(TILE_M)
+    )
     tl.store(
-        Gather + start.to(tl.int64) * TILE_M + padding,
+        Gather + row_start + padding,
         -1,
-        padding < tiles * TILE_M,
+        padding < tiles * tile_rows,
     )
     if expert == EXPERTS - 1:
         for tail in range(2):
-            tail_row = start.to(tl.int64) * TILE_M + tiles * TILE_M + tail * 128 + lane
+            tail_row = tl.load(Count).to(tl.int64) + tail * 128 + lane
             tl.store(Gather + tail_row, -1, tail_row < rows)
-    fc2_start = tl.load(Fc2Offsets + expert) // FC2_TILE_ROWS
-    fc2_tiles = tl.cdiv(count, FC2_TILE_ROWS)
-    for base in range(0, fc2_tiles, 128):
-        tile = base + lane
-        tl.store(Fc2Experts + fc2_start + tile, expert, tile < fc2_tiles)
-        tl.store(
-            Fc2InputRows + fc2_start + tile,
-            start * TILE_M + tile * FC2_TILE_ROWS,
-            tile < fc2_tiles,
-        )
+            if ADAPTIVE_TILES:
+                gap_row = tl.load(Count + 8).to(tl.int64) + tail * 128 + lane
+                tl.store(Gather + gap_row, -1, gap_row < tl.load(Count + 4))
+    if not ADAPTIVE_TILES:
+        fc2_start = tl.load(Fc2Offsets + expert) // fc2_tile_rows
+        fc2_tiles = tl.cdiv(count, fc2_tile_rows)
+        for base in range(0, fc2_tiles, 128):
+            tile = base + lane
+            tl.store(Fc2Experts + fc2_start + tile, expert, tile < fc2_tiles)
+            tl.store(
+                Fc2InputRows + fc2_start + tile,
+                (row_start + tile.to(tl.int64) * fc2_tile_rows).to(tl.int32),
+                tile < fc2_tiles,
+            )
 
 
 def sort_routes(
-    topk_ids, experts, counts, cursors, *, fc2_tile_rows: int, fc1_tile_rows: int
+    topk_ids,
+    experts,
+    counts,
+    cursors,
+    *,
+    fc2_tile_rows: int,
+    fc1_tile_rows: int,
+    adaptive_tiles: bool,
 ):
     """Build source-token and inverse-output maps from precomputed route counts.
 
     ``counts`` is [shards, experts], with source token ``t`` counted in
     shard ``t % shards``. ``cursors`` has the same number of elements and
     is zero-initialized per-invocation scatter working storage.
+    Adaptive tiles choose 192 or 256 rows per expert on GPU. Each geometry has
+    separate tile tables and 16-byte-aligned counts and output-row offsets.
     """
     ids = topk_ids.to(torch.int32).contiguous()
     routes = ids.numel()
+    if adaptive_tiles and (fc1_tile_rows, fc2_tile_rows) != (256, 256):
+        raise ValueError("adaptive route tiles require 256-row capacity bounds")
     # Routing indices and padded row counts are int32; byte offsets in the
     # GEMMs remain int64. Leave room for both rounding and expert tails.
-    if routes > (2**31 - 1) - (experts + 1) * 384:
+    if routes > (2**31 - 1) - (experts + 1) * (768 if adaptive_tiles else 384):
         raise ValueError("padded MoE route count exceeds int32")
     capacity = min(routes * fc1_tile_rows, routes + experts * (fc1_tile_rows - 1))
+    if adaptive_tiles:
+        capacity += 384
     # The allocation also contains complete 128-row scale atoms. An odd
     # number of 192-row route tiles would otherwise leave a partial atom.
-    row_alignment = lcm(fc1_tile_rows, _TILE_M)
+    row_alignment = 768 if adaptive_tiles else lcm(fc1_tile_rows, _TILE_M)
     rows = triton.cdiv(capacity, row_alignment) * row_alignment
     fc2_rows = (
-        triton.cdiv(
-            min(routes * fc2_tile_rows, routes + experts * (fc2_tile_rows - 1)),
-            fc2_tile_rows,
+        rows
+        if adaptive_tiles
+        else (
+            triton.cdiv(
+                min(routes * fc2_tile_rows, routes + experts * (fc2_tile_rows - 1)),
+                fc2_tile_rows,
+            )
+            * fc2_tile_rows
         )
-        * fc2_tile_rows
     )
     fc2_offsets = torch.empty(experts, dtype=torch.int32, device=ids.device)
-    fc2_tile_count = torch.empty(1, dtype=torch.int32, device=ids.device)
+    count_size = 16 if adaptive_tiles else 1
+    fc2_tile_count = torch.empty(count_size, dtype=torch.int32, device=ids.device)
     fc2_experts = torch.empty(
-        fc2_rows // fc2_tile_rows, dtype=torch.int32, device=ids.device
+        fc2_rows // (192 if adaptive_tiles else fc2_tile_rows),
+        dtype=torch.int32,
+        device=ids.device,
     )
     fc2_input_rows = torch.empty_like(fc2_experts)
     inverse = torch.empty(routes, dtype=torch.int32, device=ids.device)
     offsets = torch.empty_like(counts)
-    count = torch.empty(1, dtype=torch.int32, device=ids.device)
+    count = torch.empty(count_size, dtype=torch.int32, device=ids.device)
     tile_count = torch.empty_like(count)
     gather_indices = torch.empty(rows, dtype=torch.int32, device=ids.device)
     expert_ids = torch.empty(
-        rows // fc1_tile_rows, dtype=torch.int32, device=ids.device
+        rows // (192 if adaptive_tiles else fc1_tile_rows),
+        dtype=torch.int32,
+        device=ids.device,
     )
+    if adaptive_tiles:
+        expert_ids = (
+            expert_ids,
+            torch.empty(rows // 256, dtype=torch.int32, device=ids.device),
+        )
+        fc2_experts = expert_ids
+        fc2_input_rows = (
+            fc2_input_rows,
+            torch.empty(rows // 256, dtype=torch.int32, device=ids.device),
+        )
     _route_offsets[(1,)](
         counts,
         offsets,
@@ -237,6 +330,7 @@ def sort_routes(
         experts,
         triton.next_power_of_2(experts),
         fc1_tile_rows,
+        adaptive_tiles,
     )
     _route_scatter[(triton.cdiv(routes, 256),)](
         ids,
@@ -253,12 +347,15 @@ def sort_routes(
     )
     _route_tiles[(experts,)](
         counts,
+        count,
         offsets,
-        expert_ids,
+        expert_ids[0] if adaptive_tiles else expert_ids,
         fc2_offsets,
-        fc2_experts,
-        fc2_input_rows,
+        fc2_experts[0] if adaptive_tiles else fc2_experts,
+        fc2_input_rows[0] if adaptive_tiles else fc2_input_rows,
         gather_indices,
+        expert_ids[1] if adaptive_tiles else expert_ids,
+        fc2_input_rows[1] if adaptive_tiles else fc2_input_rows,
         routes,
         rows,
         ids.shape[1],
@@ -266,6 +363,7 @@ def sort_routes(
         counts.shape[0],
         experts,
         fc1_tile_rows,
+        adaptive_tiles,
     )
     return (
         gather_indices,
@@ -453,6 +551,7 @@ def _gemm_compiled(
     k: int,
     swap_ab: bool,
     route_tile_rows: int,
+    offset_output_rows: bool,
 ):
     import cuda.bindings.driver as cuda
     import cutlass
@@ -484,6 +583,7 @@ def _gemm_compiled(
         swap_ab=swap_ab,
         mask_padding=swap_ab and situ is None and k >= 1024,
         adaptive_n=swap_ab and route_tile_rows in (192, 256),
+        offset_output_rows=offset_output_rows,
     )
 
     def ptr(dtype):
@@ -507,6 +607,8 @@ def _gemm_compiled(
             if situ is not None or output_dtype == torch.float32
             else cutlass.BFloat16
         ),
+        ptr(cutlass.Int32),
+        cutlass.Int64(128),
         ptr(cutlass.Int32),
         ptr(cutlass.Int32),
         cutlass.Int64(128),
@@ -537,6 +639,7 @@ def grouped_gemm(
     route_input_rows: torch.Tensor | None,
     swap_ab: bool,
     route_tile_rows: int,
+    output_row_offset: torch.Tensor | None = None,
 ):
     """Run the grouped GEMM, optionally fusing SiTU and MXFP8 output scales.
 
@@ -546,6 +649,8 @@ def grouped_gemm(
     ``route_tile_rows`` selects 128/256 rows with original operands or
     64/192/256 with swapped operands. Swapped GEMMs require
     ``route_input_rows`` to locate input groups.
+    ``output_row_offset`` optionally supplies a GPU scalar offset into the
+    output arena; omitting it starts at row zero.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -573,7 +678,15 @@ def grouped_gemm(
     if k != 2 * half_k:
         raise ValueError("MXFP8 activation and MXFP4 weight K dimensions differ")
     _gemm_compiled(
-        a.device.index, enable_pdl, output.dtype, situ, n, k, swap_ab, route_tile_rows
+        a.device.index,
+        enable_pdl,
+        output.dtype,
+        situ,
+        n,
+        k,
+        swap_ab,
+        route_tile_rows,
+        output_row_offset is not None,
     )(
         ptr(a, cutlass.Float8E4M3FN),
         ptr(weight, cutlass.Float4E2M1FN),
@@ -596,12 +709,62 @@ def grouped_gemm(
                 else cutlass.BFloat16
             ),
         ),
+        ptr(
+            output_row_offset if output_row_offset is not None else count, cutlass.Int32
+        ),
+        output.shape[0],
         ptr(expert_ids, cutlass.Int32),
         ptr(count, cutlass.Int32),
         m,
         experts,
         cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream),
     )
+
+
+def _grouped_gemm_tiles(
+    a,
+    a_sf,
+    weight,
+    weight_sf,
+    expert_ids,
+    counts,
+    output,
+    *,
+    enable_pdl: bool,
+    situ: tuple[float, float] | None,
+    output_scales: torch.Tensor | None,
+    gather_indices: torch.Tensor,
+    route_input_rows: torch.Tensor | None,
+    swap_ab: bool,
+    route_tile_rows: tuple[int, ...],
+):
+    for index, tile_rows in enumerate(route_tile_rows):
+        ids = expert_ids
+        input_rows = route_input_rows
+        if len(route_tile_rows) > 1:
+            ids = ids[index]
+            input_rows = input_rows[index]
+        grouped_gemm(
+            a,
+            a_sf,
+            weight,
+            weight_sf,
+            ids,
+            counts[index * 4 : index * 4 + 1],
+            output,
+            enable_pdl=enable_pdl,
+            situ=situ,
+            output_scales=output_scales,
+            gather_indices=gather_indices,
+            route_input_rows=input_rows,
+            swap_ab=swap_ab,
+            route_tile_rows=tile_rows,
+            output_row_offset=(
+                counts[8 + index * 4 : 9 + index * 4]
+                if len(route_tile_rows) > 1
+                else None
+            ),
+        )
 
 
 def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
@@ -625,16 +788,21 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     route_bucket = triton.cdiv(routes, w.num_experts * 32) * 32
     # Expanded input pays off once FC1 has enough output features; the
     # narrower geometry instead shares weights between two gathered CTAs.
-    swap_fc1 = route_bucket <= 384
+    adaptive_tiles = 320 < route_bucket <= 640
+    swap_fc1 = route_bucket <= 384 or adaptive_tiles
     # Pair 128-row route tiles when the density bucket already rounds to
     # an even number of them. This shares the weight tile across two CTAs
     # without increasing the estimated padded route count.
     gather_tile_rows = 256 if triton.cdiv(route_bucket, 128) % 2 == 0 else 128
-    fc1_tile_rows = 192 if swap_fc1 else gather_tile_rows
+    fc1_tile_rows = 256 if adaptive_tiles else (192 if swap_fc1 else gather_tile_rows)
     # FC2 always swaps operands. With at most 64 routes in the batch, a
     # 64-row group adds no expert tiles, including skewed routing and
     # repeated expert ids.
-    fc2_tile_rows = 64 if routes <= 64 else (192 if route_bucket <= 384 else 256)
+    fc2_tile_rows = (
+        256
+        if adaptive_tiles
+        else (64 if routes <= 64 else (192 if route_bucket <= 384 else 256))
+    )
     a = torch.empty((tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     input_sf = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=x.device)
     # Shards spread atomics across cache lines; grouping reduces them in
@@ -671,6 +839,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         cursors,
         fc2_tile_rows=fc2_tile_rows,
         fc1_tile_rows=fc1_tile_rows,
+        adaptive_tiles=adaptive_tiles,
     )
     rows = gather_indices.numel()
     intermediate = torch.empty(
@@ -688,7 +857,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
             a, input_sf, gather_indices, count, expanded_a, expanded_sf, hidden, 32, 512
         )
         a, input_sf = expanded_a, expanded_sf
-    grouped_gemm(
+    _grouped_gemm_tiles(
         a,
         input_sf,
         w.w13_weight,
@@ -702,7 +871,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         gather_indices=gather_indices,
         route_input_rows=fc2_input_rows if swap_fc1 else None,
         swap_ab=swap_fc1,
-        route_tile_rows=fc1_tile_rows,
+        route_tile_rows=(192, 256) if adaptive_tiles else (fc1_tile_rows,),
     )
     if not swap_fc1:
         _demote_input_l2[(triton.cdiv(a.numel(), 128 * 256),)](a, a.numel(), 256)
@@ -712,11 +881,11 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         del expanded_a, expanded_sf
     del a, input_sf
     fc2 = torch.empty(
-        (fc2_experts.numel() * fc2_tile_rows, hidden),
+        (rows if adaptive_tiles else fc2_experts.numel() * fc2_tile_rows, hidden),
         dtype=torch.bfloat16,
         device=x.device,
     )
-    grouped_gemm(
+    _grouped_gemm_tiles(
         intermediate,
         intermediate_sf,
         w.w2_weight,
@@ -730,7 +899,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         gather_indices=gather_indices,
         route_input_rows=fc2_input_rows,
         swap_ab=True,
-        route_tile_rows=fc2_tile_rows,
+        route_tile_rows=(192, 256) if adaptive_tiles else (fc2_tile_rows,),
     )
     if output is None:
         output = torch.empty_like(x)

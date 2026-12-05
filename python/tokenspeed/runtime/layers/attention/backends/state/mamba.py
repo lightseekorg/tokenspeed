@@ -67,6 +67,7 @@ from tokenspeed_kernel.ops.conv import (
     causal_conv1d_qkv_fn,
     causal_conv1d_qkv_l2norm_supported,
     causal_conv1d_update,
+    store_causal_conv_checkpoints,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
     compact_window_rows,
@@ -90,6 +91,7 @@ from tokenspeed.runtime.layers.attention.backends.base import (
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
+    StateCheckpointOutputs,
     compute_state_block_indices,
     in_forward_state_checkpoints,
     scan_checkpoint_plan,
@@ -216,14 +218,14 @@ class MambaForwardMetadata:
     # layers select their entry via ``pool.state_group_by_layer[layer_id]``.
     state_in_blocks_by_group: dict[str, torch.Tensor] | None = None
     state_out_blocks_by_group: dict[str, torch.Tensor] | None = None
-    # The in-forward State checkpoints this extend forward writes, and the
-    # chunked scan's plan for them (its interval, buffer and the buffer row of
-    # each checkpoint); None when the forward writes none. A MIXED forward
+    # The in-forward State checkpoints, their output storage and an optional
+    # row map into periodic scan output (None for exact checkpoint output).
+    # A MIXED forward
     # that runs its decode rows apart writes them through its extend rows'
     # metadata alone (_prepare_mixed_verify_metadata). Capacity metadata may
     # instead keep fixed slots here (``CapacityPrefillMetadata``).
     state_checkpoints: InForwardStateCheckpoints | None = None
-    scan_state_checkpoints: GdnStateCheckpoints | None = None
+    scan_state_checkpoints: StateCheckpointOutputs | None = None
     scan_checkpoint_rows: torch.Tensor | None = None
     # Request slots for families with off-page replay records.
     req_pool_indices: torch.Tensor | None = None
@@ -1137,7 +1139,9 @@ class MambaAttnBackend(AttentionBackend):
             prefill_scan_plan=(
                 None
                 if split_mixed
-                else self._build_prefill_scan_plan(scan_query_start_loc)
+                else self._build_prefill_scan_plan(
+                    scan_query_start_loc, scan_state_checkpoints
+                )
             ),
         )
 
@@ -1158,7 +1162,7 @@ class MambaAttnBackend(AttentionBackend):
         self,
         checkpoints: InForwardStateCheckpoints,
         scan_seq_lens_cpu: torch.Tensor,
-    ) -> tuple[GdnStateCheckpoints, torch.Tensor]:
+    ) -> tuple[StateCheckpointOutputs, torch.Tensor | None]:
         """The scan plan and buffer for this forward's checkpoints.
 
         The plan is the chunked scan's ``scan_checkpoint_plan`` for this
@@ -1257,7 +1261,8 @@ class MambaAttnBackend(AttentionBackend):
             scan_checkpoint_rows=scan_checkpoint_rows,
             prefill_scan_plan=(
                 self._build_prefill_scan_plan(
-                    full_metadata.scan_query_start_loc[: num_extends + 1]
+                    full_metadata.scan_query_start_loc[: num_extends + 1],
+                    scan_state_checkpoints,
                 )
                 if num_extends
                 else None
@@ -2159,13 +2164,13 @@ class MambaAttnBackend(AttentionBackend):
                 # conv's inputs just before it (oldest first). The masked
                 # writer skips the -1 blocks of capacity metadata's unused
                 # checkpoint slots.
-                window = conv_states.shape[-1]
-                rows = checkpoints.token_index.unsqueeze(1) + torch.arange(
-                    -window, 0, device=checkpoints.token_index.device
-                )
-                store_state_rows(
-                    mixed_qkv[rows].transpose(1, 2).unsqueeze(1),
-                    conv_states.unsqueeze(1),
+                store_causal_conv_checkpoints(
+                    mixed_qkv,
+                    conv_states,
+                    self.forward_metadata.query_start_loc,
+                    checkpoints.device_rows,
+                    checkpoints.token_index,
+                    state_in_blocks,
                     checkpoints.blocks_by_group[self._state_group_for(layer_id)],
                 )
 
@@ -2364,10 +2369,11 @@ class MambaAttnBackend(AttentionBackend):
             if last_recurrent_state is not None:
                 store_state_rows(last_recurrent_state, ssm_states, state_out_blocks)
             if metadata.state_checkpoints is not None:
+                checkpoint_states = metadata.scan_state_checkpoints.states
+                if metadata.scan_checkpoint_rows is not None:
+                    checkpoint_states = checkpoint_states[metadata.scan_checkpoint_rows]
                 store_state_rows(
-                    metadata.scan_state_checkpoints.states[
-                        metadata.scan_checkpoint_rows
-                    ],
+                    checkpoint_states,
                     ssm_states,
                     metadata.state_checkpoints.blocks_by_group[
                         self._state_group_for(layer_id)
@@ -2662,7 +2668,7 @@ class MambaAttnBackend(AttentionBackend):
         lower_bound: float | None,
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
-        state_checkpoints: GdnStateCheckpoints | None = None,
+        state_checkpoints: StateCheckpointOutputs | None = None,
         conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Chunked scan of an extend/prefill batch, from the gathered state.
@@ -2718,6 +2724,10 @@ class MambaAttnBackend(AttentionBackend):
             raise NotImplementedError(
                 f"{type(self).__name__} applies no prefill convolution"
             )
+        if state_checkpoints is not None and not isinstance(
+            state_checkpoints, GdnStateCheckpoints
+        ):
+            raise TypeError("GDN prefill requires a periodic checkpoint plan")
         head_k_dim = query.shape[3]
         beta = b.sigmoid()
         g = fused_gdn_gating(A_log, a, dt_bias)
@@ -2751,7 +2761,11 @@ class MambaAttnBackend(AttentionBackend):
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
 
-    def _build_prefill_scan_plan(self, scan_query_start_loc: torch.Tensor) -> Any:
+    def _build_prefill_scan_plan(
+        self,
+        scan_query_start_loc: torch.Tensor,
+        state_checkpoints: StateCheckpointOutputs | None,
+    ) -> Any:
         """Plan this forward's prefill scans once for all layers.
 
         Returns the plan ``_prefill_scan`` reads, owned by this forward, or

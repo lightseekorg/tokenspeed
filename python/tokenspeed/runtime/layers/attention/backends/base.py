@@ -529,6 +529,10 @@ class AttentionBackend(CachePoolBinding, ABC):
         """
         return "state" not in self.cache_consumer_attn_kinds
 
+    def state_checkpoint_offset_granularity(self, prefix_granularity: int) -> int:
+        """Token spacing of checkpoints a prefill producer can emit from its start."""
+        return prefix_granularity
+
     # Only backends whose model skips incomplete-prefill outputs opt in.
     skips_incomplete_prefill_outputs: bool = False
     # MLA sharded history reads/writes and global attention-partial merging,

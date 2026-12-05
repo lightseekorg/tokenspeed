@@ -1598,7 +1598,7 @@ impl PrefillOutbox {
     }
 
     /// The staged remote decode's device prerequisites are met: send each
-    /// prompt's KV to its destinations (`HostPrefillPeer.execute`). A room
+    /// prompt's KV to its destinations. A room
     /// that streams layerwise already sends; it only gets its bootstrap
     /// payload.
     pub fn hand_over_remote_decode(&self) -> Result<(), String> {

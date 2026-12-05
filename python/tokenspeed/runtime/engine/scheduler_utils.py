@@ -152,6 +152,8 @@ def make_config(
     prefill_scheduling_policy: str | None = None,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
+    state_checkpoint_at_junction: bool = False,
+    state_checkpoint_offset_granularity: int | None = None,
     demote_superseded_state_checkpoints: bool = False,
     drop_short_prompt_end_checkpoints: bool = False,
     max_kv_page_num: int = 0,
@@ -257,6 +259,12 @@ def make_config(
             State checkpoint is published at a prompt end that checkpoint
             covers (prefill and fused roles) or at a fused finish past the
             prompt end. Requires prefix caching.
+        state_checkpoint_at_junction:
+            Materialize a cached-KV junction inside a complete prefill rather
+            than cutting a chunk there. Leaves endpoint retention unchanged.
+        state_checkpoint_offset_granularity:
+            Token spacing supported by the selected checkpoint producer.
+            None preserves the generic prefix-page offset alignment.
         demote_superseded_state_checkpoints:
             On with ``--enable-state-checkpoint-in-forward``: a finish that
             publishes an in-forward State checkpoint demotes the one its
@@ -361,6 +369,10 @@ def make_config(
     # Explicit opt-ins still raise if the installed binding cannot support them.
     if state_checkpoint_in_forward:
         cfg.state_checkpoint_in_forward = True
+    if state_checkpoint_at_junction:
+        cfg.state_checkpoint_at_junction = True
+    if state_checkpoint_offset_granularity is not None:
+        cfg.state_checkpoint_offset_granularity = state_checkpoint_offset_granularity
     if demote_superseded_state_checkpoints:
         cfg.demote_superseded_state_checkpoints = True
     if drop_short_prompt_end_checkpoints:

@@ -584,6 +584,7 @@ class ServerArgs:
     # checkpoint whose end lies inside a page publishes no state and no KV tail
     # there either (docs/design/scheduler.md section 1.2).
     enable_state_checkpoint_in_forward: bool = False
+    enable_state_checkpoint_at_junction: bool = False
     # Hybrid models: a State checkpoint a later request's checkpoint extends
     # ranks, under cache pressure, as if last used this many new requests ago. None
     # is the scheduler's default, 16 times the per-rank batch size.
@@ -2062,6 +2063,7 @@ class ServerArgs:
         """Derive checkpoint rules without depending on startup phase ordering."""
         return CheckpointConfig.resolve(
             in_forward=self.enable_state_checkpoint_in_forward,
+            at_junction=self.enable_state_checkpoint_at_junction,
             role=self.disaggregation_mode,
             eviction_policy=self.prefix_cache_evict_policy,
         )
@@ -2070,10 +2072,9 @@ class ServerArgs:
     def writes_state_checkpoints_in_forward(self) -> bool:
         """Whether this engine's prefill forwards write in-forward State checkpoints.
 
-        This is the flag, except on a decode server, whose prompts arrive by
-        transfer. Its scheduler then also skips the dead prompt-end and finish
-        checkpoints and demotes superseded in-forward checkpoints; a decode
-        server publishes the former as ever.
+        Either checkpoint flag enables the producer, except on a decode
+        server, whose prompts arrive by transfer. Junction checkpoints keep
+        the existing prompt-end publication and retention rules.
         """
         return self.checkpoint_config.production.in_forward
 
@@ -3311,8 +3312,7 @@ class ServerArgs:
         if self.writes_state_checkpoints_in_forward:
             if not self.enable_prefix_caching:
                 raise ValueError(
-                    "--enable-state-checkpoint-in-forward writes a checkpoint only "
-                    "the prefix cache can reuse; it requires prefix caching"
+                    "In-forward state checkpoint production requires prefix caching"
                 )
         if self.shared_l2_config is not None:
             from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
@@ -4462,6 +4462,17 @@ class ServerArgs:
             "prompt end keeps its state, and a fused server keeps short prompt "
             "ends. Requires prefix caching; a decode server ignores it. See "
             "docs/design/scheduler.md section 1.2.",
+        )
+        parser.add_argument(
+            "--enable-state-checkpoint-at-junction",
+            action="store_true",
+            default=ServerArgs.enable_state_checkpoint_at_junction,
+            help="Hybrid models: when a complete prefill fits the token budget, "
+            "write an intermediate recurrent-state checkpoint at cached KV's "
+            "junction during that forward instead of cutting a chunk there. "
+            "Reserves one extra block per state group. Keeps prompt-end "
+            "publication and retention unchanged. Requires prefix caching and "
+            "an in-forward checkpoint producer; a decode server ignores it.",
         )
         parser.add_argument(
             "--prefix-cache-evict-policy",

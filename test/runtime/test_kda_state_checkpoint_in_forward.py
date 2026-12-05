@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
@@ -93,7 +94,9 @@ def _prefill_solution() -> str:
     return solution
 
 
-def _layer_params(seed: int) -> dict[int, dict[str, torch.Tensor]]:
+def _layer_params(
+    seed: int, *, heads: int = HEADS
+) -> dict[int, dict[str, torch.Tensor]]:
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def randn(*shape, dtype=torch.bfloat16):
@@ -101,16 +104,18 @@ def _layer_params(seed: int) -> dict[int, dict[str, torch.Tensor]]:
 
     return {
         layer: dict(
-            conv_weights=randn(3 * HEADS * DIM, WIDTH) * 0.1,
-            bias=randn(3 * HEADS * DIM) * 0.1,
-            A_log=randn(HEADS, dtype=torch.float32) * 0.1,
-            dt_bias=randn(HEADS * DIM, dtype=torch.float32) * 0.1,
+            conv_weights=randn(3 * heads * DIM, WIDTH) * 0.1,
+            bias=randn(3 * heads * DIM) * 0.1,
+            A_log=randn(heads, dtype=torch.float32) * 0.1,
+            dt_bias=randn(heads * DIM, dtype=torch.float32) * 0.1,
         )
         for layer in LAYERS
     }
 
 
-def _token_streams(seed: int, tokens: int) -> dict[int, dict[str, torch.Tensor]]:
+def _token_streams(
+    seed: int, tokens: int, *, heads: int = HEADS
+) -> dict[int, dict[str, torch.Tensor]]:
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def randn(*shape):
@@ -120,9 +125,9 @@ def _token_streams(seed: int, tokens: int) -> dict[int, dict[str, torch.Tensor]]
 
     return {
         layer: dict(
-            mixed=randn(tokens, 3 * HEADS * DIM),
-            g_raw=randn(tokens, HEADS * DIM) * 0.5,
-            beta_raw=randn(tokens, HEADS),
+            mixed=randn(tokens, 3 * heads * DIM),
+            g_raw=randn(tokens, heads * DIM) * 0.5,
+            beta_raw=randn(tokens, heads),
         )
         for layer in LAYERS
     }
@@ -138,20 +143,27 @@ class _Server:
         in_forward: bool,
         eviction_policy: str,
         recurrent_dtype: torch.dtype = torch.float32,
+        at_junction: bool = False,
+        heads: int = HEADS,
     ):
         self.params = params
+        self.heads = heads
         self.contract = _stub_contract(prefix_granularity=PAGE, usable_pages=32)
         self.pool = _StubContractPool(
             self.contract,
             "cuda",
-            conv_dim=3 * HEADS * DIM,
+            conv_dim=3 * heads * DIM,
             width=WIDTH,
-            num_heads=HEADS,
+            num_heads=heads,
             head_dim=DIM,
             recurrent_dtype=recurrent_dtype,
         )
+        config, spec = _backend_config("cuda")
+        spec = replace(spec, num_attention_heads=heads, num_kv_heads=heads)
+        config = replace(config, components=(spec,))
         self.backend = KdaAttnBackend(
-            *_backend_config("cuda"),
+            config,
+            spec,
             enable_prefill_graph=False,
             kda_backend=_prefill_solution(),
         )
@@ -176,6 +188,10 @@ class _Server:
         config.disable_l2_cache = True
         config.cache_groups = pool_to_cache_groups(self.pool)
         config.state_checkpoint_in_forward = in_forward
+        config.state_checkpoint_at_junction = at_junction
+        config.state_checkpoint_offset_granularity = (
+            self.backend.state_checkpoint_offset_granularity(PAGE)
+        )
         config.prefix_cache_evict_policy = eviction_policy
         if eviction_policy == "gds":
             config.prefix_cache_gds_prefill_cost = (1.0, 0.0)
@@ -275,8 +291,8 @@ class _Server:
             conv_weights=self.params[layer]["conv_weights"],
             bias=self.params[layer]["bias"],
             activation="silu",
-            key_dim=HEADS * DIM,
-            value_dim=HEADS * DIM,
+            key_dim=self.heads * DIM,
+            value_dim=self.heads * DIM,
             attention_tp_size=1,
             head_k_dim=DIM,
             head_v_dim=DIM,
@@ -308,6 +324,159 @@ def _prompt(server, request_id, tokens, streams, *, bucket=None):
     return forwards
 
 
+@requires_cuda
+@pytest.mark.parametrize("recurrent_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("heads", [HEADS, 96])
+def test_a_junction_one_token_after_a_cached_tail_keeps_compact_correct_outputs(
+    recurrent_dtype,
+    heads,
+):
+    params = _layer_params(91, heads=heads)
+    streams = _token_streams(92, 256, heads=heads)
+    tokens = list(range(256))
+    branch = tokens[:128] + list(range(1000, 1032))
+    server = _Server(
+        params,
+        in_forward=False,
+        at_junction=True,
+        eviction_policy="lru",
+        recurrent_dtype=recurrent_dtype,
+        heads=heads,
+    )
+    _prompt(server, "prefix", tokens[:127], streams)
+    server.finish("prefix")
+    _prompt(server, "earlier", tokens[:200], streams)
+    server.finish("earlier")
+    (result,) = _prompt(server, "branch", branch, streams)
+    assert result[:3] == (127, 160, [1])
+    assert server.backend.forward_metadata.scan_state_checkpoints.states.shape[0] == 1
+
+    reference = _Server(
+        params,
+        in_forward=False,
+        eviction_policy="lru",
+        recurrent_dtype=recurrent_dtype,
+        heads=heads,
+    )
+    _prompt(reference, "prefix", tokens[:127], streams)
+    reference.finish("prefix")
+    (endpoint,) = _prompt(reference, "endpoint", tokens[:128], streams)
+    expected = reference.states(endpoint[3], STATE_LIVE_SLOT)
+    for key, state in server.states(result[3], STATE_CHECKPOINT_SLOT).items():
+        assert torch.equal(state, expected[key]), key
+
+    plain = _Server(
+        params,
+        in_forward=False,
+        eviction_policy="lru",
+        recurrent_dtype=recurrent_dtype,
+        heads=heads,
+    )
+    _prompt(plain, "prefix", tokens[:127], streams)
+    plain.finish("prefix")
+    (unchanged,) = _prompt(plain, "branch", branch, streams)
+    assert unchanged[:3] == (127, 160, [0])
+    for layer in LAYERS:
+        assert torch.equal(result[4][layer], unchanged[4][layer])
+    live = plain.states(unchanged[3], STATE_LIVE_SLOT)
+    for key, state in server.states(result[3], STATE_LIVE_SLOT).items():
+        assert torch.equal(state, live[key]), key
+
+
+def _check_compact_checkpoint_release_and_growth():
+    import gc
+    from functools import partial
+
+    from tokenspeed_kernel.ops.kvcache.triton import store_state_rows
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+        in_forward_state_checkpoints,
+    )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    with saver.named_region("executor_inputs"):
+        server = _Server(
+            _layer_params(93, heads=96),
+            in_forward=False,
+            eviction_policy="lru",
+            heads=96,
+        )
+    for count in (1, 2):
+        with saver.named_region("attention_state"):
+            tables = {
+                group: torch.tensor(
+                    [[0, 10 + i, 20 + i] for i in range(count)],
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+                for group in KIMI_STATE_GROUPS
+            }
+            lengths = torch.full((count,), 17, dtype=torch.int32)
+            checkpoints = in_forward_state_checkpoints(
+                torch.arange(1, count + 1, dtype=torch.int32),
+                lengths,
+                count,
+                tables,
+                KIMI_STATE_GROUPS,
+            )
+            outputs, indices = server.backend._scan_state_checkpoints(
+                checkpoints, lengths
+            )
+            assert outputs.states.shape[0] == count
+            assert indices is None
+            outputs.states.fill_(count + 3)
+        pointer = outputs.states.data_ptr()
+        expected = outputs.states.cpu()
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        saver.pause()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary == 0, ordinary
+        saver.resume()
+        assert outputs.states.data_ptr() == pointer
+        assert torch.equal(outputs.states.cpu(), expected)
+        slab = server.pool.get_component(LAYERS[0], "recurrent_state")
+        blocks = checkpoints.blocks_by_group[KIMI_STATE_GROUPS[0]]
+        store_state_rows(outputs.states, slab, blocks)
+        torch.testing.assert_close(slab[blocks].cpu(), expected, rtol=0, atol=0)
+
+
+@requires_cuda
+def test_compact_checkpoints_release_resume_and_grow():
+    import subprocess
+    from pathlib import Path
+
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from test.runtime.test_kda_state_checkpoint_in_forward "
+                    "import _check_compact_checkpoint_release_and_growth; "
+                    "_check_compact_checkpoint_release_and_growth()"
+                ),
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=180,
+        )
+
+
 @pytest.fixture(params=["lru", "gds"])
 def eviction_policy(request):
     return request.param
@@ -315,12 +484,14 @@ def eviction_policy(request):
 
 @requires_cuda
 @pytest.mark.parametrize("recurrent_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("heads", [HEADS, 96])
 def test_the_spanning_forward_stores_what_a_forward_ending_there_leaves(
     recurrent_dtype,
     eviction_policy,
+    heads,
 ):
-    params = _layer_params(11)
-    streams = _token_streams(12, PROMPT)
+    params = _layer_params(11, heads=heads)
+    streams = _token_streams(12, PROMPT, heads=heads)
     tokens = list(range(PROMPT))
 
     server = _Server(
@@ -328,6 +499,7 @@ def test_the_spanning_forward_stores_what_a_forward_ending_there_leaves(
         in_forward=True,
         eviction_policy=eviction_policy,
         recurrent_dtype=recurrent_dtype,
+        heads=heads,
     )
     first, second = _prompt(server, "x", tokens, streams)
     assert first[:3] == (0, BUDGET, [0])
@@ -342,6 +514,7 @@ def test_the_spanning_forward_stores_what_a_forward_ending_there_leaves(
         in_forward=False,
         eviction_policy=eviction_policy,
         recurrent_dtype=recurrent_dtype,
+        heads=heads,
     )
     *_, ending = _prompt(reference, "r", tokens[:BOUNDARY], streams)
     expected = reference.states(ending[3], STATE_LIVE_SLOT)
@@ -355,6 +528,7 @@ def test_the_spanning_forward_stores_what_a_forward_ending_there_leaves(
         in_forward=False,
         eviction_policy=eviction_policy,
         recurrent_dtype=recurrent_dtype,
+        heads=heads,
     )
     *_, unchanged = _prompt(plain, "p", tokens, streams)
     assert unchanged[:3] == (BUDGET, PROMPT, [0])
@@ -367,7 +541,7 @@ def test_the_spanning_forward_stores_what_a_forward_ending_there_leaves(
     # A prompt that keeps the first 390 tokens resumes at the boundary from
     # the checkpoint blocks, and its outputs there agree with the cold run's.
     server.finish("x")
-    follow = _token_streams(13, PROMPT)
+    follow = _token_streams(13, PROMPT, heads=heads)
     for layer in LAYERS:
         for name, values in follow[layer].items():
             values[:390] = streams[layer][name][:390]
@@ -482,7 +656,8 @@ def test_a_graph_bucket_pads_the_spanning_forward(eviction_policy):
 
 
 @requires_cuda
-def test_the_spanning_forward_keeps_the_host_ahead(monkeypatch, eviction_policy):
+@pytest.mark.parametrize("heads", [HEADS, 96])
+def test_the_spanning_forward_keeps_the_host_ahead(monkeypatch, eviction_policy, heads):
     # Around its scans the spanning forward stages its checkpoint inputs
     # without a host sync: one per layer would stall the forward thread.
     scan = kda_backend.kda_paged_prefill
@@ -497,9 +672,12 @@ def test_the_spanning_forward_keeps_the_host_ahead(monkeypatch, eviction_policy)
 
     monkeypatch.setattr(kda_backend, "kda_paged_prefill", unchecked_scan)
     server = _Server(
-        _layer_params(51), in_forward=True, eviction_policy=eviction_policy
+        _layer_params(51, heads=heads),
+        in_forward=True,
+        eviction_policy=eviction_policy,
+        heads=heads,
     )
-    streams = _token_streams(52, PROMPT)
+    streams = _token_streams(52, PROMPT, heads=heads)
     server.submit("x", list(range(PROMPT)))
     server.prefill(streams)
     forward = server.forward

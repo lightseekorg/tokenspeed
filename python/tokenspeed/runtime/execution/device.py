@@ -322,6 +322,8 @@ class DeviceSpecs:
         cache_geometry: Page/token capacity and prefix granularity the C++
             scheduler is configured from.
         cache_groups: Per-group cache descriptors for the scheduler.
+        state_checkpoint_offset_granularity: Token spacing of state outputs
+            supported by the selected prefill checkpoint producer.
         cache_storage: Allocated-bytes report, republished in engine info.
         multimodal_encoder_dtype: The vision tower's dtype, or None.
         spec_num_steps: Draft steps per verify, 0 without speculation.
@@ -366,6 +368,7 @@ class DeviceSpecs:
 
     cache_geometry: Any
     cache_groups: Any
+    state_checkpoint_offset_granularity: int
     cache_storage: Any
     multimodal_encoder_dtype: Any
     spec_num_steps: int
@@ -699,7 +702,6 @@ class DeviceHandle:
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
-        remote_decode = execution_plan.remote_decode
         remote_prefill = execution_plan.remote_prefill
         peer_fetches = self._peer_outbox is not None and execution_plan.has_peer_fetches
         if (
@@ -710,7 +712,6 @@ class DeviceHandle:
             or fence is not None
             or peer_fetches
             or retirement_slots
-            or remote_decode is not None
             or remote_prefill is not None
             or (planned is not None and self._role is DeviceRole.PD_PREFILL)
         ):
@@ -800,17 +801,7 @@ class DeviceHandle:
                 fence.record(stream)
                 landing_fences.append(fence)
 
-        # The transfer peer's streams: prefills or decodes the peer NODE runs,
-        # handed over asynchronously exactly like the model's ForwardBatch,
-        # completion via the transfer events. They are the plan's own work,
-        # so they go out even on a DP-idle round that runs no batch.
-        if remote_decode is not None:
-            # P role: the prompt's decode happens on the peer, so its KV goes
-            # out, behind the drafter's pending round (settled above), whose
-            # KV goes too. The scheduler emits this only after the final
-            # chunk's result landed, so the forwards that wrote the KV were
-            # launched before it.
-            peer.execute(remote_decode)
+        # A peer prefill needs destination slots even on a DP-idle round.
         if remote_prefill is not None:
             # D role: the prompt prefills on the peer; pull its KV into the
             # pages this plan admitted (and may be zeroing). The slots are
@@ -1720,8 +1711,7 @@ def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
     device_module.empty_cache()
     after = device_module.memory_reserved() - device_module.memory_allocated()
     logger.info(
-        f"post-capture allocator cache: {before / 2**30:.2f} -> "
-        f"{after / 2**30:.2f} GiB"
+        f"post-capture allocator cache: {before / 2**30:.2f} -> {after / 2**30:.2f} GiB"
     )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
@@ -2639,6 +2629,13 @@ def build_device_side(
         cache_observation_capacity=cache_observation_capacity,
         cache_geometry=views.cache_geometry,
         cache_groups=views.cache_groups,
+        state_checkpoint_offset_granularity=(
+            executor.attn_backend.state_checkpoint_offset_granularity(
+                views.cache_geometry.prefix_granularity
+            )
+            if server_args.writes_state_checkpoints_in_forward
+            else views.cache_geometry.prefix_granularity
+        ),
         cache_storage=attention.cache_storage,
         multimodal_encoder_dtype=target.multimodal_encoder_dtype,
         spec_num_steps=spec_num_steps,

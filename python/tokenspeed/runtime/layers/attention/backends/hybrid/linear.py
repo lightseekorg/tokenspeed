@@ -28,6 +28,7 @@ forwards dispatch per layer id.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -244,6 +245,15 @@ class HybridLinearAttnBackend(AttentionBackend):
         return all(
             backend.stores_in_forward_state_checkpoints
             for backend in self.child_backends()
+        )
+
+    def state_checkpoint_offset_granularity(self, prefix_granularity: int) -> int:
+        return math.lcm(
+            *(
+                backend.state_checkpoint_offset_granularity(prefix_granularity)
+                for backend in self.child_backends()
+                if "state" in backend.cache_consumer_attn_kinds
+            )
         )
 
     def _backend_for_layer(self, layer_id: int) -> AttentionBackend:

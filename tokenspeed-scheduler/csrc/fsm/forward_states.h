@@ -161,7 +161,8 @@ enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
 struct AdmissionResources {
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
-    // Last admission probe's hit, for load reporting only; never reused by admission.
+    // Last usable hit observed by a lookup or probe, for load reporting only;
+    // admission always probes again.
     std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;

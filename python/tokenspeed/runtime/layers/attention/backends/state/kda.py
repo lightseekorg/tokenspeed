@@ -25,11 +25,11 @@ See ``KdaAttnBackend`` for what separates the family from GDN."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
 from tokenspeed_kernel.ops.attention.kda import (
     KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     KdaOutputNorm,
@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_materialize_retained_state,
     kda_paged_prefill,
     kda_paged_prefill_fuses_conv,
+    kda_prefill_checkpoint_plan,
     kda_prefill_takes_plan,
 )
 from tokenspeed_kernel.ops.attention.kda import (
@@ -64,6 +65,11 @@ from typing_extensions import override
 
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.slot_state import stream_scope
+from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+    ExactStateCheckpointOutputs,
+    InForwardStateCheckpoints,
+    StateCheckpointOutputs,
+)
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     _reject_skip_term,
     logger,
@@ -167,6 +173,24 @@ def _pack_token_spans(
     return torch.cat([tensor[:, start:end] for start, end in spans], dim=1)
 
 
+@dataclass(frozen=True)
+class _KdaCheckpointTail:
+    spans: Sequence[tuple[int, int]]
+    rows: torch.Tensor
+    cu_seqlens_cpu: torch.Tensor
+    cu_seqlens: torch.Tensor
+    plan: KdaPrefillPlan
+
+
+@dataclass(frozen=True)
+class _KdaCheckpointOutputs:
+    states: torch.Tensor
+    plan: KdaPrefillPlan
+    initial_rows: torch.Tensor
+    initial_sources: torch.Tensor
+    tail: _KdaCheckpointTail | None
+
+
 class KdaAttnBackend(CapacityPrefillBackend):
     """Attention backend for KDA linear attention layers (Kimi-K3).
 
@@ -196,10 +220,106 @@ class KdaAttnBackend(CapacityPrefillBackend):
     )
     _verify_reads_committed_recurrent_state = True
     _verify_packed_qkv_views = True
-    # A second scan stores each requested interior checkpoint.
     _stores_in_forward_state_checkpoints = True
     # Eager forwards keep the same metadata contract as replay.
     _capacity_layout_when_uncaptured = True
+
+    def state_checkpoint_offset_granularity(self, prefix_granularity: int) -> int:
+        return 1
+
+    def _scan_state_checkpoints(
+        self,
+        checkpoints: InForwardStateCheckpoints,
+        scan_seq_lens_cpu: torch.Tensor,
+    ) -> tuple[StateCheckpointOutputs, torch.Tensor | None]:
+        """Capture aligned states in the main scan, then scan at most 31 tokens."""
+        if self._prefill_takes_plan:
+            boundaries_cpu = torch.cat(
+                (torch.zeros(1, dtype=torch.int64), scan_seq_lens_cpu.cumsum(0))
+            )
+            boundaries = boundaries_cpu.pin_memory().to(self.device, non_blocking=True)
+            plan = build_kda_prefill_plan(
+                boundaries,
+                heads=self._prefill_plan_heads,
+                layers=len(self._prefill_plan_rows),
+            )
+            if plan.persistent:
+                floors = checkpoints.offsets // 32 * 32
+                offsets = torch.full_like(scan_seq_lens_cpu, -1, dtype=torch.int32)
+                indices = torch.full_like(offsets, -1)
+                offsets[checkpoints.rows] = floors.to(torch.int32)
+                indices[checkpoints.rows] = torch.arange(
+                    floors.numel(), dtype=torch.int32
+                )
+                offsets, indices = (
+                    tensor.pin_memory().to(self.device, non_blocking=True)
+                    for tensor in (offsets, indices)
+                )
+                plan = kda_prefill_checkpoint_plan(
+                    plan,
+                    checkpoint_offsets=offsets,
+                    checkpoint_indices=indices,
+                    num_checkpoints=floors.numel(),
+                )
+                initial_rows_cpu = torch.nonzero(floors == 0).flatten()
+                initial_sources_cpu = checkpoints.rows[initial_rows_cpu]
+                initial_rows, initial_sources = (
+                    tensor.pin_memory().to(self.device, non_blocking=True)
+                    for tensor in (initial_rows_cpu, initial_sources_cpu)
+                )
+                tail = None
+                tail_rows = torch.nonzero(checkpoints.offsets != floors).flatten()
+                if tail_rows.numel():
+                    starts = boundaries_cpu[checkpoints.rows[tail_rows]]
+                    spans = tuple(
+                        zip(
+                            (starts + floors[tail_rows]).tolist(),
+                            (starts + checkpoints.offsets[tail_rows]).tolist(),
+                        )
+                    )
+                    tail_cpu = torch.cat(
+                        (
+                            torch.zeros(1, dtype=torch.int64),
+                            (checkpoints.offsets[tail_rows] - floors[tail_rows]).cumsum(
+                                0
+                            ),
+                        )
+                    )
+                    tail_rows, tail_boundaries = (
+                        tensor.pin_memory().to(self.device, non_blocking=True)
+                        for tensor in (tail_rows, tail_cpu)
+                    )
+                    tail = _KdaCheckpointTail(
+                        spans=spans,
+                        rows=tail_rows,
+                        cu_seqlens_cpu=tail_cpu,
+                        cu_seqlens=tail_boundaries,
+                        plan=build_kda_prefill_plan(
+                            tail_boundaries,
+                            heads=self._prefill_plan_heads,
+                            layers=len(self._prefill_plan_rows),
+                        ),
+                    )
+                states = plan.handoffs[: floors.numel() * plan.heads].view(
+                    floors.numel(), plan.heads, 128, 128
+                )
+                return (
+                    _KdaCheckpointOutputs(
+                        states=states,
+                        plan=plan,
+                        initial_rows=initial_rows,
+                        initial_sources=initial_sources,
+                        tail=tail,
+                    ),
+                    None,
+                )
+        state = self._state_components(self._state_layer_ids()[0])[1]
+        states = torch.empty(
+            (checkpoints.rows.numel(), *state.shape[1:]),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        return ExactStateCheckpointOutputs(states=states), None
 
     def __init__(
         self,
@@ -1071,7 +1191,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         lower_bound: float | None,
         qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
-        state_checkpoints: GdnStateCheckpoints | None = None,
+        state_checkpoints: StateCheckpointOutputs | None = None,
         conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run an exact-length or fixed-capacity KDA scan with live boundaries.
@@ -1089,10 +1209,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         capacity admission without a per-layer synchronizing D2H. The prepared
         capacity path builds its chunk plan on device instead of on the host.
 
-        ``state_checkpoints`` is the forward's checkpoint plan. The KDA scan
-        kernels store no interior state, so ``_checkpoint_prefix_states``
-        computes the plan rows the forward publishes; its other rows stay
-        unwritten.
+        Persistent plans capture the 32-token boundary before each requested
+        checkpoint; a scan of its remaining 0--31 tokens produces the exact
+        state. Other kernels use an exact-prefix scan.
 
         ``conv`` is the convolution ``_fused_prefill_conv`` left to the
         kernel, which then reads q, k and v as the raw projection rows.
@@ -1122,10 +1241,14 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
         if query_start_loc.dtype != torch.int64:
             raise RuntimeError("KDA prefill requires metadata-built int64 boundaries")
-        if state_checkpoints is not None:
-            state_checkpoints.states.index_copy_(
-                0,
-                self.forward_metadata.scan_checkpoint_rows,
+        checkpoint_handoffs = (
+            isinstance(state_checkpoints, _KdaCheckpointOutputs)
+            and g_kda.dtype == torch.bfloat16
+            and lower_bound is not None
+            and -5.0 <= lower_bound < 0
+        )
+        if state_checkpoints is not None and not checkpoint_handoffs:
+            state_checkpoints.states.copy_(
                 self._checkpoint_prefix_states(
                     (query, key, value, g_kda, beta_kda),
                     recurrent_state,
@@ -1158,6 +1281,34 @@ class KdaAttnBackend(CapacityPrefillBackend):
             plan_layer=self._prefill_plan_rows[layer_id],
             conv=conv,
         )
+
+        if checkpoint_handoffs:
+            if state_checkpoints.initial_rows.numel():
+                state_checkpoints.states.index_copy_(
+                    0,
+                    state_checkpoints.initial_rows,
+                    recurrent_state[state_checkpoints.initial_sources].float(),
+                )
+            tail = state_checkpoints.tail
+            if tail is not None:
+                result = kda_paged_prefill(
+                    *(
+                        _pack_token_spans(tensor, tail.spans)
+                        for tensor in (query, key, value, g_kda, beta_kda)
+                    ),
+                    A_log,
+                    dt_bias,
+                    initial_state=state_checkpoints.states[tail.rows],
+                    cu_seqlens=tail.cu_seqlens,
+                    cu_seqlens_cpu=tail.cu_seqlens_cpu,
+                    capacity=None,
+                    lower_bound=lower_bound,
+                    solution=self._prefill_solution(),
+                    recurrent_layout=self.kda_recurrent_layout,
+                    plan=tail.plan,
+                    plan_layer=self._prefill_plan_rows[layer_id],
+                )
+                state_checkpoints.states.index_copy_(0, tail.rows, result.final_state)
 
         out = kda_result.out.squeeze(0)
         if out.shape[0] < seq_len:
@@ -1228,11 +1379,15 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
     @override
     def _build_prefill_scan_plan(
-        self, scan_query_start_loc: torch.Tensor
+        self,
+        scan_query_start_loc: torch.Tensor,
+        state_checkpoints: StateCheckpointOutputs | None,
     ) -> KdaPrefillPlan | None:
         """Schedule every layer's prefill scan once per forward."""
         if not self._prefill_takes_plan:
             return None
+        if isinstance(state_checkpoints, _KdaCheckpointOutputs):
+            return state_checkpoints.plan
         return build_kda_prefill_plan(
             scan_query_start_loc,
             heads=self._prefill_plan_heads,

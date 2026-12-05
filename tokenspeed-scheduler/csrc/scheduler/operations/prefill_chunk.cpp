@@ -36,6 +36,8 @@ CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpo
     _assert(checkpoint >= 0 && first_pos >= 0 && tokens >= 0 && prefix_granularity > 0,
             "checkpoint planning requires nonnegative positions and a positive grain");
     _assert(checkpoint == 0 || production.in_forward, "an interior target requires a validated producer");
+    const std::int32_t offset_granularity = production.OffsetGranularity(prefix_granularity);
+    _assert(offset_granularity > 0, "checkpoint offset granularity must be positive");
     const std::int64_t end = std::int64_t{first_pos} + tokens;
     if (checkpoint > first_pos && end != checkpoint && checkpoint - end < max_chunk_tokens) {
         if (end < checkpoint) {
@@ -43,12 +45,12 @@ CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpo
                 const std::int64_t page_end = end / prefix_granularity * prefix_granularity;
                 if (page_end > first_pos) tokens = static_cast<std::int32_t>(page_end - first_pos);
             }
-        } else if ((checkpoint - first_pos) % prefix_granularity != 0) {
+        } else if ((checkpoint - first_pos) % offset_granularity != 0) {
             tokens = checkpoint - first_pos;
         }
     }
     const bool interior = checkpoint > first_pos && checkpoint < std::int64_t{first_pos} + tokens &&
-                          (checkpoint - first_pos) % prefix_granularity == 0;
+                          (checkpoint - first_pos) % offset_granularity == 0;
     CheckpointMaterializationPlan result{checkpoint,
                                          first_pos,
                                          tokens,
