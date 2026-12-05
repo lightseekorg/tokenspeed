@@ -4671,8 +4671,7 @@ class ServerArgs:
             "--peer-prefix-min-fetch-tokens",
             type=int,
             default=ServerArgs.peer_prefix_min_fetch_tokens,
-            help="The fewest tokens past the local prefix hit worth reading from "
-            "a peer holder; a shorter peer hit is computed instead.",
+            help="Minimum possible gain over the local prefix required to issue a peer lookup.",
         )
         parser.add_argument(
             "--peer-prefix-landing-tier",

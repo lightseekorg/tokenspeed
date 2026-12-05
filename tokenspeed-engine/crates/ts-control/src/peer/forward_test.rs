@@ -143,7 +143,6 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
 
 #[derive(Debug, Clone, Copy)]
 enum Delivery {
-    Recompute,
     DuringForward,
     DelayedAgreement,
     Late,
@@ -223,12 +222,6 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             5_000_000,
             Duration::from_secs(1),
         );
-        if i == 0 && matches!(delivery, Delivery::Recompute) {
-            // Only the leader saw an expensive last-shard completion.
-            for cost in &mut c.costs {
-                cost.observe(128, false, 500_000);
-            }
-        }
         c.known
             .insert(source.name.clone(), (source.clone(), layout.clone()));
         let control = Arc::new(Mutex::new(c));
@@ -359,13 +352,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             .advance(Control::unpack(&reports).unwrap(), s, None, &mut round)
             .unwrap();
         assert_eq!(round.events.len(), 1);
-        if matches!(delivery, Delivery::Recompute) {
-            assert_eq!(
-                round.decisions,
-                vec![("follow".to_string(), "adaptive_recompute")]
-            );
-        }
-        let hit = !matches!(delivery, Delivery::Late | Delivery::Recompute);
+        let hit = !matches!(delivery, Delivery::Late);
         assert_eq!(round.events[0].num_tokens, if hit { 128 } else { 0 });
         eprintln!("case={delivery:?} rank={rank} timeout_ms={} holder_send_ms={:.2} scheduler_delivery_ms={:.2} tokens={}",budget.as_millis(), sent.as_secs_f64()*1000.0,issued.elapsed().as_secs_f64()*1000.0,round.events[0].num_tokens);
         s.advance_peer(now, &round.events).unwrap();
@@ -392,16 +379,6 @@ fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
             || thread::sleep(Duration::from_millis(400)),
         );
     }
-}
-
-#[test]
-fn all_readers_follow_the_leader_group_cost_even_when_followers_would_read() {
-    exercise(
-        Delivery::Recompute,
-        Duration::from_millis(300),
-        || {},
-        || thread::sleep(Duration::from_millis(400)),
-    );
 }
 
 #[test]
@@ -493,7 +470,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             now_us: 2,
             ..Default::default()
         };
-        a.answer(&answer, 2, true, &mut round);
+        a.answer(&answer, 2, &mut round);
         assert!(round.events[0].num_tokens > 0);
         sched.advance_peer(2, &round.events).unwrap();
         let now = 2 + wait();
@@ -740,9 +717,7 @@ fn a_worker_forwards_attribution_even_without_scheduler_events() {
         ..Default::default()
     };
     assert!(!round.has_feedback());
-    round
-        .decisions
-        .push(("follow".into(), "adaptive_recompute"));
+    round.decisions.push(("follow".into(), "lookup_miss"));
     assert!(round.has_feedback());
 }
 
@@ -797,41 +772,20 @@ fn tiered_offer(
 }
 
 #[test]
-fn slow_disk_reads_do_not_price_host_or_device_host_offers() {
-    let layout = layout_at(4096, true);
-    let mut costs = [ReadCost::default(); 32];
-    for slow in [
-        [PeerTier::Disk, PeerTier::Disk],
-        [PeerTier::Device, PeerTier::Disk],
-    ] {
-        let (a, k, _, pages, _) = tiered_offer(&layout, slow, 0);
-        let path = a.estimated_read_path(&k, &layout, 8, &pages).unwrap();
-        costs[path.bucket].observe(8, path.remote, 500_000);
-    }
-    for (tiers, recompute) in [
-        ([PeerTier::Disk, PeerTier::Disk], true),
-        ([PeerTier::Device, PeerTier::Disk], true),
-        ([PeerTier::Host, PeerTier::Host], false),
-        ([PeerTier::Device, PeerTier::Host], false),
-    ] {
-        let (mut a, k, _, pages, reply) = tiered_offer(&layout, tiers, 0);
-        let path = a.estimated_read_path(&k, &layout, 8, &pages).unwrap();
-        let economical = costs[path.bucket].economical(8, path.remote, 1000);
+fn an_offer_must_extend_the_local_prefix() {
+    let layout = layout();
+    for (local_tokens, expected) in [(7, 8), (8, 0), (9, 0)] {
+        let (mut attempt, _, _, _, reply) =
+            tiered_offer(&layout, [PeerTier::Device, PeerTier::Host], local_tokens);
         let mut round = PeerRound::default();
-        a.answer(&reply, 1000, economical, &mut round);
-        assert_eq!(round.events[0].num_tokens, if recompute { 0 } else { 8 });
-        assert_eq!(
-            round
-                .decisions
-                .iter()
-                .any(|(_, reason)| *reason == "adaptive_recompute"),
-            recompute
-        );
+        attempt.answer(&reply, 1000, &mut round);
+        assert_eq!(round.events[0].num_tokens, expected);
+        assert_eq!(round.events[0].checkpoint.is_empty(), expected == 0);
     }
 }
 
 #[test]
-fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
+fn a_reserved_suffix_publishes_once_after_closure_or_freeze() {
     let layout = layout();
     for (local_tokens, ack) in [
         (0, Some(Closure::Closed)),
@@ -840,11 +794,8 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
     ] {
         let (mut a, k, offer, pages, reply) =
             tiered_offer(&layout, [PeerTier::Host, PeerTier::Device], local_tokens);
-        let device = ReadPath::from_tiers(&k, 8, [PeerTier::Device].into_iter()).unwrap();
-        let estimated = a.estimated_read_path(&k, &layout, 8, &pages).unwrap();
-        assert_eq!(estimated == device, local_tokens == 4);
         let mut round = PeerRound::default();
-        a.answer(&reply, 2, true, &mut round);
+        a.answer(&reply, 2, &mut round);
         // Even when lookup saw no local hit, by reservation time slot zero is local.
         let vote = a
             .reserve(
@@ -856,6 +807,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
                     end_tokens: 8,
                     destinations: vec![PeerPageView {
                         block_id: 1,
+                        tier: PeerTier::Host,
                         ..pages[1]
                     }],
                     checkpoint: vec![],
@@ -872,7 +824,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
             a.vote(i, &vote, 5_000_000, 20, &mut round);
         }
         a.grant(&k, &offer, true, 25);
-        assert!(a.take_read_sample(26).is_none());
+        round.events.clear();
         let mut done = vote;
         done.stage = DONE;
         done.value = if ack.is_none() { 2 } else { 1 };
@@ -880,20 +832,25 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
             a.vote(i, &done, 5_000_000, 50, &mut round);
         }
         if let Some(closure) = ack {
-            assert!(a.take_read_sample(60).is_none());
+            assert!(round.events.is_empty());
+            a.ack(&k, offer.id, Disposition::Complete, closure, &mut round);
             a.ack(&k, offer.id, Disposition::Complete, closure, &mut round);
         }
-        assert_eq!(
-            a.take_read_sample(70),
-            Some((
-                device,
-                4,
-                if ack.is_none() { 50 } else { 30 },
-                ack == Some(Closure::Closed)
-            ))
-        );
         a.tick(100, None, None, Duration::from_secs(1), 100, &mut round);
-        assert!(a.take_read_sample(100).is_none());
+        assert_eq!(round.events.len(), 1);
+        let event = &round.events[0];
+        assert_eq!(
+            event.kind,
+            if ack.is_some() {
+                PeerEventKind::FetchDone
+            } else {
+                PeerEventKind::FetchFrozen
+            }
+        );
+        assert_eq!(
+            event.num_tokens,
+            if ack == Some(Closure::Closed) { 8 } else { 0 }
+        );
     }
 }
 
