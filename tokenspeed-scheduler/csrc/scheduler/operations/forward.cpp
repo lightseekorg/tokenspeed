@@ -226,7 +226,6 @@ public:
             // ~ScopedPeerRetainedInputRelease restores without allocating.
             std::vector<CacheBlockRef> blocks;
             blocks.reserve(device_keys.size() + host_count);
-            entries_.reserve(entries_.size() + 1);
             for (CacheBlockRef& block : hold) {
                 if (block && !coordinator_.IsDeviceBlock(block)) {
                     blocks.push_back(std::move(block));
