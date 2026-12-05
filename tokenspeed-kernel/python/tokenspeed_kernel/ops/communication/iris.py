@@ -222,12 +222,41 @@ class IrisAllReduce:
         world_size: int,
         dtype: torch.dtype,
     ) -> int:
-        """Return symmetric storage bytes for the group's element capacities."""
+        """Return symmetric storage bytes for the group's element capacities.
+
+        Excludes the Lamport mailbox; see ``lamport_heap_bytes``.
+        """
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             all_reduce_heap_bytes,
         )
 
         return all_reduce_heap_bytes(
+            staged_max_numel, producer_direct_max_numel, world_size, dtype
+        )
+
+    @staticmethod
+    def lamport_heap_bytes(
+        staged_max_numel: int,
+        producer_direct_max_numel: int,
+        world_size: int,
+        dtype: torch.dtype,
+    ) -> int:
+        """Return the extra symmetric storage required for Lamport.
+
+        Args:
+            staged_max_numel: Maximum staged payload in elements.
+            producer_direct_max_numel: Maximum producer-direct payload in elements.
+            world_size: Number of ranks in the all-reduce group.
+            dtype: Payload element type.
+
+        Returns:
+            Mailbox size in bytes to add above the heap floor, or zero if unused.
+        """
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            all_reduce_lamport_heap_bytes,
+        )
+
+        return all_reduce_lamport_heap_bytes(
             staged_max_numel, producer_direct_max_numel, world_size, dtype
         )
 
@@ -240,6 +269,7 @@ class IrisAllReduce:
     ):
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             ProducerBuffer,
+            ProducerLamport,
             ProducerPull,
             StagedPullOneShot,
             StagedPullTwoShot,
@@ -288,6 +318,12 @@ class IrisAllReduce:
             if staged_max_numel and StagedPullTwoShot.supported(peers.world_size, dtype)
             else None
         )
+        lamport_numel = ProducerLamport.all_reduce_numel(
+            staged_max_numel, producer_direct_max_numel, peers.world_size, dtype
+        )
+        self.lamport = (
+            ProducerLamport(peers, max_numel=lamport_numel) if lamport_numel else None
+        )
 
     def all_reduce(
         self, tensor: torch.Tensor, op=None, safe: bool = True, async_op: bool = False
@@ -299,7 +335,9 @@ class IrisAllReduce:
         assert not async_op, "Iris all-reduce does not support async_op"
         assert tensor.dtype == self.dtype
         assert 0 < tensor.numel() <= self.staged_max_numel
-        if (
+        if self.lamport is not None and self.lamport.can_run(tensor.numel()):
+            self._lamport_in_place(tensor)
+        elif (
             self.tuned_staged is not None
             and tensor.numel() == self.tuned_staged.slots.shape[1]
         ):
@@ -323,6 +361,21 @@ class IrisAllReduce:
     def owns_outputs(self, tensors: tuple[torch.Tensor, ...]) -> bool:
         return self.producer is not None and self.producer.owns(tensors)
 
+    def _lamport_in_place(self, tensor: torch.Tensor) -> None:
+        """Reduce ``tensor`` in place through the Lamport mailbox.
+
+        Lamport's vector accesses need a 16-byte-aligned tensor. A view that is
+        only element-aligned goes through an aligned copy instead of another
+        protocol: the choice must depend on the payload size alone, so every
+        rank runs the same collective.
+        """
+        if tensor.data_ptr() % self.lamport.TRANSACTION_BYTES == 0:
+            self.lamport.run(tensor, tensor)
+            return
+        aligned = tensor.clone()
+        self.lamport.run(aligned, aligned)
+        tensor.copy_(aligned)
+
     def all_reduce_symmetric(
         self, tensors: tuple[torch.Tensor, ...]
     ) -> tuple[torch.Tensor, ...]:
@@ -330,16 +383,17 @@ class IrisAllReduce:
         assert self.owns_outputs(tensors)
         assert self.producer_pull is not None
         shapes = tuple(tuple(tensor.shape) for tensor in tensors)
-        if not self.producer_pull.can_run(shapes):
+        numel = sum(tensor.numel() for tensor in tensors)
+        use_lamport = self.lamport is not None and self.lamport.can_run(numel)
+        if not use_lamport and not self.producer_pull.can_run(shapes):
             raise RuntimeError(
                 "Prepared Iris producer reduction does not support these outputs"
             )
-        output = torch.empty(
-            sum(tensor.numel() for tensor in tensors),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        self.producer_pull.run(output)
+        output = torch.empty(numel, dtype=self.dtype, device=self.device)
+        if use_lamport:
+            self.lamport.run(self.producer.data, output)
+        else:
+            self.producer_pull.run(output)
         return self.producer.views(output, shapes)
 
     def can_reduce_mhc_post(
@@ -428,13 +482,11 @@ def create_iris_state(
 
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
     if heap_size is None:
+        capacities = (staged_max_numel, producer_direct_max_numel, group.size(), dtype)
         heap_size = max(
             MIN_HEAP_BYTES,
-            IrisAllReduce.heap_bytes(
-                staged_max_numel, producer_direct_max_numel, group.size(), dtype
-            )
-            + HEAP_HEADROOM_BYTES,
-        )
+            IrisAllReduce.heap_bytes(*capacities) + HEAP_HEADROOM_BYTES,
+        ) + IrisAllReduce.lamport_heap_bytes(*capacities)
     ctx = get_or_create_context(heap_size=heap_size)
     peers = IrisGroup(ctx, group, rank_in_group, device)
     state = IrisAllReduce(peers, staged_max_numel, producer_direct_max_numel, dtype)

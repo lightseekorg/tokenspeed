@@ -389,13 +389,18 @@ def _online_quantize_mxfp8(
 
 
 def _kernel_handles_online_mxfp8(kernel_name: str) -> bool:
+    """Whether mm passes 16-bit activations to the kernel unquantized."""
     spec = KernelRegistry.get().get_by_name(kernel_name)
-    return spec is not None and spec.solution == "torch"
+    return spec is not None and (
+        spec.solution == "torch" or _kernel_reads_16bit_rows(kernel_name)
+    )
 
 
 def _kernel_reads_16bit_rows(kernel_name: str) -> bool:
     """Whether an FP8 kernel takes the 16-bit rows of an online-quantized
-    ``mm(quant="fp8")`` call as they are (feature ``a16_activations``)."""
+    ``mm(quant="fp8")`` or block-FP8 ``mm(quant="mxfp8")`` call itself
+    (feature ``a16_activations``): it multiplies them as they are or
+    quantizes them in the kernel, as its registration documents."""
     spec = KernelRegistry.get().get_by_name(kernel_name)
     return spec is not None and "a16_activations" in spec.features
 
@@ -719,8 +724,10 @@ def mm_activation_scale_layout(
         override: Kernel name, as passed to ``mm``.
 
     Returns:
-        ``"mn_major"`` when the kernel ``mm`` selects reads MN-major
-        activation scales, otherwise ``"k_major"``.
+        ``"online"`` when the kernel ``mm`` selects takes 16-bit ``A``
+        itself (feature ``a16_activations``; pass ``A`` unquantized),
+        ``"mn_major"`` when it reads MN-major activation scales, otherwise
+        ``"k_major"``.
     """
     override = resolve_kernel_override("gemm", "mm", override)
     out_dtype = out_dtype or (out.dtype if out is not None else A.dtype)
@@ -749,6 +756,8 @@ def mm_activation_scale_layout(
     kernel = select_kernel(
         "gemm", "mm", signature, traits=traits, solution=solution, override=override
     )
+    if _kernel_reads_16bit_rows(kernel.name):
+        return "online"
     return "mn_major" if _reads_mn_major_scales(kernel.name) else "k_major"
 
 
@@ -893,7 +902,9 @@ def mm(
     Quantization type is inferred from input dtype and the presence of
     scales, or can be set explicitly via ``quant``.  When ``A_scales``
     is ``None`` for a quantized mode (e.g. ``quant="mxfp8"``), online
-    activation quantization is performed here before calling the kernel.
+    activation quantization is performed here before calling the kernel,
+    unless the selected kernel has the ``a16_activations`` feature and takes
+    the 16-bit activations itself.
 
     Args:
         A: Activation matrix ``[M, K]``.
