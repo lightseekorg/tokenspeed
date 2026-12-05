@@ -356,8 +356,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
         rotated queries quantized to FP8 E4M3, in the same launch.
 
         The plane receives the same bytes. Each head of the rotated query is
-        quantized with one FP32 scale ``max(amax, 1e-10) / 448``, as
-        ``quantize_fp8(..., granularity="token_group",
+        quantized with one FP32 scale ``max(amax, 1e-10) / 448``, as the
+        Triton ``quantize_fp8(..., granularity="token_group",
         group_size=index_head_dim)`` quantizes it on its division path.
 
         Args:

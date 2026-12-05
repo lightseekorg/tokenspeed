@@ -27,8 +27,9 @@ rotation its plane bytes are ``index_k_layernorm_fp8_scatter``'s; with a real
 rotation its keys dequantize to the FP32 reference within one E4M3 step.
 Inputs are the row-strided views of GLM's merged [wk; weights_proj] output.
 ``index_k_layernorm_rope_fp8_scatter_and_quantize_query`` writes the same
-plane and hands back the rotated query quantized as ``quantize_fp8``'s
-token-group-128 division path quantizes it, one row independent of the next.
+plane and hands back the rotated query quantized as the Triton
+``quantize_fp8``'s token-group-128 division path quantizes it, one row
+independent of the next.
 """
 
 from __future__ import annotations
@@ -268,7 +269,8 @@ def _write_and_quantize(
 
 
 def _token_group_quantize(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """quantize_fp8's token-group-128 division path, one head per group."""
+    """The Triton quantize_fp8's token-group-128 division path, one head per
+    group."""
     tokens = rows.shape[0]
     flat = rows.reshape(tokens, HEADS * DIM).contiguous()
     codes = torch.empty_like(flat, dtype=torch.float8_e4m3fn)
@@ -318,13 +320,11 @@ def test_quantized_query_is_the_rotated_query_token_group_quantized(
     assert scales.shape == (rows, HEADS) and scales.is_contiguous()
     assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
     assert torch.equal(scales, expected_scales)
-    # The scale is max(amax, 1e-10) / 448 in FP32; the zero head takes the floor.
-    amax = rotated.float().abs().amax(dim=-1)
-    floor = float(torch.tensor(1e-10, dtype=torch.float32))
-    # Divided, not times a reciprocal (as torch divides by a Python scalar).
-    fp8_max = torch.full_like(amax, 448.0)
-    assert torch.equal(scales, amax.clamp(min=floor) / fp8_max)
-    assert scales[3, 7] == torch.tensor(floor) / torch.tensor(448.0)
+    # Against that reference, not torch's division: Triton's FP32 division is
+    # correctly rounded on AMD only. The zero head takes the 1e-10 amax floor,
+    # so its scale is positive and its codes are zeros, not NaNs.
+    assert scales[3, 7] > 0
+    assert (codes[3, 7].float() == 0).all()
     # The query itself is untouched.
     assert not torch.equal(rotated, query)
 

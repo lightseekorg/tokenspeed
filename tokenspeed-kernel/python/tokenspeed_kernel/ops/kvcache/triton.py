@@ -5083,11 +5083,12 @@ def index_k_layernorm_rope_fp8_scatter_and_quantize_query(
     index queries quantized to FP8 E4M3 instead, in the same launch.
 
     Each head of the rotated query (the BF16 values
-    :func:`index_k_layernorm_rope_fp8_scatter` writes) is quantized as
-    ``quantize_fp8(..., granularity="token_group", group_size=head_dim)``
-    quantizes it on its division path: scale ``max(amax, 1e-10) / 448`` in
-    FP32, codes ``RNE(clamp(x / scale))``. Every row's codes and scale
-    depend on that row alone.
+    :func:`index_k_layernorm_rope_fp8_scatter` writes) is quantized as the
+    Triton ``quantize_fp8(..., granularity="token_group",
+    group_size=head_dim)`` quantizes it on its division path: scale
+    ``max(amax, 1e-10) / 448`` in FP32, codes ``RNE(clamp(x / scale))``, with
+    Triton's FP32 division (correctly rounded on AMD, approximate on NVIDIA).
+    Every row's codes and scale depend on that row alone.
 
     Args:
         As for :func:`index_k_layernorm_rope_fp8_scatter`, without

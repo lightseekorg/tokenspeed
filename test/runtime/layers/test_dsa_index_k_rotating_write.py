@@ -27,8 +27,8 @@ the same RoPE module, and the plane must hold what ``set_index_k_buffer``
 writes for ``forward``'s normalized, rotated keys, up to the LayerNorm's
 reduction order moving one E4M3 step. ``set_index_k_buffer_rotate_and_quantize_query``
 writes the same plane and hands back the rotated query quantized per head
-(scale ``max(amax, 1e-10) / 448``), the FP8 index query a GLM decode round
-gives its scorer.
+(scale ``max(amax, 1e-10) / 448``) as the Triton ``quantize_fp8`` quantizes
+it, the FP8 index query a GLM decode round gives its scorer.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from test.runtime.dsa_index_k_test_utils import index_k_pool
 import pytest
 import torch
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_ue8m0
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 
 from tokenspeed.runtime.layers.layernorm import LayerNorm
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
@@ -190,14 +191,20 @@ def test_quantizing_write_matches_the_rotating_write_and_quantizes_its_query() -
 
     assert torch.equal(plane, rotating_plane)
     assert torch.equal(query, pre_rope)
-    floor = float(torch.tensor(1e-10, dtype=torch.float32))
-    amax = rotated.float().abs().amax(dim=-1)
-    # Divided, not times a reciprocal (as torch divides by a Python scalar).
-    expected_scales = amax.clamp(min=floor) / torch.full_like(amax, 448.0)
-    expected_codes = (rotated.float() / expected_scales[..., None]).clamp(-448.0, 448.0)
+    # The Triton quantize_fp8 takes its division path for these rows (gfx950
+    # switches to a reciprocal from 8192 groups). Not torch's division: Triton's
+    # FP32 division is correctly rounded on AMD only.
+    expected_codes, expected_scales = quantize_fp8(
+        rotated.reshape(rows, HEADS * HEAD_DIM),
+        granularity="token_group",
+        group_size=HEAD_DIM,
+        solution="triton",
+    )
     assert scales.shape == (rows, HEADS) and scales.dtype == torch.float32
     assert torch.equal(scales, expected_scales)
     assert torch.equal(
         codes.view(torch.uint8),
-        expected_codes.to(torch.float8_e4m3fn).view(torch.uint8),
+        expected_codes.view(rows, HEADS, HEAD_DIM).view(torch.uint8),
     )
+    # The zero head takes the 1e-10 amax floor: zero codes, not NaNs.
+    assert scales[5, 9] > 0 and (codes[5, 9].float() == 0).all()
