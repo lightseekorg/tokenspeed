@@ -28,8 +28,11 @@ Ordinary EP under attention DP additionally requires `--disable-prefill-graph`
 on the affected worker. The shared V4.1 target-model DP fixes also apply without
 adaptive verification; fused EP retains its own dispatch/count exchange.
 
-Greedy sampling uses the target argmax verifier. Sampled verification uses
-the CuTe DSL probability sampler and DeepInfer-style chain rejection:
+Greedy sampling uses the target argmax verifier. Sonic chain verification
+(`--sampling-backend sonic`, without `--enable-speculative-sampling`) uses
+Sonic's packed CSR (`query_start_loc`) kernels for target-distribution
+verification. Sampled speculative verification uses the FlashInfer / CuTe DSL
+probability sampler and DeepInfer-style chain rejection:
 
 ```bash
 --speculative-algorithm DSPARK --sampling-backend flashinfer \
@@ -55,8 +58,8 @@ existing FlashInfer temperature and sequential top-k/top-p renormalization.
 The CuTe kernels consume packed probability rows without expanding them to
 the original fixed-width target tensor.
 
-Both greedy and sampled adaptive verification support
-`--grammar-backend xgrammar` and `--enable-output-logprobs`, including
+All three adaptive verifiers (greedy, Sonic chain, and sampled FlashInfer)
+support `--grammar-backend xgrammar` and `--enable-output-logprobs`, including
 attention DP with DP-local CUDA graphs. The grammar mask is applied before
 target argmax or probability filtering; ordinary prefill sampling applies the
 same mask. Output logprobs are selected-token FP32 log-softmax values over
@@ -91,11 +94,15 @@ Attention, dense, MoE and LM-head TP must all be 1, without head TP, PP, KVP,
 DCP, QCP or DP sampling. CUDA graphs must be enabled. Use the flag on an
 aggregated or decode worker; prefill-only and encode workers reject it.
 
-Fixed-width greedy verification can use the flag without adaptive
+Fixed-width greedy or Sonic verification can use the flag without adaptive
 verification. Sampled adaptive verification uses the existing requirements
 above, including recorded proposals and the per-request sampling stream.
-The flag does not enable adaptive verification by itself. Validate correctness
-and performance on the intended workload and hardware.
+With adaptive DSpark enabled at attention TP1, DP-local graphs evaluate the
+budget policy directly on GPU in `finish_round` (`dsv41.select_verify_budget`)
+using a 3-`int32` pinned ring transfer and replay the captured `verify_layout`
+graph against live `confidence_scores` without score copies or Gloo
+collectives. The flag does not enable adaptive verification by itself. Validate
+correctness and performance on the intended workload and hardware.
 
 ## Startup costs and cache
 
