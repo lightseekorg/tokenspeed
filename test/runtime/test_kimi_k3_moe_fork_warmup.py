@@ -996,7 +996,9 @@ def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
     assert output is result
     assert fork.events == [
         "fork",
+        "routes",
         "inject_row_residual",
+        "join_routes",
         "routed_ar_fusion",
         "join",
         "up_proj_inject_ar",
