@@ -63,9 +63,19 @@ def test_fork_and_external_sources_do_not_use_shared_wheel_cache(monkeypatch, tm
     monkeypatch.setenv("CI_WHEEL_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("TOKENSPEED_CI_FORK_PR", raising=False)
     monkeypatch.delenv("FETCHCONTENT_SOURCE_DIR_XGRAMMAR", raising=False)
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
     assert wheel_cache_root() == tmp_path / "tokenspeed-engine"
 
     monkeypatch.setenv("TOKENSPEED_CI_FORK_PR", "true")
+    assert wheel_cache_root() is None
+    temporary = tmp_path / "job"
+    temporary.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(temporary))
+    assert wheel_cache_root() is None
+    monkeypatch.setenv("CI_WHEEL_CACHE_DIR", str(temporary / "wheels"))
+    assert wheel_cache_root() == temporary / "wheels" / "tokenspeed-engine"
+    (temporary / "shared").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setenv("CI_WHEEL_CACHE_DIR", str(temporary / "shared"))
     assert wheel_cache_root() is None
     monkeypatch.setenv("TOKENSPEED_CI_FORK_PR", "false")
     monkeypatch.setenv("FETCHCONTENT_SOURCE_DIR_XGRAMMAR", str(tmp_path / "xgrammar"))
