@@ -975,13 +975,32 @@ def _split_topk_slots(
 ):
     if IS_DECODE:
         block_idx = logical_offsets // page_size
-        page = gl.load(
-            block_table + req * block_table_cols + block_idx,
+        page = gl.amd.cdna5.buffer_load(
+            block_table + req * block_table_cols,
+            block_idx,
             mask=mask & (block_idx < block_table_cols),
             other=0,
         ).to(gl.int32)
         return page * page_size + (logical_offsets - block_idx * page_size)
     return logical_offsets
+
+
+@gluon.jit
+def _load_split_tile(
+    row_logits, tile_start, length, value_layout: gl.constexpr, BLOCK_N: gl.constexpr
+):
+    """Load one tile of a split row, lanes past ``length`` as -inf.
+
+    Buffer loads mask lanes by offset. A masked global load is split per
+    element into EXEC-masked loads, and the exit of each waits for its
+    address, so the row's latency-bound chain would pay them one by one.
+    """
+    offsets = tile_start + gl.arange(0, BLOCK_N, layout=value_layout)
+    valid = offsets < length
+    values = gl.amd.cdna5.buffer_load(
+        row_logits, offsets, mask=valid, other=-float("inf")
+    )
+    return offsets, values, valid
 
 
 @gluon.jit
@@ -1026,8 +1045,8 @@ def _dsa_split_topk_histogram_kernel(
     shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
     row_logits = logits + row * logits_stride + start
     for tile in range(tile_start, length, tile_stride):
-        _offsets, values, valid = _load_topk_tile(
-            row_logits, tile, length, value_layout, BLOCK_N, True
+        _offsets, values, valid = _load_split_tile(
+            row_logits, tile, length, value_layout, BLOCK_N
         )
         keys = _fp32_to_topk_key(values)
         shared_histogram.atomic_scatter_add(
@@ -1050,12 +1069,8 @@ def _dsa_split_topk_histogram_kernel(
 
 @gluon.jit
 def _load_split_candidates(row_values, positions, valid):
-    return gl.load(
-        row_values + positions,
-        mask=valid,
-        other=0,
-        cache_modifier=".cg",
-        volatile=True,
+    return gl.amd.cdna5.buffer_load(
+        row_values, positions, mask=valid, other=0, cache=".cg"
     )
 
 
@@ -1089,10 +1104,13 @@ def _emit_split_candidates(
     flags = above.to(gl.int32) | (equal.to(gl.int32) << 16)
     ranks = written + gl.cumsum(flags, 0) - flags
     equal_rank = ranks >> 16
-    gl.store(row_out + count_greater + (ranks & 0xFFFF), slots, mask=above)
-    gl.store(
-        row_out + topk - remaining + equal_rank,
+    gl.amd.cdna5.buffer_store(
+        slots, row_out, count_greater + (ranks & 0xFFFF), mask=above
+    )
+    gl.amd.cdna5.buffer_store(
         slots,
+        row_out,
+        topk - remaining + equal_rank,
         mask=equal & (equal_rank < remaining),
     )
     return written + gl.sum(flags, axis=0)
@@ -1319,19 +1337,23 @@ def _list_split_tile(
         sem="relaxed",
         scope="gpu",
     )
-    gl.store(row_out + (base & 0xFFFF) + (ranks & 0xFFFF), slots, mask=greater)
-    listed_positions = row * CANDIDATES + (base >> 16) + (ranks >> 16)
-    gl.store(
-        candidate_keys + listed_positions,
-        keys.to(gl.int32, bitcast=True),
-        mask=listed,
-        cache_modifier=".cg",
+    gl.amd.cdna5.buffer_store(
+        slots, row_out, (base & 0xFFFF) + (ranks & 0xFFFF), mask=greater
     )
-    gl.store(
-        candidate_slots + listed_positions,
-        slots,
+    listed_positions = (base >> 16) + (ranks >> 16)
+    gl.amd.cdna5.buffer_store(
+        keys.to(gl.int32, bitcast=True),
+        candidate_keys + row * CANDIDATES,
+        listed_positions,
         mask=listed,
-        cache_modifier=".cg",
+        cache=".cg",
+    )
+    gl.amd.cdna5.buffer_store(
+        slots,
+        candidate_slots + row * CANDIDATES,
+        listed_positions,
+        mask=listed,
+        cache=".cg",
     )
 
 
@@ -1415,8 +1437,8 @@ def _dsa_split_topk_select_kernel(
     # The tile, its pages, and the row histogram load together: the selection
     # is a chain of dependent round trips, so each one it skips counts.
     row_logits = logits + row * logits_stride + start
-    offsets, values, valid = _load_topk_tile(
-        row_logits, tile_start, length, value_layout, BLOCK_N, True
+    offsets, values, valid = _load_split_tile(
+        row_logits, tile_start, length, value_layout, BLOCK_N
     )
     slots = _split_topk_slots(
         block_table,
@@ -1449,8 +1471,8 @@ def _dsa_split_topk_select_kernel(
     )
     tile_stride = gl.num_programs(1) * BLOCK_N
     for tile in range(tile_start + tile_stride, length, tile_stride):
-        offsets, values, valid = _load_topk_tile(
-            row_logits, tile, length, value_layout, BLOCK_N, True
+        offsets, values, valid = _load_split_tile(
+            row_logits, tile, length, value_layout, BLOCK_N
         )
         slots = _split_topk_slots(
             block_table,
