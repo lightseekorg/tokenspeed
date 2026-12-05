@@ -276,8 +276,8 @@ class DcpValueTail:
             this rank's heads.
 
         Raises:
-            ValueError: If a stride or an alignment is one the kernel cannot
-                address.
+            ValueError: If a stride, an alignment, or a row span past int32
+                offsets is one the kernel cannot address.
         """
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import stream
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_merge

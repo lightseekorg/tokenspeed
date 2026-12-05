@@ -22,10 +22,9 @@
 
 Where ``prepare_decode_exchange`` prepared the group's value tail,
 ``combine_attention_partials`` of BF16 latent partials without a sink runs
-the tail's merge: one launch per mailbox of rows, so a prefill's rows stream
-through it, with the bits of the records all-to-all and combine, eager and
-under CUDA graph replay with new inputs. A sink, the head-replicated form or
-another width keep the generic exchange.
+the tail's merge: one launch per mailbox of rows with the bits of the records
+all-to-all and combine, eager and under CUDA graph replay with new inputs. A
+sink, the head-replicated form or another width keep the generic exchange.
 """
 
 import gc
@@ -148,7 +147,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         combine(output, lse, sink=None, keep_all_heads=True)
         assert calls() == before
 
-        # Graph replays with new inputs, the rows streamed in three launches.
+        # Graph replays with new inputs.
         streamed = 2 * _ROWS + 7
         output, lse = _partials(streamed, degree, 70 + rank, device)
         side = torch.cuda.Stream(device)
