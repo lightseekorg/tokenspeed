@@ -31,6 +31,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
+    SelectedKernel,
     select_kernel,
     spec_matches_traits,
 )
@@ -149,6 +150,47 @@ LSE_LN = math.log2(math.e)
 # ===-----------------------------------------------------------------------===#
 # MLA Kernels
 # ===-----------------------------------------------------------------------===#
+
+
+def select_mla_query_fp8_kernel(
+    query: torch.Tensor, weight: torch.Tensor, rope_dim: int
+) -> SelectedKernel | None:
+    """Select direct FP8 query absorption from packed activation-dtype heads.
+
+    ``query`` is [tokens, heads * (input_dim + rope_dim)] and ``weight`` is
+    [heads, latent_dim, input_dim]. The selected kernel returns a prepared
+    FP8 query prefix and a view of the original tail for the NoPE prologue.
+    None means this dtype, layout or hardware has no direct FP8 producer.
+    """
+    heads, latent_dim, input_dim = weight.shape
+    if query.ndim != 2 or query.shape[1] != heads * (input_dim + rope_dim):
+        raise ValueError("packed query width does not match its absorption weight")
+    aligned = (
+        query.stride(1) == 1
+        and query.stride(0) % 8 == 0
+        and (input_dim + rope_dim) % 8 == 0
+        and (latent_dim + rope_dim) % 16 == 0
+        and weight.stride(-1) == 1
+        and weight.stride(0) % 8 == 0
+        and weight.stride(1) % 8 == 0
+        and query.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+    )
+    try:
+        return select_kernel(
+            "attention",
+            "mla_project_query_fp8",
+            format_signature(
+                query=dense_tensor_format(query.dtype),
+                weight=dense_tensor_format(weight.dtype),
+            ),
+            traits={
+                "input_dim": input_dim,
+                "kv_lora_rank": latent_dim,
+                "inputs_aligned": aligned,
+            },
+        )
+    except NoKernelFoundError:
+        return None
 
 
 def mla_project_value_prefers_contiguous_weight(
@@ -1614,6 +1656,7 @@ __all__ = [
     "prepare_mla_resources",
     "mla_project_value_prefers_contiguous_weight",
     "mla_project_value",
+    "select_mla_query_fp8_kernel",
     "mla_normalize_project_query",
     "validate_mla_query_projection",
     "mla_prefill",

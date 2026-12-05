@@ -884,9 +884,9 @@ class PersistentAdd3Gemm:
                     if cutlass.const_expr(self.fused and cute.size(tTR_rAcc) > 64):
                         projection_vec = tiled_copy_r2s.retile(tTR_rounded).load()
                     else:
-                        projection_vec = (
-                            tiled_copy_r2s.retile(tTR_rAcc).load().to(cutlass.BFloat16)
-                        )
+                        projection_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
+                        if cutlass.const_expr(self.fused):
+                            projection_vec = projection_vec.to(cutlass.BFloat16)
                     if cutlass.const_expr(self.load_residuals_tma):
                         c_vec_load = tiled_copy_r2s.retile(tSR_rC).load()
                         e_vec_load = tiled_copy_r2s.retile(tSR_rE).load()
