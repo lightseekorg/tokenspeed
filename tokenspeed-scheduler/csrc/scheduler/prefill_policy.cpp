@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "core/profile_span.h"
@@ -35,7 +36,8 @@
 namespace tokenspeed {
 namespace {
 
-constexpr std::int32_t kMaxPrefillBypasses = 8;
+constexpr std::int64_t kMaxPrefillBypasses = 8;
+constexpr std::int32_t kPrefillAgeRounds = 4;
 constexpr std::int32_t kMaxYieldProbesPerRound = 8;
 
 struct WholePrompt {
@@ -145,14 +147,24 @@ public:
         if (pending_.empty()) return std::nullopt;
         // Stable ties and protected requests retain submission order. Age is
         // read after every successful first admission, including within a batch.
-        const auto selected = std::min_element(pending_.begin(), pending_.end(), [](const auto& a, const auto& b) {
-            const bool aged_a =
-                a.request->template GetIf<fsm::Submitted>()->admission.prefill_bypasses >= kMaxPrefillBypasses;
-            const bool aged_b =
-                b.request->template GetIf<fsm::Submitted>()->admission.prefill_bypasses >= kMaxPrefillBypasses;
-            if (aged_a != aged_b) return aged_a;
-            return !aged_a && a.remaining_tokens < b.remaining_tokens;
-        });
+        auto selected = pending_.begin();
+        if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
+            selected = std::ranges::min_element(
+                pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {
+                    const auto age = prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
+                    const bool aged =
+                        age >= kPrefillAgeRounds && prompt.remaining_tokens != std::numeric_limits<std::int32_t>::max();
+                    const auto work = aged ? std::min(prompt.remaining_tokens, chunk) : prompt.remaining_tokens;
+                    return std::pair{work, aged ? -age : std::int64_t{0}};
+                });
+        } else {
+            // Bypasses can accrue between admissions in the same batch.
+            selected = std::ranges::min_element(pending_, {}, [](const Candidate& prompt) {
+                const bool aged =
+                    prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age >= kMaxPrefillBypasses;
+                return std::pair{!aged, aged ? 0 : prompt.remaining_tokens};
+            });
+        }
         const PrefillCandidate candidate{selected->index, selected->request};
         pending_.erase(selected);
         return candidate;
@@ -263,29 +275,34 @@ public:
 
 class ShortPrefillFirstPolicy final : public PrefillPolicy {
 public:
+    explicit ShortPrefillFirstPolicy(ShortPrefillAging aging) : aging_{aging} {}
     void Schedule(PrefillSchedulingContext& context) override { scheduleSerial<ShortPrefillSelection>(context); }
     void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
+        if (aging_ != ShortPrefillAging::kBypass) return;
         // Only the oldest waiting prompt ages; aging every earlier prompt
         // would turn short-first back into FIFO after eight admissions.
         for (Request* older : fifo) {
             if (older == &admitted) break;
             if (auto* waiting = older->GetIf<fsm::Submitted>()) {
-                waiting->admission.prefill_bypasses =
-                    std::min(kMaxPrefillBypasses, waiting->admission.prefill_bypasses + 1);
+                waiting->admission.short_prefill_age =
+                    std::min(kMaxPrefillBypasses, waiting->admission.short_prefill_age + 1);
                 break;
             }
         }
     }
+
+private:
+    ShortPrefillAging aging_;
 };
 
 }  // namespace
 
-std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind) {
+std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind, ShortPrefillAging aging) {
     switch (kind) {
         case PrefillSchedulingPolicyKind::kFifo:
             return std::make_unique<FifoPrefillPolicy>();
         case PrefillSchedulingPolicyKind::kShortPrefillFirst:
-            return std::make_unique<ShortPrefillFirstPolicy>();
+            return std::make_unique<ShortPrefillFirstPolicy>(aging);
     }
     throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
 }

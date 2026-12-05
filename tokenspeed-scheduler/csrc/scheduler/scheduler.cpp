@@ -85,8 +85,9 @@ SchedulerConfig validated(SchedulerConfig config) {
 std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig& config) {
     config.Validate();
     return MakePrefillPolicy(config.prefill_scheduling_policy.value_or(
-        config.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
-                                          : PrefillSchedulingPolicyKind::kFifo));
+                                 config.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
+                                                                   : PrefillSchedulingPolicyKind::kFifo),
+                             config.short_prefill_aging);
 }
 
 CacheKey eventKey(const CacheKey& key) {
