@@ -1078,6 +1078,16 @@ def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, nu
             dict(capacity=8, width=4, initial_length=2, output_norm=True),
             id="output-norm",
         ),
+        # Bounds whose window decay product nears FP32 underflow: -9.5 over
+        # 8 tokens keeps the k_i / G_i mixes, -12 takes the reductions.
+        pytest.param(
+            dict(capacity=16, width=8, initial_length=3, lower_bound=-9.5),
+            id="steep-ratio-bound",
+        ),
+        pytest.param(
+            dict(capacity=16, width=8, initial_length=3, lower_bound=-12.0),
+            id="steeper-bound",
+        ),
     ],
 )
 def test_retained_gfx1250_wmma_verify(monkeypatch, case):

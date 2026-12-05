@@ -155,6 +155,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     NORM_GATE_ROW_STRIDE,
     norm_eps,
     apply_norm,
+    RATIO_MIXES: gl.constexpr,
 ):
     """Verify candidates into request-slot U, normalized K and decay history,
     as :func:`gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250` does with
@@ -575,9 +576,10 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     # the solve in LDS: kept in registers they would hold 36 VGPRs through
     # the products.
     mixes = gl.allocate_shared_memory(gl.float32, [256], shared_layout)
-    if HAS_LOWER_BOUND:
-        # A bounded decay keeps G_t away from zero, so M and P are the window
-        # rows against k_i / G_i: G_t / G_i decays token i's key through t.
+    if RATIO_MIXES:
+        # A decay bounded below keeps G_t >= exp(window * bound) away from
+        # zero, so M and P are the window rows against k_i / G_i: G_t / G_i
+        # decays token i's key through t.
         inverse_keys = gl.allocate_shared_memory(gl.float32, [16, D], padded_rows)
         inverse_keys.slice(0, TOKEN_WIDTH, dim=0).store(
             normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).load(
@@ -791,6 +793,12 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         )
 
 
+def _ratio_mixes(lower_bound: float | None, window: int) -> bool:
+    """Whether the window's decay product stays far enough from FP32
+    underflow (exp(-80)) for the mixes' k_i / G_i form."""
+    return lower_bound is not None and lower_bound * window >= -80.0
+
+
 def kda_wmma_verify_supported(
     *, draft_token_num: int, capacity: int, head_dim: int
 ) -> bool:
@@ -912,6 +920,7 @@ def launch_gluon_kda_wmma_verify_gfx1250(
         NORM_GATE_ROW_STRIDE=0 if output_norm is None else norm_gate.stride(0),
         norm_eps=0.0 if output_norm is None else float(output_norm.eps),
         apply_norm=int(output_norm is not None),
+        RATIO_MIXES=_ratio_mixes(lower_bound, triton.next_power_of_2(draft_token_num)),
         num_warps=8,
         debug=False,
         sanitize_overflow=False,
