@@ -1390,8 +1390,8 @@ def test_the_query_norm_and_projection_match_the_two_launches(
 ) -> None:
     """A decode round's q/KV latent norms and stacked [q_b; wq_b] projection
     give ``fused_qk_layernorm`` then ``mm`` bit for bit, in one launch on
-    gfx950 up to eight rows. TP8 widths; the latents are views of the wider
-    a-projection."""
+    gfx950 up to eight rows and on gfx1250 from two to sixteen. TP8 widths;
+    the latents are views of the wider a-projection."""
     from tokenspeed_kernel.ops.gemm import mm
 
     from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, RMSNorm
@@ -1432,7 +1432,11 @@ def test_the_query_norm_and_projection_match_the_two_launches(
         q_norm,
         layer.q_b_wq_b_weight,
     )
-    assert len(launches) == int(rows <= 8 and current_platform().is_cdna4)
+    platform = current_platform()
+    one_launch = (platform.is_cdna4 and rows <= 8) or (
+        platform.is_cdna5 and 2 <= rows <= 16
+    )
+    assert len(launches) == int(one_launch)
     assert torch.equal(got, want)
     assert torch.equal(q_norm, want_norm)
     assert torch.equal(projected, want_rows)
