@@ -72,7 +72,9 @@ def test_public_fp32_requires_canonical_scales():
         # Measured overrides end at their last row bound.
         ((256, 2688, 6144), (128, 128, 8, 6), 2),
         ((257, 2688, 6144), (128, 128, 8, 4), 2),
-        ((33, 6144, 4096), (64, 64, 4, 4), 0),
+        # o_proj's override starts at 64 rows: fewer keep the derived split.
+        ((63, 6144, 4096), (64, 64, 4, 8), 0),
+        ((64, 6144, 4096), (64, 64, 4, 4), 2),
         # Large-M overrides past the moderate-M kernel's buckets.
         ((1537, 2688, 6144), (256, 256, 8, 3), 2),
         ((1793, 2688, 6144), (256, 256, 8, 2), 2),

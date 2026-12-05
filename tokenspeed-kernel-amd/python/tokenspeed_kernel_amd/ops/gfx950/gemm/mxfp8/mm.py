@@ -2303,9 +2303,9 @@ _FP32_TUNED_CONFIGS: dict[
         # Two whole waves of 128x128 tiles.
         (2817, 3072, _FP32LaunchConfig(128, 128, 8, 1)),
     ),
-    # o_proj at TP4.
+    # o_proj at TP4. Below 64 rows the derived eight-way K split is faster.
     (6144, 4096): (
-        (1, 64, _FP32LaunchConfig(64, 64, 4, 4)),
+        (64, 64, _FP32LaunchConfig(64, 64, 4, 4)),
         (65, 128, _FP32LaunchConfig(128, 128, 8, 4)),
         (129, 256, _FP32LaunchConfig(128, 128, 8, 2)),
     ),
