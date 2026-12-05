@@ -899,7 +899,7 @@ def _recording_junction():
     return RecordingJunction()
 
 
-def _junction_mix(monkeypatch, rows, num_valid_blocks, block_write_idx=-1):
+def _junction_mix(monkeypatch, rows, num_valid_blocks, block_write_idx):
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     junction = _recording_junction()
@@ -928,7 +928,7 @@ def _junction_mix(monkeypatch, rows, num_valid_blocks, block_write_idx=-1):
 )
 def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served):
     """One launch replaces BT and the mix from BT's payload threshold to the mailboxes' rows."""
-    junction, prefix, _, mixed = _junction_mix(monkeypatch, rows, 2)
+    junction, prefix, _, mixed = _junction_mix(monkeypatch, rows, 2, block_write_idx=-1)
     assert (mixed is not None) == served
     assert len(junction.calls) == int(served)
     if served:
@@ -941,7 +941,9 @@ def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served)
 @pytest.mark.parametrize("sources, served", [(12, True), (13, False)])
 def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, served):
     """Past the kernel's source count the separate reduce and mix serve instead."""
-    junction, _, _, mixed = _junction_mix(monkeypatch, 128, sources - 1)
+    junction, _, _, mixed = _junction_mix(
+        monkeypatch, 128, sources - 1, block_write_idx=-1
+    )
     assert (mixed is not None) == served
     assert len(junction.calls) == int(served)
 
