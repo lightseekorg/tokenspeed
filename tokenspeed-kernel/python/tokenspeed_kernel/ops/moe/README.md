@@ -606,8 +606,8 @@ One invocation runs these kernels, all with invocation-owned scratch:
    which keeps TRT-LLM-Gen's rounding boundaries.
 
 A route-density bucket (routes per expert, rounded up to 32) selects a bounded
-set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 384
-routes per expert. From 385 through 512 routes per expert, FC1 expands its
+set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 320
+routes per expert. Above 320 through 512 routes per expert, FC1 expands its
 inputs and both projections choose 192- or 256-row groups for each expert from
 its actual count on GPU, minimizing padded rows. The two groups occupy disjoint
 regions of one scratch arena; the second starts on a complete 128-row scale atom.
@@ -617,7 +617,7 @@ Above that range FC1 keeps the original operands with 128-row
 single-CTA tiles, or 256-row two-CTA tiles when the bucket rounds to an even
 number of 128-row tiles. FC2 uses 64-row groups with at most 64 routes in the
 whole batch (an expert cannot need more tiles, even with repeated ids or fully
-skewed routing), 192-row groups through 384 routes per expert, and 256-row
+skewed routing), 192-row groups below the adaptive range, and 256-row
 groups above the adaptive range. Swapped 192/256-row GEMMs round each tile's live rows up to
 a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
 instruction descriptor so one load loop and one MMA loop serve every width.

@@ -788,7 +788,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     route_bucket = triton.cdiv(routes, w.num_experts * 32) * 32
     # Expanded input pays off once FC1 has enough output features; the
     # narrower geometry instead shares weights between two gathered CTAs.
-    adaptive_tiles = 384 < route_bucket <= 512
+    adaptive_tiles = 320 < route_bucket <= 512
     swap_fc1 = route_bucket <= 384 or adaptive_tiles
     # Pair 128-row route tiles when the density bucket already rounds to
     # an even number of them. This shares the weight tile across two CTAs
@@ -798,7 +798,11 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     # FC2 always swaps operands. With at most 64 routes in the batch, a
     # 64-row group adds no expert tiles, including skewed routing and
     # repeated expert ids.
-    fc2_tile_rows = 64 if routes <= 64 else (192 if route_bucket <= 384 else 256)
+    fc2_tile_rows = (
+        256
+        if adaptive_tiles
+        else (64 if routes <= 64 else (192 if route_bucket <= 384 else 256))
+    )
     a = torch.empty((tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     input_sf = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=x.device)
     # Shards spread atomics across cache lines; grouping reduces them in

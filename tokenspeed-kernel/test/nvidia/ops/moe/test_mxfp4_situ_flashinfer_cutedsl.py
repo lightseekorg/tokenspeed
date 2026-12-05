@@ -969,7 +969,7 @@ def test_fc2_reblocked_scale_rows(live_rows, k, route_tile_rows):
         assert torch.isnan(out[skipped_start:]).all()
 
 
-@pytest.mark.parametrize("routes_per_expert", [160, 448])
+@pytest.mark.parametrize("routes_per_expert", [160, 352, 384, 448])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_fc2_persistent_padding_graph(routes_per_expert, enable_pdl):
     from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import apply_mxfp4_situ
