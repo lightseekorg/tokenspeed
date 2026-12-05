@@ -70,9 +70,8 @@ test on pushes to `main` only. The five partitions plus post-submit cover the
 kernel suite once. New files enter the corresponding remainder partition.
 
 On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
-`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
-the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
-`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+`test/amd/gfx950/ops/monokernel/` and `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`. `ut-tokenspeed-kernel` runs the rest, preserving its separate
 numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
