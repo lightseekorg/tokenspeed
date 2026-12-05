@@ -35,6 +35,7 @@ _NUM_XCDS = gl.constexpr(8)
 # Accepted records the verify replays from LDS (1.5 KB each per program); a
 # multiple of the replay's four-record groups.
 _KDA_STAGED_RECORDS = 16
+_norm_arrival_counters: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 def _kda_value_splits(batch: int) -> int:
@@ -140,6 +141,32 @@ def _kda_step_inputs(
 
 
 @gluon.jit
+def _wait_stores():
+    """Wait until this wave's global stores are acknowledged."""
+    gl.inline_asm_elementwise(
+        asm="s_wait_storecnt 0x0",
+        constraints="=v,0",
+        args=[gl.arange(0, 32, gl.BlockedLayout([1], [32], [gl.num_warps()], [0]))],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _kda_gated_norm(values, gate, weight, eps, D: gl.constexpr):
+    """The gated RMSNorm of token rows of one head's output, in
+    ``rmsnorm_gated_sigmoid``'s layout and operation order (same bits)."""
+    variance = gl.sum(values * values, axis=1) / D
+    return (
+        values
+        * gl.rsqrt(variance + eps)[:, None]
+        * weight[None, :]
+        * (1 / (1 + gl.exp(-gate)))
+    )
+
+
+@gluon.jit
 def _kda_staged_replay(
     running,
     staged_u,
@@ -186,6 +213,8 @@ def _kda_staged_replay(
         "length_stride",
         "live_stride",
         "total_rows",
+        "NORM_GATE_ROW_STRIDE",
+        "norm_eps",
     ],
 )
 def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
@@ -259,6 +288,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     HAS_LOWER_BOUND: gl.constexpr,
     LOWER_BOUND,
     EARLY_GATE_ROWS: gl.constexpr,
+    norm_gate,
+    norm_weight,
+    norm_arrivals,
+    NORM_GATE_ROW_STRIDE,
+    norm_eps,
+    OUTPUT_NORM: gl.constexpr,
 ):
     """Verify candidates into request-slot U, normalized K and decay history.
 
@@ -266,6 +301,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     token rows normalizes Q and K, instead of every lane repeating each token.
     The first STAGED_RECORDS accepted records are replayed from LDS, any later
     ones from global memory.
+
+    With OUTPUT_NORM the output is the layer's gated RMSNorm of the attention
+    output. A program that owns the whole head norms it from LDS; split
+    programs count their arrivals per head and request, and the last one to
+    arrive norms the head's rows the others stored and rezeroes the count.
     """
     head_program_idx = gl.program_id(0)
     if VALUE_SPLITS > 1:
@@ -398,6 +438,24 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         + head_idx * D * D
     )
     panel_value_offsets = gl.arange(0, PANEL, layout=value_layout)
+    if OUTPUT_NORM:
+        gl.static_assert(D == 128, "the output norm tile is written for 128-wide heads")
+        NORM_ROWS: gl.constexpr = 16 if TOKEN_WIDTH <= 16 else TOKEN_WIDTH
+        # rmsnorm_gated_sigmoid's tile: a row reduces over eight values in a
+        # lane, then over sixteen lanes.
+        norm_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [2, 16], [gl.num_warps(), 1], [1, 0]
+        )
+        norm_tokens = gl.arange(0, NORM_ROWS, layout=gl.SliceLayout(1, norm_layout))
+        norm_channels = gl.arange(0, D, layout=gl.SliceLayout(0, norm_layout))
+        norm_offsets = norm_tokens[:, None] * (H * D) + norm_channels[None, :]
+        norm_live = (norm_tokens[:, None] < token_count) & (norm_channels[None, :] < D)
+        norm_gate_offsets = (
+            gl.minimum(token_base + norm_tokens, last_row)[:, None]
+            * NORM_GATE_ROW_STRIDE
+            + head_idx * D
+            + norm_channels[None, :]
+        )
 
     # With one split the same program owns every panel, so a one-deep window
     # carries the next panel's load across iterations. gfx1250 has half the
@@ -478,12 +536,26 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
 
     if not valid_read:
         if value_split_idx == 0:
-            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-                gl.store(
-                    output + output_base + token_offset * H * D + output_offsets,
-                    0.0,
-                    mask=token_offset < token_count,
+            if OUTPUT_NORM:
+                cdna5.buffer_store(
+                    _kda_gated_norm(
+                        gl.zeros([NORM_ROWS, D], gl.float32, norm_layout),
+                        gl.load(norm_gate + norm_gate_offsets).to(gl.float32),
+                        gl.load(norm_weight + norm_channels).to(gl.float32),
+                        norm_eps,
+                        D,
+                    ).to(output.dtype.element_ty),
+                    output + output_base,
+                    norm_offsets,
+                    mask=norm_live,
                 )
+            else:
+                for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+                    gl.store(
+                        output + output_base + token_offset * H * D + output_offsets,
+                        0.0,
+                        mask=token_offset < token_count,
+                    )
         return
     valid = (
         (stamp_slot >= 0)
@@ -673,11 +745,26 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         + start * u_pos_stride
     )
 
+    if OUTPUT_NORM and VALUE_SPLITS == 1:
+        # The head's output rows, value-major, for the norm after the last panel.
+        norm_rows = gl.allocate_shared_memory(
+            output.dtype.element_ty,
+            [D, STEP_COLUMNS],
+            gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0]),
+        )
+
     # Assign each panel to one value split. With one split, the same program
     # owns every panel and the pipeline window carries loads between iterations.
     panels_per_split: gl.constexpr = NUM_PANELS // VALUE_SPLITS
     for panel_idx in gl.static_range(NUM_PANELS):
         if value_split_idx == panel_idx // panels_per_split:
+            norm_panel: gl.constexpr = (
+                OUTPUT_NORM and panel_idx % panels_per_split == panels_per_split - 1
+            )
+            if norm_panel:
+                # In flight under the steps; the norm after them reads both.
+                norm_gate_tile = gl.load(norm_gate + norm_gate_offsets)
+                norm_weight_row = gl.load(norm_weight + norm_channels)
             if VALUE_SPLITS == 1:
                 panel_offsets = off_pipe[0]
                 running = raw_pipe[0]
@@ -805,12 +892,26 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 key_query_panel = next_key_query
             # Buffer stores drop masked lanes by offset rather than branching
             # around the store.
-            cdna5.buffer_store(
-                output_tile.to(output.dtype.element_ty),
-                output + output_base + panel_idx * PANEL,
-                step_columns * (H * D) + step_rows,
-                mask=step_live,
-            )
+            if OUTPUT_NORM and VALUE_SPLITS == 1:
+                norm_rows.slice(panel_idx * PANEL, PANEL, dim=0).store(
+                    output_tile.to(output.dtype.element_ty)
+                )
+            elif OUTPUT_NORM:
+                # Device-scope stores: the head's last split reads them back.
+                cdna5.buffer_store(
+                    output_tile.to(output.dtype.element_ty),
+                    output + output_base + panel_idx * PANEL,
+                    step_columns * (H * D) + step_rows,
+                    mask=step_live,
+                    cache=".cg",
+                )
+            else:
+                cdna5.buffer_store(
+                    output_tile.to(output.dtype.element_ty),
+                    output + output_base + panel_idx * PANEL,
+                    step_columns * (H * D) + step_rows,
+                    mask=step_live,
+                )
             cdna5.buffer_store(
                 delta_tile,
                 correction_base,
@@ -818,6 +919,50 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 + (panel_idx * PANEL + step_rows) * u_channel_stride,
                 mask=step_live,
             )
+            if norm_panel:
+                if VALUE_SPLITS == 1:
+                    gl.barrier()
+                    cdna5.buffer_store(
+                        _kda_gated_norm(
+                            norm_rows.permute([1, 0]).load(norm_layout).to(gl.float32),
+                            norm_gate_tile.to(gl.float32),
+                            norm_weight_row.to(gl.float32),
+                            norm_eps,
+                            D,
+                        ).to(output.dtype.element_ty),
+                        output + output_base,
+                        norm_offsets,
+                        mask=norm_live,
+                    )
+                else:
+                    # ".cg" stores and loads work at device scope, so once
+                    # every wave's stores are acknowledged the arrival needs
+                    # no release or acquire of its own.
+                    _wait_stores()
+                    gl.barrier()
+                    arrivals = norm_arrivals + sequence_idx * H + head_idx
+                    arrived = gl.atomic_add(arrivals, 1, sem="relaxed", scope="gpu")
+                    if arrived == VALUE_SPLITS - 1:
+                        gl.store(arrivals, gl.full([], 0, gl.int32))
+                        head_rows = cdna5.buffer_load(
+                            output + output_base,
+                            norm_offsets,
+                            mask=norm_live,
+                            other=0.0,
+                            cache=".cg",
+                        )
+                        cdna5.buffer_store(
+                            _kda_gated_norm(
+                                head_rows.to(gl.float32),
+                                norm_gate_tile.to(gl.float32),
+                                norm_weight_row.to(gl.float32),
+                                norm_eps,
+                                D,
+                            ).to(output.dtype.element_ty),
+                            output + output_base,
+                            norm_offsets,
+                            mask=norm_live,
+                        )
 
     if owner_split:
         rows_live = token_rows[:, None] < token_count
@@ -880,6 +1025,25 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
             gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
 
 
+def _norm_arrivals(entries: int, device: torch.device) -> torch.Tensor:
+    """Zero-once arrival counts for split programs' output norm.
+
+    The last program of each head and request rezeroes its count, so the
+    counts stay zero between launches on their stream; caching them per
+    stream keeps graph-captured pointers alive.
+    """
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+    key = (device_index, stream, triton.next_power_of_2(entries))
+    counts = _norm_arrival_counters.get(key)
+    if counts is None:
+        counts = torch.zeros(key[2], dtype=torch.int32, device=device)
+        _norm_arrival_counters[key] = counts
+    return counts
+
+
 def _launch_kda_verify_gfx1250(
     *,
     mixed_qkv: torch.Tensor,
@@ -907,6 +1071,7 @@ def _launch_kda_verify_gfx1250(
     retained_length,
     live_indices,
     record_slots,
+    output_norm=None,
 ) -> torch.Tensor:
     batch = read_indices.numel()
     output = torch.empty(
@@ -914,8 +1079,18 @@ def _launch_kda_verify_gfx1250(
         device=mixed_qkv.device,
         dtype=mixed_qkv.dtype,
     )
+    result = output
+    if output_norm is not None:
+        if (
+            head_dim != 128
+            or output_norm.gate.shape != (mixed_qkv.shape[0], num_heads * head_dim)
+            or output_norm.gate.stride(-1) != 1
+            or output_norm.weight.shape != (head_dim,)
+        ):
+            raise ValueError("the KDA verify output norm must match its rows and heads")
+        result = output.view(mixed_qkv.shape[0], num_heads * head_dim)
     if not batch or mixed_qkv.shape[0] == 0:
-        return output
+        return result
     if (
         conv_weights.shape != (3 * num_heads * head_dim, 4)
         or conv_pool.ndim != 3
@@ -933,6 +1108,11 @@ def _launch_kda_verify_gfx1250(
         head_programs = (
             triton.cdiv(num_heads, _NUM_XCDS.value) * _NUM_XCDS.value * value_splits
         )
+    norm_gate = norm_weight = norm_arrivals = output
+    if output_norm is not None:
+        norm_gate, norm_weight = output_norm.gate, output_norm.weight
+        if value_splits > 1:
+            norm_arrivals = _norm_arrivals(batch * num_heads, mixed_qkv.device)
     gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250[(head_programs, batch)](
         query_start_loc=query_start_loc,
         read_indices=read_indices,
@@ -1005,6 +1185,12 @@ def _launch_kda_verify_gfx1250(
         HAS_LOWER_BOUND=lower_bound is not None,
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
         EARLY_GATE_ROWS=value_splits > 1,
+        norm_gate=norm_gate,
+        norm_weight=norm_weight,
+        norm_arrivals=norm_arrivals,
+        NORM_GATE_ROW_STRIDE=0 if output_norm is None else norm_gate.stride(0),
+        norm_eps=0.0 if output_norm is None else float(output_norm.eps),
+        OUTPUT_NORM=output_norm is not None,
         num_warps=8,
         # Split programs schedule for four waves per SIMD: 2-6% at 1-8
         # requests (one request 4.80 -> 4.62 us); whole-head programs keep
@@ -1014,7 +1200,7 @@ def _launch_kda_verify_gfx1250(
         debug=False,
         sanitize_overflow=False,
     )
-    return output
+    return result
 
 
 __all__ = [
@@ -1049,8 +1235,14 @@ def launch_gluon_kda_retained_verify_gfx1250(
     head_dim,
     draft_token_num,
     lower_bound,
+    output_norm=None,
 ):
-    """Verify from prepared live history while reading convolution at source."""
+    """Verify from prepared live history while reading convolution at source.
+
+    With ``output_norm`` (a ``KdaOutputNorm``) the result is its gated RMSNorm
+    of the attention output as ``[tokens, heads * head_dim]``, bit for bit
+    ``apply_kda_output_norm`` of the plain result.
+    """
     validate_kda_retained_verify(
         mixed_qkv,
         original_qkv,
@@ -1103,4 +1295,5 @@ def launch_gluon_kda_retained_verify_gfx1250(
         retained_length=retained_length,
         live_indices=live_indices,
         record_slots=record_slots,
+        output_norm=output_norm,
     )

@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaRetainedHistory,
     KdaRetainedRecords,
+    apply_kda_output_norm,
     kda_fused_paged_verify,
     resolve_kda_batched_retained_commit,
 )
@@ -941,3 +942,96 @@ def test_retained_output_norm_smoke_gfx1250():
         state_dtype=torch.bfloat16,
         output_norm=True,
     )
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="the gfx1250 verify applies the norm")
+@pytest.mark.parametrize(
+    "batch,width,null_row",
+    [
+        pytest.param(1, 8, False, id="eight-splits"),
+        pytest.param(3, 8, True, id="four-splits-null-row"),
+        pytest.param(8, 8, False, id="two-splits"),
+        pytest.param(48, 6, False, id="whole-head"),
+    ],
+)
+def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, null_row):
+    """The verify's own gated output norm is bit for bit the separate norm of
+    its plain output, whether split programs or one program per head own the
+    head, eagerly and over graph replays that reuse the split arrival counts."""
+    torch.manual_seed(1250)
+    heads, dim, capacity, accepted = 12, 128, 16, 3
+    tokens = batch * width
+    live = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+    source = live.clone()
+    if null_row:
+        source[-1] = 0
+    state = torch.randn(batch + 1, heads, dim, dim, device="cuda") * 0.02
+    conv = torch.randn(batch + 1, 3 * heads * dim, 3, device="cuda").bfloat16()
+    u = torch.randn(batch, heads, capacity, dim, device="cuda") * 0.02
+    key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
+    decay = torch.rand_like(key) * 0.2 + 0.7
+    history = KdaRetainedHistory(
+        u,
+        key,
+        decay,
+        torch.full((batch, 1), accepted, device="cuda", dtype=torch.int32),
+        live,
+        torch.arange(batch, device="cuda", dtype=torch.int64),
+    )
+    starts = torch.arange(0, tokens + 1, width, device="cuda", dtype=torch.int32)
+    metadata = torch.tensor(
+        [[r, 7, capacity - 1] for r in range(batch)], device="cuda", dtype=torch.int64
+    )
+    mixed = (
+        torch.randint(-8, 9, (tokens, 3 * heads * dim), device="cuda").bfloat16()
+        * 0.125
+    )
+    kwargs = dict(
+        mixed_qkv=mixed,
+        original_qkv=torch.empty_like(mixed),
+        conv_weights=torch.randint(-3, 4, (3 * heads * dim, 4), device="cuda").float()
+        * 0.125,
+        conv_states=conv,
+        raw_g=None,
+        f_a_out=torch.randint(-2, 3, (tokens, dim), device="cuda").bfloat16() * 0.125,
+        f_b_weight=torch.randint(-2, 3, (heads * dim, dim), device="cuda").bfloat16()
+        * 0.125,
+        beta_logits=torch.randn(tokens, heads, device="cuda").bfloat16(),
+        A_log=torch.randn(heads, device="cuda") * 0.1 - 2,
+        dt_bias=torch.randn(heads, dim, device="cuda") * 0.1,
+        state_pool=state,
+        read_indices=source,
+        query_start_loc=starts,
+        retained_history=history,
+        record_metadata=metadata,
+        record_stamps=torch.full(
+            (batch, capacity, 2), -1, device="cuda", dtype=torch.int64
+        ),
+        num_heads=heads,
+        head_dim=dim,
+        draft_token_num=width,
+        lower_bound=-5.0,
+    )
+    # The gate is a column view of the input projection, as in the layer.
+    norm = KdaOutputNorm(
+        gate=torch.randn(tokens, 4 * heads * dim, device="cuda").bfloat16()[
+            :, heads * dim : 2 * heads * dim
+        ],
+        weight=torch.randn(dim, device="cuda").bfloat16(),
+        eps=1e-5,
+    )
+    prepare_history(state, history, source, starts, draft_token_num=width)
+    expected = apply_kda_output_norm(VERIFY(**kwargs), norm)
+    fused = VERIFY(**kwargs, output_norm=norm)
+    assert fused.shape == expected.shape == (tokens, heads * dim)
+    assert torch.equal(fused, expected)
+    if null_row:
+        assert not fused[-width:].any()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = VERIFY(**kwargs, output_norm=norm)
+    for _ in range(2):
+        replayed.zero_()
+        graph.replay()
+        assert torch.equal(replayed, expected)

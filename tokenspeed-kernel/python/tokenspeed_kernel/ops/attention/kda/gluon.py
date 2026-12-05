@@ -185,8 +185,9 @@ if current_platform().is_amd:
         output_norm: KdaOutputNorm | None,
         g_raw: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Fuse gate, convolution and verify; a supplied raw gate takes precedence."""
-        result = gluon_kda_retained_verify_gfx1250(
+        """Fuse gate, convolution, verify and the output norm; a supplied raw
+        gate takes precedence."""
+        return gluon_kda_retained_verify_gfx1250(
             mixed_qkv=mixed_qkv,
             original_qkv=retained_records.original_qkv,
             conv_weights=conv_weights,
@@ -207,8 +208,8 @@ if current_platform().is_amd:
             head_dim=head_dim,
             draft_token_num=draft_token_num,
             lower_bound=lower_bound,
+            output_norm=output_norm,
         )
-        return apply_kda_output_norm(result, output_norm)
 
     @register_kernel(
         "attention",
@@ -377,6 +378,7 @@ def gluon_kda_retained_verify_gfx1250(
     head_dim: int,
     draft_token_num: int,
     lower_bound: float | None,
+    output_norm: KdaOutputNorm | None = None,
 ) -> torch.Tensor:
     """Verify packed pre-convolution QKV using request-owned accepted records.
 
@@ -388,7 +390,8 @@ def gluon_kda_retained_verify_gfx1250(
     record_metadata and record_stamps are both tensors or both None.
     num_heads/head_dim describe the checkpoint; draft_token_num bounds each
     packed interval in query_start_loc. lower_bound selects the decay formula.
-    Return attention output with shape [1, tokens, heads, dim].
+    Return attention output with shape [1, tokens, heads, dim], or with
+    output_norm, ``apply_kda_output_norm`` of it, which the kernel applies.
     """
     if (
         state_pool.ndim != 4
@@ -435,6 +438,7 @@ def gluon_kda_retained_verify_gfx1250(
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
+        output_norm=output_norm,
     )
 
 
