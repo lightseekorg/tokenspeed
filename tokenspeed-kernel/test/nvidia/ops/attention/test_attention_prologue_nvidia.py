@@ -361,3 +361,114 @@ def test_an_override_this_platform_cannot_run_raises(monkeypatch):
             )
     finally:
         prologue._select.cache_clear()
+
+
+@pytest.mark.parametrize("tokens,heads", [(17, 12), (65, 96), (1537, 12)])
+def test_prepared_fp8_nope_query_and_direct_cache_write(tokens, heads):
+    from tokenspeed_kernel.ops.attention.mla import select_mla_query_fp8_kernel
+
+    if not current_platform().is_blackwell:
+        pytest.skip("direct FP8 query projection requires Blackwell")
+    rank, channels, tail, page_size = 512, 128, 64, 128
+    packed = (
+        torch.randint(-4, 5, (tokens, heads * (channels + tail)), device="cuda").to(
+            BF16
+        )
+        / 8
+    )
+    weight = torch.randint(-4, 5, (heads, rank, channels), device="cuda").to(BF16) / 8
+    latent = torch.randn(tokens, rank + tail, device="cuda", dtype=BF16)
+    writes = max(0, tokens - 3)
+    loc = torch.arange(writes, device="cuda", dtype=torch.int64) * 2 + 3
+    owned = torch.arange(writes, device="cuda") % 3 != 1
+    pages = (2 * tokens + page_size - 1) // page_size + 1
+    storage = torch.full(
+        (pages, 2, page_size, 1, rank + tail + 16), 7, device="cuda", dtype=FP8
+    )
+    target = prologue.LatentKVCache(
+        kv_cache=storage[:, 1, :, :, : rank + tail],
+        slots=loc,
+        sanitize=False,
+        write_mask=owned,
+    )
+    projection = select_mla_query_fp8_kernel(packed, weight, tail)
+    assert projection is not None
+
+    def launch():
+        prepared, q_pe = projection(packed, weight, tail)
+        result = mla_prologue(
+            prepared,
+            q_pe,
+            latent,
+            expanded=None,
+            rotary=None,
+            cache=target,
+            solution=None,
+            override=None,
+        ).query
+        assert result.data_ptr() == prepared.data_ptr()
+        return result
+
+    def check(result):
+        source = packed.view(tokens, heads, channels + tail)
+        projected = torch.bmm(
+            source[..., :channels].float().transpose(0, 1),
+            weight.float().transpose(1, 2),
+        ).transpose(0, 1)
+        expected = torch.cat((projected, source[..., channels:].float()), dim=-1).to(
+            FP8
+        )
+        assert_bytes_equal(result, expected, name="prepared query")
+        expected_storage = torch.full_like(storage, 7)
+        selected = loc[owned]
+        expected_storage.view(torch.uint8)[
+            selected // page_size, 1, selected % page_size, 0, : rank + tail
+        ] = (latent[:writes][owned].to(FP8).view(torch.uint8))
+        assert_bytes_equal(storage, expected_storage, name="latent cache and padding")
+
+    check(launch())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = launch()
+    for _ in range(2):
+        packed.copy_(torch.randint(-4, 5, packed.shape, device="cuda").to(BF16) / 8)
+        latent.normal_()
+        graph.replay()
+        check(captured)
+
+
+def test_prepared_fp8_nope_query_reuses_compilation():
+    from tokenspeed_kernel.ops.attention.mla import select_mla_query_fp8_kernel
+    from tokenspeed_kernel.ops.attention.prologue._triton.mla_nope import (
+        _complete_query_and_store,
+    )
+    from utils import assert_no_cute_compile, assert_no_triton_compile
+
+    if not current_platform().is_blackwell:
+        pytest.skip("direct FP8 query projection requires Blackwell")
+    packed = torch.randn(2049, 12 * 192, device="cuda", dtype=BF16)
+    weight = torch.randn(12, 512, 128, device="cuda", dtype=BF16)
+    latent = torch.randn(2049, 576, device="cuda", dtype=BF16)
+    cache = torch.empty(2049, 1, 576, device="cuda", dtype=FP8)
+    loc = torch.arange(2049, device="cuda", dtype=torch.int64)
+
+    def run(rows):
+        projection = select_mla_query_fp8_kernel(packed[:rows], weight, 64)
+        query, tail = projection(packed[:rows], weight, 64)
+        return mla_prologue(
+            query,
+            tail,
+            latent[:rows],
+            expanded=None,
+            rotary=None,
+            cache=prologue.LatentKVCache(
+                kv_cache=cache, slots=loc[:rows], sanitize=False, write_mask=None
+            ),
+            solution=None,
+            override=None,
+        )
+
+    run(1537)
+    with assert_no_cute_compile(), assert_no_triton_compile(_complete_query_and_store):
+        run(1667)
+        run(2049)

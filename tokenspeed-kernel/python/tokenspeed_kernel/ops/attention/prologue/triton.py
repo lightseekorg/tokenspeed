@@ -1192,6 +1192,45 @@ def triton_mla_prologue(
 
 @register_kernel(
     "attention",
+    "mla_prologue",
+    name="triton_fp8_nope_mla_prologue",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=format_signatures(("query",), "dense", {torch.float8_e4m3fn}),
+    priority=Priority.PERFORMANT,
+    traits={
+        "expanded": frozenset({False}),
+        "full_write": BOOLS,
+        "kv_format": frozenset({"fp8"}),
+        "kv_convert": BOOLS,
+        "rope_style": frozenset({"none"}),
+        "sanitize": BOOLS,
+        "store": frozenset({True}),
+    },
+)
+def triton_fp8_nope_mla_prologue(
+    *,
+    query: torch.Tensor,
+    q_pe: torch.Tensor,
+    latent_cache: torch.Tensor,
+    expanded: None,
+    rotary: None,
+    cache: LatentKVCache,
+    enable_pdl: bool,
+) -> MLAPrologueOutput:
+    """Complete the FP8 query tail and write latent KV in one row-parallel launch."""
+    from tokenspeed_kernel.ops.attention.prologue._triton.mla_nope import (
+        complete_query_and_store,
+    )
+
+    query = complete_query_and_store(
+        query, q_pe, latent_cache, cache, enable_pdl=enable_pdl
+    )
+    return MLAPrologueOutput(query=query, key=None, value=None)
+
+
+@register_kernel(
+    "attention",
     "gqa_prologue",
     name="triton_relative_gqa_prologue",
     solution="triton",
