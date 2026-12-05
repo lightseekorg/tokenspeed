@@ -319,8 +319,8 @@ void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peer
 // attn_res_fwd_out_norm of rank ``rank``'s rows of ``partial``'s multimem sum, multicast into every rank's ``hidden``.
 void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, TensorView hidden,
                             int64_t hidden_multicast, TensorView flag_peers, int64_t flag_ctas,
-                            Optional<TensorView> column_peers, int64_t rank,
-                            TensorView layer_residual, bool has_delta, TensorView block_residual,
+                            int64_t rank, TensorView layer_residual, bool has_delta,
+                            TensorView block_residual,
                             TensorView res_weight, TensorView rms_weight,
                             TensorView out_norm_weight, int64_t num_blocks, double rms_eps) {
   cudaSetDevice(partial.device().device_id);
@@ -336,13 +336,6 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
   TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_rows_junction: rank must be in [0, 8)";
   TVM_FFI_ICHECK_EQ(flag_peers.numel(), 8) << "attn_res_rows_junction: flag_peers must hold 8 ranks";
   TVM_FFI_ICHECK(flag_ctas >= 1) << "attn_res_rows_junction: the flags must pair a CTA";
-  const long long* column_ptr = nullptr;
-  if (column_peers.has_value()) {
-    TensorView columns = column_peers.value();
-    TVM_FFI_ICHECK_EQ(columns.numel(), 8)
-        << "attn_res_rows_junction: column_peers must hold 8 ranks";
-    column_ptr = reinterpret_cast<const long long*>(columns.data_ptr());
-  }
   // Rank r owns rows [r * share, (r + 1) * share), clipped to T.
   const int64_t share = (T + 7) / 8;
   const int64_t first_row = std::min(rank * share, T);
@@ -371,7 +364,6 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
       static_cast<long long>(partial_multicast),
       static_cast<long long>(hidden_multicast),
       reinterpret_cast<const long long*>(flag_peers.data_ptr()),
-      column_ptr,
       static_cast<int>(rank),
       static_cast<int>(first_row),
       static_cast<int>(rows),
@@ -389,6 +381,40 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
       run_attn_res_rows_junction(args, N, has_delta, dev, get_stream(partial.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "attn_res_rows_junction: launch failed: " << cudaGetErrorString(status);
+}
+
+// This rank's residual rows of a T-row tensor, stored as 896-column blocks into the ranks that inject them.
+void attn_res_rows_scatter(TensorView owned, int64_t rows_total, TensorView column_peers,
+                           TensorView flag_peers, int64_t flag_ctas, int64_t rank) {
+  cudaSetDevice(owned.device().device_id);
+  const int64_t T = rows_total;
+  TVM_FFI_ICHECK(T >= 1 && T <= kMaxTokens)
+      << "attn_res_rows_scatter: T=" << T << " must be in [1, " << kMaxTokens << "]";
+  TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_rows_scatter: rank must be in [0, 8)";
+  TVM_FFI_ICHECK_EQ(column_peers.numel(), 8)
+      << "attn_res_rows_scatter: column_peers must hold 8 ranks";
+  TVM_FFI_ICHECK_EQ(flag_peers.numel(), 8) << "attn_res_rows_scatter: flag_peers must hold 8 ranks";
+  TVM_FFI_ICHECK(flag_ctas >= 1) << "attn_res_rows_scatter: the flags must pair a CTA";
+  const int64_t share = (T + 7) / 8;
+  const int64_t first_row = std::min(rank * share, T);
+  const int64_t rows = std::min(share, T - first_row);
+  TVM_FFI_ICHECK(owned.ndim() == 2 && owned.size(0) == rows && owned.size(1) == 7168)
+      << "attn_res_rows_scatter: owned must be this rank's " << rows << " rows";
+  TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(owned.dtype()), bfloat16_code)
+      << "attn_res_rows_scatter: owned must be bf16";
+  CHECK_CONTIGUOUS(owned);
+  const int dev = owned.device().device_id;
+  // The junction's grid, so each CTA's barrier pairs with the same CTA of every rank.
+  const int64_t ctas =
+      std::min<int64_t>({std::max(attn_res_fwd_grid_size(dev) / 2, 1), share, flag_ctas});
+  const cudaError_t status = run_rows_scatter(
+      reinterpret_cast<const bf16_t*>(owned.data_ptr()),
+      reinterpret_cast<const long long*>(column_peers.data_ptr()),
+      reinterpret_cast<const long long*>(flag_peers.data_ptr()), static_cast<int>(rank),
+      static_cast<int>(first_row), static_cast<int>(rows), static_cast<int>(ctas),
+      get_stream(owned.device()));
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_rows_scatter: launch failed: " << cudaGetErrorString(status);
 }
 
 // Every rank's owned rows of a T-row tensor, multicast into ``gathered`` with the row junction's flags.
@@ -432,3 +458,4 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_plan, attn_res_fwd_plan);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_junction, attn_res_junction);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_junction, attn_res_rows_junction);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_gather, attn_res_rows_gather);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_scatter, attn_res_rows_scatter);

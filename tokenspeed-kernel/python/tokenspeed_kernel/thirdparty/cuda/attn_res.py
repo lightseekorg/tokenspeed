@@ -295,10 +295,12 @@ class AttnResRowJunction:
     which keeps ``attn_res_fwd``'s bits, keeps the residual row, and multicasts
     the mixed row into every rank's ``hidden``. The sums equal the all-reduce's
     where the switch's order does not follow the loading rank, or ``T`` is a
-    multiple of 8 and both split the same rows. A launch can also store each
+    multiple of 8 and both split the same rows. A second launch can store each
     residual row's ``H / 8``-column blocks into the ``columns`` of the rank with
-    that block's index, and :meth:`gather` brings every rank's owned rows of a
-    tensor together. Built collectively; calls run in order on one stream.
+    that block's index; it stays out of the multicast launch, because unicast
+    peer stores issued among the multicast stores corrupted other ranks' copies
+    on a 152-SM GPU. :meth:`gather` brings every rank's owned rows of a tensor
+    together. Built collectively; calls run in order on one stream.
 
     Args:
         group: The 8-rank process group; every rank constructs with equal arguments.
@@ -415,8 +417,8 @@ class AttnResRowJunction:
             rms_weight: BF16 ``[H]`` score RMSNorm weight.
             out_norm_weight: BF16 ``[H]`` output RMSNorm weight.
             rms_eps: Epsilon of both RMS normalizations.
-            scatter_columns: Also store the residual rows' column blocks into
-                their ranks' ``columns``.
+            scatter_columns: Then store the residual rows' column blocks into
+                their ranks' ``columns``, in a launch of its own.
 
         Returns:
             BF16 ``[T, H]`` normed mix of every row, ``rmsnorm(mix) *
@@ -430,7 +432,6 @@ class AttnResRowJunction:
             self.hidden_multicast,
             self.flag_peers,
             self.flag_ctas,
-            self.column_peers if scatter_columns else None,
             self.rank,
             layer_residual,
             has_delta,
@@ -441,6 +442,15 @@ class AttnResRowJunction:
             int(num_blocks),
             float(rms_eps),
         )
+        if scatter_columns:
+            _load_attn_res_module().attn_res_rows_scatter(
+                layer_residual,
+                partial.shape[0],
+                self.column_peers,
+                self.flag_peers,
+                self.flag_ctas,
+                self.rank,
+            )
         return self.hidden[: partial.shape[0]]
 
     def gather(self, owned: torch.Tensor, rows: int) -> torch.Tensor:

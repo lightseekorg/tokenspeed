@@ -1359,8 +1359,7 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
 template <int N, bool HAS_DELTA>
 __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kernel(
     long long partial_multicast, long long hidden_multicast,
-    const long long* __restrict__ flag_peers, const long long* __restrict__ column_peers, int rank,
-    int first_row, int rows, const bf16_t* __restrict__ block_res, bf16_t* __restrict__ layer_res,
+    const long long* __restrict__ flag_peers, int rank, int first_row, int rows, const bf16_t* __restrict__ block_res, bf16_t* __restrict__ layer_res,
     const bf16_t* __restrict__ res_w, const bf16_t* __restrict__ rms_w, int block_stride_m,
     int block_stride_r, float rms_eps, const bf16_t* __restrict__ output_norm_weight,
     float output_norm_eps) {
@@ -1464,22 +1463,6 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
     }
     const uint4 tail = pair_tail(*reinterpret_cast<const uint2*>(&result.pair[12]));
     if (even_lane) store_multicast(hidden_multicast + (offset + column[SLICES - 1]) * 2, tail);
-    if (column_peers != nullptr) {
-      const Row residual = HAS_DELTA ? slot(N - 1).read(tid) : update;
-      const long long block_offset = static_cast<long long>(first_row + row) * COLUMN_BLOCK;
-#pragma unroll
-      for (int si = 0; si < SLICES; si++) {
-        const int block = column[si] / COLUMN_BLOCK;
-        const long long address =
-            column_peers[block] + (block_offset + column[si] - block * COLUMN_BLOCK) * 2;
-        if (si < SLICES - 1) {
-          store_peer(address, *reinterpret_cast<const uint4*>(&residual.pair[si * 4]));
-        } else {
-          const uint4 tail = pair_tail(*reinterpret_cast<const uint2*>(&residual.pair[12]));
-          if (even_lane) store_peer(address, tail);
-        }
-      }
-    }
   }
   __syncthreads();
   rank_barrier<true>(flag_peers, rank);
@@ -1499,6 +1482,28 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_gather_kernel(
   for (long long i = static_cast<long long>(blockIdx.x) * JUNCTION_THREADS + threadIdx.x;
        i < fragments; i += static_cast<long long>(gridDim.x) * JUNCTION_THREADS) {
     store_multicast(gathered_multicast + (first + i) * 16, owned[i]);
+  }
+  __syncthreads();
+  rank_barrier<true>(flag_peers, rank);
+#endif
+}
+
+// Stores this rank's residual rows [first_row, first_row + rows) as column blocks into the ranks that inject them.
+__global__ void __launch_bounds__(JUNCTION_THREADS) rows_scatter_kernel(
+    const uint4* __restrict__ owned, const long long* __restrict__ column_peers,
+    const long long* __restrict__ flag_peers, int rank, int first_row, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+  constexpr int BLOCK_FRAGMENTS = COLUMN_BLOCK / 8;
+  cudaTriggerProgrammaticLaunchCompletion();
+  const long long fragments = static_cast<long long>(rows) * ROW_FRAGMENTS;
+  for (long long i = static_cast<long long>(blockIdx.x) * JUNCTION_THREADS + threadIdx.x;
+       i < fragments; i += static_cast<long long>(gridDim.x) * JUNCTION_THREADS) {
+    const long long row = i / ROW_FRAGMENTS;
+    const int fragment = static_cast<int>(i - row * ROW_FRAGMENTS);
+    const int block = fragment / BLOCK_FRAGMENTS;
+    const long long offset =
+        (first_row + row) * COLUMN_BLOCK + (fragment - block * BLOCK_FRAGMENTS) * 8;
+    store_peer(column_peers[block] + offset * 2, owned[i]);
   }
   __syncthreads();
   rank_barrier<true>(flag_peers, rank);
@@ -1528,7 +1533,7 @@ struct RowsJunction {
     config.dynamicSmemBytes = SMEM_BYTES;
     config.stream = stream;
     return cudaLaunchKernelEx(&config, kernel(), a.partial_multicast, a.hidden_multicast,
-                              a.flag_peers, a.column_peers, a.rank, a.first_row, a.rows,
+                              a.flag_peers, a.rank, a.first_row, a.rows,
                               a.block_residual, a.layer_residual, a.res_weight, a.rms_weight,
                               a.block_stride_m, a.block_stride_r, a.rms_eps,
                               a.output_norm_weight, a.rms_eps);
@@ -1593,4 +1598,16 @@ cudaError_t run_rows_gather(const bf16_t* owned, long long gathered_multicast,
   return cudaLaunchKernelEx(&config, attn_res_token::rows_gather_kernel,
                             reinterpret_cast<const uint4*>(owned), gathered_multicast, flag_peers,
                             rank, first_row, rows);
+}
+
+cudaError_t run_rows_scatter(const bf16_t* owned, const long long* column_peers,
+                             const long long* flag_peers, int rank, int first_row, int rows,
+                             int ctas, cudaStream_t stream) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(ctas, 1, 1);
+  config.blockDim = dim3(attn_res_token::JUNCTION_THREADS, 1, 1);
+  config.stream = stream;
+  return cudaLaunchKernelEx(&config, attn_res_token::rows_scatter_kernel,
+                            reinterpret_cast<const uint4*>(owned), column_peers, flag_peers, rank,
+                            first_row, rows);
 }
