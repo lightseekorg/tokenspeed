@@ -3009,11 +3009,11 @@ def prepare_muse_communication(
         int8_payloads=int8_payloads,
     )
     if all_reduce is None:
-        size += IrisAllReduce.heap_bytes(
-            staged_max_numel, capacity, group.size(), torch.bfloat16
-        )
+        capacities = (staged_max_numel, capacity, group.size(), torch.bfloat16)
+        size += IrisAllReduce.heap_bytes(*capacities)
         ctx = get_or_create_context(
             heap_size=max(MIN_HEAP_BYTES, size + HEAP_HEADROOM_BYTES)
+            + IrisAllReduce.lamport_heap_bytes(*capacities)
         )
         peers = IrisGroup(ctx, group, rank_in_group, device)
         all_reduce = IrisAllReduce(peers, staged_max_numel, capacity, torch.bfloat16)
