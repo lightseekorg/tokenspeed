@@ -175,6 +175,7 @@ from tokenspeed.runtime.cache.transfer.observations import (
     cache_observation_capacity_from_env,
 )
 from tokenspeed.runtime.distributed.comm_backend.registry import (
+    CommLifecycleOwner,
     comm_lifecycle_owners,
     unregister_comm_lifecycle_owner,
 )
@@ -222,6 +223,43 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
     from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
     from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+def _any_rank(flag: bool) -> bool:
+    """Agree on a lifecycle transition even on ranks without local workspaces."""
+    if not torch.distributed.is_initialized():
+        return flag
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    world = tuple(range(torch.distributed.get_world_size()))
+    process_group_manager.init_process_group(world, backend="gloo")
+    group = process_group_manager.get_process_group("gloo", world)
+    value = torch.tensor(int(flag), device="cpu")
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
+    return bool(value.item())
+
+
+def _collect_lifecycle_error(
+    action: Callable[[], None], errors: list[Exception]
+) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        errors.append(exc)
+
+
+def _raise_lifecycle_errors(
+    phase: str, errors: list[Exception], any_failed: bool
+) -> None:
+    if not any_failed:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup(f"communication lifecycle {phase} failed", errors)
+    raise RuntimeError(f"peer rank failed during communication lifecycle {phase}")
 
 
 @dataclass(frozen=True)
@@ -482,6 +520,7 @@ class DeviceHandle:
         # distributed init set: torch starts every new thread on device 0.
         self._forward_device = _thread_device(executor.device)
         self._awake_cuda_stack_limit: int | None = None
+        self._released_comm_owners: tuple[CommLifecycleOwner, ...] = ()
         self._released_dp_projections: tuple[tuple[ModelRunner, int], ...] | None = None
         self._comm_workspaces_released: bool = False
         # The compact Host cache -- the L2 prefix tier, the retraction
@@ -909,23 +948,20 @@ class DeviceHandle:
         return self._l2.poll_cache_observations()
 
     def shutdown_model(self) -> None:
-        """Drain local readers, then release shared model weights
-        collectively. Called by the forward thread as its last task, after
-        the last forward's readers: the release joins the other weight
-        owners, who must all reach it."""
+        """Drain readers and close registered communication lifecycle owners.
+
+        The forward thread releases shared peer weights collectively as its last task.
+        """
         from tokenspeed.runtime.layers.moe.peer_weights import PeerWeightOwner
 
         close_errors: list[Exception] = []
         if owners := comm_lifecycle_owners():
             with allow_host_sync("close communication lifecycle owners"):
-                self.synchronize()
-                self._executor.release_graphs()
+                _collect_lifecycle_error(self.synchronize, close_errors)
+                _collect_lifecycle_error(self._executor.release_graphs, close_errors)
                 for owner in owners:
                     try:
-                        owner.close()
-                    except Exception as exc:
-                        # Later owners and peer weights may need all ranks to close.
-                        close_errors.append(exc)
+                        _collect_lifecycle_error(owner.close, close_errors)
                     finally:
                         unregister_comm_lifecycle_owner(owner)
 
@@ -1130,43 +1166,38 @@ class DeviceHandle:
 
     @allow_host_sync("drain device work and release communication workspaces")
     def suspend_nccl(self) -> None:
-        """Drain GPU work and release projection workspaces and NCCL buffers."""
+        """Release registered communication owners and DP workspaces before suspending NCCL."""
         self.synchronize()
         if not self._comm_workspaces_released:
             executor = self._executor
-            owners = comm_lifecycle_owners()
             if self._released_dp_projections is not None:
-                # Ranks that finished releasing will not rejoin the collective.
+                owners = self._released_comm_owners
                 projections = self._released_dp_projections
                 rebuild_graphs = True
             else:
+                owners = comm_lifecycle_owners()
                 projections = tuple(
                     (runner, capacity)
                     for runner in (executor.model_runner, executor.draft_model_runner)
                     if runner is not None
                     if (capacity := runner.dp_linear_max_tokens) is not None
                 )
-                rebuild_graphs = bool(projections or owners)
-                if torch.distributed.is_initialized():
-                    from tokenspeed.runtime.distributed.process_group_manager import (
-                        process_group_manager,
-                    )
-
-                    # Some ranks may lack a local projection, but graph capture
-                    # uses the whole world. All ranks agree before dropping graphs.
-                    world = tuple(range(torch.distributed.get_world_size()))
-                    process_group_manager.init_process_group(world, backend="gloo")
-                    group = process_group_manager.get_process_group("gloo", world)
-                    needs_rebuild = torch.tensor(int(rebuild_graphs), device="cpu")
-                    torch.distributed.all_reduce(
-                        needs_rebuild, op=torch.distributed.ReduceOp.MAX, group=group
-                    )
-                    rebuild_graphs = bool(needs_rebuild.item())
+                rebuild_graphs = _any_rank(bool(projections or owners))
             if rebuild_graphs:
-                executor.release_graphs()
                 self._released_dp_projections = projections
+                self._released_comm_owners = owners
+                # A peer with live graphs cannot safely join collective owner hooks.
+                graph_errors: list[Exception] = []
+                _collect_lifecycle_error(executor.release_graphs, graph_errors)
+                _raise_lifecycle_errors(
+                    "graph release", graph_errors, _any_rank(bool(graph_errors))
+                )
+                owner_errors: list[Exception] = []
                 for owner in owners:
-                    owner.release()
+                    _collect_lifecycle_error(owner.release, owner_errors)
+                _raise_lifecycle_errors(
+                    "release", owner_errors, _any_rank(bool(owner_errors))
+                )
                 for runner, _ in projections:
                     runner.release_dp_linear_communication()
                 self._comm_workspaces_released = True
@@ -1184,14 +1215,18 @@ class DeviceHandle:
         resume_nccl_communicators()
 
     def finish_memory_resume(self) -> None:
-        """Rebind projection workspaces and capture graphs on fully awake ranks."""
+        """Restore registered communication owners and DP workspaces before graph capture."""
         if self._released_dp_projections is None:
             return
         from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
 
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
-            for owner in comm_lifecycle_owners():
-                owner.restore()
+            owner_errors: list[Exception] = []
+            for owner in self._released_comm_owners:
+                _collect_lifecycle_error(owner.restore, owner_errors)
+            _raise_lifecycle_errors(
+                "restore", owner_errors, _any_rank(bool(owner_errors))
+            )
             for runner, capacity in self._released_dp_projections:
                 runner.prepare_dp_linear_communication(capacity)
             with torch.random.fork_rng(devices=[self._forward_device.index]):
@@ -1200,6 +1235,7 @@ class DeviceHandle:
                     entries=None, observer=NULL_MEMORY_DELTA_OBSERVER
                 )
         self._released_dp_projections = None
+        self._released_comm_owners = ()
         self._comm_workspaces_released = False
 
     def run_remote_prefill_landing(
