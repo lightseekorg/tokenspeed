@@ -1048,6 +1048,7 @@ class TestAttnResTests:
                 with subtests.test(next_fused=next_fused, hoist_mlp=hoist_mlp):
                     next_layer = SimpleNamespace(
                         _attn_wp=attn_weight,
+                        _attn_slot=1,
                         _mlp_wp=mlp_weight,
                         _mlp_slot=7,
                         self_attention_res_norm=SimpleNamespace(variance_epsilon=_EPS),
@@ -1118,6 +1119,7 @@ class TestAttnResTests:
             _attn_split=True,
             prev_valid_blocks=2,
             _attn_wp=object(),
+            _attn_slot=1,
             input_layernorm=SimpleNamespace(weight=object()),
             self_attention_res_norm=SimpleNamespace(variance_epsilon=_EPS),
             _fused_attnres_graph_available=mock.Mock(return_value=False),
@@ -1149,6 +1151,7 @@ class TestAttnResTests:
             _fast_attention_mix=lambda _hidden: True,
             is_block_write_layer=False,
             _attn_wp=object(),
+            _attn_slot=1,
             input_layernorm=SimpleNamespace(weight=object()),
             self_attention_res_norm=SimpleNamespace(variance_epsilon=_EPS),
         )
@@ -1174,6 +1177,7 @@ class TestAttnResTests:
             _fast_attention_mix=lambda _hidden: True,
             is_block_write_layer=False,
             _attn_wp=object(),
+            _attn_slot=1,
             input_layernorm=SimpleNamespace(weight=object()),
             self_attention_res_norm=SimpleNamespace(variance_epsilon=_EPS),
         )
@@ -1264,6 +1268,7 @@ class TestAttnResTests:
         weight.reshape.return_value = weight
         next_layer = SimpleNamespace(
             _attn_wp=object(),
+            _attn_slot=1,
             _mlp_wp=object(),
             _mlp_slot=2,
             _fused_attnres_graph_available=mock.Mock(return_value=False),
@@ -1367,6 +1372,7 @@ class TestAttnResTests:
                 )
                 next_layer = SimpleNamespace(
                     _attn_wp=object(),
+                    _attn_slot=1,
                     _premixed_input=None,
                     _attention_premix=mock.Mock(return_value=premix),
                     _fused_attnres_graph_available=mock.Mock(return_value=next_fused),
