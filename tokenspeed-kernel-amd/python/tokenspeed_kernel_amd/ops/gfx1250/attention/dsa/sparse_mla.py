@@ -45,6 +45,8 @@ __all__ = [
     "gluon_dsa_kpool_prefill_logits_gfx1250",
     "gluon_dsa_kpool_prefill_plan_logits_gfx1250",
     "gluon_dsa_logical_topk_gfx1250",
+    "gluon_dsa_row_bounded_candidates_gfx1250",
+    "gluon_dsa_row_bounded_candidates_supported",
     "gluon_dsa_row_bounded_logical_topk_gfx1250",
     "launch_gluon_dsa_prefill_topk_fp8_gfx1250",
     "launch_gluon_dsa_prefill_topk_standard_gfx1250",
@@ -73,6 +75,8 @@ _ROW_BOUNDED_TOPK_ROWS_PER_CU = 2
 # -> 27.7 us, c1's 6 rows 19.7 -> 18.2 us).
 _ROW_BOUNDED_TOPK_RADIX0_BITS = 8
 _ROW_BOUNDED_TOPK_HIST_REPLICAS = 32
+# The fused candidate gather stages a row's page positions in LDS: 64 KB.
+_ROW_BOUNDED_CANDIDATE_MAX_PAGES = 16384
 _TOPK_WAVES_PER_EU = 1
 _TOPK_HIST_REPLICAS = 4
 # The wide plan compacts its first pass's bucket only from this width; below
@@ -309,6 +313,42 @@ def _accumulate_histogram_tile_pair(
 
 
 @gluon.jit
+def _candidate_positions(page, logical_offsets, values, mask, PAGE: gl.constexpr):
+    """Return selected columns' logical positions, given the logical page of
+    each column's page, and their scores; -1 and -inf where a score is -inf."""
+    live = mask & (values > float("-inf"))
+    return gl.where(live, page * PAGE + logical_offsets % PAGE, -1), gl.where(
+        live, values, float("-inf")
+    )
+
+
+@gluon.jit
+def _stage_row_positions(
+    row_positions, candidate_len, PAGE: gl.constexpr, SLOTS: gl.constexpr
+):
+    """Copy the logical pages of a row's pages into LDS while the radix passes
+    run, for the emit's last store to map its columns through."""
+    layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), SLOTS // (32 * gl.num_warps())
+    )
+    shared_positions = gl.allocate_shared_memory(
+        gl.int32,
+        [SLOTS],
+        gl.PaddedSharedLayout.with_identity_for([[SLOTS, 1]], [SLOTS], [0]),
+    )
+    slots = gl.arange(0, SLOTS, layout=layout)
+    shared_positions.store(
+        gl.amd.cdna5.buffer_load(
+            row_positions,
+            slots,
+            mask=slots < (candidate_len + PAGE - 1) // PAGE,
+            other=-1,
+        )
+    )
+    return shared_positions
+
+
+@gluon.jit
 def _emit_topk_tile(
     candidate_logits,
     block_table,
@@ -407,6 +447,9 @@ def _emit_topk(
     remaining,
     shared_output_counters,
     out,
+    scores_out,
+    shared_positions,
+    scores_stride,
     row,
     req,
     block_table_cols: gl.constexpr,
@@ -417,6 +460,8 @@ def _emit_topk(
     PREFIX_SHIFT: gl.constexpr,
     IS_DECODE: gl.constexpr,
     SCAN_EMIT: gl.constexpr,
+    POSITION_PAGE: gl.constexpr,
+    POSITION_SLOTS: gl.constexpr,
     TOPK: gl.constexpr,
 ):
     """Emit keys above the threshold and the remaining ties into the row's output.
@@ -490,10 +535,21 @@ def _emit_topk(
         )
         output_offsets = gl.arange(0, TOPK, layout=output_layout)
         gl.barrier()
-        gl.store(
-            out + row * out_stride + output_offsets,
-            shared_output_counters.slice(0, TOPK).load(output_layout),
-        )
+        selected = shared_output_counters.slice(0, TOPK).load(output_layout)
+        if scores_out is not None:
+            # Every output holds a selected column of the row.
+            page = shared_positions.gather(
+                gl.minimum(selected // POSITION_PAGE, POSITION_SLOTS - 1), axis=0
+            )
+            selected, scores = _candidate_positions(
+                page,
+                selected,
+                gl.amd.cdna5.buffer_load(candidate_logits, selected - candidate_start),
+                selected >= 0,
+                POSITION_PAGE,
+            )
+            gl.store(scores_out + row * scores_stride + output_offsets, scores)
+        gl.store(out + row * out_stride + output_offsets, selected)
 
 
 @gluon.jit
@@ -718,6 +774,12 @@ def _dsa_wave32_radix_topk_kernel(
     SCAN_EMIT: gl.constexpr,
     COMPACT_CAP: gl.constexpr,
     RADIX0_BITS: gl.constexpr = 12,
+    scores_out=None,
+    positions=None,
+    positions_stride=0,
+    scores_stride=0,
+    POSITION_PAGE: gl.constexpr = 0,
+    POSITION_SLOTS: gl.constexpr = 0,
 ):
     row = gl.program_id(0)
     value_layout: gl.constexpr = _vector_layout(gl.num_warps(), LOAD_ELEMS)
@@ -733,6 +795,11 @@ def _dsa_wave32_radix_topk_kernel(
         COMPACT_CAP == 0 or RADIX0_BITS == _RADIX0_BITS,
         "compaction follows the default first pass",
     )
+    if scores_out is not None:
+        gl.static_assert(
+            COMPACT_CAP == 0 and not IS_DECODE and SCAN_EMIT,
+            "positions and scores leave the streamed emit of logical columns",
+        )
     if SCAN_EMIT:
         gl.static_assert(
             histogram_slots >= 2 * topk, "the emit stages outputs in the histogram"
@@ -814,6 +881,23 @@ def _dsa_wave32_radix_topk_kernel(
                 other=0,
             ).to(gl.int32)
             indices = page * page_size + block_offset
+        elif scores_out is not None:
+            values = gl.amd.cdna5.buffer_load(
+                logits + row * logits_stride,
+                logical_offsets,
+                mask=valid,
+                other=float("-inf"),
+            )
+            page = gl.amd.cdna5.buffer_load(
+                positions + row * positions_stride,
+                logical_offsets // POSITION_PAGE,
+                mask=valid,
+                other=-1,
+            )
+            indices, values = _candidate_positions(
+                page, logical_offsets, values, valid, POSITION_PAGE
+            )
+            gl.store(scores_out + row * scores_stride + output_offsets, values)
         else:
             indices = logical_offsets
         gl.store(
@@ -822,6 +906,15 @@ def _dsa_wave32_radix_topk_kernel(
         )
         return
 
+    if scores_out is not None:
+        shared_positions = _stage_row_positions(
+            positions + row * positions_stride,
+            candidate_len,
+            POSITION_PAGE,
+            POSITION_SLOTS,
+        )
+    else:
+        shared_positions = shared_histogram
     candidate_logits = logits + row * logits_stride + candidate_start
     bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
     prefix = gl.full([], 0, gl.uint32)
@@ -952,6 +1045,9 @@ def _dsa_wave32_radix_topk_kernel(
                     remaining,
                     shared_output_counters,
                     out,
+                    scores_out,
+                    shared_positions,
+                    scores_stride,
                     row,
                     req,
                     block_table_cols,
@@ -962,6 +1058,8 @@ def _dsa_wave32_radix_topk_kernel(
                     shift,
                     IS_DECODE,
                     SCAN_EMIT,
+                    POSITION_PAGE,
+                    POSITION_SLOTS,
                     topk,
                 )
                 return
@@ -976,6 +1074,9 @@ def _dsa_wave32_radix_topk_kernel(
         remaining,
         shared_output_counters,
         out,
+        scores_out,
+        shared_positions,
+        scores_stride,
         row,
         req,
         block_table_cols,
@@ -986,6 +1087,8 @@ def _dsa_wave32_radix_topk_kernel(
         0,
         IS_DECODE,
         SCAN_EMIT,
+        POSITION_PAGE,
+        POSITION_SLOTS,
         topk,
     )
 
@@ -1861,6 +1964,8 @@ def _dsa_topk_indices(
     page_size: int = 1,
     q_len_per_req: int = 1,
     row_bounded: bool = False,
+    positions: torch.Tensor | None = None,
+    scores_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if block_table is None:
         is_decode = False
@@ -1941,6 +2046,16 @@ def _dsa_topk_indices(
         SCAN_EMIT=not is_decode,
         COMPACT_CAP=compact_cap,
         RADIX0_BITS=radix0_bits,
+        scores_out=scores_out,
+        positions=positions,
+        positions_stride=0 if positions is None else positions.stride(0),
+        scores_stride=0 if scores_out is None else scores_out.stride(0),
+        POSITION_PAGE=int(page_size) if positions is not None else 0,
+        POSITION_SLOTS=(
+            0
+            if positions is None
+            else max(triton.next_power_of_2(positions.shape[1]), 32 * num_warps)
+        ),
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
     )
@@ -2025,6 +2140,89 @@ def gluon_dsa_row_bounded_logical_topk_gfx1250(
         lens_out=lens_out,
         row_bounded=True,
     )
+
+
+def gluon_dsa_row_bounded_candidates_supported(positions: torch.Tensor) -> bool:
+    """Whether :func:`gluon_dsa_row_bounded_candidates_gfx1250` takes
+    ``positions``: int32 rows with unit stride, at most
+    ``_ROW_BOUNDED_CANDIDATE_MAX_PAGES`` pages wide."""
+    return (
+        positions.dtype == torch.int32
+        and positions.dim() == 2
+        and positions.stride(1) == 1
+        and positions.shape[1] <= _ROW_BOUNDED_CANDIDATE_MAX_PAGES
+    )
+
+
+def gluon_dsa_row_bounded_candidates_gfx1250(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    page_size: int,
+    topk: int,
+    scores_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`gluon_dsa_row_bounded_logical_topk_gfx1250` over rows from column
+    zero, writing what ``gather_index_candidates(offsets, logits, positions,
+    page_size, lengths=row_ends, scores_out=scores_out)`` makes of its offsets.
+
+    Args:
+        logits: Contiguous FP32 scores shaped ``[rows, columns]``.
+        row_ends: Contiguous int32 row lengths shaped ``[rows]``.
+        positions: int32 ``[rows, pages]`` logical page of each row's
+            ``page_size``-column page, with contiguous rows, at most
+            ``_ROW_BOUNDED_CANDIDATE_MAX_PAGES`` pages wide.
+        page_size: Columns (and logical positions) per page.
+        topk: Number of columns to select: 512, 1024, or 2048.
+        scores_out: FP32 ``[rows, >= topk]`` with contiguous rows.
+
+    Returns:
+        int32 ``[rows, topk]`` logical positions of the selected columns and
+        ``scores_out`` holding their scores, -1 and -inf past a row's
+        selection and where a score is -inf.
+    """
+    topk = int(topk)
+    out, lens_out = _check_logical_topk_args(
+        logits, row_ends, row_ends, topk=topk, out=None, lens_out=None
+    )
+    rows = logits.shape[0]
+    if (
+        not gluon_dsa_row_bounded_candidates_supported(positions)
+        or positions.shape[0] != rows
+        or positions.device != logits.device
+    ):
+        raise ValueError(
+            "positions must be int32 [rows, pages] with contiguous rows on "
+            f"logits.device, at most {_ROW_BOUNDED_CANDIDATE_MAX_PAGES} pages"
+        )
+    if (
+        scores_out.dtype != torch.float32
+        or scores_out.dim() != 2
+        or scores_out.shape[0] != rows
+        or scores_out.shape[1] < topk
+        or scores_out.stride(1) != 1
+        or scores_out.device != logits.device
+    ):
+        raise ValueError(
+            "scores_out must be float32 [rows, >= topk] with contiguous rows on "
+            "logits.device"
+        )
+    if rows == 0:
+        return out, scores_out
+    _dsa_topk_indices(
+        logits,
+        None,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        page_size=page_size,
+        row_bounded=True,
+        positions=positions,
+        scores_out=scores_out,
+    )
+    return out, scores_out
 
 
 def _check_logical_topk_args(
