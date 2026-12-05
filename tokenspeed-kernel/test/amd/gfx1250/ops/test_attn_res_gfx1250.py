@@ -38,6 +38,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
     attn_res_rmsnorm_gfx1250,
     gluon_attn_res_fwd_gfx1250,
     gluon_attn_res_partial_dual_gfx1250,
+    gluon_attn_res_staged_fwd_gfx1250,
 )
 
 HIDDEN = 7168
@@ -100,7 +101,7 @@ def _run(inputs, valid_blocks, write_block):
 # Snapshot counts cover a power-of-two tile (prefix scored separately), tiles
 # with a spare row for the prefix, and the 16-row tile. Each token runs on its
 # own workgroup, so 4 tokens cover decode's eight warps and 300 the four-warp
-# prefill workgroups.
+# prefill workgroups, staged through LDS from four to eight snapshots.
 @pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 6, 8, 11])
 @pytest.mark.parametrize("tokens", [4, 300])
 @pytest.mark.parametrize(
@@ -136,6 +137,23 @@ def test_attn_res_token_counts_reuse_compilation():
             expected, _, _ = _reference(sliced, valid_blocks, False)
             actual = _run(sliced, valid_blocks, False)
             torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
+
+
+def test_attn_res_staged_token_counts_reuse_compilation():
+    # Past a token per CU the LDS-staged kernel runs; its token count and
+    # snapshot-row stride must not specialize it either.
+    valid_blocks = 6
+    inputs = _inputs(512, valid_blocks, delta=True, write_block=False, seed=11)
+    _run(inputs, valid_blocks, False)
+    with assert_no_triton_compile(gluon_attn_res_staged_fwd_gfx1250):
+        for tokens in (257, 300, 511):
+            sliced = _inputs(
+                tokens, valid_blocks, delta=True, write_block=False, seed=tokens
+            )
+            expected, expected_layer, _ = _reference(sliced, valid_blocks, False)
+            actual = _run(sliced, valid_blocks, False)
+            torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
+            torch.testing.assert_close(sliced["layer"], expected_layer, rtol=0, atol=0)
 
 
 def _partial_inputs(tokens, valid_blocks, seed):
