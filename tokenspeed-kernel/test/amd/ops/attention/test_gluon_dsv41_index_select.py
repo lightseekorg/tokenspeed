@@ -218,9 +218,9 @@ def test_select_batch_shapes_share_one_binary():
     def limits(queries, width):
         return torch.full((queries,), width // 2, dtype=torch.int32, device=DEVICE)
 
-    # One row count and width each for the one-program and the split selects
-    # (rows past 64K columns split over many programs).
-    for queries, width in ((3, 1000), (3, 70000)):
+    # The one-program and the split selects (rows past 64K columns split over
+    # many programs), each with a row stride of each divisibility class.
+    for queries, width in ((3, 1000), (3, 1024), (3, 70000), (3, 70008)):
         _select(select, _logits(queries, width, generator), None, 512)
         _select(
             select,
