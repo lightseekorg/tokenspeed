@@ -43,6 +43,11 @@ from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.layers.dense.fp8_weight_only import quantize_fp8_weight_rows
+from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
+    Fp8WeightOnlyConfig,
+)
+from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models import dflash2_domino as domino_model
 from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
 from tokenspeed.runtime.models.dflash2_domino import (
@@ -736,7 +741,22 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     window = _CORRECTOR["context_window"]
     drafter = DFlash2Domino.__new__(DFlash2Domino)
     drafter.corrector = corrector
-    drafter.model = SimpleNamespace(embed_proj=embed_proj)
+    draft = DFlash2DominoDraftModel.__new__(DFlash2DominoDraftModel)
+    torch.nn.Module.__init__(draft)
+    draft.embed_proj = embed_proj
+    draft.quant_config = None
+    draft.fp8_head = None
+    drafter.model = draft
+    target = torch.nn.Module()
+    target.lm_head = ParallelLMHead(
+        _VOCAB,
+        _HIDDEN,
+        params_dtype=torch.bfloat16,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+    ).to(device)
+    drafter.target_model = target
     drafter.num_slots, drafter.device = num_slots, device
     drafter.rollout_plan = corrector.plan(num_slots, embed_proj)
     drafter.draft_vocab_size = _VOCAB
@@ -788,6 +808,28 @@ def test_a_weight_update_rebuilds_the_rollout_in_place() -> None:
     assert drafter.token_table.data_ptr() == table_ptr
     expected_table = F.linear(embedding, drafter.corrector.input_token.weight)
     assert torch.equal(drafter.token_table, expected_table)
+
+
+def test_a_weight_update_requantizes_the_fp8_head_in_place() -> None:
+    drafter = _block_drafter(torch.device("cpu"))
+    embedding = torch.randn(_VOCAB, _HIDDEN)
+    drafter.embed_tokens = lambda ids, reduce_results: embedding[ids]
+    drafter.token_table = drafter._build_token_table()
+    head = drafter.target_model.lm_head
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight))
+    drafter.model.quant_config = Fp8WeightOnlyConfig()
+    drafter.model.copy_target_head_fp8(drafter.target_model)
+    q, scale = drafter.model.fp8_head
+    with torch.no_grad():
+        head.weight.mul_(-2.0)
+
+    drafter.on_target_weights_updated()
+
+    expected_q, expected_scale = quantize_fp8_weight_rows(head.weight[:_VOCAB])
+    assert drafter.model.fp8_head[0] is q and drafter.model.fp8_head[1] is scale
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)
 
 
 def test_the_corrector_replicates_a_head_shared_over_attention_dp(
