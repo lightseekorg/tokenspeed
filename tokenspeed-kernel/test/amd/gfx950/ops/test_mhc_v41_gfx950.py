@@ -25,12 +25,20 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
-from tokenspeed_kernel.ops.residual import mhc_apply_pre, mhc_mixes, mhc_post
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual import (
+    mhc_apply_pre,
+    mhc_apply_pre_quantize_fp8,
+    mhc_mixes,
+    mhc_post,
+)
 from tokenspeed_kernel.ops.residual.triton import (
     triton_mhc_apply_pre,
     triton_mhc_mixes,
     triton_mhc_post,
 )
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
@@ -165,6 +173,44 @@ def test_gluon_mhc_apply_pre_matches_triton(tokens: int) -> None:
         * weight.double()
     )
     _assert_bf16_rounding_equivalent(actual, expected, reference, reference.abs())
+
+
+@pytest.mark.parametrize("tokens", [1, 6, 48, 192, 641])
+def test_gluon_mhc_apply_pre_quantize_fp8_matches_unfused(tokens: int) -> None:
+    _, residual, _, _ = _post_args(tokens, 5120, seed=tokens)
+    pre = torch.rand(tokens, 4, device=DEVICE)
+    weight = torch.rand(5120, device=DEVICE, dtype=torch.bfloat16)
+    # The op falls back to the unfused pair when no fused kernel matches, which
+    # this test would also pass, so pin the selection first.
+    selected = select_kernel(
+        "residual",
+        "mhc_apply_pre_fp8_group32",
+        format_signature(
+            residual=dense_tensor_format(residual.dtype),
+            pre=dense_tensor_format(pre.dtype),
+        ),
+        traits={"buffer_offsets_fit_int32": True, "hc_mult": 4},
+        override=None,
+        solution=None,
+    )
+    assert selected.name == "gluon_mhc_apply_pre_fp8_group32_gfx950"
+    out, codes, scales = mhc_apply_pre_quantize_fp8(residual, pre, weight, RMS_EPS)
+    # Same kernel body with the quantizer appended: the BF16 output is unchanged.
+    expected = mhc_apply_pre(residual, pre, norm_weight=weight, norm_eps=RMS_EPS)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    # The FFN seam hands these codes to GEMMs that would otherwise quantize
+    # the BF16 output themselves, so they must match bit for bit.
+    expected_codes, expected_scales = quantize_fp8(
+        out,
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales, expected_scales)
 
 
 def test_gluon_mhc_streams_no_recompile_across_batches() -> None:
