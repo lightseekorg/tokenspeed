@@ -3279,6 +3279,26 @@ power-of-two bucket, and a second kernel merges them by log-sum-exp. The split
 count and page-table stride are runtime arguments, so batch sizes and table
 widths that keep the split count reuse one binary.
 
+### gfx1250 Kimi K3 sigmoid-bias top-k
+
+`gluon_kimi3_sigmoid_bias_topk_gfx1250` and its `_mapped` twin route Kimi
+K3's 896 experts to 16 per token at 2 to 512 rows, ahead of the packed
+Triton kernel, whose ids, FP32 weights and their order it reproduces bit for
+bit.
+
+#### Algorithm
+
+One program handles one row with four warps. Each key packs the ordered FP32
+score `sigmoid(logit) + bias` (NaN as -inf) above the inverse expert id, so
+keys are distinct. The 16th largest of the maxima of 32 groups of 32 keys
+bounds the selection: at least 16 keys reach it, all in the 16 groups above
+it. Each thread reserves LDS slots for its keys that reach the bound with one
+atomic. When at most 64 keys do, as real scores have them, each listed key
+counts the listed keys above it, and the first 16 ranks take the output
+slots; more keys fall back to 16 block-wide maximum extractions. The weights
+then follow the packed kernel's epilogue in its layout of one weight a lane:
+the selected sigmoids, gathered from LDS, normalized by their sum and scaled.
+
 ### gfx1250 general biased-sigmoid top-k
 
 `gluon_sigmoid_bias_topk_route_gfx1250` selects experts for shapes outside

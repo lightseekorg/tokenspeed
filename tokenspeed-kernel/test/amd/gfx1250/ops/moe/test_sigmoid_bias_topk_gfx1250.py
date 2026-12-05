@@ -35,6 +35,13 @@ if not is_cdna5():
         allow_module_level=True,
     )
 
+from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (  # noqa: E402
+    kimi3_sigmoid_bias_topk,
+)
+from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (  # noqa: E402
+    _kimi3_sigmoid_bias_topk_gfx1250_kernel,
+    kimi3_sigmoid_bias_topk_gfx1250,
+)
 from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (  # noqa: E402
     gluon_sigmoid_bias_topk_route_gfx1250,
     launch_gluon_sigmoid_bias_topk_route_gfx1250,
@@ -186,8 +193,108 @@ def test_kimi3_rows_past_packed_triton_select_gluon_route() -> None:
             traits={"tokens": tokens, "experts": 896, "topk": 16},
         ).name
 
-    assert selected(512) == "triton_kimi3_packed_sigmoid_bias_topk_gfx1250"
+    assert selected(2) == "gluon_kimi3_sigmoid_bias_topk_gfx1250"
+    assert selected(512) == "gluon_kimi3_sigmoid_bias_topk_gfx1250"
     assert selected(513) == "gluon_sigmoid_bias_topk_gfx1250"
+
+
+def _kimi3_rows(rows: int, kind: int, generator: torch.Generator):
+    """Router rows that exercise the rank count and its fallback: spread
+    scores, score ties (few logits, no bias), saturated and NaN logits, and
+    one block of strong experts that crowds the candidate slots."""
+    if kind == 0:
+        logits = torch.randn(rows, 896, device="cuda", generator=generator) * 3
+        bias = torch.randn(896, device="cuda", generator=generator) * 0.1
+    elif kind == 1:
+        logits = torch.randint(-3, 4, (rows, 896), device="cuda", generator=generator)
+        logits = logits.float() * 0.5
+        bias = torch.zeros(896, device="cuda")
+    elif kind == 2:
+        logits = torch.randn(rows, 896, device="cuda", generator=generator) * 30
+        bias = torch.randint(-2, 3, (896,), device="cuda", generator=generator)
+        bias = bias.float() * 0.25
+    elif kind == 3:
+        logits = torch.full((rows, 896), 0.25, device="cuda")
+        logits[:, ::7] = float("nan")
+        logits[:, 5::11] = float("-inf")
+        logits[:, 3::13] = float("inf")
+        bias = torch.zeros(896, device="cuda")
+    else:
+        logits = torch.randn(rows, 896, device="cuda", generator=generator)
+        logits[:, 64:192] += 6
+        bias = torch.randn(896, device="cuda", generator=generator) * 0.01
+    return logits.contiguous(), bias
+
+
+@pytest.mark.parametrize("rows", [1, 2, 8, 13, 288])
+@pytest.mark.parametrize("kind", range(5))
+@pytest.mark.parametrize(
+    "scale,normalize,mapped",
+    [(2.5, True, False), (1.0, False, False), (1.0, True, True)],
+)
+def test_kimi3_gluon_routes_match_the_packed_triton_bitwise(
+    rows: int, kind: int, scale: float, normalize: bool, mapped: bool
+) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(1250 + 7 * rows + kind)
+    logits, bias = _kimi3_rows(rows, kind, generator)
+    mapping = (
+        torch.randperm(896, device="cuda", generator=generator).to(torch.int32)
+        if mapped
+        else None
+    )
+    kwargs = dict(
+        routed_scaling_factor=scale,
+        normalize_topk_weights=normalize,
+        logical_to_physical_map=mapping,
+    )
+    expected_weights, expected_ids = kimi3_sigmoid_bias_topk(logits, bias, **kwargs)
+    weights, ids = kimi3_sigmoid_bias_topk_gfx1250(logits, bias, **kwargs)
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(weights.view(torch.int32), expected_weights.view(torch.int32))
+
+
+def test_kimi3_gluon_routes_replay_every_row_count_without_recompiling() -> None:
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    logits = torch.randn(64, 896, device="cuda", generator=generator)
+    bias = torch.randn(896, device="cuda", generator=generator) * 0.05
+    weights = torch.empty(64, 16, device="cuda", dtype=torch.bfloat16)
+    ids = torch.empty(64, 16, device="cuda", dtype=torch.int32)
+
+    def route(rows: int) -> None:
+        kimi3_sigmoid_bias_topk_gfx1250(
+            logits[:rows],
+            bias,
+            routed_scaling_factor=2.5,
+            normalize_topk_weights=True,
+            out=(weights[:rows], ids[:rows]),
+        )
+
+    def expected(rows: int):
+        return kimi3_sigmoid_bias_topk(
+            logits[:rows],
+            bias,
+            routed_scaling_factor=2.5,
+            normalize_topk_weights=True,
+            weights_dtype=torch.bfloat16,
+        )
+
+    route(1)
+    with assert_no_triton_compile(_kimi3_sigmoid_bias_topk_gfx1250_kernel):
+        for rows in (1, 2, 7, 8, 33, 64):
+            route(rows)
+            expected_weights, expected_ids = expected(rows)
+            assert torch.equal(ids[:rows], expected_ids)
+            assert torch.equal(weights[:rows], expected_weights)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        route(8)
+    logits.copy_(torch.randn(64, 896, device="cuda", generator=generator))
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_weights, expected_ids = expected(8)
+    assert torch.equal(ids[:8], expected_ids)
+    assert torch.equal(weights[:8], expected_weights)
 
 
 # The Gluon prefill route runs one workgroup per token, so a few rows cover it.

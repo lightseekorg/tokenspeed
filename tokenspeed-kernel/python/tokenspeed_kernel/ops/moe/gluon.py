@@ -532,6 +532,9 @@ if platform.is_amd:
         invoke_sigmoid_bias_topk_route_gluon,
         invoke_sigmoid_bias_topk_route_prefill_gluon,
     )
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (
+        kimi3_sigmoid_bias_topk_gfx1250,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_prefill_gluon as invoke_sigmoid_bias_topk_route_prefill_gfx1250,
     )
@@ -658,6 +661,108 @@ if platform.is_amd:
             weights_dtype=weights_dtype,
         )
         return topk_weights, topk_ids
+
+    # Above the packed Triton kernel, whose routes it reproduces bit for bit:
+    # a group-maximum bound and an LDS rank count replace its bitonic top-k
+    # over 1024 keys (MI455X graph replay: 8 rows 3.03 -> 2.12 us, 288 rows
+    # 4.16 -> 2.62).
+    _KIMI3_ROWS_CDNA5 = {
+        "tokens": range(2, 513),
+        "experts": frozenset({896}),
+        "topk": frozenset({16}),
+    }
+
+    def _invoke_kimi3_gfx1250(
+        router_logits: torch.Tensor,
+        correction_bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+        normalize_topk_weights: bool,
+        weights_dtype: torch.dtype,
+        logical_to_physical_map: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if topk != 16:
+            raise ValueError(f"Kimi K3 top-k supports only topk=16, got {topk}")
+        return kimi3_sigmoid_bias_topk_gfx1250(
+            router_logits.contiguous(),
+            correction_bias.float().contiguous(),
+            routed_scaling_factor=routed_scaling_factor,
+            normalize_topk_weights=normalize_topk_weights,
+            logical_to_physical_map=(
+                None
+                if logical_to_physical_map is None
+                else logical_to_physical_map.contiguous()
+            ),
+            weights_dtype=weights_dtype,
+        )
+
+    @register_kernel(
+        "moe",
+        "sigmoid_bias_topk",
+        name="gluon_kimi3_sigmoid_bias_topk_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("router_logits", "dense", {torch.float32}),
+        priority=Priority.SPECIALIZED + 2,
+        traits=_KIMI3_ROWS_CDNA5,
+    )
+    def gluon_kimi3_sigmoid_bias_topk_gfx1250(
+        *,
+        router_logits: torch.Tensor,
+        correction_bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+        normalize_topk_weights: bool,
+        weights_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Kimi K3 top-16 of FP32 ``[tokens, 896]`` logits on gfx1250."""
+        return _invoke_kimi3_gfx1250(
+            router_logits,
+            correction_bias,
+            topk,
+            routed_scaling_factor,
+            normalize_topk_weights,
+            weights_dtype,
+        )
+
+    @register_kernel(
+        "moe",
+        "sigmoid_bias_topk_mapped",
+        name="gluon_kimi3_sigmoid_bias_topk_gfx1250_mapped",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("router_logits", "dense", {torch.float32}),
+        priority=Priority.SPECIALIZED + 1,
+        traits=_KIMI3_ROWS_CDNA5,
+    )
+    def gluon_kimi3_sigmoid_bias_topk_gfx1250_mapped(
+        *,
+        router_logits: torch.Tensor,
+        correction_bias: torch.Tensor,
+        topk: int,
+        routed_scaling_factor: float,
+        normalize_topk_weights: bool,
+        logical_to_physical_map: torch.Tensor,
+        weights_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Kimi K3 top-16 on gfx1250 with physical expert ids."""
+        return _invoke_kimi3_gfx1250(
+            router_logits,
+            correction_bias,
+            topk,
+            routed_scaling_factor,
+            normalize_topk_weights,
+            weights_dtype,
+            logical_to_physical_map,
+        )
 
 
 # ===-----------------------------------------------------------------------===#

@@ -192,7 +192,8 @@ def triton_minimax_sigmoid_bias_topk(
 #: CDNA5 measured on MI455X: 1.54x from two rows, still ahead at 512 and
 #: behind by 1024. One row stays with the decode specialist, and the
 #: gfx1250 Gluon remains available on these rows for explicit selection;
-#: the packed registration wins automatic selection by priority.
+#: the packed registration wins automatic selection by priority, except on
+#: CDNA5, where ``gluon_kimi3_sigmoid_bias_topk_gfx1250`` outranks it.
 #: CDNA4 (MI350X, graph replay): beats the gfx950 Gluon row kernel from 2 to 512 rows.
 _PACKED_ROWS_NVIDIA = range(1, 257)
 _PACKED_ROWS_CDNA4 = range(2, 513)
