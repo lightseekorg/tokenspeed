@@ -1101,6 +1101,8 @@ _K3_SHARDED_RESIDUAL_MIN_TOKENS = 1024
 class _ShardedResidualStream:
     """Per-forward state of a TP8 residual stream kept row-sharded across layers.
 
+    Rank ``r`` keeps rows ``[r * local_rows, ...)``, ``local_rows = ceil(rows /
+    8)``, ``owned_rows`` of them (fewer on the last ranks of an uneven split).
     A MoE tail that finishes its rank's consecutive residual rows can push the
     next layer's mixed, normalized input instead of the residual (``activation``),
     leaving ``prefix_sum`` with this rank's rows only (``sharded``), plus the
@@ -1113,17 +1115,24 @@ class _ShardedResidualStream:
     def __init__(self, group, rank: int, world_size: int, rows: int) -> None:
         self.group = group
         self.rows = rows
-        self.local_rows = rows // world_size
-        self.first_row = rank * self.local_rows
+        self.local_rows = ceil_div(rows, world_size)
+        self.first_row, self.owned_rows = self.owned_span(rows, rank, world_size)
         self.next_mix: _AttnResMixSpec | None = None
         self.activation: torch.Tensor | None = None
         self.projection: torch.Tensor | None = None
         self.sharded = False
         self.sharded_blocks: list[int] = []
 
+    @staticmethod
+    def owned_span(rows: int, rank: int, world_size: int) -> tuple[int, int]:
+        """The first row and the count of the rows ``rank`` keeps of ``rows``."""
+        local_rows = ceil_div(rows, world_size)
+        first_row = min(rank * local_rows, rows)
+        return first_row, min(local_rows, rows - first_row)
+
     def gather(self, prefix: torch.Tensor) -> torch.Tensor:
         """Return every row of a residual that holds this rank's rows."""
-        return all_gather(prefix.contiguous(), self.group, dim=0, backend=None)
+        return K3AttnComm.gather_rows(prefix, self.rows, self.group)
 
     def finish(
         self,
@@ -1149,7 +1158,7 @@ class _ShardedResidualStream:
             prefix = self.gather(prefix)
         for slot in self.sharded_blocks:
             rows = block_residual[
-                slot, self.first_row : self.first_row + self.local_rows
+                slot, self.first_row : self.first_row + self.owned_rows
             ]
             block_residual[slot].copy_(self.gather(rows))
         self.sharded_blocks.clear()
@@ -4068,12 +4077,14 @@ class KimiLinearMoE(nn.Module):
         Reduce routed output and, for small batches, the shared shard inside
         the stream fork. Join before projecting and assembling the output.
         When ``prefix_is_sharded`` is true, ``prefix_sum`` contains this rank's
-        consecutive one-eighth of the token rows. The AMD tail consumes them
-        directly or gathers the residual before a path that expects every row.
-        Given ``next_mix``, the AMD row-sharded tail may return ``(residual,
-        activation, projection)`` instead: this rank's rows of the updated
-        residual, the replicated ``next_mix`` output and its projection by
-        ``next_mix.next_weight`` (None without one). ``attention_gather`` is
+        consecutive rows (``_ShardedResidualStream.owned_span``). The AMD tail
+        consumes them directly or gathers the residual before a path that
+        expects every row; the shared branch injects the column block the
+        attention's row junction stored where it did. Given ``next_mix``, a
+        row-sharded tail may return ``(residual, activation, projection)``
+        instead: this rank's rows of the updated residual, the replicated
+        ``next_mix`` output and its projection by ``next_mix.next_weight``
+        (None without one, and off gfx950). ``attention_gather`` is
         the attention mix's pending gather of ``hidden_states`` (this rank's
         rows are final), joined before any other rows are read. The AMD
         gathered tail may also apply ``attention_mix`` to the returned
@@ -4086,11 +4097,11 @@ class KimiLinearMoE(nn.Module):
             or self.mapping.moe.ep_size != 1
             or self.mapping.attn.tp_group != self.mapping.moe.tp_ep_group
             or self.native_latent_moe is not None
-            or hidden_states.shape[0] % 8 != 0
-            or prefix_sum.shape != (hidden_states.shape[0] // 8, hidden_states.shape[1])
+            or prefix_sum.shape[1] != hidden_states.shape[1]
+            or prefix_sum.shape[0] > ceil_div(hidden_states.shape[0], 8)
         ):
             raise ValueError(
-                "A residual with only this rank's rows requires matching TP8 groups and one eighth of the token rows"
+                "A residual with only this rank's rows requires matching TP8 groups and at most an eighth of the token rows, rounded up"
             )
         if self.mapping.attn.dp_size > 1 and self.mapping.moe.tp_ep_size > 1:
             if ctx is None:
@@ -4166,6 +4177,9 @@ class KimiLinearMoE(nn.Module):
                     )
                 if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
                     shared_shard = self.comm.shared_rs(shared_partial)
+                elif prefix_is_sharded and self.comm.row_columns_ready:
+                    self.comm.inject_row_residual(shared_partial)
+                    prefix_sum = None
                 elif not prefix_is_sharded and self.mapping.moe.tp_ep_size > 1:
                     # Beside the routed experts instead of after the join.
                     self.comm.inject_residual(shared_partial, prefix_sum)
@@ -4182,7 +4196,7 @@ class KimiLinearMoE(nn.Module):
             )
             routed_latent = self.comm.routed_ar_fusion(routed_partial, num_tokens)
 
-        if prefix_is_sharded:
+        if prefix_is_sharded and prefix_sum is not None:
             prefix_sum = all_gather(
                 prefix_sum, self.mapping.moe.tp_ep_group, dim=0, backend=None
             )
@@ -4195,7 +4209,11 @@ class KimiLinearMoE(nn.Module):
                 else None
             )
             return self.comm.up_proj_inject_ar(
-                routed_latent, shared_partial, prefix_sum, attention_mix=bank
+                routed_latent,
+                shared_partial,
+                prefix_sum,
+                attention_mix=bank,
+                next_mix=next_mix,
             )
 
 
@@ -5542,10 +5560,9 @@ class KimiLinearModel(nn.Module):
         """Let prefill MoE tails keep the residual row-sharded between layers."""
         rows = hidden_states.shape[0]
         if (
-            not _K3_SHARDED_RESIDUAL_MIN_TOKENS <= rows <= _IRIS_MAX_TOKENS
-            or rows % 8 != 0
+            rows < _K3_SHARDED_RESIDUAL_MIN_TOKENS
             or get_is_capture_mode()
-            or not current_platform().is_cdna4
+            or not K3AttnComm.keeps_rows_sharded(rows)
         ):
             return None
         mapping = self.mapping
@@ -5658,15 +5675,22 @@ class KimiLinearModel(nn.Module):
             self._capture_tap(
                 ctx,
                 layer_idx,
-                prefix_sum,
+                (
+                    stream.gather(prefix_sum)
+                    if stream is not None and stream.sharded
+                    else prefix_sum
+                ),
                 block_residual,
                 projected_context,
                 aux_hidden_states,
             )
 
-        # Drafter taps read every row of their layer's output and snapshots,
-        # so the row-sharded stream ends with the first tapped layer.
-        stream_end = min(capture_layers) if capture_dflash else None
+        # AttnRes taps mix every row of the snapshots, so the row-sharded stream ends with the first.
+        stream_end = (
+            min(capture_layers)
+            if capture_dflash and self.dflash_aux_stream == "attn_res"
+            else None
+        )
         stream = KimiLinearModel._sharded_residual_stream(self, prefix_sum)
         for layer_idx in range(self.pp_start_layer, self.pp_end_layer):
             layer = self.layers[layer_idx]
@@ -5724,11 +5748,9 @@ class KimiLinearModel(nn.Module):
                 )
         if self.decode_chain is not None:
             self.decode_chain.join()
-        if stream is not None and stream.activation is not None:
-            # Mix and norm already applied; the activation borrows collective storage.
-            return stream.activation.clone(), aux_hidden_states
-        if stream is not None:
+        if stream is not None and stream.activation is None:
             prefix_sum = stream.unshard(prefix_sum, block_residual)
+            stream = None
 
         if not self.mapping.is_last_pp_rank:
             # Hand the AttnRes thread state to the next stage: the prefix sum
@@ -5754,6 +5776,9 @@ class KimiLinearModel(nn.Module):
         if dspark_context is not None:
             self._write_dspark_context(ctx, positions, projected_context)
 
+        if stream is not None:
+            # Mix and norm already applied; the activation borrows collective storage.
+            return stream.activation.clone(), aux_hidden_states
         hidden_states = _apply_attn_res(
             prefix_sum,
             block_residual,
@@ -6044,6 +6069,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             prepared = moe_comm.prepare(max_num_tokens) or prepared
         if attn_comm is not None:
             prepared = attn_comm.prepare_staged_projection(max_num_tokens) or prepared
+            prepared = attn_comm.prepare_row_junction() or prepared
             decode_rows = (
                 global_server_args_dict["max_num_seqs"]
                 // self.mapping.attn.dp_size
