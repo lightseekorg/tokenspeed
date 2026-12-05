@@ -2385,6 +2385,10 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         # Empty (idle / DP-idle) batch: explicit skip, like the sibling MLP/MoE forwards.
         if hidden_states.shape[0] == 0:
             return hidden_states
+        if hidden_fp8 is not None and block_scale is not None:
+            raise ValueError(
+                "hidden_fp8 and block_scale are exclusive quantized inputs"
+            )
         if hidden_fp8 is not None:
             qkv = self.fused_qkv_a_proj_with_mqa(
                 hidden_fp8.codes, hidden_fp8.scales, torch.bfloat16

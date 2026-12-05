@@ -887,7 +887,9 @@ class CommManager:
             hidden_states = hidden_states.finalize()
         elif residual is None or self.layer_boundary_norm == "unfused":
             return (*self.input_reduce_norm(hidden_states, residual), None)
-        if self.should_fuse(hidden_states.shape[0]):
+        # Like input_reduce_norm: the producer's layout decided whether its
+        # all-reduce is still pending here.
+        if self.should_fuse_input(hidden_states.shape[0]):
             return norm.forward_with_allreduce_fusion_group_fp8(
                 self.mapping.attn.tp_rank,
                 self.mapping.attn.tp_group,
