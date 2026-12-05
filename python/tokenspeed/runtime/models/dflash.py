@@ -613,6 +613,9 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
     def context_in_features(self) -> int:
         return int(self.fc.input_size)
 
+    def clear_latent_planes(self) -> None:
+        """Drop cached KV plane pointers when the draft cache pool changes."""
+
     @property
     def context_dtype(self) -> torch.dtype:
         return self.fc.weight.dtype

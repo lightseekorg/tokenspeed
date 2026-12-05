@@ -244,3 +244,27 @@ def test_attnres_capture_runs_at_owner_entry_across_pipeline_boundaries(
     assert len(writes) == 1
     torch.testing.assert_close(writes[0][0], torch.full((2, 3), 1315.0))
     torch.testing.assert_close(writes[0][1], torch.tensor([9, 10]))
+
+
+def test_dspark_set_cache_pool_clears_k3_latent_planes(monkeypatch) -> None:
+    """Rebinding the cache pool through DSpark drops cached MLA plane pointers."""
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dspark import DSpark
+    from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkModel
+
+    model = K3DSparkModel.__new__(K3DSparkModel)
+    model._latent_planes = object()
+    model._latent_planes_key = ("sentinel",)
+
+    drafter = DSpark.__new__(DSpark)
+    drafter.model = model
+    forwarded: list[object] = []
+    monkeypatch.setattr(
+        DFlash, "set_cache_pool", lambda self, pool: forwarded.append(pool)
+    )
+
+    sentinel_pool = object()
+    drafter.set_cache_pool(sentinel_pool)
+    assert model._latent_planes is None
+    assert model._latent_planes_key is None
+    assert forwarded == [sentinel_pool]
