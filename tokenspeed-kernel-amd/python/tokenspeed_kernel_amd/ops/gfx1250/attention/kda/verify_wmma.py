@@ -675,7 +675,14 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     record_decay = gl.full([D], 1.0, gl.float32, score_channels)
     acc = gl.zeros([16, D], gl.float32, wmma_layout)
     if start > 0:
-        for record in gl.static_range(HISTORY - 1, -1, -1):
+        # Only the live records score; the rest of the factor is zero, as
+        # their corrections are.
+        history_scores.reinterpret(gl.float32, [HISTORY, 16], rows_shared).store(
+            gl.zeros([HISTORY, 16], gl.float32, rows_layout)
+        )
+        gl.barrier()
+        for back in range(start.to(gl.int32)):
+            record = start.to(gl.int32) - 1 - back
             decayed_key = history_keys.index(record).load(score_channels) * record_decay
             history_scores.index(record).store(
                 gl.sum(window_score_rows * decayed_key[None, :], axis=1)
@@ -725,9 +732,15 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     norm_rows = gl.allocate_shared_memory(
         output.dtype.element_ty, [16, D], shared_layout
     )
+    # The product rows load ahead of the solve's dependent chain.
+    predictions = ()
+    priors = ()
+    for token in gl.static_range(TOKENS_PER_SEQUENCE):
+        predictions += (products.index(token).load(compact_layout),)
+        priors += (products.index(8 + token).load(compact_layout),)
     deltas = ()
     for token in gl.static_range(TOKENS_PER_SEQUENCE):
-        residual = values[token] - products.index(token).load(compact_layout)
+        residual = values[token] - predictions[token]
         for earlier in gl.static_range(token):
             residual -= (
                 gl.sum(mixes.slice(token * 16 + earlier, 1).load(scalar_layout), axis=0)
@@ -735,7 +748,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
             )
         delta = (1.0 / (1.0 + gl.exp(-beta_logit_values[token]))) * residual
         deltas += (delta,)
-        token_output = products.index(8 + token).load(compact_layout)
+        token_output = priors[token]
         for earlier in gl.static_range(token + 1):
             token_output += (
                 gl.sum(
