@@ -267,14 +267,12 @@ class DcpValueTail:
             ValueError: If a stride, an alignment, or a row span past int32
                 offsets is one the kernel cannot address.
         """
-        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import stream
-
         box = self.mailbox
         if not _addressable(partials, weight, gate, out, heads=box.size * box.heads):
             raise ValueError("the DCP value tail cannot address these tensors")
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_value
 
-        dcp_value(partials, lse, self.mailbox, weight, gate, out, stream(out.device))
+        dcp_value(partials, lse, self.mailbox, weight, gate, out)
         return out
 
     def serves_merge(self, partials: torch.Tensor, lse: torch.Tensor) -> bool:
@@ -327,7 +325,6 @@ class DcpValueTail:
             ValueError: If a stride, an alignment, or a row span past int32
                 offsets is one the kernel cannot address.
         """
-        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import stream
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_merge
 
         box = self.mailbox
@@ -335,7 +332,7 @@ class DcpValueTail:
         # Every round addresses at most cap rows from its own 64-bit base.
         if not _rows_addressable(partials[: box.cap], 8, 16):
             raise ValueError("the DCP merge cannot address these partials")
-        dcp_merge(partials, lse, box, out, stream(out.device))
+        dcp_merge(partials, lse, box, out)
         return out
 
 

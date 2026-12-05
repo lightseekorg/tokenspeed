@@ -18,6 +18,7 @@
 # - Without projection (dcp_merge) a call stores the merged BF16 latent: the bits of
 #   the all-to-all and that combine.
 # - A merge past the capacity runs its rounds in one launch, gated by peers' credits.
+# - Compiled with TVM-FFI: calls pass torch tensors and ints on the current stream.
 
 """The DCP tail of a sparse MLA decode: partials to their head owners, merged and projected.
 
@@ -62,7 +63,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream
 
-from ..common.host import architecture, dynamic_view, fake, to_cute
+from ..common.host import architecture, fake
 from ..common.primitives import (
     add_rn,
     alloc,
@@ -505,6 +506,7 @@ class DcpValueMailbox:
             # The call count, then the CTA ticket in the low half of word 1.
             self.ctrl = torch.zeros(2, dtype=torch.int64, device=device)
             self.sms = torch.cuda.get_device_properties(device).multi_processor_count
+            self.arch = architecture(device)
             torch.cuda.synchronize(device)
         # Every rank's mailbox is armed before any peer stores into it.
         dist.barrier(group=group)
@@ -553,15 +555,15 @@ def compile_dcp_value(
         outputs = (w_uv, rows(2, 4), rows(2, 4))
     args = (rows(3, 16), lses(), box, lbox, peers, peers, *outputs)
     args += (Int64(0), Int32(0), Int32(0), Int32(1), Int32(1), Int64(0))
-    args += (make_fake_stream(),)
+    args += (make_fake_stream(use_tvm_ffi_env_stream=True),)
     return cute.compile(
         DcpValue(heads, size, cap, gated, projected),
         *args,
-        options=f"--gpu-arch={arch}",
+        options=f"--gpu-arch={arch} --enable-tvm-ffi",
     )
 
 
-def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
+def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output):
     """Merge every rank's ``rows`` / ``lse`` partials of this rank's heads and
     project them: ``output = bf16(merge @ w_uv)``, times ``sigmoid(gate)`` when given.
 
@@ -570,7 +572,7 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
     stride, ``w_uv`` ``[H, 512, 128]`` with the latent axis contiguous, ``gate``
     ``[batch, H * 128]`` (or None) and ``output`` ``[batch, H * 128]`` BF16 with unit
     inner stride and 4-byte aligned rows. ``batch`` is at most the mailbox capacity.
-    Every rank of the group makes the same calls."""
+    Runs on the current stream. Every rank of the group makes the same calls."""
     batch = rows.shape[0]
     tiles, pushers = mailbox.grid(batch)
     code = compile_dcp_value(
@@ -579,37 +581,36 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
         mailbox.cap,
         gate is not None,
         True,
-        architecture(rows.device),
+        mailbox.arch,
     )
     # An ungated launch passes the output for the gate, which it never reads.
     code(
-        dynamic_view(rows),
-        dynamic_view(lse, 4),
-        to_cute(mailbox.partial),
-        to_cute(mailbox.lse, 4),
-        to_cute(mailbox.peers, 8),
-        to_cute(mailbox.lse_peers, 8),
-        to_cute(w_uv),
-        dynamic_view(output if gate is None else gate, 4),
-        dynamic_view(output, 4),
-        Int64(mailbox.ctrl.data_ptr()),
-        Int32(batch),
-        Int32(mailbox.rank),
-        Int32(tiles),
-        Int32(pushers),
-        Int64(mailbox.timeout_ns),
-        stream,
+        rows,
+        lse,
+        mailbox.partial,
+        mailbox.lse,
+        mailbox.peers,
+        mailbox.lse_peers,
+        w_uv,
+        output if gate is None else gate,
+        output,
+        mailbox.ctrl.data_ptr(),
+        batch,
+        mailbox.rank,
+        tiles,
+        pushers,
+        mailbox.timeout_ns,
     )
 
 
-def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output, stream):
+def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output):
     """Merge every rank's ``rows`` / ``lse`` partials of this rank's heads into
     ``output``, the BF16 latent ``[batch, H, 512]`` with unit inner stride and
     16-byte aligned rows; ``rows`` and ``lse`` are as :func:`dcp_value` takes them,
     but ``batch`` is any row count: one launch merges them in rounds of the mailbox
     capacity, each a use of the mailbox, and offsets rows past them in 64 bits.
-    Every rank of the group makes the same calls; merges and :func:`dcp_value`
-    calls share the mailbox and its use count."""
+    Runs on the current stream. Every rank of the group makes the same calls;
+    merges and :func:`dcp_value` calls share the mailbox and its use count."""
     batch = rows.shape[0]
     tiles, pushers = mailbox.grid(batch)
     code = compile_dcp_value(
@@ -618,24 +619,22 @@ def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output, stream):
         mailbox.cap,
         False,
         False,
-        architecture(rows.device),
+        mailbox.arch,
     )
-    latent = dynamic_view(output)
     code(
-        dynamic_view(rows),
-        dynamic_view(lse, 4),
-        to_cute(mailbox.partial),
-        to_cute(mailbox.lse, 4),
-        to_cute(mailbox.peers, 8),
-        to_cute(mailbox.lse_peers, 8),
-        latent,
-        latent,
-        latent,
-        Int64(mailbox.ctrl.data_ptr()),
-        Int32(batch),
-        Int32(mailbox.rank),
-        Int32(tiles),
-        Int32(pushers),
-        Int64(mailbox.timeout_ns),
-        stream,
+        rows,
+        lse,
+        mailbox.partial,
+        mailbox.lse,
+        mailbox.peers,
+        mailbox.lse_peers,
+        output,
+        output,
+        output,
+        mailbox.ctrl.data_ptr(),
+        batch,
+        mailbox.rank,
+        tiles,
+        pushers,
+        mailbox.timeout_ns,
     )
