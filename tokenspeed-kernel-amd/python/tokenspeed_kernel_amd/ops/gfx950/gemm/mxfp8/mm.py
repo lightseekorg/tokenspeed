@@ -40,7 +40,14 @@ from __future__ import annotations
 from typing import Callable, NamedTuple
 
 import torch
+from tokenspeed_kernel_amd._scratch import growing_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
+    gluon_mm_fp8_blockscale_decode_num_counters_gfx950,
+    gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
+    launch_gluon_mm_fp8_blockscale_decode_gfx950,
+    prefers_gluon_mm_fp8_blockscale_decode_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
@@ -2409,7 +2416,11 @@ def launch_gluon_mm_mxfp8_gfx950(
         else _num_splits_for_tile(m, n, k, block_m, block_n)
     )
     if splits > 1:
-        target = torch.empty((splits, m, n), device=A.device, dtype=torch.float32)
+        # Per-stream partials (``_scratch``): one buffer that grows to the
+        # largest launch, in the region that survives a memory release.
+        target = growing_stream_scratch(
+            ("mxfp8_split_k_partials",), splits * m * n, torch.float32, A.device
+        ).view(splits, m, n)
     else:
         target = output
     _launch_pipeline_fp32_or_native(
@@ -2707,6 +2718,25 @@ def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
     )
 
 
+def _blockscale_decode_operands_aligned(A: torch.Tensor, B: torch.Tensor) -> bool:
+    # The decode GEMM loads 16-byte vectors from every row of A and B.
+    return all(
+        value.stride(1) == 1
+        and value.stride(0) * value.element_size() % 16 == 0
+        and value.data_ptr() % 16 == 0
+        for value in (A, B)
+    )
+
+
+def quantizes_gluon_mm_fp8_blockscale_gfx950(A: torch.Tensor, B: torch.Tensor) -> bool:
+    """Whether the FP32 block-scale GEMM should take BF16 ``A`` unquantized
+    for ``A @ B.T``: its decode kernel then quantizes the activations while it
+    streams the weight. Otherwise quantize ``A`` first."""
+    return gluon_mm_fp8_blockscale_decode_quantizes_gfx950(
+        A.shape[0], B.shape[0], A.shape[1]
+    ) and _blockscale_decode_operands_aligned(A, B)
+
+
 def launch_gluon_mm_fp8_blockscale_gfx950(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -2724,12 +2754,17 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     Activation scales have shape ``[M, ceil(K/128)]`` and weight scales
     ``[ceil(N/128), ceil(K/128)]``. Scale strides are unrestricted; values
     and the optional BF16 output require unit inner stride. Shape-based
-    dispatch selects streaming decode or the general matrix launcher;
-    native E8M0 registration remains separate. ``allocate_zeroed`` supplies
-    stream/capture-owned counter workspace and is called only for decode.
+    dispatch selects the block-scale decode kernel, the streaming MXFP8
+    decode kernel or the general matrix launcher; native E8M0 registration
+    remains separate. BF16 ``A`` without ``A_scales`` is accepted where
+    ``quantizes_gluon_mm_fp8_blockscale_gfx950`` holds: the decode kernel
+    quantizes it per row and 128-column group itself. ``allocate_zeroed``
+    supplies stream/capture-owned split-K counter workspace for the decode
+    kernels.
     """
+    quantize = A_scales is None and A.dtype == torch.bfloat16
     if (
-        A_scales is None
+        (A_scales is None and not quantize)
         or B_scales is None
         or block_size is None
         or list(block_size) != [128, 128]
@@ -2737,11 +2772,40 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
         raise ValueError(
             "gfx950 FP32 block-scale GEMM requires both scales and block_size=[128, 128]"
         )
-    if is_fp32_blockscale_decode_problem(A.shape[0], B.shape[0], A.shape[1]):
+    m, k = A.shape
+    n = B.shape[0]
+    if not quantize:
+        _validate_fp32_scale("A_scales", A_scales, m, k)
+    _validate_fp32_scale("B_scales", B_scales, triton.cdiv(n, 128), k)
+    if quantize and not quantizes_gluon_mm_fp8_blockscale_gfx950(A, B):
+        raise ValueError(
+            "gfx950 FP32 block-scale GEMM takes BF16 activations only where "
+            f"its decode kernel quantizes them, not for M={m}, N={n}, K={k}"
+        )
+    if quantize or (
+        prefers_gluon_mm_fp8_blockscale_decode_gfx950(m, n, k)
+        and _blockscale_decode_operands_aligned(A, B)
+    ):
         counters = allocate_zeroed(
-            gluon_mm_mxfp8_decode_num_counters_gfx950(
-                A.shape[0], B.shape[0], A.shape[1]
+            gluon_mm_fp8_blockscale_decode_num_counters_gfx950(
+                m, n, k, quantize=quantize
             ),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return launch_gluon_mm_fp8_blockscale_decode_gfx950(
+            A,
+            B,
+            A_scales,
+            B_scales,
+            out_dtype,
+            alpha=alpha,
+            counters=counters,
+            out=out,
+        )
+    if is_fp32_blockscale_decode_problem(m, n, k):
+        counters = allocate_zeroed(
+            gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=True),
             dtype=torch.int32,
             device=A.device,
         )
@@ -2775,6 +2839,7 @@ __all__ = [
     "launch_gluon_mm_fp8_channel_gfx950",
     "launch_gluon_mm_mxfp8_gfx950",
     "prefers_gluon_mm_fp8_channel_gfx950",
+    "quantizes_gluon_mm_fp8_blockscale_gfx950",
     "supports_gluon_mm_fp8_channel_gfx950",
     "supports_mxfp8_gemm_shape",
 ]

@@ -329,7 +329,8 @@ class Fp8LinearMethod(LinearMethodBase):
                 out=out.view(-1, layer.weight.shape[0]) if out is not None else None,
             )
             return out if out is not None else output.view(*output_shape)
-        # Prequantized scales must match the layout mm_activation_scale_layout reports.
+        # Prequantized scales must match the layout mm_activation_scale_layout
+        # reports; a GEMM that quantizes BF16 activations itself takes them as is.
         if block_scale is None:
             scale_encoding = (
                 "packed_ue8m0"
@@ -340,10 +341,8 @@ class Fp8LinearMethod(LinearMethodBase):
                     else "float32"
                 )
             )
-            mn_major = (
-                scale_encoding == "float32"
-                and input_2d.dtype == torch.bfloat16
-                and mm_activation_scale_layout(
+            layout = (
+                mm_activation_scale_layout(
                     input_2d,
                     layer.weight,
                     B_scales=layer.weight_scale_inv,
@@ -352,17 +351,20 @@ class Fp8LinearMethod(LinearMethodBase):
                     out_dtype=output_dtype,
                     solution=self._get_block_solution(),
                 )
-                == "mn_major"
+                if scale_encoding == "float32" and input_2d.dtype == torch.bfloat16
+                else "k_major"
             )
-            # The GEMM reads MN-major scales, which this quantizer writes natively.
-            input_2d, block_scale = quantize_fp8(
-                input_2d,
-                granularity="token_group",
-                group_size=self.quant_config.weight_block_size[1],
-                scale_encoding=scale_encoding,
-                enable_pdl=pdl_enabled() and not mn_major,
-                override="trtllm_quantize_fp8_mn_major" if mn_major else None,
-            )
+            if layout != "online":
+                mn_major = layout == "mn_major"
+                # The GEMM reads MN-major scales, which this quantizer writes natively.
+                input_2d, block_scale = quantize_fp8(
+                    input_2d,
+                    granularity="token_group",
+                    group_size=self.quant_config.weight_block_size[1],
+                    scale_encoding=scale_encoding,
+                    enable_pdl=pdl_enabled() and not mn_major,
+                    override="trtllm_quantize_fp8_mn_major" if mn_major else None,
+                )
         output = mm(
             input_2d,
             layer.weight,
