@@ -788,7 +788,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     route_bucket = triton.cdiv(routes, w.num_experts * 32) * 32
     # Expanded input pays off once FC1 has enough output features; the
     # narrower geometry instead shares weights between two gathered CTAs.
-    adaptive_tiles = 320 < route_bucket <= 512
+    adaptive_tiles = 320 < route_bucket <= 640
     swap_fc1 = route_bucket <= 384 or adaptive_tiles
     # Pair 128-row route tiles when the density bucket already rounds to
     # an even number of them. This shares the weight tile across two CTAs

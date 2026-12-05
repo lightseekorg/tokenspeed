@@ -607,7 +607,7 @@ One invocation runs these kernels, all with invocation-owned scratch:
 
 A route-density bucket (routes per expert, rounded up to 32) selects a bounded
 set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 320
-routes per expert. Above 320 through 512 routes per expert, FC1 expands its
+routes per expert. Above 320 through 640 routes per expert, FC1 expands its
 inputs and both projections choose 192- or 256-row groups for each expert from
 its actual count on GPU, minimizing padded rows. The two groups occupy disjoint
 regions of one scratch arena; the second starts on a complete 128-row scale atom.
