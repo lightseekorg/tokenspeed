@@ -22,11 +22,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <optional>
 #include <span>
-#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -75,14 +73,17 @@ public:
     // Whether the operation finished; an unknown operation counts as finished.
     bool Completed(std::uint64_t id) const;
 
-    // Queues Host entries for legacy cleaning, oldest first. GDS uses the
-    // resident dirty index instead and does not enqueue these notifications.
+    // Retained as a no-op: cleaning discovers dirty Host entries directly from
+    // residency (including Disk removals and later reuses) under both GDS and LRU.
     void QueueCleaning(std::span<const CacheKey> keys);
-    // Selects dirty Host entries in the current policy's order, with their
-    // dirty ancestors, and writes them within the credits. At most one write
-    // per plan; GDS derives candidates from residency, legacy from the queue.
+    // When Host empty + cleanly evictable parent reserve drops below the
+    // watermark derived from `max_write_host_blocks`, selects dirty Host
+    // entries in the active policy's eviction order (GDS score or LRU recency /
+    // Host segment checkpoint order), with their required dirty history, and
+    // writes them within the operation and Host-block credits. At most one
+    // write per plan.
     void StartCleaning();
-    // Forgets the queued keys (a flush, a frozen round).
+    // Retained as a no-op: residency cleaning holds no pending notification queue.
     void DropCleaning();
 
     // Publishes what a finished operation moved: a read's Host entries, a
@@ -99,8 +100,7 @@ public:
     // read's unpublished targets. A cache clear drains them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
     std::vector<const CacheBlockRef*> HeldHostBlockRefs() const;
-    std::size_t NumQueuedCleanings() const { return cleaning_.size(); }
-    std::size_t NumAwaitingReuse() const { return awaiting_reuse_.size(); }
+    std::size_t NumQueuedCleanings() const { return 0; }
     std::uint64_t WrittenBlocks() const { return written_blocks_; }
     std::uint64_t ReadBlocks() const { return read_blocks_; }
     std::uint64_t FailedReads() const { return failed_reads_; }
@@ -109,12 +109,35 @@ public:
 
 private:
     struct Ticket {
+        struct Branch {
+            std::size_t first_row{0};
+            std::size_t past_end_row{0};
+            // Prerequisites that must be indexed on Disk before publishing
+            // this branch's rows: both pre-existing Disk dependencies and any
+            // shared prefix rows deduplicated into an earlier branch of the
+            // same ticket.
+            std::vector<CacheKey> required_published_deps;
+            // Device-tier prerequisites along the recovery route (prefix below
+            // `split`, `device_tail`, or split Device State groups). History
+            // keys must remain cleanable on Device so `split` stays valid;
+            // State keys may remain cleanable on Device or be published on Disk.
+            std::vector<CacheKey> required_device_deps;
+            // When this branch writes rows of a published tail (or repairs
+            // ancestors under a published tail), its tail hint must remain
+            // live in BoundaryTree::Tails() before issue and publication.
+            std::optional<ContentHash> required_tail_hash;
+            // Pin handles for prerequisites (and co-parent Host siblings)
+            // already on Disk when the write was planned, keeping Disk eviction
+            // from reclaiming them before ACK.
+            std::vector<CacheBlockRef> disk_dependencies;
+        };
+
         DiskOpKind kind{DiskOpKind::kRead};
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
         std::vector<PrefixCacheIndex::CleaningSource> cleaning_sources;
         std::vector<CacheBlockRef> disk_blocks;
-        std::vector<CacheBlockRef> disk_dependencies;
+        std::vector<Branch> branches;
         // A cleaning write: each key's Host entry metadata, which its Disk
         // entry is published with.
         std::vector<PrefixCacheIndex::CachedBlockMetadata> metadata;
@@ -131,25 +154,22 @@ private:
     std::size_t numOperations(DiskOpKind kind) const;
     std::size_t heldHostBlocks(DiskOpKind kind) const;
     DiskOperation command(std::uint64_t id, const Ticket& ticket) const;
-    // Moves the entries acquired since the reuse gate turned them away back
-    // into the cleaning queue, a bounded number per call.
-    void requeueReused();
     bool mayClean(const CacheKey& key) const;
+    bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
+    bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
 
     CacheCoordinator& coordinator_;
     const DiskConfig config_;
     std::map<std::uint64_t, Ticket> operations_;
-    std::deque<CacheKey> cleaning_;
-    // Dirty Host entries the reuse gate turned away: cleaned once a later
-    // admission acquires them, forgotten when the Host drops them.
-    std::deque<CacheKey> awaiting_reuse_;
     std::vector<DiskOperation> commands_;
     std::uint64_t next_id_{1};
     std::uint64_t written_blocks_{0};
     std::uint64_t read_blocks_{0};
     std::uint64_t failed_reads_{0};
     std::uint64_t failed_writes_{0};
+    std::uint32_t consecutive_write_failures_{0};
+    std::uint32_t write_backoff_ticks_remaining_{0};
     std::uint64_t dropped_cleanings_{0};
 };
 

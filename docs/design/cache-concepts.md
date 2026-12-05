@@ -1934,15 +1934,19 @@ Its responsibilities:
   holds the history it needs. Disk feeds only Host -- no admission probe
   reads it. Two transfers run through `DiskTransferManager`:
   * *Cleaning* copies dirty Host entries (those the Disk lacks) to Disk ahead
-    of need. A write-back's ACK queues the keys it published on Host; each
-    plan writes the oldest still-dirty ones, each with the dirty Host pages
-    above it nearest the root first, into Disk blocks `DiskCache` places
-    (free capacity, then the Disk's LRU through the shared
-    `TierEvictionPlanner`). The write holds its Host sources and Disk
-    destinations until every owner finished it, then publishes the Disk
-    entries with the Host entries' metadata; a Host placement can then drop
-    the Host copy without loss. The write-back segment plan
-    (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
+    of need whenever Host's empty plus legally reclaimable Disk-clean whole
+    parents fall below the reserve target (derived from `max_write_host_blocks`
+    converted to whole LCM parents). Both GDS and LRU discover dirty candidates
+    from current residency in their active Host eviction order rather than
+    queuing write-back ACKs; each plan writes each candidate's dirty history
+    before State into Disk blocks `DiskCache` places (free capacity, then the
+    Disk's LRU through the shared `TierEvictionPlanner`, stopping at the first
+    infeasible row so discarded rows never trigger Disk evictions). The write
+    holds its Host sources, required Disk prerequisites, and Disk destinations
+    until every owner finishes it, then revalidates its dependencies and
+    publishes the Disk entries with the Host entries' metadata; a Host
+    placement can then drop the Host copy without loss. The write-back segment
+    plan (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
     every entry its expansion takes, and counts these evictions separately.
     Block-by-block Host placement also reclaims safe Disk-backed copies
     before ordinary dirty candidates. Cleaning never removes a Host entry.
@@ -3953,29 +3957,38 @@ and reserves a complete Host boundary transactionally. A failed boundary evicts
 nothing. Existing warm Host dependencies are protected during allocation;
 admission probes again after I/O. Arrival alone is not checkpoint reuse.
 
-GDS cleaning derives useful dirty closures from the current Host policy order,
-then writes their history before State. It maintains a free-plus-clean reserve
-bounded by Host parents and the configured write credits. Candidate selection
-is plan-local; each cleaning pass rediscovers copies made dirty by Disk loss.
-Both policies respect the write-operation limit and reserve foreground read
-capacity. Cleaning length and reuse gates apply to the candidate tip, never
-to its required ancestors. GDS rediscovers a gated candidate on a later pass;
-the queue-based policy keeps cold entries in its bounded reuse queue.
-A published Disk tip remains eligible when its lost ancestor copies need
-cleaning again: new Disk entries do not inherit Host's tier-local reuse bit.
-GDS does not queue write-back ACK notifications: its candidates come from
-residency, so unused notifications consume neither queue space nor the dropped
-cleaning counter. Legacy cleaning retains its bounded FIFO and drop accounting.
-Rank compressed paths before expanding candidate keys, and stop visiting
-candidates when the write credits are filled. A selected closure can still be
-long; this does not bound all cleaning CPU work by the number of writes.
-Published Disk prerequisites remain held during placement and I/O. Pending
-writes do not count as prerequisites, and failed placement keeps only the
-dependency-ordered prefix. Maintenance source handles let peer no-write-back
-demotion reach queued and issued cleaning; issued buffers retire at ACK and
-demoted results are not published. A newer real use cancels an older demotion.
-Failed reads invalidate only their exact source incarnation, even if another
-I/O owner still holds its bytes.
+Both GDS and LRU cleaning derive useful dirty closures from the current Host
+residency in their active Host eviction order, then write their history before
+State. Both maintain a free-plus-clean reserve of whole LCM parents bounded by
+Host capacity and the configured write credits (`max_write_host_blocks`
+converted to whole parents via ceiling division by the densest Host packing).
+Candidate selection is plan-local; each cleaning pass rediscovers copies made
+dirty by Disk loss. Both policies respect the write-operation limit and reserve
+foreground read capacity. Cleaning length and reuse gates apply to the
+candidate tip, never to its required ancestors, and gated candidates are
+rediscovered from residency on a later pass once they qualify. A published Disk
+tip remains eligible when its lost ancestor copies need cleaning again: new
+Disk entries do not inherit Host's tier-local reuse bit. Neither policy queues
+write-back ACK notifications (`QueueCleaning` is a compatibility no-op and
+`max_queued_cleanings` / the queued-cleanings gauge remain for config/metric
+compatibility and report zero), so unused notifications consume neither queue
+space nor the dropped cleaning counter. Rank compressed paths / checkpoints
+before expanding candidate keys, and place candidate branches incrementally
+until write credits are filled so later branches never pin Disk parents away
+from higher-priority branches. Published Disk prerequisites remain held during placement and I/O; under LRU,
+history Device prerequisites strictly remain on Device and tail lifetimes stay
+valid across both issue and ACK, while State prerequisites may independently
+fall back to Disk. Cleaning skips Disk eviction of counted Disk-clean Host
+parents (and stops when Disk is saturated by clean reserve), preventing
+clean-reserve thrashing. Pending writes do not count as prerequisites, and
+failed placement stops at the first infeasible row so only the
+dependency-ordered prefix commits Disk evictions. Repeated Disk write errors
+enter an exponential tick cooldown that probes periodically and resets on any
+successful Disk write. Maintenance
+source handles let peer no-write-back demotion reach queued and issued
+cleaning; issued buffers retire at ACK and demoted results are not published.
+A newer real use cancels an older demotion. Failed reads invalidate only their
+exact source incarnation, even if another I/O owner still holds its bytes.
 
 `host_cache_stats().gds_evictions` and serving metrics distinguish logical
 loss, fresh rejection, Device releases, Host reservations and optional-copy
