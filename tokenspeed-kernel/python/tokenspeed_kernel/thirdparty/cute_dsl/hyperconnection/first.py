@@ -197,6 +197,10 @@ class HcFirstFusedKernel:
         self.cta_group = tcgen05.CtaGroup.TWO
         self.cluster_shape_mn = (2, 1)
         # Balance the two accumulator widths in whole 32-column MMA tiles.
+        assert rank > 0 and rank % 64 == 0, "each half-rank must fill 32-column tiles"
+        assert (
+            packed_rows % 32 == 0 and packed_rows >= rank + branches
+        ), "packed projection must fit the rank and injection logits in 32-column tiles"
         half_rank = rank // 2
         self.mma_tiler = (256, packed_rows - half_rank, BK)
         self.mma_tiler1 = (256, half_rank, BK)

@@ -32,22 +32,31 @@ from tokenspeed_kernel.ops.residual import (
 from tokenspeed_kernel.selection import kernel_override
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
-
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires SM107",
 )
+
+
 @pytest.mark.parametrize(
-    ("h", "rank", "min_rows"),
-    [(128, 320, 3072), (2624, 320, 3072), (2560, 320, 1536), (2048, 256, 3072)],
+    ("h", "rank", "min_rows", "rows"),
+    [
+        (128, 320, 3072, 16385),
+        (2624, 320, 3072, 16385),
+        (2560, 320, 1536, 16385),
+        (2048, 256, 3072, 16385),
+        # The last sampled BF16 residual row starts past byte offset 2**31.
+        pytest.param(
+            2560, 320, 1536, 2**31 // (4 * 2560 * 2) + 2, id="large-byte-offset"
+        ),
+    ],
 )
-def test_gated_residual_prefill_entry_and_chained_tail(h, rank, min_rows):
+def test_gated_residual_prefill_entry_and_chained_tail(h, rank, min_rows, rows):
     from tokenspeed_kernel.thirdparty.cute_dsl.hyperconnection.first import (
         _combine_first_projection,
     )
 
     c = 4
-    rows = 16385
     generator = torch.Generator(device="cuda").manual_seed(43)
 
     def bf16(*shape):
@@ -131,10 +140,23 @@ def test_gated_residual_prefill_entry_and_chained_tail(h, rank, min_rows):
             residual, gate, logits = combined, next_gate, next_logits
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+@pytest.mark.parametrize(
+    ("rank", "packed_rows", "message"),
+    [
+        (288, 320, "half-rank"),
+        (256, 272, "packed projection"),
+        (256, 256, "packed projection"),
+    ],
 )
+def test_first_projection_rejects_invalid_tiles(rank, packed_rows, message):
+    from tokenspeed_kernel.thirdparty.cute_dsl.hyperconnection.first import (
+        HcFirstFusedKernel,
+    )
+
+    with pytest.raises(AssertionError, match=message):
+        HcFirstFusedKernel(4, 2560, rank, packed_rows, use_pdl=False)
+
+
 @pytest.mark.parametrize("hidden", [64, 160])
 def test_prefill_weights_skip_unsupported_width(hidden):
     projection = torch.empty((324, 4 * hidden), device="cuda", dtype=torch.bfloat16)
