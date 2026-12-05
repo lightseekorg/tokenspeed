@@ -41,15 +41,15 @@ batches and drafts always keep it.
 
 Where ``qsa_prefill_reads_fp8_cache`` holds (SM107, 24 query and 2 KV heads
 per rank), every pure extend of ``MIN_ROWS`` to ``max_rows`` rows instead
-reads the FP8 cache directly with the direct-slot CuTe kernel's FP8 prefill
-tactic, producing output bitwise equal to the scratch path's output, and its
-plan reserves only the output.
+reads the FP8 cache directly, and its plan reserves only the output. Logical
+selections can use request-local grouped prefill. The physical-slot tactic
+reads the same cache when the logical layout is unavailable or too large.
 The context gates guard only the copy, so this route also takes the longer
 contexts the scratch leaves to the default FP8 prefill kernel.
 
 The cache recipe reserves the scratch (``QSABf16ScratchPlan.nbytes``) from the
 KV cache budget before the pool is sized, and the target's QSA leaf allocates
-exactly that plan at startup. Serving takes views of it only: BF16 K and V of
+exactly that plan at startup. The copy path takes views of it: BF16 K and V of
 ``capacity_pages`` pages, and the remapped slots and attention output of
 ``max_rows`` rows. The page map from cache pages to scratch pages lives in the
 output buffer: a call's copy writes every entry its remap reads (the device
@@ -64,8 +64,10 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa import (
+    QSASparseMetadata,
     qsa_bf16_kv_scratch,
     qsa_bf16_scratch_pages,
+    qsa_block_prefill_if_supported,
     select_qsa_sparse_attention_kernel,
 )
 from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
@@ -334,6 +336,7 @@ class QSABf16PrefillScratch:
         seq_lens: torch.Tensor,
         lengths: QSAExtendLengths | None,
         scale: float,
+        sparse_metadata: QSASparseMetadata | None,
     ) -> torch.Tensor | None:
         """Attend over the scratch, or return None for the FP8 prefill kernel.
 
@@ -350,6 +353,8 @@ class QSABf16PrefillScratch:
             seq_lens: Its device lengths, which ``lengths`` mirrors.
             lengths: The forward's host lengths; None outside a pure extend.
             scale: Softmax scale.
+            sparse_metadata: Logical candidates for grouped FP8 prefill. Pass
+                None to use the physical slots.
 
         Returns:
             A view of the scratch output holding the attention, or None. The
@@ -369,6 +374,19 @@ class QSABf16PrefillScratch:
         ):
             return None
         if plan.reads_fp8_cache:
+            if sparse_metadata is not None:
+                output = qsa_block_prefill_if_supported(
+                    q,
+                    k_cache,
+                    v_cache,
+                    sparse_metadata,
+                    max_seq_len=max(lengths.seq_lens),
+                    scale=scale,
+                    out=self.output[:rows],
+                )
+                if output is not None and not is_warming_up():
+                    return output
+                # Startup also compiles the physical-slot tactic for other layouts.
             k, v, slots = k_cache, v_cache, selected_slots
         else:
             pages = qsa_bf16_scratch_pages(lengths.seq_lens, plan.page_size)

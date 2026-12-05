@@ -293,7 +293,7 @@ def _assert_matches(x, expected, actual, capacity):
     assert ((out - out_ref).abs() <= 1e-3 * scale + out_ref.abs() * 2.0**-7).all()
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 5, 9, 16])
+@pytest.mark.parametrize("batch", [1, 2, 3, 5, 9, 16, 17, 40])
 @pytest.mark.parametrize("window", [2, 3, 8, 16])
 @pytest.mark.parametrize("lower_bound", [-5.0, None])
 def test_fused_window_matches_split_producers(batch, window, lower_bound):
@@ -362,17 +362,35 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
 
 
 @pytest.mark.parametrize(
-    ("window", "batch", "fused"),
-    [(2, 1, True), (8, 16, True), (16, 4, True), (17, 1, False), (8, 17, False)],
+    ("window", "batch", "heads", "fused"),
+    [
+        (2, 1, HEADS, True),
+        (8, 16, HEADS, True),
+        (16, 4, HEADS, True),
+        (16, 16, HEADS, True),
+        (17, 1, HEADS, False),
+        (8, 17, HEADS, True),
+        (8, 40, HEADS, True),
+        (8, 64, HEADS, True),
+        (16, 17, HEADS, False),
+        (16, 40, HEADS, False),
+        # 144 batch-head pairs get 64-row tiles, so the split producers serve.
+        (8, 24, 6, False),
+    ],
 )
-def test_windows_up_to_sixteen_tokens_and_requests_fuse_their_producers(
-    window, batch, fused
+def test_fused_window_serves_small_batches_and_whole_head_tiles(
+    window, batch, heads, fused
 ):
+    """Fused-window selection by batch, window and head count.
+
+    Windows of 2 to 16 tokens fuse up to 16 requests; past that only those
+    whose batch gets whole-head tiles do.
+    """
     assert (
         kda_fused_paged_verify_fuses_producers(
             torch.bfloat16,
             recurrent_layout="v_major",
-            num_heads=HEADS,
+            num_heads=heads,
             head_dim=DIM,
             draft_token_num=window,
             batch_size=batch,
@@ -382,7 +400,7 @@ def test_windows_up_to_sixteen_tokens_and_requests_fuse_their_producers(
 
 
 def _compile_buckets(window, *, packed):
-    """Batches of 1 to 16 requests by the kernel they compile on the test device.
+    """Batches of 1 to 64 requests by the kernel they compile on the test device.
 
     A compile is keyed by the value tile rows, whether the grid holds one to
     two CTAs per SM (the shared-memory floor) and whether it copies records:
@@ -392,7 +410,7 @@ def _compile_buckets(window, *, packed):
     device = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     buckets = {}
-    for batch in range(1, 17):
+    for batch in range(1, 65):
         rows = window_kernel._window_value_tile_rows(batch, HEADS, window, device)
         ctas = batch * HEADS * (DIM // rows)
         copies = packed and rows == 64 and ctas <= sms
@@ -453,7 +471,7 @@ def _output_norm(x, weight_dtype):
     return KdaOutputNorm(x["out_gate"], weight, 1e-5)
 
 
-@pytest.mark.parametrize("batch", [1, 3, 8, 16])
+@pytest.mark.parametrize("batch", [1, 3, 8, 16, 24])
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_fused_output_norm_matches_the_norm_kernel(batch, weight_dtype):
     """The epilogue stores the norm kernel's result on the BF16 output.
@@ -491,13 +509,14 @@ def test_fused_output_norm_matches_the_norm_kernel(batch, weight_dtype):
 def test_every_value_tile_gives_the_same_bits(batch, window, monkeypatch):
     """The value tile only decides which CTAs share the producers and norm sums.
 
-    Every tile, down to one unclustered CTA per head, must store the same
-    outputs and records, padding requests included.
+    Every tile that splits a head over a cluster must store the same outputs
+    and records, padding requests included. A whole-head tile projects the
+    gate on tensor cores instead (``test_fused_window_matches_split_producers``).
     """
     x = _inputs(batch, window, seed=70 + batch + window)
     norm = _output_norm(x, torch.bfloat16)
     results = []
-    for rows in (32, 64, 128):
+    for rows in (32, 64):
         monkeypatch.setattr(
             window_kernel, "_window_value_tile_rows", lambda *_, n=rows: n
         )
@@ -517,8 +536,9 @@ def test_accepted_history_gives_the_same_bits_in_every_value_tile(
     """Accepted records reach the outputs alike however the values split.
 
     The fused window and the split verify share the history projection. Each
-    must store the same outputs and records for every value tile, up to one
-    unclustered CTA per head.
+    must store the same outputs and records for every value tile that splits a
+    head; the split verify also for one unclustered CTA per head, where the
+    fused window projects the gate on tensor cores and must match the split.
     """
     x = _inputs(batch, 4, seed=90 + batch + history_length)
     fused, split = [], []
@@ -529,13 +549,14 @@ def test_accepted_history_gives_the_same_bits_in_every_value_tile(
         monkeypatch.setattr(recoverssm_kernel, "_value_tile_rows", lambda *_, n=rows: n)
         fused.append(_fused(x, 16, history_length=history_length))
         split.append(_split(x, 16, history_length=history_length))
-    for results in (fused, split):
+    for results in (fused[:2], split):
         out, records = results[0]
         for other_out, other_records in results[1:]:
             assert torch.equal(other_out, out)
             for got, want in zip(other_records, records):
                 assert torch.equal(got, want)
     _assert_matches(x, split[0], fused[0], 16)
+    _assert_matches(x, split[0], fused[2], 16)
 
 
 def test_unaligned_inputs_apply_the_output_norm_after_the_split_producers():
