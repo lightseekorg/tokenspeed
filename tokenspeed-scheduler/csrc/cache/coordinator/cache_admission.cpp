@@ -201,8 +201,8 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     // A State group's first admission shapes its two slots: slot 0 the one
     // checkpoint the probe matched on the Device (a Host checkpoint lands by
     // load below; the D's prompt-end checkpoint is claimed here), else null
-    // until the step below installs the zero state; slot 1 is acquired with
-    // the step below. The shaping is the first rotation: a shaped-now table
+    // (the forward starts from the zero state); slot 1 is acquired with the
+    // step below. The shaping is the first rotation: a shaped-now table
     // rotates nothing further.
     std::vector<bool> shaped_now(store_.Groups().size(), false);
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
@@ -399,14 +399,6 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
                                                               .destination = table.Blocks()[0]});
                 }
             }
-            // A prompt with no checkpoint to read starts from the zero state:
-            // a fresh zeroed block in slot 0, so the request holds its two
-            // blocks from its first admission on.
-            if (step.kind == StateStep::Kind::kRotate && shaped_now[i] && !table.Blocks()[0]) {
-                FatalCheck(allocator.AcquireStateInput(store_.DevicePool(), table),
-                           "admission plan no longer fits the block pool");
-                result.new_page_ids[i].push_back(allocator.ResolveCacheBlockId(*table.Blocks()[0]));
-            }
             if (step.kind == StateStep::Kind::kRotate || step.kind == StateStep::Kind::kLand) {
                 FatalCheck(allocator.AcquireStateLive(store_.DevicePool(), table),
                            "admission plan no longer fits the block pool");
@@ -423,7 +415,8 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
                 }
             }
             if (step.checkpoint) {
-                _assert(step.kind == StateStep::Kind::kRotate, "an in-forward checkpoint rides a prefill chunk");
+                _assert(step.kind == StateStep::Kind::kRotate || step.kind == StateStep::Kind::kRelease,
+                        "an in-forward checkpoint rides a prefill chunk");
                 CacheBlockRef checkpoint = allocator.AcquireStateCheckpoint(store_.DevicePool(), table);
                 FatalCheck(static_cast<bool>(checkpoint), "admission plan no longer fits the block pool");
                 result.new_page_ids[i].push_back(allocator.ResolveCacheBlockId(*checkpoint));
