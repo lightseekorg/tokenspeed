@@ -178,3 +178,8 @@ def test_rmsnorm_dense_leaves_other_rows_to_two_launches():
     x = torch.empty((8, 7168), dtype=torch.bfloat16, device="cuda")
     wide_norm = torch.empty(7168, dtype=torch.bfloat16, device="cuda")
     assert not mv_rmsnorm_supported(x, wide_norm, narrow)
+    # A weight one K tile deep leaves the kernel's TDM ring a single stage.
+    shallow = torch.empty((n, 128), dtype=torch.bfloat16, device="cuda")
+    x = torch.empty((4, 128), dtype=torch.bfloat16, device="cuda")
+    shallow_norm = torch.empty(128, dtype=torch.bfloat16, device="cuda")
+    assert not mv_rmsnorm_supported(x, shallow_norm, shallow)
