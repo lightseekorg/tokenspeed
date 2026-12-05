@@ -573,7 +573,6 @@ fn spawn_rank(
             FinishLog {
                 enabled: false,
                 request_stats: false,
-                ttft_percentage: 0,
             },
             false,
             None,

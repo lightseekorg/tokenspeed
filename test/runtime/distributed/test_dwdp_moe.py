@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
 )
+from tokenspeed.runtime.layers.dense.peer_weights import DensePeerWeights
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.loader import (
     ExpertCheckpointSchema,
@@ -164,6 +165,119 @@ def _run_layers(layers, inputs, routing, manager):
     for layer in layers:
         inputs = layer(inputs, routing, inputs.shape[0], inputs.shape[0])
     return inputs
+
+
+class _DenseLayer(torch.nn.Module):
+    def __init__(self, index, device):
+        super().__init__()
+        values = torch.arange(1024 * 1024, device=device).reshape(1024, 1024)
+        values = ((values + index * 7) % 31 - 15).to(torch.bfloat16) / 128
+        self.weight = torch.nn.Parameter(values.t(), requires_grad=False)
+        self.processed = self.weight.float() / 2
+        self.aliases = {"views": (self.weight[3:19], self.weight.t())}
+
+    def offset(self):
+        return (
+            self.weight.float().mean(dim=0)
+            + self.processed.mean(dim=0)
+            + self.aliases["views"][0].float().mean(dim=0)
+            + self.aliases["views"][1].float().mean(dim=1)
+        )
+
+    def forward(self, inputs):
+        return inputs + self.offset()
+
+
+@pytest.mark.parametrize("num_layers", [3, 4])
+@torch.no_grad()
+def test_dense_and_expert_weights_share_storage_peers(device, num_layers):
+    partition = ExpertPartition(
+        2 * dist.get_world_size(), dist.get_rank(), dist.get_world_size()
+    )
+    store = create_peer_weight_store(
+        partition=partition,
+        group=dist.group.WORLD,
+        device=device,
+        model_identity="dense-and-expert-test",
+        pool_page_bytes=16 << 20,
+        copy_implementation="simple",
+        handle_type="posix_fd",
+        solution="cuda",
+    )
+    manager = MoEPeerWeights(partition=partition, store=store)
+    dense_layers, experts, expected = {}, {}, torch.zeros(1024)
+    try:
+        for index in range(1, num_layers + 1):
+            dense = _DenseLayer(index, device)
+            dense_layers[index] = dense
+            expected += dense.offset().cpu()
+            width = store.granularity // 4
+            expert = torch.nn.Linear(width, partition.count, bias=False, device=device)
+            full = (
+                torch.arange(partition.num_experts, device=device, dtype=torch.float32)[
+                    :, None
+                ]
+                .expand(-1, width)
+                .contiguous()
+                + index
+            )
+            expert.weight.copy_(
+                full[partition.first : partition.first + partition.count]
+            )
+            expected += full.mean().cpu()
+            manager.publish(
+                index,
+                expert,
+                PreparedExpertWeights(
+                    "dense-test", (ExpertWeightShard("weight", expert.weight, False),)
+                ),
+            )
+            experts[index] = expert
+            del full
+        manager.finalize()
+        dense = DensePeerWeights.from_layers(
+            [
+                (index, layer, (layer.processed,))
+                for index, layer in dense_layers.items()
+            ],
+            expert_store=store,
+            partition=partition,
+            minimum_bytes=1 << 20,
+            model_identity="dense-test",
+        )
+        manager.attach_dense_weights(dense)
+        pointers = [
+            (layer.weight.data_ptr(), layer.weight.stride(), layer.processed.data_ptr())
+            for layer in dense_layers.values()
+        ]
+
+        for _ in range(3):
+            for step in range(2 + partition.rank):
+                output = torch.full((2, 1024), float(step), device=device)
+                manager.prefetch_first()
+                for index, layer in dense_layers.items():
+                    with manager.read_dense(index, num_tokens=output.shape[0]):
+                        output = layer(output)
+                        with manager.read(index):
+                            output = output + experts[index].weight.mean()
+                torch.testing.assert_close(
+                    output.cpu(), (expected + step).expand(2, -1), rtol=1e-6, atol=1e-6
+                )
+                del output
+            manager.release_storage(backup=True)
+            assert store.physical_bytes == dense.store.physical_bytes == 0
+            assert store.staging_bytes == dense.store.staging_bytes == 0
+            manager.resume_storage(backup=True)
+            assert [
+                (
+                    layer.weight.data_ptr(),
+                    layer.weight.stride(),
+                    layer.processed.data_ptr(),
+                )
+                for layer in dense_layers.values()
+            ] == pointers
+    finally:
+        manager.close()
 
 
 @pytest.mark.parametrize("num_layers", [3, 4])

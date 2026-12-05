@@ -706,6 +706,11 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     )
     if not swap_fc1:
         _demote_input_l2[(triton.cdiv(a.numel(), 128 * 256),)](a, a.numel(), 256)
+    # Release FC1 inputs and aliases before FC2 allocation to reduce peak memory.
+    # Stream ordering keeps queued reads safe when the allocator reuses their storage.
+    if swap_fc1:
+        del expanded_a, expanded_sf
+    del a, input_sf
     fc2 = torch.empty(
         (fc2_experts.numel() * fc2_tile_rows, hidden),
         dtype=torch.bfloat16,

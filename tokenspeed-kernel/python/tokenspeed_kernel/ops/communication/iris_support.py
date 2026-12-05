@@ -17,3 +17,23 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+"""Which devices build TokenSpeed's Iris kernels, importable without Gluon.
+
+The runtime asks this before it touches the Iris modules, which need Gluon
+and so cannot be imported on every platform. The Iris policy table
+asserts at import that it covers exactly ``IRIS_ARCHES``.
+"""
+
+from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
+
+# Architectures with an IrisArchPolicy (_iris/all_reduce.py).
+IRIS_ARCHES = frozenset({ArchVersion(9, 5), ArchVersion(12, 5)})
+
+
+def iris_kernels_supported(platform: PlatformInfo) -> bool:
+    """Whether Iris's collective kernels build for ``platform``.
+
+    gfx950 (CDNA4) and gfx1250 (CDNA5), the ``IRIS_ARCHES``.
+    """
+    return platform.is_amd and platform.arch_version in IRIS_ARCHES

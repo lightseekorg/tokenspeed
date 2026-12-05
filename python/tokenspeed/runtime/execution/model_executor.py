@@ -2503,6 +2503,7 @@ class ModelExecutor:
             device=self.device,
         )
 
+    @maybe_inference_mode()
     def execute_idle_forward(self, dp_metadata: DpForwardMetadata):
         """Run a zero-token forward so this rank participates in NCCL collectives.
 
@@ -2597,15 +2598,12 @@ class ModelExecutor:
                     block_tables=self.forward_step.placeholder_block_tables(0),
                     for_graph_replay=True,
                 )
-                # Eager breaks write the handoff tensors allocated at capture.
-                # Match the active target's inference mode on the idle entry.
-                with maybe_inference_mode():
-                    self.prefill_graph.replay(
-                        ctx,
-                        empty,
-                        buckets=buckets,
-                        model_kwargs=kwargs,
-                    )
+                self.prefill_graph.replay(
+                    ctx,
+                    empty,
+                    buckets=buckets,
+                    model_kwargs=kwargs,
+                )
             else:
                 self.model_runner.forward(
                     ctx,

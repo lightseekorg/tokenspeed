@@ -19,14 +19,14 @@ import sys
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.dsv4.cuda import (
+from tokenspeed_kernel.ops.attention.dsa.cuda import (
     has_persistent_topk,
     persistent_topk,
 )
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available()), reason=("CUDA is required"))
-class TestDeepseekV4AttentionOpsTest:
+class TestPersistentTopkOpsTest:
     def _assert_persistent_topk_matches_torch(
         self,
         logits: torch.Tensor,
@@ -58,7 +58,7 @@ class TestDeepseekV4AttentionOpsTest:
 
     def test_persistent_topk_matches_torch_across_decode_medium_large_paths(self):
         if not has_persistent_topk():
-            pytest.skip("DeepSeek V4 persistent top-k op is not available")
+            pytest.skip("persistent top-k op is not available")
 
         torch.manual_seed(6790)
         device = torch.device("cuda")
@@ -92,7 +92,7 @@ class TestDeepseekV4AttentionOpsTest:
 
     def test_persistent_topk_noncluster_fallback_matches_torch(self):
         if not has_persistent_topk():
-            pytest.skip("DeepSeek V4 persistent top-k op is not available")
+            pytest.skip("persistent top-k op is not available")
 
         torch.manual_seed(6791)
         device = torch.device("cuda")
@@ -131,7 +131,7 @@ class TestDeepseekV4AttentionOpsTest:
         self, subtests
     ):
         if not has_persistent_topk():
-            pytest.skip("DeepSeek V4 persistent top-k op is not available")
+            pytest.skip("persistent top-k op is not available")
 
         torch.manual_seed(6792)
         device = torch.device("cuda")
@@ -173,7 +173,7 @@ class TestDeepseekV4AttentionOpsTest:
 
     def test_persistent_topk_cluster_pdl_is_cuda_graph_capture_safe(self, subtests):
         if not has_persistent_topk():
-            pytest.skip("DeepSeek V4 persistent top-k op is not available")
+            pytest.skip("persistent top-k op is not available")
 
         torch.manual_seed(6794)
         device = torch.device("cuda")
@@ -229,7 +229,7 @@ class TestDeepseekV4AttentionOpsTest:
 
     def test_persistent_topk_cluster_specialization_boundaries(self, subtests):
         if not has_persistent_topk():
-            pytest.skip("DeepSeek V4 persistent top-k op is not available")
+            pytest.skip("persistent top-k op is not available")
 
         torch.manual_seed(6795)
         device = torch.device("cuda")
@@ -264,7 +264,7 @@ class TestDeepseekV4AttentionOpsTest:
 
     def test_persistent_topk_verify_mode_uses_causal_request_lengths(self):
         if not has_persistent_topk():
-            pytest.skip("DeepSeek V4 persistent top-k op is not available")
+            pytest.skip("persistent top-k op is not available")
 
         torch.manual_seed(6793)
         device = torch.device("cuda")

@@ -30,8 +30,10 @@ state exactly once over the whole update instead of once per chunk.
 
 Complete updates require every model to provide its canonical checkpoint-name
 contract. The session validates all models before deriving any post-load state.
-Models outside ``BaseCausalLM`` (speculative draft shells, multimodal wrappers)
-take no hooks in partial mode and are rejected when completeness is required.
+A model outside ``BaseCausalLM`` takes no hooks itself: the session opens on
+the causal LMs a multimodal wrapper holds, a speculative draft shell (which
+holds none) takes none in partial mode, and both are rejected when
+completeness is required.
 """
 
 from __future__ import annotations
@@ -82,6 +84,33 @@ def _agree_group_errors(
             raise RuntimeError(f"Weight update aborted {phase}: {failures}")
     if local_error is not None:
         raise local_error
+
+
+def _outermost_causal_lms(module: nn.Module) -> list[BaseCausalLM]:
+    """The ``BaseCausalLM`` submodules of ``module`` not nested in another one."""
+    found: list[BaseCausalLM] = []
+    for child in module.children():
+        if isinstance(child, BaseCausalLM):
+            found.append(child)
+        else:
+            found.extend(_outermost_causal_lms(child))
+    return found
+
+
+def _open_session(model: BaseCausalLM, opened: list[BaseCausalLM]) -> None:
+    """Begin ``model``'s weight-update session and record it in ``opened``."""
+    if model._weight_update_active:
+        raise RuntimeError(
+            f"{type(model).__name__}: a weight-update session is already active"
+        )
+    try:
+        model.begin_weight_update()
+    except BaseException:
+        # An override may open the base session before its own setup
+        # fails. Do not leave that half-open session behind.
+        model.abort_weight_update()
+        raise
+    opened.append(model)
 
 
 def _require_owned_updates(model: nn.Module, controller: MoEPeerWeights) -> None:
@@ -139,22 +168,21 @@ def weight_update_session(
                 if controller is not None:
                     _require_owned_updates(model, controller)
                     peer_controllers.append(controller)
+                # A wrapper (a multimodal entry class) streams its text weights
+                # into the causal LMs it holds; they derive once, at the end.
+                for causal_lm in _outermost_causal_lms(model):
+                    lm_controller = peer_weights_controller_for(causal_lm)
+                    if lm_controller is not None and all(
+                        lm_controller is not known for known in peer_controllers
+                    ):
+                        _require_owned_updates(causal_lm, lm_controller)
+                        peer_controllers.append(lm_controller)
+                    _open_session(causal_lm, opened)
                 continue
             controller = peer_weights_controller_for(model)
             if controller is not None:
                 _require_owned_updates(model, controller)
-            if model._weight_update_active:
-                raise RuntimeError(
-                    f"{type(model).__name__}: a weight-update session is already active"
-                )
-            try:
-                model.begin_weight_update()
-            except BaseException:
-                # An override may open the base session before its own setup
-                # fails. Do not leave that half-open session behind.
-                model.abort_weight_update()
-                raise
-            opened.append(model)
+            _open_session(model, opened)
             if controller is not None:
                 peer_controllers.append(controller)
             if require_complete:
