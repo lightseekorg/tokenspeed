@@ -26,7 +26,7 @@ whole projection including SiTU. What differs is how the weight is cut into
 enough concurrent streams: up to 16 tokens every workgroup streams one
 16-row weight slice, with the shared gate and up slices splitting K and
 meeting through a per-block arrival counter; above that a workgroup owns
-the whole reduction of a gate/up-paired 32-column tile.
+the whole reduction of a gate/up-paired column tile.
 
 One GEMM cannot serve the three consumers, which is why this is not a vendor
 call: expert selection needs FP32 logits, the routed branch the activation
@@ -49,6 +49,9 @@ _ROUTER_N = 896
 _LATENT_N = 3584
 _SHARED_N = 768
 _TOTAL_N = _ROUTER_N + _LATENT_N + 2 * _SHARED_N
+# MI450 has eight XCDs, each with its own L2; workgroups are dispatched
+# round-robin over them.
+_NUM_XCDS = 8
 
 _counter_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
@@ -339,6 +342,7 @@ def gluon_latent_input_decode_nosplit_gfx1250(
     SHARED_N: gl.constexpr,
     HAS_LINEAR_BETA: gl.constexpr,
     K: gl.constexpr,
+    NUM_XCDS: gl.constexpr = 1,
 ):
     """Project one column tile over the whole reduction.
 
@@ -361,7 +365,24 @@ def gluon_latent_input_decode_nosplit_gfx1250(
     )
 
     pid_n = gl.program_id(0)
-    row_base = gl.program_id(1) * BLOCK_M
+    pid_m = gl.program_id(1)
+    if NUM_XCDS > 1:
+        # Workgroups are dispatched round-robin over the XCDs. Give each XCD a
+        # contiguous run of tiles with a column tile's row tiles adjacent, so
+        # they read its weight slices through one L2.
+        column_tiles = gl.num_programs(0)
+        row_tiles = gl.num_programs(1)
+        num_tiles = column_tiles * row_tiles
+        pid = pid_n + column_tiles * pid_m
+        xcd = pid % NUM_XCDS
+        tile = (
+            xcd * (num_tiles // NUM_XCDS)
+            + gl.minimum(xcd, num_tiles % NUM_XCDS)
+            + pid // NUM_XCDS
+        )
+        pid_m = tile % row_tiles
+        pid_n = tile // row_tiles
+    row_base = pid_m * BLOCK_M
     if pid_n >= direct_tiles:
         lo_row = ROUTER_N + LATENT_N + (pid_n - direct_tiles) * HALF_N
         hi_row = lo_row + SHARED_N
@@ -529,6 +550,7 @@ class _NoSplitConfig:
     block_k: int
     num_buffers: int
     warp_bases: tuple[tuple[int, int], ...]
+    num_xcds: int = 1
 
 
 def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
@@ -538,8 +560,11 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     which keeps memory busy once each also carries more than 16 rows. One
     16-row tile needs more streams, so small batches give every workgroup a
     single 16-row weight slice (472 workgroups). Past 64 tokens the row tiles
-    multiply the workgroups, so 64-column tiles halve the activation re-reads;
-    up to 511 tokens they beat the large-M kernel by 1.07x to 2.4x.
+    multiply the workgroups, so 64-column tiles halve the activation re-reads.
+    Past 128 tokens those would take a second wave of workgroups, and
+    128-column tiles keep the grid within one: 1.5x at 144-288 tokens (288:
+    36.8 -> 24.5 us with cold weights) and 1.2x through 511. Row tiles of a
+    column tile run on one XCD, so they read its weight slices through one L2.
     """
     if tokens <= 16:
         return _SmallBatchConfig(16, 256, 8, 2)
@@ -547,7 +572,9 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
         return _NoSplitConfig(32, 16, 256, 6, ((1, 0),))
     if tokens <= 64:
         return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)))
-    return _NoSplitConfig(64, 32, 256, 3, ((0, 1), (1, 0)))
+    if tokens <= 128:
+        return _NoSplitConfig(64, 32, 256, 3, ((0, 1), (1, 0)), _NUM_XCDS)
+    return _NoSplitConfig(64, 64, 256, 3, ((0, 1), (1, 0)), _NUM_XCDS)
 
 
 def _launch_small_batch(
@@ -630,6 +657,7 @@ def _launch_nosplit(
         SHARED_N=_SHARED_N,
         HAS_LINEAR_BETA=linear_beta is not None,
         K=_HIDDEN,
+        NUM_XCDS=config.num_xcds,
         num_warps=1 << len(config.warp_bases),
         num_stages=1,
         waves_per_eu=0,
