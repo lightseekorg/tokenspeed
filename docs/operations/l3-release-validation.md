@@ -16,7 +16,7 @@ attached.
 | G1 CPU/native protocol baseline | The executor's protocol against a live master: byte round trips, objects outliving their writer, KVP owner relocation, tenant isolation, recovery after master restart — repeated, fail-closed | Automated: the `Mooncake L3 Master Test` workflow runs `test/ci_system/l3_native_release_validation.py` | Required for every merge touching L3 |
 | G2 GPU byte gate | Packed-byte D2H → PUT → GET → H2D round trips through the native store, byte-exact, writer process gone before the reader starts | Manual, on separately provisioned GPU hosts: `test/runtime/test_l3_flat_kv_e2e.py` with `MOONCAKE_GPU_TEST_CONFIG` | Required before L3 is enabled on any shared environment |
 | G3 Native model serving gate | Model outputs with L3 match recomputation; prefix actually reused on every owning rank | Not yet established | **Pending — no evidence exists** |
-| G4 Long mixed-workload soak | Hours of mixed read/write load with pressure, retraction and cancellation against the native store | Not yet established | **Pending — no evidence exists** |
+| G4 Long mixed-workload soak | Hours of mixed read/write load with pressure, retraction, and cancellation against the native store | Not yet established | **Pending — no evidence exists** |
 | G5 Production rollout approval | G1–G4 evidence reviewed and accepted | Manual sign-off | **Pending until G1–G4 evidence exists** |
 
 Do not treat G1 repetition as a soak, and do not treat any CPU result as
@@ -33,24 +33,48 @@ checks the native store library and master binary before starting (the
 tenant and restart tests always start their own master, so the binary is
 required even when `MOONCAKE_MASTER` names an external one), and resolves
 both paths to absolute before launching in the engine workspace. A suite run
-counts as a pass only with a zero exit AND exactly the expected output: one
-`running N tests` header, one `test result` summary with no failed, ignored,
-measured or filtered-out tests, every one of the suite's five tests present
-and ok (a deleted, renamed or unexpected test is a failure, never a smaller
+counts as a pass only with a zero exit and exactly the expected output:
+one `running N tests` header, one `test result` summary with no failed, ignored,
+measured, or filtered-out tests, every one of the suite's five tests present
+and ok (a deleted, renamed, or unexpected test is a failure, never a smaller
 pass), and no skip marker; `--nocapture` makes the marker visible in the raw
-log. A launch error, an unreadable log or any unexpected runner error fails
+log. A launch error, an unreadable log, or any unexpected runner error fails
 the run, and the report never says `passed` before every requested iteration
 completed.
 
 Cleanup is identical on every exit path — normal leader exit, timeout,
-interruption or a repeated cancellation signal: the iteration's own process
+interruption, or a repeated cancellation signal: the iteration's own process
 group is swept (a SIGTERM grace on the timeout and interrupt paths, then
 SIGKILL), remaining members such as a leaked master are killed before the
 leader is reaped, and SIGINT/SIGTERM are deferred until cleanup finishes. Only
 the group the runner started is ever signalled; no other process is touched.
-Evidence is durable: `report.json`, one `iteration-NNN.json` receipt and one
-`iteration-NNN.log` raw-output file per iteration. The output directory must
-be absent or empty; earlier evidence is never overwritten.
+
+Evidence includes the following files:
+
+- The overall `report.json`.
+- An `iteration-NNN.log` raw-output file after the subprocess runner opens it.
+- Published `iteration-NNN.json` receipts, which `report.json` lists when
+  registered.
+
+The output directory must be absent or empty; earlier evidence is never
+overwritten.
+
+Each JSON file is written to a temporary sibling and published with an atomic
+rename. On interruption, `report.json` lists the iteration's receipt only if
+its final path was published; cancellation before publication preserves the
+raw log without a receipt entry. Cancellation after publication leaves a
+complete receipt on disk; another interruption can prevent its registration
+in the report. A failed receipt write is not listed. An iteration canceled
+before its log is created records `log_file: null` in its receipt.
+
+`iterations_completed` counts passing iterations acknowledged by the validation
+loop. An interrupted run can have a published passing receipt that the loop did
+not acknowledge; the overall status still remains `interrupted`.
+
+Atomic publication prevents partial JSON at final file paths. Forced
+termination or another signal during finalization can prevent a final report;
+inspect the raw logs and published receipts that remain. Atomic visibility
+does not by itself guarantee power-loss durability.
 
 ### Run locally
 
@@ -98,8 +122,9 @@ Pull requests run one iteration automatically. For a repetition run, use
   for the 180-minute dispatch job; the runner rejects what does not fit.
 
 The workflow step `exec`s the runner, so job cancellation and the job
-timeout signal the runner itself; it then writes an `interrupted` report
-before exiting, and the `always()` upload still has evidence.
+timeout signal the runner itself. Handled cancellation writes an `interrupted`
+report when finalization completes. Forced termination can prevent that report;
+the `always()` upload retains the evidence files available at that point.
 
 Receipts and logs upload as the
 `l3-native-validation-<run_id>-<attempt>` artifact on success **or**
@@ -160,8 +185,8 @@ native cases skip; a skip is not evidence.
   recomputation run (prompts must require information in the restored
   prefix). Not yet established; **pending**.
 - **G4 long mixed-workload soak** — hours of mixed read/write load with
-  memory pressure, retraction and client cancellation against the native
-  store, watching the L3 pressure, health and quarantine gauges. Not yet
+  memory pressure, retraction, and client cancellation against the native
+  store, watching the L3 pressure, health, and quarantine gauges. Not yet
   established; **pending**. G1 repetition is repeated protocol validation
   and is not a substitute.
 - **G5 production rollout approval** — sign-off requires the G1–G4
@@ -189,11 +214,11 @@ Attach the following to the release record before any rollout:
 
 ## Stop/Go criteria
 
-**Stop** (do not merge, deploy or expand) on any of:
+**Stop** (do not merge, deploy, or expand) on any of:
 
-- A failed, timed-out or interrupted iteration, a skip marker, or a
+- A failed, timed-out, or interrupted iteration, a skip marker, or a
   zero-test/ignored/measured/filtered/incomplete/misscoped suite in G1 —
-  including a missing, renamed or unexpected test.
+  including a missing, renamed, or unexpected test.
 - A prerequisite failure (store library, master setup) — it fails the run
   closed; never bypass it.
 - Any revision or version mismatch between the evidence and the candidate,
@@ -213,15 +238,15 @@ complete manifest.
 ## Phased rollout
 
 - **Phase 0 — L3 off (default).** Omit `--kvstore-storage-backend`: no L3
-  executor, workers or SDK client are created, and serving runs the same
+  executor, workers, or SDK client are created, and serving runs the same
   single path on L1/L2.
 - **Phase 1 — one replica, client-only.** Enable L3 on a single replica
   with `global_segment_size: 0` in
   `--kvstore-storage-backend-extra-config`, against an independently
   deployed master and providers. Watch the L3 pressure-gate, backend
-  health and quarantine gauges.
+  health, and quarantine gauges.
 - **Phase 2 — more replicas.** Expand only with identical weights, packed
-  layout, parallel geometry and runtime compatibility epoch, so all
+  layout, parallel geometry, and runtime compatibility epoch, so all
   replicas share one namespace.
 - **Phase 3 — worker-mounted segments (optional).** Set a positive
   `global_segment_size` on inference workers only after provider behavior
@@ -253,7 +278,7 @@ full-clear first checks non-storage owners. Healthy current work can drain for
 unsafe current scope goes directly to retaining recovery. All ranks agree the
 decision. Recovery invalidates local indexes and starts a fresh generation
 without remote purge, while keeping old native source/destination addresses
-and registration alive. L2, L3 and recomputation may continue with remaining
+and registration alive. L2, L3, and recomputation may continue with remaining
 Host/operation capacity. A healthy operation that merely exceeds the budget
 also selects this conservative private generation; the timeout is not evidence
 of a broken transport.
@@ -262,7 +287,7 @@ Old native PUTs keep their write workers as well as their source references.
 When they occupy all configured write workers, new PUT attempts fail safely
 before native submission instead of accumulating a stale write queue. Independent
 QUERY/GET work is not disabled merely by that old write lane's age; writes resume
-when a worker is available. Retained Host blocks, total operation credits and
+when a worker is available. Retained Host blocks, total operation credits, and
 backend health still bound useful work, so this does not guarantee reads under
 exhausted shared capacity or unlimited recovery without restart.
 
@@ -301,7 +326,7 @@ serving merely because the namespace still reports its previous version. A
 retry must still satisfy the normal flush/version checks, including ABA isolation
 when old access to its target remains unproven.
 
-Never treat an empty queue, a soft timeout, successful clear or a zero
+Never treat an empty queue, a soft timeout, successful clear, or a zero
 current-blocking gauge as proof that old native I/O retired. A retaining clear
 may succeed while old tickets remain, but never frees them. Do not deregister
 the Host pool, its MR or Store registration while native access is unknown.
