@@ -3219,6 +3219,48 @@ selected logits come back exactly from the key bits, so no second gather is
 needed. The ids and weights collect in registers and leave with one buffer
 store each.
 
+#### Softmax top-k fused into the A4W4 preparation (`route_prep.py`)
+
+`launch_gluon_mxfp4_a4w4_routed_moe_apply_gfx950` is the A4W4 MoE
+(`launch_gluon_mxfp4_a4w4_moe_apply_gfx950`) routing from the router logits.
+It replaces two latency-bound launches, `gluon_softmax_topk_gfx950` and
+`gluon_mxfp4_a4w4_moe_apply_prep_gfx950`, with one,
+`gluon_mxfp4_a4w4_routed_moe_apply_prep_gfx950`, which fills the
+experts' prepared routing (`prepare_gluon_mxfp4_a4w4_moe_routing_gfx950`,
+as the fused sigmoid-bias router does); the stage 1 and stage 2 launches,
+the SwiGLU clamp and a fused shared expert are unchanged.
+
+Contract: BF16 tokens `[M, H]`, FP16/BF16/FP32 logits `[M, E]` (`E <= 1024`),
+`top_k <= 32`, `M * top_k <= MAX_ROUTED_ROUTES` (8192, the routes one
+program groups). `do_finalize=False` returns the per-route BF16 rows, the FP32 route
+weights and `None`, as the precomputed-routes kernel does. The weights,
+expert ids and per-route rows are bit-identical to the top-k launch followed
+by the precomputed-routes kernel: the selection is the same
+`_softmax_topk_tile` code, and the denominator sums in the same order
+(`weight_layout`). One zeroed int32 arrival counter is passed in and left
+zeroed.
+
+Algorithm: the launch has the quantization programs (read only the tokens,
+unchanged) and one routing program per 4 rows (one wave per row). A routing
+program loads its rows' logits, selects the experts, stores the weights, and
+publishes the ids with write-through stores. After a `vmcnt` wait and a
+barrier it bumps the counter; the last arriving program resets the counter,
+and groups the routes by expert with `_group_routes_one_program`, which
+reads every id with `.cv` loads (other XCDs' L2s may hold stale lines).
+Doing the selection of all rows in the grouping
+program (no handoff) was slower: about a microsecond per pass of rows, 5.7 to
+48 us for 8 to 256 rows.
+
+Selection: `moe_plan(routing_method="softmax_topk")` (the layer states its
+router) selects `gluon_mxfp4_a4w4_routed_moe_apply_gfx950`
+(priority `SPECIALIZED + 1`, `routing_mode="kernel_routing"`). A kernel that
+declares `routing_method` is selected only by requests that state it, so
+sigmoid, sqrt-softplus and unstated routers keep the precomputed kernel. The
+plan is per layer, so the registered function splits by route count: above
+`MAX_ROUTED_ROUTES` it runs the top-k launch and the precomputed-routes
+kernel. Expert parallelism
+and the tuned EP plans are not served.
+
 ### MXFP4 sorted experts
 
 The gfx950 block-sorted path uses native scaled matrix instructions for MXFP4
