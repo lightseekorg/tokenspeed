@@ -98,6 +98,54 @@ def test_largem_short_k_keeps_largem_tiles(monkeypatch):
     torch.testing.assert_close(actual, a @ b.T, atol=1e-2, rtol=1e-2)
 
 
+# Outputs one wave of the dense kernel's 128 x 128 tiles covers: the
+# 6288-wide qkvfab through 640 rows, o_proj at 512, a ragged 3648-wide MLA
+# qkv-a and a short-K projection.
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (512, 6288, 7168),
+        (640, 6288, 7168),
+        (512, 7168, 1536),
+        (640, 3648, 7168),
+        (512, 3072, 512),
+    ],
+)
+def test_largem_one_wave_runs_dense_128_tiles(monkeypatch, m, n, k):
+    class NoLaunch:
+        def __getitem__(self, grid):
+            raise AssertionError("expected the dense 128 x 128 tiles")
+
+    assert mm_mod._largem_warp_pipeline_cluster(m, n) is None
+    monkeypatch.setattr(mm_mod, "_wmma_tdm_dense_largem_kernel", NoLaunch())
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = _project(a, b)
+    expected = (a.float() @ b.float().T).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+def test_largem_past_one_dense_wave_keeps_largem_tiles(monkeypatch):
+    grids = []
+    kernel = mm_mod._wmma_tdm_dense_largem_kernel
+
+    class Recorder:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return kernel[grid]
+
+    m, n, k = 1024, 7168, 768
+    assert mm_mod._largem_warp_pipeline_cluster(m, n) is None
+    monkeypatch.setattr(mm_mod, "_wmma_tdm_dense_largem_kernel", Recorder())
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = _project(a, b)
+    assert grids == [(8 * 56,)]
+    torch.testing.assert_close(actual, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
 def test_largem_shared_gate_up_leaves_long_batches_to_hipblaslt():
     assert use_gluon_largem_gfx1250(4095, 7168, 1536)
     assert not use_gluon_largem_gfx1250(4096, 7168, 1536)
