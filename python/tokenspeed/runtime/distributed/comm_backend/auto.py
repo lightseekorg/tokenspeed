@@ -466,7 +466,10 @@ class AutoBackend(CommBackend):
         # Tiered dispatch -- first match wins. This is Tier 1 (which backend);
         # the trtllm backend then runs Tier 2 (mnnvl vs IPC, by pattern, payload
         # bytes and the IPC kernel's strategy) inside _ar_fusion_workspace.
-        #   1. trtllm_ar armed for this group ...... trtllm_ar   (mnnvl / IPC fusion)
+        #   1. trtllm_ar armed for this group ...... trtllm_ar (mnnvl / IPC)
+        #      a. payload fits workspace ........... trtllm_ar
+        #      b. armed RSAG state fits 2-D bf16 ... multicast RS/AG (NVLS)
+        #      c. otherwise ........................ NCCL
         #   2. group Iris cannot map ............... NCCL
         #   3. producer-owned memory or Iris can run Iris
         #   4. otherwise ........................... NCCL
@@ -476,7 +479,12 @@ class AutoBackend(CommBackend):
         # fallback is what lets a cross-node group use mnnvl at all -- otherwise
         # the workspace is armed and never called.
         if self._trtllm_ar.has_trtllm_ar(group):
-            return self._trtllm_ar.all_reduce(tensor, group, op=op)
+            result = self._trtllm_ar.try_all_reduce(tensor, group, op=op)
+            if result is None:
+                result = self._rsag_all_reduce(tensor, group, op)
+            if result is not None:
+                return result
+            return self._nccl.all_reduce(tensor, group, op=op)
         if not self._iris_reaches(group):
             return self._nccl.all_reduce(tensor, group, op=op)
         if self._iris.can_reduce_outputs((tensor,), group, op=op):
@@ -486,6 +494,40 @@ class AutoBackend(CommBackend):
         if self._iris.can_run(tensor, group, op=op):
             return self._iris.all_reduce(tensor, group, op=op)
         return self._nccl.all_reduce(tensor, group, op=op)
+
+    def _rsag_all_reduce(
+        self, tensor: torch.Tensor, group: Group, op
+    ) -> torch.Tensor | None:
+        """Sums oversized 2-D bf16 rows over an armed multicast RSAG buffer.
+
+        Prefill-sized rows (a 16K-token chunk of 7168 bf16 is 235 MB) exceed
+        the one-shot/two-shot workspaces; NCCL's ring then moves them across
+        hosts at a fraction of the NVLS bandwidth the RS/AG kernels reach.
+        Only reuses an RSAG state that is already created with sufficient
+        capacity so dispatch never lazily allocates a symmetric buffer.
+
+        Args:
+            tensor: Input tensor to reduce.
+            group: Communication group tuple of global ranks.
+            op: Reduction operator, or ``None`` for sum.
+
+        Returns:
+            The reduced tensor, or ``None`` when the caller should keep NCCL.
+        """
+        if (
+            not current_platform().is_nvidia
+            or op not in (None, torch.distributed.ReduceOp.SUM)
+            or tensor.dim() != 2
+            or tensor.dtype != torch.bfloat16
+            or tensor.shape[0] < len(group)
+            or not self._multicast_reachable(group)
+        ):
+            return None
+        rows, world = tensor.shape[0], len(group)
+        counts = [
+            rows // world + (1 if rank < rows % world else 0) for rank in range(world)
+        ]
+        return self._rsag.try_all_reduce(tensor.contiguous(), group, counts)
 
     def supports_all_reduce_sconv(
         self, x: torch.Tensor, weight: torch.Tensor, group: Group

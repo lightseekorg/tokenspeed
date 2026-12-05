@@ -195,13 +195,152 @@ class TestAutoBackendTopology:
     def test_cross_node_all_reduce_uses_trtllm_when_armed(self, backend):
         """An armed mnnvl workspace serves cross-node groups directly."""
         backend._trtllm_ar.has_trtllm_ar.return_value = True
-        backend._trtllm_ar.all_reduce.return_value = "trtllm-result"
+        backend._trtllm_ar.try_all_reduce.return_value = "trtllm-result"
         tensor = torch.empty(1)
 
         result = backend.all_reduce(tensor, tuple(range(8)))
 
         assert result == "trtllm-result"
         backend._nccl.all_reduce.assert_not_called()
+
+    def test_all_reduce_past_the_workspace_uses_armed_multicast_rsag(
+        self, backend, monkeypatch
+    ):
+        """Reuses an armed RSAG buffer for oversized sums instead of NCCL."""
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        import tokenspeed.runtime.distributed.comm_backend.triton_rsag as rsag_mod
+        from tokenspeed.runtime.distributed.comm_backend.triton_rsag import (
+            TritonRSAGBackend,
+        )
+
+        group = tuple(range(8))
+        backend._trtllm_ar.has_trtllm_ar.return_value = True
+        backend._trtllm_ar.try_all_reduce.return_value = None
+        monkeypatch.setattr(backend, "_multicast_reachable", lambda g: True)
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(
+                is_nvidia=True, is_amd=False, is_cdna4=False, is_cdna5=False
+            ),
+        )
+        rsag = TritonRSAGBackend(fallback=backend._nccl)
+        backend._rsag = rsag
+        monkeypatch.setattr(rsag, "_get_max_num_gathered_tokens", lambda: 32)
+        monkeypatch.setattr(rsag_mod.pg_manager, "get_process_group", lambda *a: None)
+        monkeypatch.setattr(rsag_mod.dist, "get_rank", lambda: 0)
+        state = SimpleNamespace(max_token_num=32)
+        monkeypatch.setattr(rsag_mod, "create_state", lambda **kw: state)
+        rs_counts: list[list[int]] = []
+        ag_counts: list[list[int]] = []
+
+        def fake_rs(st, tensor, token_list_in_group):
+            assert st is state
+            rs_counts.append(list(token_list_in_group))
+            return tensor[: token_list_in_group[0]]
+
+        def fake_ag(st, tensor, token_list_in_group):
+            assert st is state
+            ag_counts.append(list(token_list_in_group))
+            return torch.full(
+                (sum(token_list_in_group), tensor.size(-1)),
+                7.0,
+                dtype=tensor.dtype,
+            )
+
+        monkeypatch.setattr(rsag_mod, "reduce_scatter", fake_rs)
+        monkeypatch.setattr(rsag_mod, "all_gather", fake_ag)
+
+        # Warm the RSAG state through the normal token op, then forbid creation.
+        rsag.token_all_gather(torch.zeros(1, 4, dtype=torch.bfloat16), group, [1] * 8)
+        ag_counts.clear()
+        monkeypatch.setattr(
+            rsag_mod,
+            "create_state",
+            lambda **kw: pytest.fail("must not lazily allocate RSAG state"),
+        )
+
+        tensor = torch.zeros(19, 4, dtype=torch.bfloat16)
+        result = backend.all_reduce(tensor, group)
+
+        expected = torch.full((19, 4), 7.0, dtype=torch.bfloat16)
+        assert torch.equal(result, expected)
+        counts = [3, 3, 3, 2, 2, 2, 2, 2]
+        assert rs_counts == [counts]
+        assert ag_counts == [counts]
+        backend._nccl.all_reduce.assert_not_called()
+
+    def test_all_reduce_past_workspace_skips_rsag_when_unarmed_or_oversized(
+        self, backend, monkeypatch
+    ):
+        """Falls back to NCCL without creating or overflowing an RSAG buffer."""
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        import tokenspeed.runtime.distributed.comm_backend.triton_rsag as rsag_mod
+        from tokenspeed.runtime.distributed.comm_backend.triton_rsag import (
+            TritonRSAGBackend,
+        )
+
+        group = tuple(range(8))
+        backend._trtllm_ar.has_trtllm_ar.return_value = True
+        backend._trtllm_ar.try_all_reduce.return_value = None
+        monkeypatch.setattr(backend, "_multicast_reachable", lambda g: True)
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(
+                is_nvidia=True, is_amd=False, is_cdna4=False, is_cdna5=False
+            ),
+        )
+        rsag = TritonRSAGBackend(fallback=backend._nccl)
+        backend._rsag = rsag
+        backend._nccl.all_reduce.return_value = "nccl-result"
+        monkeypatch.setattr(
+            rsag_mod,
+            "create_state",
+            lambda **kw: pytest.fail("must not lazily allocate RSAG state"),
+        )
+        tensor = torch.zeros(19, 4, dtype=torch.bfloat16)
+
+        # No armed state for (group, 4) -> direct NCCL all-reduce.
+        assert backend.all_reduce(tensor, group) == "nccl-result"
+        backend._nccl.token_reduce_scatter.assert_not_called()
+        backend._nccl.token_all_gather.assert_not_called()
+
+        # Armed state too small (16 < 19) -> still direct NCCL all-reduce.
+        monkeypatch.setattr(rsag, "_get_max_num_gathered_tokens", lambda: 16)
+        monkeypatch.setattr(rsag_mod.pg_manager, "get_process_group", lambda *a: None)
+        monkeypatch.setattr(rsag_mod.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(
+            rsag_mod, "create_state", lambda **kw: SimpleNamespace(max_token_num=16)
+        )
+        monkeypatch.setattr(
+            rsag_mod,
+            "all_gather",
+            lambda st, t, token_list_in_group: torch.zeros(8, 4, dtype=t.dtype),
+        )
+        rsag.token_all_gather(torch.zeros(1, 4, dtype=torch.bfloat16), group, [1] * 8)
+        monkeypatch.setattr(
+            rsag_mod,
+            "reduce_scatter",
+            lambda *a, **kw: pytest.fail("oversized payload must not enter RSAG"),
+        )
+
+        assert backend.all_reduce(tensor, group) == "nccl-result"
+        assert backend._nccl.all_reduce.call_count == 2
+        backend._nccl.token_reduce_scatter.assert_not_called()
+        backend._nccl.token_all_gather.assert_not_called()
+
+    def test_all_reduce_past_the_workspace_without_multicast_uses_nccl(
+        self, backend, monkeypatch
+    ):
+        """Keeps NCCL when multicast is unreachable past the workspace."""
+        backend._trtllm_ar.has_trtllm_ar.return_value = True
+        backend._trtllm_ar.try_all_reduce.return_value = None
+        monkeypatch.setattr(backend, "_multicast_reachable", lambda group: False)
+        backend._nccl.all_reduce.return_value = "nccl-result"
+        tensor = torch.zeros(19, 4, dtype=torch.bfloat16)
+
+        assert backend.all_reduce(tensor, tuple(range(8))) == "nccl-result"
 
     def test_host_spread_last_dim_all_gather_without_fabric_uses_nccl(
         self, backend, monkeypatch
