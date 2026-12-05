@@ -531,6 +531,10 @@ chunk budget. On equal cost, prompts that have reached the threshold come first,
 then the one with more waiting rounds. Ties keep submission order. A steady
 stream of shorter prompts can still delay a long one.
 
+With `--short-prefill-aging none`, waiting prompts are ranked by remaining
+work throughout their wait. Ties keep submission order. A longer prompt can
+wait indefinitely while shorter prompts continue to arrive.
+
 Both policies share the same admission and execution path. Ranking does not
 reserve pages or replace the admission-time cache check. With the option
 disabled, there are no extra prefix probes for ranking or bypass counts.
