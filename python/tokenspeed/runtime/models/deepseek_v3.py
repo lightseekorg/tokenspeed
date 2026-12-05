@@ -82,6 +82,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
@@ -439,7 +440,12 @@ class DeepseekV3MoE(MoEBlock):
             experts,
             shared_experts,
             alt_stream,
-            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED,),
+            fusions=(
+                MoEBlockFusion.FINALIZE_ADD_SHARED,
+                MoEBlockFusion.ROUTER_TOPK,
+                MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+                MoEBlockFusion.COMBINE_IN_ALLREDUCE,
+            ),
         )
 
 
@@ -1511,6 +1517,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The sparse prefill core over this rank's extend rows, then
         :meth:`project_attended_heads`: the sequence a DSA model's extend
@@ -1519,7 +1526,8 @@ class DeepseekV3AttentionMLA(nn.Module):
         query shard attends the gathered history and is joined by an empty
         shard too; under head TP the tokens-to-heads exchange; the local
         ``w_vc``). ``topk_slots`` / ``topk_lens`` / ``kv_seq_lens`` are the
-        backend's sparse-prefill arguments for ``Q``'s rows."""
+        backend's sparse-prefill arguments for ``Q``'s rows. ``output_gate``
+        optionally applies the raw sigmoid gate in the value projection."""
         attn_output = ctx.attn_backend.forward_sparse_prefill(
             q=Q,
             layer=self.attn_mqa,
@@ -1529,7 +1537,7 @@ class DeepseekV3AttentionMLA(nn.Module):
             topk_lens=topk_lens,
             max_seq_len=max_seq_len,
         )
-        return self.project_attended_heads(attn_output, ctx, output, gate=None)
+        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
 
     def project_attended_heads(
         self,
@@ -1917,6 +1925,37 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         """Align the residual with the attention output's rows; the draft
         layer narrows it to the live rows on a narrowing step."""
         return residual
+
+    def forward_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        ctx: ForwardContext,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> torch.Tensor | DeferredMoECombine:
+        if self.defers_moe_combine(hidden_states.shape[0]):
+            hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
+            return self.mlp.forward_deferred_combine(
+                hidden_states, num_global_tokens, max_num_tokens_per_gpu
+            )
+        return super().forward_mlp(
+            hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+        )
+
+    def defers_moe_combine(self, num_tokens: int) -> bool:
+        """Whether this layer returns its MoE output uncombined.
+
+        Where the output's all-reduce is fused into the next layer's input
+        norm (or the final norm), that kernel combines the routes as it reads
+        them (``CommManager.input_reduce_norm`` / ``final_norm``), which saves
+        the combine launch.
+        """
+        return (
+            self.is_moe_layer
+            and self.mlp.defers_combine(num_tokens)
+            and self.comm_manager.should_fuse(num_tokens)
+        )
 
 
 class DeepseekV3Model(nn.Module):

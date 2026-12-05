@@ -33,6 +33,10 @@ import torch.multiprocessing as mp
 
 @torch.no_grad()
 def _worker(rank, rendezvous):
+    from tokenspeed_kernel.ops.communication.cute_dsl import (
+        cute_dsl_fused_bf16_dp_row_linear,
+    )
+
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.mapping import DenseLayerMapping
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -98,7 +102,6 @@ def _worker(rank, rendezvous):
         prepare_dp_linear_communication(linear, capacity, torch.bfloat16, AutoBackend())
         state = linear.projection_workspace.fused_row
         assert state is not None
-        assert not state.quantized
 
         def reference(x):
             total = torch.zeros(
@@ -150,7 +153,7 @@ def _worker(rank, rendezvous):
             (caller_output_shape[0] * output_size + 1,)
         )
         invalid_output = invalid_storage[1:].view(caller_output_shape)
-        with pytest.raises(ValueError, match="out must be 16-byte aligned"):
+        with pytest.raises(ValueError, match="aligned"):
             linear(inputs[0], ctx=contexts[0], out=invalid_output)
 
         stream = torch.cuda.Stream()
@@ -186,7 +189,9 @@ def _worker(rank, rendezvous):
         order_expected[:, 1] = -4
         order_out = torch.empty_like(order_expected)
         with helper.assert_no_cute_compile():
-            state.run(order_input, order_weight, None, equal_512, order_out)
+            cute_dsl_fused_bf16_dp_row_linear(
+                state, order_input, order_weight, None, equal_512, order_out
+            )
         torch.testing.assert_close(order_out, order_expected, rtol=0, atol=0)
 
         # Replay bucket changes and changing empty owners without host joins.
@@ -245,8 +250,11 @@ def _worker(rank, rendezvous):
 
 
 def test_bf16_tp4_row_projection_prepares_2048_rows(tmp_path):
-    if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires four node-local GB300 GPUs")
+    if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires four node-local Blackwell GPUs")
     mp.spawn(
         _worker,
         args=(f"file://{tmp_path / 'rendezvous'}",),

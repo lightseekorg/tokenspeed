@@ -33,47 +33,33 @@ public wrapper's in-place state updates and persistent GPU scratch.
 ## Verify and publication
 
 `KdaRetainedRecords` supplies original pre-convolution QKV, the retained history,
-packed request boundaries, and generation/position stamps. For each batch row,
+and packed request boundaries. For each batch row,
 `live_state_indices` selects the private physical page and `record_slots` selects
 the record storage and the count (`history.length`). Record slot zero is
 valid. Shared source pages hold dense checkpoints; the slot of a request
 starting from one holds no accepted records. Each live destination may alias
 only its own source.
 
-With a verify window T and a history capacity C, a count H overflows when it
-lies outside [0, C - T]. Verify applies `eff` records to the live base: H, or
-0 for an overflowing H, whose records the prepare (below) folded into the live
-base. Each verify kernel derives `eff` itself, with one scalar select on its
+With a verify window T and a history capacity C, a count H is fitting when
+`0 <= H <= C - T`, overflowing when `C - T < H <= C` and invalid when `H < 0`
+or `H > C`. Verify applies `eff` records to the live base: H when fitting, or
+0 when overflowing (the prepare, below, folded its records into the live
+base) or invalid. Each verify kernel derives `eff` itself, with one scalar select on its
 compile-time capacity and window. It writes candidate U/K/decay into the
 record slot after `eff` records and never changes the base or the count.
 Rejected candidate suffixes need no clearing.
 
-Commit validates candidate stamps, updates convolution from original QKV, then
-publishes the request's count. Its UINT64 `[layers, 12]` descriptors contain
-the QKV and conv pointers, the page count, four strides, then the v-major
-recurrent-state pointer and its page, head, value and key strides; they carry
-no raw key/gate pointers. The count is not a layer's: the commit takes it as
-an INT32 `[slots, 1]` tensor, and `record_slots` selects each request's. The
-convolution launch reads the count in every `(layer, row)` program and never
-writes it; a second, one-dimensional launch then writes each carried row's
-count once, to `eff` plus the acceptance, with no scratch and no cross-program
-reduction. A row is carried when its source and live pages lie in the pool in
-a State group a launched layer lists, its record slot is resident and its
-window is non-empty; a row no layer carries (graph padding, a masked overlap
-row, a row paged only in groups no launched layer lists) keeps its count.
-Stop flags are per request row while records and counts are per record slot,
-so the commit takes both vectors: `request_slots` (INT32 or INT64
-`[requests]`, any stride) gives each row's request slot in `request_stopped`,
-and `record_slots` its records and count. A request slot outside
-`[0, request_stopped.numel())` reads as not ended. A request whose request
-slot is set in `request_stopped` ended in this forward: the convolution launch
-also folds its records, through this round's acceptance, into its live page
-(each program of a row takes some heads), and the count launch clears its
-record slot's count instead of advancing it. Other commits read no record and
-write no dense state. Stamp-ring capacity is independent of
-retained-history capacity.
-Padding rows (a page at or below 0, or one past the checkpoint pool) leave all
-pages and counts untouched.
+Commit consumes the refreshed `[groups, batch]` source/live page bank directly,
+clamps acceptance to `[1, min(interval, draft_token_num)]`, updates convolution
+from original QKV, and publishes each carried row's shared INT32 `[slots, 1]`
+count in a second 1D launch (`eff + acceptance`, or `0` after folding records
+for rows whose `request_slots` entry is set in `request_stopped`, with
+out-of-range request slots treated as not ended). `record_slots` selects
+records and counts independently of `request_slots`. Its UINT64 `[layers, 12]`
+descriptors hold QKV/conv pointers, page count, four strides, and the v-major
+recurrent state pointer and strides. Layers skip rows whose group page is
+invalid (`<= 0` or `>= page_count`); rows carried by no launched layer leave
+all pages and counts untouched.
 
 ## NVIDIA verification
 
@@ -84,7 +70,7 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
 | `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
 | `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
-| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 and batches up to 16 |
+| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 when the batch has at most 16 requests or the launch uses whole-head value tiles |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
 batch geometry before the caller prepares projections. Split verification uses
@@ -110,39 +96,30 @@ the checkpoint products.
 Longer histories replay in record order into a private FP32 state tile.
 Convolution and count publication use the common retained commit ABI. A
 request that ended in the forward has its records folded into its live page by
-the commit; if a layer that carries it rejects its commit (stale stamps), that
-layer's convolution program raises the row's `request_ends` entry from
-`REQUEST_ENDED` to `REQUEST_ENDED_INCOMPLETE` (a compare-and-swap) instead, so
-the control plane never publishes a page that lacks accepted tokens.
+the commit so the published page is a complete dense checkpoint.
 
 ## Retained preparation
 
-Verify reads each request's live page as its dense base and never writes a page
-or a count. Before a verify forward, the caller runs
-`resolve_kda_batched_retained_prepare` once for every layer, in one launch,
-which reads the count H and never writes it. In each layer, a request whose H
-overflows (lies outside [0, C - T], with T the verify's window,
-`draft_token_num`) gets the source state with records [0, H) applied in its
-live page, in place where the pages did not move; an H past C applies none.
-Otherwise a request whose live page differs from its source in the layer's
-State group gets the source state copied there, with no record applied: its H
-records stay valid on top of the copy, so the verify's `eff = H` holds
-whether or not its pages moved. Every layer decides alike from the one shared
-H, so no group's move affects another's layers. A request with a window
-shorter than T overflows as soon as a full one would. Padding rows keep their
-pages. The launch takes the commit's per-layer descriptors, which must share
-the page count, the layer-to-group map and `[groups, requests]` source and
-live page tables. The fold splits a
-request's heads across programs only when few requests and layers would leave
-SMs idle. Both vendors share this Triton kernel. Running the prepare twice in
-one round would copy the unchanged source over the fold.
+Verify reads convolution history from the source page and recurrent base from
+the live page, writing neither pages nor counts. Once per verify round before
+forward, `resolve_kda_batched_retained_prepare` runs one cross-layer Triton
+launch (shared by both vendors) that reads the shared count H:
+- `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
+- `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
+- `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
+Padding rows keep their pages. Heads are split across programs when SM
+occupancy would otherwise be low, with more head parallelism on NVIDIA for
+sparse folding rows. AMD keeps its existing launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
-prefix sums, value tiles and clustered producer sharing. Bounded windows with
+prefix sums, value tiles and clustered producer sharing. Tiles that split a
+head project the gate on CUDA cores from `f_b` rows staged in shared memory; a
+whole-head (128-row) tile projects it on BF16 tensor cores from `f_b` fragments
+held in registers, which keeps its footprint at two CTAs per SM. Bounded windows with
 `window * abs(lower_bound) <= 48` form pairwise products through factored rows;
 other windows sum intermediate gates directly so a large early gate cannot
-erase later decay. Runtime counts, arena strides and stamp-ring capacity remain
-runtime values in compiled launch interfaces. The window and split cores load
+erase later decay. Runtime counts and arena strides remain runtime values in
+compiled launch interfaces. The window and split cores load
 the live page's base tile with one bulk copy. On 128-row value tiles with room
 for retained records, threads start loading the accepted records with the CTA
 and skip the L2 prefetch. On 64-row value tiles with packed records, the fused
@@ -170,21 +147,27 @@ output. The norm's FP32 math and rounding order follow `rmsnorm_gated_sigmoid`.
 
 Prefill keeps the capacity-aware scan, native state layout, prepared CuTe plans,
 and cuDNN graph paths. Each layer's retained source is gathered and
-reconstructed in FP32 from the rows' counts before its scan. Every layer
+reconstructed in FP32 from the rows' counts before its scan
+(`kda_materialize_retained_state` on the gathered rows, either recurrent
+layout). Every layer
 reads the same counts, so `kda_reset_retained_length` clears them once, in a
 launch ordered after the last KDA layer's gather; it skips padding rows (a
 live page at or below 0, or at or past the pool's `page_count`) as the gather
-does. Final/checkpoint dense stores use the selected base dtype. Before a retraction stores its image or anything
-reads the endpoint it published, `kda_materialize_retained_pages` folds each
-victim's records into the live page the scheduler lists, layer by layer, and
-`kda_reset_retained_length` then clears each victim's execution slot count
-once before any new owner in the same plan uses that slot.
+does. Final/checkpoint dense stores use the selected base dtype. Before a
+retraction stores its image or anything reads the endpoint it published,
+`resolve_kda_batched_retained_materialize` folds every layer's victim records
+in place in one 2D tiled launch over CSR group slices of pages and execution
+slots, and `kda_reset_retained_length` then clears the slots' counts once.
+
+Both materialization entry points run asynchronously and skip rows/pages with
+counts outside `(0, capacity]`. Counts carry no generation stamp.
 
 Retained numerical tests cover accepted-prefix rounds, boundary materialization,
-the fold at a request's end, private/shared pages, stale stamps, graph
-metadata refresh, strided arenas, FP32/BF16 base, norm fusion and scalar
-compile reuse. AMD uses the same retained
-contract through its registered Gluon kernels and the shared prepare.
+the fold at a request's end, batched retraction folds, out-of-range count skips,
+private/shared pages, graph metadata refresh, strided arenas, 64-bit page
+offsets, FP32/BF16 base, norm fusion and scalar compile reuse. AMD uses the
+same retained contract through its registered Gluon kernels and the shared
+prepare.
 
 The `kda_fused_paged_verify` and `kda_retained_commit` benchmarks accept
 `history_capacity` (default 16, at least `draft_token_num`).

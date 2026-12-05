@@ -21,11 +21,11 @@
 """CuTe DSL RecoverSSM verify against the Triton verify and an FP64 recurrence.
 
 Every case fills outputs and records with sentinels, derives the expected
-write set from the request lengths and record metadata, and checks: outputs
+write set from the request lengths and record slots, and checks: outputs
 within one BF16 step of the FP64 recurrence (or, near zero, within FP32
-cancellation noise), corrections against it, key/gate records and stamps
-exactly equal to the Triton verify's, nothing written outside the write set,
-and the checkpoint unchanged.
+cancellation noise), corrections against it, key/gate records exactly equal
+to the Triton verify's, nothing written outside the write set, and the
+checkpoint unchanged.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ from tokenspeed_kernel.ops.attention.kda.cute_dsl import (  # noqa: E402
 
 HEADS = 12
 # Sentinels that no kernel writes for these inputs.
-OUT_FILL, CORRECTION_FILL, KEY_GATE_FILL, STAMP_FILL = 7.0, 13.0, 5.0, -7
+OUT_FILL, CORRECTION_FILL, KEY_GATE_FILL = 7.0, 13.0, 5.0
 # Rows after the packed tokens; the widest window could store this far past them.
 OUT_GUARD_ROWS = 16
 # Elements after each serving payload row.
@@ -139,16 +139,9 @@ def _inputs(
         state_indices[3] = -1
     capacity = width if serving_records else 2 * width
     slots = batch if serving_records else batch + 3
+    del start
     record_slots = (
         torch.arange(batch) if serving_records else torch.randperm(slots)[:batch]
-    )
-    metadata = torch.stack(
-        [
-            record_slots,
-            torch.randint(0, 9, (batch,)),
-            torch.randint(0, 1000, (batch,)) + start,
-        ],
-        1,
     )
     state = torch.randn(pages, heads, value_dim, key_dim, device=device)
     return dict(
@@ -164,7 +157,6 @@ def _inputs(
         state_indices=state_indices.to(device, index_dtype),
         spec_query_len=width,
         lower_bound=lower_bound,
-        record_metadata=metadata.to(device).contiguous(),
         record_slots=record_slots.to(device, index_dtype),
         capacity=capacity,
         slots=slots,
@@ -199,9 +191,6 @@ def _destinations(inputs):
         (slots * cap, heads * key_dim + KEY_GATE_ROW_PAD), KEY_GATE_FILL, device="cuda"
     )
     decay_rows = torch.full_like(key_gate_rows, KEY_GATE_FILL)
-    stamp_pool = torch.full(
-        (2, slots + 2, cap, 2), STAMP_FILL, device="cuda", dtype=torch.int64
-    )
     return dict(
         out_rows=out_rows,
         out=out_rows[:, :tokens],
@@ -218,12 +207,10 @@ def _destinations(inputs):
         .view(slots, cap, heads, key_dim)
         .transpose(1, 2),
         length=torch.zeros(slots, 1, device="cuda", dtype=torch.int32),
-        stamp_pool=stamp_pool,
-        record_stamps=stamp_pool[1, :slots],
     )
 
 
-def _run(verify, inputs, with_stamps=True, dest=None, **overrides):
+def _run(verify, inputs, dest=None, **overrides):
     """Run ``verify`` into ``dest`` (fresh sentinel destinations when None)."""
     result = _destinations(inputs) if dest is None else dest
     args = {**inputs, **overrides}
@@ -249,8 +236,6 @@ def _run(verify, inputs, with_stamps=True, dest=None, **overrides):
         spec_query_len=args["spec_query_len"],
         lower_bound=args["lower_bound"],
         out=result["out"],
-        record_metadata=args["record_metadata"] if with_stamps else None,
-        record_stamps=result["record_stamps"] if with_stamps else None,
     )
     return result
 
@@ -344,12 +329,12 @@ def _assert_outputs_match(actual, expected):
     )
 
 
-def _check(inputs, cute, triton, snapshot, with_stamps=True):
+def _check(inputs, cute, triton, snapshot):
     torch.cuda.synchronize()
     assert torch.equal(inputs["checkpoint_state"], snapshot)
     ref_out, ref_corr = _reference(inputs)
     _check_outputs(inputs, cute, ref_out)
-    _check_records(inputs, cute, triton, ref_corr, with_stamps)
+    _check_records(inputs, cute, triton, ref_corr)
 
 
 def _check_outputs(inputs, cute, ref_out):
@@ -362,19 +347,15 @@ def _check_outputs(inputs, cute, ref_out):
             assert bool((cute["out"][0, starts[b] : starts[b + 1]] == 0).all()), b
 
 
-def _check_records(inputs, cute, triton, ref_corr, with_stamps):
+def _check_records(inputs, cute, triton, ref_corr):
     for field in ("kg_cache", "decay_cache"):
         torch.testing.assert_close(cute[field], triton[field], atol=2e-7, rtol=2e-6)
-    assert torch.equal(cute["record_stamps"], triton["record_stamps"])
     starts = inputs["query_start_loc"].tolist()
-    meta = inputs["record_metadata"].tolist()
     cap = inputs["capacity"]
     written = torch.zeros(cute["correction_cache"].shape[0], cap, dtype=torch.bool)
     scale = max([float(c.abs().max()) for c in ref_corr.values()] + [0.0])
-    stamp_written = torch.zeros_like(cute["record_stamps"][..., 0], dtype=torch.bool)
     for (b, t), correction in ref_corr.items():
         record_slot = int(inputs["record_slots"][b])
-        slot, generation, start = meta[b] if with_stamps else (b, 0, 0)
         written[record_slot, t] = True
         got = cute["correction_cache"][record_slot, :, t].double()
         error = float((got - correction).abs().max())
@@ -386,16 +367,10 @@ def _check_records(inputs, cute, triton, ref_corr, with_stamps):
         torch.testing.assert_close(
             cute["kg_cache"][record_slot, :, t], normalized, atol=2e-7, rtol=2e-6
         )
-        if with_stamps:
-            pos = (start + t) % cap
-            stamp_written[slot, pos] = True
-            assert cute["record_stamps"][slot, pos].tolist() == [start + t, generation]
-    if with_stamps:
-        assert bool((cute["record_stamps"][~stamp_written] == STAMP_FILL).all())
-    _check_untouched(inputs, cute, written, with_stamps)
+    _check_untouched(inputs, cute, written)
 
 
-def _check_untouched(inputs, cute, written, with_stamps):
+def _check_untouched(inputs, cute, written):
     """Record slots and positions outside the write set keep their sentinels."""
     untouched = ~written.to(cute["correction_cache"].device)
     for name, records, fill in (
@@ -408,9 +383,6 @@ def _check_untouched(inputs, cute, written, with_stamps):
             changed.any()
         ), f"{name} written at [slot, position] {changed.nonzero()[0].tolist()}"
     if inputs["serving_records"]:
-        pool = cute["stamp_pool"].clone()
-        pool[1, : inputs["slots"]] = STAMP_FILL
-        assert bool((pool == STAMP_FILL).all())
         for name, fill, pad in (
             ("correction_rows", CORRECTION_FILL, CORRECTION_ROW_PAD),
             ("key_gate_rows", KEY_GATE_FILL, KEY_GATE_ROW_PAD),
@@ -422,17 +394,17 @@ def _no_fallback(*args, **kwargs):
     raise AssertionError("supported inputs reached the Triton fallback")
 
 
-def _compare(inputs, with_stamps=True):
+def _compare(inputs):
     """Triton, then the CuTe DSL entry with its Triton fallback forbidden; check both."""
     snapshot = inputs["checkpoint_state"].clone()
-    triton = _run(vllm_triton_kda_recoverssm_verify, inputs, with_stamps)
+    triton = _run(vllm_triton_kda_recoverssm_verify, inputs)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
             cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
         )
-        cute = _run(cute_dsl_kda_recoverssm_verify, inputs, with_stamps)
+        cute = _run(cute_dsl_kda_recoverssm_verify, inputs)
     assert _supported(inputs, cute)
-    _check(inputs, cute, triton, snapshot, with_stamps)
+    _check(inputs, cute, triton, snapshot)
 
 
 def _case(case_id, **case):
@@ -582,13 +554,6 @@ def test_all_empty_windows_write_nothing() -> None:
         assert bool((result["out_rows"] == OUT_FILL).all())
         assert bool((result["correction_cache"] == CORRECTION_FILL).all())
         assert bool((result["kg_cache"] == KEY_GATE_FILL).all())
-        assert bool((result["record_stamps"] == STAMP_FILL).all())
-
-
-def test_cute_dsl_recoverssm_verify_without_metadata_and_stamps() -> None:
-    inputs = _inputs(batch=6, width=4, lower_bound=-5.0, seed=11)
-    inputs["slots"] = 6
-    _compare(inputs, with_stamps=False)
 
 
 def test_cute_dsl_recoverssm_verify_replays_in_cuda_graph(
@@ -614,14 +579,12 @@ def test_cute_dsl_recoverssm_verify_replays_in_cuda_graph(
     lens = torch.roll(inputs["query_start_loc"].diff(), 1)
     inputs["query_start_loc"][1:] = torch.cumsum(lens, 0)
     inputs["state_indices"].copy_(torch.roll(inputs["state_indices"], 1))
-    inputs["record_metadata"][:, 2] += 3
     triton = _run(vllm_triton_kda_recoverssm_verify, inputs)
     for name, fill in (
         ("out", OUT_FILL),
         ("correction_cache", CORRECTION_FILL),
         ("kg_cache", KEY_GATE_FILL),
         ("decay_cache", KEY_GATE_FILL),
-        ("record_stamps", STAMP_FILL),
     ):
         cute[name].fill_(fill)
     graph.replay()
@@ -697,7 +660,7 @@ def _strided_record_channels(inputs, name):
 
 
 def _assert_same_results(cute, triton):
-    for name in ("out", "correction_cache", "kg_cache", "decay_cache", "record_stamps"):
+    for name in ("out", "correction_cache", "kg_cache", "decay_cache"):
         assert torch.equal(cute[name], triton[name]), name
 
 
@@ -823,6 +786,5 @@ def test_a_page_past_the_pool_verifies_as_padding(verify) -> None:
         "key_gate_rows",
         "decay_rows",
         "length",
-        "stamp_pool",
     ):
         assert torch.equal(past[name], padded[name]), name

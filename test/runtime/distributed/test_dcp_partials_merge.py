@@ -62,8 +62,16 @@ def _partials(tokens: int, degree: int, seed: int, device, width: int = _LATENT)
 
 
 def _worker(rank: int, degree: int, rendezvous: str) -> None:
+    """One rank of the group; every rank makes the same collective calls.
+
+    Each rank prepares the value tail, then checks that every partials size
+    merges through it, one launch per mailbox of rows, bit for bit with the
+    generic NCCL exchange, and that wider, sink and all-heads calls keep the
+    generic path without a tail call. Last, it captures a streamed merge in a
+    CUDA graph and replays it on fresh inputs against the generic exchange.
+    """
     torch.cuda.set_device(rank)
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         combine_dcp_attention_partials,
         dispatch_dcp_attention_partials,
     )

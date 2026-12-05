@@ -69,7 +69,7 @@ from collections import Counter
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass, replace
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
@@ -107,6 +107,8 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -116,6 +118,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_backend import Group
 from tokenspeed.runtime.distributed.comm_manager import CommManager, gather_sampled_rows
@@ -190,13 +193,17 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     DeepseekV41Engram,
     EngramGroup,
     EngramHashState,
+    EngramHostAlloc,
     EngramStorage,
     is_engram_embed_checkpoint_name,
     resolve_engram_host_alloc,
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
-from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
+from tokenspeed.runtime.moe.expert_location import (
+    ModelConfigForExpertLocation,
+    get_global_expert_location_metadata,
+)
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
     VisionEmbedder,
@@ -755,6 +762,24 @@ def _v41_hc_input(x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm) -> torch.Te
     )
 
 
+def _decode_all_reduce_rows() -> int:
+    """Rows of the largest decode or verify forward: the batch bound times
+    the verify width, which also bounds the DSpark draft's query rows."""
+    args = global_server_args_dict
+    rows = _decode_requests()
+    if args["speculative_algorithm"]:
+        rows *= int(args["speculative_num_draft_tokens"])
+    return rows
+
+
+def _decode_requests() -> int:
+    """Requests of the largest decode forward (``max_num_seqs`` per DP rank)."""
+    args = global_server_args_dict
+    return max(
+        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
+    )
+
+
 def _max_forward_tokens() -> int:
     """The most tokens one forward carries, as execution/device.py sizes it."""
     args = global_server_args_dict
@@ -764,12 +789,7 @@ def _max_forward_tokens() -> int:
         if chunk > 0
         else int(args["max_prefill_tokens"]) + int(args["max_model_len"])
     )
-    decode_rows = max(
-        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
-    )
-    if args["speculative_algorithm"]:
-        decode_rows *= int(args["speculative_num_draft_tokens"])
-    return max(tokens, decode_rows)
+    return max(tokens, _decode_all_reduce_rows())
 
 
 def _warmup_compressors(
@@ -956,6 +976,71 @@ def _all_reduce_output(
     if not can_acquire_all_reduce_outputs((shape,), like, group):
         return None
     return acquire_all_reduce_outputs((shape,), like, group)[0]
+
+
+# Producer-direct capacity bound for the decode all-reduces: covers c128 at
+# verify width 6 with hidden 5120 BF16, inside Iris's minimum heap.
+_IRIS_PRODUCER_DIRECT_MAX_BYTES = 8 << 20
+
+
+def prepare_v41_all_reduce_buffers(
+    mapping: Mapping, hidden_size: int, max_num_tokens: int
+) -> bool:
+    """Size the gfx950 Iris producer-direct all-reduce for V4.1's decode.
+
+    wo_b and the MoE sum write straight into the all-reduce's symmetric
+    memory (``_all_reduce_output``), but only while the payload fits the
+    producer-direct buffer; the 1 MiB default holds 102 rows of hidden 5120,
+    so larger verify batches took RCCL. Prepares the attention and MoE
+    groups for the largest decode forward, capped at
+    ``_IRIS_PRODUCER_DIRECT_MAX_BYTES``. Collective: every rank decides
+    alike, before cache sizing and graph capture. The target and the DSpark
+    draft share the groups; the second call finds the state large enough.
+
+    Returns:
+        Whether a group was prepared.
+    """
+    if not current_platform().is_cdna4:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend):
+        return False
+    dtype = torch.bfloat16
+    rows = min(
+        _decode_all_reduce_rows(),
+        max_num_tokens,
+        _IRIS_PRODUCER_DIRECT_MAX_BYTES // (hidden_size * dtype.itemsize),
+    )
+    producer_numel = rows * hidden_size
+    if producer_numel * dtype.itemsize <= backend.iris.producer_direct_max_bytes:
+        # The default capacity already covers it.
+        return False
+    groups = []
+    if mapping.attn.head_tp_size > 1:
+        groups.append(mapping.attn.head_tp_group)
+    if mapping.moe.tp_ep_size > 1 and mapping.moe.tp_ep_group not in groups:
+        groups.append(mapping.moe.tp_ep_group)
+    prepared = False
+    for group in groups:
+        # A state created earlier below this capacity raises: it cannot grow.
+        prepared = (
+            backend.prepare_all_reduce_buffers(
+                group,
+                staged_max_numel=max_num_tokens * hidden_size,
+                producer_direct_max_numel=producer_numel,
+                dtype=dtype,
+            )
+            or prepared
+        )
+    if prepared:
+        logger.info(
+            f"V4.1 Iris producer-direct all-reduce prepared for {rows} rows "
+            f"({producer_numel * dtype.itemsize / (1 << 20):.2f} MiB)"
+        )
+    return prepared
 
 
 def _v41_hc_input_fp8(
@@ -2381,12 +2466,18 @@ class V41HCPost:
         return v41_hc_post(self.x, residual, self.post, self.comb)
 
 
+_MHC_ATTN_MAX_ROWS = 16
+# FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
+_MHC_FFN_MAX_ROWS = 336
+
+
 def _v41_hc_post_pre(
     residual,
     pre_mix,
     pending: V41HCPost | None,
     *,
     hc_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    packed_weight: torch.Tensor | None,
     norm: RMSNorm,
     hc_norm_eps: float,
     hc_eps: float,
@@ -2416,6 +2507,26 @@ def _v41_hc_post_pre(
             pending.reduce_group,
         )
         return residual, x, None, None
+    if packed_weight is not None:
+        _, scale, base = hc_weights
+        shifted = try_mhc_decode_boundary(
+            pending.x,
+            residual,
+            pre_mix,
+            pending.post,
+            pending.comb,
+            packed_weight,
+            scale,
+            base,
+            hc_norm_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm.weight,
+            norm.variance_epsilon,
+        )
+        if shifted is not None:
+            residual, x, pre, post, comb = shifted
+            return residual, x, (pre, post, comb), None
     if not prefer_overlap:
         join = (
             try_mhc_shifted_post_pre_norm_quantize_fp8
@@ -2444,7 +2555,7 @@ def _v41_hc_post_pre(
 class DeepseekV41DecoderLayer(nn.Module):
     """Consume the previous HC post and leave this FFN's post to the next input.
 
-    Decode selects communication fusion, local coefficient overlap, then
+    Decode selects communication fusion, packed mHC, local coefficient overlap, then
     MegaMHC. Prefill and mixed batches select MegaMHC before local operations,
     with coefficient overlap available only for the FFN.
     Ordinary reduction stays inside the producer's stream fork. Only admitted
@@ -2524,6 +2635,29 @@ class DeepseekV41DecoderLayer(nn.Module):
                 )
                 param.weight_loader = default_weight_loader
                 self.register_parameter(f"hc_{name}_{suffix}", param)
+        self.register_buffer("hc_attn_packed_weight", None, persistent=False)
+        self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+
+    def prepare_decode_mhc_weights(self) -> None:
+        # The packed join reads BF16 and changes the mixer's reduction order.
+        if (
+            self.ffn_norm.weight.dtype != torch.bfloat16
+            or global_server_args_dict["disaggregation_mode"] == "prefill"
+            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            return
+        # Stage starts and Engram consume a materialized residual.
+        if self.engram is None and self.layer_id not in (
+            0,
+            self.ced_decoder_start,
+            self.ced_decoder_start + 1,
+        ):
+            self.hc_attn_packed_weight = prepare_mhc_decode_weight(
+                self.hc_attn_fn, self.hc_sinkhorn_iters, out=self.hc_attn_packed_weight
+            )
+        self.hc_ffn_packed_weight = prepare_mhc_decode_weight(
+            self.hc_ffn_fn, self.hc_sinkhorn_iters, out=self.hc_ffn_packed_weight
+        )
 
     def forward(
         self,
@@ -2600,6 +2734,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             pre_mix,
             pending_post,
             hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
             norm=self.attn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
@@ -2686,6 +2825,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.attn.mapping.attn.head_tp_group if defer_attn else None,
             ),
             hc_weights=(self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base),
+            packed_weight=(
+                self.hc_ffn_packed_weight
+                if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
+                else None
+            ),
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
@@ -3011,6 +3155,7 @@ class DeepseekV41Model(nn.Module):
         ):
             raise ValueError("V4.1 layer count and compression ratios disagree")
         self.config, self.mapping = config, mapping
+        self.expert_placement = get_global_expert_location_metadata()
         self.pp_start_layer, self.pp_end_layer = 0, config.num_hidden_layers
         self.engram_hash = None
         self.dspark_capture_layers = ()
@@ -3042,6 +3187,11 @@ class DeepseekV41Model(nn.Module):
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:
             engram_storage = resolve_engram_host_alloc(mapping.attn.tp_size)
+        self.engram_host_layout: str | None = (
+            engram_storage.layout
+            if isinstance(engram_storage, EngramHostAlloc)
+            else None
+        )
         self.aux_stream = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
         )
@@ -3720,8 +3870,119 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
         return logits
 
 
+# The LM head group's Iris word MAX and pull exchange, shared by the target
+# and its DSpark draft, which prepare the same group in turn. Keyed by the
+# Iris backend holding them, so a replaced global backend prepares afresh.
+_IRIS_GREEDY_EXCHANGES: WeakKeyDictionary[
+    object, dict[Group, tuple[object | None, object]]
+] = WeakKeyDictionary()
+
+
+def _prepare_iris_greedy_exchange(
+    group: Group, *, word_max_rows: int, exchange_bytes: int
+) -> bool:
+    """Take the LM head group's greedy exchanges off RCCL on CDNA4.
+
+    Installs an Iris word MAX of ``word_max_rows`` int64 keys for the
+    vocab-parallel argmax (``VocabParallelArgmax``) and an Iris pull exchange
+    of ``exchange_bytes`` for the DSpark greedy walk's candidate gather
+    (``sample_dspark_block_greedy``). Both move int64 words exactly, so the
+    tokens are those of the RCCL MAX all-reduce and all-gather they replace;
+    larger calls keep RCCL. Collective over ``group``: every rank calls it at
+    the same point, before cache planning and graph capture.
+
+    Returns:
+        Whether the group's exchanges are prepared.
+    """
+    if not current_platform().is_cdna4 or len(group) <= 1:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend) or not backend.prepare_all_reduce_runtime(
+        group, torch.bfloat16
+    ):
+        return False
+    prepared_groups = _IRIS_GREEDY_EXCHANGES.setdefault(backend.iris, {})
+    prepared = prepared_groups.get(group)
+    if prepared is not None:
+        word_max, exchange = prepared
+        if exchange.max_bytes < exchange_bytes or (
+            word_max is not None
+            and word_max.max_rows < min(word_max_rows, word_max.MAX_ROWS)
+        ):
+            raise RuntimeError("Cannot grow a prepared DSv4.1 Iris greedy exchange")
+        return True
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+        IrisPullExchange,
+    )
+    from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_lamport_word_max_supported,
+        prepare_iris_lamport_word_max,
+    )
+
+    all_reduce = backend.iris.state(group, torch.bfloat16)
+    word_max = None
+    if word_max_rows > 0 and iris_lamport_word_max_supported(len(group)):
+        word_max = prepare_iris_lamport_word_max(
+            all_reduce, min(word_max_rows, LamportWordMax.MAX_ROWS)
+        )
+        backend.iris.install_word_max(group, word_max)
+    exchange = IrisPullExchange(all_reduce.peers, max(exchange_bytes, 16))
+    all_reduce.peers.finish_prepare()
+    backend.iris.install_pull_exchange(group, exchange)
+    prepared_groups[group] = (word_max, exchange)
+    word_max_rows = None if word_max is None else word_max.max_rows
+    logger.info(
+        f"V4.1 Iris greedy exchanges prepared on group {group}: word max "
+        f"{word_max_rows} rows, pull exchange {exchange.max_bytes} bytes"
+    )
+    return True
+
+
+def _v41_greedy_exchange_sizes(local_vocab: int) -> tuple[int, int]:
+    """Word MAX rows and pull exchange bytes of the largest greedy step.
+
+    The target's greedy verify argmax reduces one int64 key per verify row;
+    the DSpark walk gathers one int64 per candidate tile and request, for a
+    request count rounded up to even (see ``sample_dspark_block_greedy``).
+    The request bound covers the drafter's workspace (``max_num_seqs`` per
+    DP rank).
+    """
+    from tokenspeed_kernel.ops.sampling.triton import dspark_block_candidate_tiles
+
+    requests = _decode_requests()
+    tiles = dspark_block_candidate_tiles(local_vocab)
+    return _decode_all_reduce_rows(), (requests + requests % 2) * tiles * 8
+
+
 class DeepseekV41ForCausalLM(BaseCausalLM):
     """V4.1 language and vision model with strict checkpoint coverage."""
+
+    supports_expert_placement = True
+    # MegaMoE dispatches rank-local attention rows itself.
+    expert_placement_local_rows = True
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        """Return contiguous expert weight and scale slot views.
+
+        Each layer maps to its gate/up weights and scales, then its down weights
+        and scales. The processed weights use MXFP4 and the scales use UE8M0.
+        The views share storage with the strided tensors used by captured
+        kernels, so overwriting a slot updates those kernels' inputs.
+        """
+        return {
+            layer.ffn.layer_index: (
+                layer.ffn.experts.w13_weight.data,
+                layer.ffn.experts.w13_weight_scale.data,
+                layer.ffn.experts.w2_weight.data,
+                layer.ffn.experts.w2_weight_scale.data,
+            )
+            for layer in self.model.layers
+        }
 
     model_cls = DeepseekV41Model
     logits_processor_cls = _DeepseekV41LogitsProcessor
@@ -3768,6 +4029,46 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def initialize_engram(self, tokenizer) -> None:
         if self.model is not None:
             self.model.initialize_engram(tokenizer)
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Prepare the model's communication before cache sizing and capture.
+
+        Sizes the decode all-reduce buffers first: the greedy exchanges then
+        create the LM head group's Iris state, which cannot grow afterwards.
+        """
+        prepared = False
+        if self.model is not None:
+            prepared = prepare_v41_all_reduce_buffers(
+                self.mapping, int(self.model.config.hidden_size), max_num_tokens
+            )
+        return self._prepare_v41_greedy_exchanges() or prepared
+
+    def _prepare_v41_greedy_exchanges(self) -> bool:
+        """Prepare the LM head group's Iris greedy exchanges.
+
+        The target's greedy argmax and the DSpark draft's greedy walk then
+        reduce and gather their int64 words through Iris rather than RCCL.
+        A no-op off CDNA4, for a replicated head and for a single-rank head.
+        """
+        lm_head, logits_processor = self.lm_head, self.logits_processor
+        if (
+            not current_platform().is_cdna4
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or logits_processor is None
+            or logits_processor.tp_group is None
+            or len(logits_processor.tp_group) <= 1
+        ):
+            return False
+        # The walk's tiles follow the Markov projection's local vocabulary,
+        # which the drafter checks equals this head's.
+        word_max_rows, exchange_bytes = _v41_greedy_exchange_sizes(
+            int(lm_head.num_embeddings_per_partition)
+        )
+        return _prepare_iris_greedy_exchange(
+            logits_processor.tp_group,
+            word_max_rows=word_max_rows,
+            exchange_bytes=exchange_bytes,
+        )
 
     def get_ngram_hash_parameters(self):
         """Borrow immutable hash constants for fused runtime input preparation."""
@@ -3914,11 +4215,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     "weight_scale",
                 ):
                     raise ValueError(f"Unsupported V4.1 expert parameter: {name}")
+                rank = self.mapping.moe.ep_rank
                 count = self.model.config.n_routed_experts // self.mapping.moe.ep_size
-                for expert in range(
-                    self.mapping.moe.ep_rank * count,
-                    (self.mapping.moe.ep_rank + 1) * count,
-                ):
+                local = range(rank * count, (rank + 1) * count)
+                if self.model.expert_placement is not None:
+                    local = self.model.expert_placement.local_slot_logical_experts(
+                        int(prefix.split(".")[1]), rank
+                    )
+                for expert in local:
                     for shard in ("w1", "w3") if projection == "w13" else ("w2",):
                         field = "scale" if suffix == "weight_scale" else "weight"
                         targets[f"{prefix}.experts.{expert}.{shard}.{field}"] = (
@@ -4054,6 +4358,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         params = dict(self.named_parameters())
         targets = self._checkpoint_targets()
         config = self.model.config
+        placement = self.model.expert_placement
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params,
             expert_schema=ExpertCheckpointSchema(
@@ -4064,7 +4369,12 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 extra_names={},
             ),
             fused_schema=None,
-            num_experts=config.n_routed_experts,
+            num_experts=(
+                config.n_routed_experts
+                if placement is None
+                else placement.num_physical_experts
+            ),
+            expert_placement=placement,
             ep_rank=self.mapping.moe.ep_rank,
             ep_size=self.mapping.moe.ep_size,
             fused_gate_up_as_w13=False,
@@ -4113,11 +4423,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     raise TypeError(
                         f"{raw_name}: expected packed FP4/E8M0, got {tensor.dtype}"
                     )
-                local_count = config.n_routed_experts // self.mapping.moe.ep_size
-                if expert_id // local_count != self.mapping.moe.ep_rank:
+                # Use numeric IDs for ownership and require the original local key to match exactly.
+                canonical = (
+                    f"layers.{layer_id}.ffn.experts.{expert_id}.{expert[3]}.{expert[4]}"
+                )
+                if canonical not in targets:
                     skipped["remote_expert"] += 1
                     continue
-                if name not in targets:
+                if name != canonical:
                     raise ValueError(f"Unexpected V4.1 expert tensor: {raw_name}")
                 tensor = tensor.view(torch.uint8)
                 ffn = self.model.layers[layer_id].ffn
@@ -4272,6 +4585,21 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             elif isinstance(module, DeepseekV41Attention):
                 module.prepare_output_projections()
                 module.prepare_fused_decode()
+            elif isinstance(module, DeepseekV41DecoderLayer):
+                module.prepare_decode_mhc_weights()
+            elif isinstance(module, DeepseekV41Engram):
+                module.prepare_mxfp8_rows(sync=False)
+        if (
+            self.model is not None
+            and self.model.config.engram_layer_ids
+            and self.model.engram_host_layout == "shared"
+            and torch.cuda.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            # One barrier after all Engram layers instead of per-layer barriers
+            # so ranks owning different Engram subsets cannot deadlock.
+            torch.distributed.barrier()
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded

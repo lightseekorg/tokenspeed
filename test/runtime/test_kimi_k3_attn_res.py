@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.residual import attn_res_fwd  # noqa: E402
 from tokenspeed_kernel.ops.residual.torch import torch_attn_res_fwd  # noqa: E402
 
 from tokenspeed.runtime.layers.layernorm import RMSNorm  # noqa: E402
+from tokenspeed.runtime.layers.linear import ReplicatedLinear  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3  # noqa: E402
 
 _HIDDEN = 64
@@ -83,6 +84,44 @@ def _bind_dense_mlp(layer):
 
 
 class TestAttnResTests:
+    def test_attn_res_fold_rewrites_its_products_in_place(self):
+        layer = kimi_k3.KimiLinearDecoderLayer.__new__(kimi_k3.KimiLinearDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.self_attention_res_norm = RMSNorm(_HIDDEN, eps=_EPS)
+        layer.mlp_res_norm = RMSNorm(_HIDDEN, eps=_EPS)
+        layer.self_attention_res_proj = ReplicatedLinear(_HIDDEN, 1, bias=False)
+        layer.mlp_res_proj = ReplicatedLinear(_HIDDEN, 1, bias=False)
+        layer._attn_wp = None
+        layer._mlp_wp = None
+
+        def load(seed):
+            torch.manual_seed(seed)
+            with torch.no_grad():
+                for module in (
+                    layer.self_attention_res_norm,
+                    layer.mlp_res_norm,
+                    layer.self_attention_res_proj,
+                    layer.mlp_res_proj,
+                ):
+                    module.weight.uniform_(0.5, 1.5)
+            layer.fold_attn_res_weights()
+            return [
+                (norm.weight.float() * proj.weight.reshape(-1).float()).to(
+                    torch.bfloat16
+                )
+                for norm, proj in (
+                    (layer.self_attention_res_norm, layer.self_attention_res_proj),
+                    (layer.mlp_res_norm, layer.mlp_res_proj),
+                )
+            ]
+
+        load(0)
+        attn_wp, mlp_wp = layer._attn_wp, layer._mlp_wp
+        # A live update re-derives into the tensors captured graphs read.
+        expected = load(1)
+        assert layer._attn_wp is attn_wp and layer._mlp_wp is mlp_wp
+        assert torch.equal(attn_wp, expected[0]) and torch.equal(mlp_wp, expected[1])
+
     def test_batched_iris_reduce_consumes_attnres_combine(self):
 
         import tokenspeed.runtime.models.kimi_k3_comm as kimi_k3_comm

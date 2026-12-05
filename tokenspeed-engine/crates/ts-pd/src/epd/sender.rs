@@ -203,8 +203,9 @@ struct Room {
     /// The job retired and every session was told success.
     succeeded: bool,
     /// Sessions whose native writes may still access their destinations and
-    /// the shared source. Other sessions can acknowledge cancellation.
-    uncertain: HashSet<String>,
+    /// the shared source, with when they became uncertain. Other sessions can
+    /// acknowledge cancellation.
+    uncertain: HashMap<String, Instant>,
     concluded: bool,
     cancellation_replies: Vec<TransferInfo>,
 }
@@ -220,7 +221,7 @@ impl Room {
             sending: false,
             cancelled: false,
             succeeded: false,
-            uncertain: HashSet::new(),
+            uncertain: HashMap::new(),
             concluded: false,
             cancellation_replies: Vec::new(),
         }
@@ -281,6 +282,7 @@ struct State {
     /// until sender teardown because control messages have no lifetime bound.
     retired: HashMap<(String, RetirementTarget), u64>,
     concluded: Vec<u64>,
+    unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl State {
@@ -385,7 +387,7 @@ impl Shared {
             );
         }
         let entry = state.rooms.get_mut(&info.room).expect("matched room");
-        if entry.sending || entry.uncertain.contains(&info.session_id) {
+        if entry.sending || entry.uncertain.contains_key(&info.session_id) {
             if !entry.cancellation_replies.contains(&info) {
                 entry.cancellation_replies.push(info);
             }
@@ -473,9 +475,65 @@ impl Shared {
         for room in expired {
             self.fail(&mut state, room, "EPD rendezvous timed out", true, true);
         }
+        let mut forced_replies = Vec::new();
+        if let Some(timeout) = state.unsafe_retirement_timeout {
+            let mut to_retire = Vec::new();
+            let mut to_conclude = Vec::new();
+            for (&room, entry) in &mut state.rooms {
+                if entry.sending || entry.uncertain.is_empty() {
+                    continue;
+                }
+                let expired_sessions: Vec<String> = entry
+                    .uncertain
+                    .iter()
+                    .filter(|(_, since)| now.saturating_duration_since(**since) >= timeout)
+                    .map(|(session, _)| session.clone())
+                    .collect();
+                if expired_sessions.is_empty() {
+                    continue;
+                }
+                for session in &expired_sessions {
+                    entry.uncertain.remove(session);
+                    if let Some(info) = entry.infos.get(session) {
+                        to_retire.push(info.clone());
+                    }
+                }
+                let (pending, ready): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut entry.cancellation_replies)
+                        .into_iter()
+                        .partition(|info| entry.uncertain.contains_key(&info.session_id));
+                entry.cancellation_replies = pending;
+                forced_replies.extend(ready);
+                if entry.uncertain.is_empty() {
+                    to_conclude.push(room);
+                }
+            }
+            if !to_retire.is_empty() || !to_conclude.is_empty() {
+                let sample_rooms: Vec<u64> = to_conclude.iter().copied().take(8).collect();
+                for info in &to_retire {
+                    state.retire(info);
+                }
+                for room in &to_conclude {
+                    state.conclude(*room);
+                }
+                tracing::warn!(
+                    rank = self.engine_rank,
+                    stage = "epd_send",
+                    timeout_secs = timeout.as_secs_f64(),
+                    retired_sessions = to_retire.len(),
+                    concluded_rooms = to_conclude.len(),
+                    ?sample_rooms,
+                    "event=ts_transfer_retirement_forced force-retiring uncertain EPD send room(s) after unsafe retirement timeout"
+                );
+            }
+        }
         state
             .rooms
             .retain(|_, entry| entry.begun || !entry.cancelled || entry.sending);
+        drop(state);
+        for info in forced_replies {
+            self.reply(&info, None);
+        }
     }
 
     /// Record retirement per destination: a failed sibling cannot invalidate
@@ -557,20 +615,22 @@ impl Shared {
             .get_mut(&job.chunk.room)
             .expect("job owns its room");
         entry.sending = false;
-        entry.uncertain.extend(
-            job.infos
-                .iter()
-                .zip(&job.safe)
-                .filter(|(_, safe)| !**safe)
-                .map(|(info, _)| info.session_id.clone()),
-        );
+        let now = Instant::now();
+        for (info, safe) in job.infos.iter().zip(&job.safe) {
+            if !*safe {
+                entry
+                    .uncertain
+                    .entry(info.session_id.clone())
+                    .or_insert(now);
+            }
+        }
         let success = job.outcome.is_ok() && !entry.cancelled;
         if success {
             entry.succeeded = true;
         }
         let (pending, replies): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.cancellation_replies)
             .into_iter()
-            .partition(|info| entry.uncertain.contains(&info.session_id));
+            .partition(|info| entry.uncertain.contains_key(&info.session_id));
         entry.cancellation_replies = pending;
         for (info, safe) in job.infos.iter().zip(&job.safe) {
             if *safe {
@@ -675,7 +735,10 @@ impl Sender {
             transport,
             engine_rank: config.peer.engine_rank,
             bootstrap_timeout: config.bootstrap_timeout,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
+                ..State::default()
+            }),
             metrics,
         });
         let mut queues = Vec::with_capacity(config.transfer_workers.max(1));

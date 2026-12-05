@@ -26,15 +26,24 @@ import enum
 from collections.abc import Sequence
 
 import torch
+from tokenspeed_kernel.ops.moe import moe_topk
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
+from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
 
 from tokenspeed.runtime.execution.forward_step import (
     get_is_capture_mode,
     get_is_cuda_graph_phase,
 )
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.moe.expert import MoELayer
-from tokenspeed.runtime.layers.moe.topk import TopK
+from tokenspeed.runtime.layers.moe.topk import (
+    StandardTopKOutput,
+    TopK,
+    TopKOutput,
+    TopKOutputFormat,
+)
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 
@@ -43,6 +52,16 @@ class MoEBlockFusion(enum.Enum):
 
     # One epilogue reduces the routed rows and adds the shared output.
     FINALIZE_ADD_SHARED = "finalize_add_shared"
+    # One kernel computes the router logits and selects the experts (biased
+    # sigmoid routing over a plain linear router).
+    ROUTER_TOPK = "router_topk"
+    # The routed experts' launch runs the MXFP4 shared expert as one more
+    # expert and adds its output (``MoELayer.fuse_shared_expert``).
+    SHARED_EXPERT_IN_ROUTED = "shared_expert_in_routed"
+    # The fused all-reduce + residual + RMSNorm after the block finalizes the
+    # routed experts' deferred per-route outputs as it reads them
+    # (``MoEBlock.forward_deferred_combine``).
+    COMBINE_IN_ALLREDUCE = "combine_in_allreduce"
 
 
 class MoEBlock(nn.Module):
@@ -52,8 +71,9 @@ class MoEBlock(nn.Module):
     expert, which fixes their parallel layout and quantization; the routed
     and shared outputs are partial sums the caller reduces. Under CUDA graphs
     the shared expert runs on ``alt_stream`` beside the router and routed
-    experts. ``fusions`` lists the fused kernels validated for the model,
-    since each rounds differently from the separate kernels.
+    experts (on HIP after them, see ``StreamFork``). ``fusions`` lists the
+    fused kernels validated for the model, since each rounds differently from
+    the separate kernels.
     """
 
     def __init__(
@@ -72,10 +92,90 @@ class MoEBlock(nn.Module):
         self.topk = topk
         self.stream_fork = StreamFork(alt_stream)
         self.finalize_add_shared = MoEBlockFusion.FINALIZE_ADD_SHARED in fusions
+        config = topk.topk_config
+        # Per call a fused router kernel must still serve the batch shape.
+        self.router_topk_fused = (
+            MoEBlockFusion.ROUTER_TOPK in fusions
+            and config.uses_sigmoid_bias_topk
+            and config.custom_routing_function is None
+            and (config.output_format or TopKOutputFormat.STANDARD)
+            == TopKOutputFormat.STANDARD
+            and not topk.simulate_routing
+            and experts.supports_precomputed_topk
+        )
+        self.fuse_shared_expert_in_routed = (
+            MoEBlockFusion.SHARED_EXPERT_IN_ROUTED in fusions
+            and shared_experts is not None
+        )
+        # Set once the routed launch took the shared expert after loading.
+        self.shared_expert_fused = False
+        self.combine_in_allreduce = MoEBlockFusion.COMBINE_IN_ALLREDUCE in fusions
 
     def router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The ``[tokens, experts]`` router logits for ``hidden_states``."""
         return self.gate(hidden_states)
+
+    def fused_router_topk_output(
+        self, hidden_states: torch.Tensor, prepared_routing: object | None
+    ) -> StandardTopKOutput | None:
+        """Top-k from one router GEMM and top-k kernel, when one serves the batch.
+
+        The kernel rounds the logits to the router weight's dtype like the
+        separate GEMM, and fills ``prepared_routing`` (the experts' routing
+        buffers, or None) in the same launch; None leaves routing to the
+        router and top-k modules.
+        """
+        config = self.topk.topk_config
+        try:
+            topk_weights, topk_ids = moe_topk(
+                None,
+                config.top_k,
+                "sigmoid",
+                "topk",
+                config.renormalize,
+                config.routed_scaling_factor,
+                correction_bias=config.correction_bias,
+                topk_indices_dtype=config.topk_indices_dtype,
+                topk_weights_dtype=config.topk_weights_dtype,
+                hidden_states=hidden_states,
+                gate_weight=self.gate.weight,
+                prepared_routing=prepared_routing,
+            )
+        except NoKernelFoundError:
+            return None
+        return StandardTopKOutput(topk_weights, topk_ids, None)
+
+    def process_weights_after_loading(self, module: nn.Module) -> None:
+        """Hand an MXFP4 shared expert to the routed launch when it can run it.
+
+        Loaders visit this block before its children, so the shared expert's
+        weights are still in checkpoint order; the routed kernel re-lays them
+        out in place and the shared expert's own forward is no longer used
+        (``post_load_transformed_modules`` then lists the block, so in-place
+        checkpoint reloads are refused).
+        """
+        if (
+            not self.fuse_shared_expert_in_routed
+            or self.shared_expert_fused
+            or self.experts.plan.get("fuse_shared_expert") is None
+        ):
+            return
+        gate_up = self.shared_experts.gate_up_proj
+        down = self.shared_experts.down_proj
+        if (
+            not isinstance(gate_up.quant_method, Mxfp4LinearMethod)
+            or not isinstance(down.quant_method, Mxfp4LinearMethod)
+            or gate_up.mxfp4_linear_weight is not None
+            or down.mxfp4_linear_weight is not None
+        ):
+            return
+        self.experts.process_weights_after_loading(self.experts)
+        self.shared_expert_fused = self.experts.fuse_shared_expert(
+            gate_up.weight.data,
+            gate_up.weight_scale.data,
+            down.weight.data,
+            down.weight_scale.data,
+        )
 
     def get_moe_routed_weights(self) -> list[torch.Tensor]:
         """The routed experts' slot tensors, ``[num_local, ...]`` each."""
@@ -85,6 +185,82 @@ class MoEBlock(nn.Module):
             if name not in ["correction_bias"] and "shared_experts" not in name
         ]
 
+    def route(self, hidden_states: torch.Tensor) -> tuple[TopKOutput, object | None]:
+        """The top-k of ``hidden_states`` and the experts' prepared routing.
+
+        The fused router also does the experts' routing launch when the
+        experts take prepared routing for this batch; otherwise the prepared
+        routing is None.
+        """
+        num_tokens = hidden_states.shape[0]
+        if self.router_topk_fused and num_tokens > 0:
+            routing_prepared = self.experts.prepare_routing(num_tokens)
+            topk_output = self.fused_router_topk_output(hidden_states, routing_prepared)
+            if topk_output is not None:
+                return topk_output, routing_prepared
+        router_logits = self.router_logits(hidden_states)
+        if num_tokens > 0:
+            return self.topk(hidden_states, router_logits), None
+        empty = self.topk.empty_topk_output(
+            hidden_states.device,
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+        )
+        return empty, None
+
+    def defers_combine(self, num_tokens: int) -> bool:
+        """Whether ``forward_deferred_combine`` serves a batch of this size.
+
+        The fused all-reduce computes the experts' own finalize only for
+        token-order deferred routes whose finalize is the slot-order sum
+        (``MoELayer.deferred_finalize_is_slot_sum``), and needs the shared
+        expert, if any, inside the routed launch.
+        """
+        return (
+            self.combine_in_allreduce
+            and num_tokens > 0
+            and self.experts.deferred_finalize_is_slot_sum
+            and self.experts.deferred_output_is_token_order
+            and (self.shared_experts is None or self.shared_expert_fused)
+        )
+
+    def forward_deferred_combine(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> DeferredMoECombine:
+        """``forward``, leaving the finalize to the fused all-reduce after it.
+
+        For a caller whose next step is a fused all-reduce + residual +
+        RMSNorm (``CommManager.input_reduce_norm`` / ``final_norm``), which
+        finalizes the experts' deferred routes as it reads them. Requires
+        ``defers_combine``.
+        """
+        topk_output, routing_prepared = self.route(hidden_states)
+        route_outputs, route_weights, row_map = self.experts(
+            hidden_states=hidden_states,
+            topk_output=topk_output,
+            num_global_tokens=num_global_tokens,
+            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            do_finalize=False,
+            routing_prepared=routing_prepared,
+        )
+        if row_map is not None:
+            raise RuntimeError(
+                "a deferred MoE finalize needs token-order routes with every row "
+                "defined"
+            )
+        # A shared expert in the routed launch adds its rows after the routes.
+        num_routes = hidden_states.shape[0] * self.experts.top_k
+        return DeferredMoECombine(
+            route_outputs=route_outputs[:num_routes],
+            route_weights=route_weights,
+            shared_outputs=(
+                route_outputs[num_routes:] if self.shared_expert_fused else None
+            ),
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -93,8 +269,11 @@ class MoEBlock(nn.Module):
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         # Checked per call: a model may disable deferral after construction.
+        # A routed launch that took the shared expert finalizes its rows itself.
         deferred = (
-            self.finalize_add_shared and self.experts.supports_deferred_cuda_finalize
+            self.finalize_add_shared
+            and self.experts.supports_deferred_cuda_finalize
+            and not self.shared_expert_fused
         )
 
         # Warm the shared-expert branch serially on its capture stream, then
@@ -102,15 +281,7 @@ class MoEBlock(nn.Module):
         with self.stream_fork.scope(
             enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
         ) as fork:
-            router_logits = self.router_logits(hidden_states)
-            if num_tokens > 0:
-                topk_output = self.topk(hidden_states, router_logits)
-            else:
-                topk_output = self.topk.empty_topk_output(
-                    hidden_states.device,
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                )
+            topk_output, routing_prepared = self.route(hidden_states)
 
             routed_output = self.experts(
                 hidden_states=hidden_states,
@@ -118,11 +289,16 @@ class MoEBlock(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not deferred,
+                routing_prepared=routing_prepared,
             )
 
             shared_output = None
             with fork.branch():
-                if self.shared_experts is not None and num_tokens > 0:
+                if (
+                    self.shared_experts is not None
+                    and not self.shared_expert_fused
+                    and num_tokens > 0
+                ):
                     shared_output = self.shared_experts(hidden_states)
 
         if deferred:

@@ -20,7 +20,7 @@
 
 """CuTe DSL MLA value projection for NVIDIA Blackwell.
 
-Registers the vendored Kimi-K3.1 decode value projection (``MlaValue``) for
+Registers the headwise BF16 value projection for
 ``mla_project_value``: one launch projects the absorbed latent through ``w_vc``
 and, when gated, multiplies by the sigmoid gate, instead of a batched GEMM and
 ``sigmoid_mul``. It takes the latent-contiguous ``w_vc`` the absorbed decode
@@ -117,7 +117,8 @@ def cute_dsl_mla_project_value(
     """Project each head's values and apply the optional sigmoid gate.
 
     Computes ``out = bf16(attention @ weight)`` per head, times
-    ``sigmoid(gate)`` when a gate is given.
+    ``sigmoid(gate)`` when a gate is given. Dispatches between warp MMA and
+    persistent GEMM using the row count, local head count and device SM count.
 
     Args:
         attention: ``[batch, heads, 512]`` BF16 absorbed values with unit inner
@@ -233,6 +234,15 @@ class DcpValueTail:
 
         Only sizes, dtypes and the LSE's unit inner stride decide, which every
         rank of a call shares.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` attention
+                partials for every rank's heads, with ``rows`` > 0.
+            lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
+                partials, with unit inner stride.
+
+        Returns:
+            True when :meth:`merge` takes these inputs.
         """
         box = self.mailbox
         return (
@@ -253,7 +263,17 @@ class DcpValueTail:
         and ``combine_dcp_attention_partials``. More rows than the mailbox
         holds (a prefill's) stream through it in launches of its capacity.
         Calls share the mailbox with :meth:`__call__`; every rank of the group
-        makes the same calls, see :meth:`serves_merge`.
+        makes the same calls; see :meth:`serves_merge`.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` partials that
+                :meth:`serves_merge` accepts.
+            lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
+                partials.
+
+        Returns:
+            A new contiguous BF16 ``[rows, heads, 512]`` merged latent for
+            this rank's heads.
 
         Raises:
             ValueError: If a stride or an alignment is one the kernel cannot
@@ -307,7 +327,7 @@ def create_dcp_value_tail(
         ``cute_dsl_mla_project_value``, which SM107's ``mla_project_value``
         does not run.
     """
-    from tokenspeed_kernel.ops.communication.fabric import multicast_reachable
+    from tokenspeed_kernel.ops.communication.fabric import symm_mem_reachable
 
     degree = group.size()
     local_ok = (
@@ -325,7 +345,7 @@ def create_dcp_value_tail(
     )
     if local_ok:
         # A rendezvous over hosts the fabric cannot map would hang.
-        local_ok = multicast_reachable(group)
+        local_ok = symm_mem_reachable(group)
     if local_ok:
         # Imported before the vote: a rank failing after it would strand its peers.
         try:

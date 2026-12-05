@@ -54,6 +54,16 @@ and the receiver polls until no marker remains, restores the markers, and
 advances a three-stage counter. Fusions sharing the one-shot mailbox keep its
 per-512-element stage counters; the TP8 two-shot owns its mailboxes and
 counters.
+On gfx1250, generic BF16 all-reduces at TP2, TP4 and TP8 own such a mailbox,
+sized from the prepared capacities up to 2688 KiB, the measured crossover with
+RCCL. Staged and producer-direct payloads of whole 512-element tiles within it
+reduce through Lamport, and larger producer-direct payloads keep the pull. The
+choice depends only on the payload size, so every rank picks the same protocol.
+The wave32 Lamport poll uses one wave per workgroup. The pull
+reads peer memory, which is slow across trays, so for a group spanning trays
+`AutoBackend` hands out producer-direct outputs only while the mailbox serves
+the payload. Other payloads stay ordinary tensors and take the ordinary
+all-reduce route, which is RCCL past the staged limit.
 The TP8 two-shot's phases are device functions taking the stage, so a fused
 kernel that produces the partials itself reuses its mailbox layout and
 reduction. Muse's sliding attention tail does this: in one launch, attention
@@ -61,6 +71,14 @@ splits compute the rows, o_proj senders push straight into the
 reduce-scatter slots, and other workgroups reduce, all-gather and finish the
 attention boundary. The tail uses its own region, with each workgroup's epoch
 as the stage.
+Muse's TP4 attention boundary past the one-shot push's rows, up to the
+two-shot's last row (whole rows a rank), takes the same route without the
+attention part: one launch whose sender programs run the two-shot's tile steps
+unchanged and whose last programs, one per row, wait for their reduced row in
+the all-gather slots and apply the boundary. It is bitwise equivalent to the
+two-shot followed by the Triton boundary, and uses its own region and
+per-sender / per-row stage words, so the plain two-shot's counters stay
+untouched.
 
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
@@ -172,6 +190,9 @@ distributed initialization, decides whether one heap can map every rank: a
 world on one host can, and across hosts only gfx1250 with every GPU in one
 fabric domain. Hosts are told apart by boot id, and the hostnames Iris uses
 must group ranks the same way. Context creation refuses a world it cannot map.
+Across hosts in a mapped world, Iris serves all-reduces and their
+producer-direct outputs. Column all-gathers stay off Iris there: they are
+unvalidated across the gfx1250 fabric.
 
 The heap is built on the caller's current GPU, not on Iris's rank % visible
 GPUs, so ranks may start past GPU 0.

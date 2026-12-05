@@ -115,9 +115,7 @@ class _KDA:
         # RuntimeStates.stopped, as the executor binds it: a test marks the
         # slot of a request whose round ends it, before that round's commit.
         self.stopped = torch.zeros(16, dtype=torch.bool, device="cuda")
-        # The executor's per-row request ends (sized like its max_bs).
-        self.request_ends = torch.zeros(8, dtype=torch.int32, device="cuda")
-        self.backend.bind_request_stop_flags(self.stopped, self.request_ends)
+        self.backend.bind_request_stop_flags(self.stopped)
         self.backend.init_cuda_graph_state(max_bs=8)
         self.backend.preallocate_verify_workspace(8, width)
         generator = torch.Generator(device="cpu").manual_seed(107)
@@ -659,10 +657,10 @@ def test_the_checkpoint_published_at_finish_holds_the_state_its_key_names(
         output_length=width,
         device="cuda",
     )
-    # As the executor does: the decode commit reads the epilogue's stop flags
-    # and reports a row whose deferred state it could not complete.
+    # As the executor does: the decode commit reads the epilogue's stop flags,
+    # and apply_stop_conditions writes per-row request_ends for the control plane.
     request_ends = torch.zeros(8, dtype=torch.int32, device="cuda")
-    actual.backend.bind_request_stop_flags(runtime.stopped, request_ends)
+    actual.backend.bind_request_stop_flags(runtime.stopped)
     commit = _Commit()
     prompt = list(range(4))
     criteria = StopCriteria(stop_token_ids=(_STOP,), token_limit=len(prompt) + 40)

@@ -31,6 +31,7 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
@@ -41,6 +42,9 @@ import torch.multiprocessing as mp
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 from ci_system.ci_register import register_cuda_ci
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
 
 register_cuda_ci(est_time=120, suite="runtime-2gpu")
 
@@ -103,7 +107,7 @@ def _leaf(rank: int, *, kvp: bool, dtype, queries: int, draft: bool, blocks: int
     return leaf
 
 
-def _prepare_value_tail(group: tuple[int, ...], rows: int) -> None:
+def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
     """Prepare the group's decode exchange and value tail like device setup."""
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
@@ -119,6 +123,7 @@ def _prepare_value_tail(group: tuple[int, ...], rows: int) -> None:
     comm.prepare_decode_exchange(
         group, 120, value_heads=_HEADS, decode_rows=rows, float_words=False
     )
+    return comm._VALUE_TAILS[group]
 
 
 def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
@@ -180,10 +185,17 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
             q, None, None, layer, None, pool, batch, **projection
         )
 
+    tail = None
     if value_tail:
-        _prepare_value_tail(
+        tail = _prepare_value_tail(
             tuple(global_server_args_dict["mapping"].attn.kvp_group), rows
         )
+
+    def tail_launches() -> int:
+        """The tail's device call count: the combines it ran."""
+        torch.cuda.synchronize()
+        return 0 if tail is None else int(tail.mailbox.ctrl[0])
+
     latent = forward().view(rows, _HEADS, _LATENT)
     # A k-major weight: the tail needs a contiguous latent axis.
     k_major = torch.randn(
@@ -209,20 +221,13 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
                 ),
             )
             out = torch.full_like(expected, float("nan"))
-            with (
-                mock.patch.object(
-                    DcpValueTail,
-                    "__call__",
-                    autospec=True,
-                    side_effect=DcpValueTail.__call__,
-                ) as tail_calls,
-                mock.patch.object(
-                    DcpValueTail,
-                    "merge",
-                    autospec=True,
-                    side_effect=DcpValueTail.merge,
-                ) as merge_calls,
-            ):
+            before = tail_launches()
+            with mock.patch.object(
+                DcpValueTail,
+                "__call__",
+                autospec=True,
+                side_effect=DcpValueTail.__call__,
+            ) as tail_calls:
                 result = forward(
                     value_weight=weight, output_gate=output_gate, projected_output=out
                 )
@@ -230,8 +235,8 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
             assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), name
             fused = value_tail and name == "k-major" and projects
             assert tail_calls.call_count == int(fused), name
-            # An unfused projection follows the tail's merge.
-            assert merge_calls.call_count == int(value_tail and not fused), name
+            # The tail runs once: fused, or a merge the unfused projection follows.
+            assert tail_launches() - before == int(value_tail), name
 
     # Without a KVP merge there is nothing to project into.
     plain = _leaf(

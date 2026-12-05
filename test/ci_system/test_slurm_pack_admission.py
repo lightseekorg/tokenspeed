@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import json
 import os
 import subprocess
 import sys
@@ -25,7 +26,8 @@ from pathlib import Path
 
 import pytest
 from slurm_pack_admission import pack_started
-from slurm_submit import Task, capacity_available, parse_args
+from slurm_submit import Task, capacity_available, main, parse_args
+from test_slurm_submit import write_task
 
 
 def command(path, name, body):
@@ -61,6 +63,76 @@ def test_borrow_uses_idle_nodes_despite_pessimistic_start_estimate(
     assert capacity_available(tasks, args, estimate_start=False)
     command(tmp_path, "sinfo", "print('node-a|alloc|gpu:4')\n")
     assert not capacity_available(tasks, args, estimate_start=False)
+
+
+def test_gb200_idle_pack_uses_actual_admission(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config = write_task(repo, runner="b200-1gpu", task_type="ut")
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "add", "."], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            repo,
+            "-c",
+            "user.name=lightseek-bot",
+            "-c",
+            "user.email=243258330+lightseek-bot@users.noreply.github.com",
+            "commit",
+            "-qsm",
+            "Add test task",
+        ],
+        check=True,
+    )
+    manifest = tmp_path / "pack.json"
+    manifest.write_text(json.dumps([{"config": config, "runner": "b200-1gpu"}]))
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    submitted = tmp_path / "submitted"
+    admitted = tmp_path / "admitted"
+    command(commands, "sinfo", "print('node-a|idle|gpu:4')\n")
+    command(
+        commands,
+        "sbatch",
+        f"""import sys
+from pathlib import Path
+if '--test-only' in sys.argv:
+    print('Job 123 to start at 2999-01-01T00:00:00', file=sys.stderr)
+else:
+    Path({str(submitted)!r}).touch()
+    print('123')
+""",
+    )
+    command(
+        commands,
+        "scontrol",
+        f"""from pathlib import Path
+Path({str(admitted)!r}).touch()
+print('JobId=123 JobState=RUNNING')
+""",
+    )
+    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
+    report = tmp_path / "report"
+    args = [
+        f"--repo-root={repo}",
+        f"--task-pack={manifest}",
+        f"--artifact-root={tmp_path / 'artifacts'}",
+        f"--cache-dir={tmp_path / 'cache'}",
+        f"--report-dir={report}",
+        "--container-image=image",
+        "--require-idle",
+    ]
+    assert main(args) == 0
+    assert submitted.exists(), "idle capacity should be tried despite the forecast"
+    assert admitted.exists(), "fallback must wait for actual admission"
+    assert not (report / "availability.json").exists()
+    submitted.unlink()
+    admitted.unlink()
+    assert main([*args, "--render"]) == 0
+    assert not submitted.exists()
+    assert not admitted.exists()
 
 
 def test_concurrent_packs_share_two_node_budget(tmp_path, monkeypatch):

@@ -130,13 +130,10 @@ def _case(
     projected,
     lower_bound,
     lengths=None,
-    stamped=True,
-    corruption=None,
     graph=False,
     null_row=False,
     guard=False,
     retain_input=True,
-    stamp_capacity=None,
     arena_step=2,
     ended_rows=None,
     both_gates=False,
@@ -147,7 +144,6 @@ def _case(
     heads, dim = 1, 128
     lengths = [width] if lengths is None else lengths
     batch = len(lengths)
-    stamp_capacity = capacity if stamp_capacity is None else stamp_capacity
     pages = batch + 2
     source = torch.ones(batch, dtype=torch.int32, device="cuda")
     if not cross_page:
@@ -199,14 +195,6 @@ def _case(
     starts = torch.tensor(starts_list, device="cuda", dtype=torch.int32)
     if strided:
         starts = _arena(starts, arena_step)
-    metadata = (
-        torch.zeros(batch, 3, device="cuda", dtype=torch.int64) if stamped else None
-    )
-    stamps = (
-        torch.full((batch, stamp_capacity, 2), -1, device="cuda", dtype=torch.int64)
-        if stamped
-        else None
-    )
     source_state, source_conv = state[1].clone(), conv[1].clone()
     for round_idx, accepted in enumerate(accepted_rounds):
         tokens = starts_list[-1]
@@ -223,16 +211,6 @@ def _case(
             if projected
             else torch.randn(tokens, heads * dim, device="cuda").bfloat16()
         )
-        if stamped and batch:
-            metadata.copy_(
-                torch.tensor(
-                    [
-                        [r, 7 + round_idx, capacity - 1 + round_idx * width]
-                        for r in range(batch)
-                    ],
-                    device="cuda",
-                )
-            )
         before = state.clone()
         conv_before = conv.clone()
         old_lengths = [int(length[int(slot), 0]) for slot in slots]
@@ -273,8 +251,6 @@ def _case(
             read_indices=source,
             query_start_loc=starts,
             retained_history=history,
-            record_metadata=metadata,
-            record_stamps=stamps,
             num_heads=heads,
             head_dim=dim,
             draft_token_num=width,
@@ -292,8 +268,6 @@ def _case(
                 retained = KdaRetainedRecords(
                     original_qkv=inputs.pop("original_qkv"),
                     history=inputs.pop("retained_history"),
-                    metadata=inputs.pop("record_metadata"),
-                    stamps=inputs.pop("record_stamps"),
                     query_start_loc=inputs.pop("query_start_loc"),
                 )
                 inputs["g_raw"] = inputs.pop("raw_g")
@@ -335,10 +309,6 @@ def _case(
             capture = torch.cuda.CUDAGraph()
             with torch.cuda.graph(capture):
                 out = verify(**kwargs)
-            # Captured kernels must consume refreshed metadata in stable storage.
-            if stamped:
-                metadata[:, 1].add_(1)
-                metadata[:, 2].add_(width)
             capture.replay()
         else:
             out = verify(**kwargs)
@@ -408,25 +378,9 @@ def _case(
                 else torch.full_like(mixed[begin:end], 17)
             )
             torch.testing.assert_close(original[begin:end], target, atol=0, rtol=0)
-        if not stamped:
-            # Serving's batched commit always validates accepted stamps; the
-            # unstamped diagnostic covers verify alone.
-            return history
         records_before = [x.clone() for x in (u, key, decay)]
         dense_before = state.clone()
         counts = torch.full((batch,), accepted, device="cuda", dtype=torch.int32)
-        if corruption:
-            if corruption in ("position", "generation", "rejected"):
-                position = int(metadata[0, 2]) + (
-                    lengths[0] - 1 if corruption == "rejected" else 0
-                )
-                stamps[
-                    0, position % stamp_capacity, 1 if corruption == "generation" else 0
-                ] += 1
-            elif corruption == "slot":
-                metadata[0, 0] = stamps.shape[0]
-            elif corruption == "start":
-                metadata[0, 2] = -1
         length_before = length.clone()
         conv_before = conv.clone()
         # Serving commits all layers in one batched launch pair; commit this
@@ -482,8 +436,6 @@ def _case(
             query_start_loc=starts,
             record_slots=history.record_slots,
             record_slot_count=history.length.shape[0],
-            record_metadata=metadata,
-            record_stamps=stamps[None],
             # One layer: the records gain a unit layer axis.
             retained_correction=history.correction[:, None],
             retained_key=history.key[:, None],
@@ -491,7 +443,6 @@ def _case(
             replay_length=history.length,
             request_slots=request_slots,
             request_stopped=request_stopped,
-            request_ends=torch.zeros(batch, device="cuda", dtype=torch.int32),
             draft_token_num=width,
             history_capacity=capacity,
             num_heads=heads,
@@ -502,31 +453,27 @@ def _case(
             recurrent_state_dtype=state.dtype,
         )
         if guard:
-            # A0 warm-up exercises the same launch geometry without advancing length.
-            counts.zero_()
+            counts.fill_(1)
             commit(**commit_kwargs)
+            conv.copy_(conv_before)
+            length.copy_(length_before)
             counts.fill_(accepted)
             with assert_no_triton_compile(*COMMIT_KERNELS):
                 commit(**commit_kwargs)
         elif graph:
-            counts.zero_()
+            counts.fill_(1)
             commit(**commit_kwargs)
+            conv.copy_(conv_before)
+            length.copy_(length_before)
             capture_commit = torch.cuda.CUDAGraph()
             with torch.cuda.graph(capture_commit):
                 commit(**commit_kwargs)
+            conv.copy_(conv_before)
+            length.copy_(length_before)
             counts.fill_(accepted)
             capture_commit.replay()
         else:
             commit(**commit_kwargs)
-        if corruption and corruption != "rejected":
-            # The layer rejects the commit and shifts no window. The count
-            # every layer shares still advances: a stale stamp means a layer's
-            # verify did not run, which serving never does.
-            torch.testing.assert_close(conv, conv_before, atol=0, rtol=0)
-            old = 0 if old_lengths[0] > capacity - width else old_lengths[0]
-            take = max(0, min(accepted, lengths[0]))
-            assert int(length[int(slots[0]), 0]) == old + take
-            return history
         # Only an ended request's live page gains a dense state.
         unchanged = torch.ones(state.shape[0], device="cuda", dtype=torch.bool)
         unchanged[[int(live[r]) for r in ended]] = False
@@ -543,7 +490,7 @@ def _case(
                     length[slot], length_before[slot], atol=0, rtol=0
                 )
                 continue
-            take = max(0, min(accepted, n))
+            take = min(max(1, accepted), n)
             dst = int(live[r])
             # The prepare folded a row shorter than the window as a full one.
             old = 0 if old_lengths[r] > capacity - width else old_lengths[r]
@@ -587,7 +534,7 @@ def test_retained_smoke_gfx1250():
         8,
         1,
         2,
-        (0, 1),
+        (1, 1),
         cross_page=False,
         strided=False,
         projected=False,
@@ -624,8 +571,8 @@ def test_retained_capacity_and_source_gfx1250(capacity, initial_length, cross_pa
     [
         pytest.param(8, 4, 2, (2, 4), False, False, -5.0, id="fits-dense"),
         pytest.param(8, 4, 2, (2, 4), True, True, -5.0, id="fits-projected"),
-        pytest.param(16, 1, 5, (0, 1), True, False, None, id="width1-unbounded"),
-        pytest.param(32, 4, 28, (4, 0), True, True, -5.0, id="full-projected"),
+        pytest.param(16, 1, 5, (1, 1), True, False, None, id="width1-unbounded"),
+        pytest.param(32, 4, 28, (4, 1), True, True, -5.0, id="full-projected"),
         pytest.param(8, 4, 6, (2, 4), False, False, -5.0, id="overflow-dense"),
         pytest.param(8, 4, 6, (2, 4), True, False, None, id="overflow-unbounded"),
     ],
@@ -668,8 +615,7 @@ def test_retained_commit_reads_stop_flags_by_request_slot(width):
     )
 
 
-# None, part, past every row's draft (clamped to each), and a negative count.
-@pytest.mark.parametrize("accepted", [0, 2, 99, -1])
+@pytest.mark.parametrize("accepted", [1, 2, 4, 99, -1])
 def test_retained_shared_source(accepted):
     _case(
         8,
@@ -713,37 +659,6 @@ def test_retained_gfx950_large_projected_gate():
         projected=True,
         lower_bound=None,
         lengths=[1] * 65,
-    )
-
-
-def test_retained_unstamped_diagnostic():
-    _case(
-        8,
-        1,
-        1,
-        (1,),
-        cross_page=True,
-        strided=False,
-        projected=False,
-        lower_bound=None,
-        stamped=False,
-    )
-
-
-@pytest.mark.parametrize(
-    "corruption", ["position", "generation", "slot", "start", "rejected"]
-)
-def test_retained_commit_guards_stale_accepted_stamps(corruption):
-    _case(
-        8,
-        4,
-        2,
-        (2,),
-        cross_page=True,
-        strided=True,
-        projected=False,
-        lower_bound=-5.0,
-        corruption=corruption,
     )
 
 
@@ -792,27 +707,12 @@ def test_retained_input_owned_by_caller():
     )
 
 
-def test_retained_stamp_ring_independent_of_history_capacity():
-    # Absolute windows wrap the C4 stamp ring while C16 history grows in place.
-    _case(
-        16,
-        4,
-        2,
-        (2, 4),
-        cross_page=False,
-        strided=True,
-        projected=False,
-        lower_bound=None,
-        stamp_capacity=4,
-    )
-
-
 def test_retained_empty_batch():
     _case(
         8,
         1,
         2,
-        (0,),
+        (1,),
         cross_page=False,
         strided=False,
         projected=False,
@@ -1009,10 +909,9 @@ def test_retained_gfx950_verify_waves(width, batch, warps, monkeypatch):
                 width=7,
                 initial_length=1,
                 accepted_rounds=(7,),
-                stamped=False,
                 retain_input=False,
             ),
-            id="unstamped",
+            id="no_original_qkv",
         ),
         # The eager warmup and the replay each prepare, so an overflowed
         # count would fold its records into the page twice.
@@ -1097,8 +996,6 @@ def test_retained_gfx950_head_verify_reads_past_int32_offsets(monkeypatch):
         state_pool=state,
         read_indices=torch.tensor([far], device="cuda", dtype=torch.int32),
         correction=correction,
-        record_metadata=None,
-        record_stamps=None,
         query_start_loc=torch.tensor([0, tokens], device="cuda", dtype=torch.int32),
         num_heads=heads,
         head_dim=dim,

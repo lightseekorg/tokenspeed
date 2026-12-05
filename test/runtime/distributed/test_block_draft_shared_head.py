@@ -1,0 +1,281 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Block drafters share a target head across active and idle attention-DP ranks."""
+
+from datetime import timedelta
+from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+register_cuda_ci(est_time=90, suite="runtime-2gpu")
+
+
+def _worker(rank, rendezvous, runtime_kind):
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dspark import DSpark
+    from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+        DraftProposalSampler,
+    )
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.models.dspark import VanillaMarkov
+    from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        device_id=device,
+        timeout=timedelta(seconds=90),
+    )
+    group = (0, 1)
+    process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    set_global_backend(NcclBackend())
+    torch.manual_seed(17)
+    vocab, hidden, width, max_bs, pool = 256, 16, 4, 4, 6
+    weights = (
+        (torch.arange(vocab * hidden, device=device).reshape(vocab, hidden) % 17 - 8)
+        / 32
+    ).bfloat16()
+    head = ParallelLMHead(
+        vocab,
+        hidden,
+        params_dtype=torch.bfloat16,
+        padding_size=1,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+    ).to(device)
+    head.requires_grad_(False)
+    head.weight_loader(head.weight, weights)
+    processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=vocab),
+        skip_all_gather=True,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+        attn_tp_size=1,
+        dp_lm_head_tp=True,
+        do_argmax=True,
+    )
+    buffers = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_bs * width,
+        state_write_padding_pool_index=pool,
+        device=str(device),
+    )
+    indices = torch.arange(1, max_bs + 1, device=device)
+    buffers.req_pool_indices_buf[:max_bs].copy_(indices)
+    buffers.state_write_req_pool_indices_buf[:max_bs].copy_(indices)
+    buffers.seq_lens_buf[:max_bs].fill_(8)
+    states = RuntimeStates(
+        req_pool_size=pool,
+        input_vocab_size=vocab,
+        vocab_size=vocab,
+        output_length=width,
+        device=str(device),
+    )
+    states.valid_cache_lengths.fill_(8)
+    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+    drafter_cls = DSpark if runtime_kind == "dspark" else DFlash
+    drafter = drafter_cls.__new__(drafter_cls)
+    BaseDrafter.__init__(
+        drafter, spec_num_tokens=width, input_buffers=buffers, runtime_states=states
+    )
+    # The draft network and checkpoint are unnecessary for head projection.
+    drafter.draft_model_runner = SimpleNamespace(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(
+            enable=False, device=str(device)
+        )
+    )
+    drafter.lm_head = head
+    drafter.logits_processor = processor
+    drafter.hidden_size = hidden
+    drafter.draft_query_width = width - int(drafter.sample_from_anchor)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = max_bs
+    drafter._dist_argmax_state = None
+    if runtime_kind == "dspark":
+        drafter._samples_vocab_shard = False
+        drafter._markov_argmax_resolved = False
+        drafter._markov_argmax_workspace = None
+        drafter._walk_words = None
+        drafter._walk_gathered = None
+    drafter._greedy_gathered_max = None
+    drafter._greedy_gathered_ids = None
+    drafter._greedy_gather_cap = 0
+    drafter.block_ids_buf = torch.zeros(
+        (max_bs, drafter.draft_query_width), device=device, dtype=torch.int32
+    )
+    drafter.next_tokens_buf = torch.empty(
+        (max_bs, width), device=device, dtype=torch.int32
+    )
+    if runtime_kind == "dspark":
+        drafter.markov_head = VanillaMarkov(vocab_size=vocab, markov_rank=16).to(
+            device, torch.bfloat16
+        )
+        drafter.markov_head.requires_grad_(False)
+    drafter._configure_target_head()
+    assert drafter.lm_head is head and drafter.logits_processor is processor
+    assert head.weight.numel() == vocab // 2 * hidden
+    pools = SpeculativeSamplingPools(
+        temperature=torch.ones(pool + 1, device=device),
+        top_k=torch.full((pool + 1,), vocab, device=device, dtype=torch.int32),
+        top_p=torch.ones(pool + 1, device=device),
+        seed=torch.arange(pool + 1, device=device, dtype=torch.int64),
+    )
+    sampler = DraftProposalSampler(
+        pools=pools,
+        runtime_states=states,
+        input_buffers=buffers,
+        spec_num_tokens=width,
+        sampling_stream="per-request",
+        vocab_map=None,
+        device=device,
+    )
+    for sampled in (False, True):
+        drafter.draft_sampler = sampler if sampled else None
+        for counts in ([2, 1], [2, 0], [0, 2], [0, 0], [2, 2]):
+            rows = counts[rank]
+            queries = drafter.draft_query_width
+            hidden_rows = torch.zeros(
+                (rows, queries, hidden), device=device, dtype=torch.bfloat16
+            )
+            hidden_rows[:, :, :4] = (
+                torch.arange(rows * queries * 4, device=device).view(rows, queries, 4)
+                % 7
+                + rank
+                + 1
+            ) / 8
+            block_ids = drafter.block_ids_buf[:rows]
+            block_ids.fill_(rank + 3)
+            actual = drafter.next_tokens_buf[:rows]
+            accepted = torch.ones(rows, device=device, dtype=torch.int32)
+            sampler.prepare_round(accepted, num_extends=0)
+            ctx = ForwardContext(
+                attn_backend=None,
+                token_to_kv_pool=None,
+                bs=rows,
+                num_extends=0,
+                input_num_tokens=rows,
+                forward_mode=ForwardMode.DECODE,
+                output_layout=ForwardOutputLayout(0, 0, rows, 1),
+                global_bs=counts,
+                global_num_tokens=counts,
+                all_decode_or_idle=True,
+            )
+            if rows:
+                drafter._sample_native_block(
+                    hidden_rows, block_ids, actual, base_ctx=ctx
+                )
+            else:
+                drafter.finish_idle_forward(ctx)
+            if rows:
+
+                def check_proposals():
+                    expected = torch.empty_like(actual)
+                    first_query = 0 if runtime_kind == "dspark" else 1
+                    proposal_hidden = hidden_rows[:, first_query:]
+                    logits = (
+                        (proposal_hidden.reshape(-1, hidden) @ weights.T)
+                        .view(rows, width - 1, vocab)
+                        .transpose(0, 1)
+                        .contiguous()
+                    )
+                    if sampled:
+                        recorded = states.draft_probs.clone()
+                        sampler.prepare_round(accepted, num_extends=0)
+                        drafter._sample_block(
+                            hidden_rows, block_ids, expected, block_logits=logits
+                        )
+                        torch.testing.assert_close(
+                            states.draft_probs, recorded, rtol=0, atol=0
+                        )
+                    elif runtime_kind == "dspark":
+                        expected[:, 0] = block_ids[:, 0]
+                        for step in range(1, width):
+                            bias = drafter.markov_head.compute_step_bias(
+                                expected[:, step - 1]
+                            )
+                            expected[:, step] = (
+                                (logits[step - 1] + bias).argmax(-1).to(torch.int32)
+                            )
+                    else:
+                        expected[:, 0] = block_ids[:, 0]
+                        expected[:, 1:] = (
+                            logits.argmax(-1).transpose(0, 1).to(torch.int32)
+                        )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+                check_proposals()
+                if counts == [2, 2]:
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        drafter._sample_native_block(
+                            hidden_rows, block_ids, actual, base_ctx=ctx
+                        )
+                    for delta in (0.125, -0.25):
+                        hidden_rows.add_(delta)
+                        sampler.prepare_round(accepted, num_extends=0)
+                        graph.replay()
+                        torch.cuda.synchronize()
+                        check_proposals()
+                    graph.reset()
+                    del graph
+            dist.barrier()
+    torch.cuda.synchronize()
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark"])
+def test_shared_head_proposals_with_idle_ranks(tmp_path, runtime_kind):
+    mp.spawn(
+        _worker,
+        args=(f"file://{tmp_path / 'rendezvous'}", runtime_kind),
+        nprocs=2,
+        join=True,
+    )

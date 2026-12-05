@@ -40,15 +40,25 @@ from ut_gpu_routing import route_pack_dispatchers, route_unit_tests
 
 def test_only_spare_dispatcher_candidates_visit_gb300():
     packs = [{"name": f"pack-{i}"} for i in range(8)]
-    routed = route_pack_dispatchers(packs, 0, 1)
+    routed = route_pack_dispatchers(packs, 0, 1, False)
     assert [p["name"] for p in routed if p["try_gb300"]] == ["pack-0"]
     assert not any(p["try_gb200"] for p in routed)
-    # Full compute allocations can coexist with idle dispatchers. Only two
-    # candidates probe GB200 and then borrow; all others keep its normal queue.
-    routed = route_pack_dispatchers(packs, 18, 9)
-    assert sum(p["try_gb300"] for p in routed) == 2
+    # Idle dispatchers may probe independently; Slurm admission enforces the
+    # global two-node limit instead of excluding later packs up front.
+    routed = route_pack_dispatchers(packs, 18, 9, False)
+    assert all(p["try_gb300"] for p in routed)
     assert all(p["try_gb200"] for p in routed)
-    assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0))
+    assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0, False))
+
+
+def test_b200_fallback_keeps_every_task_eligible_without_slurm_dispatchers():
+    packs = [{"name": f"pack-{i}"} for i in range(10)]
+    routed = route_pack_dispatchers(packs, 0, 0, True)
+    assert [p["name"] for p in routed if p["try_b200"]] == [p["name"] for p in packs]
+    assert not any(p["try_gb200"] or p["try_gb300"] for p in routed)
+    assert not any(p["try_b200"] for p in route_pack_dispatchers(packs, 0, 9, False))
+    small = route_pack_dispatchers(packs[:3], 18, 9, True)
+    assert all(p["try_gb200"] and p["try_gb300"] and p["try_b200"] for p in small)
 
 
 def test_switch_preserves_selection_and_packs_four_with_remainder():
@@ -80,6 +90,12 @@ def test_switch_preserves_selection_and_packs_four_with_remainder():
     assert [task for group in packs["include"] for task in group["tasks"]] == [
         {**entry, "runner": "b200-1gpu"} for entry in entries
     ]
+    assert [t for p in packs["include"] for t in p["b200_matrix"]["include"]] == entries
+    assert all(
+        sum(int(t["runner"].split("-")[-1][0]) for t in p["b200_matrix"]["include"])
+        <= 4
+        for p in packs["include"]
+    )
     assert original["include"] == entries + other
     with pytest.raises(ValueError, match="backend"):
         route_unit_tests(original, "gb200-typo", "b200", "b200v2")
@@ -111,11 +127,18 @@ def test_two_gpu_switch_is_independent_and_packs_pairs_with_remainder():
     assert [task for group in packs["include"] for task in group["tasks"]] == [
         {**entry, "runner": "b200-2gpu"} for entry in entries
     ]
+    assert [t for p in packs["include"] for t in p["b200_matrix"]["include"]] == entries
+    assert all(
+        sum(int(t["runner"].split("-")[-1][0]) for t in p["b200_matrix"]["include"])
+        <= 4
+        for p in packs["include"]
+    )
     local, both = route_unit_tests(original, "gb200", "gb200", "b200v2")
     assert local["include"] == other
     assert both["include"][0] == {
         "name": "ut-1gpu-pack-1",
         "tasks": [{**single, "runner": "b200-1gpu"}],
+        "b200_matrix": {"include": [single]},
     }
     assert both["include"][1:] == packs["include"]
     with pytest.raises(ValueError, match="2-GPU UT backend"):

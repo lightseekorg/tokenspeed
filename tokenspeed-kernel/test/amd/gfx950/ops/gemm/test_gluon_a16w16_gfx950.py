@@ -54,6 +54,9 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import (  # noqa: E402
+    skinny as skinny_module,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
     launch_gluon_mm_a16w16_prefill_gfx950,
     launch_gluon_mm_a16w16_prefill_publish_rows_gfx950,
@@ -690,9 +693,17 @@ _QWEN38_DECODE_CASES = [
     pytest.param((21, 2560, 2560), id="mtp-fc-all-tiles-in-flight"),
 ]
 
+# Qwen4-35B-A3B TP1 verify rows of 5-16 requests.
+_QWEN4_DECODE_CASES = [
+    pytest.param((20, 256, 2048), id="qwen4-router"),
+    pytest.param((64, 640, 2048), id="qwen4-indexer"),
+    pytest.param((28, 2048, 4096), id="qwen4-out-proj"),
+    pytest.param((52, 2048, 4096), id="qwen4-out-proj-64-row-tile"),
+]
 
-@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES)
-def test_qwen38_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
+
+@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES + _QWEN4_DECODE_CASES)
+def test_qwen_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
     torch.manual_seed(0)
     m, n, k = shape
     assert supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
@@ -1111,8 +1122,8 @@ def test_column_shard_row_count_does_not_recompile() -> None:
 # A shape the skinny GEMM takes, its measured row range, and rows on both
 # sides of the row-tile boundary and at the ends of each tile.
 _SKINNY_N, _SKINNY_K = 1024, 8192
-_SKINNY_FIRST_M, _SKINNY_LAST_M = 33, 128
-_SKINNY_ROWS = [33, 48, 63, 64, 65, 96, 127, 128]
+_SKINNY_FIRST_M, _SKINNY_LAST_M = 33, 160
+_SKINNY_ROWS = [33, 48, 63, 64, 65, 96, 127, 128, 129, 136, 160]
 
 
 def _skinny_problem(rows: int = _SKINNY_LAST_M):
@@ -1207,6 +1218,85 @@ def test_skinny_gemm_writes_only_its_rows(m: int):
         buffer[:m].view(torch.int16), _skinny(a, weight).view(torch.int16)
     )
     assert bool((buffer[m:].view(torch.int16) == guard).all())
+
+
+# Rows past the largest row tile: one more row, served counts (8 x running
+# requests), the last rows before Muse's owned-rows layout, and a full second tile.
+_SKINNY_WIDE_ROWS = [129, 136, 160, 192, 199, 255, 256]
+
+
+@pytest.fixture
+def wide_skinny(monkeypatch):
+    """Let the (1024, 8192) skinny config take up to SKINNY_MAX_M rows.
+
+    The served entry ends at 160; this also covers 161-256, a full second
+    row tile."""
+    key = (_SKINNY_N, _SKINNY_K)
+    config = skinny_module._SKINNY_CONFIGS[key]
+    monkeypatch.setitem(
+        skinny_module._SKINNY_CONFIGS,
+        key,
+        config._replace(last_m=skinny_module.SKINNY_MAX_M),
+    )
+
+
+@pytest.mark.parametrize("m", _SKINNY_WIDE_ROWS)
+def test_skinny_gemm_rounds_the_exact_product_once_past_one_row_tile(
+    wide_skinny, m: int
+):
+    """As the one-tile test: every partial sum is exact, one BF16 rounding."""
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    a = torch.randint(-8, 9, (m, _SKINNY_K), device="cuda", generator=generator)
+    weight = torch.randint(
+        -8, 9, (_SKINNY_N, _SKINNY_K), device="cuda", generator=generator
+    )
+    actual = _skinny(a.to(torch.bfloat16), weight.to(torch.bfloat16))
+    expected = (a.double() @ weight.double().T).to(torch.bfloat16)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_skinny_gemm_rows_do_not_depend_on_the_row_tile(wide_skinny):
+    """A row has the same bits in either row tile and in a one-tile launch.
+
+    The K split and its summation order never depend on M or the row tile."""
+    a, weight = _skinny_problem(rows=skinny_module.SKINNY_MAX_M)
+
+    def run(rows: torch.Tensor) -> torch.Tensor:
+        return _skinny(rows.contiguous(), weight).view(torch.int16)
+
+    full = run(a)
+    assert torch.equal(full[:128], run(a[:128]))
+    assert torch.equal(full[128:], run(a[128:]))
+    for m in _SKINNY_WIDE_ROWS:
+        assert torch.equal(run(a[:m]), full[:m]), f"rows differ at M={m}"
+
+
+@pytest.mark.parametrize("m", [136, 199])
+def test_skinny_gemm_writes_only_its_rows_past_one_row_tile(wide_skinny, m: int):
+    a, weight = _skinny_problem(rows=m)
+    guard = 0x7FC1  # a NaN no product yields
+    buffer = torch.full(
+        (skinny_module.SKINNY_MAX_M + 16, _SKINNY_N),
+        guard,
+        dtype=torch.int16,
+        device="cuda",
+    ).view(torch.bfloat16)
+    _skinny(a, weight, out=buffer[:m])
+    assert torch.equal(
+        buffer[:m].view(torch.int16), _skinny(a, weight).view(torch.int16)
+    )
+    assert bool((buffer[m:].view(torch.int16) == guard).all())
+
+
+def test_skinny_gemm_row_count_past_one_row_tile_does_not_recompile(wide_skinny):
+    """M and the row-tile count are runtime.
+
+    Rows 129-256 reuse the 128-row tile's binary."""
+    a, weight = _skinny_problem(rows=skinny_module.SKINNY_MAX_M)
+    _skinny(a[:129].contiguous(), weight)
+    with assert_no_triton_compile(gluon_mm_a16w16_skinny_gfx950):
+        for m in range(130, skinny_module.SKINNY_MAX_M + 1, 7):
+            _skinny(a[:m].contiguous(), weight)
 
 
 def test_skinny_gemm_refuses_strided_and_unaligned_tensors():
@@ -1432,7 +1522,7 @@ def test_tp4_pre_expert_projection_selects_by_row_count(m: int, kernel: str | No
     """The Muse TP4 pre-expert projection's kernels by row count.
 
     In any mm call it takes the decode GEMM at 9-32 rows and the skinny GEMM
-    at 33-128 rows; outside those rows mm selects neither."""
+    at 33-160 rows; outside those rows mm selects neither."""
     name = _select_mv(
         m, _SKINNY_N, _SKINNY_K, True, torch.bfloat16, torch.bfloat16, False, True, True
     ).__name__

@@ -75,17 +75,23 @@ jobs:
           fi
           echo "availability=$availability" >> "$GITHUB_OUTPUT"
 
-      - name: Publish job summary
-        if: always()
-        run: |
-          if [ -f "$RUNNER_TEMP/slurm-report/summary.md" ]; then
-            cat "$RUNNER_TEMP/slurm-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Upload packed unit test results
+        id: results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.mode }}-${{ inputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/slurm-report
           if-no-files-found: warn
+
+      - name: Publish job summary
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.results.outputs.artifact-url }}
+        run: |
+          if [ -n "$ARTIFACT_URL" ]; then
+            printf '[Download full task logs and results](%s)\n\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$RUNNER_TEMP/slurm-report/summary.md" ]; then
+            cat "$RUNNER_TEMP/slurm-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

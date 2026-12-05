@@ -145,6 +145,44 @@ def test_mix_matches_gemm_epilogue_path(
     torch.testing.assert_close(mixed.double(), exact_mixed, rtol=3e-2, atol=3e-2)
 
 
+# Qwen4-35B-A3B: hidden 2048 (8192 wide, eight 1024-deep splits), rank 256.
+@pytest.mark.parametrize("rows", [1, 16, 17, 32, 33, 64, 192, 193])
+def test_mix_matches_gemm_epilogue_path_at_qwen4_35b_shape(rows):
+    hidden_size, lowrank = 2048, 256
+    wide = HC_COUNT * hidden_size
+    projection_rows = lowrank + HC_COUNT
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(
+            torch.bfloat16
+        )
+
+    normalized = randn(rows, wide)
+    projection = pad_gated_residual_projection_weight(
+        randn(projection_rows, wide, scale=0.01), projection_rows=projection_rows
+    )
+    up = randn(wide, lowrank, scale=0.01)
+
+    def mix(override):
+        return gated_residual_mix(
+            normalized,
+            projection,
+            up,
+            HC_COUNT,
+            hidden_size,
+            lowrank,
+            projection_rows=projection_rows,
+            weights_independent=True,
+            override=override,
+        )
+
+    mixed, inject = mix("gluon_hyperconnection_mix_gfx950")
+    ref_mixed, ref_inject = mix("triton_hyperconnection_mix")
+    torch.testing.assert_close(mixed, ref_mixed, rtol=8e-3, atol=4e-3)
+    torch.testing.assert_close(inject, ref_inject, rtol=8e-3, atol=1e-3)
+
+
 def test_mix_dispatch_and_float16():
     capture = ShapeCapture.get()
     previous = capture.enabled
@@ -199,11 +237,12 @@ def test_mix_workspace_is_not_first_created_under_capture(monkeypatch):
     assert hyperconnection._workspaces == {}
 
 
-# The largest rejected tail, the smallest accepted one and a full extra step.
-@pytest.mark.parametrize("tail", [16, 32, 256])
+# No tail (Qwen4-35B-A3B's rank 256), the largest rejected tail, the smallest
+# accepted one and a full extra step.
+@pytest.mark.parametrize("tail", [0, 16, 32, 256])
 def test_mix_supports_rank_tails_that_fill_an_mfma_step(tail):
     lowrank = 256 + tail
-    supported = tail >= 32
+    supported = tail == 0 or tail >= 32
     assert (
         hyperconnection.supports_gluon_hyperconnection_mix_gfx950(
             16, HC_COUNT, HIDDEN_SIZE, lowrank

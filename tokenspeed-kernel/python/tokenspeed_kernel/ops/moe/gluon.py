@@ -46,7 +46,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
-from tokenspeed_kernel.workspace import add_state_region_setter
+from tokenspeed_kernel.workspace import add_state_region_setter, zeroed_state
 
 platform = current_platform()
 
@@ -425,6 +425,7 @@ if platform.is_amd:
             "hidden_alignment": frozenset({512}),
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
+            "score_function": frozenset({"sqrt_softplus"}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -542,6 +543,7 @@ if platform.is_amd:
             "hidden_alignment": frozenset({512}),
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
+            "score_function": frozenset({"sqrt_softplus"}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -578,9 +580,19 @@ if platform.is_amd:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
+        A4W4PreparedRouting,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_gluon,
         invoke_sigmoid_bias_topk_route_prefill_gluon,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        ROUTER_TOPK_MAX_TOKENS as _GFX950_SIGMOID_ROUTER_MAX_TOKENS,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        gluon_router_sigmoid_bias_topk_num_counters_gfx950,
+        launch_gluon_router_sigmoid_bias_topk_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_prefill_gluon as invoke_sigmoid_bias_topk_route_prefill_gfx1250,
@@ -633,6 +645,80 @@ if platform.is_amd:
         )
         # The gluon route has no output-dtype argument to store through.
         return topk_weights.to(weights_dtype), topk_ids
+
+    @register_kernel(
+        "moe",
+        "router_topk",
+        name="gluon_router_sigmoid_bias_topk_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    gate_weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            # Beats the router GEMM (two hipBLASLt kernels) plus the top-k
+            # kernel up to 32 rows; its token tiles re-read the weight too
+            # often beyond that. Each lane owns E / 64 experts (at most 8)
+            # and a program 16 experts per wave.
+            "tokens": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_TOKENS + 1)),
+            "experts": frozenset({128, 256, 512}),
+            "hidden_alignment": frozenset({512}),
+            "top_k": frozenset(range(1, 17)),
+            "routing_kind": frozenset({"bias"}),
+            "score_function": frozenset({"sigmoid"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_router_sigmoid_bias_topk_gfx950(
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        correction_bias: torch.Tensor | None,
+        hash_indices_table: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        routed_scaling_factor: float,
+        *,
+        prepared_routing: object | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 router GEMV and noaux_tc sigmoid-bias top-k in one launch.
+
+        ``prepared_routing``, the gfx950 A4W4 experts' prepared routing
+        (``plan["prepare_routing"]``), is filled by the same launch: MXFP4
+        tokens and the expert sort, so the experts skip their prep launch.
+        """
+        if correction_bias is None or hash_indices_table is not None:
+            raise ValueError("gfx950 sigmoid router top-k routes by biased score")
+        if input_ids is not None:
+            raise ValueError("gfx950 sigmoid router top-k takes no token ids")
+        counters = zeroed_state(
+            gluon_router_sigmoid_bias_topk_num_counters_gfx950(hidden_states.shape[0]),
+            dtype=torch.int32,
+            device=hidden_states.device,
+        )
+        if prepared_routing is not None and not isinstance(
+            prepared_routing, A4W4PreparedRouting
+        ):
+            raise TypeError("gfx950 router top-k fills only A4W4 prepared routing")
+        return launch_gluon_router_sigmoid_bias_topk_gfx950(
+            hidden_states,
+            gate_weight,
+            correction_bias,
+            top_k,
+            routed_scaling_factor=routed_scaling_factor,
+            normalize_topk_weights=renormalize,
+            counters=counters,
+            prepared=prepared_routing,
+        )
 
     @register_kernel(
         "moe",
@@ -1555,7 +1641,9 @@ if platform.is_amd:
         warm_gluon_mxfp4_situ_prefill_rows,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
+        A4W4PreparedRouting,
         launch_gluon_mxfp4_a4w4_moe_apply_gfx950,
+        prepare_gluon_mxfp4_a4w4_moe_routing_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
         n16_mxfp4_shape,
@@ -1766,6 +1854,12 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu"}),
             "routing_mode": frozenset({"precomputed_topk"}),
+            # Selected only by callers that defer the finalize (Muse Spark,
+            # which normalizes each route through its route map): callers
+            # that finalize take gluon_mxfp4_a4w4_moe_apply_gfx950 where both
+            # serve (EP1 at 512 intermediate values a rank, GLM-5.3 at TP4),
+            # which beats this kernel there.
+            "supports_finalize": frozenset({False}),
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
             "supports_deferred_out": frozenset({True}),
@@ -3083,6 +3177,8 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        *,
+        routing_prepared: object | None = None,
     ) -> torch.Tensor:
         """Apply SiLU experts with dynamic MXFP4 activations and MXFP4 weights.
 
@@ -3104,6 +3200,10 @@ if platform.is_amd:
             do_finalize: Combine the routes; otherwise return them in token
                 order, every row defined, for the caller's finalize.
             enable_pdl: Unused launch hint.
+            routing_prepared: The ``plan["prepare_routing"]`` buffers of
+                these routes, already filled (MXFP4 tokens and the expert
+                grouping, by the fused gfx950 router); the prep launch is
+                then skipped. None runs it.
 
         Returns:
             BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
@@ -3135,8 +3235,38 @@ if platform.is_amd:
             do_finalize,
             swiglu_limit=swiglu_limit,
             shared=_a4w4_shared_expert(w),
-            prepared=None,
+            prepared=_a4w4_prepared(routing_prepared),
         )
+
+    def _a4w4_prepared(routing_prepared: object | None) -> A4W4PreparedRouting | None:
+        if routing_prepared is not None and not isinstance(
+            routing_prepared, A4W4PreparedRouting
+        ):
+            raise TypeError("gfx950 A4W4 MoE takes only its own prepared routing")
+        return routing_prepared
+
+    def prepare_gluon_mxfp4_a4w4_moe_routing(
+        plan: dict, w: torch.nn.Module, num_tokens: int, top_k: int
+    ) -> A4W4PreparedRouting | None:
+        """Buffers a fused router fills in place of the A4W4 prep launch.
+
+        None when the fused router (the only launch that fills them) does not
+        serve this many tokens, or the route set is too large to group in one
+        program.
+        """
+        del plan
+        if num_tokens > _GFX950_SIGMOID_ROUTER_MAX_TOKENS:
+            return None
+        num_experts, hidden, inter = n16_mxfp4_shape(
+            w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
+        )
+        return prepare_gluon_mxfp4_a4w4_moe_routing_gfx950(
+            num_tokens, hidden, inter, top_k, num_experts, w.w13_weight.device
+        )
+
+    gluon_mxfp4_a4w4_moe_apply_gfx950._tokenspeed_prepare_routing = (  # type: ignore[attr-defined]
+        prepare_gluon_mxfp4_a4w4_moe_routing
+    )
 
     def _a4w4_shared_expert(
         w: torch.nn.Module,

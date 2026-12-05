@@ -96,6 +96,10 @@ __all__ = [
     "swizzle_blockscale_2d",
     # DeepSeek V4.1 projections
     "dsv4_linear_fp32",
+    # Low-latency BF16 router GEMM
+    "cute_dsl_ll_bf16_router",
+    "ll_bf16_router_supported",
+    "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
     "fp8_projection",
@@ -2024,6 +2028,19 @@ def dsv4_linear_fp32(
 
     enable_pdl = pdl_enabled()
     k = int(weight.shape[1])
+    if (
+        is_warming_up()
+        and hidden_states.ndim == 2
+        and override is None
+        and solution in (None, "cute_dsl")
+    ):
+        warm_ll_bf16_splitk(
+            hidden_states,
+            weight,
+            out_dtype=torch.float32,
+            has_bias=False,
+            enable_pdl=enable_pdl,
+        )
     traits = {
         "n": int(weight.shape[0]),
         "k": k,
@@ -3197,10 +3214,10 @@ _KIMI3_SHAPES = {
     (KIMI3_HIDDEN_SIZE, KIMI3_LATENT_SIZE),
     (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE),
 }
-# Through the decode-verify rows one CDNA4 GEMM over the packed QKV/gate
-# weight beats two over its halves: hipBLASLt runs each half no faster than
+# Through the decode-verify rows one GEMM over the packed QKV/gate
+# weight beats two over its halves: cuBLAS and hipBLASLt run each half no faster than
 # the whole. Larger prefill keeps the split, which gathers only QKV rows.
-_KIMI3_MLA_CDNA4_FUSED_MAX_M = 512
+_KIMI3_MLA_FUSED_MAX_M = 512
 
 
 @dataclass(frozen=True)
@@ -3513,7 +3530,7 @@ def kimi3_mla_qkv_gate_projection(
     """Project K3 MLA QKV-a and gate rows with an architecture-selected schedule.
 
     ``packed`` is populated when communication should retain the fused row
-    layout. The split CDNA4 prefill schedule returns independent QKV and gate
+    layout. The split prefill schedule returns independent QKV and gate
     tensors so callers can communicate only the QKV rows.
     """
 
@@ -3574,8 +3591,7 @@ def kimi3_mla_qkv_gate_projection(
                 if gfx1250_largem
                 else (
                     "fused"
-                    if m <= 32
-                    or (Platform.get().is_cdna4 and m <= _KIMI3_MLA_CDNA4_FUSED_MAX_M)
+                    if m <= _KIMI3_MLA_FUSED_MAX_M
                     or _use_mv(hidden_states, weight, None)
                     else "split"
                 )
@@ -4298,7 +4314,8 @@ def kimi3_qkvfab_projection(
         weight_scale: f32 ``[N/128, 7168/128]`` block dequant multipliers
             (FP8 weights only).
         out: Optional contiguous BF16 output buffer shaped ``[M, N]``.
-        solution: ``"auto"`` selects the architecture-specific BF16 route;
+        solution: ``"auto"`` selects the architecture-specific BF16 route,
+            where decode rows may take the pinned TGV tile :func:`mm` takes;
             ``"triton_gemv"``, ``"gluon_wmma_gfx1250"``,
             ``"gluon_largem_gfx1250"``, ``"gluon_largem"`` (gfx950 prefill),
             and ``"torch"`` force one. (BF16 path only.)
@@ -4351,6 +4368,7 @@ def kimi3_qkvfab_projection(
     )
     if solution == "auto":
         autotune_bf16_gemm(hidden_states, weight)
+        warm_tgv_decode_gemm(hidden_states, weight)
         if (
             Platform.get().is_cdna5
             and hidden_states.is_cuda
@@ -4393,6 +4411,12 @@ def kimi3_qkvfab_projection(
         elif specialized or _use_mv(hidden_states, weight, None):
             # Let the registry pick per (M, N, K); unlisted shapes hit torch.mm.
             solution = "mv"
+        elif (
+            not is_serving()
+            and (tactic := flashinfer_tgv_decode_tactic(hidden_states, weight, out))
+            is not None
+        ):
+            return flashinfer_tgv_decode_gemm(hidden_states, weight, out, tactic)
         else:
             solution = "torch"
     if solution == "gluon_wmma_gfx1250":
@@ -4576,6 +4600,14 @@ def kimi3_router_projection(
         ):
             solution = "gluon_decode"
         elif platform.is_hopper_plus and specialized:
+            if is_warming_up():
+                warm_ll_bf16_splitk(
+                    hidden_states,
+                    weight,
+                    out_dtype=torch.float32,
+                    has_bias=False,
+                    enable_pdl=pdl_enabled(),
+                )
             if _ll_bf16_usable(hidden_states, weight, m):
                 solution = "ll_bf16"
             elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
@@ -4682,6 +4714,7 @@ from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     ll_bf16_router_supported,
     SPLITK_PROJECTION_CTAS,
     splitk_projection_tactic,
+    warm_ll_bf16_splitk,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
     BF16_GEMM_MAX_M,

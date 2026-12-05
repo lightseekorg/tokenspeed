@@ -21,9 +21,10 @@
 """Skinny dense16 GEMM on gfx950: few rows against a weight whose read dominates.
 
 ``C[M, N] = A[M, K] @ B[N, K].T`` in BF16, all three contiguous. Each program
-owns one 64-column weight slab of one K slice and reads it from HBM exactly
-once; all M rows (one row tile) multiply against it, so the weight traffic
-does not grow with M.
+owns one 64-column weight slab of one K slice and one row tile, and reads the
+slab from HBM once; up to 128 rows (one row tile) multiply against it, so the
+weight traffic does not grow with M there. Past 128 rows each further row tile
+gets its own programs, which read the slab again.
 
 Each K slice stores an FP32 partial, and a second launch sums the partials in
 split order. The K split and the order of the MFMA accumulation depend only on
@@ -62,10 +63,14 @@ _A_ROWS_PER_LANE = 4
 # Columns of one weight slab, and of one reduce program.
 SKINNY_BLOCK_N = 64
 # Row tiles: a launch runs the smallest one covering its M, so M stays a
-# runtime argument and the kernel compiles once per tile.
+# runtime argument and the kernel compiles once per tile. Past the largest,
+# the launch runs ceil(M / 128) tiles of 128 rows.
 SKINNY_ROW_TILES = (64, 128)
-# Rows of every split's partial, whatever the row tile.
-SKINNY_PARTIAL_M = SKINNY_ROW_TILES[-1]
+# The row tile that repeats in launches past its rows.
+_LARGEST_ROW_TILE = gl.constexpr(SKINNY_ROW_TILES[-1])
+# Most rows one launch takes, and the rows of every split's partial.
+SKINNY_MAX_M = 256
+SKINNY_PARTIAL_M = SKINNY_MAX_M
 # Waves of either kernel's program: the 2x2 MFMA wave grid of the row tile,
 # and the same count for the reduce.
 _NUM_WARPS = 4
@@ -80,11 +85,14 @@ def _skinny_launch_metadata(grid, kernel, args):
     m, n, k = args["M"], args["N"], args["K"]
     split_k = args["SPLIT_K"]
     elem = args["a_ptr"].element_size()
+    # A launch past one row tile reads the weight once per row tile.
+    row_tiles = -(-m // args["BLOCK_M"])
     return {
         "name": f"{kernel.name} [M={m}, N={n}, K={k}, SPLIT_K={split_k}]",
         "flops16": 2 * m * n * k,
         # Every column tile reads its A slice.
-        "bytes": (n // args["BLOCK_N"] * m * k + n * k) * elem + m * n * split_k * 4,
+        "bytes": (n // args["BLOCK_N"] * m * k + row_tiles * n * k) * elem
+        + m * n * split_k * 4,
     }
 
 
@@ -204,15 +212,19 @@ def gluon_mm_a16w16_skinny_gfx950(
     PARTIAL_M: gl.constexpr,
     SPLIT_K: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    ROW_TILED: gl.constexpr,
 ):
     """Stream B once per program; see the module docstring.
 
     ``a_ptr`` is a contiguous ``[M, K]`` array and ``b_ptr`` a contiguous
-    ``[N, K]`` one, both 16-byte aligned like ``partial_ptr``. Program ``pid``
-    (after the XCD remap) computes column tile ``pid // SPLIT_K`` over K slice
-    ``pid % SPLIT_K`` and stores its FP32 partial at
+    ``[N, K]`` one, both 16-byte aligned like ``partial_ptr``. The programs
+    come in blocks of ``N // BLOCK_N * SPLIT_K``, one block per row tile
+    (``pid`` divided by the block size). Within a block, program ``p`` (after
+    the XCD remap) computes column tile ``p // SPLIT_K`` over K slice
+    ``p % SPLIT_K`` for the tile's rows and stores its FP32 partial at
     ``partial_ptr[split, row, column]``, a ``[SPLIT_K, PARTIAL_M, N]`` array,
-    for ``gluon_mm_a16w16_skinny_reduce_gfx950``.
+    for ``gluon_mm_a16w16_skinny_reduce_gfx950``. A row's K slices and their
+    order do not depend on its row tile.
 
     A and B tiles go straight to LDS two K tiles ahead of the MFMA that reads
     them. The K loop is a real loop: unrolling it keeps every tile's offsets
@@ -223,6 +235,16 @@ def gluon_mm_a16w16_skinny_gfx950(
         BLOCK_M == 64 or BLOCK_M == 128, "skinny GEMM row tiles are 64 or 128"
     )
     gl.static_assert(BLOCK_M <= PARTIAL_M, "partials hold a whole row tile")
+    gl.static_assert(
+        not ROW_TILED or BLOCK_M == _LARGEST_ROW_TILE,
+        "only the largest row tile repeats",
+    )
+    # The XCD remap runs per row tile's block of programs, so each block must
+    # start on an XCD boundary for the remap to keep its locality.
+    gl.static_assert(
+        not ROW_TILED or (N // BLOCK_N * SPLIT_K) % NUM_XCDS == 0,
+        "row-tiled blocks must start on an XCD boundary",
+    )
     gl.static_assert(BLOCK_N == 64, "skinny GEMM column tiles are 64 wide")
     gl.static_assert(N % BLOCK_N == 0, "skinny GEMM needs N divisible by BLOCK_N")
     gl.static_assert(SPLIT_K > 1, "skinny GEMM splits K")
@@ -247,9 +269,26 @@ def gluon_mm_a16w16_skinny_gfx950(
     K_SLICE: gl.constexpr = K // SPLIT_K
     K_TILES: gl.constexpr = K_SLICE // BLOCK_K
 
+    BLOCK_PROGRAMS: gl.constexpr = NUM_TILES * SPLIT_K
     pid = gl.program_id(axis=0)
+    # ROW_TILED: the launch may hold several row tiles (the largest tile, which
+    # takes launches past its rows). Otherwise the program has no row-tile
+    # arithmetic.
+    if ROW_TILED:
+        row0 = (pid // BLOCK_PROGRAMS) * BLOCK_M
+        pid = pid % BLOCK_PROGRAMS
+        a_rows = a_ptr + row0.to(gl.int64) * K
+        partial_rows = partial_ptr + row0.to(gl.int64) * N
+        # Rows at and past this tile's first row that hold data. It exceeds
+        # BLOCK_M on every tile but the last; the `< rows` masks below only
+        # clip the last tile, since lane row offsets stay below BLOCK_M.
+        rows = M - row0
+    else:
+        a_rows = a_ptr
+        partial_rows = partial_ptr
+        rows = M
     if NUM_XCDS > 1:
-        pid = _remap_xcd(pid, NUM_TILES * SPLIT_K, NUM_XCDS)
+        pid = _remap_xcd(pid, BLOCK_PROGRAMS, NUM_XCDS)
     tile = pid // SPLIT_K
     split = pid % SPLIT_K
 
@@ -278,7 +317,7 @@ def gluon_mm_a16w16_skinny_gfx950(
     # (their bytes asserted above). A K slice and a weight row are whole numbers of 16-byte runs
     # (K is a multiple of SPLIT_K * BLOCK_K), so the bases keep the pointers'
     # alignment, which the launcher checks.
-    a_base = gl.multiple_of(a_ptr + split * K_SLICE, _POINTER_ALIGN_BYTES)
+    a_base = gl.multiple_of(a_rows + split * K_SLICE, _POINTER_ALIGN_BYTES)
     b_base = gl.multiple_of(
         b_ptr + (tile * BLOCK_N).to(gl.int64) * K + split * K_SLICE,
         _POINTER_ALIGN_BYTES,
@@ -290,7 +329,7 @@ def gluon_mm_a16w16_skinny_gfx950(
     a_offs = offs_am[:, None] * K + offs_ak[None, :]
     # The row tile is taller than M: rows at and past M are not loaded. What
     # the MFMA computes for them is never stored (c_mask below).
-    a_mask = offs_am[:, None] < M
+    a_mask = offs_am[:, None] < rows
     b_offs = offs_bk[:, None] + offs_bn[None, :] * K
 
     # Tiles 0 and 1 go out first; each loop iteration issues tile t + 2 into
@@ -332,12 +371,12 @@ def gluon_mm_a16w16_skinny_gfx950(
     offs_cn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, mfmaLayout))
     # Rows at and past M have no partial: the reduce never reads them, so the
     # mask only saves their stores.
-    c_mask = offs_cm[:, None] < M
+    c_mask = offs_cm[:, None] < rows
     # [SPLIT_K, PARTIAL_M, N] in int64 once; the tile offsets stay int32,
     # below (PARTIAL_M + 1) * N elements (their bytes asserted above). A tile starts on a 16-byte
     # boundary of the scratch: BLOCK_N FP32 columns are 256 bytes.
     partial_base = gl.multiple_of(
-        partial_ptr + split.to(gl.int64) * (PARTIAL_M * N) + tile * BLOCK_N,
+        partial_rows + split.to(gl.int64) * (PARTIAL_M * N) + tile * BLOCK_N,
         _POINTER_ALIGN_BYTES,
     )
     cdna4.buffer_store(
@@ -422,8 +461,13 @@ class _SkinnyConfig(NamedTuple):
 # replay with cold weights. split_k fixes the summation order, so an entry
 # must not change between row tiles.
 _SKINNY_CONFIGS: dict[tuple[int, int], _SkinnyConfig] = {
-    # An 8192-wide hidden state projected to a quarter of a 4096-wide latent.
-    (1024, 8192): _SkinnyConfig(split_k=16, num_xcds=8, first_m=33, last_m=128),
+    # An 8192-wide hidden state projected to a quarter of a 4096-wide latent
+    # (Muse TP4 pre-expert projection). Past 128 rows it runs 128-row tiles.
+    # Measured faster than hipBLASLt on MI355X through 160 rows (tuned
+    # hipBLASLt at 33-128 rows: 0.66-0.81x; 136 / 160 rows: 0.76 / 0.82x).
+    # Past 160 rows the second tile's extra weight read leaves little or no
+    # margin, so hipBLASLt keeps those rows.
+    (1024, 8192): _SkinnyConfig(split_k=16, num_xcds=8, first_m=33, last_m=160),
 }
 
 
@@ -465,6 +509,7 @@ def _main_options(N: int, K: int, row_tile: int) -> dict[str, int]:
         PARTIAL_M=SKINNY_PARTIAL_M,
         SPLIT_K=config.split_k,
         NUM_XCDS=config.num_xcds,
+        ROW_TILED=row_tile == SKINNY_ROW_TILES[-1],
         num_warps=_NUM_WARPS,
     )
 
@@ -555,7 +600,11 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
     *,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Compute a few rows of dense ``A @ B.T`` by streaming the weight once.
+    """Compute a few rows of dense ``A @ B.T`` by streaming the weight.
+
+    Up to 128 rows the launch is one row tile and streams the weight once.
+    Past 128 rows it runs ceil(M / 128) row tiles of 128 rows, each streaming
+    the weight again.
 
     Args:
         A: Contiguous ``[M, K]`` BF16 activation at a 16-byte aligned address.
@@ -582,6 +631,8 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
         )
     if not supports_gluon_mm_a16w16_skinny_gfx950(M, N, K):
         raise ValueError(f"skinny GEMM has no config for M={M}, N={N}, K={K}")
+    if M > SKINNY_MAX_M:
+        raise ValueError(f"skinny GEMM takes at most {SKINNY_MAX_M} rows, got M={M}")
     if not A.is_contiguous() or not B.is_contiguous():
         raise ValueError("skinny GEMM expects contiguous inputs")
     if out is None:
@@ -600,8 +651,11 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
     split_k = _SKINNY_CONFIGS[(N, K)].split_k
     partials = _partials(A.device, N, K)
     _check_aligned(activation=A, weight=B, output=out, scratch=partials)
-    row_tile = next(tile for tile in SKINNY_ROW_TILES if M <= tile)
-    gluon_mm_a16w16_skinny_gfx950[(num_tiles * split_k,)](
+    row_tile = next(
+        (tile for tile in SKINNY_ROW_TILES if M <= tile), SKINNY_ROW_TILES[-1]
+    )
+    row_tiles = -(-M // row_tile)
+    gluon_mm_a16w16_skinny_gfx950[(row_tiles * num_tiles * split_k,)](
         A, B, partials, M, N, K, **_main_options(N, K, row_tile)
     )
     gluon_mm_a16w16_skinny_reduce_gfx950[(-(-M // SKINNY_REDUCE_M) * num_tiles,)](

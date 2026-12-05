@@ -20,7 +20,7 @@
 
 """Gluon helpers for request-owned KDA records and their accepted counts."""
 
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon
 
 # Row width of the batched retained commit descriptors: the QKV and
 # convolution fields, then the v-major recurrent state pointer and strides.
@@ -37,6 +37,7 @@ _STATE_PAGE_STRIDE = gl.constexpr(8)
 _STATE_HEAD_STRIDE = gl.constexpr(9)
 _STATE_VALUE_STRIDE = gl.constexpr(10)
 _STATE_KEY_STRIDE = gl.constexpr(11)
+_FOLD_RECORDS = gl.constexpr(8)
 
 
 def kda_records_launch_metadata(grid, kernel, args):
@@ -123,8 +124,6 @@ def validate_kda_retained_verify(
     length,
     live,
     record_slots,
-    metadata,
-    stamps,
     heads,
     dim,
     window,
@@ -182,8 +181,6 @@ def validate_kda_retained_verify(
         or starts.shape != (batch + 1,)
     ):
         raise ValueError("retained KDA request indices must match query boundaries")
-    if (metadata is None) != (stamps is None):
-        raise ValueError("retained KDA metadata and stamps must be supplied together")
     tensors = (
         weights,
         conv,
@@ -201,20 +198,6 @@ def validate_kda_retained_verify(
         live,
         record_slots,
     )
-    if metadata is not None:
-        if (
-            metadata.shape != (batch, 3)
-            or stamps.ndim != 3
-            or (stamps.shape[1] < window or stamps.shape[2] != 2)
-            or any(
-                x.dtype != torch.int64 or not x.is_contiguous()
-                for x in (metadata, stamps)
-            )
-        ):
-            raise ValueError(
-                "retained KDA stamps must cover request slots and history capacity"
-            )
-        tensors += (metadata, stamps)
     if original is not None:
         if (
             original.shape != mixed.shape
@@ -251,7 +234,6 @@ def validate_kda_retained_verify(
         "source_stride",
         "slot_stride",
         "slots",
-        "pages",
     ],
 )
 def retained_materialize_kernel(
@@ -269,9 +251,7 @@ def retained_materialize_kernel(
     length_stride,
     source_stride,
     slot_stride,
-    pages,
     slots,
-    PAGED: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
     CAPACITY: gl.constexpr,
@@ -282,13 +262,11 @@ def retained_materialize_kernel(
     row, head = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
     source = gl.load(sources + row * source_stride).to(gl.int64)
     slot = gl.load(record_slots + row * slot_stride).to(gl.int64)
-    valid = (source > 0) & (slot >= 0) & (slot < slots)
-    if PAGED:
-        valid = valid & (source < pages)
-    count = gl.load(length + slot * length_stride, mask=valid, other=0)
+    if not ((source > 0) & (slot >= 0) & (slot < slots)):
+        return
+    count = gl.load(length + slot * length_stride)
     if count <= 0 or count > CAPACITY:
         return
-    state_row = source if PAGED else row
     offsets = gl.program_id(2) * BLOCK + gl.arange(
         0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0])
     )
@@ -296,7 +274,7 @@ def retained_materialize_kernel(
     if V_MAJOR:
         ptr = (
             state
-            + state_row * state_strides[0]
+            + row * state_strides[0]
             + head * state_strides[1]
             + v * state_strides[2]
             + k * state_strides[3]
@@ -304,7 +282,7 @@ def retained_materialize_kernel(
     else:
         ptr = (
             state
-            + state_row * state_strides[0]
+            + row * state_strides[0]
             + head * state_strides[1]
             + k * state_strides[2]
             + v * state_strides[3]
@@ -343,6 +321,8 @@ def retained_materialize_kernel(
     gl.store(ptr, value.to(state.dtype.element_ty), mask=mask)
 
 
+# Retraction folds pack CSR starts, pages and slots into one buffer, so
+# indices and record_slots may start at any element.
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[
@@ -353,6 +333,7 @@ def retained_materialize_kernel(
         "slot_count",
         "pages",
     ],
+    do_not_specialize_on_alignment=["indices", "record_slots"],
 )
 def retained_reset_length_kernel(
     length,
@@ -395,8 +376,6 @@ def retained_batched_accept(
     accepted,
     starts,
     record_slots,
-    metadata,
-    stamps,
     replay_length,
     layer,
     row,
@@ -410,19 +389,15 @@ def retained_batched_accept(
     record_slot_stride,
     record_slot_count,
     length_stride,
-    stamp_strides,
-    stamp_slots,
-    stamp_capacity,
     CAPACITY: gl.constexpr,
     WINDOW: gl.constexpr,
-    WAVE: gl.constexpr,
 ):
     """One layer's checks of a request row's commit.
 
-    ``live`` says the layer carries the row: its group's source and live
+    ``valid`` says the layer carries the row: its group's source and live
     pages lie in the pool, the record slot is resident and the window is
-    non-empty. ``valid`` adds every accepted candidate's stamp. ``old`` is
-    the count of records the round's verify read before its candidates.
+    non-empty. ``old`` is the count of records the round's verify read
+    before its candidates.
     """
     group = gl.load(groups + layer).to(gl.int64)
     valid = (group >= 0) & (group < group_count)
@@ -450,10 +425,8 @@ def retained_batched_accept(
         & (count > 0)
         & (count <= WINDOW)
     )
-    # The row carries a request of this forward, whatever its commit holds.
-    live = valid
     take = gl.minimum(
-        gl.maximum(gl.load(accepted + row * accepted_stride), 0),
+        gl.maximum(gl.load(accepted + row * accepted_stride), 1),
         gl.minimum(count, WINDOW),
     )
     # Every layer of the request shares its slot's count. The verify read it
@@ -461,37 +434,7 @@ def retained_batched_accept(
     # folded the records into the live page), so old + take <= CAPACITY.
     old = gl.load(replay_length + record_slot * length_stride, mask=valid, other=0)
     old = gl.where((old < 0) | (old > CAPACITY - WINDOW), 0, old)
-    slot = gl.load(metadata + row * 3).to(gl.int64)
-    generation = gl.load(metadata + row * 3 + 1)
-    absolute = gl.load(metadata + row * 3 + 2)
-    valid = (
-        valid & (slot >= 0) & (slot < stamp_slots) & (generation >= 0) & (absolute >= 0)
-    )
-    offsets = gl.arange(
-        0,
-        triton.next_power_of_2(WINDOW),
-        layout=gl.BlockedLayout([1], [WAVE], [4], [0]),
-    )
-    positions = absolute + offsets
-    ptr = (
-        stamps
-        + layer * stamp_strides[0]
-        + slot * stamp_strides[1]
-        + (positions % stamp_capacity) * stamp_strides[2]
-    )
-    mask = valid & (offsets < take)
-    position = gl.load(ptr, mask=mask, other=-1)
-    stamp_generation = gl.load(ptr + stamp_strides[3], mask=mask, other=-1)
-    fresh = (
-        gl.sum(
-            (mask & ((position != positions) | (stamp_generation != generation))).to(
-                gl.int32
-            ),
-            0,
-        )
-        == 0
-    )
-    return source, target, begin, take, old, valid & fresh, live, record_slot
+    return source, target, begin, take, old, valid, record_slot
 
 
 @gluon.jit
@@ -568,7 +511,7 @@ def retained_fold_ended_request(
 # Triton specializes each element of a tuple argument whatever
 # do_not_specialize lists, so a stride that follows the batch size -- the row
 # stride of a [groups, batch] page table -- is a scalar here. The tuples left
-# (stamps and records) hold strides fixed by their storage layout.
+# (records) hold strides fixed by their storage layout.
 _BATCHED_RUNTIME_ARGUMENTS = [
     "group_count",
     "read_group_stride",
@@ -581,19 +524,16 @@ _BATCHED_RUNTIME_ARGUMENTS = [
     "record_slot_count",
     "request_slot_stride",
     "length_stride",
-    "stamp_slots",
-    "stamp_capacity",
     "stopped_count",
 ]
 
 
-# A mixed forward's decode rows follow its extend rows in the stop report and
-# in the request rows, so request_ends and request_slots may start at any
-# element.
+# A mixed forward's decode rows follow its extend rows, so accepted and
+# request_slots may start at any element.
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=_BATCHED_RUNTIME_ARGUMENTS,
-    do_not_specialize_on_alignment=["request_slots", "request_ends"],
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
 )
 def retained_batched_conv_kernel(
     descriptors,
@@ -603,12 +543,9 @@ def retained_batched_conv_kernel(
     accepted,
     starts,
     record_slots,
-    metadata,
-    stamps,
     request_slots,
     request_stopped,
     replay_length,
-    request_ends,
     group_count,
     read_group_stride,
     read_row_stride,
@@ -620,9 +557,6 @@ def retained_batched_conv_kernel(
     record_slot_count,
     request_slot_stride,
     length_stride,
-    stamp_strides,
-    stamp_slots,
-    stamp_capacity,
     stopped_count,
     correction,
     retained_key,
@@ -639,42 +573,32 @@ def retained_batched_conv_kernel(
     HEADS: gl.constexpr,
     DIM: gl.constexpr,
     BLOCK: gl.constexpr,
-    ENDED: gl.constexpr,
-    INCOMPLETE: gl.constexpr,
     WAVE: gl.constexpr,
 ):
     layer, row = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
-    source, target, begin, take, old, valid, live, record_slot = (
-        retained_batched_accept(
-            descriptors,
-            groups,
-            reads,
-            writes,
-            accepted,
-            starts,
-            record_slots,
-            metadata,
-            stamps,
-            replay_length,
-            layer,
-            row,
-            group_count,
-            read_group_stride,
-            read_row_stride,
-            write_group_stride,
-            write_row_stride,
-            accepted_stride,
-            query_stride,
-            record_slot_stride,
-            record_slot_count,
-            length_stride,
-            stamp_strides,
-            stamp_slots,
-            stamp_capacity,
-            CAPACITY,
-            WINDOW,
-            WAVE,
-        )
+    source, target, begin, take, old, valid, record_slot = retained_batched_accept(
+        descriptors,
+        groups,
+        reads,
+        writes,
+        accepted,
+        starts,
+        record_slots,
+        replay_length,
+        layer,
+        row,
+        group_count,
+        read_group_stride,
+        read_row_stride,
+        write_group_stride,
+        write_row_stride,
+        accepted_stride,
+        query_stride,
+        record_slot_stride,
+        record_slot_count,
+        length_stride,
+        CAPACITY,
+        WINDOW,
     )
     # Stop flags are per request row, records and counts per record slot.
     # Issued ahead of the window so its latency overlaps the window's loads.
@@ -709,12 +633,6 @@ def retained_batched_conv_kernel(
     # LLVM AMDGPU fetch the uniform descriptor fields with vector instead of
     # scalar loads, an extra memory round trip in every program.
     if not valid:
-        # A request that ended in this forward keeps records outside its live
-        # page; its finish must not publish that page. The stop conditions
-        # report ENDED for exactly the rows whose request ended, so the row's
-        # own entry stands in for its stop flag, with no load on this path.
-        if live & (gl.program_id(2) == 0):
-            gl.atomic_cas(request_ends + row, ENDED, INCOMPLETE)
         return
     ptr = conv + target * conv_stride + channel * channel_stride
     gl.store(ptr, h0, mask=mask)
@@ -767,8 +685,9 @@ def retained_batched_conv_kernel(
         "length_stride",
         "stopped_count",
     ],
-    # A mixed forward's decode rows follow its extend rows in the request rows.
-    do_not_specialize_on_alignment=["request_slots"],
+    # A mixed forward's decode rows follow its extend rows, so accepted and
+    # request_slots may start at any element.
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
 )
 def retained_batched_publish_kernel(
     descriptors,
@@ -800,18 +719,10 @@ def retained_batched_publish_kernel(
     BLOCK: gl.constexpr,
     WAVE: gl.constexpr,
 ):
-    """Write each request row's count once every layer's commit has read it.
+    """Publish each carried row's shared count once after the conv launch.
 
-    A row the commit carries -- its source and live pages lie in the pool in
-    a state group one of the ``layers`` launched layers lists, its record
-    slot is resident and its window is non-empty -- sets its record slot's
-    count to the records its verify read plus the round's acceptance, or to 0
-    when its request ended in this forward (the commit folded its records
-    into its live page). The stop flag is read at the row's request slot; one
-    outside the flags reads as not ended. Other rows (graph padding, masked
-    overlap rows, rows paged only in groups no launched layer lists) leave
-    every count alone. Real rows have distinct record slots, so no two
-    programs write the same count.
+    Sets ``replay_length[record_slot]`` to ``eff + take`` (or ``0`` when
+    ``request_stopped[request_slot]`` is set); uncarried rows stay untouched.
     """
     layout: gl.constexpr = gl.BlockedLayout([1], [WAVE], [4], [0])
     lanes = gl.arange(0, BLOCK, layout=layout)
@@ -868,7 +779,10 @@ def retained_batched_publish_kernel(
         & (count <= WINDOW)
     )
     take = gl.minimum(
-        gl.maximum(gl.load(accepted + row * accepted_stride, mask=carried, other=0), 0),
+        gl.maximum(
+            gl.load(accepted + row * accepted_stride, mask=carried, other=0),
+            1,
+        ),
         gl.minimum(count, WINDOW),
     )
     old = gl.load(replay_length + record_slot * length_stride, mask=carried, other=0)
@@ -883,3 +797,126 @@ def retained_batched_publish_kernel(
         gl.where(stopped, 0, old + take).to(gl.int32),
         mask=carried,
     )
+
+
+_MATERIALIZE_RUNTIME_ARGUMENTS = [
+    "group_count",
+    "group_start_stride",
+    "page_stride",
+    "record_slot_stride",
+    "record_slot_count",
+    "length_stride",
+]
+
+
+# Retraction folds pack CSR starts, pages and slots into one buffer, so
+# these slices may start at any element.
+@gluon.jit(
+    launch_metadata=kda_records_launch_metadata,
+    do_not_specialize=_MATERIALIZE_RUNTIME_ARGUMENTS,
+    do_not_specialize_on_alignment=["group_starts", "pages", "record_slots"],
+)
+def retained_batched_materialize_kernel(
+    descriptors,
+    groups,
+    group_starts,
+    pages,
+    record_slots,
+    replay_length,
+    correction,
+    retained_key,
+    retained_decay,
+    group_count,
+    group_start_stride,
+    page_stride,
+    record_slot_stride,
+    record_slot_count,
+    length_stride,
+    correction_strides,
+    key_strides,
+    decay_strides,
+    CAPACITY: gl.constexpr,
+    STATE: gl.constexpr,
+    HEADS: gl.constexpr,
+    DIM: gl.constexpr,
+    BLOCK: gl.constexpr,
+    WAVE: gl.constexpr,
+):
+    """Fold CSR-grouped retracted victim records into ``state[page]`` in place.
+
+    Counts outside ``(0, CAPACITY]`` leave state untouched.
+    """
+    layer, local_row = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
+    base = descriptors + layer * _DESCRIPTOR_COLUMNS
+    pages_cap = gl.load(base + _PAGES).to(gl.int64)
+    group = gl.load(groups + layer).to(gl.int64)
+    listed = (group >= 0) & (group < group_count)
+    g_begin = gl.load(
+        group_starts + group * group_start_stride, mask=listed, other=0
+    ).to(gl.int64)
+    g_end = gl.load(
+        group_starts + (group + 1) * group_start_stride, mask=listed, other=0
+    ).to(gl.int64)
+    if not (listed & (local_row < g_end - g_begin)):
+        return
+    idx = g_begin + local_row
+    page = gl.load(pages + idx * page_stride).to(gl.int64)
+    slot = gl.load(record_slots + idx * record_slot_stride).to(gl.int64)
+    if not ((page > 0) & (page < pages_cap) & (slot >= 0) & (slot < record_slot_count)):
+        return
+    count = gl.load(replay_length + slot * length_stride)
+    if count <= 0 or count > CAPACITY:
+        return
+    # A no-op at run time: the guard above returned for counts past CAPACITY,
+    # but the compiler does not carry that bound past the branch, so this
+    # minimum is what bounds the fold loop's trip count by CAPACITY.
+    count = gl.minimum(count, CAPACITY)
+    state = gl.load(base + _STATE).to(gl.pointer_type(STATE))
+    state_page_stride = gl.load(base + _STATE_PAGE_STRIDE).to(gl.int64)
+    head_stride = gl.load(base + _STATE_HEAD_STRIDE).to(gl.int64)
+    value_stride = gl.load(base + _STATE_VALUE_STRIDE).to(gl.int64)
+    key_stride = gl.load(base + _STATE_KEY_STRIDE).to(gl.int64)
+    live_page = state + page * state_page_stride
+    u = correction + slot * correction_strides[0] + layer * correction_strides[1]
+    k = retained_key + slot * key_strides[0] + layer * key_strides[1]
+    d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
+    lanes = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0]))
+    for head in range(gl.program_id(2), HEADS, gl.num_programs(2)):
+        head64 = head.to(gl.int64)
+        for start in range(0, DIM * DIM, BLOCK):
+            offsets = start + lanes
+            v, c = (offsets // DIM).to(gl.int64), (offsets % DIM).to(gl.int64)
+            mask = v < DIM
+            ptr = live_page + head64 * head_stride + v * value_stride + c * key_stride
+            running = gl.load(ptr, mask=mask, other=0).to(gl.float32)
+            for first in range(0, count, _FOLD_RECORDS):
+                for offset in gl.static_range(_FOLD_RECORDS):
+                    position = first + offset
+                    present = position < count
+                    pos64 = position.to(gl.int64)
+                    uv = gl.load(
+                        u
+                        + head64 * correction_strides[2]
+                        + pos64 * correction_strides[3]
+                        + v * correction_strides[4],
+                        mask=mask & present,
+                        other=0.0,
+                    )
+                    kv = gl.load(
+                        k
+                        + head64 * key_strides[2]
+                        + pos64 * key_strides[3]
+                        + c * key_strides[4],
+                        mask=mask & present,
+                        other=-0.0,
+                    )
+                    dv = gl.load(
+                        d
+                        + head64 * decay_strides[2]
+                        + pos64 * decay_strides[3]
+                        + c * decay_strides[4],
+                        mask=mask & present,
+                        other=1.0,
+                    )
+                    running = running * dv + uv * kv
+            gl.store(ptr, running.to(STATE), mask=mask)

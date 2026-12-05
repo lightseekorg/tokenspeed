@@ -842,6 +842,118 @@ def test_write_report_collects_logs_and_results(monkeypatch, tmp_path):
     )
 
 
+def test_report_surfaces_eval_threshold_failure(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    failure = "eval score 0.9 does not satisfy threshold >= 0.93"
+    runs = tmp_path / "runs"
+    directory = runs / "123"
+    directory.mkdir(parents=True)
+    (directory / "result.json").write_text(
+        json.dumps(
+            {
+                "ok": False,
+                "error": failure,
+                "eval_score_check": {
+                    "score": 0.9,
+                    "threshold": ">= 0.93",
+                    "passed": False,
+                },
+            }
+        )
+    )
+    log = directory / "task.log"
+    log.write_text(
+        "evalscope - INFO: evaluation finished\n"
+        f"error: {failure}\n" + "cleanup noise\n" * 50
+    )
+    task = Task("eval.yaml", "example-eval", "eval", "b200-4gpu", 4)
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    report = tmp_path / "report"
+
+    write_report([Submission(task, "123", log)], states, runs, report)
+
+    assert f"FAILED (exit 1:0). error: {failure}" in capsys.readouterr().out
+    row = next(
+        line
+        for line in (report / "summary.md").read_text().splitlines()
+        if line.startswith("| 123 |")
+    )
+    assert f"| error: {failure} |" in row
+
+
+def test_pack_report_surfaces_failed_test_without_failing_sibling(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    runs = tmp_path / "runs"
+    submissions = []
+    failure = "FAILED test/example.py::test_output - ValueError: 100% invalid backend"
+    for slot in range(2):
+        directory = runs / "123" / str(slot)
+        directory.mkdir(parents=True)
+        (directory / "result.json").write_text(json.dumps({"ok": slot == 0}))
+        (directory / "exit-code").write_text("0" if slot == 0 else "1")
+        log = directory / "task.log"
+        log.write_text(
+            "passed\n"
+            if slot == 0
+            else f"\x1b[31m{failure}\x1b[0m\nE   100% invalid ~~~ </details>\n"
+            + "::error::untrusted log command\n"
+            + "warning noise\n" * 100
+        )
+        submissions.append(
+            Submission(
+                Task("ut.yaml", f"ut-{slot}", "ut", "b200-1gpu", 1), "123", log, slot
+            )
+        )
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    print_progress(submissions, states, runs)
+    progress = capsys.readouterr().out
+    assert "[PASS]" in progress and "ut-0" in progress
+    assert progress.count("[FAIL]") == 1
+
+    report = tmp_path / "report"
+    write_report(submissions, states, runs, report)
+    output = capsys.readouterr().out
+    assert output.count("::error title=Slurm task failed::") == 1
+    assert "ut-1" in output and failure.replace("%", "%25") in output
+    assert "::error::untrusted log command" not in output
+    summary = (report / "summary.md").read_text()
+    assert failure in summary and "123-1.log" in summary
+    assert "warning noise" not in summary and "\x1b" not in summary
+    assert "~~~~text" in summary  # Log text cannot close its Markdown fence.
+    rows = json.loads((report / "manifest.json").read_text())
+    assert [row["state"] for row in rows] == ["COMPLETED", "FAILED"]
+    assert states["123"]["state"] == "FAILED"  # Allocation result is unchanged.
+
+
+def test_pack_report_distinguishes_incomplete_task_from_timeout(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    runs = tmp_path / "runs"
+    directory = runs / "123" / "0"
+    directory.mkdir(parents=True)
+    (directory / "result.json").write_text('{"ok": true}')
+    log = directory / "task.log"
+    log.write_text("setup failed: 100%\n::error::not a workflow command\n")
+    submission = Submission(
+        Task("ut.yaml", "optional-ut", "ut", "b200-1gpu", 1), "123", log, 0, True
+    )
+    states = {"123": {"state": "RUNNING", "elapsed": "1s", "exit_code": ""}}
+    print_progress([submission], states, runs)
+    assert "[RUN ]" in capsys.readouterr().out
+    states["123"]["state"] = "TIMEOUT"
+    report = tmp_path / "report"
+    write_report([submission], states, runs, report)
+    output = capsys.readouterr().out
+    assert "::warning title=Slurm task failed::" in output
+    assert "::error::" not in output
+    summary = (report / "summary.md").read_text()
+    assert "Allocation TIMEOUT; task result or exit code missing" in summary
+    assert json.loads((report / "manifest.json").read_text())[0]["state"] == "TIMEOUT"
+
+
 def test_queued_states_queries_only_requested_jobs(monkeypatch):
     def fake_run(command, **kwargs):
         assert command == [
@@ -946,6 +1058,7 @@ def test_print_progress_omits_running_node(capsys, tmp_path):
                 "reason": "",
             }
         },
+        tmp_path,
     )
     output = capsys.readouterr().out
     assert "123" in output
@@ -960,7 +1073,7 @@ def test_print_progress_handles_accounting_delay(capsys, tmp_path):
         tmp_path / "job.log",
     )
 
-    print_progress([submission], {"123": {}})
+    print_progress([submission], {"123": {}}, tmp_path)
 
     output = capsys.readouterr().out
     assert "UNKNOWN" in output

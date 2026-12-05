@@ -63,19 +63,24 @@ def _expected(length: int) -> set[int]:
     return forced | set(rest[: max(0, min(_TOPK, length) - len(forced))])
 
 
-def _prefill(lengths: list[int], max_logits_bytes: int) -> list[set[int]]:
-    total = max(lengths)
+def _prefill(
+    lengths: list[int], max_logits_bytes: int, starts: list[int] | None = None
+) -> tuple[list[set[int]], list[int]]:
+    if starts is None:
+        starts = [0] * len(lengths)
+    total = max(start + length for start, length in zip(starts, lengths))
     pages = -(-total // _PAGE)
     cache = torch.zeros(pages * _PAGE, _ROW_BYTES, dtype=torch.uint8, device="cuda")
     tokens = len(lengths)
     q = torch.randn(tokens, _HEADS, _DIM, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(tokens, _HEADS, device="cuda")
-    ends = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    row_starts = torch.tensor(starts, dtype=torch.int32, device="cuda")
+    ends = row_starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
     rows, lens = dsa_prefill_topk(
         q,
         weights,
         torch.arange(total, dtype=torch.int64, device="cuda"),
-        torch.zeros(tokens, dtype=torch.int32, device="cuda"),
+        row_starts,
         ends,
         topk=_TOPK,
         softmax_scale=1.0,
@@ -104,6 +109,16 @@ def test_prefill_selection_ignores_the_rest_of_the_batch() -> None:
     for selection, length, n in zip(solo, probe, solo_lens):
         assert n == min(length, _TOPK)
         assert selection == _expected(length)
+
+
+@pytest.mark.parametrize("max_logits_bytes", [4 * 4096, 4 * 4096 * 8])
+def test_prefill_selection_uses_each_requests_history(max_logits_bytes: int) -> None:
+    lengths = [3000, 1700, 2500, 4000]
+    starts = [0, 0, 4096, 8192]
+    selected, counts = _prefill(lengths, max_logits_bytes, starts)
+    for selection, count, start, length in zip(selected, counts, starts, lengths):
+        assert count == min(length, _TOPK)
+        assert selection == {start + offset for offset in _expected(length)}
 
 
 def _decode(seq_lens: list[int]) -> list[set[int]]:

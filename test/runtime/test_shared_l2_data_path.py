@@ -1052,3 +1052,18 @@ def test_gpu_a_prefill_graph_replay_waits_for_its_load(writer, ranks):
             capture.replay()
         stream.synchronize()
         assert_loaded(seen, writer)
+
+
+def test_fence_pending_transfers_is_noop_for_shared_l2_loads(ranks):
+    """Shared L2 RDMA reads stay off-SM and never fence the forward stream."""
+    reader = ranks()
+    reader.load(7, LOADED)
+    waited: list[object] = []
+
+    class _RecordingStream:
+        def wait_event(self, event) -> None:
+            waited.append(event)
+
+    reader.executor.fence_pending_transfers(_RecordingStream())
+    assert waited == []
+    reader.run_forward()
