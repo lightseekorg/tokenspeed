@@ -359,6 +359,7 @@ def _model_stub(lm_head, tp_group=(0, 1, 2, 3)):
 
     model = SimpleNamespace(
         model=None,
+        monokernel=None,
         lm_head=lm_head,
         logits_processor=SimpleNamespace(tp_group=tp_group),
     )
