@@ -174,6 +174,7 @@ class _FakeSdk(ModuleType):
         self.updates: list = []
         self.fail_with: Exception | None = None
         self.result: object | None = None
+        self.partial = False
 
         class EngineType:
             members = {"FLUENT_LLM": "fluent-llm"}
@@ -204,7 +205,8 @@ class _FakeSdk(ModuleType):
                     raise sdk.fail_with
                 for model in models:
                     model.load_weights([("a", torch.ones(1))])
-                    model.load_weights([("b", torch.ones(1))])
+                    if not sdk.partial:
+                        model.load_weights([("b", torch.ones(1))])
                 sdk.updates.append((models, version))
                 return {"version": version} if sdk.result is None else sdk.result
 
@@ -309,6 +311,7 @@ def _runner(server_args, global_rank=3, is_draft_worker=False):
     runner = object.__new__(ModelRunner)
     runner.mapping = Mapping(rank=global_rank, world_size=8)
     runner.server_args = server_args
+    runner.peer_checkpoint_format = server_args.load_format
     runner.global_rank = global_rank
     runner.device = "cuda"
     runner.gpu_id = 0
@@ -320,6 +323,8 @@ def _runner(server_args, global_rank=3, is_draft_worker=False):
 
 def _model_update_args(**overrides):
     args = dict(
+        peer_prefix_port=None,
+        load_format="auto",
         enable_memory_saver=False,
         model_update_config=json.dumps(_CONFIG),
         model_update_sdk_module="fake_model_updater",
@@ -417,7 +422,7 @@ def test_gpu_sdk_cleanup_failure_still_propagates(sdk, monkeypatch):
 
 
 def test_runner_without_model_update_config_fails_the_request():
-    runner = _runner(SimpleNamespace(model_update_config=None))
+    runner = _runner(_model_update_args(model_update_config=None))
     ok, message = runner.update_weights_from_mooncake(
         4, [mock.MagicMock()], require_complete=False
     )
@@ -837,6 +842,44 @@ def test_ascend_mooncake_stream_reaches_npu_with_shared_draft(
             draft.a.data_ptr(),
             draft.b.data_ptr(),
         )
+
+
+@pytest.mark.parametrize(
+    "partial,global_commit", [(True, False), (False, False), (False, True)]
+)
+def test_dummy_peer_joins_weightstore_namespace_only_after_complete_commit(
+    sdk, monkeypatch, partial, global_commit
+):
+    monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock())
+    monkeypatch.setattr(torch.cuda, "synchronize", mock.Mock())
+    monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
+    sdk.partial = partial
+    args = _model_update_args(
+        enable_memory_saver=True, peer_prefix_port=7100, load_format="dummy"
+    )
+    runner = _runner(args)
+    runner.model = _TinyDiscardModel()
+    runner.device = "npu"
+    state = WeightMemoryState(policy="cpu_backup", models=[runner.model])
+    state.mark_kv_released()
+    executor = _executor(draft_policy="retain", with_draft=False)
+    executor.model_runner = runner
+    handle = AscendMemorySaverDeviceHandle(
+        executor,
+        weight_memory=state,
+        rebuild_peer_geometry=lambda _: None,
+        fence_l2_transfers_before_forward=False,
+    )
+
+    assert (
+        runner.remappable_peer_checkpoint_id()
+        != _runner(args).remappable_peer_checkpoint_id()
+    )
+    success, message = handle.update_weights(_mooncake_req(11))
+    assert success is not partial, message
+    assert runner.remappable_peer_checkpoint_id() is not None
+    handle.commit_weight_update(global_commit)
+    assert (runner.remappable_peer_checkpoint_id() is None) is global_commit
 
 
 def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(

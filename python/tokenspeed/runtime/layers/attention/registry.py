@@ -141,6 +141,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -1705,6 +1706,18 @@ def create_attn_components(
         prefill_kv_capacity=backend.prefill_kv_capacity,
     )
 
+    ordinary_target_only = False
+    if (
+        server_args.peer_prefix_port
+        and server_args.enable_memory_saver
+        and draft_model_config is None
+    ):
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+            OrdinaryRecipe,
+        )
+
+        ordinary_target_only = type(recipe) is OrdinaryRecipe
+
     return AttentionBuild(
         attention_backend_name=_cache_backend_name(
             softmax_attn, target_full_attn_backend_name, model_config.attention_arch
@@ -1727,6 +1740,7 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=ordinary_target_only,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),

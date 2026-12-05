@@ -147,6 +147,8 @@ class ModelRunner:
         # Store configuration
         self.model_config = model_config
         self.server_args = server_args
+        # A committed WeightStore target uses its version instead of a file identity.
+        self.peer_checkpoint_format: str | None = server_args.load_format
         self.device = server_args.device
         self.gpu_id = gpu_id
         self.global_rank = global_rank
@@ -521,6 +523,22 @@ class ModelRunner:
             logger.exception("update_weights_from_distributed failed")
             return False, str(e)
 
+    def remappable_peer_checkpoint_id(self) -> str | None:
+        """Identify the loaded target when building a fresh peer registration."""
+        if self.peer_checkpoint_format == "dummy":
+            # A bootstrap model has no shareable KV, even under a real version label.
+            import secrets
+
+            return secrets.token_hex(32)
+        if self.server_args.model_update_config is not None:
+            # The declared WeightStore version already names the target.
+            return None
+        from tokenspeed.runtime.cache.l3.factory import model_checkpoint_id
+
+        return model_checkpoint_id(
+            self.server_args, self.model_config, load_format=self.peer_checkpoint_format
+        )
+
     def update_weights_from_mooncake(
         self,
         version: int,
@@ -554,6 +572,12 @@ class ModelRunner:
             )
         device_module = torch.get_device_module(self.device)
         managed_npu = self.device == "npu" and self.server_args.enable_memory_saver
+        if (
+            managed_npu
+            and self.server_args.peer_prefix_port is not None
+            and self.peer_checkpoint_format == "dummy"
+        ):
+            require_complete = True
         preserve_update_error = False
         try:
             with weight_update_session(
@@ -616,10 +640,12 @@ class ModelRunner:
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
         try:
-            require_complete = (
-                self.device == "npu"
-                and self.server_args.enable_memory_saver
-                and self.server_args.weight_memory_policy == "discard"
+            ascend_saver = self.device == "npu" and self.server_args.enable_memory_saver
+            remappable_peer = (
+                ascend_saver and self.server_args.peer_prefix_port is not None
+            )
+            require_complete = ascend_saver and (
+                self.server_args.weight_memory_policy == "discard" or remappable_peer
             )
             has_peer_weights = self.mapping.moe_weight_sharing_size is not None
             coordinated_restore = require_complete or has_peer_weights
@@ -636,7 +662,7 @@ class ModelRunner:
                 preflight), failures raise ``ValueError``; otherwise, returns
                 ``(False, message)`` on validation failure or ``None`` on success.
                 """
-                nonlocal ignored_disk_names, shapes, weights
+                nonlocal ignored_disk_names, shapes, weights, model_path
                 if require_complete:
                     ignored_disk_names = (
                         self.model.weight_discard_ignored_disk_checkpoint_names()
@@ -682,13 +708,16 @@ class ModelRunner:
                     if fail_by_raising:
                         raise ValueError(message)
                     return False, message
-                shapes, problem = self._check_disk_reload(
+                folder, shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
                 if problem is not None:
                     if fail_by_raising:
                         raise ValueError(f"{problem}; nothing was written")
                     return False, f"{problem}; nothing was written"
+                if remappable_peer:
+                    # Pin the stream and its peer identity to the very same snapshot.
+                    model_path = folder
                 weights = loader.get_checkpoint_weights(
                     model_path, None, self.model, self.model_config.mapping
                 )
@@ -770,6 +799,8 @@ class ModelRunner:
             )
 
         self.model_config.model_path = model_path
+        if remappable_peer:
+            self.peer_checkpoint_format = load_format
         self._disk_reload_shapes = shapes or {}
         logger.info(f"weights reloaded from {model_path!s} ({consumed:d} tensors)")
         return True, (
@@ -779,7 +810,7 @@ class ModelRunner:
 
     def _check_disk_reload(
         self, loader, model_path: str, ignored_disk_names: frozenset[str]
-    ) -> tuple[dict[str, tuple[int, ...]] | None, str | None]:
+    ) -> tuple[str, dict[str, tuple[int, ...]] | None, str | None]:
         """Check a safetensors checkpoint's headers before any tensor is loaded.
 
         Both checks read headers only. A shard that will not parse or is
@@ -790,7 +821,7 @@ class ModelRunner:
         knows how it maps them.
 
         Returns:
-            ``(shapes, problem)``: the checkpoint's tensor shapes (None when
+            ``(folder, shapes, problem)``: the resolved folder, tensor shapes (None when
             it is not safetensors) and why it must be refused (None if not).
         """
         from tokenspeed.runtime.model_loader.loader import CheckpointFileSelection
@@ -804,15 +835,15 @@ class ModelRunner:
             if isinstance(self.model, CheckpointFileSelection)
             else None
         )
-        _, files, use_safetensors = loader._prepare_weights(
+        folder, files, use_safetensors = loader._prepare_weights(
             model_path, None, fall_back_to_pt, weight_files
         )
         if not use_safetensors:
-            return None, None
+            return folder, None, None
         try:
             shapes = safetensors_tensor_shapes(files)
         except ValueError as e:
-            return None, str(e)
+            return folder, None, str(e)
 
         held = self._disk_reload_shapes
         # The default loader fills a one-element parameter from any
@@ -828,12 +859,16 @@ class ModelRunner:
         if mismatched:
             name, shape, expected = mismatched[0]
             more = len(mismatched) - 1
-            return shapes, (
-                f"{model_path}: tensor {name!r} has shape {list(shape)}, but "
-                f"{list(expected)} in the checkpoint the model holds"
-                + (f" ({more} more mismatched)" if more else "")
+            return (
+                folder,
+                shapes,
+                (
+                    f"{model_path}: tensor {name!r} has shape {list(shape)}, but "
+                    f"{list(expected)} in the checkpoint the model holds"
+                    + (f" ({more} more mismatched)" if more else "")
+                ),
             )
-        return shapes, None
+        return folder, shapes, None
 
     def destroy_weights_update_group(self, obj) -> tuple[bool, str]:
         """Tear down the trainer weight-update NCCL group joined in ``init``.

@@ -47,14 +47,19 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
-def model_checkpoint_id(server_args: ServerArgs, model_config: ModelConfig) -> str:
+def model_checkpoint_id(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    *,
+    load_format: str | None = None,
+) -> str:
     from tokenspeed.runtime.cache.l3.identity import l3_checkpoint_id
 
     return l3_checkpoint_id(
         model_config.model_path,
         hf_config=model_config.hf_config,
         revision=str(model_config.revision or ""),
-        load_format=str(server_args.load_format),
+        load_format=str(load_format or server_args.load_format),
         model_loader_extra_config=server_args.model_loader_extra_config,
         ext_yaml=str(server_args.ext_yaml or ""),
     )

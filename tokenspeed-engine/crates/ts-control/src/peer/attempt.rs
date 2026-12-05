@@ -162,6 +162,11 @@ impl Attempt {
     pub fn finished(&self) -> bool {
         self.phase == Phase::Finished
     }
+    pub fn accepts_layout(&self, holder: &str, now: i64) -> bool {
+        self.lookup.holder == holder
+            && (!self.require_retirement
+                || (!self.invalid && self.phase == Phase::Discovery && now < self.deadline))
+    }
     pub fn query(
         &mut self,
         local: &Generation,

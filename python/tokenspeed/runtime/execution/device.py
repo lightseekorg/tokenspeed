@@ -2540,20 +2540,27 @@ def build_device_side(
 
         state_abi = attention.peer_state_abi
         if server_args.enable_memory_saver:
-            if not state_abi:
-                raise ValueError(
-                    "Peer memory saver requires a versioned cache state ABI"
-                )
-            # Dynamic peers require positive retirement evidence from both
-            # ends. Static peers can release early or use an expiry bound.
-            state_abi = {**state_abi, "requires_explicit_peer_read_retirement": True}
+            from tokenspeed.runtime.cache.peer import remappable_peer_state_abi
+
+            state_abi = remappable_peer_state_abi(
+                state_abi,
+                ordinary_layout=(
+                    peer_deployment_id if attention.ordinary_target_only else None
+                ),
+                paired_weights=draft_model_config is not None,
+            )
 
         def identity_for_version(version: str) -> bytes:
+            abi = state_abi
+            if server_args.enable_memory_saver:
+                checkpoint = target.remappable_peer_checkpoint_id()
+                if checkpoint is not None:
+                    abi = {**abi, "target_checkpoint": checkpoint}
             return peer_semantic_id(
                 server_args.served_model_name,
                 model_config.revision,
                 version,
-                state_abi,
+                abi,
                 paired_weights=draft_model_config is not None,
             )
 
@@ -2580,8 +2587,23 @@ def build_device_side(
             ]
             semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
             schema = CacheTransferSchema()
+        peer_specs = tuple(arena.cache_group_specs)
+        if (
+            server_args.enable_memory_saver
+            and server_args.disaggregation_mode == "null"
+        ):
+            from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+                apply_pd_transfer_policies,
+            )
+
+            peer_specs = tuple(
+                default if spec.transfer_policy is None else spec
+                for spec, default in zip(
+                    peer_specs, apply_pd_transfer_policies(peer_specs)
+                )
+            )
         transfer_contract = CacheTransferContract(
-            arena.plan, tuple(arena.cache_group_specs), schema
+            arena.plan, peer_specs, schema
         ).to_wire_bytes()
 
         def describe_peer_geometry(digest: bytes) -> PeerGeometry:

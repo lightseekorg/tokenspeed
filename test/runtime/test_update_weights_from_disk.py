@@ -170,6 +170,8 @@ def _runner(model: torch.nn.Module, booted_from: Path) -> ModelRunner:
     runner.server_args = SimpleNamespace(
         enable_memory_saver=False,
         weight_memory_policy=None,
+        peer_prefix_port=None,
+        model_update_config=None,
         load_format="auto",
         download_dir=None,
         model_loader_extra_config={},
@@ -274,6 +276,56 @@ def test_backup_partial_disk_update_preserves_omitted_parameters(
         torch.testing.assert_close(parameter, expected)
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_peer_disk_load_uses_one_resolved_checkpoint(tmp_path, monkeypatch, complete):
+    model = make_qwen3_model(tied=True)
+    source = qwen3_checkpoint()
+    model.load_weights(source.items())
+    handle, runner, state = _saver_handle(
+        model, tmp_path, "cpu_backup", monkeypatch, device="npu"
+    )
+    runner.server_args.peer_prefix_port = 7100
+    handle._rebuild_peer_geometry = lambda version: None
+    folder = tmp_path / "snapshot"
+    weights = (
+        source
+        if complete
+        else {"model.embed_tokens.weight": source["model.embed_tokens.weight"]}
+    )
+    _write_qwen3_checkpoint(folder, weights, "safetensors")
+    resolved = []
+
+    def download(model_name, *args, **kwargs):
+        resolved.append(model_name)
+        return str(folder)
+
+    monkeypatch.setattr(loader_module, "download_weights_from_hf", download)
+    monkeypatch.setattr(
+        loader_module,
+        "download_safetensors_index_file_from_hf",
+        lambda *args, **kwargs: None,
+    )
+    req = UpdateWeightFromDiskReqInput(
+        model_path="org/model", load_format="safetensors", weight_version="v2"
+    )
+    runner.server_args.model_update_config = "{}"
+    assert "WeightStore" in handle.check_weight_update(req)[1]
+    runner.server_args.model_update_config = None
+    assert handle.check_weight_update(req)[0]
+    ok, message = handle.update_weights(req)
+    assert ok == complete, message
+    assert resolved == ["org/model"]
+    handle.commit_weight_update(ok)
+    if complete:
+        state.require_usable()
+        assert runner.model_config.model_path == str(folder)
+        assert runner.peer_checkpoint_format == "safetensors"
+    else:
+        assert "missing checkpoint weights" in message
+        with pytest.raises(RuntimeError, match="restart"):
+            state.require_usable()
+
+
 def _check_disk_refusal_on_rank(rank, root):
     root = Path(root)
     dist = torch.distributed
@@ -296,6 +348,7 @@ def _check_disk_refusal_on_rank(rank, root):
         runner.server_args.weight_memory_policy = "discard"
         runner.mapping = runner.model_config.mapping = mapping
         handle = AscendMemorySaverDeviceHandle.__new__(AscendMemorySaverDeviceHandle)
+        handle._rebuild_peer_geometry = None
         handle._executor = _device_handle(runner)._executor
         with mock.patch.object(type(model), "supports_weight_discard", True):
             state = WeightMemoryState(policy="discard", models=[model])

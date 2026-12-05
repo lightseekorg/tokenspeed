@@ -42,6 +42,7 @@ from tokenspeed.runtime.cache.peer import (  # noqa: E402
     peer_incarnation,
     peer_scheduler_config,
     peer_semantic_id,
+    remappable_peer_state_abi,
 )
 from tokenspeed.runtime.cache.transfer.layout import (  # noqa: E402
     CacheField,
@@ -462,19 +463,115 @@ def _memory_peer_args(**overrides) -> ServerArgs:
     )
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_peer_memory_saver_admits_single_member_ascend_pd(role):
-    _memory_peer_args(disaggregation_mode=role).validate_peer_prefix_options()
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("draft", [None, "DFLASH"])
+@pytest.mark.parametrize("policy", ["discard", "cpu_backup"])
+def test_peer_memory_saver_admits_role_draft_and_weight_policy_independently(
+    role, draft, policy
+):
+    args = _memory_peer_args(
+        disaggregation_mode=role,
+        speculative_algorithm=draft,
+        weight_memory_policy=policy,
+        model_update_config=None,
+        model_update_draft_weights="retain" if draft and policy == "discard" else None,
+    )
+    args.validate_weight_memory_policy()
+    args.validate_model_update_options()
+    args.validate_peer_prefix_options()
+    if draft and policy == "cpu_backup":
+        args.model_update_draft_weights = "retain"
+        args.validate_model_update_options()
+        args.validate_peer_prefix_options()
+
+
+def test_target_only_peer_updater_requires_only_target_options():
+    args = _memory_peer_args(
+        speculative_algorithm=None,
+        model_update_draft_weights=None,
+        model_update_sdk_module="adapter",
+        model_update_engine_type="target",
+    )
+    args.validate_model_update_options()
+    args.validate_peer_prefix_options()
+    args.speculative_algorithm = "DFLASH"
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
+
+
+def test_gpu_peer_keeps_its_original_saver_and_sdk_options():
+    # Both CUDA and ROCm use ServerArgs.device == "cuda".
+    args = _memory_peer_args(
+        device="cuda",
+        speculative_algorithm=None,
+        model_update_draft_weights=None,
+        model_update_sdk_module="adapter",
+        model_update_engine_type="target",
+    )
+    with pytest.raises(ValueError, match="requires Ascend"):
+        args.validate_peer_prefix_options()
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
+    args.enable_memory_saver = False
+    args.validate_peer_prefix_options()
+
+
+def test_remappable_recipe_identifies_only_the_loaded_models():
+    kwargs = dict(ordinary_layout=None, paired_weights=True)
+    target = {"target": "schema"}
+    with pytest.raises(ValueError, match="state ABI"):
+        remappable_peer_state_abi(None, ordinary_layout=None, paired_weights=False)
+    plain = remappable_peer_state_abi(
+        None, ordinary_layout="layout-a", paired_weights=False
+    )
+    other = remappable_peer_state_abi(
+        None, ordinary_layout="layout-b", paired_weights=False
+    )
+    assert peer_semantic_id("target", None, "v1", plain) != peer_semantic_id(
+        "target", None, "v1", other
+    )
+    assert (
+        remappable_peer_state_abi(target, ordinary_layout=None, paired_weights=False)[
+            "target"
+        ]
+        == "schema"
+    )
+    for draft in (
+        None,
+        {"window": 256},
+        {"checkpoint": "", "window": 256},
+        {"checkpoint": "sha256:" + "a" * 64},
+    ):
+        with pytest.raises(ValueError, match="draft checkpoint and layout"):
+            remappable_peer_state_abi({**target, "draft": draft}, **kwargs)
+    abi = {**target, "draft": {"checkpoint": "sha256:" + "a" * 64, "window": 256}}
+    pair = remappable_peer_state_abi(abi, **kwargs)
+    for change in ({"checkpoint": "snapshot-92f0"}, {"window": 512}):
+        changed = remappable_peer_state_abi(
+            {**abi, "draft": {**abi["draft"], **change}}, **kwargs
+        )
+        assert peer_semantic_id("target", None, "v1", pair) != peer_semantic_id(
+            "target", None, "v1", changed
+        )
+    assert remappable_peer_state_abi(
+        abi, ordinary_layout=None, paired_weights=False
+    ) == remappable_peer_state_abi(target, ordinary_layout=None, paired_weights=False)
+    with pytest.raises(ValueError, match="state ABI"):
+        remappable_peer_state_abi({"draft": abi["draft"]}, **kwargs)
 
 
 @pytest.mark.parametrize(
     "overrides,condition",
     [
-        ({"disaggregation_mode": "null"}, "a Prefill or Decode worker"),
-        ({"speculative_algorithm": None}, "DFlash speculation"),
-        ({"weight_memory_policy": "cpu_backup"}, "--weight-memory-policy discard"),
-        ({"model_update_config": None}, "--model-update-config"),
+        ({"disaggregation_mode": "encode"}, "a unified, Prefill or Decode worker"),
+        ({"speculative_algorithm": "EAGLE"}, "target-only or DFlash cache layout"),
+        ({"model_update_draft_weights": "refresh"}, "retained draft weights"),
+        ({"peer_prefix_landing_tier": "host"}, "--peer-prefix-landing-tier device"),
         ({"weight_version": "default"}, "an explicit --weight-version"),
+        (
+            {"load_format": "dummy", "model_update_config": None},
+            "checkpoint-backed target weights",
+        ),
     ],
 )
 def test_peer_memory_saver_reports_the_failed_requirement(overrides, condition):
