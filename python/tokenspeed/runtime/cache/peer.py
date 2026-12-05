@@ -96,7 +96,7 @@ def peer_scheduler_config(
     incarnation: int,
     answer_timeout_ms: int,
     min_fetch_tokens: int,
-    landing_tier: str,
+    is_reader: bool,
     num_host_blocks: int,
     versioned_shards: bool,
     max_host_landing_blocks: int | None = None,
@@ -110,7 +110,7 @@ def peer_scheduler_config(
             before the request is admitted without it.
         min_fetch_tokens: The fewest tokens worth reading from a peer past
             the local hit.
-        landing_tier: Readers use Host. Device selects a decode-only exporter.
+        is_reader: Prefill and fused workers receive into Host. Decode workers only export.
         max_host_landing_blocks: An explicit cap on held Host blocks. When
             omitted, a Host reader can hold half the usable block capacity.
         num_host_blocks: The Host pool's blocks in its densest group (its
@@ -122,16 +122,13 @@ def peer_scheduler_config(
     """
     from tokenspeed_engine.scheduler import PeerConfig, PeerLandingTier
 
-    host = landing_tier == "host"
-    if not host and landing_tier != "device":
-        raise ValueError(f"unknown peer landing tier {landing_tier!r}")
     if max_host_landing_blocks is not None and (
-        not host or not 0 < max_host_landing_blocks <= num_host_blocks
+        not is_reader or not 0 < max_host_landing_blocks <= num_host_blocks
     ):
         raise ValueError(
             "peer Host landing limit must fit within the usable Host blocks"
         )
-    if host and num_host_blocks <= 0:
+    if is_reader and num_host_blocks <= 0:
         raise ValueError("peer Host landing requires a Host cache")
     if answer_timeout_ms <= 0:
         raise ValueError(
@@ -140,7 +137,7 @@ def peer_scheduler_config(
     answer_timeout_s = answer_timeout_ms / 1000.0
     soft_pin_s = min(
         HARD_PIN_S,
-        max(SOFT_PIN_S, (2.0 if host else 4.0) * answer_timeout_s + 2.0),
+        max(SOFT_PIN_S, (2.0 if is_reader else 4.0) * answer_timeout_s + 2.0),
     )
     host_ready_s = max(HOST_READY_S, answer_timeout_s + 5.0)
     return PeerConfig(
@@ -151,17 +148,17 @@ def peer_scheduler_config(
         hard_pin_us=int(HARD_PIN_S * 1e6),
         lookup_timeout_us=answer_timeout_ms * 1000,
         min_fetch_tokens=min_fetch_tokens,
-        landing_tier=PeerLandingTier.Host if host else PeerLandingTier.Device,
+        landing_tier=PeerLandingTier.Host if is_reader else PeerLandingTier.Device,
         max_host_landing_blocks=(
             max_host_landing_blocks
             if max_host_landing_blocks is not None
             else (
                 max(1, int(num_host_blocks * HOST_LANDING_BLOCKS_FRACTION))
-                if host
+                if is_reader
                 else 0
             )
         ),
-        host_ready_timeout_us=int(host_ready_s * 1e6) if host else 0,
+        host_ready_timeout_us=int(host_ready_s * 1e6) if is_reader else 0,
         versioned_shards=versioned_shards,
     )
 

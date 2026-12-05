@@ -323,11 +323,13 @@ def test_peer_sharing_runs_with_the_host_tier_and_prefix_caching():
         _peer_args(peer_prefix_port=None).validate_peer_prefix_options()
 
 
-def test_decode_can_serve_device_history_with_l2_disabled():
+@pytest.mark.parametrize("l2", [False, True])
+@pytest.mark.parametrize("tier", [None, "device", "host"])
+def test_decode_exports_with_or_without_a_legacy_landing_tier(l2, tier):
     _peer_args(
         disaggregation_mode="decode",
-        enable_kvstore=False,
-        peer_prefix_landing_tier="device",
+        enable_kvstore=l2,
+        peer_prefix_landing_tier=tier,
     ).validate_peer_prefix_options()
 
 
@@ -335,7 +337,7 @@ def test_decode_can_serve_device_history_with_l2_disabled():
     "role,tier,tp,kvp",
     [
         ("prefill", "host", 1, 1),
-        ("decode", "host", 1, 1),
+        ("decode", None, 2, 1),
         ("decode", "device", 2, 1),
         ("decode", "device", 2, 2),
     ],
@@ -352,7 +354,7 @@ def test_device_only_serving_requires_a_tp1_decode_device_holder(role, tier, tp,
 
 
 @pytest.mark.parametrize("tier", [None, "disk", "device"])
-def test_peer_sharing_needs_an_explicit_landing_tier(tier):
+def test_peer_reader_requires_host_landing(tier):
     with pytest.raises(ValueError, match="--peer-prefix-landing-tier"):
         _peer_args(peer_prefix_landing_tier=tier).validate_peer_prefix_options()
 
@@ -367,22 +369,36 @@ def test_host_landings_take_a_share_of_the_host_blocks():
         num_host_blocks=100,
         versioned_shards=False,
     )
-    host = peer_scheduler_config(landing_tier="host", **common)
-    limited = peer_scheduler_config(
-        landing_tier="host", max_host_landing_blocks=7, **common
-    )
+    host = peer_scheduler_config(is_reader=True, **common)
+    limited = peer_scheduler_config(is_reader=True, max_host_landing_blocks=7, **common)
     assert limited.max_host_landing_blocks == 7
+    full_pool = peer_scheduler_config(
+        is_reader=True, max_host_landing_blocks=100, **common
+    )
+    assert full_pool.max_host_landing_blocks == 100
     for invalid in (0, -1, 101):
         with pytest.raises(ValueError, match="Host landing limit"):
             peer_scheduler_config(
-                landing_tier="host", max_host_landing_blocks=invalid, **common
+                is_reader=True, max_host_landing_blocks=invalid, **common
             )
     assert host.landing_tier == ts.PeerLandingTier.Host
     assert host.max_host_landing_blocks == 50
     assert host.host_ready_timeout_us > 0
-    device = peer_scheduler_config(landing_tier="device", **common)
-    assert device.landing_tier == ts.PeerLandingTier.Device
-    assert (device.max_host_landing_blocks, device.host_ready_timeout_us) == (0, 0)
+
+
+@pytest.mark.parametrize("host_blocks", [0, 100])
+def test_decode_exporter_needs_no_landing_credits(host_blocks):
+    pytest.importorskip("tokenspeed_engine.scheduler")
+    holder = peer_scheduler_config(
+        name="10.0.0.2:7100",
+        incarnation=3,
+        answer_timeout_ms=50,
+        min_fetch_tokens=256,
+        is_reader=False,
+        num_host_blocks=host_blocks,
+        versioned_shards=True,
+    )
+    assert (holder.max_host_landing_blocks, holder.host_ready_timeout_us) == (0, 0)
 
 
 def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeout():
@@ -395,49 +411,45 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         "versioned_shards": False,
     }
     # 50 ms: soft_pin = max(2.0, 2*0.05 + 2.0) = 2.1s, host_ready = max(5.0, 0.05 + 5.0) = 5.05s
-    low = peer_scheduler_config(landing_tier="host", answer_timeout_ms=50, **base)
+    low = peer_scheduler_config(is_reader=True, answer_timeout_ms=50, **base)
     assert low.soft_pin_us == 2_100_000
     assert low.host_ready_timeout_us == 5_050_000
     assert low.lookup_timeout_us == 50_000
 
     # 1000 ms: soft_pin = 4.0s, host_ready = 6.0s
-    mid = peer_scheduler_config(landing_tier="host", answer_timeout_ms=1000, **base)
+    mid = peer_scheduler_config(is_reader=True, answer_timeout_ms=1000, **base)
     assert mid.soft_pin_us == 4_000_000
     assert mid.host_ready_timeout_us == 6_000_000
     assert mid.lookup_timeout_us == 1_000_000
 
     # 5000 ms: soft_pin = 12.0s (> 2.0s hardcoded floor!), host_ready = 10.0s
-    high = peer_scheduler_config(landing_tier="host", answer_timeout_ms=5000, **base)
+    high = peer_scheduler_config(is_reader=True, answer_timeout_ms=5000, **base)
     assert high.soft_pin_us == 12_000_000
     assert high.host_ready_timeout_us == 10_000_000
     assert high.lookup_timeout_us == 5_000_000
 
-    # Device landing scales soft_pin without dropping below the 2 s SOFT_PIN_S
+    # An export-only holder scales soft_pin without dropping below the 2 s SOFT_PIN_S
     # floor or exceeding HARD_PIN_S, while leaving host_ready_timeout_us == 0.
-    dev_low = peer_scheduler_config(landing_tier="device", answer_timeout_ms=50, **base)
+    dev_low = peer_scheduler_config(is_reader=False, answer_timeout_ms=50, **base)
     assert dev_low.soft_pin_us == 2_200_000
     assert dev_low.host_ready_timeout_us == 0
 
-    dev_mid = peer_scheduler_config(
-        landing_tier="device", answer_timeout_ms=1000, **base
-    )
+    dev_mid = peer_scheduler_config(is_reader=False, answer_timeout_ms=1000, **base)
     assert dev_mid.soft_pin_us == 6_000_000
     assert dev_mid.host_ready_timeout_us == 0
 
-    dev_high = peer_scheduler_config(
-        landing_tier="device", answer_timeout_ms=5000, **base
-    )
+    dev_high = peer_scheduler_config(is_reader=False, answer_timeout_ms=5000, **base)
     assert dev_high.soft_pin_us == 22_000_000
     assert dev_high.host_ready_timeout_us == 0
 
     # Large answer timeouts clamp soft_pin to HARD_PIN_S (30 s) so a Pin never
     # shortens a lease and RECORD_LIFETIME_S always outlives it.
     dev_clamped = peer_scheduler_config(
-        landing_tier="device", answer_timeout_ms=12000, **base
+        is_reader=False, answer_timeout_ms=12000, **base
     )
     assert dev_clamped.soft_pin_us == 30_000_000 == dev_clamped.hard_pin_us
     host_clamped = peer_scheduler_config(
-        landing_tier="host", answer_timeout_ms=20000, **base
+        is_reader=True, answer_timeout_ms=20000, **base
     )
     assert host_clamped.soft_pin_us == 30_000_000 == host_clamped.hard_pin_us
 
