@@ -200,7 +200,7 @@ def test_random_benchmark_accepts_zero_throughput_and_optional_metrics_absent(tm
     assert rows[0]["Decoded Tok/Iter"] == "0.0"
 
 
-@pytest.mark.parametrize("payload", ["null", "[]", '{"Concurrency": null}'])
+@pytest.mark.parametrize("payload", ["null", "[]"])
 def test_random_benchmark_rejects_invalid_json_shape(tmp_path, payload):
     run_dir = tmp_path / "input_4k" / "parallel_1"
     run_dir.mkdir(parents=True)
@@ -209,6 +209,30 @@ def test_random_benchmark_rejects_invalid_json_shape(tmp_path, payload):
     result = _run_collector(tmp_path)
     assert result.returncode != 0
     assert str(summary_path) in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not extract_perf_summary_rows(result.stdout)
+
+
+def test_random_benchmark_rejects_null_concurrency(tmp_path):
+    run_dir = tmp_path / "input_4k" / "parallel_1"
+    run_dir.mkdir(parents=True)
+    summary_path = run_dir / "benchmark_summary.json"
+    summary_path.write_text(
+        json.dumps(
+            {
+                "Concurrency": None,
+                "Failed Requests": 0,
+                "Avg TPOT (ms)": 10.0,
+                "Output Throughput (tok/s)": 100.0,
+                "KV Cache Hit Rate (%)": 0.0,
+                "Avg Decoded Tok/Iter": 1.0,
+            }
+        )
+    )
+    result = _run_collector(tmp_path)
+    assert result.returncode != 0
+    assert str(summary_path) in result.stderr
+    assert "Concurrency must be a finite number" in result.stderr
     assert "Traceback" not in result.stderr
     assert not extract_perf_summary_rows(result.stdout)
 
