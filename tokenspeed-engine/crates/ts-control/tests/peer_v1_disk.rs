@@ -1104,6 +1104,8 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
     // Warm an 8-page (32-token) prompt so ALL 8 KVP8 ranks own Disk KV blocks + State checkpoint.
     let prefix: Vec<i32> = (1..=8 * PAGE).collect();
     holder.run_to_finish("seed", prefix.clone());
+    let other_prefix: Vec<i32> = (200..200 + 2 * PAGE).collect();
+    holder.run_to_finish("second-seed", other_prefix.clone());
     // Push seed out of Device (4 state blocks) and Host (8 state blocks) onto Disk!
     holder.evict_all_device_and_host(10_000, 8, 12);
 
@@ -1131,6 +1133,24 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
 
     // Finish reader request and verify zero leaked pins or leases on both sides.
     reader.finish_request("tp8-disk-hit");
+
+    // Reuse this reader after its first transfer. Only the last page is new.
+    reader.run_to_finish("local-prefix", other_prefix[..PAGE as usize].to_vec());
+    let mut follow = other_prefix;
+    follow.extend(91_000..91_000 + PAGE);
+    let (landed, suffix) = drive_peer_landing(&mut holder, &mut reader, "one-page-gain", follow);
+    assert_eq!(suffix.begin_tokens, PAGE);
+    assert_eq!(suffix.end_tokens - suffix.begin_tokens, PAGE);
+    assert_eq!(landed, suffix.end_tokens);
+    assert!(suffix.destinations.iter().all(|p| p.tier == PeerTier::Host));
+    verify_landed_bytes(
+        &holder,
+        &reader,
+        &arena,
+        &reader.last_offered_pages,
+        &suffix,
+    );
+    reader.finish_request("one-page-gain");
     holder.assert_no_leaked_pins();
     reader.assert_no_leaked_pins();
 }

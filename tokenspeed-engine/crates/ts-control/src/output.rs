@@ -3786,13 +3786,9 @@ mod tests {
     fn a_hinted_request_reports_one_terminal_local_reason() {
         let mut p = processor(None);
         for (outcome, reason, expected) in [
-            (
-                "admission",
-                Some("adaptive_recompute"),
-                Some("adaptive_recompute"),
-            ),
+            ("admission", Some("lookup_miss"), Some("lookup_miss")),
             ("not_attempted", None, Some("not_attempted_unknown")),
-            ("pin", Some("adaptive_recompute"), None),
+            ("pin", Some("lookup_miss"), None),
         ] {
             register(&mut p, "r", 12, 1, &[]);
             let mut state = p.states.remove("r").unwrap();

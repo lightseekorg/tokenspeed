@@ -1706,8 +1706,11 @@ they complete in its forward, ahead of its row (§1.1). Each carried
 prompt's pages are then pinned until its own transfer is acknowledged, like
 any completed prompt's.
 
-Peer prefix reads land into Host before admission. Lookup and transfer can
-overlap another prompt's non-final chunk. The landing lease holds the missing
+Peer prefix reads land into Host before admission. The reader starts a lookup
+when its maximum possible gain meets `min_fetch_tokens`. A timely, valid offer
+that extends the prefix observed at lookup proceeds to Host reservation. The
+scheduler checks the current local hit and available Host capacity at reservation.
+Lookup and transfer can overlap another prompt's non-final chunk. The landing lease holds the missing
 Host blocks and their dependencies up to the reader's block limit. Once the
 transfer completes, the ordinary first-chunk admission matches the Host
 checkpoint, allocates Device pages and issues its load-back and suffix forward.
