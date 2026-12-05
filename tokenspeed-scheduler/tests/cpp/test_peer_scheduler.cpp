@@ -206,6 +206,120 @@ private:
     std::unordered_set<PeerLeaseId, PeerLeaseIdHash> unsynced_new_leases_;
 };
 
+class PeerPrefillProgressTest : public ::testing::TestWithParam<PrefillSchedulingPolicyKind> {
+protected:
+    SchedulerConfig Config(int pages) const {
+        SchedulerConfig cfg = PeerConfigFor("reader");
+        cfg.role = Role::kP;
+        cfg.prefill_scheduling_policy = GetParam();
+        cfg.device_allocator.total_pages = pages;
+        cfg.max_scheduled_tokens = 4;
+        cfg.cache_groups = {
+            {.group_id = "kv",
+             .block_granularity = 2,
+             .total_pages = pages,
+             .attn_kind = AttnKind::kFull,
+             .transfer_policy = CacheTransferPolicy::FullSuffix},
+            {.group_id = "state",
+             .block_granularity = 0,
+             .total_pages = pages,
+             .attn_kind = AttnKind::kState,
+             .transfer_policy = CacheTransferPolicy::LatestSnapshot},
+        };
+        cfg.peer_config->versioned_shards = true;
+        cfg.prefix_cache_evict_policy = "gds";
+        cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
+        SetTestSnapshotPool(cfg);
+        return WithHostPackingFromDevice(cfg);
+    }
+};
+
+TEST_P(PeerPrefillProgressTest, ResidentAndAnsweredPeerBothHandOffUnderPressure) {
+    Scheduler scheduler{Config(14)};
+    ASSERT_TRUE(scheduler.EnableAsyncDevicePeer(false));
+    scheduler.SubmitRequests({{.request_id = "A", .tokens = MakeAlignedTokens(7, 2)},
+                              {.request_id = "B", .peer_holder = "holder", .tokens = MakeAlignedTokens(7, 2, 100)}});
+    Send(scheduler, pd::BootstrappedEvent{"A"});
+    Send(scheduler, pd::BootstrappedEvent{"B"});
+    const auto first = Plan(scheduler);
+    ASSERT_EQ(FindForwardBatch(first)->request_ids, std::vector<std::string>{"A"});
+    const auto lookups = scheduler.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    Send(scheduler, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 12});
+    Send(scheduler, forward::ExtendResult{"A", {}});
+    std::vector<std::string> handed_off;
+    bool fetched = false;
+    for (int round = 0; round < 16 && handed_off.size() < 2; ++round) {
+        const auto plan = Plan(scheduler);
+        for (const auto& fetch : plan.peer_fetches) {
+            ASSERT_EQ(fetch.request_id, "B");
+            ASSERT_FALSE(fetched);
+            fetched = true;
+            Send(scheduler, cache::PeerFetchDone{.request_id = "B", .num_tokens = 12, .lease = fetch.lease});
+        }
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        for (std::size_t i = 0; i < batch->request_ids.size(); ++i) {
+            const auto& id = batch->request_ids[i];
+            const bool last = batch->extend_prefix_lens[i] + batch->input_lengths[i] == 14;
+            if (id == "A" && !last) EXPECT_FALSE(fetched);
+            if (id == "B") EXPECT_EQ(batch->extend_prefix_lens[i], 12);
+            Send(scheduler,
+                 forward::ExtendResult{id, last ? std::vector<std::int32_t>{17} : std::vector<std::int32_t>{}});
+        }
+        if (plan.remote_decode) {
+            for (const auto& id : plan.remote_decode->request_ids) {
+                handed_off.push_back(id);
+                Send(scheduler, pd::SucceededEvent{id});
+            }
+        }
+        for (auto op : CacheOpIds<WriteBackBatch>(plan)) Send(scheduler, cache::WriteBackDone{.op_id = op});
+    }
+    EXPECT_TRUE(fetched);
+    EXPECT_EQ(handed_off, (std::vector<std::string>{"A", "B"}));
+}
+
+TEST_P(PeerPrefillProgressTest, PendingFetchHoldsTheNextIncompletePromptAcrossRounds) {
+    Scheduler scheduler{Config(64)};
+    ASSERT_TRUE(scheduler.EnableAsyncDevicePeer(false));
+    for (const auto& id : {"A", "B"}) {
+        scheduler.SubmitRequests(
+            {{.request_id = id, .peer_holder = "holder", .tokens = MakeAlignedTokens(7, 2, id[0] * 100)}});
+        Send(scheduler, pd::BootstrappedEvent{id});
+    }
+    Plan(scheduler);
+    const auto lookups = scheduler.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 2u);
+    for (const auto& q : lookups) Send(scheduler, cache::PeerLookupAnswered{.lease = q.lease, .num_tokens = 12});
+    const auto land = Plan(scheduler);
+    ASSERT_EQ(land.peer_fetches.size(), 1u);
+    const auto& fetch = land.peer_fetches.front();
+    ASSERT_EQ(fetch.request_id, "A");
+    scheduler.SubmitRequests({{.request_id = "C", .tokens = MakeAlignedTokens(7, 2, 1000)},
+                              {.request_id = "short", .tokens = {2000, 2001}}});
+    Send(scheduler, pd::BootstrappedEvent{"C"});
+    Send(scheduler, pd::BootstrappedEvent{"short"});
+    const auto waiting = Plan(scheduler);
+    EXPECT_TRUE(waiting.peer_fetches.empty());
+    ASSERT_EQ(FindForwardBatch(waiting)->request_ids, std::vector<std::string>{"short"});
+    Send(scheduler, forward::Abort{.request_id = "C"});
+    Send(scheduler, forward::ExtendResult{"short", {19}});
+    Send(scheduler, cache::PeerFetchDone{.request_id = "A", .num_tokens = 12, .lease = fetch.lease});
+    const auto suffix = Plan(scheduler);
+    ASSERT_EQ(FindForwardBatch(suffix)->request_ids, std::vector<std::string>{"A"});
+    EXPECT_TRUE(suffix.peer_fetches.empty());
+    Send(scheduler, forward::ExtendResult{"A", {17}});
+    const auto overlap = Plan(scheduler);
+    ASSERT_TRUE(overlap.remote_decode);
+    EXPECT_EQ(overlap.remote_decode->request_ids, std::vector<std::string>{"A"});
+    ASSERT_EQ(overlap.peer_fetches.size(), 1u);
+    EXPECT_EQ(overlap.peer_fetches.front().request_id, "B");
+}
+
+INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
+                         ::testing::Values(PrefillSchedulingPolicyKind::kFifo,
+                                           PrefillSchedulingPolicyKind::kShortPrefillFirst));
+
 // Two replicas of one deployment: a holder that holds a prefix and a reader
 // that is asked to continue it; the test relays their messages as the
 // runtime would.

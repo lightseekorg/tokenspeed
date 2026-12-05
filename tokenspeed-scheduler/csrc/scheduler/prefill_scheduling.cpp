@@ -39,7 +39,15 @@ Scheduler::PrefillContext::PrefillContext(Scheduler& scheduler, AdmissionFeedbac
       build_{build},
       candidates_{candidates},
       new_prompts_sealed_{new_prompts_sealed},
-      decode_reserve_{decode_reserve} {}
+      decode_reserve_{decode_reserve} {
+    if (Config().role == Role::kP && scheduler_.peer_exports_ && !scheduler_.peer_host_landings_) {
+        // A PeerLanding is absent from the forward candidates until its fetch completes.
+        for (const auto& request : scheduler_.requests_) {
+            peer_landing_in_flight_ |= request->Is<fsm::PeerLanding>();
+            resident_precedes_landing_ |= request->Is<fsm::Prefilling>();
+        }
+    }
+}
 
 std::span<Request* const> Scheduler::PrefillContext::Candidates() const {
     return candidates_;
@@ -78,10 +86,21 @@ bool Scheduler::PrefillContext::TryPeerLanding(PrefillCandidate candidate) {
     }
     const auto* submitted = request.GetIf<fsm::Submitted>();
     if (submitted == nullptr || !submitted->admission.peer_hit) return false;
-    if (!scheduler_.adaptive_device_peer_) return true;
+    const bool prefill_worker = Config().role == Role::kP && !scheduler_.peer_host_landings_;
+    if (prefill_worker && (resident_precedes_landing_ || peer_landing_in_flight_)) return true;
+    if (!prefill_worker && !scheduler_.adaptive_device_peer_) return true;
     Request* request_ptr = &request;
     scheduler_.schedulePeerLandings(feedback_, build_, std::span(&request_ptr, 1), new_prompts_sealed_);
-    return build_.Scheduled(request);
+    if (build_.Scheduled(request)) {
+        if (prefill_worker) {
+            peer_landing_in_flight_ = true;
+            scheduler_.prefill_policy_->FirstAdmissionSucceeded(candidates_, request);
+        }
+        return true;
+    }
+    // Keep a capacity-blocked non-adaptive hit for a later round. A stale hit
+    // cleared by the attempt can immediately fall back to local computation.
+    return prefill_worker && !scheduler_.adaptive_device_peer_ && submitted->admission.peer_hit.has_value();
 }
 
 bool Scheduler::PrefillContext::PrefillAllowed(const Request& request) const {
@@ -119,7 +138,10 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
     Request& request = *allocation.candidate.request;
     if (!Eligible(request) || allocation.max_tokens == 0) return {PrefillAdmissionStatus::kUnavailable};
     const bool first = request.Is<fsm::Submitted>();
-    const bool must_complete = allocation.completion == PrefillCompletion::kRequireComplete;
+    // A landing owns pages until its local suffix runs. Other new prompts can
+    // share that interval only if this admission takes them to their prompt end.
+    const bool must_complete =
+        allocation.completion == PrefillCompletion::kRequireComplete || (first && peer_landing_in_flight_);
     if (!first && must_complete) return {PrefillAdmissionStatus::kUnavailable};
     // A failed resident owns the capacity priority. A retry of that same
     // request may still proceed without letting another request overtake it.

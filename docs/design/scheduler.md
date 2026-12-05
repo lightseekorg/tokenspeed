@@ -1688,6 +1688,14 @@ they complete in its forward, ahead of its row (§1.1). Each carried
 prompt's pages are then pinned until its own transfer is acknowledged, like
 any completed prompt's.
 
+A Device peer hit can be looked up while another prompt runs. Its landing
+allocates destination pages in local prefill policy order. A resident with
+chunks left keeps priority over new landings. While a fetch is in flight,
+only new local prompts that finish in one chunk can join it. After the fetch
+its suffix has ordinary resident priority. Once a prompt hands off to D,
+another landing can use independently available pages while the PD ACK is
+outstanding.
+
 **Reserve: the decode slot, nothing else.** The completing chunk reserves
 `decode_input_tokens` like every role, because the drafter writes the first
 candidate block there before the remote decode carries it to the peer. The
