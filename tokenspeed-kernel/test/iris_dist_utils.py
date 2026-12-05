@@ -43,6 +43,12 @@ def require_iris() -> None:
 
 
 def skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
+    """Skip unless enough AMD ROCm GPUs are visible and Iris is installed.
+
+    Args:
+        world_size: Number of visible GPUs required by the test.
+        reason_prefix: Test label used in device and platform skip messages.
+    """
     if not torch.cuda.is_available():
         pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
     if world_size > torch.cuda.device_count():
