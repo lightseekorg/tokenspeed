@@ -391,8 +391,8 @@ parallelism. Peer sharing requires a single pipeline stage and a single query
 context rank. A prefill replica keeps Host L2 and transfers its prompt to the
 decode replica through the [ordinary PD path](0005-runtime-pd-roles.md).
 A decode replica serves its prompt and generated history to peers. With
-TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`
-and `--peer-prefix-landing-tier device`. Keep prefix caching enabled and
+TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`. Decode holders
+can omit the landing tier with or without Host L2. Keep prefix caching enabled and
 omit the Host write-back policy. This holder registers only its Device
 arena, including draft cache fields when present. Once a prefix leaves
 Device memory, the holder cannot serve it from L2. Retraction snapshots, if

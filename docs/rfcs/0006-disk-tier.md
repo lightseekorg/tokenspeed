@@ -210,22 +210,13 @@ applies backpressure. The member reports its part of the landing once its
 reads and the push both ended. Neither the holder's scheduler nor its forward
 thread takes part.
 
-**Reader and landing tier.** `--peer-prefix-landing-tier` selects where a peer
-prefix lands, with no default:
-
-- `device`: RFC 0004's landing. Pages from the holder's Device or Host are
-  read with one-sided reads; Disk pages are pushed into the same Device
-  pages. The PUSH leaves at the point the reads start (after the plan's
-  device work). The Device pages wait an SSD read longer.
-- `host`: the whole peer span lands in Host blocks the plan allocates, as an
-  L3 GET's destinations: Device and Host pages by one-sided reads, Disk pages
-  by push. After the release vouches for them, they are published as Host
-  entries under a Ready hold and the request admits as an ordinary Host hit.
-  No Device pages wait for the transfer; the cost is Host capacity and one
-  H2D copy.
-
-Both share RFC 0004's lookup, pin and release, the whole-or-nothing landing
-and the holder's vouching at release.
+**Reader and landing tier.** Readers select `--peer-prefix-landing-tier host`.
+The reader reserves Host blocks for the missing prefix. It fetches Device and
+Host pages by one-sided reads and accepts a push for Disk pages. Once release
+confirms the entire transfer, the reader publishes the Host entries under a
+Ready hold. Ordinary prefill admission can then load the prefix onto Device.
+A decode-only holder can export with or without Host L2 and can omit the
+landing tier.
 
 **Write fence.** A push makes the holder a remote writer into the reader's
 memory, so a landing the reader gave up must not take late writes into pages
@@ -270,7 +261,7 @@ the Device-plus-Host contract.
 - `--disk-tier-size-gb`: Disk capacity per rank.
 - `--disk-tier-io io_uring|psync`: the backend; required.
 - `--disk-tier-write-mbps`: the write budget per rank; required.
-- `--peer-prefix-landing-tier host` selects Host landing for readers. A decode-only exporter without L2 can use `device`.
+- `--peer-prefix-landing-tier host` selects Host landing for readers. Decode-only exporters can omit this flag with or without L2.
 
 ### Observability
 
@@ -300,7 +291,7 @@ counts.
   bounds checks, write pacing, cancellation, close with queued and running
   work; push pipelining, backpressure, deadlines and CANCEL acknowledgments.
 - GPU: outputs identical to recomputation with Disk hits, and with peer reads
-  from Disk in both landing tiers; holder or reader killed mid-push.
+  from Disk into Host; holder or reader killed mid-push.
 
 ## Open questions
 

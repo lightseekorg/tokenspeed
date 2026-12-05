@@ -3129,14 +3129,16 @@ class ServerArgs:
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        _require_choice(
-            "--peer-prefix-landing-tier",
-            self.peer_prefix_landing_tier,
-            ("device", "host") if self.disaggregation_mode == "decode" else ("host",),
-        )
+        decode_only = self.disaggregation_mode == "decode"
+        # Decode only exports cached prefixes. Accept tier values from older launchers.
+        if not decode_only or self.peer_prefix_landing_tier is not None:
+            _require_choice(
+                "--peer-prefix-landing-tier",
+                self.peer_prefix_landing_tier,
+                ("device", "host") if decode_only else ("host",),
+            )
         if self.peer_prefix_max_host_landing_blocks is not None and (
-            self.peer_prefix_max_host_landing_blocks <= 0
-            or self.disaggregation_mode == "decode"
+            self.peer_prefix_max_host_landing_blocks <= 0 or decode_only
         ):
             raise ValueError(
                 "--peer-prefix-max-host-landing-blocks requires a reader and a positive block limit"
@@ -3183,12 +3185,11 @@ class ServerArgs:
             for setting, refused in (
                 (
                     "--disable-kvstore (device-only peer sharing requires decode "
-                    "TP1/KVP1 with --peer-prefix-landing-tier device)",
+                    "TP1/KVP1)",
                     not self.enable_kvstore
                     # Match the Decode transfer-contract topology in build_device_side.
                     and not (
-                        self.disaggregation_mode == "decode"
-                        and self.peer_prefix_landing_tier == "device"
+                        decode_only
                         and self.mapping.attn.tp_size == 1
                         and self.mapping.attn.kvp_size == 1
                     ),
@@ -4678,8 +4679,8 @@ class ServerArgs:
             type=str,
             choices=["device", "host"],
             default=ServerArgs.peer_prefix_landing_tier,
-            help="Select 'host' for a peer reader. A decode-only holder also "
-            "accepts 'device' when exporting its local history without Host L2.",
+            help="Prefill and fused readers require 'host'. Omit this option on "
+            "decode-only holders, which export from their available cache tiers.",
         )
         parser.add_argument(
             "--peer-prefix-max-host-landing-blocks",

@@ -2503,7 +2503,8 @@ request computes the prefix itself.
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
-| `--peer-prefix-landing-tier` | required | Prefill and fused readers use `host`. A decode-only holder can select `device` to serve Device pages without Host L2. |
+| `--peer-prefix-landing-tier` | required on readers | Prefill and fused readers use `host`. Omit on decode-only holders. Older Decode launchers may still pass `device` or `host`. |
+| `--peer-prefix-max-host-landing-blocks` | half the usable Host block capacity | Per-reader cap on blocks held by in-flight and ready landings in the shared L2 pool. Setting it to the full block capacity lets landings compete for the entire pool. GDS can reclaim a held destination only after its last pin is released. |
 
 Peer sharing requires prefix caching. Prefill and fused workers also require
 Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through
@@ -2512,7 +2513,7 @@ generated tokens to subsequent Prefill requests. With Host L2 enabled, use
 `--kvstore-write-policy write_back` to retain pages evicted from Device.
 
 A TP1/KVP1 Decode worker can serve device-resident prefixes with
-`--disable-kvstore --peer-prefix-landing-tier device` and a configured
+`--disable-kvstore` and a configured
 `--peer-prefix-port`. Omit the Host write-back policy in this mode. A
 TP8/KVP8 Prefill worker can read the resident history, including draft cache
 fields. Once the Decode worker evicts those pages, it cannot serve them.
