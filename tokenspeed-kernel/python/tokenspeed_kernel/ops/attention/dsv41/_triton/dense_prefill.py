@@ -22,7 +22,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Triton DeepSeek V4 selected attention over a dense K/V workspace."""
+"""Triton DeepSeek V4.1 selected attention over a dense K/V workspace."""
 
 from __future__ import annotations
 
@@ -32,15 +32,15 @@ from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-DEEPSEEK_V4_HEAD_DIM = 512
+DEEPSEEK_V41_HEAD_DIM = 512
 
 __all__ = [
-    "triton_dsv4_prefill",
+    "triton_dsv41_dense_prefill",
 ]
 
 
 @triton.jit
-def _dsv4_sparse_attention_kernel(
+def _dsv41_dense_prefill_kernel(
     q_ptr,
     kv_ptr,
     indices_ptr,
@@ -129,8 +129,8 @@ def _dsv4_sparse_attention_kernel(
 
 @register_kernel(
     "attention",
-    "dsv4_prefill",
-    name="triton_dsv4_prefill",
+    "dsv41_dense_prefill",
+    name="triton_dsv41_dense_prefill",
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=frozenset(
@@ -142,7 +142,7 @@ def _dsv4_sparse_attention_kernel(
         }
     ),
     traits={
-        "head_dim": frozenset({DEEPSEEK_V4_HEAD_DIM}),
+        "head_dim": frozenset({DEEPSEEK_V41_HEAD_DIM}),
         "cache_layout": frozenset({"dense_workspace"}),
         "metadata_dtypes": frozenset({torch.int32, torch.int64}),
         "sinks": frozenset({True, False}),
@@ -150,7 +150,7 @@ def _dsv4_sparse_attention_kernel(
     },
     priority=Priority.PORTABLE,
 )
-def triton_dsv4_prefill(
+def triton_dsv41_dense_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
@@ -160,12 +160,12 @@ def triton_dsv4_prefill(
     out: torch.Tensor | None = None,
     lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run selected shared-KV attention for DeepSeek V4 geometry."""
+    """Run selected shared-KV attention for DeepSeek V4.1 geometry."""
 
-    if q.dim() != 3 or q.shape[-1] != DEEPSEEK_V4_HEAD_DIM:
+    if q.dim() != 3 or q.shape[-1] != DEEPSEEK_V41_HEAD_DIM:
         raise ValueError(f"expected q [tokens, heads, 512], got {tuple(q.shape)}")
     kv_2d = kv.reshape(-1, kv.shape[-1])
-    if kv_2d.shape[-1] != DEEPSEEK_V4_HEAD_DIM:
+    if kv_2d.shape[-1] != DEEPSEEK_V41_HEAD_DIM:
         raise ValueError(f"expected kv rows of width 512, got {tuple(kv.shape)}")
     indices_2d = indices.reshape(indices.shape[0], -1).contiguous()
     lens = lens.reshape(-1).contiguous()
@@ -175,7 +175,7 @@ def triton_dsv4_prefill(
         raise ValueError("attention sink must provide one value per query head")
 
     output = out if out is not None else torch.empty_like(q)
-    _dsv4_sparse_attention_kernel[(q.shape[0], q.shape[1])](
+    _dsv41_dense_prefill_kernel[(q.shape[0], q.shape[1])](
         q,
         kv_2d,
         indices_2d,
@@ -193,9 +193,9 @@ def triton_dsv4_prefill(
         softmax_scale,
         kv_2d.shape[0],
         TOPK=indices_2d.shape[1],
-        HEAD_DIM=DEEPSEEK_V4_HEAD_DIM,
+        HEAD_DIM=DEEPSEEK_V41_HEAD_DIM,
         BLOCK_TOPK=16,
-        BLOCK_DIM=triton.next_power_of_2(DEEPSEEK_V4_HEAD_DIM),
+        BLOCK_DIM=triton.next_power_of_2(DEEPSEEK_V41_HEAD_DIM),
         num_warps=4,
         num_stages=1,
     )

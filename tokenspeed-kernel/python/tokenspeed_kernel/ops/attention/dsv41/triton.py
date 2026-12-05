@@ -644,7 +644,7 @@ def selected_attention(
 ):
     if attn_sink is not None:
         attn_sink = attn_sink[: q.shape[1]]
-    from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     if prefill_kv is not None:
         if prefill_indices is None:
@@ -653,7 +653,7 @@ def selected_attention(
         lengths = torch.full(
             (q.shape[0],), prefill_indices.shape[-1], dtype=torch.int32, device=q.device
         )
-        dsv4_prefill(
+        dense_prefill(
             q=q.contiguous(),
             kv=prefill_kv,
             indices=prefill_indices,
@@ -733,7 +733,7 @@ def selected_attention(
         ).view(end - start, width)
         indices = indices.masked_fill(~valid, -1)
         lens = torch.full((end - start,), width, dtype=torch.int32, device=q.device)
-        dsv4_prefill(
+        dense_prefill(
             q=q[start:end].contiguous(),
             kv=kv,
             indices=indices,

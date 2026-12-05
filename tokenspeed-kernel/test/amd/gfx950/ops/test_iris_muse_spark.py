@@ -2883,32 +2883,52 @@ def _muse_int8_block16_payload_worker(rank, world_size, device):
             )
         source = state.acquire_owned_qkvg_output(rows)
         x = payload(source.shape[0], 18432)
-        source.copy_(x)
-        got = state.all_to_all_transpose_qkvg(source, rows, payload="int8-block16")
-        source.copy_(_int8_block16_round_trip(x))
-        want = state.all_to_all_transpose_qkvg(source, rows, payload="bf16")
-        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
-            "all-to-all",
-            rows,
-            int((got.view(torch.int16) != want.view(torch.int16)).sum()),
-        )
         positions = torch.arange(rows, device=device)
         cache = torch.randn(rows, 64, device=device, generator=generator)
-        source.copy_(x)
-        got = state.all_to_all_transpose_qkvg_norm_rope(
-            source, rows, positions, cache, 1e-6, 0.125, payload="int8-block16"
-        )
-        source.copy_(_int8_block16_round_trip(x))
-        want = state.all_to_all_transpose_qkvg_norm_rope(
-            source, rows, positions, cache, 1e-6, 0.125, payload="bf16"
-        )
-        for part, actual, expected in zip("qkvg", got, want):
-            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
-                "fused all-to-all",
-                part,
-                rows,
-                int((actual.view(torch.int16) != expected.view(torch.int16)).sum()),
+        # Without the gate the exchanges read only each bundle's Q/K/V.
+        for gate in (True, False):
+            source.copy_(x)
+            got = state.all_to_all_transpose_qkvg(
+                source, rows, payload="int8-block16", gate=gate
             )
+            source.copy_(_int8_block16_round_trip(x))
+            want = state.all_to_all_transpose_qkvg(
+                source, rows, payload="bf16", gate=gate
+            )
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
+                "all-to-all",
+                rows,
+                gate,
+                int((got.view(torch.int16) != want.view(torch.int16)).sum()),
+            )
+            source.copy_(x)
+            got = state.all_to_all_transpose_qkvg_norm_rope(
+                source,
+                rows,
+                positions,
+                cache,
+                1e-6,
+                0.125,
+                payload="int8-block16",
+                gate=gate,
+            )
+            source.copy_(_int8_block16_round_trip(x))
+            want = state.all_to_all_transpose_qkvg_norm_rope(
+                source, rows, positions, cache, 1e-6, 0.125, payload="bf16", gate=gate
+            )
+            assert (got[3] is None) == (want[3] is None) == (not gate)
+            for part, actual, expected in zip("qkv", got, want):
+                assert torch.equal(
+                    actual.view(torch.int16), expected.view(torch.int16)
+                ), (
+                    "fused all-to-all",
+                    part,
+                    rows,
+                    gate,
+                    int((actual.view(torch.int16) != expected.view(torch.int16)).sum()),
+                )
+            if gate:
+                assert torch.equal(got[3].view(torch.int16), want[3].view(torch.int16))
 
     # Owned rows from the smallest owned-row round, with ragged last owners.
     check(193)

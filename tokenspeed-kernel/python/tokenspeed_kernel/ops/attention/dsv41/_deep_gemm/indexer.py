@@ -31,6 +31,29 @@ from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
+def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
+    if cache_2d.ndim != 2 or cache_2d.dtype != torch.uint8:
+        raise ValueError(
+            "index_k_cache must be a 2-D uint8 page matrix, got "
+            f"{tuple(cache_2d.shape)} {cache_2d.dtype}"
+        )
+    if page_size <= 0 or cache_2d.shape[1] % page_size != 0:
+        raise ValueError(
+            "index-K cache row size must be divisible by page_size, got "
+            f"shape={tuple(cache_2d.shape)}, page_size={page_size}"
+        )
+    return cache_2d.shape[1] // page_size
+
+
+def _mxfp4_cache_view(cache_2d: torch.Tensor, page_size: int) -> torch.Tensor:
+    row_bytes = _cache_row_bytes(cache_2d, page_size)
+    return torch.as_strided(
+        cache_2d,
+        (cache_2d.shape[0], page_size, 1, row_bytes),
+        (cache_2d.stride(0), row_bytes, row_bytes, 1),
+    )
+
+
 @triton.jit(
     do_not_specialize=["X0", "L0", "T0", "T1", "TC", "NP", "CAP", "STRIDE"],
 )
