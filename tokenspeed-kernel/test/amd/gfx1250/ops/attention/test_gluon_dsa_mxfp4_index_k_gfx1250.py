@@ -164,16 +164,20 @@ def test_selects_mxfp4_leaves():
 
 # One request (the single-request kernel) and four (the balanced kernel), at
 # every row-block width; 6 is MTP's five drafts, padded to an 8-row block.
+# 24 MTP requests stream their pages through the key ring and score the six
+# rows as a four-row and a two-row block.
 @pytest.mark.parametrize(
     ("requests", "q_len"),
-    [(1, 1), (4, 1), (4, 2), (4, 4), (1, 6), (4, 6), (4, 8)],
+    [(1, 1), (4, 1), (4, 2), (4, 4), (1, 6), (4, 6), (4, 8), (24, 6)],
 )
 def test_decode_scores(captured_logits, requests, q_len):
     torch.manual_seed(0)
     pages = 96
     plane, keys = _random_plane(pages)
     seq_lens = torch.tensor(
-        [3000, 777, 4100, 64][:requests], device="cuda", dtype=torch.int32
+        ([3000, 777, 4100, 64] + [6, 65, 1023, 4096, 129, 2500] * 4)[:requests],
+        device="cuda",
+        dtype=torch.int32,
     )
     table = torch.stack(
         [torch.randperm(pages, device="cuda")[:66] for _ in range(requests)]
@@ -282,6 +286,51 @@ def test_owned_rows_scores(requests, group):
     want = _reference(values, weights, keys[slots])
     live = torch.arange(want.shape[1], device="cuda")[None] < lengths[:, None]
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+def test_owned_rows_scores_long_shares():
+    """MTP groups over long owned runs, so each program's share streams more
+    key pages than the ring has slots and may span requests, of which some
+    see one tile and some every page."""
+    torch.manual_seed(5)
+    pages, owned_pages, requests, group = 64, 640, 24, 6
+    plane, keys = _random_plane(pages)
+    rows = requests * group
+    q, q_scales, values = _mxfp4_query(rows)
+    weights = torch.rand(rows, 32, device="cuda")
+    owned = torch.randint(
+        0, pages, (requests, owned_pages), device="cuda", dtype=torch.int32
+    )
+    last = torch.randint(group, owned_pages * _PAGE + 1, (requests,), device="cuda")
+    last[::5] = owned_pages * _PAGE
+    last[1::7] = group
+    lengths = (
+        (last[:, None] - (group - 1) + torch.arange(group, device="cuda")[None])
+        .reshape(-1)
+        .to(torch.int32)
+    )
+    logits = launch_gluon_dsa_owned_rows_logits_gfx1250(
+        q,
+        q_scales,
+        weights,
+        plane,
+        owned.repeat_interleave(group, dim=0),
+        lengths,
+        page_size=_PAGE,
+        softmax_scale=_SCALE,
+        query_group_size=group,
+    )
+    columns = torch.arange(owned_pages * _PAGE, device="cuda")[None]
+    for request in range(requests):
+        group_rows = slice(request * group, (request + 1) * group)
+        slots = (
+            owned[request].long()[:, None] * _PAGE + torch.arange(_PAGE, device="cuda")
+        ).reshape(-1)
+        want = _reference(values[group_rows], weights[group_rows], keys[slots])
+        live = columns < lengths[group_rows, None]
+        _assert_scores(
+            torch.where(live, logits[group_rows], 0.0), torch.where(live, want, 0.0)
+        )
 
 
 def test_index_candidates_facade():
