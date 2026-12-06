@@ -422,6 +422,18 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         1 (padding rows replay at 1), so 1 copies them unchanged."""
         return 1
 
+    def decode_row_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor | None, int] | None:
+        """``(rows, causal_rows, k)`` per-token rows the router writes with
+        :meth:`decode_buffer_targets`' buffers, which
+        :meth:`publish_decode_metadata` then leaves alone: ``k`` rows per
+        request, ``rows`` its length and ``causal_rows`` (or None)
+        ``max(floored length + t - (k - 1), 0)``. Asked only of a leaf that
+        returned buffer targets; None when the publish writes its own rows."""
+        del bs
+        return None
+
     def publish_decode_metadata(
         self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
     ) -> None:

@@ -109,6 +109,63 @@ def test_source_offsets_beyond_int32():
     )
 
 
+@pytest.mark.parametrize("device", ["cuda", "cpu"])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("k", [1, 8])
+def test_target_rows_match_expand_k_row_lengths(k, causal, device):
+    """A target's per-token rows hold what expand_k_row_lengths writes from
+    the lengths and their floored copy; the rest of the launch is as without."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
+
+    bs, floor = 4, 8
+    raw = torch.tensor(
+        [[3, 9], [7, 0], [12, 5], [0, 0]], dtype=torch.int32, device=device
+    )
+    lengths = torch.tensor([500, 3, 1, 70], dtype=torch.int32, device=device)
+
+    def run(rows):
+        outputs = (
+            torch.zeros((1, bs, 4), dtype=torch.int32, device=device),
+            torch.zeros((1, bs * k), dtype=torch.int64, device=device),
+            torch.zeros(bs, dtype=torch.int32, device=device),
+            torch.zeros(bs, 4, dtype=torch.int32, device=device),
+        )
+        prepare_decode_tables(
+            (raw,),
+            outputs[0],
+            outputs[1],
+            lengths,
+            actual_bs=3,
+            tokens_per_req=k,
+            ratios=(1,),
+            atom_pages_per_block=(1,),
+            pages=(4,),
+            page_sizes=(64,),
+            targets=((outputs[2], outputs[3], floor, rows),),
+        )
+        return outputs
+
+    context = torch.full((bs * k,), -7, dtype=torch.int32, device=device)
+    causal_rows = torch.full_like(context, -7) if causal else None
+    with_rows = run((context, causal_rows, k))
+    for got, want in zip(with_rows, run(None), strict=True):
+        assert torch.equal(got, want)
+    want_context = torch.empty_like(context)
+    want_causal = torch.empty_like(context) if causal else None
+    expand_k_row_lengths(
+        lengths,
+        with_rows[2] if causal else None,
+        k=k,
+        context_out=want_context,
+        causal_out=want_causal,
+    )
+    assert torch.equal(context, want_context)
+    if causal:
+        assert torch.equal(causal_rows, want_causal)
+
+
 @pytest.mark.parametrize("actual_bs", [0, 2, 3])
 @pytest.mark.parametrize("width", [1, 4, 8])
 @pytest.mark.parametrize("atoms", [(2, 1, 4), (8, 3, 16)])

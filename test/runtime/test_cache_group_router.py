@@ -781,6 +781,9 @@ class TestCacheGroupRouterTest:
             def decode_buffer_targets(self, bs, *, replay=False):
                 return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
 
+            def decode_row_targets(self, bs):
+                return None
+
             def publish_decode_metadata(self, bs, seq_lens, *, num_extends):
                 self.calls.append(("publish", bs, num_extends))
 
