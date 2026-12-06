@@ -95,12 +95,16 @@ uv pip install --upgrade tokenspeed \
   --index https://lightseek.org/whl/nightly
 ```
 
-Each TokenSpeed nightly uses a `.postYYYYMMDD` version and depends on the exact
-same-date `tokenspeed-kernel` nightly. To select a particular date, pin its
-version. This example selects September 30, 2026:
+Nightly packages use `.postYYYYMMDD` versions. To select a particular date,
+explicitly pin `tokenspeed`, `tokenspeed-kernel`, and `tokenspeed-engine` in the
+same installation command. This keeps all three packages on the selected date
+when newer nightlies are available. This example selects December 5, 2026:
 
 ```bash
-python -m pip install "tokenspeed==0.1.0.post20260930" \
+python -m pip install \
+  "tokenspeed==0.1.1.post20261205" \
+  "tokenspeed-kernel==0.1.5.post20261205" \
+  "tokenspeed-engine==0.1.1.post20261205" \
   --extra-index-url https://lightseek.org/whl/nightly
 ```
 
@@ -142,9 +146,10 @@ priority over PyPI when selecting dependencies. The ROCm index supplies ROCm
 TokenSpeed wheel. When upgrading, avoid accidentally choosing a newer CUDA-only
 PyPI release.
 
-To select a particular ROCm nightly, pin
-`tokenspeed==0.1.1.postYYYYMMDD`. Replace `YYYYMMDD` with a date present in both
-ROCm nightly package indexes.
+To select a particular ROCm nightly, pin `tokenspeed`, `tokenspeed-kernel`, and
+`tokenspeed-engine` as above, but use
+`https://lightseek.org/whl/nightly/rocm7.2` as the extra index once all three
+versions are available there.
 
 For the nightly publication schedule, replacement behavior, and recovery
 instructions, see [Nightly releases](weekly-release.md#nightly-releases).
