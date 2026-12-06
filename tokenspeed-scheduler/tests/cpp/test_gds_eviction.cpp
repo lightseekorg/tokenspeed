@@ -2018,11 +2018,22 @@ TEST(PersistentRecovery, SafeDeviceRemovalMatchesIndependentTrialOverlay) {
     };
     for (int repeat = 0; repeat < 24; ++repeat) {
         SCOPED_TRACE(repeat);
+        // Include a reserved but unreadable Host copy and checkpoints whose
+        // route is already broken before selection.
+        const auto& key = leaves[repeat % leaves.size()].key;
+        auto* node = cache.Store().Boundaries().Find(key.content_hash);
+        ASSERT_NE(node, nullptr);
+        CacheEvictor::PendingHostStore pending{cache.Evictor(), *node, key, cache.Store().GroupIsState(key.group_id),
+                                               true};
         RecoveryIndex::View actual{index};
         std::vector<RecoveryIndex::View::Change> replicas;
         for (const auto& leaf : leaves)
             if (repeat == 0 || random() % 2) replicas.push_back({leaf.key, CacheTier::kHost, true});
+        if (repeat % 3 == 1) replicas.push_back({leaves.back().key, CacheTier::kDevice, false});
         actual.Apply(replicas);
+        RecoveryIndex::PlacementProtection protection{actual};
+        RecoveryIndex::View batched{actual};
+        std::vector<RecoveryIndex::View::Change> removals;
         std::ranges::shuffle(leaves, random);
         for (const auto& leaf : leaves) {
             SCOPED_TRACE(leaf.key.content_hash.ToString());
@@ -2032,6 +2043,8 @@ TEST(PersistentRecovery, SafeDeviceRemovalMatchesIndependentTrialOverlay) {
             const bool safe = std::ranges::all_of(points, [&](const auto& point) {
                 return !actual.At(point.Hash()).Available() || expected.At(point.Hash()).Available();
             });
+            ASSERT_EQ(!protection.Required(leaf.key), safe);
+            if (safe) removals.push_back(removal);
             if (!safe) expected = actual;
             ASSERT_EQ(actual.TryRemoveDeviceCopy(leaf.key), safe);
             for (const auto& point : points) {
@@ -2046,6 +2059,10 @@ TEST(PersistentRecovery, SafeDeviceRemovalMatchesIndependentTrialOverlay) {
             for (const auto& key : leaves)
                 EXPECT_EQ(actual.Present(key.key, CacheTier::kDevice), expected.Present(key.key, CacheTier::kDevice));
         }
+        batched.Apply(removals);
+        for (const auto& point : points) EXPECT_EQ(batched.At(point.Hash()), actual.At(point.Hash()));
+        for (const auto& leaf : leaves)
+            EXPECT_EQ(batched.Present(leaf.key, CacheTier::kDevice), actual.Present(leaf.key, CacheTier::kDevice));
     }
 }
 

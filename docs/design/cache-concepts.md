@@ -3845,7 +3845,13 @@ shared ancestors and affected cached routes. Planners share immutable path coord
 while the registered leaf topology is unchanged. Adding or retiring a leaf
 invalidates the cached coordinates. A publication preview with new leaves owns
 its expanded layout until the trial ends. Each plan evaluates current residency,
-held pages, capacity and checkpoint scores independently. Destroy registrations before
+held pages, capacity and checkpoint scores independently. Under diskless write-through pressure,
+each available checkpoint needs Device blocks up to its last missing Host
+block, rounded up to the common prefix page. A missing Host tail requires the
+whole tail on Device. State groups protect their own checkpoint copy, and
+sliding groups cover only the window and sink. Compute this union from the
+admission overlay, including pending Host copies when testing availability.
+Ordered removals outside the union can update the affected routes in one batch. Destroy registrations before
 cache groups so callbacks cannot query destroyed matchers. LRU does not
 register ranges. Matching and planning share the exact-boundary resolver:
 one Device-prefix/Host-suffix split, whole tails on one tier, independent

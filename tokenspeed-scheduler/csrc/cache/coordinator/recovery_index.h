@@ -88,9 +88,13 @@ public:
     };
     // Plan-local coverage of diskless routes. Physical proposals can skip
     // required keys before verifying an entire cut in a recovery view.
+    class View;
     class PlacementProtection {
     public:
         PlacementProtection(const RecoveryIndex& index, CacheTier tier);
+        // Protect the minimum Device prefix that keeps each available route
+        // usable, including reserved Host copies and the view's publications.
+        explicit PlacementProtection(const View& view);
         ~PlacementProtection();
         bool Required(const CacheKey& key);
         std::span<const Path> RequiredPaths() const;
@@ -150,6 +154,7 @@ public:
         };
 
     private:
+        friend class PlacementProtection;
         std::unique_ptr<State> state_;
     };
     // Coalesce route resolution for the physical keys in one publication or

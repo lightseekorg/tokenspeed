@@ -463,15 +463,12 @@ private:
                 return (!store_.HostPool() || group.Index().NumEntries(*store_.HostPool()) == 0) &&
                        (!store_.DiskPool() || group.Index().NumEntries(*store_.DiskPool()) == 0);
             });
-        // With only full-history and State groups, no promises or preview,
-        // the suffix after the last Host hole is jointly releasable. Keep
-        // the normal depth order and apply all safe changes in one overlay.
-        const bool batch = protection && !preview_ && store_.PendingHostKeys().empty() &&
-                           std::ranges::all_of(store_.MatchOrder(), [&](auto g) {
-                               return store_.GroupIsState(g) ||
-                                      (store_.Groups()[g].Matcher().IsPrefixClosed() &&
-                                       store_.Geometry()[g].BlockGranularity() == store_.PrefixGranularity());
-                           });
+        // The last missing Host block fixes one minimum Device split across all
+        // groups. Protection visits just the required window, sink and tail
+        // blocks. Removing keys beyond that split leaves a legal route jointly.
+        // Publications and reservations must use the current overlay's counts.
+        std::optional<RecoveryIndex::PlacementProtection> overlay;
+        if (protection && required_device.empty()) overlay.emplace(work_.view);
         std::vector<RecoveryIndex::View::Change> changes;
         std::size_t next = 0;
         const bool fits = capacity_[0]->SelectUntilFits(demand_[0], [&] {
@@ -480,11 +477,13 @@ private:
                 const auto& component = components_[0][c];
                 if (only_device_routes && component.position) continue;
                 if (component.member.key) {
-                    if (batch ? (component.position && required_device[*component.position] != 0)
-                              : !work_.view.TryRemoveDeviceCopy(*component.member.key))
-                        continue;
+                    const auto& key = *component.member.key;
+                    const bool required = overlay      ? overlay->Required(key)
+                                          : protection ? (component.position && required_device[*component.position])
+                                                       : !work_.view.TryRemoveDeviceCopy(key);
+                    if (required) continue;
                 }
-                if (auto change = RecordRemoval(0, c); batch && change) changes.push_back(*change);
+                if (auto change = RecordRemoval(0, c); protection && change) changes.push_back(*change);
                 work_.coverage.reset();
                 work_.dirty_routes.clear();
                 return true;

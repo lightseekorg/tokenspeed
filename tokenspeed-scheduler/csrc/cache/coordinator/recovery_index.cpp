@@ -460,30 +460,31 @@ struct RecoveryIndex::PlacementProtection::State {
     }
     // Node bounds represent required blocks only, including sliding windows
     // and sinks. A complete Host subtree needs no descent.
-    static std::int32_t LastMissing(const Impl::Node& node, std::size_t column) {
-        const auto count = node.counts[column];
+    template <typename ReadCounts>
+    static std::int32_t LastMissing(const Impl::Node& node, std::size_t column, const ReadCounts& counts) {
+        const auto count = counts(node)[column];
         if (count == node.past_end - node.first) return -1;
         if (!count) return node.past_end - 1;
-        const auto right = LastMissing(*node.right, column);
-        return right >= 0 ? right : LastMissing(*node.left, column);
+        const auto right = LastMissing(*node.right, column, counts);
+        return right >= 0 ? right : LastMissing(*node.left, column, counts);
     }
-    void ProtectDevice(const Impl::Record& record) {
+    template <typename ReadCounts>
+    void ProtectDevice(const Impl::Record& record, std::size_t column, const ReadCounts& counts) {
         const auto& store = index.store;
         const auto page = store.PrefixGranularity();
         const auto full = record.tokens - record.tokens % page;
         auto split = std::int64_t{0};
         bool needs_device_tail = false;
-        const auto column = record.entry.ready ? kHost : kHostPending;
         for (std::size_t group = 0; group < record.roots.size(); ++group) {
             const auto& roots = record.roots[group];
             if (store.GroupIsState(group)) {
                 for (const auto& root : roots)
-                    if (!root->counts[column]) AddRoot(*root);
+                    if (!counts(*root)[column]) AddRoot(*root);
                 continue;
             }
             const auto grain = store.Geometry()[group].BlockGranularity();
             for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
-                const auto last = LastMissing(**it, column);
+                const auto last = LastMissing(**it, column, counts);
                 if (last < 0) continue;
                 const auto end = (std::int64_t{last} + 1) * grain;
                 needs_device_tail |= end > full;
@@ -519,7 +520,8 @@ RecoveryIndex::PlacementProtection::PlacementProtection(const RecoveryIndex& ind
         if (tier == CacheTier::kHost)
             state_->ProtectHost(*record);
         else
-            state_->ProtectDevice(*record);
+            state_->ProtectDevice(*record, record->entry.ready ? kHost : kHostPending,
+                                  [](const Impl::Node& node) -> const Counts& { return node.counts; });
     }
 }
 RecoveryIndex::PlacementProtection::~PlacementProtection() = default;
@@ -633,6 +635,15 @@ struct RecoveryIndex::View::State {
         return at != end ? at : Missing(*node.right, first, end, column, allow_device_copy);
     }
 };
+
+RecoveryIndex::PlacementProtection::PlacementProtection(const View& view)
+    : state_{std::make_unique<State>(*view.state_->index)} {
+    _assert(!state_->index.store.DiskPool(), "Device availability protection uses a diskless view");
+    for (const auto& [hash, record] : state_->index.records)
+        if (view.At(hash).Available())
+            state_->ProtectDevice(*record, kHostPending,
+                                  [&](const Impl::Node& node) -> const Counts& { return view.state_->Counts(node); });
+}
 
 RecoveryIndex::View::View(const RecoveryIndex& index) : state_{std::make_unique<State>(*index.impl_)} {
     index.impl_->FlushRoutes();
