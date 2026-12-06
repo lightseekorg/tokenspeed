@@ -51,6 +51,7 @@ register_cuda_ci(
     est_time=120,
     suite="runtime-1gpu",
     disabled_on_runners=["amd-*", "h100-*"],
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
 )
 from tokenspeed.runtime.configs.inkling_config import (  # noqa: E402
     INKLING_AUDIO_PLACEHOLDER_TOKEN_ID,

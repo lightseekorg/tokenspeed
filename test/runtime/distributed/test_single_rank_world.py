@@ -33,7 +33,9 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 # A one-rank communicator's staging buffers alone took ~2 GiB each before.
 MAX_COMMUNICATOR_BYTES = 1 << 30
