@@ -1013,8 +1013,8 @@ def _v41_all_reduce_capacities(
         max_num_tokens: Most tokens one forward carries.
 
     Returns:
-        (staged, producer-direct) elements by group; empty off gfx950 or
-        without the auto backend.
+        (staged, producer-direct) elements by group the backend lets Iris
+        prepare; empty off gfx950 or without the auto backend.
     """
     if not current_platform().is_cdna4:
         return {}
@@ -1041,12 +1041,15 @@ def _v41_all_reduce_capacities(
     if mapping.attn.tp_size > 1:
         group = mapping.attn.tp_group
         widths[group] = max(widths.get(group, 0), hidden_size, engram_width)
+    # Declined groups (deterministic or batch-invariant collectives, a world
+    # the heap cannot map) keep RCCL and need no heap.
     return {
         group: (
             min(max_num_tokens, _IRIS_STAGED_MAX_BYTES // (width * itemsize)) * width,
             producer_numel,
         )
         for group, width in widths.items()
+        if backend.can_prepare_all_reduce_buffers(group, torch.bfloat16)
     }
 
 

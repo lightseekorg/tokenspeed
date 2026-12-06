@@ -178,6 +178,22 @@ def test_declined_group_reports_unprepared(v41, backend):
     )
 
 
+def test_declined_group_needs_no_heap(v41, backend, monkeypatch):
+    from tokenspeed_kernel.ops.communication import iris
+
+    def fail(*args):
+        raise AssertionError("a declined group must not touch the Iris heap")
+
+    monkeypatch.setattr(iris, "reserve_iris_heap", fail)
+    monkeypatch.setattr(iris, "create_iris_heap", fail)
+    backend.iris.state.return_value = None
+    backend.can_prepare_all_reduce_buffers.return_value = False
+    mapping = _mapping((0, 1, 2, 3))
+    v41.reserve_v41_all_reduce_heap(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    assert not v41.prepare_v41_all_reduce_buffers(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    backend.prepare_all_reduce_buffers.assert_not_called()
+
+
 def test_other_platforms_do_nothing(v41, backend, monkeypatch):
     monkeypatch.setattr(
         v41, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
