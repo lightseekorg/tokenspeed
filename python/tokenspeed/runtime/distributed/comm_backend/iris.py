@@ -221,6 +221,24 @@ class IrisBackend(CommBackend):
     ) -> "IrisAllGather | None":
         return self._gathers.get((group, dtype))
 
+    def _pull_word_max(self, words: torch.Tensor, group: Group) -> bool:
+        """MAX of int64 words through the group's pull exchange, for groups the
+        Lamport word MAX does not serve (two ranks): every rank's words are
+        gathered and reduced locally, exactly."""
+        exchange = self._pull_exchanges.get(group)
+        if exchange is None or words.dtype != torch.int64 or words.dim() != 1:
+            return False
+        source = exchange.input(words.nbytes)
+        gathered = torch.empty(
+            (len(group), words.numel()), dtype=torch.int64, device=words.device
+        )
+        if source is None or not exchange.can_all_gather(gathered, source):
+            return False
+        source.copy_(words.contiguous().view(torch.uint8))
+        exchange.all_gather(gathered, source)
+        words.copy_(gathered.amax(dim=0))
+        return True
+
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:
         state = self._broadcasts.get(group)
         if state is None or not state.can_run(tensor):
@@ -237,9 +255,10 @@ class IrisBackend(CommBackend):
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
+        if state is None:
+            return self._pull_word_max(words, group)
         if (
-            state is None
-            or words.dtype != torch.int64
+            words.dtype != torch.int64
             or words.dim() != 1
             or not 0 < words.numel() <= state.max_rows
         ):
