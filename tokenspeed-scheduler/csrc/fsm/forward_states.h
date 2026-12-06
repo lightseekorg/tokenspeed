@@ -162,10 +162,8 @@ struct PeerLandingOutcome {
     bool cache_cleared{false};
 };
 
-// How far a waiting prompt's lookup at a shared L2 pool has come: not handed
-// out yet; handed out, its answer not applied yet; settled, that is answered
-// or never needed.
-enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
+// Admission refreshes provisional lookups made to estimate queued work.
+enum class SharedL2LookupState { kNotAsked, kAsked, kAskedProvisional, kProvisional, kSettled };
 
 struct AdmissionResources {
     TokenContainer* token_container;
@@ -199,9 +197,9 @@ struct AdmissionResources {
     // Fixed prompt identities for admission retries, never residency. Leaving
     // the pre-admission states releases them together with the storage hold.
     PreparedPrefixKeys prefix_keys;
-    // With a shared L2 pool: the prompt's lookup. It is handed out once, and
-    // the prompt is admitted only once the lookup is settled, so a prefix
-    // the pool holds is not recomputed. shared_l2_hit_blocks pins the proxy
+    // Lookups during a forward estimate work; the next planning round
+    // refreshes them before building a batch.
+    // shared_l2_hit_blocks pins the proxy
     // Host entries the answer mirrored until this state goes: admission
     // consumes it (the load-back it starts holds its sources itself), or the
     // request leaves. shared_l2_kv_tokens is how far the answer said the

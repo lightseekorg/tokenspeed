@@ -38,6 +38,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <unordered_set>
 
 #include "cache/coordinator/admission_history.h"
 #include "cache/coordinator/cache_evictor.h"
@@ -106,6 +107,8 @@ public:
     // them by default); the rest stay queued for a later drain. A candidate
     // of an ended session is dropped.
     std::vector<StoreCandidate> TakePendingStores(std::size_t max_candidates = std::numeric_limits<std::size_t>::max());
+    std::vector<StoreCandidate> TakePendingStoresForKeys(const std::unordered_set<CacheKey, CacheKeyHash>& keys,
+                                                         std::size_t max_candidates);
     bool HasPendingStores() const { return !pending_stores_.empty(); }
     // One Host block per (group, bucket), with free capacity assigned first
     // in input order. The shared eviction plan funds remaining rows globally;
@@ -277,6 +280,7 @@ private:
 
     HostAllocationBatch acquireGdsBlocks(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
+    std::vector<StoreCandidate> filterEndedStoreCandidates(std::vector<StoreCandidate> candidates) const;
     void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
 
     CacheStore& store_;
