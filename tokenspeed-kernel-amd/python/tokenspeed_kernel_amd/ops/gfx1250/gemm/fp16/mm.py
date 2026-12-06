@@ -54,10 +54,13 @@ _LARGEM_NUM_XCDS = 8
 _LARGEM_TAIL_MAX_N = 256
 # Likewise, fewer rows than the large-M kernels take past the most 256-row
 # tiles that one round fewer of warp pipeline CTAs holds run as their own row
-# count would, instead of in a mostly idle extra round, on reductions this
-# deep, where a round is long (qkvfab 2576 rows 144.2 -> 94.1 us, latent up
-# 2560 71.0 -> 57.2).
-_LARGEM_ROW_TAIL_MIN_K = 3584
+# count would, instead of in a mostly idle extra round (qkvfab 2576 rows
+# 144.2 -> 94.1 us, latent up 2560 71.0 -> 57.2, o_proj 2560 36.3 -> 28.9),
+# on reductions this deep, and below _LARGEM_ROW_TAIL_NARROW_K deep only on
+# outputs this wide (2304 x 1536 at 8480 rows: 35.1 -> 38.3 us).
+_LARGEM_ROW_TAIL_MIN_K = 768
+_LARGEM_ROW_TAIL_NARROW_K = 3584
+_LARGEM_ROW_TAIL_NARROW_MIN_N = 4096
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
@@ -3004,7 +3007,9 @@ def _warp_pipeline_lead(m: int, n: int, k: int, cluster: tuple[int, int]) -> int
     """Return the leading rows of an ``[m, n]`` output that the warp pipeline
     kernel runs in ``cluster``, or ``m`` for all of them (see
     ``_LARGEM_ROW_TAIL_MIN_K``)."""
-    if k < _LARGEM_ROW_TAIL_MIN_K:
+    if k < _LARGEM_ROW_TAIL_MIN_K or (
+        k < _LARGEM_ROW_TAIL_NARROW_K and n < _LARGEM_ROW_TAIL_NARROW_MIN_N
+    ):
         return m
     rounds = _warp_pipeline_rounds(m, n, k, cluster)
     lead = (m - 1) // 256 * 256
