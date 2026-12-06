@@ -46,6 +46,7 @@ def _backend(device: str) -> GreedySamplingBackend:
             max_req_pool_size=8,
             vocab_size=64,
             device=torch.device(device),
+            enable_packed_verify=False,
         )
     )
 

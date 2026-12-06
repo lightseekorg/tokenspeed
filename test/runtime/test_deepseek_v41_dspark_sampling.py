@@ -167,6 +167,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             max_req_pool_size=pool_rows - 1,
             vocab_size=vocab,
             device="cuda",
+            enable_packed_verify=False,
         )
     )
     params = [
@@ -324,6 +325,7 @@ def test_small_vocab_topk1_matches_fused_topk_topp_renorm():
             max_req_pool_size=pool_rows - 1,
             vocab_size=vocab,
             device="cuda",
+            enable_packed_verify=False,
         )
     )
     params = [
