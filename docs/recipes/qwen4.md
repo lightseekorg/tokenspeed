@@ -14,6 +14,11 @@ MXFP4 weights on AMD.
   - One NVIDIA Blackwell or Hopper GPU for FP8 or BF16 weights.
   - One AMD MI350X or MI355X (gfx950) GPU for MXFP4 weights.
 
+This family has no parser auto-selection, so the commands set
+`--reasoning-parser qwen3_thinking` and `--tool-call-parser qwen_coder`
+explicitly. Without them, replies carry no `reasoning_content` and tool calls
+are not parsed.
+
 ## Launch the server
 
 Select your hardware and a configuration.

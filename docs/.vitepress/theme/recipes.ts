@@ -2422,7 +2422,9 @@ export const recipes: Recipe[] = [
           "--quantization fp8",
           "--moe-backend flashinfer_trtllm",
           "--kv-cache-dtype nvfp4",
-          "--speculative-algorithm MTP"
+          "--speculative-algorithm MTP",
+          "--reasoning-parser qwen3_thinking",
+          "--tool-call-parser qwen_coder"
         ],
         verify: readiness
       },
@@ -2439,7 +2441,9 @@ export const recipes: Recipe[] = [
           "--tensor-parallel-size 1",
           "--moe-backend flashinfer_cutlass",
           "--kv-cache-dtype nvfp4",
-          "--speculative-algorithm MTP"
+          "--speculative-algorithm MTP",
+          "--reasoning-parser qwen3_thinking",
+          "--tool-call-parser qwen_coder"
         ],
         verify: readiness
       },
@@ -2460,7 +2464,9 @@ export const recipes: Recipe[] = [
           "--mamba-ssm-dtype bfloat16",
           "--speculative-algorithm MTP",
           "--speculative-draft-lm-head-quantization fp8_weight_only",
-          "--speculative-draft-moe-quantization mxfp4"
+          "--speculative-draft-moe-quantization mxfp4",
+          "--reasoning-parser qwen3_thinking",
+          "--tool-call-parser qwen_coder"
         ],
         verify: readiness
       }
