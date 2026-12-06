@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -64,9 +65,20 @@ public:
     struct DiskAllocationBatch {
         std::vector<CacheBlockRef> blocks;
         std::size_t allocated{0};
+        // True when every candidate Disk victim was excluded by `avoid_victim`,
+        // leaving zero blocks evicted/allocated.
+        bool declined_eviction{false};
     };
+    using VictimAvoidPredicate = std::function<bool(std::uint32_t group_id, CacheBlockLocation location)>;
     DiskAllocationBatch AcquireDiskBlocks(std::span<const std::uint32_t> group_ids,
                                           std::span<const std::int32_t> buckets);
+    // Prefix-only variant for dependency-ordered cleaning writes: stops at the
+    // first row that cannot fit so Disk evictions are committed only for rows
+    // in the retained leading prefix. When `avoid_victim` is provided, matching
+    // Disk victims are skipped so counted clean-reserve parents are not broken.
+    DiskAllocationBatch AcquireDiskBlocksPrefix(std::span<const std::uint32_t> group_ids,
+                                                std::span<const std::int32_t> buckets,
+                                                const VictimAvoidPredicate& avoid_victim = {});
     // Publishes a cleaning write's Disk block under key, with the metadata of
     // the Host entry it copied (access epoch, logical block index, boundary
     // kind, session). A key with a Disk entry already re-points block_ref to

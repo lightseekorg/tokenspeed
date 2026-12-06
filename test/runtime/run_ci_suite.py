@@ -9,8 +9,8 @@ plan of which files run lives in ci_system/runtime_suite.py, which the CI scan
 also uses to skip invocations that would run none.
 
 Usage:
-    python run_ci_suite.py --device cuda --suite runtime-1gpu
-    python run_ci_suite.py --device cuda --suite runtime-1gpu --auto-partition-id 0 --auto-partition-size 2
+    python run_ci_suite.py --device cuda --suite runtime-1gpu --max-parallel-files 1
+    python run_ci_suite.py --device cuda --suite runtime-1gpu --max-parallel-files 4 --auto-partition-id 0 --auto-partition-size 2
 """
 
 import os
@@ -25,6 +25,7 @@ from ci_system.ci_utils import run_unittest_files
 from ci_system.runtime_suite import (
     DEVICE_MAPPING,
     collect_runtime_tests,
+    max_parallel_files,
     parse_changed_paths,
     parse_suite_arguments,
     plan_suite,
@@ -47,7 +48,11 @@ def pretty_print_tests(
     else:
         partition_info = "full"
 
-    msg = f"[Device={device.name}] [Suite={suite}] [Partition={partition_info}]\n"
+    parallel = max_parallel_files(args, os.environ.get("CI_RUNNER_LABEL", ""))
+    msg = (
+        f"[Device={device.name}] [Suite={suite}] [Partition={partition_info}] "
+        f"[Parallel files={parallel}]\n"
+    )
 
     if skipped_tests:
         msg += f"⚠️  Skipped {len(skipped_tests)} test(s):\n"
@@ -103,6 +108,9 @@ def run_a_suite(args):
     return run_unittest_files(
         ci_tests,
         timeout_per_file=timeout,
+        max_parallel_files=max_parallel_files(
+            args, os.environ.get("CI_RUNNER_LABEL", "")
+        ),
         continue_on_error=args.continue_on_error,
         enable_retry=args.enable_retry,
         max_attempts=args.max_attempts,

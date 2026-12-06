@@ -3,8 +3,8 @@
 Distributed Weight Data Parallelism (DWDP) separates expert-weight ownership
 from execution parallelism. Each worker permanently stores a contiguous expert
 shard, but runs its own token batch through every logical expert. Attention,
-dense layers, and MoE execute locally. Weight owners do not have to execute the
-same layer or have requests at the same time.
+dense layers, and mixture-of-experts (MoE) layers execute locally. Weight owners
+do not have to execute the same layer or have requests at the same time.
 
 `Mapping.moe_weight_group` identifies storage peers. It does not replace
 attention DP ranks, request routing, P/D rank pins, or an execution group.
@@ -12,7 +12,8 @@ attention DP ranks, request routing, P/D rank pins, or an execution group.
 `MoELayer._spec` describes compute-visible experts. Kernel selection and routing
 use the compute specification.
 
-## Loading and memory ownership
+<a id="loading-and-memory-ownership"></a>
+## Weight loading and memory ownership
 
 The MoE kernel declares `supports_peer_weights` when its preprocessor returns
 a `PreparedExpertWeights` manifest: a layout identity, processed expert-major
@@ -52,7 +53,8 @@ cache. Reserved virtual addresses are not physical cache consumption.
 Unused startup allocator blocks are released before serving, including eager
 execution, so freed processed weights do not occupy runtime driver headroom.
 
-## Optional dense-weight sharing
+<a id="optional-dense-weight-sharing"></a>
+## Optional: Dense-weight sharing
 
 `--dense-weight-sharing-size` extends CUDA DWDP to processed dense weights.
 It must match `--moe-weight-sharing-size` and requires eager prefill
@@ -125,9 +127,10 @@ operations; capture itself records compute without reading the weights. A
 plain decode graph capture cannot replay these host-side operations, so
 decode and aggregated workers using DWDP require `--enforce-eager`.
 
-Both the CUDA and Ascend `PeerWeightStore` implementations support RL lifecycles
-while keeping stable VA reservations and full-expert view layouts (`data_ptr`,
-`shape`, `stride`): resident online weight updates (Mooncake SDK and disk),
+Both the CUDA and Ascend `PeerWeightStore` implementations support reinforcement
+learning (RL) lifecycles while keeping stable VA reservations and full-expert
+view layouts (`data_ptr`, `shape`, `stride`): resident online weight updates
+(Mooncake SDK and disk),
 co-located sleep/wake through `--enable-memory-saver` (`cpu_backup` and
 `discard`), and `--load-format dummy` startup (skipping re-randomizing finalized
 composite views over shared staging pools). During live updates and wake/sleep

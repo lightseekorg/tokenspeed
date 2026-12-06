@@ -387,10 +387,11 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
 
 
 def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    text = (REPO_ROOT / "docs" / "recipes" / "models.md").read_text(encoding="utf-8")
-    section = text.split("## Kimi K3.1 Pro {#kimi-k3-1-pro}", 1)[1]
-    section = section.split("\n## ", 1)[0].split("\n### AMD\n", 1)[1]
-    section = section.split("\n### ", 1)[0]
+    text = (REPO_ROOT / "docs" / "recipes" / "kimi-k3-1-pro.md").read_text(
+        encoding="utf-8"
+    )
+    section = text.split("## Serve on AMD GPUs\n", 1)[1]
+    section = section.split("\n## ", 1)[0].split("\n### ", 1)[0]
     blocks = section.split("```bash\n")
     assert len(blocks) == 2, "expected one bash block in the Kimi-K3.1 AMD recipe"
     tokens = shlex.split(blocks[1].split("```", 1)[0].replace("\\\n", " "))

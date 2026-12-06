@@ -65,6 +65,7 @@ def _make_config() -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device="cuda",
+        enable_packed_verify=False,
     )
 
 

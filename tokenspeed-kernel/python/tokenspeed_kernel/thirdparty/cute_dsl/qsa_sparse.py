@@ -573,28 +573,31 @@ def byte_union_fp8_direct_output_kernel(
 ) -> torch.Tensor:
     """Attend directly to physical FP8 slots for six adjacent queries per group.
 
-    packed_q [groups,144,256] packs heads in KV, query, GQA-head order.
+    packed_q [groups,6*Hq,256] packs heads in KV, query, GQA-head order.
     slots [groups,capacity] and byte_words [groups,capacity/4] cover 128-token
     tiles. Each low-to-high byte in a word specifies the queries selecting
     its physical token. meta [groups,4] holds first query, query count,
     valid token count and tile count. These tensors must come from the
     matching byte-union producer. A readable padding row is required in KV.
-    Returns BF16 out [rows,24,256], with the supplied positive softmax scale.
+    Returns BF16 out [rows,Hq,256] for 16 or 24 query heads.
     """
-    if packed_q.ndim != 3 or packed_q.shape[1:] != (144, _HEAD_DIM):
-        raise ValueError("packed_q must have shape [groups,144,256]")
+    if out.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM)):
+        raise ValueError("out must have 16 or 24 query heads of dimension 256")
+    query_heads = out.shape[1]
+    if packed_q.shape[1:] != (6 * query_heads, _HEAD_DIM):
+        raise ValueError(
+            "packed_q must contain six rows of output query heads per group"
+        )
     groups = packed_q.shape[0]
     if groups > 2**31 - 1:
         raise ValueError("union group count exceeds the CUDA grid.x limit")
     if (
-        out.ndim != 3
-        or out.shape[1:] != (24, _HEAD_DIM)
-        or not groups <= out.shape[0] <= 6 * groups
+        not groups <= out.shape[0] <= 6 * groups
         or packed_q.dtype != torch.bfloat16
         or out.dtype != packed_q.dtype
     ):
         raise ValueError(
-            "Q and output must be BF16 and out must have shape [original_rows,24,256]"
+            "Q and output must be BF16 and the union groups must cover the output rows"
         )
     if (
         k.ndim != 3
@@ -652,13 +655,13 @@ def byte_union_fp8_direct_output_kernel(
     if not groups:
         return out
     mask_words = byte_words.view(-1)
-    key = (out.device.index, k.shape[0], capacity, enable_pdl)
+    key = (out.device.index, query_heads, k.shape[0], capacity, enable_pdl)
     compiled = _BYTE_UNION_FP8_KERNELS.get(key)
     if compiled is None:
         # A packed input row holds six original queries. MMA covers all their
         # heads for one KV head, while the output stays in original query order.
         kv_heads = k.shape[1]
-        logical_heads_per_kv = out.shape[1] // kv_heads
+        logical_heads_per_kv = query_heads // kv_heads
         packed_heads_per_kv = packed_q.shape[1] // kv_heads
         fmha = ByteUnionPrefill(
             kv_splits=1,

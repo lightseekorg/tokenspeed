@@ -80,6 +80,18 @@ All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 process per file, so per-file startup is a large share of its time, and
 running it in one job takes longer than the kernel unit tests.
 
+`run_ci_suite.py --max-parallel-files N` runs up to `N` of those processes at
+once on the task's GPUs. A file that reads device-wide free memory, starts an
+engine (which sizes its cache from that memory and binds default ports), or
+asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
+the shared files. A pre-commit check requires it for runtime tests that call
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
+`CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
+that host packed tasks, whose CPUs and host memory carry them, and
+`runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
+in Iris initialization.
+
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
 normal path during prefill and low-latency path during decode, and the task
@@ -197,10 +209,10 @@ workflows map that to GitHub Actions `continue-on-error`.
 # whole task can fail without blocking the workflow
 optional: true
 
-# only the MI35x 1-GPU entry is non-blocking; other entries of the same
+# only the MI355 1-GPU entry is non-blocking; other entries of the same
 # task still block on failure
 optional:
-  amd-mi35x-1gpu-test: true
+  amd-mi355-1gpu: true
 ```
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
@@ -524,7 +536,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi350-1gpu-bench` runner pool and
+The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD
