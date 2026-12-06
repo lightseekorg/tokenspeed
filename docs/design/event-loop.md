@@ -5,14 +5,15 @@ Rust control plane every engine rank runs (`tokenspeed-engine/crates/ts-control`
 started by the `ts-host` binary) and its boundary to the Python data plane
 (`python/tokenspeed/runtime/engine/rust_host.py`). It is the reference for
 where new logic belongs, how components feed results back into the scheduler,
-and what the loop body itself is allowed to contain. The rules below are
+and what the loop body itself is allowed to contain. The following rules are
 deliberate; treat deviations as bugs in review.
 
 ## The process
 
-One engine rank is one `ts-host` process. Its threads:
+One engine rank is one `ts-host` process. The following table summarizes each
+thread's role and ownership:
 
-| thread | runs | holds |
+| Thread | Runs | Holds |
 | --- | --- | --- |
 | control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; the GIL only during a completion query |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
@@ -123,14 +124,14 @@ retirement retain their existing drain fences.
 Scheduler load travels on the same output wire, including an empty batch at
 startup and at most once per second without token outputs. Reports carry
 running and waiting counts and resident, active, and total LCM blocks; the
-active count is at most 100 ms old (see the page gauges below). The
-native frontend timestamps receipt and exposes a complete per-rank snapshot
+active count is at most 100 ms old (see the page gauge rules in Principle 5).
+The native frontend timestamps receipt and exposes a complete per-rank snapshot
 set to the gateway only while every report is less than three seconds old.
 The gateway converts these allocator counts to capacity ratios; it must not
 interpret an LCM block as a fixed-size token page.
 
-EPD encode-mode metric ownership and units are documented in
-[encoder-metrics.md](encoder-metrics.md).
+For EPD encode-mode metric ownership and units, see
+[EPD encode metrics](encoder-metrics.md).
 
 ## Binary full-vocabulary outputs
 
@@ -253,7 +254,7 @@ needs its answer (a DP idle forward, the low-rate control operations), so a
 slow forward thread delays nothing but its own queue. The completion
 queries — a launched forward's results and the cache acknowledgments — read
 what landed and touch no stream, and the control thread calls them itself,
-taking the GIL for the call: queued,
+taking the GIL for the call. If the queries were queued,
 the round head would wait for every forward still being launched. A commit
 waits for the forward thread to have launched its forward, then on the
 forward's copy event, which releases the GIL while it waits. Taking the GIL
@@ -296,7 +297,7 @@ Joining the side stream later does not make concurrent reuse safe.
 pools and executor as its own locals, and returns one `DeviceBuild`, split by
 how long the caller may hold each piece:
 
-| | what it is | lifetime |
+| | What it is | Lifetime |
 | --- | --- | --- |
 | `DeviceSpecs` | plain values the control plane plans with: cache geometry, cache groups, speculation widths, capability flags | keep forever |
 | `DeviceHandle` | the running handle: the complete list of what the control plane may ask of the device side | held by the data plane (`HostDataPlane`) only |
@@ -449,7 +450,7 @@ Consequences:
   final execution-stream synchronization so a P2P failure surfaces in the
   op). These operations are rank-local on the handle. The rebalance may reduce the
   snapshot over the EP group because its steps ride the same-round gate
-  (below), unlike the profile's dump.
+  described in *Subsystems in detail*, unlike the profile's dump.
   Changing this surface requires updating this contract.
 * The role is a **value** (`DeviceRole`), not a class hierarchy. With every
   remote op on its own plan stream, the batch needs no per-role reading at
@@ -766,7 +767,7 @@ unwinding too; no manual export/release pair belongs in the event loop.
 logic lives in its own module of `ts-control`, and enters the round as a
 single call:
 
-| module | owns |
+| Module | Owns |
 | --- | --- |
 | `ingress` | validating a request against what the engine serves, its sampling defaults and budget, the scheduler request |
 | `output` | committing a forward's results: request state, the scheduler's events, the frontend's outputs, logprobs |
@@ -1010,7 +1011,8 @@ layouts.
 `available_lcm_blocks()` scans the pool and prefix indexes for reclaimability
 and belongs in diagnostics and leak checks, never in the per-round sampler.
 `active_lcm_blocks()` is O(1): the block tables keep the count as they change
-(see cache-concepts.md). The loop takes it at most once per 100 ms and the
+(see [Cache concepts](cache-concepts.md)). The loop takes it at most once per
+100 ms and the
 frontend's load report, the metrics and the batch line share that value; a
 round with no request running takes it again, so an engine that goes idle
 reports none active at once, and does not keep it, so the first round with
@@ -1549,7 +1551,8 @@ not wait for the bootstrap timeout after the decode request is cancelled. P
 and D must run versions supporting this cancellation protocol. If a target
 cannot acknowledge retirement, the receiver retains its pages and the drain
 remains pending; a transport failure alone cannot make those pages safe to
-reuse. Only a revocation (below) releases them without the acknowledgment.
+reuse. Only the receive revocation described in *Subsystems in detail*
+releases them without the acknowledgment.
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
 room tombstone until that peer exits, since an arbitrarily late manifest must
@@ -2044,10 +2047,11 @@ reads a report's age as a generate-serving engine's liveness
 (`EngineClient::stale_engines`); an engine that has not reported yet counts
 from the completed group handshake, so its first report is not required
 before the bound, and a rank that dies before reporting is still named once
-the bound has passed. The bound must exceed the report cadence above and any
-round delay a healthy rank can have: a round publishes its report at the
-end, so a blocked round pauses it for as long as the weight load, memory
-release or resume, forward reload, or single forward it runs. A heartbeat
+the bound has passed. The bound must exceed the report cadence described
+earlier in this section and any round delay a healthy rank can have: a round
+publishes its report at the end, so a blocked round pauses it for as long as
+the weight load, memory release or resume, forward reload, or single forward
+it runs. A heartbeat
 emitted off the round would tell a blocked rank from a dead one; until one
 exists, the caller's age bound only bounds how long that ambiguity is
 tolerated, and it cannot tell the two apart. A quiet subset while other
@@ -2069,7 +2073,7 @@ Weight-copy streams and readiness/release events remain behind the model on
 the data plane; see [distributed immutable weights](distributed-weights.md).
 
 
-### Cache and request observation semantics
+## Cache and request observation semantics
 
 The legacy used-token convention excludes reclaimable prefix-cache pages.
 `kv_token_usage_perc` and `num_used_tokens` therefore use active pages;
@@ -2121,7 +2125,7 @@ additive subqueues. The broad scheduler pending gauge continues to include
 restore, permit, and pause waits.
 
 
-### Output-chunk TPOT and request e2e_TPOT
+## Output-chunk TPOT and request e2e_TPOT
 
 TPOT observes each nonempty output chunk after the first: elapsed time
 since the previous nonempty emitted chunk divided by newly emitted tokens.
@@ -2142,7 +2146,7 @@ sink can fill the relay queue even when transport alone sustains the rate.
 Each output observation pairs its sample destination and timestamp together;
 disabled metrics and prefill output do not create an observation.
 
-### Request-level PD transfer metrics
+## Request-level PD transfer metrics
 
 The first prefill replica member reports one `tokenspeed:kv_handoffs_total`
 increment at the replica-agreed terminal transition. A timeout awaiting the
@@ -2217,7 +2221,8 @@ of shape `[1]` and value 1 in item metadata. This statistics-only marker survive
 prepared metadata and cache transport without changing execution modality, pad
 IDs, draft input restoration or encoder batching.
 The marker is an external producer contract: packers must emit the exact tensor
-encoding above, and producer integration tests must cover metadata transport.
+encoding described in the preceding sentence, and producer integration tests
+must cover metadata transport.
 Absent or malformed markers do not imply video; an explicit video item still
 classifies the request as video. Do not infer media types from timestamp text.
 

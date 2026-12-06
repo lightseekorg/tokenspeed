@@ -11,7 +11,7 @@ scheduler (`tokenspeed-scheduler`) and the Python runtime.
 A coordinated peer reader matches a digest of the serving model namespace,
 immutable weight generation, and the active recipe's state encoding. An explicit
 shared serving name lets replicas mount the same weights at different paths.
-Compute precision, fusion and parallelism are local choices. The transfer planner
+Compute precision, fusion, and parallelism are local choices. The transfer planner
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
@@ -74,7 +74,7 @@ uncertain landing also waits the configured target quarantine before
 TargetRetired. A confirmed clean completion can close earlier. Loss of the
 replica's control collective requires external recovery.
 
-The host uses TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS for this bound, for
+The host uses `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS` for this bound, for
 orphaned holder grants after the 30-second window, and for Disk staging.
 The default is 300000 ms; explicit values must be positive. A deployment must
 bound the time from its final submission check through any last physical
@@ -780,8 +780,8 @@ the existing `attention_state` region and follow its `weights` release/resume
 lifecycle. Each upload has fresh host staging storage so overlapping forwards
 cannot overwrite metadata whose transfer is still in flight.
 
-For PD landing into a partial history block, follow the
-[block-table export contract](#block-tables-and-exported-page-ids) above.
+For PD landing into a partial history block, follow the preceding
+[block-table export contract](#block-tables-and-exported-page-ids) in this document.
 
 PD moves exactly one block per state group: `latest_snapshot` is slot 1 of
 the prefill's final state, landing in the decode's slot 1 (its slot 0 stays
@@ -1169,7 +1169,7 @@ the writer's cyclic owner. Its bytes must be replicated within that owner
 subgroup; startup rejects head-partitioned fields in a page-sharded group.
 Replicated state groups keep the full rank in their keys.
 
-## block vs. page
+## `block` vs. `page`
 
 **`block` is the general concept; `page` is its specialization under
 KV-cache-based attention.** A block is one addressable cache unit of a
@@ -1191,7 +1191,7 @@ Naming rule: reach for a `block` word by default; a `page` word asserts that
 the consumer is paged KV-cache attention, and is wrong anywhere that
 assertion doesn't hold.
 
-## page_table vs. block_table
+## `page_table` vs. `block_table`
 
 The two names are distinct concepts, not synonyms:
 
@@ -1380,6 +1380,7 @@ already exported to its transfers. Ordinary fused/D publication deduplicates;
 an owner that will write past a published tail follows the reserved copy-in
 contract below.
 
+<a id="the-coordinator-layer-csrccachecoordinator"></a>
 ## The coordinator layer (`csrc/cache/coordinator/`)
 
 The coordinator is the scheduler's *sole* entry point into the cache
@@ -3315,7 +3316,7 @@ packing fold lives on the Python side of the contract
 per-forward mapping only subdivides `block_granularity → kernel_page_size`
 and never touches packing. No refactor is needed here.
 
-### Principle 4 — page_table vs. block_table: fixed in Python's own naming
+### Principle 4 — `page_table` vs. `block_table`: fixed in Python's own naming
 
 * C++ keeps its single generic `BlockTable` container — per this doc's
   vocabulary that is the correct name for the scheduler-side container; the
@@ -3598,7 +3599,8 @@ and mixed-arena sleep/wake are unsupported. Eager and CUDA-graph decode
 use the same batch, access, and accepted-writeback hooks; execution details are
 in `unified_path.md`, "Sparse KV offloading".
 
-## Diagnosing prefix cache misses
+<a id="diagnosing-prefix-cache-misses"></a>
+## Prefix cache miss diagnostics
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot

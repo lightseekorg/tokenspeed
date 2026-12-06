@@ -1,13 +1,14 @@
 # RFC 0006: A local SSD tier below the Host cache
 
-Status: In progress. Builds on RFC 0004 (peer prefix sharing) and RFC 0005
-(runtime P/D roles).
+Status: In progress. Builds on
+[RFC 0004 (peer prefix sharing)](0004-peer-prefix-sharing.md) and
+[RFC 0005 (runtime P/D roles)](0005-runtime-pd-roles.md).
 
 ## Summary
 
 Add the node's local NVMe as a third prefix-cache tier, `kDisk`, below the
 Device and Host tiers. The tier lives in the same coordinator, the same
-`BoundaryTree` and the same prefix indexes as the other two, so a page still
+`BoundaryTree`, and the same prefix indexes as the other two, so a page still
 has exactly one owner and hybrid models (sliding windows, State checkpoints)
 need no special case. The Host tier writes back to the Disk tier in the
 background; a request whose prefix sits on Disk has it read into Host before
@@ -31,9 +32,10 @@ from one drive takes about two.
 Two properties make an external store a poor fit:
 
 - **Dependencies.** A hybrid model resumes at a boundary only with the KV
-  pages, the sliding window behind the boundary and every State checkpoint
+  pages, the sliding window behind the boundary, and every State checkpoint
   at it. Only the owner's `BoundaryTree` knows these dependencies; a flat
-  key-value store evicts them independently (`cache-concepts.md`).
+  key-value store evicts them independently (see
+  [Cache concepts](../design/cache-concepts.md)).
 - **Write-back.** The Host tier already runs write-back; the coordinator's
   write-back and peer sharing are both incompatible with L3 storage
   (`SchedulerConfig::Validate`).
@@ -67,7 +69,7 @@ Two properties make an external store a poor fit:
 
 1. **One owner, one tree.** Disk entries are registered in the owner's prefix
    indexes and hold `BoundaryTree` nodes like Device and Host entries. Gaps,
-   dead entries and checkpoint dependencies are judged across all three
+   dead entries, and checkpoint dependencies are judged across all three
    tiers.
 2. **The forward never waits for the SSD.** Disk feeds only Host. A request
    waits for its prefetch before admission, holding no Device pages and no
@@ -84,7 +86,9 @@ Two properties make an external store a poor fit:
 
 ### Tier model
 
-```
+The following diagram shows how data moves among the three tiers.
+
+```text
  Device ──stream-ordered write-back──▶ Host ──cleaning (io_uring writes)──▶ Disk
    ▲                                     │  ▲                                │
    └──────layerwise H2D (Host hit)───────┘  └───prefetch (io_uring reads)────┘
@@ -190,10 +194,10 @@ slot is overwritten later.
 
 ### Peer sharing
 
-**Holder.** A lookup probes Device, Host and Disk, and lists each page from
+**Holder.** A lookup probes Device, Host, and Disk, and lists each page from
 the fastest tier that holds it; `PeerPage::tier` may now be `kDisk`. A hard pin
 holds Disk entries like the others. RFC 0004's argument that answers hold
-until the next head applies unchanged: Disk entries are placed, evicted and
+until the next head applies unchanged: Disk entries are placed, evicted, and
 published only in plans.
 
 Every rank runs a push endpoint (`peer::push`), named in its layout beside its
@@ -225,8 +229,9 @@ stops waiting at the budget sends CANCEL on the PUSH's channel, and the holder
 acknowledges once every write of the job retired, or at once when none runs;
 only then, or after a bounded wait for that, does the member report its part
 failed, and the landing's pages are then held for the read quarantine, which
-outlasts the transfer engine's own timeout, as for a failed read (RFC 0004,
-Faults). The transfer engine's registration is not revoked: late writes are
+outlasts the transfer engine's own timeout, as for a failed read (see
+[RFC 0004 fault handling](0004-peer-prefix-sharing.md#faults)). The transfer
+engine's registration is not revoked: late writes are
 bounded by the holder's budget and the engine's timeout, as late reads
 already are.
 
