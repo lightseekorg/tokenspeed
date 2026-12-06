@@ -251,9 +251,11 @@ def test_driver_gives_an_engine_without_a_port_a_free_one(monkeypatch):
     assert driver.server_args == ["--model", "m"]
 
 
-def test_driver_keeps_an_explicit_port(monkeypatch):
-    driver, command = _launch(monkeypatch, ["--model", "m", "--port", "4321"])
+@pytest.mark.parametrize("port", [["--port", "4321"], ["--port=4321"]])
+def test_driver_keeps_an_explicit_port(monkeypatch, port):
+    server_args = ["--model", "m", *port]
+    driver, command = _launch(monkeypatch, server_args)
 
-    assert command.count("--port") == 1
-    assert command[command.index("--port") + 1] == "4321"
-    assert driver.server_args == ["--model", "m", "--port", "4321"]
+    assert [a for a in command if a.startswith("--port")] == port[:1]
+    assert command[3 : 3 + len(server_args)] == server_args
+    assert driver.server_args == server_args

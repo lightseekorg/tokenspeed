@@ -192,7 +192,8 @@ class WireDriver:
         self.routing = routing
         self.startup_timeout_s = startup_timeout_s
         self._encoder = MsgpackEncoder()
-        port_args = [] if "--port" in server_args else ["--port", str(get_free_port())]
+        has_port = any(a == "--port" or a.startswith("--port=") for a in server_args)
+        port_args = [] if has_port else ["--port", str(get_free_port())]
         self.process = subprocess.Popen(
             [
                 sys.executable,

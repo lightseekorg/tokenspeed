@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
 # SPDX-FileCopyrightText: Copyright 2023-2024 SGLang Team
 
+import contextlib
 import logging
 import os
 import re
@@ -174,9 +175,14 @@ def run_unittest_files(
                 f"\n[CI Retry] Attempt {attempt}/{max_attempts} for {test.filename}\n"
             )
         logger.info(f".\n.\nBegin ({index}/{last}):\n{' '.join(command)}\n.\n.\n")
-        # Ignore non-UTF-8 bytes to prevent UnicodeDecodeError.
-        output = tempfile.TemporaryFile(mode="w+", errors="ignore")
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+        # The stack closes the output if Popen fails; the attempt owns it after.
+        with contextlib.ExitStack() as stack:
+            # Ignore non-UTF-8 bytes to prevent UnicodeDecodeError.
+            output = stack.enter_context(
+                tempfile.TemporaryFile(mode="w+", errors="ignore")
+            )
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+            stack.pop_all()
         return _Attempt(index, test, attempt, process, output, time.perf_counter())
 
     def finish(run: _Attempt, timed_out: bool) -> bool:
