@@ -151,6 +151,86 @@ def test_filltail_int32_and_int64_share_one_launch():
     assert b.tolist() == [0] * 4 + [1 << 40] * 8
 
 
+@pytest.mark.parametrize("live", [0, 1, 1023, 1024, 8191, 70000])
+def test_wide_ranges_split_over_programs_match_torch(live):
+    """Every op over a range wider than a launch's programs cover in one block."""
+    torch.manual_seed(2)
+    dev = "cuda"
+    N = 70001
+    fill_dst = torch.zeros(N, dtype=torch.int32, device=dev)
+    copy_src = torch.randint(-99, 99, (N + 5,), dtype=torch.int32, device=dev)
+    copy_dst = torch.zeros(N, dtype=torch.int32, device=dev)
+    table = torch.randint(0, 1 << 20, (4096,), dtype=torch.int32, device=dev)
+    idx = torch.randint(-4, 4096, (N,), dtype=torch.int32, device=dev)
+    gather_dst = torch.zeros(N, dtype=torch.int32, device=dev)
+    rows, cols, width = N // 7, 5, 7
+    copy2d_src = torch.randint(0, 99, (rows * cols,), dtype=torch.int32, device=dev)
+    copy2d_dst = torch.zeros(rows, width, dtype=torch.int32, device=dev)
+    tail32 = torch.arange(N, dtype=torch.int32, device=dev)
+    tail64 = torch.arange(N, dtype=torch.int64, device=dev)
+    pages = torch.randint(0, 500, (N, 2), dtype=torch.int32, device=dev)
+    state_in = torch.zeros(N, dtype=torch.int32, device=dev)
+    state_out = torch.zeros(N, dtype=torch.int32, device=dev)
+
+    tape = PrepTape(dev)
+    tape.fill(fill_dst, n=Reg.BS, value=Reg.USER1)
+    tape.copy(copy_dst, copy_src, n=Reg.BS, src_offset=3)
+    tape.gather(gather_dst, table, idx, n=Reg.BS, oob_value=-9)
+    tape.copy2d(copy2d_dst, copy2d_src, rows=Reg.REAL_BS, src_cols=cols, pad_value=-5)
+    tape.filltail(tail32, live=Reg.BS, total=N, value=77)
+    tape.filltail(tail64, live=Reg.BS, total=N, value=-(1 << 40))
+    tape.state_pages(
+        state_in, state_out, rows_ptr=Reg.PTR0, bs=Reg.BS, row_stride=Reg.USER0
+    )
+    tape.finalize()
+    tape.run(
+        {
+            Reg.BS: live,
+            Reg.REAL_BS: min(live, rows),
+            Reg.USER0: pages.stride(0),
+            Reg.USER1: 31,
+            Reg.PTR0: pages,
+        }
+    )
+    torch.cuda.synchronize()
+
+    assert (fill_dst[:live] == 31).all() and (fill_dst[live:] == 0).all()
+    assert torch.equal(copy_dst[:live], copy_src[3 : 3 + live])
+    assert (copy_dst[live:] == 0).all()
+    ref = torch.where(idx >= 0, table[idx.clamp(min=0).long()], -9)
+    assert torch.equal(gather_dst[:live], ref[:live])
+    assert (gather_dst[live:] == 0).all()
+    r = min(live, rows)
+    assert torch.equal(copy2d_dst[:r, :cols], copy2d_src[: r * cols].view(r, cols))
+    assert (copy2d_dst[:r, cols:] == -5).all() and (copy2d_dst[r:] == 0).all()
+    assert torch.equal(tail32[:live], torch.arange(live, dtype=torch.int32, device=dev))
+    assert (tail32[live:] == 77).all()
+    assert torch.equal(tail64[:live], torch.arange(live, dtype=torch.int64, device=dev))
+    assert (tail64[live:] == -(1 << 40)).all()
+    ref_in = torch.where(pages[:, 0] > 0, pages[:, 0], pages[:, 1])
+    assert torch.equal(state_in[:live], ref_in[:live]) and (state_in[live:] == 0).all()
+    assert torch.equal(state_out[:live], pages[:live, 1])
+    assert (state_out[live:] == 0).all()
+
+
+def test_stage_extents_size_each_launch():
+    """The widest destination of each stage sizes that stage's launch."""
+    dev = "cuda"
+    small = torch.zeros(8, dtype=torch.int32, device=dev)
+    wide = torch.zeros(1 << 16, dtype=torch.int64, device=dev)
+    tape = PrepTape(dev)
+    tape.fill(small, n=8, value=1)
+    tape.barrier()
+    tape.filltail(wide, live=Reg.BS, total=wide.numel(), value=2)
+    tape.filltail(small, live=Reg.BS, total=8, value=3)
+    tape.finalize()
+    assert tape._stage_extents == (8, 1 << 16)
+    tape.run({Reg.BS: 4})
+    torch.cuda.synchronize()
+    assert small.tolist() == [1] * 4 + [3] * 4
+    assert (wide[4:] == 2).all() and (wide[:4] == 0).all()
+
+
 def test_filltail_rejects_a_width_it_cannot_address():
     tape = PrepTape("cuda")
     with pytest.raises(TypeError):

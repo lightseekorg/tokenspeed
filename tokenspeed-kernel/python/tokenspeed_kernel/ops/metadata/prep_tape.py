@@ -119,8 +119,11 @@ class PrepTape:
     def __init__(self, device) -> None:
         self._device = torch.device(device)
         self._stages: list[list[list[int]]] = [[]]
+        # Each stage's largest destination, which sizes its launch.
+        self._extents: list[int] = [0]
         self._keepalive: list[torch.Tensor] = []
         self._descs: torch.Tensor | tuple[torch.Tensor, ...] | None = None
+        self._stage_extents: int | tuple[int, ...] = 0
         self._regs_dev = torch.zeros(32, dtype=torch.int64, device=self._device)
         # Sticky register values live here; the host block the async copy reads
         # from is allocated per run (see run()).
@@ -134,6 +137,7 @@ class PrepTape:
         for t in (dst, src, idx):
             if isinstance(t, torch.Tensor):
                 self._keepalive.append(t)
+        self._extents[-1] = max(self._extents[-1], dst.numel())
         self._stages[-1].append(
             [
                 op,
@@ -155,6 +159,7 @@ class PrepTape:
         if self._descs is not None:
             raise RuntimeError("tape already finalized")
         self._stages.append([])
+        self._extents.append(0)
 
     def fill(self, dst: torch.Tensor, n: "int | Reg", value: "int | Reg") -> None:
         """``dst[0:n] = value``."""
@@ -263,6 +268,7 @@ class PrepTape:
             ]
         )
         self._keepalive += [state_in, state_out]
+        self._extents[-1] = max(self._extents[-1], state_in.numel())
 
     # -- execution ---------------------------------------------------------
 
@@ -277,8 +283,12 @@ class PrepTape:
             for rows in self._stages
             if rows
         )
+        extents = tuple(
+            extent for rows, extent in zip(self._stages, self._extents) if rows
+        )
         # Keep the latency-critical one-stage dispatch path unchanged.
         self._descs = stages[0] if len(stages) == 1 else stages
+        self._stage_extents = extents[0] if len(extents) == 1 else extents
 
     def __len__(self) -> int:
         return sum(len(stage) for stage in self._stages)
@@ -306,4 +316,4 @@ class PrepTape:
         staging = torch.empty(32, dtype=torch.int64, pin_memory=True)
         staging.copy_(self._regs_host)
         self._regs_dev.copy_(staging, non_blocking=True)
-        run_tape(self._descs, self._regs_dev)
+        run_tape(self._descs, self._regs_dev, self._stage_extents)
