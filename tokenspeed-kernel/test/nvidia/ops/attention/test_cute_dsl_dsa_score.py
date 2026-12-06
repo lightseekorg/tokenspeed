@@ -28,7 +28,14 @@ if not is_nvidia() or torch.cuda.get_device_capability() != (9, 0):
     pytest.skip("requires NVIDIA SM90", allow_module_level=True)
 pytest.importorskip("cutlass")
 
+import cutlass  # noqa: E402
+import cutlass.cute as cute  # noqa: E402
+from cuda.bindings.driver import CUstream  # noqa: E402
+from cutlass.cute.runtime import from_dlpack  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa import dsa_paged_score  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa._cute_dsl.sm90_bf16_dsa_score import (  # noqa: E402
+    PagedDSAScore,
+)
 from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
 
 
@@ -110,6 +117,91 @@ def test_paged_bf16_scores_subtile_history(width):
     torch.testing.assert_close(
         actual, torch.full_like(actual, 16 * 128), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("q_len,heads", [(4, 32), (8, 16), (8, 32), (16, 32)])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_spec_scores_match_independent_queries(q_len, heads, page_size, mixed):
+    rng = torch.Generator(device="cuda").manual_seed(812)
+    rows, width = 2 * q_len, page_size * 5 + 3
+    q = torch.randn(
+        (rows, heads, 128), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    k = q.new_empty((8 * page_size, 128)).normal_(generator=rng)
+    w = torch.randn((rows, heads), device="cuda", generator=rng)
+    pages = torch.tensor(
+        [[0, 4, -1, 5, 1, 7], [3, -1, 0, 2, 6, 4]], device="cuda", dtype=torch.int32
+    )
+    # The longest row can be anywhere in the group, including before an empty row.
+    lengths = torch.tensor(
+        [width, 0, 64, 1, 65, 2, 193, 3], device="cuda", dtype=torch.int32
+    ).repeat(rows // 8)
+    if mixed:
+        lengths[q_len:] = lengths[q_len:].clamp(max=1)
+    expected = dsa_paged_score(
+        q, k, w, pages.repeat_interleave(q_len, dim=0), lengths, width, page_size, 1
+    )
+    out = torch.full_like(expected, float("nan"))
+    actual = dsa_paged_score(q, k, w, pages, lengths, width, page_size, q_len, out=out)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+    padded_q = q.new_empty((rows, heads + 1, 128))[:, :heads].copy_(q)
+    padded = dsa_paged_score(padded_q, k, w, pages, lengths, width, page_size, q_len)
+    assert torch.equal(padded.view(torch.int32), expected.view(torch.int32))
+
+
+@cute.kernel
+def _record_partition(lengths, result, q_len: cutlass.Constexpr):
+    group, part, _ = cute.arch.block_idx()
+    groups, partitions = result.shape[0], result.shape[1]
+    scorer = PagedDSAScore(32, 64, q_len)
+    tiles = scorer.group_tiles(group, 1024, lengths)
+    owner, offset, count, tiles = scorer.partition_work(
+        group, part, partitions, tiles, groups, 1024, lengths
+    )
+    if cute.arch.lane_idx() == 0:
+        result[group, part, 0] = owner
+        result[group, part, 1] = offset
+        result[group, part, 2] = count
+        result[group, part, 3] = tiles
+
+
+@cute.jit
+def _launch_record_partition(
+    lengths, result, q_len: cutlass.Constexpr, stream: CUstream
+):
+    _record_partition(lengths, result, q_len).launch(
+        grid=(result.shape[0], result.shape[1], 1), block=(32, 1, 1), stream=stream
+    )
+
+
+@pytest.mark.parametrize("q_len", [4, 8])
+@pytest.mark.parametrize("groups", [3, 33])
+def test_spec_cta_allocation(groups, q_len):
+    partitions = 4
+    lengths = torch.zeros((groups, q_len), dtype=torch.int32, device="cuda")
+    result = lengths.new_empty((groups, partitions, 4))
+    args = from_dlpack(lengths.flatten()), from_dlpack(result)
+    stream = CUstream(torch.cuda.current_stream().cuda_stream)
+    launch = cute.compile(_launch_record_partition, *args, q_len, stream)
+    for tiles in ([3] * groups, [0] * groups, ([0, 1, 15] * groups)[:groups]):
+        lengths[:, 1] = (lengths.new_tensor(tiles) * 64 - 7).clamp_min(0)
+        launch(*args, stream)
+        total_tiles = sum(tiles)
+        prefix, begin, expected = 0, 0, []
+        for group, count in enumerate(tiles):
+            prefix += count
+            end = (
+                group + 1 + prefix * groups * (partitions - 1) // total_tiles
+                if total_tiles
+                else (group + 1) * partitions
+            )
+            expected.extend(
+                [group, offset, end - begin, count] for offset in range(end - begin)
+            )
+            begin = end
+        assert result.flatten(0, 1).tolist() == expected
 
 
 def test_paged_bf16_graph_replay_and_dynamic_shapes():
