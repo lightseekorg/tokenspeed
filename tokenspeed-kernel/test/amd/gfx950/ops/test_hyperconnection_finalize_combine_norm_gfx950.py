@@ -137,6 +137,18 @@ def test_shared_norm_weight_and_hidden_sizes_bitwise(hidden, weights_dtype):
         assert torch.equal(fused, ref)
 
 
+@pytest.mark.parametrize("hidden", [2048, 2560], ids=["one-launch", "two-launch"])
+@pytest.mark.parametrize("size", ["half", "double"])
+def test_refuses_a_norm_weight_of_another_size(hidden, size):
+    """Neither path takes a weight that is not per-branch or shared: the
+    one-launch kernel would read it as shared, past its end when shorter."""
+    args = list(_inputs(8, hidden, row_map=False, shared_norm_weight=True, seed=5))
+    weight = args[-1]
+    args[-1] = weight[: hidden // 2] if size == "half" else weight.repeat(2)
+    with pytest.raises(ValueError, match="norm_weight must have shape"):
+        _fused(args, hidden)
+
+
 def _selected(rows, hidden):
     args = _inputs(rows, hidden, row_map=False, shared_norm_weight=False, seed=3)
     capture = ShapeCapture.get()

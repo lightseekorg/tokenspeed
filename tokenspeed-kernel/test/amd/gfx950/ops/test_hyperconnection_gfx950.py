@@ -20,7 +20,7 @@
 
 """GFX950 Gluon Qwen4 hyper-connection kernels."""
 
-from contextlib import nullcontext
+import contextlib
 
 import pytest
 import torch
@@ -342,7 +342,7 @@ def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
                 lowrank,
                 lowrank,
                 1.0,
-                nullcontext,
+                contextlib.nullcontext,
             )
         return
     mixed, _ = hyperconnection.launch_gluon_hyperconnection_mix_gfx950(
@@ -354,7 +354,7 @@ def test_mix_supports_ranks_that_fill_mfma_steps(lowrank, supported):
         lowrank,
         lowrank,
         1.0,
-        nullcontext,
+        contextlib.nullcontext,
     )
     expected, _ = gated_residual_mix(
         normalized,
@@ -399,7 +399,7 @@ def test_mix_leaves_tile_counters_zero(shape):
             lowrank,
             lowrank + HC_COUNT,
             1.0,
-            nullcontext,
+            contextlib.nullcontext,
         )
     torch.cuda.synchronize()
     assert hyperconnection._workspaces
@@ -424,7 +424,7 @@ def test_mix_row_count_does_not_recompile(shape):
             lowrank,
             lowrank + HC_COUNT,
             1.0,
-            nullcontext,
+            contextlib.nullcontext,
         )
 
     # Row buckets select the tile shape: one warm-up row per bucket of either

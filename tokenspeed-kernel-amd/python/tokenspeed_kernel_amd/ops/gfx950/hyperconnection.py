@@ -30,8 +30,8 @@ launch, so the ``[rows, 4 * H]`` gate tensor never reaches memory.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
@@ -582,7 +582,7 @@ def _workspace(
     block_n: int,
     n_tiles: int,
     max_rows: int,
-    workspace_region: Callable[[], AbstractContextManager[object]],
+    workspace_region: Callable[[], contextlib.AbstractContextManager[object]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return FP32 split partials and zeroed arrival counters for a tiling.
 
@@ -742,7 +742,7 @@ def launch_gluon_hyperconnection_mix_gfx950(
     lowrank: int,
     projection_rows: int,
     projection_scale: float,
-    workspace_region: Callable[[], AbstractContextManager[object]],
+    workspace_region: Callable[[], contextlib.AbstractContextManager[object]],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Mix normalized hyper-connection branches in two launches.
 

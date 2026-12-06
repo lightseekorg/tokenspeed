@@ -482,7 +482,8 @@ def _gated_residual_combine_norm_kernel(
     ENABLE_PDL: tl.constexpr,
     GROUPS_FIRST: tl.constexpr,
 ):
-    row = tl.program_id(1 if GROUPS_FIRST else 0)
+    # Row offsets (row * WIDTH elements) pass 2**31 on long prefills.
+    row = tl.program_id(1 if GROUPS_FIRST else 0).to(tl.int64)
     group = tl.program_id(0 if GROUPS_FIRST else 1)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < GROUP_SIZE

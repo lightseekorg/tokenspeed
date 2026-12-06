@@ -355,8 +355,10 @@ def triton_hyperconnection_combine(
 
 
 def _finalize_combine_norm_launch_metadata(grid, kernel, args):
-    """Report the routes, shared output and streams read and the streams
-    written (each program re-reads its token's MoE operands)."""
+    """Report the routes, shared output and streams read and the streams written.
+
+    Each program re-reads its token's MoE operands.
+    """
     rows, hidden, hc = grid[0], args["HIDDEN"], args["HC_COUNT"]
     moe_bytes = rows * grid[1] * hidden * 2 * (args["TOPK"] + 2)
     return {
@@ -500,9 +502,12 @@ def triton_hyperconnection_finalize_combine_norm(
     hidden_size: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MoE finalize with the shared-expert gate add, then the gated residual
+    """Finalize the MoE output, then combine and normalize residual streams.
+
+    MoE finalize with the shared-expert gate add, then the gated residual
     combine and per-branch Gemma RMSNorm, in one launch; bitwise equal to
-    ``moe_finalize_gate_add`` followed by ``gated_residual_combine_norm``."""
+    ``moe_finalize_gate_add`` followed by ``gated_residual_combine_norm``.
+    """
     rows = moe_input.shape[0]
     combined = torch.empty_like(residual)
     normalized = torch.empty_like(residual)

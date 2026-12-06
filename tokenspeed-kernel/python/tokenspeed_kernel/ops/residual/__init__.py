@@ -701,7 +701,7 @@ def gated_residual_finalize_combine_norm(
     hidden_size: int,
     eps: float,
 ) -> tuple[_torch.Tensor, _torch.Tensor]:
-    """Finalize a deferred MoE output and inject it into hyper-connection streams.
+    """Finalize a deferred MoE output and inject it into residual streams.
 
     Bitwise equal to ``moe_finalize_gate_add`` (the routed experts' FP32
     top-k slot-order sum plus the sigmoid-gated shared expert) followed by
@@ -745,6 +745,13 @@ def gated_residual_finalize_combine_norm(
         raise ValueError(
             "gated_residual_finalize_combine_norm operands must share "
             f"{rows} rows of the stated widths"
+        )
+    # The one-launch kernel takes any other size as a shared weight; refuse
+    # it here as the two-launch path does.
+    if norm_weight.shape not in ((wide,), (hidden_size,)):
+        raise ValueError(
+            f"norm_weight must have shape {(wide,)} or {(hidden_size,)}, "
+            f"got {tuple(norm_weight.shape)}"
         )
     traits = {"hidden_size": hidden_size}
     signature = format_signature(

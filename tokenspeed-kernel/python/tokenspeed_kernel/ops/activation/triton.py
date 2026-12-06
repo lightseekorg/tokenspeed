@@ -285,8 +285,10 @@ def _moe_finalize_gate_add_kernel(
 
 
 def moe_finalize_num_warps(hidden_dim: int) -> int:
-    """Warps of the finalize programs; the gate dot's reduction order (and so
-    its bits) depends on them."""
+    """Return the finalize warp count, which fixes the gate reduction order.
+
+    The gate dot's bits depend on that order.
+    """
     block = triton.next_power_of_2(hidden_dim)
     return 4 if block <= 2048 else (8 if block <= 4096 else 16)
 

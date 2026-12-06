@@ -4365,7 +4365,9 @@ never reaches memory.
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
   `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches need
-  `4 * H` divisible by 1024 (one split per 1024-deep K slice) and `R` a
+  `4 * H` divisible by 1024 (one split per K slice: 512 deep for the
+  small-row tiles at `4 * H <= 8192`, 1024 deep for the remaining tiles) and
+  `R` a
   power-of-two head of 32 to 256 (the largest power of two not above `R`,
   capped at 256) plus an optional power-of-two tail of at least 32, so each
   part fills whole 32-deep MFMA K steps: e.g. 128, 160, 256, 288, 320, 512.

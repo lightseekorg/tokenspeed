@@ -55,7 +55,7 @@ import functools
 
 import pytest
 import torch
-from torch.profiler import ProfilerActivity, profile
+from torch import profiler
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -206,7 +206,7 @@ def test_qwen4_serving_gemm_avoids_hipblaslt(
 def _launched_tensile_kernels(run) -> list[str]:
     run()
     torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with profiler.profile(activities=[profiler.ProfilerActivity.CUDA]) as prof:
         run()
         torch.cuda.synchronize()
     return sorted(
