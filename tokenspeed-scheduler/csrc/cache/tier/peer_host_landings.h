@@ -64,6 +64,8 @@ public:
     // Whether the landing finished; an unknown one counts as finished.
     bool ContainsRequest(const std::string& rid) const { return by_request_.contains(rid); }
     bool Completed(std::uint64_t id) const;
+    // Absolute prefix end published under this live lease, or zero if unavailable.
+    std::int32_t PublishedPrefixTokens(const StorageLease& lease) const;
     const std::vector<CacheBlockRef>& Blocks(std::uint64_t id) const { return landings_.at(id).host_blocks; }
     // The runtime ended `request_id`'s landing at `num_tokens`: at its end,
     // every member read every page under a pin the holder vouched for, and
