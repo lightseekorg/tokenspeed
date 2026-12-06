@@ -474,7 +474,17 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         ``block_decode_expansion`` materialized entries (uniform, non-causal),
         clamped to the block width and the context limit."""
         expansion = self.block_decode_expansion
-        self.decode_seq_lens_buffer[: bs * expansion].view(bs, expansion).copy_(
+        entries = self.decode_seq_lens_buffer[: bs * expansion]
+        if expansion == 1 and entries.dtype == block_seq_lens.dtype:
+            # One entry per request: the clamp writes it in its own launch.
+            torch.clamp(
+                block_seq_lens[:bs],
+                self.spec_num_tokens,
+                self.max_context_len,
+                out=entries,
+            )
+            return
+        entries.view(bs, expansion).copy_(
             block_seq_lens[:bs]
             .clamp(self.spec_num_tokens, self.max_context_len)
             .unsqueeze(1)
