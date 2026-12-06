@@ -22,9 +22,10 @@
 FFN launch: from the rotated query (the front launch's output) to the
 attention output, as TokenSpeed's gfx950 decode path computes it
 (``gluon_dsv41_selected_attention_gfx950`` and its reduce, with the inverse
-RoPE), split over key tiles as SGLang's K2 splits it.
+RoPE), split over 64-key tiles (one task each), as the regular kernel splits a
+row at small batches.
 
-* att, ``rows x tiles`` tasks: one 128-key tile of a row's keys (the SWA
+* att, ``rows x tiles`` tasks: one 64-key tile of a row's keys (the SWA
   window's tiles, then the top-k global rows' tiles), every head of the
   rank, 16 heads at a time: the tile's softmax from an empty state (its max,
   sum and unnormalized ``P V``). Stores them as words under one flag a task
@@ -35,8 +36,10 @@ RoPE), split over key tiles as SGLang's K2 splits it.
   words under one flag a task (``xo``, ``xof``), wo_a's input.
 
 The tiles' partial softmax states merge as the regular reduce merges its
-splits, so the output matches the regular kernels within the selected
-attention test's tolerance (the splits and the sums' order differ).
+splits. Where the regular kernel also splits a row into one tile a split
+(up to 24 rows), the output is bit for bit the regular one; past that it
+matches within the selected attention test's tolerance (the splits and the
+sums' order differ).
 """
 
 from __future__ import annotations
@@ -50,12 +53,12 @@ cdna4 = gl.amd.cdna4
 
 HEAD_DIM = gl.constexpr(512)
 ROPE_DIM = gl.constexpr(64)
-TILE = gl.constexpr(128)  # keys of an att task: 16 a wave
+TILE = gl.constexpr(64)  # keys of an att task
 BLOCK_H = gl.constexpr(16)  # heads of an MFMA tile
 DIM_BLOCK = gl.constexpr(64)  # dims of an atc task
 DIM_BLOCKS = gl.constexpr(8)  # HEAD_DIM / DIM_BLOCK
 # Key tiles a row at most: the 128-row window and the 512 top-k rows.
-MAX_TILES = 5
+MAX_TILES = 10
 
 
 def local_heads(world: int) -> int:
@@ -229,6 +232,19 @@ def att_stage(mb, task, ops, STAGE: gl.constexpr):
     kv_shared = gl.allocate_shared_memory(
         gl.bfloat16, [TILE, HEAD_DIM], layout=shared_layout
     )
+    # The query does not depend on the keys: its loads go first.
+    qd = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, q_dot))
+    qs = ()
+    for hb in gl.static_range(HEADS // BLOCK_H):
+        qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, q_dot))
+        qs = qs + (
+            gl.load(
+                ops.q
+                + row.to(tl.int64) * (HEADS * HEAD_DIM)
+                + (qh * HEAD_DIM)[:, None]
+                + qd[None, :]
+            ),
+        )
     if tile < ST:
         valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows)
     else:
@@ -240,15 +256,7 @@ def att_stage(mb, task, ops, STAGE: gl.constexpr):
     od = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, out_layout))
     base = 2 * mb.row_offset(row) + tile * UW
     for hb in gl.static_range(HEADS // BLOCK_H):
-        qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, q_dot))
-        qd = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, q_dot))
-        q = gl.load(
-            ops.q
-            + row.to(tl.int64) * (HEADS * HEAD_DIM)
-            + (qh * HEAD_DIM)[:, None]
-            + qd[None, :]
-        )
-        scores = cdna4.mfma(q, k_tile, gl.zeros([BLOCK_H, TILE], gl.float32, mfma))
+        scores = cdna4.mfma(qs[hb], k_tile, gl.zeros([BLOCK_H, TILE], gl.float32, mfma))
         scores = gl.where(valid[None, :], scores * ops.SCALE, -float("inf"))
         m = gl.max(scores, axis=1)
         safe = gl.where(m > -float("inf"), m, 0.0)

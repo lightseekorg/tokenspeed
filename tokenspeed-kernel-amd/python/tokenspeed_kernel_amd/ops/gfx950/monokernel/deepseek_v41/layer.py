@@ -287,9 +287,9 @@ def gluon_deepseek_v41_ffn_gfx950(
     CORE: gl.constexpr = schedule.has_stage(PLAN, "att")
     if CORE:
         cops = core.CoreOps(*core_ops, CORE_DIMS[0], CORE_DIMS[1], CORE_DIMS[2])
-        task, active = schedule.stage_task(PLAN, "att")
-        if active:
-            core.att_stage(mb, task, cops, "att")
+        task, rounds = schedule.stage_rounds(PLAN, "att")
+        for i in range(rounds):
+            core.att_stage(mb, task + i * G, cops, "att")
         gl.amd.hint.sched_barrier()
         task, rounds = schedule.stage_rounds(PLAN, "atc")
         for i in range(rounds):
