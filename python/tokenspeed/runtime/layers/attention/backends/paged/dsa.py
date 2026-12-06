@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
@@ -434,6 +435,12 @@ class DSABackend(PagedAttentionBackend):
             and len(self.kvp_group) == 1
             and len(self.qcp_group) == 1
             and self.num_attention_heads <= 128
+        )
+        # Tracks (stream, dtype, topk, logit_cap) keys whose unsharded
+        # local-head prefill path (rows < _ROW_SHARD_MIN_ROWS) has been warmed
+        # during row-sharded startup warmup.
+        self._row_shard_unsharded_warmed: set[tuple[int, torch.dtype, int, float]] = (
+            set()
         )
         if self._row_shard_prefill:
             # NCCL connects the exchange's peers on its first all-to-all.
@@ -2258,29 +2265,15 @@ class DSABackend(PagedAttentionBackend):
                 live_heads = gathered_heads
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
-        out = dsa_prefill(
-            q=q_view,
-            kv_cache=kv_cache,
-            sparse_kv_cache=None,
-            topk_slots=topk_slots,
-            topk_lens=topk_lens,
-            kv_seq_lens=(
-                kv_seq_lens.to(device=q.device, dtype=torch.int32).contiguous()
-                if kv_seq_lens is not None
-                else None
-            ),
-            max_seqlen_k=max_seq_len,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            softmax_scale=layer.scaling,
-            page_size=self.kernel_page_size,
-            logit_cap=layer.logit_cap,
-            k_scale=1.0,
+        out = self._prefill_rows(
+            layer,
+            q_view,
+            kv_cache,
+            topk_slots,
+            topk_lens,
+            self._int32_lens(kv_seq_lens, q.device),
+            max_seq_len,
             return_lse=use_dcp,
-            solution=self.kernel_solution,
-            kernel_plan=self.prefill_kernel_plan,
-            slot_order=self.slot_order,
         )
         if use_dcp:
             local_output, local_lse = out
@@ -2322,7 +2315,14 @@ class DSABackend(PagedAttentionBackend):
         if len(groups) == 1 and groups[0].query == slice(0, q_view.shape[0]):
             kv = self.gather_history_kv_pages(layer, token_to_kv_pool, groups[0])
             return self._prefill_rows(
-                layer, q_view, kv, topk_slots, topk_lens, kv_seq_lens, max_seq_len
+                layer,
+                q_view,
+                kv,
+                topk_slots,
+                topk_lens,
+                kv_seq_lens,
+                max_seq_len,
+                return_lse=False,
             )
         out = self._prefill_output(q_view, layer)
         for group in groups:
@@ -2336,6 +2336,7 @@ class DSABackend(PagedAttentionBackend):
                 topk_lens[rows],
                 None if kv_seq_lens is None else kv_seq_lens[rows],
                 max_seq_len,
+                return_lse=False,
             )
         return out
 
@@ -2365,11 +2366,10 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         kv_seq_lens: torch.Tensor | None,
         max_seq_len: int,
-    ) -> torch.Tensor:
-        """``dsa_prefill`` of rows against a gathered buffer ``kv``."""
-        # This call mirrors the unsharded arm's: every kernel facade option
-        # the unsharded call passes (the slot-order selection included) must
-        # be passed here too.
+        *,
+        return_lse: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run ``dsa_prefill`` with this backend's shared facade options."""
         return dsa_prefill(
             q=q,
             kv_cache=kv,
@@ -2385,7 +2385,7 @@ class DSABackend(PagedAttentionBackend):
             page_size=self.kernel_page_size,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=False,
+            return_lse=return_lse,
             solution=self.kernel_solution,
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
@@ -2423,40 +2423,60 @@ class DSABackend(PagedAttentionBackend):
         """
         if self.data_type == torch.float8_e4m3fn and q_view.dtype != self.data_type:
             q_view = q_view.to(self.data_type)
+        kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
+        if is_warming_up() and not (
+            q_view.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
+            stream_id = (
+                torch.cuda.current_stream(q_view.device).cuda_stream
+                if q_view.is_cuda
+                else 0
+            )
+            warm_key = (
+                stream_id,
+                q_view.dtype,
+                topk_slots.shape[1],
+                float(layer.logit_cap),
+            )
+            if warm_key not in self._row_shard_unsharded_warmed:
+                # Startup warmup hits this row-sharded branch whenever
+                # max_prefill_tokens >= _ROW_SHARD_MIN_ROWS, leaving the
+                # unsharded local-head path cold until live traffic. Warm the
+                # top unsharded bucket once per launch config so backends such
+                # as Prims-TS compile every smaller bucket too.
+                warm_rows = min(q_view.shape[0], _ROW_SHARD_MIN_ROWS)
+                self._prefill_rows(
+                    layer,
+                    q_view[:warm_rows],
+                    kv_cache,
+                    topk_slots[:warm_rows],
+                    self._int32_lens(topk_lens[:warm_rows], q_view.device),
+                    self._int32_lens(
+                        None if kv_seq_lens is None else kv_seq_lens[:warm_rows],
+                        q_view.device,
+                    ),
+                    max_seq_len,
+                    return_lse=False,
+                )
+                self._row_shard_unsharded_warmed.add(warm_key)
         group = self.attn_tp_group
         counts = scatter_count(q_view.shape[0], len(group))
         start = sum(counts[: self.attn_tp_rank])
         rows = slice(start, start + counts[self.attn_tp_rank])
         core_heads = trtllm_sparse_mla_query_heads(self.num_attention_heads)
-        out = dsa_prefill(
-            q=exchange_query_rows_padded(
+        out = self._prefill_rows(
+            layer,
+            exchange_query_rows_padded(
                 q_view, group, self.attn_tp_rank, counts, core_heads
             ),
-            kv_cache=token_to_kv_pool.get_key_buffer(layer.layer_id),
-            sparse_kv_cache=None,
-            topk_slots=topk_slots[rows],
-            topk_lens=topk_lens[rows]
-            .to(device=q_view.device, dtype=torch.int32)
-            .contiguous(),
-            kv_seq_lens=(
-                None
-                if kv_seq_lens is None
-                else kv_seq_lens[rows]
-                .to(device=q_view.device, dtype=torch.int32)
-                .contiguous()
+            kv_cache,
+            topk_slots[rows],
+            self._int32_lens(topk_lens[rows], q_view.device),
+            self._int32_lens(
+                None if kv_seq_lens is None else kv_seq_lens[rows], q_view.device
             ),
-            max_seqlen_k=max_seq_len,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            softmax_scale=layer.scaling,
-            page_size=self.kernel_page_size,
-            logit_cap=layer.logit_cap,
-            k_scale=1.0,
+            max_seq_len,
             return_lse=False,
-            solution=self.kernel_solution,
-            kernel_plan=self.prefill_kernel_plan,
-            slot_order=self.slot_order,
         )
         return return_head_rows(
             out.view(-1, core_heads, self.kv_lora_rank),
@@ -2551,6 +2571,7 @@ class DSABackend(PagedAttentionBackend):
                 topk_lens[rows],
                 None if kv_seq_lens is None else kv_seq_lens[rows],
                 max_seq_len,
+                return_lse=False,
             )
         return out
 
