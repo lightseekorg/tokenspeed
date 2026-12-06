@@ -93,6 +93,7 @@ def _backend(speculative_sampling: bool = True) -> SonicSamplingBackend:
             vocab_size=VOCAB,
             device="cuda",
             spec_reject_draft_prob_threshold=THRESHOLD,
+            enable_packed_verify=False,
         )
     )
 
@@ -294,6 +295,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
             enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
             max_bs=BS,
             max_draft_tokens_per_req=block + 1,
             max_req_pool_size=POOL,
