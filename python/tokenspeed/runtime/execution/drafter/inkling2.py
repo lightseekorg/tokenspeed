@@ -198,11 +198,17 @@ class Inkling2DSpark(DFlash):
         prepared: bool = False,
         *,
         base_ctx: ForwardContext | None = None,
+        block_lens_filled: bool = False,
     ) -> torch.Tensor:
         if self._context_written:
             torch.cuda.current_stream().wait_event(self._context_join_event)
             self._context_written = False
-        return super()._draft_native(current_tokens, prepared, base_ctx=base_ctx)
+        return super()._draft_native(
+            current_tokens,
+            prepared,
+            base_ctx=base_ctx,
+            block_lens_filled=block_lens_filled,
+        )
 
     def _accepted_target_rows(
         self, base_ctx: ForwardContext, accept_lengths: torch.Tensor

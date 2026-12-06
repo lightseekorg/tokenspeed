@@ -229,11 +229,15 @@ def dflash_prepare_decode_kernel(
     block_end_lens_ptr,
     block_ids_ptr,
     block_positions_ptr,
+    leaf_lens_ptr,
+    leaf_low,
+    leaf_high,
     verify_width: tl.constexpr,
     draft_query_width: tl.constexpr,
     max_draft_prefix,
     block_ids_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    WRITE_LEAF_LENS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     pool_idx = tl.load(req_pool_indices_ptr + req_idx)
@@ -242,7 +246,11 @@ def dflash_prepare_decode_kernel(
     prefix_len = old_len + accept_len
     prefix_len = tl.minimum(prefix_len, max_draft_prefix)
     tl.store(draft_seq_lens_ptr + req_idx, prefix_len)
-    tl.store(block_end_lens_ptr + req_idx, prefix_len + draft_query_width)
+    block_end = prefix_len + draft_query_width
+    tl.store(block_end_lens_ptr + req_idx, block_end)
+    if WRITE_LEAF_LENS:
+        leaf_len = tl.minimum(tl.maximum(block_end, leaf_low), leaf_high)
+        tl.store(leaf_lens_ptr + req_idx, leaf_len.to(leaf_lens_ptr.dtype.element_ty))
 
     safe_accept = tl.minimum(tl.maximum(accept_len, 1), verify_width)
     current_token = tl.load(
@@ -272,14 +280,33 @@ def dflash_prepare_decode(
     verify_width: int,
     draft_query_width: int,
     max_draft_prefix: int,
+    block_seq_lens_out: tuple[torch.Tensor, int, int] | None = None,
 ) -> None:
     """Advance the DFLASH block anchor in one launch: the committed prefix
     length (clamped to the draft table's capacity), the block-end length
     (prefix plus ``draft_query_width``), the anchor token, and the
     block's positions. Write locations are NOT computed here — the drafter
     publishes the block window through the draft router
-    (``publish_draft_step_locations``), the single slot-math owner."""
+    (``publish_draft_step_locations``), the single slot-math owner.
+
+    ``block_seq_lens_out``, the draft backend's ``(entries, low, high)``
+    from ``block_decode_seq_lens_target``, also gets each block-end length
+    clamped to ``[low, high]``: that backend's ``fill_block_decode_seq_lens``
+    of the block-end lengths."""
     batch_size = req_pool_indices.shape[0]
+    leaf_lens, leaf_low, leaf_high = (
+        (block_end_lens, 0, 0) if block_seq_lens_out is None else block_seq_lens_out
+    )
+    if block_seq_lens_out is not None and (
+        leaf_lens.dtype != torch.int32
+        or leaf_lens.ndim != 1
+        or leaf_lens.stride(0) != 1
+        or leaf_lens.numel() < batch_size
+        or leaf_lens.device != req_pool_indices.device
+    ):
+        raise ValueError(
+            "block_seq_lens_out needs a dense INT32 vector of the batch on its device"
+        )
     BLOCK_SIZE = triton.next_power_of_2(draft_query_width)
     grid = (batch_size,)
     dflash_prepare_decode_kernel[grid](
@@ -291,11 +318,15 @@ def dflash_prepare_decode(
         block_end_lens,
         block_ids,
         block_positions,
+        leaf_lens,
+        leaf_low,
+        leaf_high,
         verify_width=verify_width,
         draft_query_width=draft_query_width,
         max_draft_prefix=max_draft_prefix,
         block_ids_stride=block_ids.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
+        WRITE_LEAF_LENS=block_seq_lens_out is not None,
     )
 
 

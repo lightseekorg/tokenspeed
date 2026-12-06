@@ -159,6 +159,41 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
     )
 
 
+@requires_cuda
+def test_dflash_prepare_clamps_the_block_ends_into_the_backend_entries() -> None:
+    """Given a backend's ``(entries, low, high)``, the launch also writes each
+    block end clamped to ``[low, high]``, as the backend's fill would; the
+    entries past the batch keep theirs."""
+    width, verify = 4, 3
+    output_tokens = torch.arange(12, dtype=torch.int32, device="cuda") + 100
+    accept_lengths = torch.tensor([1, 3, 0, 2], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([2, 0, 1, 3], dtype=torch.int64, device="cuda")
+    valid = torch.tensor([10, 20, 30, 95], dtype=torch.int32, device="cuda")
+    prefix = torch.empty(4, dtype=torch.int32, device="cuda")
+    block_end = torch.empty(4, dtype=torch.int32, device="cuda")
+    block_ids = torch.zeros(4, width, dtype=torch.int32, device="cuda")
+    positions = torch.empty(4, width, dtype=torch.int64, device="cuda")
+    entries = torch.full((6,), -7, dtype=torch.int32, device="cuda")
+    dflash_prepare_decode(
+        output_tokens,
+        accept_lengths,
+        slots,
+        valid,
+        prefix,
+        block_end,
+        block_ids,
+        positions,
+        verify_width=verify,
+        draft_query_width=width,
+        max_draft_prefix=96,
+        block_seq_lens_out=(entries[:4], 20, 60),
+    )
+    # Block ends 35, 17, 24 and 100: the low and the high bound each cut one.
+    assert block_end.tolist() == [35, 17, 24, 100]
+    assert torch.equal(entries[:4], torch.clamp(block_end, 20, 60))
+    assert entries.tolist() == [35, 20, 24, 60, -7, -7]
+
+
 # --------------------------------------------------------------------------
 # Page-table width stays a runtime argument
 # --------------------------------------------------------------------------
