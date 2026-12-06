@@ -97,6 +97,33 @@ def test_mha_preserves_target_and_block_draft_geometry(draft, heads, name, solut
     ],
 )
 def test_block_draft_seq_lens_follow_block_causality(causal, expected):
+    backend = _block_draft_backend(causal)
+    backend.fill_block_decode_seq_lens(2, torch.tensor([10, 7], dtype=torch.int32))
+    assert backend.block_decode_expansion == len(expected) // 2
+    assert backend.seq_lens_buf[: len(expected)].tolist() == expected
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_only_a_one_entry_block_fill_hands_out_its_entries(causal):
+    """A causal block's fill clamps one entry per request, which the
+    drafter's prep launch can write in its place; a non-causal block
+    broadcasts to every row and keeps its fill."""
+    backend = _block_draft_backend(causal)
+    target = backend.block_decode_seq_lens_target(2)
+    if not causal:
+        assert target is None
+        return
+    entries, low, high = target
+    assert entries.data_ptr() == backend.seq_lens_buf.data_ptr()
+    assert entries.shape == (2,)
+    lengths = torch.tensor([2, 2000], dtype=torch.int32)
+    torch.clamp(lengths, low, high, out=entries)
+    written = entries.tolist()
+    backend.fill_block_decode_seq_lens(2, lengths)
+    assert backend.seq_lens_buf[:2].tolist() == written == [4, 1024]
+
+
+def _block_draft_backend(causal):
     spec = MHAConfig(
         backend_name="mha",
         num_attention_heads=12,
@@ -122,9 +149,7 @@ def test_block_draft_seq_lens_follow_block_causality(causal, expected):
         config, spec, kernel_page_size=16
     )
     backend.init_cuda_graph_state(4)
-    backend.fill_block_decode_seq_lens(2, torch.tensor([10, 7], dtype=torch.int32))
-    assert backend.block_decode_expansion == len(expected) // 2
-    assert backend.seq_lens_buf[: len(expected)].tolist() == expected
+    return backend
 
 
 if __name__ == "__main__":
