@@ -146,6 +146,48 @@ def _key_page_offsets(
 
 
 @gluon.jit
+def _workspace_slots(pages, positions, last):
+    """The cache slots of workspace rows ``positions``, positions past ``last``
+    reading ``last``'s: the low words of the int64 entries, which an
+    unmasked load returns without a select waiting on its data."""
+    return gl.amd.cdna5.buffer_load(
+        pages.to(gl.pointer_type(gl.int32)), gl.minimum(positions, last) * 2
+    )
+
+
+@gluon.jit
+def _slot_offsets(
+    slots,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_UNITS: gl.constexpr,
+    ROW_UNITS: gl.constexpr,
+):
+    return (slots // PAGE_SIZE) * PAGE_UNITS + (slots % PAGE_SIZE) * ROW_UNITS
+
+
+@gluon.jit
+def _gather_tile_keys(
+    index_k_fp8,
+    index_k_scale,
+    key_offsets,
+    scale_offsets,
+    key_dims,
+    scale_groups,
+    scale_base: gl.constexpr,
+    MXFP4: gl.constexpr,
+):
+    """One key tile's codes and scales at the given offsets, unmasked."""
+    key = gl.amd.cdna5.buffer_load(index_k_fp8, key_offsets[None, :] + key_dims)
+    if MXFP4:
+        key_scales = gl.amd.cdna5.buffer_load(
+            index_k_scale, scale_base + scale_offsets[:, None] + scale_groups
+        )
+    else:
+        key_scales = gl.amd.cdna5.buffer_load(index_k_scale, scale_base + scale_offsets)
+    return key, key_scales
+
+
+@gluon.jit
 def _group_rows(
     request,
     lengths,
@@ -195,10 +237,12 @@ def _store_tile_scores(
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     MXFP4: gl.constexpr,
+    interior=False,
 ):
     """Store one key tile's head-weighted ReLU scores for a block of ROWS of
     the group's rows at ``positions``, each row within its ``[begins, ends)``.
-    FP8 ``key_scales`` hold one FP32 scale per key."""
+    FP8 ``key_scales`` hold one FP32 scale per key. ``interior``: every
+    position is within every row's range, so the store needs no mask."""
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
     out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N)
     ROW_WARPS: gl.constexpr = _row_warps(NUM_WARPS, ROWS)
@@ -231,14 +275,19 @@ def _store_tile_scores(
         scores = scores * (key_scales * model_scale)[None, :]
     finite = (scores == scores) & (gl.abs(scores) != float("inf"))
     scores = gl.where(finite, scores, -float("inf"))
-    gl.amd.cdna5.buffer_store(
-        scores,
-        logits,
-        row_offsets[:, None] + positions[None, :],
-        mask=row_valid[:, None]
-        & (positions[None, :] >= begins[:, None])
-        & (positions[None, :] < ends[:, None]),
-    )
+    if interior:
+        gl.amd.cdna5.buffer_store(
+            scores, logits, row_offsets[:, None] + positions[None, :]
+        )
+    else:
+        gl.amd.cdna5.buffer_store(
+            scores,
+            logits,
+            row_offsets[:, None] + positions[None, :],
+            mask=row_valid[:, None]
+            & (positions[None, :] >= begins[:, None])
+            & (positions[None, :] < ends[:, None]),
+        )
 
 
 @gluon.jit
@@ -431,7 +480,8 @@ def _score_run(
     With ``code_ring`` (mxfp4 page tiles, no WORKSPACE), TDM streams each
     page's codes and scale words through the LDS rings of ``code_desc`` and
     ``scale_desc`` blocks, every slot but the one being scored in flight;
-    otherwise each tile's keys are gathered straight into registers.
+    otherwise each tile's keys are gathered straight into registers, a
+    WORKSPACE tile's while the tile before it is scored.
 
     TAIL_ROWS > 0 (with ``code_ring``): the group has only ``ROWS // 2 +
     TAIL_ROWS`` rows, so its first ROWS // 2 rows and the TAIL_ROWS after
@@ -465,11 +515,29 @@ def _score_run(
         scale_row_units: gl.constexpr = GROUPS
     else:
         scale_columns = columns
+        scale_groups = None
         # FP32 offsets: a page's scales follow its rows of keys.
         scale_base: gl.constexpr = (PAGE_SIZE * HEAD_DIM) // 4
         scale_page_units: gl.constexpr = PAGE_STRIDE_BYTES // 4
         scale_row_units: gl.constexpr = 1
-    if code_ring is None:
+    if WORKSPACE:
+        # A run ends inside a tile only at the span's end, past every row's
+        # range: the keys past it are never stored, so they read the run's
+        # last slot instead of masking the loads.
+        last = candidate_end - 1
+        key_offsets = _slot_offsets(
+            _workspace_slots(pages, candidate_start + key_columns, last),
+            PAGE_SIZE,
+            PAGE_STRIDE_BYTES,
+            KEY_BYTES,
+        )
+        scale_offsets = _slot_offsets(
+            _workspace_slots(pages, candidate_start + scale_columns, last),
+            PAGE_SIZE,
+            scale_page_units,
+            scale_row_units,
+        )
+    elif code_ring is None:
         # Every tile's key and scale offsets come from page lookups. Each
         # tile's lookups are issued a tile ahead, the first before the query,
         # so a tile waits on one round of loads (keys and scales together)
@@ -664,6 +732,131 @@ def _score_run(
                     MXFP4,
                 )
         gl.amd.cdna5.tdm.async_wait(0)
+    elif WORKSPACE:
+        # Two tiles a step: each tile's keys load into their own registers
+        # while the tile before it is scored (a loop-carried copy would wait
+        # on the load), and slots load two tiles ahead of their keys, since
+        # loads return in order and offsets must not wait on keys in flight.
+        # The scheduling barriers keep the loads ahead of the scoring.
+        num_tiles = (candidate_end - candidate_start + BLOCK_N - 1) // BLOCK_N
+        interior_start = gl.max(begins, axis=0)
+        interior_end = gl.min(ends, axis=0)
+        key_a, scales_a = _gather_tile_keys(
+            index_k_fp8,
+            index_k_scale,
+            key_offsets,
+            scale_offsets,
+            key_dims,
+            scale_groups,
+            scale_base,
+            MXFP4,
+        )
+        key_offsets = _slot_offsets(
+            _workspace_slots(pages, candidate_start + BLOCK_N + key_columns, last),
+            PAGE_SIZE,
+            PAGE_STRIDE_BYTES,
+            KEY_BYTES,
+        )
+        scale_offsets = _slot_offsets(
+            _workspace_slots(pages, candidate_start + BLOCK_N + scale_columns, last),
+            PAGE_SIZE,
+            scale_page_units,
+            scale_row_units,
+        )
+        key_slots_a = _workspace_slots(
+            pages, candidate_start + 2 * BLOCK_N + key_columns, last
+        )
+        scale_slots_a = _workspace_slots(
+            pages, candidate_start + 2 * BLOCK_N + scale_columns, last
+        )
+        for pair in range(0, num_tiles, 2):
+            start = candidate_start + pair * BLOCK_N
+            key_slots_b = _workspace_slots(
+                pages, start + 3 * BLOCK_N + key_columns, last
+            )
+            scale_slots_b = _workspace_slots(
+                pages, start + 3 * BLOCK_N + scale_columns, last
+            )
+            key_b, scales_b = _gather_tile_keys(
+                index_k_fp8,
+                index_k_scale,
+                key_offsets,
+                scale_offsets,
+                key_dims,
+                scale_groups,
+                scale_base,
+                MXFP4,
+            )
+            gl.amd.hint.sched_barrier()
+            _store_tile_scores(
+                query,
+                query_scales,
+                key_a,
+                scales_a,
+                head_weights,
+                logits,
+                row_offsets,
+                row_valid,
+                begins,
+                ends,
+                start + columns,
+                model_scale,
+                MAIN_ROWS,
+                BLOCK_N,
+                NUM_WARPS,
+                MXFP4,
+                (start >= interior_start) & (start + BLOCK_N <= interior_end),
+            )
+            key_offsets = _slot_offsets(
+                key_slots_a, PAGE_SIZE, PAGE_STRIDE_BYTES, KEY_BYTES
+            )
+            scale_offsets = _slot_offsets(
+                scale_slots_a, PAGE_SIZE, scale_page_units, scale_row_units
+            )
+            key_slots_a = _workspace_slots(
+                pages, start + 4 * BLOCK_N + key_columns, last
+            )
+            scale_slots_a = _workspace_slots(
+                pages, start + 4 * BLOCK_N + scale_columns, last
+            )
+            key_a, scales_a = _gather_tile_keys(
+                index_k_fp8,
+                index_k_scale,
+                key_offsets,
+                scale_offsets,
+                key_dims,
+                scale_groups,
+                scale_base,
+                MXFP4,
+            )
+            gl.amd.hint.sched_barrier()
+            if pair + 1 < num_tiles:
+                _store_tile_scores(
+                    query,
+                    query_scales,
+                    key_b,
+                    scales_b,
+                    head_weights,
+                    logits,
+                    row_offsets,
+                    row_valid,
+                    begins,
+                    ends,
+                    start + BLOCK_N + columns,
+                    model_scale,
+                    MAIN_ROWS,
+                    BLOCK_N,
+                    NUM_WARPS,
+                    MXFP4,
+                    (start + BLOCK_N >= interior_start)
+                    & (start + 2 * BLOCK_N <= interior_end),
+                )
+            key_offsets = _slot_offsets(
+                key_slots_b, PAGE_SIZE, PAGE_STRIDE_BYTES, KEY_BYTES
+            )
+            scale_offsets = _slot_offsets(
+                scale_slots_b, PAGE_SIZE, scale_page_units, scale_row_units
+            )
     else:
         for tile_start in range(candidate_start, candidate_end, BLOCK_N):
             key_valid = tile_start + key_columns < candidate_end
