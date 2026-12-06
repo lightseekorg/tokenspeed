@@ -945,7 +945,10 @@ def copy_page_fields(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_layer", "work_start", "verify_width"])
+@triton.jit(
+    do_not_specialize=["rows_per_layer", "work_start", "verify_width"],
+    do_not_specialize_on_alignment=["src_rows_ptr", "dst_rows_ptr"],
+)
 def _copy_state_rows_kernel(
     src_addresses_ptr,
     dst_addresses_ptr,
@@ -1302,7 +1305,15 @@ def store_state_rows(
     )
 
 
-@triton.jit(do_not_specialize=["batch_size"])
+@triton.jit(
+    do_not_specialize=["batch_size"],
+    do_not_specialize_on_alignment=[
+        "accepted_ptr",
+        "pages_ptr",
+        "src_rows_ptr",
+        "dst_rows_ptr",
+    ],
+)
 def _state_verify_commit_rows_kernel(
     accepted_ptr,
     pages_ptr,
