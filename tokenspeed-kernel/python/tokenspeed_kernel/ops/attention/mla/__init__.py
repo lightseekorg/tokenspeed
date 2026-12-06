@@ -597,7 +597,9 @@ def mla_project_value_fp8(
     max(amax, 1e-10) / 448``, ``code = e4m3(clamp(y * (1 / scale)))``), the
     form the block-FP8 linear applies to BF16 rows of a prefill chunk; a
     registered kernel folds the quantization into the projection's epilogue,
-    otherwise the two run in turn.
+    otherwise the two run in turn. That form quantizes with the AMD
+    token-group quantizer (``fp8_group_quantize_into``); only gfx950 reads
+    these rows today, so elsewhere it raises :class:`NotImplementedError`.
 
     Args:
         attention: Absorbed values ``[batch, heads, latent_dim]``.
@@ -672,6 +674,12 @@ def mla_project_value_fp8(
                 scales_out=scales_out,
             )
         return
+    if not current_platform().is_amd:
+        raise NotImplementedError(
+            f"no mla_project_value_fp8 kernel takes {heads} heads of "
+            f"{latent_dim} -> {value_dim} here, and projecting then quantizing "
+            "uses the AMD token-group quantizer"
+        )
     from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 
     projected = mla_project_value(attention, weight, gate=None)

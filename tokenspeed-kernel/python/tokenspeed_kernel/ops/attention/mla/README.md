@@ -49,7 +49,8 @@ columns in the token-group quantizer's reciprocal form, the form
 use it when `o_proj` takes producer-quantized rows. On gfx950
 `gluon_mla_project_value_fp8_gfx950` (the per-head GEMM's quantizing
 epilogue, for GLM-5.3's K-major 512 -> 256 `w_vc`) never materializes the
-BF16 values; other shapes project then quantize.
+BF16 values; other shapes project then quantize with the AMD token-group
+quantizer, and off AMD, where nothing reads these rows yet, raise.
 
 ## KVP decode value tail (`DcpValueTail`)
 
