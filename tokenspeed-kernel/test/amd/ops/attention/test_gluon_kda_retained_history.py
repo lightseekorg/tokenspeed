@@ -698,6 +698,36 @@ def test_retained_gfx1250_verify_windows(case):
     )
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 16-byte convolution tap runs")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(dict(cross_page=False), id="private_pages"),
+        pytest.param(dict(cross_page=True, corruption="rejected"), id="rejected"),
+        pytest.param(
+            dict(cross_page=True, lengths=[2, 0, 1] * 6, null_row=True),
+            id="empty_and_null_rows",
+        ),
+    ],
+)
+def test_retained_gfx1250_commit_from_sixteen_requests(case):
+    """From 16 requests the commit moves channel-major taps and QKV windows as
+    16-byte runs."""
+    _case(
+        **{
+            "capacity": 8,
+            "width": 4,
+            "initial_length": 2,
+            "accepted_rounds": (2,),
+            "strided": False,
+            "projected": False,
+            "lower_bound": -5.0,
+            "lengths": [4, 2, 3, 1] * 5,
+            **case,
+        }
+    )
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 projection GEMM crossover")
 def test_retained_gfx950_large_projected_gate():
     _case(

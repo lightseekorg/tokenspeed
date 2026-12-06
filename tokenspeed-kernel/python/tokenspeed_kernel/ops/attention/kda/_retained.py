@@ -348,6 +348,16 @@ def batched_commit(
         return
     kernels, options = _kernels()
     conv_block = _conv_block(batch)
+    # CDNA5 reads 16-bit taps and windows of 1024-channel blocks as 16-byte
+    # runs where the pages are aligned for them (the kernel checks).
+    flat_taps = (
+        {"FLAT_TAPS": True}
+        if current_platform().is_cdna5
+        and conv_block >= 1024
+        and activation_dtype in (torch.bfloat16, torch.float16)
+        and conv_state_dtype in (torch.bfloat16, torch.float16)
+        else {}
+    )
     kernels.retained_batched_conv_kernel[
         (layers, batch, triton.cdiv(3 * num_heads * head_dim, conv_block))
     ](
@@ -390,6 +400,7 @@ def batched_commit(
         INCOMPLETE=REQUEST_ENDED_INCOMPLETE,
         num_warps=4,
         **options,
+        **flat_taps,
     )
     # Every program of the first launch reads the counts this one writes.
     kernels.retained_batched_publish_kernel[(triton.cdiv(batch, 256),)](

@@ -638,6 +638,7 @@ def retained_batched_conv_kernel(
     ENDED: gl.constexpr,
     INCOMPLETE: gl.constexpr,
     WAVE: gl.constexpr,
+    FLAT_TAPS: gl.constexpr = False,
 ):
     layer, row = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
     source, target, begin, take, old, valid, live, record_slot = (
@@ -673,46 +674,142 @@ def retained_batched_conv_kernel(
         )
     )
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    original = gl.load(base + _QKV).to(gl.pointer_type(ACTIVATION))
-    conv = gl.load(base + _CONV).to(gl.pointer_type(CONV))
+    qkv_address = gl.load(base + _QKV)
+    original = qkv_address.to(gl.pointer_type(ACTIVATION))
+    conv_address = gl.load(base + _CONV)
+    conv = conv_address.to(gl.pointer_type(CONV))
     qkv_stride = gl.load(base + _QKV_ROW_STRIDE).to(gl.int64)
     conv_stride = gl.load(base + _CONV_PAGE_STRIDE).to(gl.int64)
     channel_stride = gl.load(base + _CONV_CHANNEL_STRIDE).to(gl.int64)
     tap_stride = gl.load(base + _CONV_TAP_STRIDE).to(gl.int64)
-    channel = (
-        gl.program_id(2) * BLOCK
-        + gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0]))
-    ).to(gl.int64)
-    mask = (channel < CHANNELS) & valid
-    ptr = conv + source * conv_stride + channel * channel_stride
-    h0 = gl.load(ptr, mask=mask, other=0)
-    h1 = gl.load(ptr + tap_stride, mask=mask, other=0)
-    h2 = gl.load(ptr + 2 * tap_stride, mask=mask, other=0)
-    for token in gl.static_range(WINDOW):
-        x = gl.load(
-            original + (begin + token) * qkv_stride + channel,
-            mask=mask & (token < take),
-            other=0,
-        ).to(CONV)
-        h0 = gl.where(token < take, h1, h0)
-        h1 = gl.where(token < take, h2, h1)
-        h2 = gl.where(token < take, x, h2)
-    # Reject only after the window loads, which ``valid`` masks off for a
-    # rejected row: a store ahead of them, even on the rejecting branch, makes
-    # LLVM AMDGPU fetch the uniform descriptor fields with vector instead of
-    # scalar loads, an extra memory round trip in every program.
-    if not valid:
-        # A request that ended in this forward keeps records outside its live
-        # page; its finish must not publish that page. The stop conditions
-        # report ENDED for exactly the rows whose request ended, so the row's
-        # own entry stands in for its stop flag, with no load on this path.
-        if live & (gl.program_id(2) == 0):
-            gl.atomic_cas(request_ends + row, ENDED, INCOMPLETE)
-        return
-    ptr = conv + target * conv_stride + channel * channel_stride
-    gl.store(ptr, h0, mask=mask)
-    gl.store(ptr + tap_stride, h1, mask=mask)
-    gl.store(ptr + 2 * tap_stride, h2, mask=mask)
+    # Channel-major taps on 16-byte aligned pages, and a 16-byte aligned QKV
+    # window: a lane's 8 consecutive channels own 24 consecutive taps, three
+    # 16-byte runs, which LDS regroups by tap. Strided 2-byte taps cost the
+    # c48 commit (48 requests, 69 layers) 55.5 us; the runs 49.1.
+    vector_layout: gl.constexpr = gl.BlockedLayout([8], [WAVE], [4], [0])
+    run_layout: gl.constexpr = gl.BlockedLayout([1, 8], [WAVE, 1], [4, 1], [1, 0])
+    flat_taps = False
+    if FLAT_TAPS:
+        flat_taps = (
+            (channel_stride == 3)
+            & (tap_stride == 1)
+            & ((conv_address & 15) == 0)
+            & ((conv_stride & 7) == 0)
+            & ((qkv_address & 15) == 0)
+            & ((qkv_stride & 7) == 0)
+        )
+    if flat_taps:
+        staged = gl.allocate_shared_memory(
+            CONV,
+            [4 * BLOCK],
+            gl.PaddedSharedLayout.with_identity_for([[4 * BLOCK, 1]], [4 * BLOCK], [0]),
+        )
+        # Bases offset from the aligned descriptor argument by whole 16-byte
+        # units, so the compiler can prove the runs aligned.
+        anchor = descriptors.to(gl.int64)
+        group = gl.arange(0, BLOCK // 8, layout=gl.SliceLayout(1, run_layout))[:, None]
+        within = gl.arange(0, 8, layout=gl.SliceLayout(0, run_layout))[None, :]
+        block_taps = (CHANNELS - gl.program_id(2) * BLOCK) * 3
+        conv_base = (
+            descriptors.to(gl.pointer_type(CONV))
+            + ((conv_address.to(gl.int64) - anchor) >> 4) * 8
+        )
+        page = (conv_stride >> 3) << 3
+        block_base = gl.program_id(2).to(gl.int64) * (3 * BLOCK)
+        source_taps = conv_base + source * page + block_base
+        for run in gl.static_range(3):
+            offsets = 24 * group + 8 * run + within
+            taps = gl.amd.cdna5.buffer_load(
+                source_taps, offsets, mask=valid & (offsets < block_taps), other=0
+            )
+            staged.slice(run * BLOCK, BLOCK).store(
+                gl.convert_layout(
+                    gl.reshape(taps, [BLOCK]), vector_layout, assert_trivial=True
+                )
+            )
+        lanes = gl.arange(0, BLOCK, layout=vector_layout)
+        tap = 3 * (lanes % 8)
+        lane_group = 8 * (lanes // 8)
+        index0 = (tap // 8) * BLOCK + lane_group + tap % 8
+        index1 = ((tap + 1) // 8) * BLOCK + lane_group + (tap + 1) % 8
+        index2 = ((tap + 2) // 8) * BLOCK + lane_group + (tap + 2) % 8
+        v0 = staged.gather(index0, axis=0)
+        v1 = staged.gather(index1, axis=0)
+        v2 = staged.gather(index2, axis=0)
+        qkv_base = (
+            descriptors.to(gl.pointer_type(ACTIVATION))
+            + ((qkv_address.to(gl.int64) - anchor) >> 4) * 8
+        )
+        row_stride = (qkv_stride >> 3) << 3
+        channels = gl.program_id(2) * BLOCK + 8 * group + within
+        channel_mask = (channels < CHANNELS) & valid
+        for step in gl.static_range(WINDOW):
+            arrival = gl.amd.cdna5.buffer_load(
+                qkv_base + (begin + step) * row_stride,
+                channels,
+                mask=channel_mask & (step < take),
+                other=0,
+            ).to(CONV)
+            arrival = gl.convert_layout(
+                gl.reshape(arrival, [BLOCK]), vector_layout, assert_trivial=True
+            )
+            v0 = gl.where(step < take, v1, v0)
+            v1 = gl.where(step < take, v2, v1)
+            v2 = gl.where(step < take, arrival, v2)
+        if not valid:
+            if live & (gl.program_id(2) == 0):
+                gl.atomic_cas(request_ends + row, ENDED, INCOMPLETE)
+            return
+        staged.scatter(v0, index0, axis=0)
+        staged.scatter(v1, index1, axis=0)
+        staged.scatter(v2, index2, axis=0)
+        target_taps = conv_base + target * page + block_base
+        for run in gl.static_range(3):
+            offsets = 24 * group + 8 * run + within
+            taps = gl.reshape(
+                staged.slice(run * BLOCK, BLOCK).load(vector_layout), [BLOCK // 8, 8]
+            )
+            gl.amd.cdna5.buffer_store(
+                gl.convert_layout(taps, run_layout, assert_trivial=True),
+                target_taps,
+                offsets,
+                mask=offsets < block_taps,
+            )
+    else:
+        channel = (
+            gl.program_id(2) * BLOCK
+            + gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [WAVE], [4], [0]))
+        ).to(gl.int64)
+        mask = (channel < CHANNELS) & valid
+        ptr = conv + source * conv_stride + channel * channel_stride
+        h0 = gl.load(ptr, mask=mask, other=0)
+        h1 = gl.load(ptr + tap_stride, mask=mask, other=0)
+        h2 = gl.load(ptr + 2 * tap_stride, mask=mask, other=0)
+        for token in gl.static_range(WINDOW):
+            x = gl.load(
+                original + (begin + token) * qkv_stride + channel,
+                mask=mask & (token < take),
+                other=0,
+            ).to(CONV)
+            h0 = gl.where(token < take, h1, h0)
+            h1 = gl.where(token < take, h2, h1)
+            h2 = gl.where(token < take, x, h2)
+        # Reject only after the window loads, which ``valid`` masks off for a
+        # rejected row: a store ahead of them, even on the rejecting branch, makes
+        # LLVM AMDGPU fetch the uniform descriptor fields with vector instead of
+        # scalar loads, an extra memory round trip in every program.
+        if not valid:
+            # A request that ended in this forward keeps records outside its live
+            # page; its finish must not publish that page. The stop conditions
+            # report ENDED for exactly the rows whose request ended, so the row's
+            # own entry stands in for its stop flag, with no load on this path.
+            if live & (gl.program_id(2) == 0):
+                gl.atomic_cas(request_ends + row, ENDED, INCOMPLETE)
+            return
+        ptr = conv + target * conv_stride + channel * channel_stride
+        gl.store(ptr, h0, mask=mask)
+        gl.store(ptr + tap_stride, h1, mask=mask)
+        gl.store(ptr + 2 * tap_stride, h2, mask=mask)
     # The request ended in this forward: its live page becomes a dense
     # checkpoint others may read. The publish launch clears the count after
     # every program of this one has folded its heads.
