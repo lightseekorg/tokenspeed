@@ -64,6 +64,8 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
+Parts ii–v run their test files in four pytest-xdist workers that share the
+GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
