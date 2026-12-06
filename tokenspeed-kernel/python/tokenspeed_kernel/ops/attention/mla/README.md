@@ -97,9 +97,9 @@ so a prefill takes the same path without a larger mailbox:
   round to an owner only after that owner's credit reaches the earlier round.
   The credit records the last round that the owner merged and re-armed, and
   the owner raises it in every peer's symmetric memory.
-- Such a call raises its credit when it starts and ends only after every peer
-  has merged all of its rounds but the last, so the next call's first round, like
-  every single-round call, waits for no credit.
+- Such a call raises its credit when it starts. It ends only after every peer
+  has merged all of the call's rounds but the last, so the next call's first
+  round, like every single-round call, waits for no credit.
 
 Table 1 compares the merge with dispatch, all-to-all and combine,
 in microseconds per call, on a 212-SM GPU with eight ranks over two nodes, 12
