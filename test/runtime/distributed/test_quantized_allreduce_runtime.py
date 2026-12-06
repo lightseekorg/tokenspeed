@@ -20,7 +20,9 @@
 
 """``--allreduce-quantization`` on four real ranks: CommManager's fused
 all-reduce + norm runs the quantized kernel exactly for the rows past
-``--comm-fusion-max-num-tokens`` and keeps the exact reduction below, and a
+``--comm-fusion-max-num-tokens`` and keeps the exact reduction below; past
+the limit a MoE layer's deferred routes are finalized inside the quantized
+kernel, bitwise the separate finalize, without the finalize launch; and a
 draft of another width fuses on the state prepared for its width."""
 
 import socket
@@ -58,6 +60,71 @@ def _exact(partials, residual, weight):
     for partial in partials[1:]:
         total += partial.float()
     return rmsnorm(total.bfloat16(), weight, EPS, residual=residual)
+
+
+def _kernel_names(fn) -> list[str]:
+    """The GPU kernels ``fn`` launches."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    # ROCm names kernels by their code object symbol (``<name>.kd``).
+    return [
+        event.name.removesuffix(".kd")
+        for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+
+
+def _check_deferred_moe_combine(manager, norm, process_group, rank, rows) -> None:
+    """A deferred MoE output past the exact kernels' limit: the quantized
+    kernel finalizes the routes itself, bitwise the separate finalize
+    followed by the quantized reduction, in one launch."""
+    from tokenspeed_kernel.ops.communication import (
+        quantized_allreduce_residual_rmsnorm,
+    )
+
+    from tokenspeed.runtime.distributed.comm_ops import (
+        QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+    )
+    from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+
+    device = norm.weight.device
+    g = torch.Generator(device=device).manual_seed(1000 + 10 * rows + rank)
+    top_k = 8
+    deferred = DeferredMoECombine(
+        route_outputs=torch.randn(
+            rows * top_k, HIDDEN, device=device, generator=g
+        ).bfloat16(),
+        route_weights=torch.rand(rows, top_k, device=device, generator=g),
+        shared_outputs=torch.randn(rows, HIDDEN, device=device, generator=g).bfloat16(),
+    )
+    residual = torch.randn(rows, HIDDEN, device=device).bfloat16()
+    dist.broadcast(residual, 0)
+    want = quantized_allreduce_residual_rmsnorm(
+        deferred.finalize(),
+        residual,
+        norm.weight,
+        process_group,
+        EPS,
+        quantization="int8",
+        group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+        fp8_out=None,
+        fp8_scales_out=None,
+    )
+    got = manager.input_reduce_norm(deferred, residual.clone())
+    for a, b in zip(got, want, strict=True):
+        assert torch.equal(a, b), rows
+    normed, residual_out, (codes, scales) = manager.input_reduce_norm_group_fp8(
+        deferred, residual.clone()
+    )
+    assert torch.equal(normed, want[0]) and torch.equal(residual_out, want[1])
+    assert codes.shape == (rows, HIDDEN) and scales.shape == (rows, HIDDEN // 128)
+    # One launch: no separate finalize kernel.
+    names = _kernel_names(lambda: manager.input_reduce_norm(deferred, residual))
+    assert names == ["iris_quantized_residual_rmsnorm"], names
 
 
 def _main(rank: int, port: int) -> None:
@@ -154,6 +221,7 @@ def _main(rank: int, port: int) -> None:
         )
         assert torch.equal(normed, want[0]) and torch.equal(residual_out, want[1])
         assert codes.shape == (rows, HIDDEN) and scales.shape == (rows, HIDDEN // 128)
+        _check_deferred_moe_combine(manager, norm, process_group, rank, rows)
 
     # The draft's fused norm at its own width, past the exact kernels' rows.
     draft_norm = RMSNorm(DRAFT_HIDDEN, eps=EPS).to(device)

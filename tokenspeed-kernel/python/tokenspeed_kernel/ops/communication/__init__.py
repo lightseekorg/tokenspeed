@@ -257,6 +257,64 @@ def quantized_allreduce_residual_rmsnorm(
     )
 
 
+def quantized_moe_combine_allreduce_residual_rmsnorm(
+    route_outputs: torch.Tensor,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    group: dist.ProcessGroup,
+    eps: float,
+    *,
+    quantization: str,
+    group_size: int,
+    fp8_out: torch.Tensor | None,
+    fp8_scales_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``quantized_allreduce_residual_rmsnorm`` on the finalize of a MoE
+    layer's deferred routes, folded into the kernel's read of the partial.
+
+    The partial is the finalize of a ``moe.apply`` kernel declaring
+    ``deferred_finalize_is_slot_sum`` (FP32 top-k slot-order sum, one FMA per
+    route, rounded to BF16), plus the shared expert's rows of the routed
+    launch added and rounded again: bitwise
+    ``activation.triton.moe_finalize_add_shared`` followed by
+    ``quantized_allreduce_residual_rmsnorm``, without the finalize launch.
+    Needs ``prepare_quantized_allreduce_residual_rmsnorm``.
+
+    Args:
+        route_outputs: BF16 ``[tokens * top_k, hidden]`` route rows in token
+            order (row ``token * top_k + slot``), every row defined (dropped
+            routes hold zeros), contiguous.
+        route_weights: FP32 ``[tokens, top_k]`` route weights, contiguous.
+        shared_outputs: BF16 ``[tokens, hidden]`` shared-expert rows,
+            contiguous, or None.
+        residual, weight, group, eps, quantization, group_size, fp8_out,
+        fp8_scales_out: As for ``quantized_allreduce_residual_rmsnorm``.
+
+    Returns:
+        ``(norm_out, residual_out)`` as new BF16 tensors.
+
+    Raises:
+        KeyError: The group was not prepared for this width and format.
+    """
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    state = iris_ops.IRIS_QUANTIZED_AR_RMSNORM_STATES[
+        (id(group), residual.shape[1], quantization, group_size)
+    ]
+    return state.run_moe_combine(
+        route_outputs,
+        route_weights,
+        shared_outputs,
+        residual,
+        weight,
+        eps,
+        fp8_out=fp8_out,
+        fp8_scales_out=fp8_scales_out,
+    )
+
+
 def moe_combine_allreduce_residual_rmsnorm(
     route_outputs: torch.Tensor,
     route_weights: torch.Tensor,
@@ -599,5 +657,6 @@ __all__ = [
     "prepare_quantized_allreduce_residual_rmsnorm",
     "quantized_allreduce_residual_rmsnorm",
     "quantized_allreduce_residual_rmsnorm_heap_bytes",
+    "quantized_moe_combine_allreduce_residual_rmsnorm",
     "reducescatter_residual_rmsnorm",
 ]
