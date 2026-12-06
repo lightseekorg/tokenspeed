@@ -688,6 +688,7 @@ def _draft_dtype(server_dtype: str, target_dtype: torch.dtype) -> object:
         hf_overrides="{}",
         decode_monokernel=False,
         speculative_draft_moe_quantization="none",
+        draft_decode_monokernel=False,
     )
     target = SimpleNamespace(
         dtype=target_dtype, hf_config=SimpleNamespace(architectures=[])
