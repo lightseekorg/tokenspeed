@@ -87,6 +87,36 @@ def test_fused_advance_matches_eager_chain(batch, num_extends, padding_rows):
     assert torch.equal(valid, expected)
 
 
+@pytest.mark.parametrize("device", ["cuda", "cpu"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    ("batch", "num_tokens"), ((1, 8), (8, 64), (300, 2400), (0, 5))
+)
+def test_advance_clamps_the_tokens_in_its_launch(device, dtype, batch, num_tokens):
+    """The frontier advances as without the clamp, and the tokens (more of
+    them than requests) land in ``[0, high]`` as ``clamp_`` leaves them."""
+    pool, high = 512, 1000
+    slots, inputs, accepts, valid = _batch(batch, 0, pool, 0, seed=batch + 3)
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    tokens = torch.randint(
+        -5, high + 50, (num_tokens,), generator=gen, device="cuda", dtype=dtype
+    )
+    slots, inputs, accepts, valid, tokens = (
+        t.to(device) for t in (slots, inputs, accepts, valid, tokens)
+    )
+    expected_valid = valid.clone()
+    advance_accepted_frontier(slots, inputs, accepts, expected_valid, 0, pool - 1)
+    expected_tokens = tokens.clamp(0, high)
+
+    advance_accepted_frontier(
+        slots, inputs, accepts, valid, 0, pool - 1, clamp_tokens=(tokens, high)
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(valid, expected_valid)
+    assert torch.equal(tokens, expected_tokens)
+
+
 def test_fused_advance_rejects_mistyped_cache_lengths():
     pool = 16
     slots, inputs, accepts, valid = _batch(5, 2, pool, 1, seed=11)
