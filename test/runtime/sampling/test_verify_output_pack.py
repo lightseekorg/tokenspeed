@@ -129,3 +129,42 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     # accept_index is an offset table into the flat predict rows.
     assert index[: bs * n].view(bs, n).tolist() == [[0, 1, 2], [3, 4, -1]]
     assert len(sent) == 1 and sent[0].data_ptr() == backend._output_pack_buf.data_ptr()
+
+
+def test_an_output_tail_trails_the_pack_outside_the_broadcast() -> None:
+    backend = _backend("cpu")
+    pack_size = backend._output_pack_buf.numel()
+    tail = backend.reserve_output_tail(MAX_BS)
+    assert tail.shape == (MAX_BS,) and tail.dtype == torch.int32
+    assert (tail == 0).all()
+    # The broadcast still sends the pack alone; the tail follows it.
+    assert backend._output_pack_buf.numel() == pack_size
+    assert tail.data_ptr() == backend._output_pack_buf[pack_size - 1 :].data_ptr() + 4
+    predict, lengths, index = _pack_regions(backend)
+    for view, region in (
+        (backend._predict_buf, predict),
+        (backend._accept_length_buf, lengths),
+        (backend._accept_index_buf, index),
+    ):
+        assert view.data_ptr() == region.data_ptr() and view.shape == region.shape
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned D2H needs CUDA")
+def test_request_ends_in_the_tail_ride_the_packed_outputs_d2h() -> None:
+    """One D2H returns the packed outputs and the request ends in the tail;
+    request ends held elsewhere come back too, in their own copy."""
+    backend = _backend("cuda")
+    ends = backend.reserve_output_tail(MAX_BS)
+    bs, n = 3, MAX_N
+    tokens = backend._predict_buf[: bs * n].view(bs, n)
+    lengths = backend._accept_length_buf[:bs]
+    tokens.copy_(torch.arange(bs * n, dtype=torch.int32, device="cuda").view(bs, n))
+    lengths.copy_(torch.tensor([1, 4, 2], dtype=torch.int32, device="cuda"))
+    ends.copy_(torch.tensor([0, 1, 2, 7], dtype=torch.int32, device="cuda"))
+    for request_ends in (ends[:bs], ends[:bs].clone()):
+        host = backend.outputs_to_host(tokens, lengths, request_ends)
+        torch.cuda.synchronize()
+        assert torch.equal(host[0], tokens.cpu())
+        assert torch.equal(host[1], lengths.cpu())
+        assert host[2].tolist() == [0, 1, 2]
+    assert backend.outputs_to_host(tokens.clone(), lengths, ends[:bs]) is None
