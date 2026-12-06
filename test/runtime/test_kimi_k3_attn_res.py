@@ -866,6 +866,7 @@ class TestAttnResTests:
         layer = SimpleNamespace(
             _premixed_input=None,
             _banked_input=None,
+            _attnres_scores=None,
             moe_tail=None,
             _fused_attnres_graph_available=mock.Mock(return_value=False),
             _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -1043,6 +1044,7 @@ class TestAttnResTests:
                 layer = SimpleNamespace(
                     _premixed_input=None,
                     _banked_input=None,
+                    _attnres_scores=None,
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -1316,6 +1318,202 @@ class TestAttnResTests:
                     )
                 assert (result) is (partials if expected else None)
 
+    def test_combined_launch_scores_the_layer_after_next(self, subtests):
+        """The combined launch passes on the scores the previous launch stored
+        for it, and stores the layer after next's for the next launch, only
+        at sizes whose launches take scores."""
+        hidden_states = torch.zeros(8, _HIDDEN, dtype=torch.bfloat16)
+        handed = object()
+        for case, available, following in (
+            ("both ways", True, True),
+            ("last launch of a block", True, False),
+            ("unscored size", False, True),
+        ):
+            with subtests.test(case=case):
+                next_layer = SimpleNamespace(_attnres_scores=None)
+                after_next = SimpleNamespace(
+                    layer_id=7, _mlp_wp=object(), _attn_wp=object()
+                )
+                layer = SimpleNamespace(
+                    _next_attn_mix=(next_layer, 4),
+                    _attnres_score_next=after_next if following else None,
+                )
+                with (
+                    mock.patch.object(kimi_k3, "_ATTNRES_SCORES", None),
+                    mock.patch.object(
+                        kimi_k3,
+                        "attnres_column_partials_available",
+                        return_value=available,
+                    ) as serves,
+                ):
+                    args = kimi_k3.KimiLinearDecoderLayer._attnres_score_args(
+                        layer, hidden_states, handed
+                    )
+                    slot = kimi_k3._attnres_scores(hidden_states, 1)
+                serves.assert_called_once_with(8, 4)
+                if not available:
+                    assert (args) == (())
+                    assert next_layer._attnres_scores is None
+                    continue
+                scores, next_scores = args
+                assert (scores) is (handed)
+                if not following:
+                    assert next_scores is None
+                    assert next_layer._attnres_scores is None
+                    continue
+                weight_a, weight_b, out = next_scores
+                assert (weight_a) is (after_next._mlp_wp)
+                assert (weight_b) is (after_next._attn_wp)
+                assert (out.shape) == ((3, 4, 8))
+                assert (out.dtype) == (torch.float32)
+                # The layer after next's parity picks the slot.
+                assert (out.data_ptr()) == (slot.data_ptr())
+                assert (next_layer._attnres_scores) is (out)
+
+    def test_forward_drops_handed_scores_on_every_path(self):
+        """Scores handed to a layer never outlive its forward, whichever path
+        it takes."""
+        layer = SimpleNamespace(
+            _premixed_input=None,
+            _attnres_scores=object(),
+            moe_tail=None,
+            _fused_attnres_graph_available=mock.Mock(return_value=True),
+            _forward_fused_attnres_graph=mock.Mock(return_value=("out", "blocks")),
+        )
+        result = kimi_k3.KimiLinearDecoderLayer.forward(
+            layer, object(), object(), object(), object()
+        )
+        assert (result) == (("out", "blocks"))
+        assert layer._attnres_scores is None
+
+    def test_decode_entries_keep_their_bits_with_handed_scores(self):
+        """The decode AttnRes entries of a 93-layer stack with 12-layer
+        blocks (1 to 8 snapshots), as the fast path runs them: with the
+        combined launches handing each other snapshot scores, every layer's
+        mixed input and every hoisted partial keep their bits."""
+        from tokenspeed_kernel.platform import current_platform
+
+        if not (torch.cuda.is_available() and current_platform().is_cdna5):
+            pytest.skip("the snapshot-score handoff runs on CDNA5")
+        layers_count, block, tokens, hidden = 93, 12, 8, 7168
+        generator = torch.Generator(device="cuda").manual_seed(0)
+
+        def randn(*shape, scale=1.0):
+            values = torch.randn(*shape, device="cuda", generator=generator)
+            return (values * scale).to(torch.bfloat16)
+
+        layer_methods = (
+            "_fast_attention_mix",
+            "_mix_partial_args",
+            "_next_fallback_attnres_partial_args",
+            "_prepare_next_fallback_attnres_partial",
+            "_attnres_score_args",
+            "_mix_into_attention",
+        )
+        layers = []
+        for i in range(layers_count):
+            layer = SimpleNamespace(
+                layer_id=i,
+                is_block_write_layer=i % block == 0,
+                block_write_idx=i // block,
+                prev_valid_blocks=-(-i // block),
+                _attn_wp=randn(hidden, scale=0.05),
+                _mlp_wp=randn(hidden, scale=0.05),
+                input_layernorm=SimpleNamespace(weight=1 + randn(hidden, scale=0.1)),
+                self_attention_res_norm=SimpleNamespace(variance_epsilon=_EPS),
+                mlp_res_norm=SimpleNamespace(variance_epsilon=_EPS),
+                _attn_slot=kimi_k3._attnres_attn_slot(i),
+                _mlp_slot=kimi_k3._attnres_mlp_slot(i),
+                _attn_split=False,
+                _mlp_split=False,
+                _next_attn_mix=None,
+                _hoist_next_mlp=False,
+                _attnres_scores=None,
+                _attnres_score_next=None,
+                self_attn=SimpleNamespace(
+                    can_fuse_attnres_partials=lambda *_args: False
+                ),
+            )
+            # Block-write layers take the fused graph on the decode path.
+            layer._fused_attnres_graph_available = (
+                lambda *_args, writes=layer.is_block_write_layer: writes
+            )
+            for name in layer_methods:
+                method = getattr(kimi_k3.KimiLinearDecoderLayer, name)
+                setattr(layer, name, MethodType(method, layer))
+            layers.append(layer)
+        for cur, nxt in zip(layers, layers[1:]):
+            if nxt.prev_valid_blocks > 0:
+                cur._next_attn_mix = (nxt, nxt.prev_valid_blocks)
+                nxt._attn_split = True
+                cur._hoist_next_mlp = not nxt.is_block_write_layer
+                nxt._mlp_split = cur._hoist_next_mlp
+        kimi_k3._pair_attnres_scores(layers, 0, layers_count)
+        prefixes = [randn(tokens, hidden) for _ in range(layers_count)]
+        snapshots = -(-layers_count // block)
+
+        def run_entries():
+            blocks = torch.zeros(
+                snapshots, tokens, hidden, device="cuda", dtype=torch.bfloat16
+            )
+            # Slots a layer has not written yet must match across runs too.
+            for slot in range(4):
+                for t in kimi_k3._attnres_scratch(prefixes[0], slot):
+                    t.zero_()
+            recorded = []
+            for layer, prefix in zip(layers, prefixes, strict=True):
+                scores, layer._attnres_scores = layer._attnres_scores, None
+                if layer.is_block_write_layer:
+                    blocks[layer.block_write_idx] = prefix
+                    layer._prepare_next_fallback_attnres_partial(prefix, blocks)
+                    mixed = None
+                else:
+                    partials = layer._mix_partial_args(prefix, blocks, None)
+                    if partials is not None:
+                        partials += layer._attnres_score_args(prefix, scores)
+                    mixed, _ = layer._mix_into_attention(prefix, blocks, None, partials)
+                    mixed = mixed.clone()
+                slots = [
+                    t.clone()
+                    for slot in range(4)
+                    for t in kimi_k3._sliced_scratch(prefix, slot, tokens)
+                ]
+                recorded.append((mixed, slots))
+            return recorded
+
+        with mock.patch.object(
+            kimi_k3, "attnres_column_partials_available", return_value=False
+        ):
+            plain = run_entries()
+        handed = run_entries()
+        assert any(layer._attnres_score_next is not None for layer in layers)
+        for index, ((plain_mix, plain_slots), (mix, slots)) in enumerate(
+            zip(plain, handed, strict=True)
+        ):
+            assert (mix is None) == (plain_mix is None)
+            if mix is not None:
+                assert torch.equal(mix, plain_mix), index
+            for got, want in zip(slots, plain_slots, strict=True):
+                assert torch.equal(got, want), index
+
+    def test_backbone_pairs_score_handoffs_inside_blocks(self):
+        layers = [
+            SimpleNamespace(
+                layer_id=i,
+                is_block_write_layer=i % 12 == 0,
+                _hoist_next_mlp=(i + 1) % 12 != 0 and i + 1 < 30,
+                _attnres_score_next=None,
+            )
+            for i in range(30)
+        ]
+        kimi_k3._pair_attnres_scores(layers, 0, 30)
+        paired = {
+            layer.layer_id: layer._attnres_score_next.layer_id
+            for layer in layers
+            if layer._attnres_score_next is not None
+        }
+        assert (paired) == ({i: i + 2 for i in range(28) if i % 12 not in (0, 10, 11)})
+
     def test_combined_partials_skip_their_own_launch(self, subtests):
         class Fork:
             @contextmanager
@@ -1343,6 +1541,8 @@ class TestAttnResTests:
                 partials = tuple(object() for _ in range(6)) if combined else None
                 layer = SimpleNamespace(
                     _premixed_input=None,
+                    _attnres_scores=None,
+                    _attnres_score_args=mock.Mock(return_value=()),
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_partial_args=mock.Mock(return_value=partials),
@@ -1394,6 +1594,12 @@ class TestAttnResTests:
                 layer._mix_partial_args.assert_called_once_with(
                     hidden_states, block_residual, None
                 )
+                if combined:
+                    layer._attnres_score_args.assert_called_once_with(
+                        hidden_states, None
+                    )
+                else:
+                    layer._attnres_score_args.assert_not_called()
                 layer._mix_into_attention.assert_called_once_with(
                     hidden_states, block_residual, None, partials
                 )
@@ -1446,6 +1652,7 @@ class TestAttnResTests:
                 layer = SimpleNamespace(
                     _premixed_input=premixed,
                     _banked_input=None,
+                    _attnres_scores=None,
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
