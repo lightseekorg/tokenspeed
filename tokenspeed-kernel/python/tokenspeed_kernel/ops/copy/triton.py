@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Row copies into strided destinations and scattered slots."""
+"""Row copies into strided destinations, scattered slots and gathered rows."""
 
 from __future__ import annotations
 
@@ -173,5 +173,88 @@ def scatter_rows(
         COLS=cols,
         BLOCK=block,
         HAS_FLAGS=flags is not None,
+        num_warps=1 if block <= 64 else 4,
+    )
+
+
+@triton.jit
+def _gather_rows_kernel(
+    src,
+    dst,
+    index,
+    src_stride,
+    dst_stride,
+    low,
+    high,
+    COLS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CLAMP: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.load(index + row).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = columns < COLS
+    values = tl.load(src + slot * src_stride + columns, mask=mask)
+    if CLAMP:
+        values = tl.minimum(tl.maximum(values, low), high)
+    tl.store(dst + row.to(tl.int64) * dst_stride + columns, values, mask=mask)
+
+
+def gather_rows(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    index: torch.Tensor,
+    *,
+    clamp: tuple[int, int] | None = None,
+) -> None:
+    """``torch.index_select(src, 0, index, out=dst)``, then
+    ``dst.clamp_(*clamp)``.
+
+    On AMD both take one launch; other shapes and platforms take the two
+    ops.
+
+    Args:
+        dst: ``[rows, cols]`` integer destination with a unit column stride.
+        src: ``[slots, cols]`` rows of ``dst``'s dtype, unit column stride.
+        index: ``[rows]`` int32/int64 slots of ``src``, each in range.
+        clamp: Optional ``(low, high)`` bounds, ``low <= high``.
+    """
+    rows = int(index.shape[0]) if index.ndim == 1 else -1
+    if (
+        not current_platform().is_amd
+        or not dst.is_cuda
+        or dst.ndim != 2
+        or src.ndim != 2
+        or tuple(dst.shape) != (rows, src.shape[1])
+        or dst.dtype != src.dtype
+        or dst.dtype not in (torch.int32, torch.int64)
+        or index.dtype not in (torch.int32, torch.int64)
+        or not index.is_contiguous()
+        or dst.stride(1) != 1
+        or src.stride(1) != 1
+        or src.device != dst.device
+        or index.device != dst.device
+        or (clamp is not None and clamp[0] > clamp[1])
+    ):
+        torch.index_select(src, 0, index, out=dst)
+        if clamp is not None:
+            dst.clamp_(*clamp)
+        return
+    cols = int(dst.shape[1])
+    if rows == 0:
+        return
+    block = min(_SCATTER_ROWS_BLOCK, triton.next_power_of_2(max(cols, 1)))
+    low, high = (0, 0) if clamp is None else clamp
+    _gather_rows_kernel[(rows, max(1, triton.cdiv(cols, block)))](
+        src,
+        dst,
+        index,
+        src.stride(0),
+        dst.stride(0),
+        low,
+        high,
+        COLS=cols,
+        BLOCK=block,
+        CLAMP=clamp is not None,
         num_warps=1 if block <= 64 else 4,
     )
