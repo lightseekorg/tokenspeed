@@ -29,6 +29,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 __all__ = [
     "launch_gluon_argmax_gfx1250",
+    "launch_gluon_argmax_keys_gfx1250",
 ]
 
 cdna5 = gl.amd.cdna5
@@ -53,6 +54,19 @@ def _argmax_combine(value1, index1, value2, index2):
 @gluon.jit
 def _normalize_argmax_sentinel(value, index):
     return gl.where((index == _INT32_MAX) | (value != value), -1, index)
+
+
+@gluon.jit
+def _argmax_key(value, index, vocab_offset):
+    """``vocab_parallel_argmax_keys``' key of a row's argmax: the FP32 value
+    ordered as an int32 above the inverted global index; INT64 min for -1."""
+    bits = value.to(gl.int32, bitcast=True)
+    bits = gl.where(value == 0.0, 0, bits)
+    ordered = gl.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    ordered = gl.where(value != value, 0x7FFFFFFF, ordered).to(gl.int64)
+    column = gl.maximum(index, 0).to(gl.int64) + vocab_offset
+    key = (ordered << 32) | (0xFFFFFFFF - column)
+    return gl.where(index < 0, -0x7FFFFFFFFFFFFFFF - 1, key)
 
 
 @gluon.constexpr_function
@@ -166,6 +180,7 @@ def gluon_argmax_split_gfx1250(
     partial_indices,
     counters,
     out,
+    vocab_offset,
     stride_m: gl.constexpr,
     out_stride: gl.constexpr,
     N: gl.constexpr,
@@ -174,6 +189,7 @@ def gluon_argmax_split_gfx1250(
     NUM_SPLITS: gl.constexpr,
     REDUCE_BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
+    KEYS: gl.constexpr = False,
 ):
     row = gl.program_id(0)
     split = gl.program_id(1)
@@ -203,7 +219,12 @@ def gluon_argmax_split_gfx1250(
             (vals, indices), axis=0, combine_fn=_argmax_combine
         )
         best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
+        if KEYS:
+            gl.store(
+                out + row * out_stride, _argmax_key(best_val, best_idx, vocab_offset)
+            )
+        else:
+            gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
         gl.store(counters + row, 0)
 
 
@@ -348,6 +369,7 @@ def launch_gluon_argmax_gfx1250(
             partial_indices,
             counters,
             out,
+            0,
             stride_m=logits.stride(0),
             out_stride=out.stride(0),
             N=N,
@@ -370,3 +392,51 @@ def launch_gluon_argmax_gfx1250(
             num_warps=num_warps,
         )
     return out
+
+
+def launch_gluon_argmax_keys_gfx1250(
+    logits: torch.Tensor, *, vocab_offset: int, out: torch.Tensor
+) -> bool:
+    """Write ``vocab_parallel_argmax_keys``' keys for ``logits`` in the split
+    argmax's launch, when that launch takes these logits.
+
+    The last program of each row packs the argmax it reduces: the value it
+    took from the row and its index plus ``vocab_offset``, exactly the key
+    the pack kernel builds from ``launch_gluon_argmax_gfx1250``'s index.
+
+    Args:
+        logits: This rank's ``[M, V_shard]`` logits shard.
+        vocab_offset: Global vocabulary index of the shard's first column.
+        out: ``[M]`` int64 destination for the keys.
+
+    Returns:
+        Whether the keys were written; False leaves ``out`` alone.
+    """
+    if not _supports_gluon(logits) or logits.shape[0] == 0:
+        return False
+    M, N = logits.shape
+    block, num_warps, num_splits = _select_config(M, N, logits.dtype)
+    if num_splits == 1:
+        return False
+    partial_values, partial_indices, counters = _get_atomic_scratch(
+        M, num_splits, logits.device
+    )
+    gluon_argmax_split_gfx1250[(M, num_splits)](
+        logits,
+        partial_values,
+        partial_indices,
+        counters,
+        out,
+        vocab_offset,
+        stride_m=logits.stride(0),
+        out_stride=out.stride(0),
+        N=N,
+        CHUNK_SIZE=triton.cdiv(N, num_splits),
+        BLOCK=block,
+        NUM_SPLITS=num_splits,
+        REDUCE_BLOCK=triton.next_power_of_2(num_splits),
+        LOAD_ELEMS=_load_elements_per_thread(logits.dtype),
+        KEYS=True,
+        num_warps=num_warps,
+    )
+    return True

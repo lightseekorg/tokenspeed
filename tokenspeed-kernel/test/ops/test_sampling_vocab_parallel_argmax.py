@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
     argmax_key_index,
     vocab_parallel_argmax_keys,
 )
+from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -95,6 +96,52 @@ def test_row_count_does_not_recompile() -> None:
                 logits[:rows], vocab_offset=2048, out=keys[:rows]
             )
             argmax_key_index(keys[:rows], out=index[:rows])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna5,
+    reason="CDNA5's split argmax writes the keys in its launch",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [1, 2, 8, 16, 64])
+def test_cdna5_keys_match_the_pack_kernels_keys(dtype, rows) -> None:
+    """The split argmax's keys are the pack kernel's from its index, bit for
+    bit, edge rows included."""
+    shard_width, offset = 20480, 3 * 20480
+    torch.manual_seed(rows)
+    logits = torch.randn(rows, shard_width, device="cuda").to(dtype)
+    edge_rows = [
+        (0, lambda r: r.fill_(-float("inf"))),
+        (1, lambda r: r.fill_(float("nan"))),
+        (
+            2,
+            lambda r: r.zero_().index_fill_(
+                0, torch.tensor([9, 77], device="cuda"), 3.0
+            ),
+        ),
+        (3, lambda r: r.abs_().neg_()),
+        (4, lambda r: r.fill_(-0.0)),
+        (
+            5,
+            lambda r: r.index_fill_(
+                0, torch.tensor([shard_width - 1], device="cuda"), 1e4
+            ),
+        ),
+    ]
+    for row, edit in edge_rows:
+        if row < rows:
+            edit(logits[row])
+    if rows > 6:
+        logits[6, ::3] = float("nan")
+
+    keys = torch.empty(rows, dtype=torch.int64, device="cuda")
+    vocab_parallel_argmax_keys(logits, vocab_offset=offset, out=keys)
+
+    expected = torch.empty_like(keys)
+    _pack_argmax_key_kernel[(rows,)](
+        logits, logits.stride(0), argmax(logits), expected, offset
+    )
+    assert torch.equal(keys, expected)
 
 
 def test_nan_rows_follow_the_argmax_of_the_gathered_row() -> None:

@@ -35,6 +35,9 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling import argmax
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _LOW_WORD = 0xFFFFFFFF
 
@@ -167,11 +170,37 @@ def vocab_parallel_argmax_keys(
     rows = logits.shape[0]
     if rows == 0:
         return out
+    if _argmax_writes_keys(logits, vocab_offset, out):
+        return out
     local_index = argmax(logits)
     _pack_argmax_key_kernel[(rows,)](
         logits, logits.stride(0), local_index, out, vocab_offset
     )
     return out
+
+
+def _argmax_writes_keys(
+    logits: torch.Tensor, vocab_offset: int, out: torch.Tensor
+) -> bool:
+    """Whether the argmax launch ``argmax`` selects for these logits wrote
+    their keys itself: CDNA5's split argmax packs the index it reduces."""
+    if not logits.is_cuda or not current_platform().is_cdna5:
+        return False
+    try:
+        kernel = select_kernel(
+            "sampling",
+            "argmax",
+            format_signature(logits=dense_tensor_format(logits.dtype)),
+        )
+    except NoKernelFoundError:
+        return False
+    if kernel.name != "gluon_argmax_gfx1250":
+        return False
+    from tokenspeed_kernel_amd.ops.gfx1250.sampling.argmax import (
+        launch_gluon_argmax_keys_gfx1250,
+    )
+
+    return launch_gluon_argmax_keys_gfx1250(logits, vocab_offset=vocab_offset, out=out)
 
 
 def argmax_key_index(keys: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
