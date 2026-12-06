@@ -52,6 +52,7 @@ Run from the repository root, for example::
 from __future__ import annotations
 
 import argparse
+import dataclasses
 
 import torch
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
@@ -70,22 +71,42 @@ GEOMETRIES = {
     "flash-next": (2560, 320, 512, 10, 640, 16, 48, 24),
     "qwen4-35b": (2048, 256, 256, 8, 512, 16, 32, 16),
 }
-HIDDEN = WIDTH = LOWRANK = QKV = KEY = VALUE = VALUE_HEADS = 0
-# The longest context the QSA layer is packed for (--max-positions).
-MAX_POSITIONS = 262144
-EXPERTS = TOP_K = INTER = HEADS = 0
 
 
-def _set_geometry(name: str) -> None:
-    """Set the module's dimensions to geometry ``name``."""
-    global HIDDEN, WIDTH, LOWRANK, QKV, KEY, VALUE, VALUE_HEADS
-    global EXPERTS, TOP_K, INTER, HEADS
-    HIDDEN, LOWRANK, EXPERTS, TOP_K, INTER, key_heads, VALUE_HEADS, HEADS = GEOMETRIES[
-        name
-    ]
-    WIDTH = 4 * HIDDEN
-    KEY, VALUE = key_heads * 128, VALUE_HEADS * 128
-    QKV = 2 * KEY + VALUE
+@dataclasses.dataclass(frozen=True)
+class Geometry:
+    """The benchmarked layer's dimensions (a ``GEOMETRIES`` entry) and the
+    longest context the QSA layer is packed for (``--max-positions``)."""
+
+    hidden: int
+    lowrank: int
+    experts: int
+    top_k: int
+    inter: int
+    key_heads: int
+    value_heads: int
+    heads: int
+    max_positions: int
+
+    @property
+    def width(self) -> int:
+        """The four hyper-connection streams' width."""
+        return 4 * self.hidden
+
+    @property
+    def key(self) -> int:
+        """The Gated DeltaNet key width."""
+        return self.key_heads * 128
+
+    @property
+    def value(self) -> int:
+        """The Gated DeltaNet value width."""
+        return self.value_heads * 128
+
+    @property
+    def qkv(self) -> int:
+        """The Gated DeltaNet conv channels (q | k | v)."""
+        return 2 * self.key + self.value
 
 
 KV_DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
@@ -117,36 +138,38 @@ def _dense(weight: torch.Tensor, weights: str):
     return codes.contiguous(), scale
 
 
-def _mixer(g):
+def _mixer(g, geo: Geometry):
     """A random ``GatedResidualSimple`` as the prepare ops take it."""
-    inject = _bf16(g, 4, WIDTH, scale=0.01)
+    width, lowrank = geo.width, geo.lowrank
+    inject = _bf16(g, 4, width, scale=0.01)
     return (
-        _bf16(g, WIDTH, scale=0.1),
+        _bf16(g, width, scale=0.1),
         torch.cat(
-            [_bf16(g, LOWRANK, WIDTH, scale=0.01), inject, torch.zeros_like(inject)]
+            [_bf16(g, lowrank, width, scale=0.01), inject, torch.zeros_like(inject)]
         ),
-        _bf16(g, WIDTH, LOWRANK, scale=0.05),
+        _bf16(g, width, lowrank, scale=0.05),
     )
 
 
-def _moe(g, experts: str) -> dict:
+def _moe(g, experts: str, geo: Geometry) -> dict:
     """A random sparse MoE block with a shared expert (the prepare ops' MoE
     tensors), MXFP4 (the target's layers) or BF16 (the MTP draft layer)."""
+    hidden, num_experts, inter = geo.hidden, geo.experts, geo.inter
     tensors = {
-        "router_w": _bf16(g, EXPERTS, HIDDEN, scale=0.02),
-        "shared_gate_w": _bf16(g, 1, HIDDEN, scale=0.02),
+        "router_w": _bf16(g, num_experts, hidden, scale=0.02),
+        "shared_gate_w": _bf16(g, 1, hidden, scale=0.02),
         "experts": experts,
-        "top_k": TOP_K,
+        "top_k": geo.top_k,
     }
     if experts == "bf16":
-        tensors["w13"] = _bf16(g, EXPERTS, 2 * INTER, HIDDEN, scale=0.02)
-        tensors["w2"] = _bf16(g, EXPERTS, HIDDEN, INTER, scale=0.04)
-        tensors["shared_gu"] = _bf16(g, 2 * INTER, HIDDEN, scale=0.02)
-        tensors["shared_dn"] = _bf16(g, HIDDEN, INTER, scale=0.04)
+        tensors["w13"] = _bf16(g, num_experts, 2 * inter, hidden, scale=0.02)
+        tensors["w2"] = _bf16(g, num_experts, hidden, inter, scale=0.04)
+        tensors["shared_gu"] = _bf16(g, 2 * inter, hidden, scale=0.02)
+        tensors["shared_dn"] = _bf16(g, hidden, inter, scale=0.04)
         return tensors
     bank = torch.nn.Module()
-    w13, s13 = _mxfp4(g, EXPERTS, 2 * INTER, HIDDEN)
-    w2, s2 = _mxfp4(g, EXPERTS, HIDDEN, INTER)
+    w13, s13 = _mxfp4(g, num_experts, 2 * inter, hidden)
+    w2, s2 = _mxfp4(g, num_experts, hidden, inter)
     for name, value in (
         ("w13_weight", w13),
         ("w13_weight_scale", s13),
@@ -161,46 +184,48 @@ def _moe(g, experts: str) -> dict:
         bank.w2_weight,
         bank.w2_weight_scale,
     )
-    tensors["shared_gu"] = _mxfp4(g, 2 * INTER, HIDDEN)
-    tensors["shared_dn"] = _mxfp4(g, HIDDEN, INTER)
+    tensors["shared_gu"] = _mxfp4(g, 2 * inter, hidden)
+    tensors["shared_dn"] = _mxfp4(g, hidden, inter)
     return tensors
 
 
-def _qsa_tensors(g, experts: str, final: bool, weights: str) -> dict:
+def _qsa_tensors(g, experts: str, final: bool, weights: str, geo: Geometry) -> dict:
+    hidden, heads = geo.hidden, geo.heads
     tensors = {
-        "attn_mixer": _mixer(g),
-        "qkv": _dense(_bf16(g, (2 * HEADS + 4) * 256, HIDDEN, scale=0.02), weights),
-        "index_qk": _dense(_bf16(g, 640, HIDDEN, scale=0.02), weights),
+        "attn_mixer": _mixer(g, geo),
+        "qkv": _dense(_bf16(g, (2 * heads + 4) * 256, hidden, scale=0.02), weights),
+        "index_qk": _dense(_bf16(g, 640, hidden, scale=0.02), weights),
         "q_norm_w": _bf16(g, 256, scale=0.1),
         "k_norm_w": _bf16(g, 256, scale=0.1),
         "iq_norm_w": _bf16(g, 128, scale=0.1),
         "ik_norm_w": _bf16(g, 128, scale=0.1),
         "index_compress": 4,
         "index_topk_blocks": 512,
-        "index_max_positions": MAX_POSITIONS,
-        "out": _dense(_bf16(g, HIDDEN, HEADS * 256, scale=0.02), weights),
-        "mlp_mixer": _mixer(g),
-        **_moe(g, experts),
+        "index_max_positions": geo.max_positions,
+        "out": _dense(_bf16(g, hidden, heads * 256, scale=0.02), weights),
+        "mlp_mixer": _mixer(g, geo),
+        **_moe(g, experts, geo),
     }
     if final:
-        norm_w, projection, up = _mixer(g)
-        tensors["final_mixer"] = (norm_w, projection[:LOWRANK], up)
+        norm_w, projection, up = _mixer(g, geo)
+        tensors["final_mixer"] = (norm_w, projection[: geo.lowrank], up)
     return tensors
 
 
-def _delta_tensors(g, experts: str, weights: str) -> dict:
+def _delta_tensors(g, experts: str, weights: str, geo: Geometry) -> dict:
+    hidden, value_heads = geo.hidden, geo.value_heads
     return {
-        "attn_mixer": _mixer(g),
+        "attn_mixer": _mixer(g, geo),
         "qkvzba": _dense(
-            _bf16(g, QKV + VALUE + 2 * VALUE_HEADS, HIDDEN, scale=0.02), weights
+            _bf16(g, geo.qkv + geo.value + 2 * value_heads, hidden, scale=0.02), weights
         ),
-        "conv_w": _bf16(g, QKV, 4, scale=0.5),
-        "a_log": torch.randn(VALUE_HEADS, generator=g, device="cuda") * 0.5,
-        "dt_bias": torch.randn(VALUE_HEADS, generator=g, device="cuda") * 0.5,
+        "conv_w": _bf16(g, geo.qkv, 4, scale=0.5),
+        "a_log": torch.randn(value_heads, generator=g, device="cuda") * 0.5,
+        "dt_bias": torch.randn(value_heads, generator=g, device="cuda") * 0.5,
         "norm_w": (1 + _bf16(g, 128, scale=0.1).float()).bfloat16(),
-        "out": _dense(_bf16(g, HIDDEN, VALUE, scale=0.02), weights),
-        "mlp_mixer": _mixer(g),
-        **_moe(g, experts),
+        "out": _dense(_bf16(g, hidden, geo.value, scale=0.02), weights),
+        "mlp_mixer": _mixer(g, geo),
+        **_moe(g, experts, geo),
     }
 
 
@@ -211,13 +236,13 @@ def _tables(requests: int, pages: int) -> torch.Tensor:
     return perm.view(requests, pages).int().cuda()
 
 
-def qsa_launcher(args, length: int, g):
+def qsa_launcher(args, length: int, g, geo: Geometry):
     """``(launch(layer, trace_buf), plan)`` of a QSA layer at ``length``."""
     requests, chain, page = args.requests, args.chain, args.page
     rows = requests * chain
     fused = prepare_qwen4_exp_qsa_layer(
         max_rows=rows,
-        tensors=_qsa_tensors(g, args.experts, args.final, args.weights),
+        tensors=_qsa_tensors(g, args.experts, args.final, args.weights, geo),
         dense_tiled=False,
     )
     kv_dtype = KV_DTYPES[args.kv_dtype]
@@ -259,9 +284,9 @@ def qsa_launcher(args, length: int, g):
             torch.full((rows, 4), -1, dtype=torch.int64, device="cuda"),
         )
     scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device="cuda")
-    h = (torch.randn(rows, WIDTH, device="cuda", generator=g) * 3).bfloat16()
+    h = (torch.randn(rows, geo.width, device="cuda", generator=g) * 3).bfloat16()
     h_out = torch.empty_like(h)
-    mixed = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    mixed = torch.empty(rows, geo.hidden, dtype=torch.bfloat16, device="cuda")
     cos_sin = torch.randn(length + chain, 64, device="cuda", generator=g)
     positions = pos[None].expand(3, -1).contiguous()
     step = torch.zeros(2, dtype=torch.int32, device="cuda")
@@ -301,7 +326,7 @@ def qsa_launcher(args, length: int, g):
     return launch, step, plan
 
 
-def delta_launcher(args, length: int, g):
+def delta_launcher(args, length: int, g, geo: Geometry):
     """``(launch(layer, trace_buf), plan)`` of a Gated DeltaNet layer (its
     work does not depend on ``length``)."""
     del length
@@ -309,24 +334,29 @@ def delta_launcher(args, length: int, g):
     rows = requests * chain
     fused = prepare_qwen4_exp_delta_layer(
         max_rows=rows,
-        tensors=_delta_tensors(g, args.experts, args.weights),
+        tensors=_delta_tensors(g, args.experts, args.weights, geo),
         dense_tiled=False,
     )
     pages = 2 * requests + 1
-    conv = torch.randn(pages, QKV, 3, device="cuda", generator=g).bfloat16()
-    ssm = torch.randn(pages, VALUE_HEADS, 128, 128, device="cuda", generator=g) * 0.1
+    conv = torch.randn(pages, geo.qkv, 3, device="cuda", generator=g).bfloat16()
+    ssm = (
+        torch.randn(pages, geo.value_heads, 128, 128, device="cuda", generator=g) * 0.1
+    )
     state_in = torch.arange(requests, dtype=torch.int32, device="cuda") * 2 + 1
     if chain == 1:
         state_out, conv_out, conv_rows, replay = state_in + 1, conv, state_in + 1, None
     else:
         state_out = torch.full_like(state_in, -1)
-        conv_out = torch.zeros(rows, QKV, 3, dtype=torch.bfloat16, device="cuda")
+        conv_out = torch.zeros(rows, geo.qkv, 3, dtype=torch.bfloat16, device="cuda")
         conv_rows = torch.arange(rows, dtype=torch.int32, device="cuda")
         replay = torch.zeros(
-            rows, QKV - KEY + 2 * VALUE_HEADS, dtype=torch.bfloat16, device="cuda"
+            rows,
+            geo.qkv - geo.key + 2 * geo.value_heads,
+            dtype=torch.bfloat16,
+            device="cuda",
         )
     scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device="cuda")
-    h = (torch.randn(rows, WIDTH, device="cuda", generator=g) * 3).bfloat16()
+    h = (torch.randn(rows, geo.width, device="cuda", generator=g) * 3).bfloat16()
     h_out = torch.empty_like(h)
     step = torch.zeros(2, dtype=torch.int32, device="cuda")
 
@@ -388,10 +418,10 @@ def print_trace(t: torch.Tensor, names: list[str]) -> None:
         print(f"  {name:4s} " + " | ".join(cells))
 
 
-def run(args, length: int) -> None:
+def run(args, length: int, geo: Geometry) -> None:
     g = torch.Generator(device="cuda").manual_seed(1)
     make = qsa_launcher if args.kind == "qsa" else delta_launcher
-    launch, step, plan = make(args, length, g)
+    launch, step, plan = make(args, length, g, geo)
     flush = torch.zeros(1 << 29, dtype=torch.int8, device="cuda")
 
     def launches(cold: bool, work: bool) -> None:
@@ -467,13 +497,11 @@ def main() -> None:
     p.add_argument("--replays", type=int, default=50)
     p.add_argument("--trace", action="store_true")
     args = p.parse_args()
-    global MAX_POSITIONS
-    MAX_POSITIONS = args.max_positions
-    _set_geometry(args.geometry)
+    geo = Geometry(*GEOMETRIES[args.geometry], max_positions=args.max_positions)
     if args.draft and args.chain != 1:
         p.error("a draft step has one row per request")
     for length in args.lengths:
-        run(args, length)
+        run(args, length, geo)
 
 
 if __name__ == "__main__":
