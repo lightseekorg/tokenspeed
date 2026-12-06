@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
@@ -41,6 +42,9 @@ from tokenspeed_kernel.signature import (
     format_signature,
     tensor_format,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.embedding.triton import MLARopeSetKVBufferLaunch
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
@@ -191,6 +195,150 @@ def select_mla_query_fp8_kernel(
         )
     except NoKernelFoundError:
         return None
+
+
+def _select_mla_absorb_prologue(
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    *,
+    rotary: bool,
+    solution: str | None,
+    override: str | None,
+) -> SelectedKernel:
+    """The ``attention.mla_absorb_prologue`` kernel absorbing ``q_nope`` by
+    ``w_kc``; raises :class:`NoKernelFoundError` where none takes the rows."""
+    if q_nope.ndim != 3 or w_kc.ndim != 3:
+        raise ValueError(
+            "the absorption takes [tokens, heads, K] rows by [heads, K, N]"
+        )
+    tokens, heads, k = q_nope.shape
+    if w_kc.shape[:2] != (heads, k) or q_nope.stride(2) != 1:
+        raise ValueError(
+            f"absorbing {tuple(q_nope.shape)} rows needs unit inner stride and "
+            f"a [{heads}, {k}, N] weight, got {tuple(w_kc.shape)}"
+        )
+    element_size = q_nope.element_size()
+    return select_kernel(
+        "attention",
+        "mla_absorb_prologue",
+        format_signature(
+            query=dense_tensor_format(q_nope.dtype),
+            weight=dense_tensor_format(w_kc.dtype),
+        ),
+        traits={
+            "num_tokens": tokens,
+            "num_q_heads": heads,
+            "qk_nope_head_dim": k,
+            "kv_lora_rank": w_kc.shape[2],
+            # Every row and head of q_nope starts 16-byte aligned.
+            "inputs_aligned": q_nope.data_ptr() % 16 == 0
+            and q_nope.stride(0) * element_size % 16 == 0
+            and q_nope.stride(1) * element_size % 16 == 0,
+            "rotary": rotary,
+            # [heads, K, N] with K contiguous.
+            "weight_k_major": w_kc.stride(1) == 1,
+        },
+        solution=solution,
+        override=override,
+    )
+
+
+def mla_absorb_prologue_folds(
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    *,
+    rotary: bool,
+    solution: str | None,
+    override: str | None,
+) -> bool:
+    """Whether :func:`mla_absorb_prologue` takes these rows. Host values only.
+
+    Args:
+        q_nope: ``[tokens, heads, K]`` query part with unit inner stride.
+        w_kc: ``[heads, K, N]`` absorption weight.
+        rotary: Whether the write rotates the RoPE parts.
+        solution: Optional registered solution name.
+        override: Optional exact registered kernel name.
+    """
+    try:
+        _select_mla_absorb_prologue(
+            q_nope, w_kc, rotary=rotary, solution=solution, override=override
+        )
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def mla_absorb_prologue(
+    launch: MLARopeSetKVBufferLaunch,
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    solution: str | None,
+    override: str | None,
+) -> None:
+    """The MLA prologue's write with the query absorption folded in.
+
+    ``launch`` (``mla_rope_set_kv_buffer_args``) writes the query's RoPE part
+    and the latent rows, bytes as ``apply_rope_mla_set_kv_buffer_triton``
+    writes them, and ``out`` receives ``bmm(q_nope.transpose(0, 1),
+    w_kc).transpose(0, 1)`` rounded to ``q_nope``'s dtype before its store
+    converts it. The absorption sums each output in K order, which a GEMM
+    library need not do: it may differ from a standalone ``bmm``'s by one BF16
+    step, so bitwise numerics keep the standalone launches. On gfx950 a
+    one-launch Triton write takes decode-sized rows and a per-head GEMM
+    prefill-sized ones (``docs/design/attention-prologue.md``).
+
+    Args:
+        launch: The write, whose ``q_rope_out`` is the query's RoPE part and
+            which assembles no NoPE part (``q_nope=None``).
+        q_nope: ``[tokens, heads, K]`` rows where
+            :func:`mla_absorb_prologue_folds` holds.
+        w_kc: ``[heads, K, N]`` absorption weight.
+        out: ``[tokens, heads, N]`` absorbed part of the query with unit inner
+            stride, usually its leading channels.
+        solution: Optional registered solution name.
+        override: Optional exact registered kernel name.
+    """
+    if launch.constexprs["ASSEMBLE_FULL_QUERY"]:
+        raise ValueError("the absorbing write takes the query's RoPE part only")
+    if (
+        q_nope.ndim != 3
+        or w_kc.ndim != 3
+        or q_nope.shape[:2] != (launch.num_tokens, launch.num_q_heads)
+        or out.shape != (*q_nope.shape[:2], w_kc.shape[2])
+        or out.stride(2) != 1
+    ):
+        raise ValueError(
+            f"absorbing {tuple(q_nope.shape)} by {tuple(w_kc.shape)} into "
+            f"{tuple(out.shape)} does not match the write's {launch.num_tokens} "
+            f"tokens and {launch.num_q_heads} heads"
+        )
+    try:
+        kernel = _select_mla_absorb_prologue(
+            q_nope,
+            w_kc,
+            rotary=bool(launch.constexprs["APPLY_ROPE"]),
+            solution=solution,
+            override=override,
+        )
+    except NoKernelFoundError as error:
+        raise ValueError(
+            "the absorbing MLA write needs rows where mla_absorb_prologue_folds holds"
+        ) from error
+    tokens, heads, k = q_nope.shape
+    with kernel_scope(
+        "attention",
+        "mla_absorb_prologue",
+        q_nope.dtype,
+        kernel_name=kernel.name,
+        num_tokens=tokens,
+        num_heads=heads,
+        q_nope_dim=k,
+        kv_lora_rank=w_kc.shape[2],
+    ):
+        kernel(launch=launch, q_nope=q_nope, w_kc=w_kc, out=out)
 
 
 def mla_project_value_prefers_contiguous_weight(
@@ -1760,6 +1908,8 @@ __all__ = [
     "mla_project_value_prefers_contiguous_weight",
     "mla_project_value",
     "select_mla_query_fp8_kernel",
+    "mla_absorb_prologue",
+    "mla_absorb_prologue_folds",
     "mla_project_value_fp8",
     "mla_normalize_project_query",
     "validate_mla_query_projection",

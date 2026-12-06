@@ -8,7 +8,7 @@ multimodal), quantization, and the KV cache write. Models describe which steps a
 write its new K/V rows themselves. An MLA model still normalizes its latent
 and projects its absorbed query before the prologue; a GLM DSA decode round
 or prefill chunk may fold that absorption into the Triton solution's write
-(`mla_absorb_rope_set_kv_buffer`, see [Solutions](#solutions)). DeepSeek V4.1
+(`attention.mla_absorb_prologue`, see [Solutions](#solutions)). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
@@ -450,25 +450,24 @@ returns per-head keys and values.
 A GLM DSA decode round or prefill chunk
 (`GlmDsaSparseAttentionMixin._absorbing_prologue`) runs the `triton` MLA
 solution's write with the query absorption written straight into the
-attention query, `mla_absorb_rope_set_kv_buffer`. A decode round's rows are
-one launch: absorption tiles first, then the solution's per-token programs,
-compiled with its options, so the RoPE part and the latent rows are its
-bytes. Past 8192 token-heads (a prefill chunk, or 512 rows of 16 heads,
-where the two tie) the per-head GEMM (`gluon_bmm_a16w16_heads_gfx950`)
-absorbs into the query's leading channels, so no BF16 absorbed query is
-written and read back. For a NoPE layer
-(GLM-5.3) the same launch writes the RoPE part and the latent rows with the
-solution's store conversions and clamp; a rotary layer's are written by the
-solution's own launch, whose FMA rounding the GEMM does not reproduce. The absorbed
-part sums each output in K order, which a GEMM library need not do, so a
-row may differ from the standalone `bmm`'s by one BF16 step before the FP8
-store; bitwise numerics (an `absorption_kernel_plan`) keep the two launches.
-It serves the rows `mla_absorb_prologue_folds` admits (BF16 rows on gfx950:
-up to 1024 rows with any `w_kc`, and the per-head GEMM's rows, which need a
-K-major `w_kc` of a measured shape and 16-byte aligned rows) wherever the
-`triton` solution is selected, and otherwise hands the
-rows to the ordinary absorption and prologue. A prefill chunk that writes
-fewer latent rows than it runs (`cache_num_tokens`) keeps the ordinary path.
+attention query, through its own operator, `("attention",
+"mla_absorb_prologue")` (`mla_absorb_prologue` in the MLA family):
+
+| Solution | Kernel | Covers |
+| --- | --- | --- |
+| `triton` | `triton_mla_absorb_prologue`: absorption tiles first, then the `triton` MLA solution's per-token programs, compiled with its options, in one launch | gfx950, 1 to 1024 rows, K of 64, 128, 192 or 256, N in 64-column tiles, any `w_kc` strides |
+| `gluon` | `gluon_mla_absorb_prologue_gfx950`: the per-head GEMM (`gluon_bmm_a16w16_heads_gfx950`) absorbing into the query's leading channels, which for a NoPE layer (GLM-5.3) also writes the RoPE part and the latent rows with the `triton` solution's store conversions and clamp; a rotary layer's are written by that solution's own launch, whose FMA rounding the GEMM does not reproduce | gfx950, past 8192 token-heads (a prefill chunk, or 512 rows of 16 heads, where the two tie), GLM-5.3's measured K-major `w_kc` (K 192, N 512), 16-byte aligned rows; ahead of `triton` where both apply |
+
+Either way the RoPE part and the latent rows are the `triton` solution's
+bytes and no BF16 absorbed query is written and read back. The absorbed part
+sums each output in K order, which a GEMM library need not do, so a row may
+differ from the standalone `bmm`'s by one BF16 step before the FP8 store;
+bitwise numerics (an `absorption_kernel_plan`) keep the two launches. The
+model takes the operator wherever the `triton` MLA prologue solution is
+selected and `mla_absorb_prologue_folds` finds a kernel for the rows, and
+otherwise hands the rows to the ordinary absorption and prologue. A prefill
+chunk that writes fewer latent rows than it runs (`cache_num_tokens`) keeps
+the ordinary path.
 
 ## Adding a fused kernel
 

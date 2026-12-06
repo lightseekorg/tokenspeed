@@ -284,8 +284,9 @@ counters or reduce kernel.
 `gluon_bmm_a16w16_heads_gfx950` (`gemm/fp16/heads.py`) computes
 `C[m, h] = A[m, h] @ W[h]` for every head in one launch: the MLA query
 absorption (`w_kc`) and value projection (`w_vc`) of a prefill chunk. The
-absorbing MLA prologue (`mla_absorb_rope_set_kv_buffer`, past 8192
-token-heads) and `attention.mla_project_value_fp8` call it.
+absorbing MLA prologue's gfx950 solution (`gluon_mla_absorb_prologue_gfx950`
+of `attention.mla_absorb_prologue`, past 8192 token-heads) and
+`attention.mla_project_value_fp8` call it.
 
 #### Contract
 

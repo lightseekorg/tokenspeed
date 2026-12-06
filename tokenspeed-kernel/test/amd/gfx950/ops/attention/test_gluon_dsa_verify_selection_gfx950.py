@@ -38,7 +38,7 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     _projected_value_traits,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
     mla_absorb_prologue_folds,
 )
 from tokenspeed_kernel.selection import (  # noqa: E402
@@ -160,4 +160,7 @@ def test_verify_prologue_absorbs_in_the_latent_write(q_len: int, heads: int) -> 
         q = torch.empty(
             (tokens, heads, _NOPE + _ROPE), dtype=torch.bfloat16, device="meta"
         )
-        assert mla_absorb_prologue_folds(q[..., :_NOPE], w_kc), (tokens, heads)
+        # GLM-5.3 is NoPE.
+        assert mla_absorb_prologue_folds(
+            q[..., :_NOPE], w_kc, rotary=False, solution=None, override=None
+        ), (tokens, heads)

@@ -38,10 +38,10 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     workspace_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import (
+from tokenspeed_kernel.ops.attention.dsv41.triton import mla_query_absorb_folds
+from tokenspeed_kernel.ops.attention.mla import (
+    mla_absorb_prologue,
     mla_absorb_prologue_folds,
-    mla_absorb_rope_set_kv_buffer,
-    mla_query_absorb_folds,
 )
 from tokenspeed_kernel.ops.attention.prologue import mla_prologue_kernel
 from tokenspeed_kernel.ops.attention.prologue.checks import check_mla_request
@@ -1647,8 +1647,8 @@ class GlmDsaSparseAttentionMixin:
         out_cache_loc: torch.Tensor,
     ) -> torch.Tensor | None:
         """``forward_absorb_qkv_proj`` of a decode round's or prefill
-        chunk's own rows through ``mla_absorb_rope_set_kv_buffer``: the
-        query absorption, written straight into the attention query, then
+        chunk's own rows through ``mla_absorb_prologue``: the query
+        absorption, written straight into the attention query, then
         ``triton_mla_prologue``'s RoPE and latent write, whose bytes it
         keeps. None where the rows take the separate launches: an exchange or
         a query shard, bitwise numerics (an ``absorption_kernel_plan``),
@@ -1687,7 +1687,11 @@ class GlmDsaSparseAttentionMixin:
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
         if kernel != "triton_mla_prologue" or not mla_absorb_prologue_folds(
-            q_nope, self.w_kc
+            q_nope,
+            self.w_kc,
+            rotary=rotary is not None,
+            solution=None,
+            override=None,
         ):
             return None
         rank = self.kv_lora_rank
@@ -1724,7 +1728,14 @@ class GlmDsaSparseAttentionMixin:
             ),
             q_rope_out=query[..., rank:],
         )
-        mla_absorb_rope_set_kv_buffer(launch, q_nope, self.w_kc, query[..., :rank])
+        mla_absorb_prologue(
+            launch,
+            q_nope,
+            self.w_kc,
+            query[..., :rank],
+            solution=None,
+            override=None,
+        )
         return query
 
     def forward_dsa_core(

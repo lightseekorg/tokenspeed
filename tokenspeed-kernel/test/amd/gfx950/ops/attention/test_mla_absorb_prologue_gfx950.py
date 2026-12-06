@@ -18,10 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``mla_absorb_rope_set_kv_buffer``: the query absorption, RoPE and latent
-write (one launch for decode rounds, the per-head GEMM beside the prologue's
-launch for prefill chunks), against ``bmm`` then
-``apply_rope_mla_set_kv_buffer_triton`` at GLM-5.3's shapes."""
+"""``mla_absorb_prologue``: the query absorption, RoPE and latent write (one
+launch for decode rounds, the per-head GEMM beside the prologue's launch for
+prefill chunks), against ``bmm`` then ``apply_rope_mla_set_kv_buffer_triton``
+at GLM-5.3's shapes."""
 
 from __future__ import annotations
 
@@ -32,10 +32,12 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("the absorbing MLA write is gfx950's", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsv41.triton import (  # noqa: E402
-    _mla_absorb_rope_set_kv_buffer_kernel,
+from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
+    mla_absorb_prologue,
     mla_absorb_prologue_folds,
-    mla_absorb_rope_set_kv_buffer,
+)
+from tokenspeed_kernel.ops.attention.mla._triton.absorb_prologue import (  # noqa: E402
+    _mla_absorb_rope_set_kv_buffer_kernel,
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg  # noqa: E402
 from tokenspeed_kernel.ops.embedding.triton import (  # noqa: E402
@@ -77,6 +79,16 @@ def _case(tokens: int, heads: int, *, k_major: bool, seed: int, rotary: bool = T
     positions = torch.randint(0, 4096, (tokens,), device=device, generator=generator)
     slots = torch.randperm(_PAGES * _PAGE, device=device, generator=generator)[:tokens]
     return q_nope, q_pe, w_kc, latent, cos_sin, positions, slots
+
+
+def _folds(q_nope, w_kc, *, rotary: bool = True) -> bool:
+    return mla_absorb_prologue_folds(
+        q_nope, w_kc, rotary=rotary, solution=None, override=None
+    )
+
+
+def _absorb(launch, q_nope, w_kc, out) -> None:
+    mla_absorb_prologue(launch, q_nope, w_kc, out, solution=None, override=None)
 
 
 def _write_arg(latent, kv_buffer, slots, q_nope):
@@ -125,7 +137,7 @@ def _fused(case, dtype):
         _write_arg(latent, kv_buffer, slots, None),
         q_rope_out=query[..., _RANK:],
     )
-    mla_absorb_rope_set_kv_buffer(launch, q_nope, w_kc, query[..., :_RANK])
+    _absorb(launch, q_nope, w_kc, query[..., :_RANK])
     return query, kv_buffer
 
 
@@ -144,7 +156,7 @@ def test_absorbing_write_matches_bmm_then_prologue(
     case = _case(
         tokens, heads, k_major=k_major, seed=tokens * 97 + heads, rotary=rotary
     )
-    assert mla_absorb_prologue_folds(case[0], case[2])
+    assert _folds(case[0], case[2], rotary=rotary)
     query, kv_buffer = _fused(case, dtype)
     expected_query, expected_kv = _separate(case, dtype)
 
@@ -209,7 +221,7 @@ def test_prefill_write_clamps_and_masks_as_the_prologue(dtype) -> None:
                 arg,
                 q_rope_out=query[..., _RANK:],
             )
-            mla_absorb_rope_set_kv_buffer(launch, q_nope, w_kc, query[..., :_RANK])
+            _absorb(launch, q_nope, w_kc, query[..., :_RANK])
         else:
             apply_rope_mla_set_kv_buffer_triton(
                 positions,
@@ -235,28 +247,28 @@ def test_prefill_write_clamps_and_masks_as_the_prologue(dtype) -> None:
 def test_absorb_fold_refuses_what_the_launch_cannot_take() -> None:
     case = _case(4, 8, k_major=True, seed=0)
     q_nope, w_kc = case[0], case[2]
-    assert mla_absorb_prologue_folds(q_nope, w_kc)
+    assert _folds(q_nope, w_kc)
     # More rows than a decode round's absorb in the per-head GEMM, which takes
     # a K-major w_kc of a measured shape and 16-byte aligned rows only.
-    assert mla_absorb_prologue_folds(
+    assert _folds(
         torch.zeros((1024, 8, _NOPE), device="cuda", dtype=torch.bfloat16), w_kc
     )
     many = torch.zeros((1025, 8, _NOPE), device="cuda", dtype=torch.bfloat16)
-    assert mla_absorb_prologue_folds(many, w_kc)
+    assert _folds(many, w_kc)
     n_major = _case(4, 8, k_major=False, seed=0)[2]
-    assert mla_absorb_prologue_folds(q_nope, n_major)
-    assert not mla_absorb_prologue_folds(many, n_major)
+    assert _folds(q_nope, n_major)
+    assert not _folds(many, n_major)
     wide = torch.zeros((1025, 8, _NOPE + 4), device="cuda", dtype=torch.bfloat16)
-    assert not mla_absorb_prologue_folds(wide[..., :_NOPE], w_kc)
+    assert not _folds(wide[..., :_NOPE], w_kc)
     narrow_k = torch.zeros((1025, 8, 128), device="cuda", dtype=torch.bfloat16)
     narrow_w = torch.zeros((8, 512, 128), device="cuda", dtype=torch.bfloat16)
-    assert not mla_absorb_prologue_folds(narrow_k, narrow_w.transpose(1, 2))
+    assert not _folds(narrow_k, narrow_w.transpose(1, 2))
     # A K the MFMA chain does not split into two powers of two.
     odd = torch.zeros((4, 8, 160), device="cuda", dtype=torch.bfloat16)
     odd_w = torch.zeros((8, 160, _RANK), device="cuda", dtype=torch.bfloat16)
-    assert not mla_absorb_prologue_folds(odd, odd_w)
+    assert not _folds(odd, odd_w)
     # FP32 rows.
-    assert not mla_absorb_prologue_folds(q_nope.float(), w_kc.float())
+    assert not _folds(q_nope.float(), w_kc.float())
 
 
 def test_absorbing_write_reuses_its_binary_across_token_counts() -> None:
@@ -308,6 +320,6 @@ def test_absorbing_write_reaches_the_far_end_of_a_large_pool() -> None:
             _write_arg(latent, kv_buffer, write_slots, None),
             q_rope_out=query[..., _RANK:],
         )
-        mla_absorb_rope_set_kv_buffer(launch, q_nope, w_kc, query[..., :_RANK])
+        _absorb(launch, q_nope, w_kc, query[..., :_RANK])
     assert torch.equal(pool[-2:].view(torch.uint8), near.view(torch.uint8))
     del pool
