@@ -76,3 +76,21 @@ def test_record_slots_must_cover_the_batch() -> None:
             draft_token_num=1,
             slots=(short, short),
         )
+
+
+def test_record_slots_must_share_the_cache_lengths_device() -> None:
+    seq_lens = torch.ones(4, dtype=torch.int32, device="cuda")
+    metadata = torch.zeros(4, 3, dtype=torch.int64, device="cuda")
+    host = torch.zeros(4, dtype=torch.int64)
+    device = torch.zeros(4, dtype=torch.int64, device="cuda")
+    for slots in ((host, device), (device, host)):
+        with pytest.raises(ValueError, match="record slots"):
+            prepare_recoverssm_metadata(
+                seq_lens,
+                metadata,
+                batch=3,
+                generation=0,
+                draft_token_num=1,
+                slots=slots,
+            )
+    assert (metadata == 0).all()

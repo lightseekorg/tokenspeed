@@ -2428,3 +2428,28 @@ def test_a_masked_overlap_row_keeps_its_count():
         torch.testing.assert_close(
             harness.pool.get_component(layer, "conv_state"), before, atol=0, rtol=0
         )
+
+
+def test_verify_records_take_request_slots_from_either_device():
+    """The record launch copies device-resident request slots; slots on the
+    host are copied beside it. Either way the round's rows get their slots
+    and record metadata, and the rows past the batch keep theirs."""
+    backend = KdaAttnBackend.__new__(KdaAttnBackend)
+    backend._replay_record_metadata = torch.full(
+        (4, 3), -9, dtype=torch.int64, device=DEV
+    )
+    backend._replay_record_generation = 0
+    backend._record_slots = torch.full((4,), -1, dtype=torch.int64, device=DEV)
+    seq_lens = torch.tensor([20, 30, 40, 50], dtype=torch.int32, device=DEV)
+    for generation, device in enumerate(("cpu", DEV), start=1):
+        slots = [3, 1, 2] if device == "cpu" else [2, 0, 1]
+        backend._prepare_verify_records(
+            2, seq_lens, 4, torch.tensor(slots, dtype=torch.int32, device=device)
+        )
+        assert backend._record_slots.tolist() == slots[:2] + [-1, -1]
+        assert backend._replay_record_metadata.tolist() == [
+            [0, generation, 16],
+            [1, generation, 26],
+            [-9, -9, -9],
+            [-9, -9, -9],
+        ]

@@ -206,8 +206,8 @@ def prepare_recoverssm_metadata(
     metadata is caller-owned, contiguous INT64 [max_batch, 3] storage. Only
     the first batch rows change. generation identifies this round's workspace
     ownership. ``slots``, a ``(source, destination)`` pair of dense integer
-    vectors, has the launch also copy ``source[:batch]`` into
-    ``destination[:batch]``. Return None.
+    vectors on seq_lens's device, has the launch also copy ``source[:batch]``
+    into ``destination[:batch]``. Return None.
     """
     if seq_lens.dtype not in (torch.int32, torch.int64):
         raise ValueError("record metadata reads INT32 or INT64 cache lengths")
@@ -224,9 +224,13 @@ def prepare_recoverssm_metadata(
         or t.stride(0) != 1
         or t.numel() < batch
         or t.dtype not in (torch.int32, torch.int64)
+        or t.device != seq_lens.device
         for t in slots
     ):
-        raise ValueError("record slots must be dense integer vectors of the batch")
+        raise ValueError(
+            "record slots must be dense integer vectors of the batch on the "
+            "cache lengths' device"
+        )
     if batch == 0:
         return
     source, destination = (seq_lens, seq_lens) if slots is None else slots

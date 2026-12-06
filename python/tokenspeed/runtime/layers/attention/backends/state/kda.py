@@ -773,16 +773,22 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # A new generation prevents recovery from consuming an older
             # round's records when the same workspace slots are reused.
             self._replay_record_generation += 1
+            copy_slots = req_pool_indices.device == seq_lens.device
             prepare_recoverssm_metadata(
                 seq_lens,
                 self._replay_record_metadata,
                 batch=bs,
                 generation=self._replay_record_generation,
                 draft_token_num=draft_token_num,
-                slots=(req_pool_indices[:bs], self._record_slots[:bs]),
+                slots=(
+                    (req_pool_indices[:bs], self._record_slots[:bs])
+                    if copy_slots
+                    else None
+                ),
             )
-        else:
-            self._record_slots[:bs].copy_(req_pool_indices[:bs])
+            if copy_slots:
+                return
+        self._record_slots[:bs].copy_(req_pool_indices[:bs])
 
     @override
     def refresh_decode_metadata(
