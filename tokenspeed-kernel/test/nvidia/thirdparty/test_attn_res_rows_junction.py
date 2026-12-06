@@ -25,7 +25,9 @@ column blocks must equal the staged multimem all-reduce followed by
 ``attn_res_fwd_packed`` over every row: with and without a delta, for 2 to 12
 sources, with partials whose sums round in FP32, at row counts that leave ranks
 without rows, split unevenly, or give the grid one row per CTA and one more.
-The row gather must return every rank's rows. Under load (many rows per CTA at
+Before a block-write layer each rank's sums land in its rows of the snapshot
+slot, as the all-reduce and the snapshot copy leave them. The row gather must
+return every rank's rows. Under load (many rows per CTA at
 capacity, 12 sources), every rank's copy of the mix must stay the mix of the
 residual rows the ranks kept, launch after launch, without the column blocks
 and with them. A wrong copy prints, per bad row, which
@@ -49,6 +51,7 @@ from tokenspeed_kernel.ops.communication.multimem import (
     multimem_multicast_address,
     multimem_stage,
 )
+from tokenspeed_kernel.ops.residual import attn_res_fwd
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResRowJunction,
     attn_res_fwd_packed,
@@ -360,6 +363,53 @@ def test_row_junction_keeps_the_bits_of_the_all_reduce_and_attn_res(
             _same_bits(columns, expected_columns) == scatter,
             f"columns at {what}",
         )
+
+
+@pytest.mark.parametrize("rows", [9, 2047, 8113, CAPACITY])
+@pytest.mark.parametrize("sources", [2, 9, 12])
+def test_row_junction_writes_the_block_snapshot(group, junction, rows, sources):
+    blocks, _, weights, partial = _inputs(rows, sources, 30 * rows + sources, 24)
+    valid = sources - 1
+    # The write slot and the slot past it hold values the junction must neither read nor keep.
+    unused = torch.randn((2, rows, H), device=blocks.device).to(torch.bfloat16)
+    storage = torch.cat((blocks, unused))
+    staged = multimem_stage(partial, group.group_name)
+    reduced = multimem_all_reduce_staged(staged, group.group_name).clone()
+    # The separate path: the all-reduce, then the mix that copies the snapshot.
+    expected = storage.clone()
+    mixed = attn_res_fwd(
+        reduced.clone(),
+        expected,
+        weights[0],
+        weights[1],
+        EPS,
+        out_norm_weight=weights[2],
+        num_valid_blocks=valid,
+        block_write_idx=valid,
+    )
+    first, count = AttnResRowJunction.owned_rows(rows, dist.get_rank())
+    written = storage.clone()
+    staged = multimem_stage(partial, group.group_name)
+    hidden = junction(
+        staged,
+        multimem_multicast_address(staged, group.group_name),
+        written[valid, first : first + count],
+        False,
+        written,
+        valid,
+        *weights,
+        EPS,
+        scatter_columns=False,
+    )
+    torch.cuda.synchronize()
+    dist.barrier()
+    what = f"{rows} rows, {sources} sources"
+    _agree(_same_bits(expected[valid], reduced), f"separate snapshot at {what}")
+    # This rank's rows of the slot take the sums; every other stored row stays.
+    expected[valid] = storage[valid]
+    expected[valid, first : first + count] = reduced[first : first + count]
+    _agree(_same_bits(written, expected), f"snapshots at {what}")
+    _agree(_same_bits(hidden, mixed), f"mix at {what}")
 
 
 def test_owned_rows_partition_every_row():
