@@ -1013,8 +1013,10 @@ def _v41_all_reduce_capacities(
         max_num_tokens: Most tokens one forward carries.
 
     Returns:
-        (staged, producer-direct) elements by group the backend lets Iris
-        prepare; empty off gfx950 or without the auto backend.
+        A dict mapping each group the backend lets Iris prepare to a
+        (staged_numel, producer_direct_numel) tuple of element capacities;
+        empty when no group is eligible, as off gfx950 or without the auto
+        backend.
     """
     if not current_platform().is_cdna4:
         return {}
@@ -1086,9 +1088,11 @@ def reserve_v41_all_reduce_heap(
     iris_backend = get_global_backend().iris
     dtype = torch.bfloat16
     nbytes = sum(
-        IrisAllReduce.heap_bytes(staged, producer, len(group), dtype)
-        + IrisAllReduce.lamport_heap_bytes(staged, producer, len(group), dtype)
-        for group, (staged, producer) in capacities.items()
+        IrisAllReduce.heap_bytes(staged_numel, producer_direct_numel, len(group), dtype)
+        + IrisAllReduce.lamport_heap_bytes(
+            staged_numel, producer_direct_numel, len(group), dtype
+        )
+        for group, (staged_numel, producer_direct_numel) in capacities.items()
         if iris_backend.state(group, dtype) is None
     )
     if nbytes:
@@ -1131,13 +1135,13 @@ def prepare_v41_all_reduce_buffers(
         # the first state alone.
         create_iris_heap()
     prepared = False
-    for group, (staged, producer) in capacities.items():
+    for group, (staged_numel, producer_direct_numel) in capacities.items():
         # A state created earlier below these capacities raises: it cannot grow.
         prepared = (
             backend.prepare_all_reduce_buffers(
                 group,
-                staged_max_numel=staged,
-                producer_direct_max_numel=producer,
+                staged_max_numel=staged_numel,
+                producer_direct_max_numel=producer_direct_numel,
                 dtype=dtype,
             )
             or prepared
