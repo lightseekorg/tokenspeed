@@ -49,6 +49,8 @@ _PROGRAMS_PER_CU = 2
 # programs run four per compute unit where 128-key register tiles run two
 # (one request over 131k / 217k / 629k keys: 7.6 / 11.2 / 22.4 -> 7.0 / 9.2 /
 # 16.7 us; two and four requests over 217k: 17.0 / 30.6 -> 13.0 / 22.0 us).
+# One request's decode rows stride each program's pages over the programs
+# (_strided_rows_logits_kernel): 6.9 / 9.1 / 16.6 -> 5.1 / 6.3 / 13.4 us.
 _RING_MIN_REQUESTS = 20
 _KEY_RING = 4
 _RING_PROGRAMS_PER_CU = 4
@@ -332,10 +334,13 @@ def _query_block(
     HEAD_DIM: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     MXFP4: gl.constexpr,
+    CONVERT_QUERY: gl.constexpr = True,
 ):
     """Return the query operand, its scales (MXFP4; FP8 has none and returns
     the weights in their place) and the head weights of group rows ``[BASE,
-    BASE + ROWS)`` in the layouts :func:`_store_tile_scores` scores them in."""
+    BASE + ROWS)`` in the layouts :func:`_store_tile_scores` scores them in.
+    Without CONVERT_QUERY the operand stays in its load layout, for the
+    caller to convert to the WMMA operand layout."""
     operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64, ROWS)
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, operand_layout, k_width=16)
@@ -362,7 +367,8 @@ def _query_block(
         mask=q_valid[:, None],
         other=0.0,
     )
-    query = gl.convert_layout(query, dot_a_layout)
+    if CONVERT_QUERY:
+        query = gl.convert_layout(query, dot_a_layout)
     w_local, w_heads = _query_heads(gl.arange(0, ROWS * 32, layout=m_layout), ROW_WARPS)
     w_local += BASE
     w_rows = request * group_size + w_local
@@ -1227,6 +1233,187 @@ def _balanced_rows_logits_kernel(
         before += (span_end + BLOCK_N - 1) // BLOCK_N
 
 
+@gluon.jit(do_not_specialize=("num_rows", "width", "group_size", "plane_rows"))
+def _strided_rows_logits_kernel(
+    q,
+    q_scales,
+    index_k_fp8,
+    index_k_scale,
+    weights,
+    lengths,
+    pages,
+    logits,
+    num_rows,
+    width,
+    group_size,
+    plane_rows,
+    stride_q_row,
+    stride_q_head,
+    stride_w_row,
+    stride_w_head,
+    stride_qs_row,
+    stride_qs_head,
+    pages_stride,
+    logits_stride,
+    model_scale,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROWS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    KEY_RING: gl.constexpr,
+    PROGRAMS: gl.constexpr,
+):
+    # One request's ROWS verify rows over mxfp4 pages streamed through a TDM
+    # ring of KEY_RING slots, as _balanced_rows_logits_kernel's ring does with
+    # SEQ_LENS. Program p scores key pages p, p + P, p + 2P, ... of the
+    # PROGRAMS = P programs, so its first pages' ids, its queries and the
+    # sequence length load together rather than one after another.
+    program = gl.program_id(0)
+    programs: gl.constexpr = PROGRAMS
+    KEY_BYTES: gl.constexpr = HEAD_DIM // 2
+    GROUPS: gl.constexpr = HEAD_DIM // 32
+    SCALE_ROWS: gl.constexpr = PAGE_SIZE * GROUPS // KEY_BYTES
+    PAGE_ROWS: gl.constexpr = PAGE_STRIDE_BYTES // KEY_BYTES
+    code_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[KEY_BYTES, 16]], [PAGE_SIZE, KEY_BYTES], [1, 0]
+    )
+    scale_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    code_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=index_k_fp8,
+        shape=(plane_rows, KEY_BYTES),
+        strides=(KEY_BYTES, 1),
+        block_shape=(PAGE_SIZE, KEY_BYTES),
+        layout=code_layout,
+    )
+    scale_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=index_k_fp8,
+        shape=(plane_rows, KEY_BYTES),
+        strides=(KEY_BYTES, 1),
+        block_shape=(SCALE_ROWS, KEY_BYTES),
+        layout=scale_layout,
+    )
+    code_ring = gl.allocate_shared_memory(
+        gl.uint8, [KEY_RING, PAGE_SIZE, KEY_BYTES], code_layout
+    )
+    scale_ring = gl.allocate_shared_memory(
+        gl.uint8, [KEY_RING, SCALE_ROWS, KEY_BYTES], scale_layout
+    )
+    operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64, ROWS)
+    dot_b_layout: gl.constexpr = gl.DotOperandLayout(1, operand_layout, k_width=16)
+    key_scale_layout: gl.constexpr = gl.amd.cdna5.get_wmma_scale_layout(
+        dot_b_layout, [PAGE_SIZE, GROUPS]
+    )
+    out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, ROWS, PAGE_SIZE)
+    row_layout: gl.constexpr = gl.SliceLayout(1, out_layout)
+    columns = gl.arange(0, PAGE_SIZE, layout=gl.SliceLayout(0, out_layout))
+
+    # The lead pages' ids load unmasked from columns clamped to the table;
+    # pages past the request's span are replaced by page 0 before any load.
+    last_column = width // PAGE_SIZE - 1
+    lead = ()
+    for ahead in gl.static_range(KEY_RING + 1):
+        lead = lead + (
+            gl.load(pages + gl.minimum(program + ahead * programs, last_column)),
+        )
+    seq_len = gl.load(lengths)
+    query, query_scales, head_weights = _query_block(
+        q,
+        q_scales,
+        weights,
+        0,
+        group_size,
+        num_rows,
+        stride_q_row,
+        stride_q_head,
+        stride_w_row,
+        stride_w_head,
+        stride_qs_row,
+        stride_qs_head,
+        0,
+        ROWS,
+        PAGE_SIZE,
+        HEAD_DIM,
+        NUM_WARPS,
+        True,
+        CONVERT_QUERY=False,
+    )
+    # The group's last row sees the whole span.
+    span_end = gl.minimum(gl.maximum(seq_len, 0), width)
+    num_tiles = (
+        gl.maximum((span_end + PAGE_SIZE - 1) // PAGE_SIZE - program, 0) + programs - 1
+    ) // programs
+    # Slots past the program's tiles load page 0, so every tile waits on the
+    # same count of outstanding loads. They issue before the query operand's
+    # layout conversion, whose barriers they would otherwise wait behind.
+    for ahead in gl.static_range(KEY_RING - 1):
+        _issue_key_page(
+            code_desc,
+            scale_desc,
+            code_ring,
+            scale_ring,
+            ahead,
+            gl.where(ahead < num_tiles, lead[ahead], 0),
+            PAGE_SIZE,
+            PAGE_ROWS,
+        )
+    next_page = gl.where(KEY_RING - 1 < num_tiles, lead[KEY_RING - 1], 0)
+    later_page = gl.where(KEY_RING < num_tiles, lead[KEY_RING], 0)
+    query = gl.convert_layout(query, gl.DotOperandLayout(0, operand_layout, k_width=16))
+    rows = gl.arange(0, ROWS, layout=row_layout)
+    row_valid = (rows < group_size) & (rows < num_rows)
+    ends = gl.where(
+        row_valid,
+        gl.minimum(gl.maximum(seq_len - (group_size - 1) + rows, 0), width),
+        0,
+    )
+    row_offsets = rows * logits_stride
+    begins = gl.zeros_like(ends)
+    for tile in range(num_tiles):
+        # The slot refilled held the previous tile, already scored.
+        _issue_key_page(
+            code_desc,
+            scale_desc,
+            code_ring,
+            scale_ring,
+            (tile + KEY_RING - 1) % KEY_RING,
+            next_page,
+            PAGE_SIZE,
+            PAGE_ROWS,
+        )
+        next_page = later_page
+        later_page = gl.load(
+            pages + program + (tile + KEY_RING + 1) * programs,
+            mask=tile + KEY_RING + 1 < num_tiles,
+            other=0,
+        )
+        gl.amd.cdna5.tdm.async_wait(2 * (KEY_RING - 1))
+        slot = tile % KEY_RING
+        key = code_ring.index(slot).permute([1, 0]).load(layout=dot_b_layout)
+        key_scales = (
+            scale_ring.index(slot).reshape([PAGE_SIZE, GROUPS]).load(key_scale_layout)
+        )
+        _store_tile_scores(
+            query,
+            query_scales,
+            key,
+            key_scales,
+            head_weights,
+            logits,
+            row_offsets,
+            row_valid,
+            begins,
+            ends,
+            (program + tile * programs) * PAGE_SIZE + columns,
+            model_scale,
+            ROWS,
+            PAGE_SIZE,
+            NUM_WARPS,
+            True,
+        )
+    gl.amd.cdna5.tdm.async_wait(0)
+
+
 def _plane_format(
     q: torch.Tensor, q_scales: torch.Tensor | None, index_k_cache: torch.Tensor
 ) -> str | None:
@@ -1385,6 +1572,26 @@ def _launch_rows_logits(
             *scalars,
             WORKSPACE=False,
             **meta,
+        )
+    elif ring and seq_lens and requests == 1 and group_size == group_rows:
+        _strided_rows_logits_kernel[(programs,)](
+            *inputs,
+            lengths,
+            pages,
+            logits,
+            rows,
+            width,
+            group_size,
+            index_k_cache.numel() // (_HEAD_DIM // 2),
+            *scalars,
+            PAGE_SIZE=page_size,
+            PAGE_STRIDE_BYTES=page_size * row_bytes,
+            HEAD_DIM=_HEAD_DIM,
+            ROWS=group_rows,
+            NUM_WARPS=num_warps,
+            KEY_RING=_KEY_RING,
+            PROGRAMS=programs,
+            num_warps=num_warps,
         )
     else:
         if ring:
