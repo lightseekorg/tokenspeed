@@ -51,7 +51,10 @@ from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    core,
     experts,
+    front,
+    head,
     moe_input,
     router,
     seam,
@@ -126,16 +129,34 @@ BASES = {
     "mix": 200,
     # A join task on its seam task's CTA (it reads back that task's res').
     "join": 96,
+    # The attention core and output projections, in place of aput.
+    "att": 0,
+    "atc": 128,
+    "woa": 192,
+    "wob": 32,
     "xa": 40,
     "amix": 80,
 }
 
 
 @functools.cache
-def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool) -> Plan:
+def ffn_plan(
+    dims: Dims,
+    rows: int,
+    chain: int,
+    tail: bool,
+    proj: bool,
+    core_widths: tuple[int, int] | None,
+) -> Plan:
     """The FFN launch's plan for ``rows`` token rows of requests of
     ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``), with
-    the next layer's boundary when ``tail``."""
+    the next layer's boundary when ``tail``, and starting from the
+    attention output (wo_a and wo_b in place of aput) when ``proj``. With
+    ``core_widths`` (the SWA window's and the top-k's widths; needs
+    ``proj``) it starts from the rotated query: the attention core runs
+    first (``core.py``), the layer's second launch."""
+    if core_widths is not None and not proj:
+        raise ValueError("the attention core feeds the output projections")
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -147,7 +168,15 @@ def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool) -> Plan:
         + router.regions(H)
         + shared.regions(H, dims.inter)
         + experts.regions(H, dims.inter)
+        # Every FFN launch lays the mailbox out alike, with or without the
+        # attention core and projections: consecutive launches share the
+        # buffer, and the peer regions' two copies keep a rank a launch
+        # ahead off a slower rank's copy only within one layout.
+        + head.regions(dims.world)
+        + core.regions(dims.world, core.MAX_TILES)
     )
+    if core_widths is not None and core.tiles(*core_widths) > core.MAX_TILES:
+        raise ValueError(f"the attention core serves {core.MAX_TILES} key tiles")
 
     def bases(*names):
         return {k: BASES[k] for k in names}
@@ -162,9 +191,22 @@ def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool) -> Plan:
             + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
             + seam.tail_stages(bases("join", "amix"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
+            + head.stages(bases("woa", "wob"), rows, H, dims.world)
+            + (
+                core.stages(
+                    bases("att", "atc"), rows, dims.world, core.tiles(*core_widths)
+                )
+                if core_widths
+                else ()
+            )
         )
     }
-    stages = tuple(by_name[name] for name in (ORDER_TAIL if tail else ORDER))
+    order = ORDER_TAIL if tail else ORDER
+    if proj:
+        order = ("woa", "wob") + order[1:]
+    if core_widths:
+        order = ("att", "atc") + order
+    stages = tuple(by_name[name] for name in order)
     return Plan(
         grid=GRID,
         stages=stages,
@@ -193,11 +235,14 @@ def gluon_deepseek_v41_ffn_gfx950(
     shared_ops,
     expert_ops,
     tail_ops,
+    head_ops,
+    core_ops,
     trace_buf,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     RMS_EPS_C: gl.constexpr,
     HC_EPS_C: gl.constexpr,
+    CORE_DIMS: gl.constexpr = (0, 0, 0.0),
 ):
     """One rank's FFN launch: every CTA runs its tasks of each stage in
     plan order, and the stages pass data through the mailbox.
@@ -236,11 +281,32 @@ def gluon_deepseek_v41_ffn_gfx950(
     sops = shared.SharedOps(*shared_ops)
     eops = experts.ExpertOps(*expert_ops)
     tops = seam.TailOps(*tail_ops)
+    hops = head.HeadOps(*head_ops)
     G: gl.constexpr = schedule.grid(PLAN)
+    CORE: gl.constexpr = schedule.has_stage(PLAN, "att")
+    if CORE:
+        cops = core.CoreOps(*core_ops, CORE_DIMS[0], CORE_DIMS[1], CORE_DIMS[2])
+        task, rounds = schedule.stage_rounds(PLAN, "att")
+        for i in range(rounds):
+            core.att_stage(mb, task + i * G, cops, "att")
+        gl.amd.hint.sched_barrier()
+        task, rounds = schedule.stage_rounds(PLAN, "atc")
+        for i in range(rounds):
+            core.atc_stage(mb, task + i * G, cops, "atc")
+        gl.amd.hint.sched_barrier()
     # A scheduling barrier between stages keeps each stage's loads and
     # registers in its own region: without them the scheduler interleaved
     # stages' code and the whole kernel spilled.
     INTER: gl.constexpr = D.inter
+    if schedule.has_stage(PLAN, "woa"):
+        task, active = schedule.stage_task(PLAN, "woa")
+        if active:
+            head.woa_stage(mb, task, hops, CORE, "woa")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "wob")
+        if active:
+            head.wob_stage(mb, task, hops, H, RANK, "wob")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "aput"):
         task, active = schedule.stage_task(PLAN, "aput")
         if active:
@@ -337,6 +403,12 @@ def unread_tail_ops(seam_ops: tuple, norm_ops: tuple) -> tuple:
     return (res, fn, scale, base, norm_ops[0], res, *seam_ops[9:], res, res, res)
 
 
+def unread_head_ops(seam_ops: tuple) -> tuple:
+    """``head_ops`` for a plan that starts from aput (unread)."""
+    part = seam_ops[0]
+    return (part, 0, part, part, part)
+
+
 def launch_gluon_deepseek_v41_ffn_gfx950(
     plan: Plan,
     scratch: torch.Tensor,
@@ -352,6 +424,8 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
     expert_ops: tuple,
     trace_buf: torch.Tensor | None,
     tail_ops: tuple | None = None,
+    head_ops: tuple | None = None,
+    core_ops: tuple | None = None,
 ) -> None:
     """Run one FFN launch of ``plan`` on this rank.
 
@@ -373,9 +447,21 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
         tail_ops: ``seam.TailOps``'s fields in order, for a plan with the
             next layer's boundary; None for another plan.
+        head_ops: ``head.HeadOps``'s fields in order, for a plan that starts
+            from the attention output (``proj``); None for another plan.
+        core_ops: ``core.CoreOps``'s fields in order (the last three, its
+            constants, become compile-time), for a plan that starts from the
+            rotated query (``core_widths``); None for another plan.
     """
     if tail_ops is None:
         tail_ops = unread_tail_ops(seam_ops, norm_ops)
+    if head_ops is None:
+        head_ops = unread_head_ops(seam_ops)
+    core_dims = (0, 0, 0.0)
+    if core_ops is None:
+        core_ops = (scratch,)
+    else:
+        core_ops, core_dims = core_ops[:-3], tuple(core_ops[-3:])
     gluon_deepseek_v41_ffn_gfx950[(plan.grid,)](
         scratch,
         step,
@@ -388,11 +474,132 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         shared_ops,
         expert_ops,
         tail_ops,
+        head_ops,
+        core_ops,
         trace_buf,
         plan.key,
         rank,
         RMS_EPS,
         HC_EPS,
+        core_dims,
+        num_warps=NUM_WARPS,
+        **extern_compile_options(),
+    )
+
+
+# The attention front (a layer's first launch): qkv on CTAs 0..139, the
+# norms on CTAs past them, so they and the wq_b weights start at once.
+FRONT_ORDER = ("qkv", "qn", "kv", "wqb")
+FRONT_BASES = {"qkv": 0, "qn": 144, "kv": 196, "wqb": 0}
+
+
+@functools.cache
+def front_plan(dims: Dims, rows: int, chain: int) -> Plan:
+    """The attention front's plan for ``rows`` token rows of requests of
+    ``chain`` tokens. It exchanges nothing with other ranks."""
+    if not 1 <= rows <= MAX_ROWS or rows % chain:
+        raise ValueError(
+            f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
+        )
+    return Plan(
+        grid=GRID,
+        stages=front.stages(FRONT_BASES, rows, dims.world),
+        regions=front.regions(),
+        rows=rows,
+        chain=chain,
+        world=1,
+        dims=dims,
+    )
+
+
+@gluon.jit(do_not_specialize=["layer", "swa_page_stride", "swa_pages"])
+def gluon_deepseek_v41_front_gfx950(
+    scratch,
+    step,
+    layer,
+    front_ops,
+    swa_page_stride,
+    swa_pages,
+    trace_buf,
+    PLAN: gl.constexpr,
+    Q_EPS: gl.constexpr,
+    KV_EPS: gl.constexpr,
+):
+    H: gl.constexpr = schedule.dims(PLAN).hidden
+    G: gl.constexpr = schedule.grid(PLAN)
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, table)
+    ops = front.FrontOps(*front_ops)
+    if schedule.has_stage(PLAN, "qkv"):
+        task, rounds = schedule.stage_rounds(PLAN, "qkv")
+        for i in range(rounds):
+            front.qkv_stage(mb, task + i * G, ops, H, "qkv")
+    gl.amd.hint.sched_barrier()
+    # The wqb weights of the CTA's first wqb task load past its qkv task
+    # (from the start on a CTA without one), under its q / kv norms and the
+    # wait on every row's q. Past one round (TP2) a task loads its own.
+    WQB: gl.constexpr = schedule.stage_tasks(PLAN, "wqb")
+    wqb_task, wqb_rounds = schedule.stage_rounds(PLAN, "wqb")
+    wqb_wts = front.wqb_weights(gl.minimum(wqb_task, WQB - 1), ops)
+    if schedule.has_stage(PLAN, "qn"):
+        task, active = schedule.stage_task(PLAN, "qn")
+        if active:
+            front.qn_stage(mb, task, ops, Q_EPS, "qn")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "kv"):
+        task, active = schedule.stage_task(PLAN, "kv")
+        if active:
+            front.kv_stage(mb, task, ops, swa_page_stride, swa_pages, KV_EPS, "kv")
+    gl.amd.hint.sched_barrier()
+    if wqb_rounds > 0:
+        front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
+    if WQB > G:
+        for i in range(1, wqb_rounds):
+            gl.amd.hint.sched_barrier()
+            task = wqb_task + i * G
+            front.wqb_stage(mb, task, ops, front.wqb_weights(task, ops), "wqb")
+    trace.flush(table, trace_buf)
+
+
+def launch_gluon_deepseek_v41_front_gfx950(
+    plan: Plan,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    layer: int,
+    front_ops: tuple,
+    swa_page_stride: int,
+    swa_pages: int,
+    q_eps: float,
+    kv_eps: float,
+    trace_buf: torch.Tensor | None,
+) -> None:
+    """Run one attention front launch of ``plan`` on this rank.
+
+    Args:
+        plan: The front's plan returned by ``front_plan``.
+        scratch: int64 mailbox pairs, at least ``plan.scratch_pairs``; one
+            buffer serves every layer's front (the tag tells launches apart).
+        step: int32 ``[1]`` device step counter.
+        layer: The layer slot of the launch tag (``< plan.LAYER_SLOTS``).
+        front_ops: ``front.FrontOps``'s fields in order.
+        swa_page_stride: Bytes between pages of the SWA cache (``front_ops``'s
+            ``swa``).
+        swa_pages: Pages of the SWA cache.
+        q_eps: The q norm's epsilon.
+        kv_eps: The kv norm's epsilon.
+        trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
+    """
+    gluon_deepseek_v41_front_gfx950[(plan.grid,)](
+        scratch,
+        step,
+        layer,
+        front_ops,
+        swa_page_stride,
+        swa_pages,
+        trace_buf,
+        plan.key,
+        q_eps,
+        kv_eps,
         num_warps=NUM_WARPS,
         **extern_compile_options(),
     )

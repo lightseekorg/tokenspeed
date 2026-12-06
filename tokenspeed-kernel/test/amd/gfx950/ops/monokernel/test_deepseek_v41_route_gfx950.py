@@ -66,9 +66,9 @@ def _quantize_e4m3(x: torch.Tensor):
 @pytest.mark.parametrize("rows", ROWS)
 def test_moe_input_and_routing_match_regular_kernels(rows):
     g = torch.Generator().manual_seed(rows)
-    plan = layer.ffn_plan(FLASH_TP4, rows, 1 if rows == 1 else 6, False).only(
-        ("nrm", "xq", "router", "topk")
-    )
+    plan = layer.ffn_plan(
+        FLASH_TP4, rows, 1 if rows == 1 else 6, False, False, None
+    ).only(("nrm", "xq", "router", "topk"))
     tag = launch_tag(STEP, LAYER)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     y = (torch.randn(rows, H, generator=g) * 2).bfloat16().cuda()

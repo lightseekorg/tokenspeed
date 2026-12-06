@@ -1,0 +1,255 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The attention's output projections at the head of a DeepSeek V4.1 FFN
+launch: from the attention output to this rank's ``wo_b`` partial at every
+rank (``aput``'s output), bit for bit TokenSpeed's gfx950 decode path
+(``grouped_bf16_projection_quantize_fp8``, then the MXFP8 decode GEMM).
+
+* woa, ``groups x (1024 / 32)`` tasks: ``wo_a`` for 32 of a group's output
+  columns for every row: the grouped decode GEMM's 4 K splits (1024 values)
+  on four warp groups, one BF16 MFMA chain each in K order, added in split
+  order through LDS, rounded to BF16 and quantized to group-32 E4M3 with a
+  UE8M0 exponent (the GEMM's quantizing epilogue), stored as words under one
+  flag a task (``wow``, ``woqf``).
+* wob, ``H / 64`` tasks: ``wo_b`` for 64 output columns over its one K split
+  for every row (``shared.py``'s group chain), rounded to BF16, to every
+  rank's ``apart`` under ``aflag`` (a flag a 32 columns) as aput puts the
+  partial.
+"""
+
+from __future__ import annotations
+
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    core,
+    moe_input,
+    shared,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+
+cdna4 = gl.amd.cdna4
+
+O_RANK = gl.constexpr(1024)  # output columns of a wo_a group
+GROUP_K = gl.constexpr(4096)  # input of a wo_a group: 8 heads of 512
+WOA_SPLITS = gl.constexpr(4)
+COLUMNS = gl.constexpr(32)
+WOB_COLUMNS = gl.constexpr(64)
+
+
+def groups(world: int) -> int:
+    return 8 // world
+
+
+def wow_words(world: int) -> int:
+    """Words of a row's ``wow``: the E4M3 codes, then a word an exponent."""
+    width = groups(world) * int(O_RANK)
+    return width // 4 + width // 32
+
+
+def regions(world: int) -> tuple[tuple[str, int], ...]:
+    width = groups(world) * int(O_RANK)
+    return (
+        ("wow", -(-wow_words(world) // 2)),  # words
+        ("woqf", width // int(COLUMNS)),  # row 0: a flag a woa task
+    )
+
+
+def stages(
+    bases: dict[str, int], rows: int, hidden: int, world: int
+) -> tuple[Stage, ...]:
+    woa, wob = placement(bases, ("woa", "wob"))
+    width = groups(world) * int(O_RANK)
+    return (
+        Stage("woa", width // int(COLUMNS), woa, writes=("wow", "woqf")),
+        Stage(
+            "wob",
+            hidden // int(WOB_COLUMNS),
+            wob,
+            reads=("wow", "woqf"),
+            writes=("apart", "aflag"),
+        ),
+    )
+
+
+@aggregate
+class HeadOps:
+    attn: gl.tensor  # BF16 [R, heads, 512] the attention output
+    attn_row: gl.tensor | gl.constexpr  # elements between rows of attn
+    woa: gl.tensor  # BF16 [groups, 1024, 4096]
+    wob: gl.tensor  # E4M3 [H, groups 1024]
+    wob_s: gl.tensor  # UE8M0 [H, groups 1024 / 32]
+
+
+@gluon.constexpr_function
+def _bf16_layout(num_warps):
+    return gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[1, num_warps],
+    )
+
+
+@gluon.constexpr_function
+def _split_layout(num_warps):
+    """Rank-3 BF16 MFMA layout of a woa task: a warp group a K split, the
+    rest of its warps over the 32 columns."""
+    return gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[WOA_SPLITS, 1, num_warps // WOA_SPLITS],
+    )
+
+
+@gluon.jit
+def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
+    """Task ``task`` of woa: a group's columns ``32 (task % 32) ..`` (group
+    ``task // 32``) for every row. With ``FROM_CORE`` its input is the
+    attention core's output (``core.py``'s ``xo``), else ``ops.attn``."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    S: gl.constexpr = WOA_SPLITS
+    KS: gl.constexpr = GROUP_K // WOA_SPLITS
+    BLOCKS: gl.constexpr = O_RANK // COLUMNS
+    cb = task % BLOCKS
+    g = task // BLOCKS
+    m3: gl.constexpr = _split_layout(NW)
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, m3, 8)
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, m3, 8)
+    bs = gl.arange(0, S, gl.SliceLayout(1, gl.SliceLayout(2, dot_b)))[:, None, None]
+    bk = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(2, dot_b)))[None, :, None]
+    bn = gl.arange(0, COLUMNS, gl.SliceLayout(0, gl.SliceLayout(1, dot_b)))[
+        None, None, :
+    ]
+    row0 = g.to(gl.int64) * O_RANK + cb * COLUMNS
+    # The weights issue before the wait on the attention output.
+    b = cdna4.buffer_load(ops.woa + row0 * GROUP_K, bn * GROUP_K + bs * KS + bk)
+    as_ = gl.arange(0, S, gl.SliceLayout(1, gl.SliceLayout(2, dot_a)))[:, None, None]
+    am = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, dot_a)))[None, :, None]
+    ak = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))[None, None, :]
+    width: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
+    if FROM_CORE:
+        core.wait_output(mb, R, 64 // schedule.dims(mb.plan).world)
+        xo = mb._words("xo").to(gl.pointer_type(gl.bfloat16), bitcast=True)
+    else:
+        gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    flat3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
+    p_smem = gl.allocate_shared_memory(gl.float32, [S, 16, COLUMNS], flat3)
+    pl: gl.constexpr = gl.BlockedLayout([1, 1, 4], [16, 4, 1], [1, NW, 1], [2, 1, 0])
+    gl_: gl.constexpr = moe_input._group_layout(NW)
+    wl: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [NW, 1], [1, 0])
+    el: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    for t in gl.static_range((R + 15) // 16):
+        rows = t * 16 + am
+        if FROM_CORE:
+            a = cdna4.buffer_load(
+                xo,
+                4 * mb.row_offset(rows) + g * GROUP_K + as_ * KS + ak,
+                mask=(rows < R) & (ak < KS) & (as_ < S),
+                other=0.0,
+                cache=".cv",
+            )
+        else:
+            a = cdna4.buffer_load(
+                ops.attn,
+                rows * ops.attn_row + g * GROUP_K + as_ * KS + ak,
+                mask=(rows < R) & (ak < KS) & (as_ < S),
+                other=0.0,
+            )
+        parts = cdna4.mfma(a, b, gl.zeros([S, 16, COLUMNS], gl.float32, m3))
+        if t > 0:
+            gl.barrier()
+        p_smem.store(parts)
+        gl.barrier()
+        # [16, 32, S] -> the splits, added in split order (the regular fold).
+        p = p_smem.permute([1, 2, 0]).load(pl)
+        even, odd = gl.split(gl.reshape(p, [16, COLUMNS, 2, 2]))
+        s0, s2 = gl.split(even)
+        s1, s3 = gl.split(odd)
+        acc = gl.convert_layout(((s0 + s1) + s2) + s3, gl_)
+        codes, e = moe_input._quantize_e4m3(acc.to(gl.bfloat16).to(gl.float32))
+        words = gl.convert_layout(mx.pack_bytes(codes), wl)  # [16, 8]
+        wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
+        wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
+        mb.store_words(
+            "wow",
+            (2 * mb.row_offset(wr) + task * 8)[:, None] + wj[None, :],
+            words,
+            mask=(wr < R)[:, None],
+        )
+        e = gl.convert_layout(e, el)
+        er = t * 16 + gl.arange(0, 16, el)
+        mb.store_words("wow", 2 * mb.row_offset(er) + width // 4 + task, e, mask=er < R)
+    mb.raise_flag("woqf", task)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
+    """Task ``task`` of wob: output columns ``64 task ..`` for every row, to
+    every rank's ``apart`` (aput's tasks ``2 task``, ``2 task + 1``)."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    W: gl.constexpr = schedule.world(mb.plan)
+    K: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
+    mfma: gl.constexpr = shared._mfma_layout(NW)
+    N: gl.constexpr = WOB_COLUMNS
+    sbn = task * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
+    wts = shared._issue_groups(ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32)
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_flags("woqf", gl.arange(0, K // 32, lanes))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    ww = mb._words("wow").to(gl.pointer_type(gl.uint8), bitcast=True)
+    sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
+    T: gl.constexpr = H // COLUMNS
+    wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
+    for t in gl.static_range((R + 15) // 16):
+        rows = t * 16 + sam
+        row_word = 2 * mb.row_offset(rows)
+        a_smem, s_smem = shared._stage_groups(
+            ww,
+            4 * row_word,
+            0,
+            4 * (row_word + K // 4),
+            rows < R,
+            4,
+            K // 32,
+        )
+        acc = shared._group_chain(
+            a_smem, s_smem, wts, gl.zeros([16, N], gl.float32, mfma)
+        )
+        mb.stamp(STAGE, trace.COMPUTED)
+        words = gl.convert_layout(shared.pair_words(acc), wl)  # [16, N / 2]
+        wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
+        wc = gl.arange(0, N // 2, gl.SliceLayout(0, wl))
+        row = 2 * mb.row_offset(wr) + RANK * (H // 2)
+        index = row[:, None] + (task * (N // 2) + wc)[None, :]
+        for p in gl.static_range(W):
+            mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
+    for j in gl.static_range(N // COLUMNS):
+        mb.raise_flag_peers("aflag", RANK * T + task * (N // COLUMNS) + j)
+    mb.stamp(STAGE, trace.END)

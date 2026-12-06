@@ -90,9 +90,9 @@ def _regular_mm(a, a_scales, b, b_scales):
 @pytest.mark.parametrize("rows", ROWS)
 def test_shared_expert_matches_regular_kernels(rows):
     g = torch.Generator().manual_seed(100 + rows)
-    plan = layer.ffn_plan(FLASH_TP4, rows, 1 if rows == 1 else 6, False).only(
-        ("shu", "sha", "shd")
-    )
+    plan = layer.ffn_plan(
+        FLASH_TP4, rows, 1 if rows == 1 else 6, False, False, None
+    ).only(("shu", "sha", "shd"))
     tag = launch_tag(STEP, LAYER)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     x_codes, x_scales = _e4m3((rows, H), g)
@@ -139,16 +139,24 @@ def test_shared_expert_matches_regular_kernels(rows):
     got_codes.copy_(hsw[:, : I // 4])
     got_codes = got_codes.view(torch.uint8)
     got_scales = hsw[:, I // 4 :].to(torch.uint8).clone()
-    # The sigmoid is TokenSpeed's math, not its libdevice call: a code may
-    # land one step off where the product sits on a rounding boundary.
+    # The gate / up sums add in another order than the regular GEMM's (scaled
+    # MFMA K steps on warp-group chains), and the sigmoid is TokenSpeed's
+    # math, not its libdevice call: a code may land one step off where the
+    # product sits on a rounding boundary.
     mismatch = (got_codes != h_codes.view(torch.uint8)).float().mean().item()
-    assert mismatch < 1e-3, mismatch
+    assert mismatch < 1e-2, mismatch
     assert (got_scales != h_scales.view(torch.uint8)).float().mean().item() < 1e-2
-    # The down projection of the kernel's own intermediate, bit for bit.
+    # The down projection of the kernel's own intermediate (its warp-group
+    # chains add in another order than the regular GEMM's).
     want = _regular_mm(
         got_codes.view(torch.float8_e4m3fn), got_scales.contiguous(), w2, w2_s
     )
     sd = torch.stack(
         [payloads(scratch, plan, "sd", H // 2, tag, row=r) for r in range(rows)]
     ).view(torch.bfloat16)
-    assert torch.equal(sd, want)
+    torch.testing.assert_close(
+        sd.float(),
+        want.float(),
+        rtol=2**-6,
+        atol=2**-7 * want.float().abs().max().item(),
+    )
