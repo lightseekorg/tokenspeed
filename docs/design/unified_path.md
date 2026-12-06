@@ -698,6 +698,12 @@ an extend to its prefill kernel, also runs its cached-prefix extend kernel on
 the same rows during this traversal; that kernel compiles every variant a
 later batch can pick.
 
+GVR warmup prepares prefill selection plans for serving batches without a
+decode plan. KPool prefill also prepares its dense-decode fallback during
+warmup. DSA prepares GVR plans only when startup reaches selection; a short
+prefill that selects all candidates can leave the first eager serving call
+to compile them.
+
 CuTe QSA keeps query rows and selected-slot row strides dynamic; model
 geometry, selection budgets and launch configurations stay static. Warmup
 covers encountered static signatures, including aligned and partial stream
@@ -743,9 +749,10 @@ QSA top-k uses separate CUDA, Triton, and Gluon solutions selected through
 On NVIDIA, QSA scoring and both CUDA and Triton top-k follow the captured PDL
 setting and wait before producer-owned reads when enabled. gfx950 Gluon has
 no dependency wait. DSA persistent decode selection also follows that
-setting, including cluster launches. Small non-cluster PDL grids use a one-block
-register budget when their row count fits the SM count; larger grids retain the
-two-block budget. These precompiled launch-bounds variants use the same algorithm and
+setting, including cluster launches. GVR decode and prefill selection retain
+the same PDL setting in their compiled plans. Small non-cluster PDL grids use a
+one-block register budget when their row count fits the SM count; larger grids
+retain the two-block budget. These precompiled launch-bounds variants use the same algorithm and
 captured shapes, without reading device lengths. The compiler determines
 register allocation and occupancy. Register and streaming selectors retain both
 budgets: spreading waiting CTAs also benefits short-row selection while scoring finishes.
