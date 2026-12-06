@@ -283,3 +283,184 @@ class AttnResJunction:
             pdl_enabled(),
         )
         return output
+
+
+class AttnResRowJunction:
+    """Symmetric buffers for one launch of a TP8 multimem all-reduce whose rows their owners mix.
+
+    Rank ``r`` owns rows ``[r * share, (r + 1) * share)`` of a ``T``-row partial, with
+    ``share = ceil(T / 8)`` (``owned_rows``). A launch sums each owned row of a
+    multimem-staged partial in the switch with the ``ld_reduce`` of
+    ``multimem_all_reduce_staged``, mixes it as the CLUSTER = 1 token kernel,
+    which keeps ``attn_res_fwd``'s bits, keeps the residual row, and multicasts
+    the mixed row into every rank's ``hidden``. The sums equal the all-reduce's
+    where the switch's order does not follow the loading rank, or ``T`` is a
+    multiple of 8 and both split the same rows. A launch can also store each
+    residual row's ``H / 8``-column blocks into the ``columns`` of the rank with
+    that block's index, and :meth:`gather` brings every rank's owned rows of a
+    tensor together. Built collectively; calls run in order on one stream.
+
+    Args:
+        group: The 8-rank process group; every rank constructs with equal arguments.
+        max_rows: Most rows a junction reduces.
+        hidden_size: Row width; the kernel is built for 7168.
+    """
+
+    RANKS = 8
+    # Source counts (snapshots plus the residual) attn_res_rows_junction is instantiated for.
+    MAX_SOURCES = 12
+
+    def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        properties = torch.cuda.get_device_properties(device)
+        self.max_rows = max_rows
+        self.hidden_size = hidden_size
+        self.rank = group.rank()
+        # One flag per rank for each CTA the device can hold (256 threads each).
+        self.flag_ctas = (
+            properties.max_threads_per_multi_processor // 256
+        ) * properties.multi_processor_count
+        bf16 = dict(dtype=torch.bfloat16, device=device)
+        self.hidden = symm_mem.empty((max_rows, hidden_size), **bf16)
+        self.gathered = symm_mem.empty((max_rows, hidden_size), **bf16)
+        self.columns = symm_mem.empty((max_rows, hidden_size // self.RANKS), **bf16)
+        flags = symm_mem.empty(
+            (self.flag_ctas * self.RANKS,), dtype=torch.int32, device=device
+        )
+        flags.zero_()
+        hidden_handle = symm_mem.rendezvous(self.hidden, group)
+        gathered_handle = symm_mem.rendezvous(self.gathered, group)
+        column_handle = symm_mem.rendezvous(self.columns, group)
+        flag_handle = symm_mem.rendezvous(flags, group)
+        if not hidden_handle.multicast_ptr or not gathered_handle.multicast_ptr:
+            raise RuntimeError("the AttnRes row junction needs NVLink multicast memory")
+        self.hidden_multicast = int(hidden_handle.multicast_ptr)
+        self.gathered_multicast = int(gathered_handle.multicast_ptr)
+        self.flags = flags
+        self.flag_peers = torch.tensor(
+            [int(p) for p in flag_handle.buffer_ptrs], dtype=torch.int64, device=device
+        )
+        self.column_peers = torch.tensor(
+            [int(p) for p in column_handle.buffer_ptrs],
+            dtype=torch.int64,
+            device=device,
+        )
+        torch.cuda.synchronize(device)
+        dist.barrier(group=group)
+
+    @classmethod
+    def owned_rows(cls, rows: int, rank: int) -> tuple[int, int]:
+        """The first row and the row count rank ``rank`` owns of ``rows``.
+
+        Args:
+            rows: Rows of the partial.
+            rank: Rank in the junction's group.
+
+        Returns:
+            ``(first_row, count)``; the last ranks own fewer rows, or none.
+        """
+        share = -(-rows // cls.RANKS)
+        first_row = min(rank * share, rows)
+        return first_row, min(share, rows - first_row)
+
+    def serves(self, partial: torch.Tensor, num_sources: int) -> bool:
+        """Whether a junction reduces this partial and mixes this many sources.
+
+        Args:
+            partial: A rank's staged partial rows.
+            num_sources: Snapshots mixed plus the residual.
+
+        Returns:
+            Whether ``partial`` is BF16 ``[T, H]`` with ``T`` at most
+            ``max_rows``, and ``num_sources`` is at most ``MAX_SOURCES``.
+        """
+        return (
+            partial.ndim == 2
+            and partial.shape[1] == self.hidden_size
+            and partial.dtype == torch.bfloat16
+            and 0 < partial.shape[0] <= self.max_rows
+            and num_sources <= self.MAX_SOURCES
+        )
+
+    def __call__(
+        self,
+        partial: torch.Tensor,
+        partial_multicast: int,
+        layer_residual: torch.Tensor,
+        has_delta: bool,
+        block_residual: torch.Tensor,
+        num_blocks: int,
+        res_weight: torch.Tensor,
+        rms_weight: torch.Tensor,
+        out_norm_weight: torch.Tensor,
+        rms_eps: float,
+        *,
+        scatter_columns: bool,
+    ) -> torch.Tensor:
+        """All-reduce ``partial`` and mix this rank's rows as :func:`attn_res_fwd_packed`.
+
+        Args:
+            partial: This rank's staged partial rows that :meth:`serves` accepts
+                with ``num_blocks + 1`` sources.
+            partial_multicast: ``multimem_multicast_address`` of ``partial``.
+            layer_residual: BF16 ``[count, H]`` residual of this rank's
+                ``owned_rows``, updated in place.
+            has_delta: Add the sum into ``layer_residual``; else write it there.
+            block_residual: BF16 ``[K, T, H]`` snapshots; the owned rows of the
+                first ``num_blocks`` are read.
+            num_blocks: Number of snapshots mixed before the residual.
+            res_weight: BF16 ``[H]`` scorer projection weight.
+            rms_weight: BF16 ``[H]`` score RMSNorm weight.
+            out_norm_weight: BF16 ``[H]`` output RMSNorm weight.
+            rms_eps: Epsilon of both RMS normalizations.
+            scatter_columns: Also store the residual rows' column blocks into
+                their ranks' ``columns``.
+
+        Returns:
+            BF16 ``[T, H]`` normed mix of every row, ``rmsnorm(mix) *
+            out_norm_weight``, a view of ``hidden`` that the next junction
+            overwrites.
+        """
+        _load_attn_res_module().attn_res_rows_junction(
+            partial,
+            int(partial_multicast),
+            self.hidden,
+            self.hidden_multicast,
+            self.flag_peers,
+            self.flag_ctas,
+            self.column_peers if scatter_columns else None,
+            self.rank,
+            layer_residual,
+            has_delta,
+            block_residual,
+            res_weight,
+            rms_weight,
+            out_norm_weight,
+            int(num_blocks),
+            float(rms_eps),
+        )
+        return self.hidden[: partial.shape[0]]
+
+    def gather(self, owned: torch.Tensor, rows: int) -> torch.Tensor:
+        """Every row of a tensor of which each rank holds its :meth:`owned_rows`.
+
+        Args:
+            owned: BF16 ``[count, H]`` rows this rank owns of ``rows``.
+            rows: Rows of the whole tensor, at most ``max_rows``.
+
+        Returns:
+            BF16 ``[rows, H]``, a view of ``gathered`` that the next gather
+            overwrites.
+        """
+        _load_attn_res_module().attn_res_rows_gather(
+            owned.contiguous(),
+            self.gathered,
+            self.gathered_multicast,
+            int(rows),
+            self.flag_peers,
+            self.flag_ctas,
+            self.rank,
+        )
+        return self.gathered[:rows]

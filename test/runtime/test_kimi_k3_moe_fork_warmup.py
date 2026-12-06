@@ -110,7 +110,9 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         assert num_tokens > 32 and prefix_sum is not None
         fork.events.append("inject_residual")
 
-    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum, attention_mix):
+    def up_proj_inject_ar(
+        routed_latent, shared_partial, prefix_sum, attention_mix, next_mix
+    ):
         assert not fork.inside_scope
         assert num_tokens > 32 and shared_partial.shape == hidden.shape
         # The residual is added exactly once: in the branch or here.
@@ -944,6 +946,8 @@ def test_non_iris_moe_tail_materializes_a_sharded_residual(monkeypatch, rows):
     monkeypatch.setattr(mod, "get_is_capture_mode", lambda: False)
     moe.comm.up_proj_ag = mock.Mock(side_effect=moe.comm.up_proj_ag)
     moe.comm.up_proj_inject_ar = mock.Mock(side_effect=moe.comm.up_proj_inject_ar)
+    # Without the row junction's columns, the shard is gathered after the join.
+    moe.comm.row_columns_ready = False
 
     result = KimiLinearMoE.forward(moe, full, shard, rows, rows, prefix_is_sharded=True)
 
@@ -951,6 +955,59 @@ def test_non_iris_moe_tail_materializes_a_sharded_residual(monkeypatch, rows):
     gather.assert_called_once_with(shard, group, dim=0, backend=None)
     stage2 = moe.comm.up_proj_ag if rows <= 32 else moe.comm.up_proj_inject_ar
     assert stage2.call_count == 1 and stage2.call_args.args[2] is full
+
+
+def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
+    from tokenspeed.runtime.models import kimi_k3 as mod
+
+    rows = 2047
+    group = tuple(range(8))
+    fork = _SpyFork()
+    moe = _make_moe(fork, num_tokens=rows)
+    moe.mapping = SimpleNamespace(
+        attn=SimpleNamespace(dp_size=1, tp_size=8, tp_group=group),
+        moe=SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group),
+    )
+    shard = torch.empty((255, 4))
+    hidden = torch.empty((rows, 4))
+    next_mix, result = object(), object()
+
+    def inject_row_residual(shared_partial):
+        assert fork.inside_scope and fork.inside_branch
+        fork.events.append("inject_row_residual")
+
+    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum, **kwargs):
+        assert not fork.inside_scope and prefix_sum is None
+        assert kwargs == {"attention_mix": None, "next_mix": next_mix}
+        fork.events.append("up_proj_inject_ar")
+        return result
+
+    moe.comm.row_columns_ready = True
+    moe.comm.inject_row_residual = inject_row_residual
+    moe.comm.up_proj_inject_ar = up_proj_inject_ar
+    monkeypatch.setattr(mod, "all_gather", mock.Mock(side_effect=AssertionError))
+    monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: False)
+    monkeypatch.setattr(mod, "get_is_capture_mode", lambda: False)
+
+    output = KimiLinearMoE.forward(
+        moe, hidden, shard, rows, rows, prefix_is_sharded=True, next_mix=next_mix
+    )
+
+    assert output is result
+    assert fork.events == [
+        "fork",
+        "routes",
+        "inject_row_residual",
+        "join_routes",
+        "routed_ar_fusion",
+        "join",
+        "up_proj_inject_ar",
+    ]
+    # More than an eighth of the rows, rounded up, is not this rank's share.
+    with pytest.raises(ValueError, match="an eighth of the token rows"):
+        KimiLinearMoE.forward(
+            moe, hidden, torch.empty((257, 4)), rows, rows, prefix_is_sharded=True
+        )
 
 
 # The decode rows at which the gfx950 A8W4 MoE takes an upstream sort.

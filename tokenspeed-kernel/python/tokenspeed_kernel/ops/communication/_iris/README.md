@@ -135,6 +135,32 @@ separate launch. Routes without the row-owned kernel (the sentinel mailbox,
 the staged pull, the symmetric-memory Triton fallback) run that quantizer
 after their launches instead.
 
+`quantized_residual_rmsnorm.py` is the same row-owned exchange for prefill
+rows, where the fabric dominates, with quantized payloads in both halves
+(behind `quantized_allreduce_residual_rmsnorm`, selected by the runtime's
+`--allreduce-quantization` for rows past `--comm-fusion-max-num-tokens`).
+Per 32 (or 128) elements a sender encodes INT8 or FP8 E4M3 codes and an FP32
+scale, about 1.1 bytes per element instead of 2; the owner sums the decoded
+peer partials and its own BF16 partial in FP32 rank order and encodes the sum
+again, and every rank decodes the same codes, rounds them to BF16 and adds its
+residual, so residual streams stay identical across ranks. Codes have no free
+value for a Lamport marker, so each row carries a flag its sender sets to the
+launch's epoch once the row's stores complete. Programs take rows from one
+work counter per phase (send, reduce, normalize) instead of a fixed share:
+the fabric serves CUs unevenly (with fixed shares the last program finished
+the first phase well after the first), and a row moves on as soon as its
+flags are set. The flags of one launch order every mailbox reuse in the next,
+so launches need no barrier and may change row counts. Everything the state
+holds, mailboxes, flags, epochs and counters, lives on the heap; callers
+reserve its bytes before the heap exists.
+
+At 128 rows the row-owned BF16 kernel is still faster than the quantized one.
+Relative Frobenius error of the reduced rows against the FP32 sum, for TP4
+partials of GLM-5.3's o_proj (real weights) and for heavy-tailed MoE-like
+partials: BF16 rounding alone 3.0e-3 / 2.8e-3; int8 g32 7.5e-3 / 1.3e-2; int8
+g128 8.9e-3 / 2.5e-2; fp8 g32 3.2e-2 / 8.6e-3; fp8 g128 3.4e-2 / 1.1e-2.
+Against a residual stream three times the update's RMS the new residual's
+error is 1.4e-3 / 1.8e-3 for int8 g32 (BF16: 6.7e-4 / 4.4e-4).
 
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
