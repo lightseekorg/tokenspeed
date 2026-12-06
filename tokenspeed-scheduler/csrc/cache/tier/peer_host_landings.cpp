@@ -120,6 +120,13 @@ bool PeerHostLandings::Completed(std::uint64_t id) const {
     return it == landings_.end() || it->second.completed;
 }
 
+std::int32_t PeerHostLandings::PublishedPrefixTokens(const StorageLease& lease) const {
+    if (!lease.IssuedBy(*this)) return 0;
+    const Landing& landing = landings_.at(lease.OperationId());
+    // Start requires destinations. A failed Finish discards them.
+    return landing.completed && !landing.host_blocks.empty() ? landing.end_tokens : 0;
+}
+
 std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_id, std::int32_t num_tokens) {
     const auto by = by_request_.find(request_id);
     if (by == by_request_.end()) return std::nullopt;
