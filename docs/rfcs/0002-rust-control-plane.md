@@ -1,7 +1,7 @@
 # RFC 0002: Rust control plane
 
 Status: Accepted; implemented through Phase 4 (`tokenspeed-engine/`), with
-the deviations listed under Phase 4.
+the deviations listed under [Phase 4](#phase-4--cut-over).
 
 ## Summary
 
@@ -16,7 +16,7 @@ Python `Engine` API stays, as a PyO3 wrapper over the Rust client.
 
 The Rust control plane is developed beside the Python one until it reaches
 parity on the CI matrix, then replaces it in one cut; the Python event loop,
-`AsyncLLM` and the data-parallel controller are deleted in the same change.
+`AsyncLLM`, and the data-parallel controller are deleted in the same change.
 There is no long-lived second path.
 
 ## Motivation
@@ -30,15 +30,16 @@ Every production frontend reaches the engine through Python today:
 | `ts serve --headless` | SMG → msgpack ZMQ → scheduler (no `AsyncLLM`) |
 
 Even the headless path ends in a Python event loop. The frontends already do
-tokenization, detokenization and routing in Rust; the Python hops in between
-add serialization, asyncio scheduling and per-chunk object construction, and
+tokenization, detokenization, and routing in Rust; the Python hops in between
+add serialization, asyncio scheduling, and per-chunk object construction, and
 inside each rank process the control thread competes with `ForwardThread`
 for the GIL (the online expert rebalance already moves its placement solver
-into a child process for exactly this reason, see `docs/design/event-loop.md`).
+into a child process for exactly this reason, see the
+[event loop design principles](../design/event-loop.md)).
 
 The goals:
 
-1. SMG, Dynamo and any other Rust frontend call TokenSpeed directly, through
+1. SMG, Dynamo, and any other Rust frontend call TokenSpeed directly, through
    one wire protocol and one client library, with no Python process or
    thread between the HTTP layer and the C++ scheduler.
 2. The rank process's GIL belongs to the data plane alone.
@@ -49,10 +50,10 @@ Non-goals:
 
 * Rewriting the C++ scheduler. It stays C++ and keeps its release process.
 * Changing the data plane: models, attention backends, kernels, CUDA graphs,
-  `ForwardThread` semantics, KV pools and the transfer engines' data faces.
+  `ForwardThread` semantics, KV pools, and the transfer engines' data faces.
 * Changing scheduling semantics. Every rank keeps its own mirrored scheduler,
   aligned by rank-identical control-plane collectives, exactly as today.
-* A performance claim. The motivation above is the frontend contract and
+* A performance claim. The preceding motivation is the frontend contract and
   GIL ownership, not an unmeasured speed-up.
 
 ## Decisions taken
@@ -65,23 +66,27 @@ Non-goals:
    plane sits behind a temporary launch switch during development, and the
    cut-over change deletes the Python control plane and the switch together.
 3. **The Python `Engine` API stays**, as a PyO3 binding over the Rust client.
-   Not kept: the cut-over deleted it with `AsyncLLM` (see the deviations
-   under Phase 4).
-4. **Grammar engine: xgrammar's C++ core** (see Grammar).
+   Not kept: the cut-over deleted it with `AsyncLLM` (see the
+   [Phase 4 deviations](#phase-4--cut-over)).
+4. **Grammar engine: xgrammar's C++ core** (see [Grammar](#grammar)).
 5. **Mooncake: the Rust control plane owns the transfer engine through
    Mooncake's C API**; the L3 store client stays on the data plane (see
-   Transfer and storage libraries).
+   [Transfer and storage libraries](#transfer-and-storage-libraries)).
 6. **Metrics plugins keep their Python contract and run in a per-node relay
-   process**, not in the rank process (see Metrics).
+   process**, not in the rank process (see [Metrics](#metrics)).
 7. **Copy-event wait: native event handles waited on through
-   `tokenspeed-kernel` C entries** (see the control/data plane boundary).
+   `tokenspeed-kernel` C entries** (see the
+   [control/data plane boundary](#the-controldata-plane-boundary)).
    Implemented differently: the control thread waits on the data plane's
-   torch event (see the deviations under Phase 4).
-8. **The NPU path is in scope** (see NPU).
+   torch event (see the [Phase 4 deviations](#phase-4--cut-over)).
+8. **The NPU path is in scope** (see [NPU](#npu)).
 
 ## Target architecture
 
-```
+The following diagram shows how the target architecture separates the frontend
+and Rust control plane from the embedded Python data plane:
+
+```text
  SMG / Dynamo / Python Engine (PyO3)
         │  ts-client (Rust): request lifecycle, streaming, abort, DP routing,
         │  control ops — what AsyncLLM + DataParallelController do today
@@ -100,8 +105,9 @@ Non-goals:
 
 ### Crates
 
-A new top-level `tokenspeed-engine/` Cargo workspace, beside
-`tokenspeed-scheduler/`:
+The new top-level `tokenspeed-engine/` Cargo workspace sits beside
+`tokenspeed-scheduler/`. The following table lists its crates and the Python
+components that they replace:
 
 | Crate | Owns | Replaces |
 | --- | --- | --- |
@@ -109,7 +115,7 @@ A new top-level `tokenspeed-engine/` Cargo workspace, beside
 | `ts-client` | Request submission, output streams, abort, parallel sampling fan-out, control requests (profile, pause, weight ops, flush), DP rank selection | `AsyncLLM` minus tokenization, `DataParallelController` |
 | `ts-control` | The event loop and everything it coordinates | `engine/event_loop.py` and its hooks, `request_handler.py`, `generation_output_processor.py`, `scheduler_utils.py`, `pause.py`, the hooks modules |
 | `ts-collective` | CPU collectives over a TCP mesh among the ranks | the gloo groups the control plane uses through `torch.distributed` |
-| `ts-host` | The rank binary: argument parsing, CPython embedding, startup and shutdown sequencing | `run_event_loop`, `_launch_subprocesses` |
+| `ts-host` | The rank binary: argument parsing, CPython embedding, and sequencing for startup and shutdown | `run_event_loop`, `_launch_subprocesses` |
 | `ts-py` | PyO3 bindings: `Engine`, wire types for tests | the in-process `Engine` / `AsyncLLM` |
 
 `ts-wire` becomes the single source of the schema. During parallel
@@ -117,6 +123,7 @@ development a conformance test round-trips every message type between the
 Python msgspec structs and `ts-wire`; at cut-over the Python encode side is
 deleted with `AsyncLLM`.
 
+<a id="the-controldata-plane-boundary"></a>
 ### The control/data plane boundary
 
 `DeviceHandle` already lists, by name, everything the loop may ask of the
@@ -134,7 +141,8 @@ boundary, as an enum of submissions:
   interval, 5 ms by default) — the stall this design exists to remove.
 * **FIFO order is preserved.** Today `DeviceHandle` methods enqueue closures
   on `ForwardThread`; the Rust FIFO carries the same operations in the same
-  order, so the same-round ordering contract in "Anatomy of a round" (stores,
+  order, so the same-round ordering contract in
+  [Anatomy of a round](../design/event-loop.md#anatomy-of-a-round) (stores,
   device copies, zeroing, load-backs, restores, remote streams, batch) holds
   unchanged.
 * **Named operations only.** The enum is closed. A new device interaction is
@@ -149,7 +157,7 @@ boundary, as an enum of submissions:
   over the same library.
 * **Commit waits on the copy event without CUDA in the control plane.**
   (Implemented differently, with the control thread's completion queries:
-  see the deviations under Phase 4.) The
+  see the [Phase 4 deviations](#phase-4--cut-over).) The
   result's D2H copy lands in pinned buffers the data plane allocated at
   startup and registered with the host. The data plane records the copy
   event as today and posts its native handle (CUDA or HIP event, Ascend
@@ -176,10 +184,10 @@ Each field gets a data-plane representation:
 
 | Field | Representation across the boundary |
 | --- | --- |
-| `forward_op` | the scheduler's C++ value copy, by reference (above) |
+| `forward_op` | the scheduler's C++ value copy, by reference (described earlier) |
 | `sampling_params_list`, `stop_criteria`, `dp_metadata`, `input_logprob_plan`, `sampled_top_k`, `ngram_inputs`, `request_history_seeds` | plain values in a `#[repr(C)]` / numpy-viewable layout, frozen at submission |
-| `grammar_inputs` | handles to Rust-owned matchers (see Grammar) |
-| `multimodal_context` | handles to data-plane-owned feature records (see Multimodal) |
+| `grammar_inputs` | handles to Rust-owned matchers (see [Grammar](#grammar)) |
+| `multimodal_context` | handles to data-plane-owned feature records (see [Multimodal](#multimodal)) |
 
 ### Control-plane collectives
 
@@ -189,14 +197,15 @@ move to `ts-collective`: all-reduce (min/max/sum) over small integer arrays,
 broadcast and all-gather of byte payloads, over per-group TCP connections
 established at startup from the same rendezvous the ranks use today.
 Payloads are small and latency matters more than bandwidth. Every
-rank-identical-ordering rule in `docs/design/event-loop.md` carries over
-unchanged; the groups (attention TP, CP, PP, attention DP, EP) are the same
+rank-identical-ordering rule in the
+[event loop design principles](../design/event-loop.md) carries over unchanged;
+the groups (attention TP, CP, PP, attention DP, EP) are the same
 groups.
 
 ### Request state and output processing
 
 `RequestState`, finish checks (stop token ids, length, grammar termination),
-logprob assembly, abort handling and the output batch sent to the frontend
+logprob assembly, abort handling, and the output batch sent to the frontend
 move to Rust. Stop strings and detokenization stay where they are today: in
 the frontend (SMG, Dynamo, or `ts-py` for the Python `Engine`).
 
@@ -212,7 +221,7 @@ through a `cxx` facade of its own rather than a community Rust binding.
 
 * **Tokenizer info.** `TokenizerInfo.from_huggingface` needs the HF
   tokenizer, which only the Python side loads. The data plane computes the
-  encoded vocabulary, vocabulary type and stop tokens at startup and passes
+  encoded vocabulary, vocabulary type, and stop tokens at startup and passes
   them to the host as plain values; the host builds the C++
   `TokenizerInfo` from them.
 * **Compilation** runs on a Rust worker pool with the compiled-grammar
@@ -237,20 +246,23 @@ their release, ordered behind the forward that captured them, as today.
 
 ### Subsystem placement
 
+The following table divides subsystem responsibilities between the Rust control
+plane and the Python data plane:
+
 | Subsystem | Control plane (Rust) | Stays on the data plane (Python) |
 | --- | --- | --- |
 | Scheduling round, in-flight queue, advance call sites | all | — |
 | L2 / snapshot cache ops | op adaptation, ACK polling, replica intersection | the `HostCacheExecutor` and its streams |
 | L3 | the per-round storage agreement (clock, permissions, completions, pressure), cancellations, namespace / weight-version gates | the Host-only L3 executor and its storage backend clients (including the Mooncake store) |
 | PD | bootstrap server, request registration, the Mooncake transfer engine: memory registration, transfer submission, status polling | KV packing into staging buffers (GPU copies), landing |
-| EPD | the prefill receiver (encode-rank handshakes, receive slots, completion agreement); the encode rank's loop (request relay, batching, send-ring slots) and sender | receive-pool and send-ring memory, publish and reassembly, the vision tower and its embedding cache |
+| EPD | the prefill receiver (encode-rank handshakes, receive slots, and completion agreement); the encode rank's loop (request relay, batching, and send-ring slots) and sender | receive-pool and send-ring memory, publish and reassembly, the vision tower and its embedding cache |
 | Pause / memory saver | state machine, drain gates | release/wake regions |
 | RL weight ops | the two FIFOs and the same-round gate | the weight load and NCCL group work |
 | EPLB | controller, agreements, placement solver | load snapshot, apply placement |
-| Metrics | metric definitions, Prometheus export, per-round samples, scheduler KV event publishing, events to the relay (see Metrics) | device-side counters read through named operations |
+| Metrics | metric definitions, Prometheus export, per-round samples, scheduler KV event publishing, events to the relay (see [Metrics](#metrics)) | device-side counters read through named operations |
 | Profiling | request handling, step counting | the profiler itself |
 | GC hooks | — (no Python heap on the control plane) | full-collection cadence for the data plane's interpreter, rank-identical |
-| Plugins | — | models, drafters, attention backends, cache recipes and pools (all data plane today) |
+| Plugins | — | models, drafters, attention backends, cache recipes, and pools (all data plane today) |
 
 ### Transfer and storage libraries
 
@@ -264,7 +276,7 @@ TokenSpeed uses: the transfer engine (`transfer_engine_c.h`, the
   it: two instances, one per language, would register the same memory
   twice. The Rust host owns it through the C API: initialization,
   registration of the addresses the data plane allocated (KV pools, pack
-  scratch), the session id, transfer submission and status polling. The data
+  scratch), the session id, transfer submission, and status polling. The data
   plane keeps the GPU side of PD (the cache contract, the device fences a
   transfer waits on, landing) and hands the host addresses. The Python
   transfer worker threads go away with it. The page-batch write that
@@ -288,9 +300,10 @@ rank 0), `KVTransferMetrics` in the PD connection, and `RequestMetrics` in
 Prometheus export becomes native with the same names, so dashboards do not
 change.
 
-Output plugins (`docs/metrics-plugins.md`) keep their contract for plugin
-authors: the `tokenspeed.plugins` entry point, `register_metric_reporter`,
-`MetricEventSink`, `MetricNodeSession`, `--metrics-reporters` and
+The [metric output plugins](../metrics-plugins.md) keep their contract for
+plugin authors: the `tokenspeed.plugins` entry point,
+`register_metric_reporter`, `MetricEventSink`, `MetricNodeSession`,
+`--metrics-reporters`, and
 `--metrics-reporter-config`. What changes is where the sinks run:
 
 * The node launcher, which already owns the `MetricNodeSession`s, starts one
@@ -317,18 +330,18 @@ control plane is vendor-specific:
 
 * The data plane is embedded unchanged, `torch_npu` included.
 * The copy-event wait goes through `torch_npu`'s event, as the CUDA and ROCm
-  waits go through torch's (see the deviations under Phase 4).
+  waits go through torch's (see the [Phase 4 deviations](#phase-4--cut-over)).
 * PD on Ascend selects Mooncake's Ascend transport through the same C API.
 * The Ascend CI hosts are ARM, so the host binary is built and released for
   aarch64 Linux as well as x86-64.
 
 Serving the supported NPU models on the Rust control plane is part of the
-Phase 3 exit. The Ascend CI (`docs/npu-operator-ci.md`) covers operators
-only, so this exit needs a serving run on Ascend hardware.
+Phase 3 exit. The [Ascend NPU ARM operator CI](../npu-operator-ci.md) covers
+operators only, so this exit needs a serving run on Ascend hardware.
 
 ### Startup
 
-1. `ts-host` parses arguments, initializes CPython and imports the data
+1. `ts-host` parses arguments, initializes CPython, and imports the data
    plane.
 2. The data plane runs `build_device_side` and returns `DeviceSpecs` as plain
    values (cache geometry, cache groups, speculation widths, capability
@@ -350,18 +363,20 @@ only, so this exit needs a serving run on Ascend hardware.
 
 ## Invariants carried over
 
-Every principle in `docs/design/event-loop.md` holds in the Rust loop, and
-the document was rewritten against the Rust code at cut-over:
+Every principle in the
+[event loop design principles](../design/event-loop.md) holds in the Rust loop,
+and the document was rewritten against the Rust code at cut-over:
 
 * Principle 1 becomes structural: the control plane is a different language
   with no CUDA bindings, and the submission enum is the closed list of
   device interactions.
-* Principles 2–5, the hooks pattern and the checklist translate directly:
+* Principles 2–5, the hooks pattern, and the checklist translate directly:
   one coordinator body, two explicit advance call sites, the single
   overlap-break registry, one KV event drain per round.
 
-`docs/design/scheduler.md` and `docs/design/cache-concepts.md` are
-unaffected; the scheduler does not change.
+The [scheduler design](../design/scheduler.md) and
+[cache concepts](../design/cache-concepts.md) are unaffected; the scheduler
+does not change.
 
 ## Migration plan
 
@@ -369,7 +384,9 @@ There is no separate measurement phase. Parity is judged by the existing CI
 matrix and the e2e regression matrix, not by recorded round traces, and the
 facts under "To verify" are checked in the phase that first depends on them.
 
-**Phase 1 — wire and client.** `ts-wire` with the conformance test,
+### Phase 1 — wire and client
+
+`ts-wire` with the conformance test,
 `ts-client`, and the Dynamo Rust backend against the current Python loop in
 msgpack mode. Exit: Dynamo serves through `ts-client` with no Python worker.
 SMG already carries a client-side port of this protocol (its
@@ -377,7 +394,7 @@ SMG already carries a client-side port of this protocol (its
 `ts-wire` exists, SMG depends on it instead of mirroring the schema.
 
 Status: `ts-wire` and `ts-client` are in `tokenspeed-engine/`. A Dynamo
-worker built on `ts-client` serves aggregated, attention-DP and P/D text
+worker built on `ts-client` serves aggregated, attention-DP, and P/D text
 traffic, relays KV events, and matches the Python path token for token.
 Before the exit, multimodal requests and the control operations (profiling,
 pause, weight updates) still have to move onto the msgpack wire. Headless
@@ -386,7 +403,9 @@ launcher hosts the KV bootstrap server, requests carrying stop strings are
 refused instead of reaching a tokenizer-less stop check, and the launcher
 kills schedulers that ignore termination.
 
-**Phase 2 — host and the aggregated path.** `ts-host`, the submission FIFO,
+### Phase 2 — host and the aggregated path
+
+`ts-host`, the submission FIFO,
 the `cxx` facade, `ts-collective`, request state and output processing,
 behind the temporary launch switch. Scope: aggregated serving with TP, DP
 attention, overlap depth 0/1, speculation, CUDA graphs, and the Host L2
@@ -402,7 +421,7 @@ loop:
    interpreter starts. The data plane's `import tokenspeed_scheduler` then
    gets the host's own module, so the plan objects the host creates and the
    ones Python reads are the same C++ types from one build, which is what
-   the shared-library wording above was for. A `cxx` facade gives the
+   the preceding shared-library description was for. A `cxx` facade gives the
    control thread the scheduler; a plan crosses to Python by moving the
    C++ object into a nanobind instance.
 2. `ts-host`: the embedded interpreter, the data-plane bootstrap
@@ -410,7 +429,7 @@ loop:
    and the submission FIFO. First a Python pump thread consumes the FIFO
    and calls the existing `DeviceHandle` unchanged; folding it into
    `ForwardThread`, so no second Python thread exists, is a later step.
-3. One rank serving: request state, finish checks and output batches in
+3. One rank serving: request state, finish checks, and output batches in
    Rust, TP1/DP1/PP1, in-flight depth 0 and 1.
 4. TP and attention DP over `ts-collective`; then speculation; then PP.
 
@@ -418,13 +437,14 @@ Status: steps 1–3 are in `tokenspeed-engine/` (`ts-scheduler`,
 `ts-control`, `ts-host`) and `engine/rust_host.py`, behind
 `TOKENSPEED_RUST_HOST` in the headless launcher. One rank serves token for
 token like the Python loop at in-flight depth 0 and 1, with chunked prefill,
-prefix-cache hits, seeded sampling and stop tokens. The pump thread has
+prefix-cache hits, seeded sampling, and stop tokens. The pump thread has
 since been folded into the forward thread: one Rust thread attached to the
 interpreter runs every data-plane operation in queue order, and the Python
 `ForwardThread` is gone; commit waits on the copy event from the control
-thread (see the deviations under Phase 4). The Host L2 tier and the
-retraction snapshot pool, both on by default, are served too: the Phase 2 exit runs the model
-CI jobs with their defaults, so their cache ops moved here from Phase 3.
+thread (see the [Phase 4 deviations](#phase-4--cut-over)). The Host L2 tier and
+the retraction snapshot pool, both on by default, are served too: the Phase 2
+exit runs the model CI jobs with their defaults, so their cache ops moved here
+from Phase 3.
 The control thread counts each plan's cache ops and, while any is open,
 polls their acknowledgments at the head of the round, before it plans, as
 the Python hooks do. L3 storage stays in Phase 3.
@@ -437,12 +457,12 @@ its cache acknowledgments before advancing them; with attention DP every
 rank shares its batch's size, and a rank without one runs the idle forward.
 A pipeline's last stage shares each forward's results with the earlier
 stages before they commit. A stop request rides the same collectives, so
-the ranks stop after the same round. TP, attention DP, TP with DP and
+the ranks stop after the same round. TP, attention DP, TP with DP, and
 speculative decoding serve token for token like the Python loop.
 
 PP is a prefill-node feature in this codebase: `--pipeline-parallel-size >
 1` requires `--disaggregation-mode prefill`, so serving with it comes with
-PD in Phase 3. The PP mechanics above are covered by the GPU-free tests;
+PD in Phase 3. The preceding PP mechanics are covered by the GPU-free tests;
 the only aggregated PP mode, the `TS_PP_DEBUG_ALLOW_NON_PREFILL` hatch,
 gives meaningful first tokens only, and no PP-capable model runs on the
 development node today.
@@ -453,7 +473,9 @@ round polls, so neither loop is deterministic from run to run, and the
 faster Rust rounds take different, equally valid schedules. With each poll
 made to wait for the device first, both loops are deterministic and agree.
 
-**Phase 3 — the remaining subsystems.** PD (and with it PP serving), EPD,
+### Phase 3 — the remaining subsystems
+
+PD (and with it PP serving), EPD,
 L3 storage, context parallelism, pause and memory saver, RL weight ops,
 EPLB, grammar, multimodal, metrics plugins, profiling. Exit: the full CI
 matrix and the e2e regression matrix pass on the Rust control plane.
@@ -470,37 +492,42 @@ the prefill peer's cache regions and registers them again on resume, and
 gives the decode peer a fresh transfer session. The EPD prefill receiver is
 `ts-pd`'s too (the encode-rank handshakes, the receive slots, the agreement
 on landed embeddings); the data plane keeps the pools' memory, the publish
-copies and the shard reassembly. An EPD encode rank runs `ts-host` in encode
-mode: `ts-control`'s encode loop relays, batches and leases send-ring slots,
+copies, and the shard reassembly. An EPD encode rank runs `ts-host` in encode
+mode: `ts-control`'s encode loop relays, batches, and leases send-ring slots,
 `ts-pd`'s sender writes the embeddings, and the data plane keeps the vision
-tower, the embedding cache and the ring copies. L3
+tower, the embedding cache, and the ring copies. L3
 storage, context parallelism (which needs no control-plane logic of its
-own), pause, RL weight operations, EPLB (controller, solver and move plan),
+own), pause, RL weight operations, EPLB (controller, solver, and move plan),
 grammar-constrained decoding (`ts-grammar`, xgrammar's C++ library),
 multimodal inputs, metrics (`ts-metrics`, writing Prometheus' multiprocess
 files and feeding the plugin relay), KV events, profiling, prompt and top-k
-logprobs and request token history are served, each checked against the
+logprobs, and request token history are served, each checked against the
 Python loop on GPU where the development node can run it.
 
-**Phase 4 — cut over.** One change switches every launch path to `ts-host`
+<a id="phase-4--cut-over"></a>
+### Phase 4 — cut over
+
+One change switches every launch path to `ts-host`
 and deletes the Python event loop and hooks, `AsyncLLM`, the
-data-parallel controller, the Python wire encoder, the gRPC servicer path
-and the launch switch; rewrites `docs/design/event-loop.md`.
+data-parallel controller, the Python wire encoder, the gRPC servicer path,
+and the launch switch; rewrites the
+[event loop design principles](../design/event-loop.md).
 
 Status: every launch path starts `ts-host` ranks (`TOKENSPEED_HOST_BINARY`
 overrides the binary the `tokenspeed-engine` wheel installs); the Python event
 loop, its hooks, the request handler, the output processor, the data-parallel
 controller, the engine core client and pickle IPC, the Python headless
-transport, the Python PD transfer executors, the EPD prefill hooks and the
-Python encode loop are deleted, and `docs/design/event-loop.md` describes the Rust loop. `AsyncLLM`
-and the gRPC servicer path are deleted as well: SMG and Dynamo reach the
-ranks over the wire only. Five deviations from the plan above:
+transport, the Python PD transfer executors, the EPD prefill hooks, and the
+Python encode loop are deleted, and the
+[event loop design principles](../design/event-loop.md) describe the Rust loop.
+`AsyncLLM` and the gRPC servicer path are deleted as well: SMG and Dynamo
+reach the ranks over the wire only. Five deviations from the preceding plan:
 
 * The Python `Engine` API is deleted with `AsyncLLM` rather than wrapped
   over `ts-py`, so Python has no serving frontend. `ts-py`
   (`tokenspeed_engine._native`) connects tests and tools to the ranks
   (`entrypoints/wire_driver.py`), on token ids and with the Python encoding
-  of requests (`zmq_wire`); tokenization, detokenization, stop strings and
+  of requests (`zmq_wire`); tokenization, detokenization, stop strings, and
   `n > 1` fan-out are the frontends'.
 * `ts serve` runs on SMG's direct msgpack lane, which carries what the
   servicer did through the wire revision the ranks declare at the handshake:
@@ -524,7 +551,7 @@ ranks over the wire only. Five deviations from the plan above:
   Python event loop's commit did.
 * The L3 tier runs in the host rather than on the data plane: the executor,
   its stores (the Mooncake store client through the store's C ABI, which
-  TokenSpeed's Mooncake build ships, and the in-memory test store) and its
+  TokenSpeed's Mooncake build ships, and the in-memory test store), and its
   metrics are `ts-l3`, so neither the per-round storage poll nor the
   workers take the GIL. The data plane resolves the tier's settings at
   startup (`cache/l3/factory.py`) and keeps the Host pool the executor
@@ -550,7 +577,7 @@ not be long.
 * **Velocity.** The control plane has changed shape repeatedly this year
   (snapshot retraction, L3 pre-admission prefetch, cache-group unification).
   Parallel development doubles the cost of each such change until cut-over.
-* **Three languages in one process.** Rust, C++ and Python share the rank
+* **Three languages in one process.** Rust, C++, and Python share the rank
   process; crashes, signals, `faulthandler`, and shutdown need one owner
   (the Rust host).
 * **Shared C++ library.** The nanobind module and the Rust host must load the
@@ -566,10 +593,10 @@ not be long.
 
 ## To verify
 
-The decisions above rest on these facts, which are not yet checked. Each is
+The preceding decisions rest on these facts, which are not yet checked. Each is
 checked in the phase that first depends on it (1–2 in Phase 2, 3–4 in
-Phase 3); 1 and 2 went with the native event wait (see the deviations under
-Phase 4):
+Phase 3); 1 and 2 went with the native event wait (see the
+[Phase 4 deviations](#phase-4--cut-over)):
 
 1. Each vendor's torch exposes the native event handle: `torch.cuda.Event`
    on CUDA and ROCm builds, and the `torch_npu` event for Ascend.

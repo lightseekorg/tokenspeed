@@ -4,8 +4,9 @@ A colocated trainer needs physical device memory between rollout windows.
 Serving must drain, release selected backing pages, and restore in the same
 workers with the original captured executable and virtual addresses. Admission
 reopens only after every rank has restored storage and committed any required
-complete weight update. See the [user guide](../serving/ascend-memory-saver.md)
-for dependencies, installation, supported configurations and control requests.
+complete weight update. For dependencies, installation, supported configurations,
+and control requests, see the
+[Ascend ACL Graph Memory Saver user guide](../serving/ascend-memory-saver.md).
 
 ## Ownership and retention
 
@@ -17,16 +18,18 @@ and releases physical backing, optionally retaining a pinned-host snapshot;
 resume maps new backing at the original addresses. Final free also releases the
 reservation. Managed frees must work outside the original allocation scope.
 
+The following table defines the retention invariant for each storage category:
+
 | Storage | Invariant |
 | --- | --- |
 | Target parameters | `cpu_backup` preserves bytes; explicit `discard` requires a model-owned complete in-place checkpoint contract and an immutable-buffer inventory. |
 | Independent draft parameters | `retain` uses CPU backup; `refresh` requires complete target and draft streams in one version. The target alone owns shared parameters. |
-| Persistent buffers | `executor_inputs`, `runtime_states`, `attention_state` and `workspace` alias `PoolKey("weights", CPU_BACKUP, "persistent_buffers")`, distinct from parameter-discard pools. Contents and addresses survive either parameter policy. |
+| Persistent buffers | `executor_inputs`, `runtime_states`, `attention_state`, and `workspace` alias `PoolKey("weights", CPU_BACKUP, "persistent_buffers")`, distinct from parameter-discard pools. Contents and addresses survive either parameter policy. |
 | Device KV | Discard and clear on wake; synchronize zeroing before admission. Target and draft share the arena. Scheduler cache references are cleared after release readiness agreement. |
 | Decode graph private pool | Default `discard` releases temporary storage; `cpu_backup` preserves its contents in host memory. Executables and reserved virtual addresses survive. |
-| Communication and unmanaged storage | HCCL groups, communication workspaces and allocations outside managed regions stay resident. |
+| Communication and unmanaged storage | HCCL groups, communication workspaces, and allocations outside managed regions stay resident. |
 
-Pool identity includes tag, retention policy and allocation scope. Several pools
+Pool identity includes tag, retention policy, and allocation scope. Several pools
 may share a release tag. Joint capture uses one compatible policy; separately
 captured graphs may explicitly share a compatible pool or own independent
 scopes. A graph handle alone does not define shared storage. Pool ownership
@@ -59,7 +62,7 @@ See the [decode data contract](unified_path.md).
    before rebuilding derived state. `cpu_backup` reuses the existing disk/SDK
    loaders and permits partial replacement; omitted weights
    retain their restored bytes. Loaders shard/fuse into existing storage;
-   addresses, shapes, strides and dtypes stay unchanged. Every rank agrees on
+   addresses, shapes, strides, and dtypes stay unchanged. Every rank agrees on
    admission and final commit, including cache namespace publication, before KV
    can wake. Complete discard loads also converge errors before post-load hooks.
 4. Resume KV, clear its arena, complete all-rank wake, then admit requests
@@ -71,12 +74,13 @@ not snapshot files or protect against external writes. A target-only disk
 update cannot restore an independent draft whose weights were also discarded.
 
 Partial `cpu_backup` disk updates retain the
-[common loader limits](../serving/ascend-memory-saver.md#partial-disk-update-limits).
+[partial disk update limits](../serving/ascend-memory-saver.md#partial-disk-update-limits).
 
 An admission refusal leaves the operation unapplied and permits a corrected
 retry. Once a weight transaction begins, failure keeps the whole replica
-unavailable and requires restart. The launcher supervises fatal rank failures. [Control-plane ownership](event-loop.md) ·
-[Shared weight and failure contract](../serving/weight-memory.md)
+unavailable and requires restart. The launcher supervises fatal rank failures.
+For more information, see [control-plane ownership](event-loop.md) and the
+[shared weight and failure contract](../serving/weight-memory.md).
 
 The SDK adapter retains its existing update and return-value contract. NPU
 copies finish before post-load agreement and weight publication. `cpu_backup`
@@ -94,7 +98,7 @@ On NPU the matching host restores the original
 main thread-state after Python log cleanup and before native exit handlers
 run, including when Memory Saver is disabled.
 Before native exit, NPU workers explicitly close process groups: the host skips
-Python atexit, where PTA normally performs this cleanup.
+Python's `atexit` processing, where PTA normally performs this cleanup.
 Atlas A3 workers with the saver enabled and local peers bind the saver to the
 node-local HCCL group before profiling device memory or allocating model
 storage. Saver-owned ranges detach before the group is destroyed.
@@ -105,7 +109,7 @@ transition interface. Ascend uses `acl_graph`; its communicator-owned HCCL
 allocations remain resident.
 CUDA and ROCm continue to use protocol 2. Ascend ranks compare protocol versions on the world Gloo group
 before initializing the Saver HCCL group. A mixed-version replica fails at startup.
-Protocol 3 matches release and resume calls by direction, tags and optional
+Protocol 3 matches release and resume calls by direction, tags, and optional
 `transition_id`. Each ingress can assign its own request ID.
 
 Future HCCL work must investigate releasing communicator-owned buffer backing

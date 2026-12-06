@@ -1076,6 +1076,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             )
         })
         .transpose()?;
+    if let Some(disk) = &disk {
+        // Keep the Python Host cache allocation alive until the Disk executor
+        // confirms every worker exited and every kernel I/O retired.
+        let host_lease = Python::attach(|py| bootstrap.clone_ref(py));
+        disk.retain_until_retired(host_lease);
+    }
     let grammars = config
         .grammar
         .clone()

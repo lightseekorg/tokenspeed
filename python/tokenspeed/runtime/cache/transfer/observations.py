@@ -187,7 +187,7 @@ class CopyObservation:
     h2d_batch_timing: CopyBatchTiming | None = None
 
     def payload(self) -> dict[str, object]:
-        """Return scalar CPU metadata for the host's bounded export queue."""
+        """Return the operation identity, physical counts and optional completed batch sample."""
         return {
             "kind": self.kind,
             "op_id": self.op_id,
