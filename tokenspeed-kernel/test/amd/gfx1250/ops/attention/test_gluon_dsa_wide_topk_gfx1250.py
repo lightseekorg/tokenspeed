@@ -131,32 +131,42 @@ def test_wide_topk_resolves_ties_to_the_lowest_columns():
         assert torch.equal(torch.sort(out[row]).values, want)
 
 
-def test_wide_topk_counts_every_bucket_when_the_sample_misleads():
-    """The first pass counts only the buckets its sampled runs of keys place
-    around the threshold; rows whose high scores the runs miss, or whose runs
-    hold only the highest scores, still select exactly."""
-    columns, topk = 100000, 2048
+def _structured_rows(columns: int) -> torch.Tensor:
+    """Rows shaped like causal index scores: raised local context, raised
+    sinks, a rising trend, raised interior spans, all ties, a strictly rising
+    row, and one whose sampled runs alone hold the high scores."""
     gen = torch.Generator(device="cuda").manual_seed(11)
-    logits = torch.rand(4, columns, device="cuda", generator=gen) * 0.1
-    # Between the first two sampled runs, every top score.
-    logits[0, 5000:30000] += 1.0
-    # Low everywhere but in the runs.
-    runs = int(sparse_mla._SAMPLE_RUNS)
-    run = int(sparse_mla._SAMPLE_N)
-    stride = ((columns - run) // (runs - 1)) & -4
+    logits = torch.rand(7, columns, device="cuda", generator=gen) * 0.1
+    logits[0, -2048:] += 1.0
+    logits[1, :64] += 1.0
+    logits[2] += torch.arange(columns, device="cuda") / columns * 0.2
+    for at, width in ((20000, 4096), (50000, 8192), (80000, 16384)):
+        logits[3, at : at + width] += 0.5
+    logits[4] = 1.0
+    logits[5] = torch.arange(columns, device="cuda") / columns
+    head, tail = int(sparse_mla._SAMPLE_HEAD), int(sparse_mla._SAMPLE_TAIL)
+    runs, run = int(sparse_mla._SAMPLE_RUNS), int(sparse_mla._SAMPLE_RUN)
+    spacing = (columns - head - tail) // runs
     for index in range(runs):
-        logits[1, index * stride : index * stride + run] += 5.0
-    # Ties across the whole row.
-    logits[2] = 1.0
-    # Scores rising along the row, so each run sees one level.
-    logits[3] = torch.arange(columns, device="cuda") / columns
-    starts = torch.zeros(4, device="cuda", dtype=torch.int32)
-    ends = torch.full((4,), columns, device="cuda", dtype=torch.int32)
+        start = (head + index * spacing + (spacing - run) // 2) & -4
+        logits[6, start : start + run] += 5.0
+    return logits
+
+
+def test_wide_topk_selects_structured_rows_exactly():
+    """The first pass counts only the buckets above a sampled reach; rows
+    whose structure skews the sample, up to one that makes the count fall
+    short of topk and recount every bucket, still select exactly."""
+    columns, topk = 140000, 2048
+    logits = _structured_rows(columns)
+    rows = logits.shape[0]
+    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    ends = torch.full((rows,), columns, device="cuda", dtype=torch.int32)
     out, lens = sparse_mla.gluon_dsa_logical_topk_gfx1250(
         logits, starts, ends, topk=topk, out=None, lens_out=None
     )
     want = _reference_sets(logits, starts, ends, topk)
-    for row in range(4):
+    for row in range(rows):
         assert int(lens[row]) == topk
         assert torch.equal(torch.sort(out[row]).values, want[row])
     sixteen, _ = _launch(logits, starts, ends, topk, block_n=4096, num_warps=16)
