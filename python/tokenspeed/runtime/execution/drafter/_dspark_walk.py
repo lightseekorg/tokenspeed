@@ -45,7 +45,7 @@ _BLOCK_K = 128
 _CDNA5_BLOCK_K = 256
 
 
-@triton.jit(do_not_specialize=["rows", "column", "vocab_start"])
+@triton.jit(do_not_specialize=["rows", "column", "vocab_start", "anchor_stride"])
 def _dspark_walk_round_kernel(
     base_ptr,  # [rows, num_org] BF16: this round's hoisted base logits
     latent_table_ptr,  # [markov_vocab, RANK]: the Markov embedding
@@ -53,6 +53,8 @@ def _dspark_walk_round_kernel(
     tokens_ptr,  # [rows, tokens_stride] int32 proposal block
     packed_ptr,  # [rows] int64, zeroed: this round's shard winners
     gathered_ptr,  # [tp, rows] int64: the previous round's gathered winners
+    anchor_ptr,  # [rows] int32, anchor_stride apart: the block's anchor
+    clear_ptr,  # CLEAR_SLOTS [rows] int64 words, clear_stride apart, to zero
     rows,
     num_org,
     base_row_stride,
@@ -61,12 +63,16 @@ def _dspark_walk_round_kernel(
     tp,
     tokens_stride,
     column,
+    anchor_stride,
+    clear_stride,
     RANK: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
     FROM_GATHER: tl.constexpr,
+    FROM_ANCHOR: tl.constexpr,
     FINISH: tl.constexpr,
+    CLEAR_SLOTS: tl.constexpr,
 ):
     row = tl.program_id(1).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     row_ok = row < rows
@@ -83,10 +89,20 @@ def _dspark_walk_round_kernel(
         prev = (low_bits - (best & low_bits)).to(tl.int32)
         if tl.program_id(0) == 0:
             tl.store(tokens_ptr + row * tokens_stride + column - 1, prev, mask=row_ok)
+    elif FROM_ANCHOR:
+        prev = tl.load(anchor_ptr + row * anchor_stride, mask=row_ok, other=0)
+        prev = prev.to(tl.int32)
+        if tl.program_id(0) == 0:
+            tl.store(tokens_ptr + row * tokens_stride + column - 1, prev, mask=row_ok)
     else:
         prev = tl.load(
             tokens_ptr + row * tokens_stride + column - 1, mask=row_ok, other=0
         )
+    if CLEAR_SLOTS > 0:
+        # Words no launch reads again, zeroed for the next block's rounds.
+        if tl.program_id(0) == 0:
+            for slot in tl.static_range(CLEAR_SLOTS):
+                tl.store(clear_ptr + slot * clear_stride + row, 0, mask=row_ok)
     if not FINISH:
         # The anchor is the target's last output (garbage in warmup), so the
         # embedding row must be clamped into the table.
@@ -139,13 +155,17 @@ def dspark_walk_round(
     column: int,
     vocab_start: int,
     tp: int,
+    anchor: torch.Tensor | None = None,
+    clear: torch.Tensor | None = None,
 ) -> None:
     """Propose ``tokens[:, column]``'s shard winner into ``packed``.
 
     ``gathered`` holds the previous round's ``tp`` gathered words, rank-major
     (``tp`` is 1 once they were reduced with MAX); None reads the previous
-    token from ``tokens[:, column - 1]`` instead. ``packed`` must be zero on
-    entry.
+    token from ``tokens[:, column - 1]`` instead, or from ``anchor`` (int32
+    ``[rows]``), which the round then also writes there. ``packed`` must be
+    zero on entry. ``clear`` (``[slots, rows]`` int64 words no launch reads
+    again) is zeroed.
     """
     rows, num_org = base_logits.shape
     rank = int(latent_table.shape[1])
@@ -162,6 +182,8 @@ def dspark_walk_round(
         tokens,
         packed,
         packed if gathered is None else gathered,
+        tokens if anchor is None else anchor,
+        packed if clear is None else clear,
         rows,
         num_org,
         base_logits.stride(0),
@@ -170,21 +192,31 @@ def dspark_walk_round(
         tp,
         tokens.stride(0),
         column,
+        0 if anchor is None else anchor.stride(0),
+        0 if clear is None else clear.stride(0),
         RANK=rank,
         ROWS=row_tile,
         BLOCK_V=_BLOCK_V,
         BLOCK_K=block_k,
         FROM_GATHER=gathered is not None,
+        FROM_ANCHOR=gathered is None and anchor is not None,
         FINISH=False,
+        CLEAR_SLOTS=0 if clear is None else int(clear.shape[0]),
         num_warps=4,
     )
 
 
 def dspark_walk_finish(
-    tokens: torch.Tensor, gathered: torch.Tensor, *, column: int, tp: int
+    tokens: torch.Tensor,
+    gathered: torch.Tensor,
+    *,
+    column: int,
+    tp: int,
+    clear: torch.Tensor | None = None,
 ) -> None:
     """Write the last round's winner, decoded from ``gathered``, into
-    ``tokens[:, column]``."""
+    ``tokens[:, column]``, then zero ``clear`` (``[slots, rows]`` int64 words,
+    which may hold ``gathered``)."""
     rows = int(tokens.shape[0])
     row_tile = min(64, max(16, triton.next_power_of_2(rows)))
     _dspark_walk_round_kernel[(1, triton.cdiv(rows, row_tile))](
@@ -194,6 +226,8 @@ def dspark_walk_finish(
         tokens,
         gathered,
         gathered,
+        tokens,
+        gathered if clear is None else clear,
         rows,
         0,
         0,
@@ -202,11 +236,15 @@ def dspark_walk_finish(
         tp,
         tokens.stride(0),
         column + 1,
+        0,
+        0 if clear is None else clear.stride(0),
         RANK=16,
         ROWS=row_tile,
         BLOCK_V=_BLOCK_V,
         BLOCK_K=16,
         FROM_GATHER=True,
+        FROM_ANCHOR=False,
         FINISH=True,
+        CLEAR_SLOTS=0 if clear is None else int(clear.shape[0]),
         num_warps=1,
     )

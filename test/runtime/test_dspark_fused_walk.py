@@ -51,40 +51,52 @@ def _reference_walk(base, latent_table, bias_weight, anchor, shards):
 
 
 def _fused_walk(base, latent_table, bias_weight, anchor, shards, reduce_max=False):
-    """Every simulated rank runs its shard; all must agree on the block.
+    """Every simulated rank runs its shard as the drafter does; all must
+    agree on the block.
 
-    The words are exchanged gathered, or reduced with MAX to one per row.
+    The first round reads the anchor and writes it into column 0. The words
+    are exchanged gathered, or reduced in place with MAX to one per row, and
+    the launches leave every rank's words zero for the next block.
     """
     positions, rows, vocab = base.shape
     width = vocab // shards
     device = base.device
     decoded = 1 if reduce_max else shards
     tokens = [
-        torch.zeros((rows, positions + 1), dtype=torch.int32, device=device)
+        torch.full((rows, positions + 1), -1, dtype=torch.int32, device=device)
         for _ in range(shards)
     ]
-    for t in range(shards):
-        tokens[t][:, 0] = anchor
-    gathered = None
+    words = torch.zeros((shards, positions, rows), dtype=torch.int64, device=device)
+    previous = [None] * shards
     for k in range(1, positions + 1):
-        words = []
         for t in range(shards):
-            word = torch.zeros(rows, dtype=torch.int64, device=device)
             dspark_walk_round(
                 base[k - 1, :, t * width : (t + 1) * width],
                 latent_table,
                 bias_weight[t * width : (t + 1) * width],
                 tokens[t],
-                word,
-                gathered,
+                words[t, k - 1],
+                previous[t],
                 column=k,
                 vocab_start=t * width,
                 tp=decoded,
+                anchor=anchor if k == 1 else None,
+                clear=words[t, k - 3 : k - 2] if k >= 3 else None,
             )
-            words.append(word)
-        gathered = torch.stack(words).amax(0) if reduce_max else torch.cat(words)
+        if reduce_max:
+            words[:, k - 1] = words[:, k - 1].amax(0)
+            previous = list(words[:, k - 1])
+        else:
+            previous = [words[:, k - 1].flatten().clone()] * shards
     for t in range(shards):
-        dspark_walk_finish(tokens[t], gathered, column=positions, tp=decoded)
+        dspark_walk_finish(
+            tokens[t],
+            previous[t],
+            column=positions,
+            tp=decoded,
+            clear=words[t, max(0, positions - 2) :],
+        )
+    assert not words.any()
     for t in range(1, shards):
         torch.testing.assert_close(tokens[t], tokens[0], rtol=0, atol=0)
     return tokens[0]
@@ -142,6 +154,23 @@ def test_the_walk_reads_rows_beyond_int32_offsets() -> None:
     expected = _reference_walk(base, latent_table, bias_weight, anchor, 1)
     produced = _fused_walk(base, latent_table, bias_weight, anchor, 1)
     torch.testing.assert_close(produced, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("positions", [1, 2, 3])
+def test_short_blocks_clear_every_word(positions) -> None:
+    vocab, rows = 1024, 3
+    latent_table, bias_weight, gen = _weights(vocab, seed=positions)
+    base = torch.randn(
+        (positions, rows, vocab), generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    anchor = torch.randint(
+        0, vocab, (rows,), generator=gen, device="cuda", dtype=torch.int32
+    )
+
+    expected = _reference_walk(base, latent_table, bias_weight, anchor, 4)
+    for reduce_max in (False, True):
+        produced = _fused_walk(base, latent_table, bias_weight, anchor, 4, reduce_max)
+        assert produced.tolist() == expected.tolist()
 
 
 def test_a_strong_bias_carries_the_chain() -> None:
@@ -257,31 +286,43 @@ def _drafter(vocab: int = 2048, spec: int = 8, num_added: int = 0) -> DSpark:
     return drafter
 
 
-@pytest.mark.parametrize("rows", [5])
-def test_the_drafter_proposes_the_same_block_either_way(rows) -> None:
+def test_the_drafter_proposes_the_same_blocks_either_way() -> None:
+    """Back to back, so the second block runs on the words the first left."""
     drafter = _drafter()
-    gen = torch.Generator(device="cuda").manual_seed(rows)
-    hidden = torch.randn(
-        (rows, drafter.spec_num_tokens - 1, HIDDEN),
-        generator=gen,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    block = torch.randint(
-        0, 2048, (rows, drafter.spec_num_tokens - 1), generator=gen, device="cuda"
-    ).to(torch.int32)
-    block_logits = drafter._block_base_logits(hidden, full_vocab=False)
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    steps = []
+    for rows in (5, 3):
+        hidden = torch.randn(
+            (rows, drafter.spec_num_tokens - 1, HIDDEN),
+            generator=gen,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        # Strided like the drafter's block ids; the anchor is their column 0.
+        block = torch.randint(
+            0, 2048, (rows, drafter.spec_num_tokens), generator=gen, device="cuda"
+        ).to(torch.int32)[:, 1:]
+        steps.append((hidden, block))
+    block_logits = drafter._block_base_logits(steps[0][0], full_vocab=False)
     assert drafter._fused_walk_fits(block_logits)
 
     blocks = {}
     for fused in (False, True):
-        tokens = torch.full(
-            (rows, drafter.spec_num_tokens), -1, dtype=torch.int32, device="cuda"
-        )
-        with patch.object(drafter, "_fused_walk_fits", return_value=fused):
-            blocks[fused] = drafter._sample_block(hidden, block, tokens).tolist()
+        blocks[fused] = []
+        for hidden, block in steps:
+            tokens = torch.full(
+                (block.shape[0], drafter.spec_num_tokens),
+                -1,
+                dtype=torch.int32,
+                device="cuda",
+            )
+            with patch.object(drafter, "_fused_walk_fits", return_value=fused):
+                produced = drafter._sample_block(hidden, block, tokens)
+            blocks[fused].append(produced.tolist())
     assert blocks[True] == blocks[False]
-    assert [row[0] for row in blocks[True]] == block[:, 0].tolist()
+    for produced, (_, block) in zip(blocks[True], steps):
+        assert [row[0] for row in produced] == block[:, 0].tolist()
+    assert not drafter._walk_words.any()
 
 
 @pytest.mark.parametrize("reduced", [True, False])
@@ -308,7 +349,7 @@ def test_each_round_reduces_its_words_or_gathers_them(reduced) -> None:
         patch.object(dspark_module, "dspark_walk_finish") as walk_finish,
         patch.object(dspark_module, "all_gather_single") as gather,
     ):
-        drafter._fused_greedy_walk(block_logits, tokens)
+        drafter._fused_greedy_walk(block_logits, tokens, tokens[:, 0])
 
     decoded = 1 if reduced else 4
     assert walk_finish.call_args.kwargs["tp"] == decoded
