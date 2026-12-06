@@ -24,6 +24,7 @@ the gated norm."""
 
 import pytest
 import torch
+from tokenspeed_kernel._triton import tl, triton
 from utils import assert_no_triton_compile, is_cdna5
 
 if not is_cdna5():
@@ -119,6 +120,38 @@ def test_gate_sigmoids_gate_the_o_projection_bit_for_bit(m, n):
         mv_rmsnorm_gated(core, sigmoids, norm_weight, weight, 1e-5, actual)
     assert torch.equal(actual, expected)
     assert torch.isnan(storage[:, n:]).all()
+
+
+@triton.jit
+def _sigmoid_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    tl.store(out_ptr + offsets, tl.sigmoid(x), mask=mask)
+
+
+def test_gate_sigmoids_match_tl_sigmoid_for_every_bf16_gate():
+    """One-hot rows make the gate columns of the product the weight's own BF16
+    values, so three projections store the sigmoid of every finite BF16."""
+    m, gate_width = 16, _HEADS * _HEAD_DIM
+    patterns = torch.arange(-32768, 32768, dtype=torch.int32, device="cuda")
+    values = patterns.to(torch.int16).view(torch.bfloat16)
+    values = values[torch.isfinite(values.float())]
+    hidden = torch.zeros((m, 7168), dtype=torch.bfloat16, device="cuda")
+    hidden[torch.arange(m), torch.arange(m)] = 1
+    for first in range(0, values.numel(), m * gate_width):
+        chunk = values[first : first + m * gate_width]
+        qkvfab = torch.zeros((6288, 7168), dtype=torch.bfloat16, device="cuda")
+        gate_rows = torch.zeros(gate_width * m, dtype=torch.bfloat16, device="cuda")
+        gate_rows[: chunk.numel()] = chunk
+        qkvfab[_GATE : _GATE + gate_width, :m] = gate_rows.view(gate_width, m)
+        _, projected, sigmoids = _project(hidden, qkvfab)
+        gate = projected[:, _GATE : _GATE + gate_width].contiguous()
+        expected = torch.empty_like(sigmoids)
+        _sigmoid_kernel[(triton.cdiv(gate.numel(), 1024),)](
+            gate, expected, gate.numel(), BLOCK=1024
+        )
+        assert torch.equal(sigmoids.view(torch.int32), expected.view(torch.int32))
 
 
 def test_gated_norm_dense_replays_every_row_count_without_recompiling():
