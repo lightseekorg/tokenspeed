@@ -143,9 +143,10 @@ def _tails(
 def _pack_q(q, packed, group, first, nrows, tid):
     # One 128-bit transaction holds eight BF16 elements. The two KV heads
     # are contiguous in source rows and separated by six rows in the output.
-    head_vectors = 12 * 256 // 8
-    target = packed.iterator + Int64(group) * (144 * 256)
-    for step in cutlass.range_constexpr(9):  # 6 * 12 * 256 / (8 * 256)
+    query_heads = q.shape[1]
+    head_vectors = (query_heads // 2) * 256 // 8
+    target = packed.iterator + Int64(group) * (_GROUP * query_heads * 256)
+    for step in cutlass.range_constexpr(_GROUP * head_vectors // _THREADS):
         vec = tid + step * _THREADS
         row = vec // head_vectors
         a = target + vec * 8
@@ -153,12 +154,15 @@ def _pack_q(q, packed, group, first, nrows, tid):
         if row < nrows:
             src = (
                 q.iterator
-                + (Int64(first) + row) * (24 * 256)
+                + (Int64(first) + row) * (query_heads * 256)
                 + (vec % head_vectors) * 8
             )
             store_words(a, load_words(src, count=4, mutable=True, cache_policy=""))
             store_words(
-                b, load_words(src + 12 * 256, count=4, mutable=True, cache_policy="")
+                b,
+                load_words(
+                    src + head_vectors * 8, count=4, mutable=True, cache_policy=""
+                ),
             )
         else:
             zero = (Uint32(0), Uint32(0), Uint32(0), Uint32(0))
@@ -389,7 +393,7 @@ def _launch(
 
 
 @cache
-def _compile(device_index, position_dtype):
+def _compile(device_index, position_dtype, query_heads):
     # Input tables may be strided views. Counts, row strides, pool extents, and
     # page geometry are runtime arguments even when compiling from a one-row case.
     sym = cute.sym_int64
@@ -424,11 +428,11 @@ def _compile(device_index, position_dtype):
             vector(Int64 if position_dtype == torch.int64 else Int32),
             matrix(),
             vector(Int32),
-            queries(24),
+            queries(query_heads),
             output_matrix(),
             output_matrix(),
             make_fake_tensor(Int32, (sym(), 4), stride=(4, 1), assumed_align=16),
-            queries(144),
+            queries(_GROUP * query_heads),
             Int32(4),
             Int32(2),
             Int32(1),
@@ -457,14 +461,15 @@ def build_qsa_byte_union_and_pack_q(
         page_table: Int32 [requests, pages] physical page IDs. Nonpositive IDs
             denote holes. Live logical pages within a request map to distinct pages.
         cu_q: Int32 [requests + 1] cumulative query row counts on the GPU.
-        q: Aligned contiguous BF16 [rows, 24, 256] queries for two KV heads.
+        q: Aligned contiguous BF16 [rows, Hq, 256] queries, with 16 or 24
+            query heads for two KV heads.
         extend_lens: Host counts whose cumulative sums match cu_q. A group
             contains at most six rows and never crosses a request boundary.
         page_size: Tokens per physical page, a positive multiple of four.
 
     Returns:
         Int32 slots [groups, capacity], int32 reader words [groups, capacity/4],
-        int32 metadata [groups, 4], and BF16 queries [groups, 144, 256].
+        int32 metadata [groups, 4], and BF16 queries [groups, 6 * Hq, 256].
         Each token byte in a reader word contains its query membership bits,
         with the first token in the least significant byte. Metadata contains
         the first row, row count, unique token count and live 128-token tile count.
@@ -502,12 +507,13 @@ def build_qsa_byte_union_and_pack_q(
     if (
         q.device != blocks.device
         or q.dtype != torch.bfloat16
-        or q.shape != (rows, 24, 256)
+        or q.shape not in ((rows, 16, 256), (rows, 24, 256))
         or not q.is_contiguous()
         or q.data_ptr() % 16
     ):
         raise ValueError(
-            "Packed QSA queries require aligned contiguous BF16 [rows,24,256] on the input GPU"
+            "Packed QSA queries must be aligned contiguous BF16 on the input GPU "
+            "with shape [rows, 16 or 24, 256]"
         )
     groups = sum((n + _GROUP - 1) // _GROUP for n in extend_lens)
     capacity = (_GROUP * (4 * topk + 3) + 127) // 128 * 128
@@ -524,10 +530,10 @@ def build_qsa_byte_union_and_pack_q(
     slots = blocks.new_empty((groups, capacity))
     reader_words = blocks.new_empty((groups, capacity // 4))
     meta = blocks.new_empty((groups, 4))
-    packed_q = q.new_empty((groups, 2 * _GROUP * 12, 256))
+    packed_q = q.new_empty((groups, _GROUP * q.shape[1], 256))
     if groups:
         shift = page_size.bit_length() - 1 if page_size & (page_size - 1) == 0 else -1
-        compiled = _compile(blocks.device.index, positions.dtype)
+        compiled = _compile(blocks.device.index, positions.dtype, q.shape[1])
         compiled(
             blocks,
             positions,

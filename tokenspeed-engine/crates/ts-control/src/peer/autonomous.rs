@@ -82,16 +82,14 @@ impl Peer {
             settings.timeouts.quarantine_us.max(0),
             Duration::from_micros(settings.timeouts.push_us.max(0) as u64),
         );
-        if control.reader() {
+        if control.reader() && control.layout.members.len() == 1 {
             let mut sched = scheduler.lock();
-            if !sched.enable_async_device_peer(false) && control.layout.members.len() == 1 {
-                if !sched.enable_async_host_peer() {
-                    return Err(PeerError::Configuration(
-                        "a registered reader requires peer exports",
-                    ));
-                }
-                control.async_host = true;
+            if !sched.enable_async_host_peer() {
+                return Err(PeerError::Configuration(
+                    "a registered reader requires peer exports",
+                ));
             }
+            control.async_host = true;
         }
         let reads = read::Reads::start(transfers.reader, transfers.pusher, READ_CONCURRENCY)?;
         Ok(Self {

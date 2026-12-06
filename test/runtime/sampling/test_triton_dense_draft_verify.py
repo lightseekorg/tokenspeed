@@ -71,6 +71,7 @@ def _backend(
             vocab_size=VOCAB,
             device="cuda",
             spec_reject_draft_prob_threshold=THRESHOLD,
+            enable_packed_verify=False,
         )
     )
     sampling_params = []

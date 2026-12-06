@@ -68,6 +68,7 @@ def _executor(*, enabled, drafter):
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
+            enable_packed_verify=False,
         )
     )
     executor.tree_spec = None

@@ -282,3 +282,27 @@ def test_masked_input_handles_changing_token_counts():
             check_dtype=False,
         )
         torch.testing.assert_close(input_mask, expected_mask)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "table_rows"),
+    [(1, 128), (2, 64), (2, 128), (1, 64)],
+)
+def test_alias_weight_takes_only_its_own_partition(tp_size, table_rows) -> None:
+    """A module aliases another model's table only when the table holds the
+    module's partition: a shard-local lookup would read other tokens' rows
+    from a whole table, and a whole-vocab lookup would read past a shard."""
+    embedding = VocabParallelEmbedding(
+        num_embeddings=128,
+        embedding_dim=4,
+        tp_rank=tp_size - 1,
+        tp_size=tp_size,
+        tp_group=tuple(range(tp_size)),
+    )
+    table = torch.randn(table_rows, 4)
+    if table_rows == 128 // tp_size:
+        embedding.alias_weight(table)
+        assert embedding.weight is table
+    else:
+        with pytest.raises(ValueError, match="other tokens' rows"):
+            embedding.alias_weight(table)

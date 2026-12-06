@@ -73,6 +73,7 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import K3IrisState
 
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.models.kimi_k3 import (
         _AttentionBankPremix,
         _AttnResMixSpec,
@@ -137,6 +138,17 @@ def _kept(owner: str, name: str, initial: Any) -> Any:
     """
     live = globals().get(owner)
     return initial if live is None else vars(live).get(name, initial)
+
+
+def moe_takes_owned_rows(mapping: Mapping) -> bool:
+    """Whether a MoE layer accepts a residual of only this rank's rows."""
+    return (
+        mapping.attn.dp_size == 1
+        and mapping.attn.tp_size == 8
+        and mapping.moe.tp_size == 8
+        and mapping.moe.ep_size == 1
+        and mapping.attn.tp_group == mapping.moe.tp_ep_group
+    )
 
 
 def project_attention_partial(
@@ -273,18 +285,14 @@ class K3AttnComm:
         """Reserve the buffers of the staged all-reduces whose rows their owners mix.
 
         Collective over the attention group, after ``prepare_staged_projection``,
-        whose buffer stages the partials these junctions sum. The MoE output
-        reduces there too, so the attention and MoE groups must be one.
+        whose buffer stages the partials these junctions sum. Only a MoE that
+        takes this rank's rows uses them.
 
         Returns:
             Whether the row junctions serve this group.
         """
         staged = self.staged_projection
-        if (
-            staged is None
-            or self.mapping.attn.tp_size != AttnResRowJunction.RANKS
-            or self.mapping.attn.tp_group != self.mapping.moe.tp_ep_group
-        ):
+        if staged is None or not moe_takes_owned_rows(self.mapping):
             return False
         if self.row_junction is not None:
             if staged[1] > self.row_junction.max_rows:

@@ -1673,7 +1673,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         tmem_capacity = 512
         cvt_stage_cols = mma_tile_k * mma_dtype.width // 32
         self.cvt_stages = (tmem_capacity - tmem_alloc_cols) // cvt_stage_cols
-        self.cvt_stages = min(self.cvt_stages, 8)
+        self.cvt_stages = min(self.cvt_stages, 4 if self.byte_union else 8)
         if cutlass.const_expr(self.byte_union):
             # K0/K1/V0/V1 consume four consecutive conversion stages. The last
             # K and V retirements also signal S-ready and the single P stage free.
@@ -2344,7 +2344,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         lane_store_max = lane_idx < softmax_head_tile
         softmax_dice = (None, None, None)
         # Construct tiled copies
-        # TMEM copies support eight columns per stripe for the 24-head group.
+        # The byte-union softmax uses eight-column TMEM stripes.
         stripe_heads = 8 if self.byte_union else softmax_head_tile
         stripes = softmax_head_tile // stripe_heads
         first_stripe = softmax_copy_group * stripes
@@ -2649,8 +2649,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 else cutlass.Float32(0.0)
                             )
                 elif cutlass.const_expr(self.byte_union):
-                    # The three WGs start at heads 0, 24, and 48. Each four-head slice
-                    # lies within a single query's twelve heads. Unselected
+                    # Each softmax warpgroup owns two queries. Each four-head slice
+                    # belongs to one query for both supported head counts. Unselected
                     # slices retain the zeros written to P before this loop.
                     for start in cutlass.range_constexpr(0, active_columns, 4):
                         member = (softmax_head_offset + start) // self.heads_per_query
