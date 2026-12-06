@@ -74,6 +74,11 @@ class CommBackend(ABC):
         """Broadcast in place when prepared; otherwise let the caller fall back."""
         return False
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        """Collectively prepare a one-hop ``broadcast_from_first_rank`` of up to
+        ``cap_bytes``; False keeps the generic broadcast."""
+        return False
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         """Reduce 1-D int64 ``words`` with MAX over ``group`` in place when a
         model prepared the group's word MAX; False lets the caller run
