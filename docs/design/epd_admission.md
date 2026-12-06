@@ -46,6 +46,7 @@ independently of the send ring.
 [Native encode scheduling][encode-scheduling] · [Encoder embedding cache][encoder-cache]
 
 <a id="1-what-a-slow-encoder-costs-text-today"></a>
+<a id="_1-what-a-slow-encoder-costs-text-today"></a>
 ## What a slow encoder costs text today
 
 The following table summarizes how the current implementation can affect text
@@ -95,6 +96,7 @@ Each item's encoder handshake names a separate room for its physical write.
 [Event loop](event-loop.md) · [Scheduler admission and decode permits](scheduler.md#request-slots-and-active-decode-capacity)
 
 <a id="2-what-p-must-establish-before-d-can-enter"></a>
+<a id="_2-what-p-must-establish-before-d-can-enter"></a>
 ## What P must establish before D can enter
 
 **Reserve embedding bytes before advertising any receive address.** The
@@ -130,6 +132,7 @@ deadlock early PD because that forward requires D's manifest.
 [EPD staging and scheduler submission][event-loop-source]
 
 <a id="3-strict-isolation-on-p-and-d"></a>
+<a id="_3-strict-isolation-on-p-and-d"></a>
 ## Strict isolation on P and D
 
 While E is outstanding, text rounds on both workers must be independent of
@@ -193,6 +196,7 @@ For either variant, measure text latency under mixed load to capture
 contention for shared device and network bandwidth.
 
 <a id="4-bounded-impact-on-p-isolation-on-d"></a>
+<a id="_4-bounded-impact-on-p-isolation-on-d"></a>
 ## Bounded impact on P, isolation on D
 
 This is the implemented early-PD policy. P and D accept their existing
@@ -346,6 +350,7 @@ attempt and its promotion by request ID and PD room.
 [Admission gate][admission-gate] · [Rank readiness protocol][readiness-protocol]
 
 <a id="5-deadlines-retirement-and-verification"></a>
+<a id="_5-deadlines-retirement-and-verification"></a>
 ## Deadlines, retirement, and verification
 
 D's pre-admission deadline starts when D stages the request and uses

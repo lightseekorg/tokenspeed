@@ -13,7 +13,7 @@ Before you enable hardware jobs or run operator tests, prepare the following res
 
 ## Triggers and change selection
 
-The [operator workflow](../.github/workflows/ascend-npu-tests.yml) is defined in `.github/workflows/ascend-npu-tests.yml` and appears as **Ascend NPU Tests** in GitHub Actions. It runs in `lightseekorg/tokenspeed` or the repository identified by the full `owner/repository` value of the `TOKENSPEED_NPU_CI_REPOSITORY` repository variable. Forks must explicitly set that variable.
+The [operator workflow](https://github.com/lightseekorg/tokenspeed/blob/main/.github/workflows/ascend-npu-tests.yml) is defined in `.github/workflows/ascend-npu-tests.yml` and appears as **Ascend NPU Tests** in GitHub Actions. It runs in `lightseekorg/tokenspeed` or the repository identified by the full `owner/repository` value of the `TOKENSPEED_NPU_CI_REPOSITORY` repository variable. Forks must explicitly set that variable.
 
 ### Enable NPU CI in a fork or another allowed repository
 
@@ -277,7 +277,7 @@ For field validation and examples, see [`validate_accuracy` and `validate_perfor
 
 ## Qwen3 model evaluation
 
-The [model workflow](../.github/workflows/ascend-npu-model-tests.yml) in `.github/workflows/ascend-npu-model-tests.yml` runs the separate `test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. The evaluation uses the following settings:
+The [model workflow](https://github.com/lightseekorg/tokenspeed/blob/main/.github/workflows/ascend-npu-model-tests.yml) in `.github/workflows/ascend-npu-model-tests.yml` runs the separate `test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. The evaluation uses the following settings:
 
 | Setting | Value |
 | --- | --- |

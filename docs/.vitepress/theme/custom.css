@@ -304,33 +304,6 @@ body {
   text-transform: none;
 }
 
-.ts-mark {
-  display: inline-flex;
-  flex: 0 0 24px;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 4px;
-}
-
-.ts-mark img {
-  display: block;
-  width: 24px;
-  height: 24px;
-  object-fit: contain;
-}
-
-.dark .ts-mark {
-  padding: 2px;
-  background: #ffffff;
-}
-
-.dark .ts-mark img {
-  width: 20px;
-  height: 20px;
-}
-
 .ts-hero h1,
 .ts-hero-title,
 #ts-hero-title {
@@ -359,54 +332,6 @@ body {
   letter-spacing: normal;
 }
 
-.ts-hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 20px;
-  margin-top: 24px;
-}
-
-.ts-button,
-.ts-button-primary,
-.ts-button-secondary {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  color: var(--ts-link);
-  background: transparent;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.6;
-  text-decoration: none;
-  box-shadow: none;
-}
-
-.ts-button:hover,
-.ts-button-primary:hover,
-.ts-button-secondary:hover {
-  border: 0;
-  color: var(--ts-link-hover);
-  background: transparent;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.ts-hero-signals {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  padding: 0;
-  margin: 20px 0 0;
-  color: var(--ts-secondary);
-  font-size: 14px;
-  line-height: 1.5;
-  list-style: none;
-}
-
 .ts-tasks {
   max-width: 1120px;
   padding: 48px 32px 64px;
@@ -416,16 +341,6 @@ body {
 .ts-section-heading {
   display: block;
   margin: 0 0 24px;
-}
-
-.ts-section-kicker {
-  margin: 0 0 8px;
-  color: var(--ts-secondary);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.5;
-  letter-spacing: normal;
-  text-transform: none;
 }
 
 .ts-home .ts-section-heading h2 {
@@ -474,10 +389,6 @@ body {
   background: transparent;
   box-shadow: none;
   transform: none;
-}
-
-.ts-task-topline {
-  display: none;
 }
 
 .ts-home .ts-task-card h3 {

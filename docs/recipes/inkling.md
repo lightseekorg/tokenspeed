@@ -47,6 +47,10 @@ Pull the AMD container image:
 docker pull lightseekorg/tokenspeed-amd:latest
 ```
 
+After you pull the image, start a container from it with access to the four
+GPUs and the serving port, and open a shell in that container. Run the launch
+and readiness commands in that shell.
+
 ## Launch the server
 
 The commands use the published checkpoint IDs directly, so you don't need to

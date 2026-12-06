@@ -56,6 +56,7 @@ the prefill and encode engines' bootstrap addresses from their handshakes.
 These sockets provide no authentication. Keep them on a trusted network.
 
 <a id="prefilldecode"></a>
+<a id="prefill-decode"></a>
 
 ## Deploy prefill/decode disaggregation
 
@@ -115,6 +116,7 @@ the decode node's output. For the response fields and limitations, see
 [Logprobs](../configuration/api.md#logprobs).
 
 <a id="encodeprefilldecode"></a>
+<a id="encode-prefill-decode"></a>
 
 ## Deploy encode/prefill/decode disaggregation
 

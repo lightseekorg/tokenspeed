@@ -24,6 +24,7 @@ scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
 <a id="1-the-two-attempt-points"></a>
+<a id="_1-the-two-attempt-points"></a>
 ## The two attempt points
 
 The gate counts rounds since the last round that scheduled prefill work
@@ -76,6 +77,7 @@ budget is exhausted. `ServerArgs` refuses the combination. Leaving the gate
 unset preserves the local interval's scheduling and per-request bound.
 
 <a id="2-what-a-rank-votes-with"></a>
+<a id="_2-what-a-rank-votes-with"></a>
 ## What a rank votes with
 
 `Scheduler::ProbePrefillGate` answers two questions, read once per round:
@@ -104,6 +106,7 @@ backlog may therefore wait for ANY even when their own pools have room. Under
 skewed request routing, `any_interval` controls those peers' cadence too.
 
 <a id="3-agreement-without-a-second-collective"></a>
+<a id="_3-agreement-without-a-second-collective"></a>
 ## Agreement without a second collective
 
 `probe_prefill_gate` is called in `EventLoop::dp_round`, and its two booleans
@@ -134,6 +137,7 @@ Without attention DP there is no group to agree with: the same gate runs on
 the rank's own probe, and only its batching effect remains.
 
 <a id="4-what-the-gate-does-not-hold"></a>
+<a id="_4-what-the-gate-does-not-hold"></a>
 ## What the gate does not hold
 
 `allow_prefill=false` skips `scheduleLocalPrefillWork` on the fused role:

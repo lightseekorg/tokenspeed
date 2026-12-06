@@ -196,6 +196,7 @@ reduction for both target and draft; `rl-bitwise` forces fusion off. The
 setting is fixed in each expert plan before warmup and CUDA graph capture.
 
 <a id="alignmenttrainer"></a>
+<a id="alignment-trainer"></a>
 ## Trainer alignment (`alignment.trainer`)
 
 `--logprob-order blockwise-16384` and `blockwise-direct-16384` select

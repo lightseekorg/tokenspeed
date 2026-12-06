@@ -1,4 +1,5 @@
 <a id="experimental-hopper--cuda-129-installation"></a>
+<a id="experimental-hopper-cuda-12-9-installation"></a>
 # Install TokenSpeed on Hopper with CUDA 12.9
 
 This experimental source-install recipe targets H100 and H200 GPUs, CUDA

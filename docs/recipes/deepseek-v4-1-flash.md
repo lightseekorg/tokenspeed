@@ -234,7 +234,7 @@ its token snapshot and commits it only after verification.
 ## Run the GB300 Slurm 1P1D CI {#gb300-slurm-1p1d-ci}
 
 The
-[GB300 Slurm 1P1D EvalScope configuration](../../test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml)
+[GB300 Slurm 1P1D EvalScope configuration](https://github.com/lightseekorg/tokenspeed/blob/main/test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml)
 runs one TP4 prefill engine and one TP4 decode engine on two four-GPU nodes.
 Node 0 also hosts the SMG gateway and the Slurm evaluation client, which
 connects to `127.0.0.1:8000`. Both engines use same-checkpoint DSpark,

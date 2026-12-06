@@ -90,7 +90,7 @@ The GSM8K CI task serves the NVFP4 checkpoint on two B200 GPUs with MTP3 and
 BF16 recurrent state. It enables `--enable-deferred-gdn-state` and requires at
 least 96% accuracy on the GSM8K test split. For the launch and evaluation
 settings, see the
-[GSM8K CI task configuration](../../test/ci/eval/qwen3.8-flash-next-nvfp4-deferred-gdn-evalscope-gsm8k.yaml).
+[GSM8K CI task configuration](https://github.com/lightseekorg/tokenspeed/blob/main/test/ci/eval/qwen3.8-flash-next-nvfp4-deferred-gdn-evalscope-gsm8k.yaml).
 
 ## Start on AMD
 

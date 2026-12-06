@@ -148,6 +148,7 @@ responsibility:
 | How are those decisions applied across tiers? | Plan placement jointly and commit under existing ownership rules. |
 
 <a id="1-separate-checkpoint-production-from-cache-retention"></a>
+<a id="_1-separate-checkpoint-production-from-cache-retention"></a>
 ### Separate checkpoint production from cache retention
 
 The first boundary is between paying to compute a checkpoint and deciding
@@ -217,6 +218,7 @@ components are published, the next question is whether they form an
 executable recovery point.
 
 <a id="2-use-one-dependency-model-for-matching-and-eviction"></a>
+<a id="_2-use-one-dependency-model-for-matching-and-eviction"></a>
 ### Use one dependency model for matching and eviction
 
 Published State is useful only with the attention data needed to resume
@@ -298,6 +300,7 @@ selection are still built per pressure plan; a resident range index does
 not imply a persistent priority queue.
 
 <a id="3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
+<a id="_3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
 ### Use one GDS comparison for retention admission and eviction
 
 Recency alone cannot express the cost of losing a checkpoint. Its value
@@ -559,6 +562,7 @@ priorities. The remaining issue is to realize a chosen loss or migration
 without letting an independent tier decision invalidate another survivor.
 
 <a id="4-commit-device-and-host-changes-in-one-transaction"></a>
+<a id="_4-commit-device-and-host-changes-in-one-transaction"></a>
 ### Commit Device and Host changes in one transaction
 
 Device pressure can often preserve a point on Host; Host pressure can destroy

@@ -22,7 +22,7 @@ Choose the recipe that matches your checkpoint and hardware:
 
 ## Serve Qwen3-0.6B on Ascend NPU {#qwen3-06b-on-ascend-npu}
 
-The [NPU model CI task](../../test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml)
+The [NPU model CI task](https://github.com/lightseekorg/tokenspeed/blob/main/test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml)
 runs unquantized Qwen3-0.6B on one NPU with BF16 weights, paged MHA, eager
 prefill and decode, and greedy sampling. To reproduce this serving
 configuration, follow these steps:

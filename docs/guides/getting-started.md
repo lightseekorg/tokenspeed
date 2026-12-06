@@ -88,6 +88,13 @@ python -m pip install --upgrade tokenspeed \
   --extra-index-url https://lightseek.org/whl/nightly
 ```
 
+If you use `uv`, run the equivalent command:
+
+```bash
+uv pip install --upgrade tokenspeed \
+  --index https://lightseek.org/whl/nightly
+```
+
 Each TokenSpeed nightly uses a `.postYYYYMMDD` version and depends on the exact
 same-date `tokenspeed-kernel` nightly. To select a particular date, pin its
 version. This example selects September 30, 2026:
