@@ -60,16 +60,9 @@ def geometry(batch, heads, page_size):
 
 @pytest.mark.parametrize("heads", [1, 2, 4, 8, 16, 32, 64])
 @pytest.mark.parametrize("batch,page_size", [(1, 64), (32, 64), (2, 128)])
-@pytest.mark.parametrize("legacy_flag", [None, "0", "1"])
-def test_supported_geometry_ignores_legacy_flag(
-    monkeypatch, heads, batch, page_size, legacy_flag
-):
+def test_supported_geometry(monkeypatch, heads, batch, page_size):
     op = Mock()
     monkeypatch.setattr(adapter, "_packed_op", lambda: op)
-    if legacy_flag is None:
-        monkeypatch.delenv("TOKENSPEED_NPU_PACKED_FIA", raising=False)
-    else:
-        monkeypatch.setenv("TOKENSPEED_NPU_PACKED_FIA", legacy_flag)
     assert (
         adapter.packed_mla_decode_op(*geometry(batch, heads, page_size), 1048576) is op
     )
@@ -188,7 +181,6 @@ def test_registered_handler_updates_only_lengths(monkeypatch):
 )
 @pytest.mark.parametrize("return_lse", [False, True])
 def test_packed_graph_live_updates(monkeypatch, batch, heads, page_size, return_lse):
-    import torch_npu
     from tokenspeed_kernel_npu.ops.mla import mla_decode_with_kvcache
 
     assert adapter._packed_op() is not None, "packed op and graph handler are required"

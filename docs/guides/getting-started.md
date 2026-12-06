@@ -200,11 +200,13 @@ Verify the installation from the same activated environment:
 ```bash
 python -m pip check
 tokenspeed env
-tokenspeed serve --help
+python -m tokenspeed.runtime.entrypoints.engine --help
 ```
 
 All three commands should exit successfully. `tokenspeed env` prints the
-runtime environment, and `tokenspeed serve --help` prints the server options.
+runtime environment, and the engine module command prints the full server
+parameters. By contrast, `tokenspeed serve --help` prints only the launcher's
+`--headless` option, not the full server parameter list.
 
 <a id="launch"></a>
 ## Launch a server

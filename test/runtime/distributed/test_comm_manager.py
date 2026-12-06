@@ -78,7 +78,7 @@ def worker_fn(
 ):
     try:
         _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_size)
-    except Exception as e:
+    except Exception:
         import traceback
 
         error_dict[rank] = traceback.format_exc()

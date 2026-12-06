@@ -453,7 +453,7 @@ solutions by kernel and coverage:
 | Solution | Kernel | Covers |
 | --- | --- | --- |
 | `triton` | one launch that also assembles the query | absorbed, dense cache, full write; on NVIDIA up to 32768 token-heads (past that the composite is faster), on AMD any size (faster at every size measured) |
-| `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native cache |
+| `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native or packed MXFP8 cache |
 
 A GLM DSA decode round or prefill chunk
 (`GlmDsaSparseAttentionMixin._absorbing_prologue`) runs the `triton` MLA

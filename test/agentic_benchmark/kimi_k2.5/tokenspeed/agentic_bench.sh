@@ -11,7 +11,7 @@ pip install "evalscope[perf] @ git+https://github.com/modelscope/evalscope.git@$
 
 # Note: Only 71 conversations can be built
 [ -f agentic_dataset.json ] || python3 build_swe_smith_dataset.py \
-    --model moonshotai/Kimi-K2.5 \
+    --model-path moonshotai/Kimi-K2.5 \
     --first-turn-length 50000 \
     --subsequent-turn-length 800 \
     --min-turns 10 \

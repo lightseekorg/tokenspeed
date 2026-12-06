@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Ascend graph-safe sampling primitives provided by flash-npu-kernel."""
+"""Ascend graph-safe sampling primitives provided by flash_ops."""
 
 from __future__ import annotations
 

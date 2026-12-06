@@ -18,9 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Transfer planning over the ranks' cache layouts, ported from the Python
-//! PD planner (`pd/cache_protocol.py`, `pd/transfer_plan.py` and the
-//! Mooncake prefill planning).
+//! Transfer planning over the ranks' cache layouts.
 //!
 //! * [`contract`]: a rank's cache transfer contract, as the wire carries it.
 //! * [`manifest`]: one request's blocks per group, read off the scheduler's

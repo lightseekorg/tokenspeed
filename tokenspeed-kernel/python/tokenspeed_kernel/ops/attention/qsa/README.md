@@ -183,7 +183,7 @@ before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
 
-FlashInfer 0.7.6rc1 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
+FlashInfer 0.7.6 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
 It consumes the logical candidate metadata shared with BF16 QSA and reads the
 packed cache through HND views. For D256 FlatKV, every K and V head holds
 128 E2M1 payload bytes followed by its 16 token-major E4M3 scale bytes. With

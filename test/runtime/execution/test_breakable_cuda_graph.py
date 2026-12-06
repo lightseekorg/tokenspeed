@@ -1,10 +1,8 @@
-"""Unit tests for the breakable CUDA graph core (Phase 1).
+"""Unit tests for breakable CUDA graph capture and prefill-graph setup.
 
-Captures a tiny ``Linear -> eager break -> Linear`` forward with
-:class:`BreakableCapture`, mutates the static input buffer, replays, and asserts
-the replayed output matches an eager recompute. This exercises the load-bearing
-invariants in isolation -- segment splitting, the eager break handoff, shared
-mempool address stability -- without touching the model or the hot path.
+Covers eager-break handoffs, static input and context rebinding, tuple and
+tensor-bundle outputs, shared storage across bucketed captures, padding cleanup,
+and prefill token-bucket and token-limit resolution.
 """
 
 import contextlib

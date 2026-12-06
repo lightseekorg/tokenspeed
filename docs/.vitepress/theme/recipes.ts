@@ -861,7 +861,7 @@ export const recipes: Recipe[] = [
             label: "Docker image",
             help: "Run in the published container instead of an existing environment.",
             default: "off",
-            on: { setup: ["docker pull lightseekorg/tokenspeed:latest"] }
+            on: { setup: ["docker pull lightseekorg/tokenspeed:tml"] }
           }
         ],
         verify: readiness,
@@ -897,7 +897,7 @@ export const recipes: Recipe[] = [
             label: "Docker image",
             help: "Run in the published container instead of an existing environment.",
             default: "off",
-            on: { setup: ["docker pull lightseekorg/tokenspeed-amd:latest"] }
+            on: { setup: ["docker pull lightseekorg/tokenspeed-amd:tml"] }
           }
         ],
         verify: readiness,
@@ -1674,7 +1674,7 @@ export const recipes: Recipe[] = [
         ],
         verify: "curl --fail http://<node0-host>:8000/readiness",
         notes: [
-          "Use target revision f40a3a29 (BF16), 21052137 (FP8), or 81a5ab6b (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 8d26c952.",
+          "Use target revision 06641076 (BF16), deac7918 (FP8), or 0d20e203 (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 163b276b.",
           "Don't set --reasoning-parser or --tool-call-parser."
         ],
         section: "start-and-verify-the-nvidia-replica"

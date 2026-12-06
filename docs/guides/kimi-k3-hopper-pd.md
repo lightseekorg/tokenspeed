@@ -42,9 +42,10 @@ on H100 or H200.
 - Install the matching FlashKDA package for `--kda-backend flashkda`. The
   FlashKDA backend selects the prefill scan, while KDA decode and verify use
   the platform-selected kernels.
-- Install `tokenspeed-scheduler>=0.1.27` for the prefill role's decode-slot
-  reserve and the PD lifecycle counters. Rebuild the scheduler from this
-  checkout when testing before the matching wheel is published.
+- Build `tokenspeed-engine` from this checkout so its integrated scheduler
+  includes the prefill role's decode-slot reserve and PD lifecycle counters.
+  The standard dependency recipe below builds them together; no separate
+  `tokenspeed-scheduler` installation is required.
 - Use a DeepEP build that provides the legacy `Buffer` API with BF16
   low-latency support for the checkpoint's latent width and top-k. The
   standard K3 geometry is 3584 latent dimensions, top-k 16, and 896 experts:
@@ -84,8 +85,8 @@ engine launcher; they are not complete launcher commands.
    bash test/ci_system/install_deps.sh
    ```
 
-   The recipe rebuilds the checkout's kernel and scheduler packages. It does
-   not start the P, D, or SMG services.
+   The recipe rebuilds the checkout's kernel and engine, including the
+   integrated scheduler. It does not start the P, D, or SMG services.
 
 2. In the existing engine launcher, add the following common arguments to both
    the P and D configurations. Replace `<K3_MODEL_PATH>` with the MXFP4 K3
@@ -327,7 +328,7 @@ names.
 1. From the repository root, run the existing cache-transfer and model tests:
 
    ```bash
-   PYTHONPATH=python:tokenspeed-kernel/python:tokenspeed-scheduler/python:test \
+   PYTHONPATH=python:tokenspeed-kernel/python:test \
    python -m pytest -q \
      test/runtime/distributed/test_cache_pd_contract.py \
      test/runtime/test_cli_config_compat.py \
@@ -349,7 +350,7 @@ names.
 3. From the repository root, run the existing K3 DSpark and capture tests:
 
    ```bash
-   PYTHONPATH=python:tokenspeed-kernel/python:tokenspeed-scheduler/python:test \
+   PYTHONPATH=python:tokenspeed-kernel/python:test \
    python -m pytest -q \
      test/runtime/test_kimi_k3_config.py \
      test/runtime/test_kimi_k3_eagle3.py \

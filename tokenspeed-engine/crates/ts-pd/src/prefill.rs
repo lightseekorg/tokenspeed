@@ -1598,9 +1598,8 @@ impl PrefillOutbox {
     }
 
     /// The staged remote decode's device prerequisites are met: send each
-    /// prompt's KV to its destinations (`HostPrefillPeer.execute`). A room
-    /// that streams layerwise already sends; it only gets its bootstrap
-    /// payload.
+    /// prompt's KV to its destinations. A room that streams layerwise already
+    /// sends; it only gets its bootstrap payload.
     pub fn hand_over_remote_decode(&self) -> Result<(), String> {
         let rows = self.staged.take()?;
         for (index, rid) in rows.request_ids.iter().enumerate() {
@@ -1661,9 +1660,9 @@ impl PrefillOutbox {
     }
 
     /// Layerwise streaming: arm one chunk per extend row of the forward the
-    /// plan launches whose request has a destination, ahead of the forward
-    /// (`HostPrefillPeer.prepare_prefill`). Every row is planned before any
-    /// is armed, and the forward's producer steps are counted once.
+    /// plan launches whose request has a destination, ahead of the forward.
+    /// Every row is planned before any is armed, and the forward's producer
+    /// steps are counted once.
     pub fn arm_layerwise(&self, forward: &BatchRows) -> Result<(), String> {
         let Some(layerwise) = &self.shared.layerwise else {
             return Ok(());
@@ -1688,9 +1687,8 @@ impl PrefillOutbox {
         Ok(())
     }
 
-    /// A request's KV is written: send it to its destinations
-    /// (`add_transfer_request`), or, for a room streaming layerwise, give its
-    /// final chunk the bootstrap payload.
+    /// A request's KV is written: send it to its destinations or, for a room
+    /// streaming layerwise, give its final chunk the bootstrap payload.
     fn send(
         &self,
         rid: &str,

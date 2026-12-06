@@ -35,10 +35,10 @@ interactivity is InferenceX's per-user output speed (1/ITL).
 | Component | Revision |
 | --- | --- |
 | TokenSpeed | measured at `bb58198f6` with #3854 |
-| Base image | `lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.6.18` |
-| FlashInfer, SMG gateway, Mooncake, MLA | as pinned by TokenSpeed at that commit |
+| Base image | `lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.7.6` |
+| FlashInfer, SMG gateway, Mooncake, MLA | as pinned by the current checkout |
 | InferenceX | [SemiAnalysisAI/InferenceX](https://github.com/SemiAnalysisAI/InferenceX) `1f60c15b5aefe948b7fdc60898b439831413d299` |
-| AIPerf | [SemiAnalysisAI/aiperf](https://github.com/SemiAnalysisAI/aiperf) `89b21867872a5bbc4b0676bf5005c404da5e9f94` + `aiperf-smg-routing-key-source.patch` |
+| AIPerf | [SemiAnalysisAI/agentx-harness](https://github.com/SemiAnalysisAI/agentx-harness) `89b21867872a5bbc4b0676bf5005c404da5e9f94` + `aiperf-smg-routing-key-source.patch` |
 | Model | `nvidia/Kimi-K3-NVFP4` `b2428a0b83a8b712ff2e1a8448a103d4175341f1` |
 | Draft model | `lightseekorg/kimi-k3-eagle3-mla` `4c48d2bb72134094340067e3012ebe0e822fac37` |
 | Trace | `semianalysisai/cc-traces-weka-062126` `23f152f6f0f9399a85901b89a6458def0ef16729` |
@@ -58,7 +58,7 @@ the image every node runs:
 ```bash
 SHARED=/path/to/shared
 srun --jobid=YOUR_HELD_JOB_ID --overlap --nodes=1 --ntasks=1 --pty \
-  --container-image=lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.6.18 \
+  --container-image=lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.7.6 \
   --container-mounts="$SHARED:$SHARED" --container-remap-root --no-container-mount-home \
   --container-save="$SHARED/tokenspeed-agentx.sqsh" bash
 ```
@@ -99,7 +99,7 @@ CLIENT_ROOT=/path/to/shared/agentx-client
 mkdir -p "$CLIENT_ROOT"
 git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferencex"
 git -C "$CLIENT_ROOT/inferencex" checkout 1f60c15b5aefe948b7fdc60898b439831413d299
-git clone https://github.com/SemiAnalysisAI/aiperf.git "$CLIENT_ROOT/aiperf"
+git clone https://github.com/SemiAnalysisAI/agentx-harness.git "$CLIENT_ROOT/aiperf"
 git -C "$CLIENT_ROOT/aiperf" checkout 89b21867872a5bbc4b0676bf5005c404da5e9f94
 git -C "$CLIENT_ROOT/aiperf" apply \
   "$SOURCE_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed_agentx/aiperf-smg-routing-key-source.patch"

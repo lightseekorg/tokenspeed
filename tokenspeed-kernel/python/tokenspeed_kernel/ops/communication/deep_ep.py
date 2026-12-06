@@ -214,11 +214,11 @@ class DeepEPBuffer:
             )
 
         # Calculate num_qps_per_rank consistently with DeepEP examples:
-        # refer: https://github.com/deepseek-ai/DeepEP/blob/main/tests/test_internode.py#L235
+        # refer: https://github.com/deepseek-ai/DeepEP/blob/567632dd59810d77b3cc05553df953cc0f779799/tests/test_internode.py#L323-L329
         if deepep_mode == DeepEPMode.normal:
             num_qps_per_rank = Buffer.num_sms
         elif deepep_mode == DeepEPMode.low_latency:
-            # refer: https://github.com/deepseek-ai/DeepEP/blob/main/tests/test_low_latency.py#L176
+            # refer: https://github.com/deepseek-ai/DeepEP/blob/567632dd59810d77b3cc05553df953cc0f779799/tests/test_low_latency.py#L264
             num_qps_per_rank = num_experts // group.size()
         elif deepep_mode == DeepEPMode.auto:
             # low-latency and normal mode all need run
@@ -613,8 +613,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         super().__init__(**kwargs)
 
         """
-        num_max_dispatch_tokens_per_rank: the actual batch size in the decoding engine should be less than 256
-        https://github.com/deepseek-ai/DeepEP?tab=readme-ov-file#example-use-in-inference-decoding
+        num_max_dispatch_tokens_per_rank bounds each low-latency dispatch.
+        See DeepEP's inference-decoding example:
+        https://github.com/deepseek-ai/DeepEP/blob/567632dd59810d77b3cc05553df953cc0f779799/README.md#example-use-in-inference-decoding
         """
         self.return_recv_hook = return_recv_hook
         self.use_fp8 = use_fp8

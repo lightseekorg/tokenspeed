@@ -89,8 +89,8 @@ pub fn is_registration(frames: &[Bytes]) -> bool {
         .is_some_and(|header| header.as_ref() == b"None")
 }
 
-/// A registration's reply route, readable even when its layout is rejected
-/// (`KVArgsRegisterInfo.route_header_from_zmq`): endpoint, port, cache identity.
+/// A registration's reply route, readable even when its layout is rejected:
+/// endpoint, port, cache identity.
 pub fn registration_route(frames: &[Bytes]) -> Result<(String, u16, String), WireError> {
     if !matches!(frames.len(), 9 | 10) || !is_registration(frames) {
         return Err(error("CachePD slab registration requires 9 or 10 frames"));
@@ -206,7 +206,7 @@ pub fn preallocation_frames(room: u64, cache_id: &str, manifest: Option<&[u8]>) 
     ]
 }
 
-/// A pre-allocation's room and cache identity (`TransferInfo.route_header_from_zmq`).
+/// A pre-allocation's room and cache identity.
 pub fn preallocation_route(frames: &[Bytes]) -> Result<(u64, String), WireError> {
     if frames.len() != 3 {
         return Err(error("CachePD pre-allocation requires exactly 3 frames"));

@@ -410,13 +410,6 @@ class InklingAttnBackend(AttentionBackend):
         # The streams' device tables for the post-verify commit, rebuilt after a registration.
         self._commit_tables: list[InklingCommitTable] | None = None
 
-    @property
-    def _inner_max_context_len(self) -> int:
-        # Router and bare leaf both expose it (a property raising
-        # AttributeError here would fall through to __getattr__ and surface
-        # as a confusing "inner has no _inner_max_context_len").
-        return self.inner.max_context_len
-
     def __getattr__(self, name: str) -> Any:
         # Guard `inner` so a half-constructed wrapper raises AttributeError instead of recursing.
         if name == "inner":

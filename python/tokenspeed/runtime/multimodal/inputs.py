@@ -241,9 +241,6 @@ class MultimodalDataItem(msgspec.Struct, eq=False, kw_only=True, array_like=True
             _MM_PAD_BASE + modality_offset + (self.hash % _MM_PAD_HASH_SLOTS)
         )
 
-    def is_modality(self, modality: Modality) -> bool:
-        return self.modality == modality
-
 
 class MultimodalInputs(msgspec.Struct, eq=False, kw_only=True, array_like=True):
     mm_items: list[MultimodalDataItem]
@@ -261,18 +258,6 @@ class MultimodalInputs(msgspec.Struct, eq=False, kw_only=True, array_like=True):
     def ensure_pad_values(self) -> None:
         for item in self.mm_items:
             item.set_pad_value()
-
-    def publish_shm_features(self) -> None:
-        for item in self.mm_items:
-            if isinstance(item.feature, torch.Tensor):
-                item.feature_shm = ShmTensorHandle.publish(item.feature)
-                item.feature = None
-
-    def attach_shm_features(self) -> None:
-        """Open every pending handle before peers may consume and unlink it."""
-        for item in self.mm_items:
-            if item.feature_shm is not None:
-                item.feature_shm.attach()
 
     def release_shm_features(self) -> None:
         for item in self.mm_items:

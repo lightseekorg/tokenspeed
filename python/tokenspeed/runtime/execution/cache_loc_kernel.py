@@ -157,7 +157,6 @@ def fused_decode_input_prep_kernel(
     pool_idx = tl.load(req_pool_indices_ptr + req_idx)
     cache_start = tl.load(valid_cache_lengths_ptr + pool_idx)
 
-    # seq_lens[req_idx] = cache_start + uniform_input_length
     tl.store(seq_lens_out_ptr + req_idx, cache_start + uniform_input_length)
 
     output_offset = req_idx * uniform_input_length

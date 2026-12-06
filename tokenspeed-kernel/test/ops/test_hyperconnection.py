@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.residual import (
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture
-from tokenspeed_kernel.registry import KernelRegistry
 from utils import assert_no_triton_compile, is_cdna4
 
 pytestmark = pytest.mark.skipif(

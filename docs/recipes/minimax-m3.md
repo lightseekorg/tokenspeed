@@ -107,9 +107,10 @@ backend with `--attention-backend` and run with `--disable-kvstore`.
 - This checkpoint's `block_size` is 8, and a DSpark `block_size` is the drafted
   token count, so launch it with `--speculative-num-steps 8` and
   `--speculative-num-draft-tokens 9`: the verify window is one anchor row plus
-  eight draft queries. Startup checks both widths against the checkpoint, so a
-  mismatched launch fails fast instead of drafting a wrong-width block. For more
-  information about the DSpark and DFlash conventions, see
+  eight draft queries. Startup requires the verify window to be one token wider
+  than the draft block and rejects draft blocks longer than the checkpoint's;
+  shorter draft blocks are also supported. For more information about the DSpark
+  and DFlash conventions, see
   [Block drafters](../configuration/speculative-decoding.md#block-drafters).
 - The draft writes its key-value (KV) entries at the target's cache locations
   and shares the target's page table, so it inherits the target's 128-token MSA

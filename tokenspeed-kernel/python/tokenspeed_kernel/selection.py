@@ -765,15 +765,16 @@ def select_kernel(
 ) -> SelectedKernel:
     """Select the best kernel for an operation.
 
-    On first call for a given (family, mode, format_signature, platform, traits,
-    solution) combination, runs the full selection pipeline. Subsequent calls
-    with the same arguments return the cached result — a single dict lookup.
+    On first call for a given combination of family, mode, format signature,
+    platform architecture, features, traits, solution, and layout-matching
+    policy, runs the full selection pipeline. Subsequent calls with the same
+    arguments return the cached result — a single dict lookup.
 
     Args:
         family: Operator family (e.g., "attention")
-        mode: Operator mode (e.g., "decode")
+        mode: Operator mode (e.g., "mha_decode_with_kvcache")
         format_signature: Role-indexed tensor format signature
-        features: Required operator features (e.g., {"paged"})
+        features: Required operator features (e.g., {"cuda_graph"})
         platform: Hardware to match (auto-detected if None)
         traits: Op-specific trait values that affect kernel applicability
                (e.g., {"head_dim": 128, "num_kv_heads": 8})
@@ -951,20 +952,22 @@ def explain_selection(
 
     Example output::
 
-        Op: attention.decode (bfloat16)
-        Platform: NVIDIA H100 (sm_90)
+        Op: attention.mha_decode_with_kvcache (k_cache=dense[storage=torch.bfloat16], q=dense[storage=torch.bfloat16], v_cache=dense[storage=torch.bfloat16])
+        Platform: NVIDIA B200 (10.0)
         Solution: any
         Override: none
         Ranking: lex (oracle, priority); higher wins
 
-        Candidates (3 matched, 5 registered):
-          1. flashinfer_decode  [SELECTED]
-             ora=16 pri=14
-          2. triton_decode
-             ora=10 pri=10
+        Candidates (2 matched, 5 registered):
+          1. flashinfer_trtllm_mha_decode_with_kvcache  [SELECTED]
+             ora=10 pri=12
+             registration: tokenspeed_kernel.ops.attention.mha.flashinfer
+          2. triton_mha_decode_with_kvcache
+             ora=10 pri=4
+             registration: tokenspeed_kernel.ops.attention.mha.triton
 
         Filtered out:
-          - aiter_decode: vendor mismatch (requires amd)
+          - gluon_mha_decode_gfx950: vendor mismatch (requires amd)
     """
     platform = platform or current_platform()
     registry = KernelRegistry.get()

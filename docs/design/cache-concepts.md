@@ -463,12 +463,14 @@ below). Physical geometry (LCM packing, storage counts, bytes) is confined
 to the scheduler's cache/allocator layer; scheduling, FSM, and
 config-consuming code must not reason about it.
 
-**The identifier `page_size` must not appear anywhere in
-`tokenspeed-scheduler`.** The scheduler has no kernel pages and no row
-geometry — its only slot-span word is `block_granularity`. A `page_size`
-showing up there means a paged-KV concept is leaking across the boundary;
-name it `block_granularity` (generic span), `prefix_granularity` (identity
-span), or keep it on the Python side where the page actually exists.
+**The identifier `page_size` must not appear in production scheduler code or
+bindings.** The scheduler has no kernel pages and no row geometry — its only
+slot-span word is `block_granularity`. A `page_size` showing up there means a
+paged-KV concept is leaking across the boundary; name it `block_granularity`
+(generic span), `prefix_granularity` (identity span), or keep it on the Python
+side where the page actually exists. Standalone benchmark workload structs may
+use `page_size` as their input spelling, but convert it to those scheduler
+fields before constructing `SchedulerConfig`.
 
 **Nor does the word "paged" belong in cache-group type names, on either
 side of the bridge.** A cache group is not necessarily paged: a snapshot
@@ -3274,9 +3276,11 @@ and nothing outside the cache layer enumerates LCM block ids.
 Enforced:
 
 * the identifiers `page_size`, `rows_per_page`, and `entry_stride_tokens`
-  are grep-zero across `tokenspeed-scheduler` (csrc, tests, python bindings)
-  — the slot span is spelled `block_granularity` everywhere, and
-  `CacheGroupConfig` carries it as its only span field;
+  are grep-zero across production scheduler sources and bindings — the slot
+  span is spelled `block_granularity` everywhere, and `CacheGroupConfig`
+  carries it as its only span field. The standalone benchmark workload
+  configs retain `page_size` as an input shorthand and fold it into
+  `prefix_granularity` and `block_granularity` at the scheduler boundary;
 * a history group's `block_granularity` is required and explicit: every
   paged group states its span, with no zero-means-default fallback, and the
   coordinator asserts a positive divisor of P at construction; a `state`
@@ -3356,10 +3360,9 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
   a span — asking such a group for `page_size` or `block_granularity` is a
   `TypeError`, since it has no rows.
 * `CacheGroupSpec.__post_init__` shape-checks spec geometry at construction:
-  `history` declares positive row geometry, `state` declares none and
-  `full_history`, and each family is held to its shape and retention. The
-  C++ `CacheGroupConfig::Validate` refuses a sliding `State` group at the
-  bridge.
+  `full_history` and `sliding_window` declare positive row geometry, `state`
+  declares none, and each kind is held to its shape and retention. The C++
+  `CacheGroupConfig::Validate` refuses a sliding `State` group at the bridge.
 * Group consumption is claimed positively, from one declaration: each
   consumer takes exactly the delivered `block_tables` entries for the
   groups it serves. The router builds a leaf for each claimed attention

@@ -101,7 +101,7 @@ def _empty_kv(dtype: torch.dtype) -> torch.Tensor:
     sentinel = torch.full(
         (NUM_PAGES, TOTAL_DIM), 7.5, device="cuda", dtype=torch.bfloat16
     )
-    return sentinel.to(dtype) if dtype == torch.float8_e4m3fn else sentinel.to(dtype)
+    return sentinel.to(dtype)
 
 
 def _torch_set_reference(kv: torch.Tensor, loc, k_nope, k_rope) -> torch.Tensor:

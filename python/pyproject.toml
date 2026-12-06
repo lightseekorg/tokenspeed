@@ -42,7 +42,6 @@ dependencies = [
     # resolver and the CI install retry loop handles it.
     "aiohttp>=3.9",
     "compressed-tensors",
-    "dill",
     "einops",
     "fastapi",
     "hf_transfer",

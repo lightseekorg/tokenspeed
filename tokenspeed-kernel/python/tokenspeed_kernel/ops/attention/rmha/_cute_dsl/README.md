@@ -133,7 +133,7 @@ block-sparse wrapper options therefore fails explicitly.
 External runtime requirements are `tokenspeed-fa4`, PyTorch with CUDA, CUDA
 Python, NVIDIA CuTe/CUTLASS DSL, and the `quack` namespace provided by
 `tokenspeed-quack` through `tokenspeed-fa4`. This copy tracks the in-tree
-`tokenspeed-fa4` pin in `requirements/cuda-thirdparty.txt` (currently
+`tokenspeed-fa4` pin in `tokenspeed-kernel/python/requirements/cuda-thirdparty.txt` (currently
 `4.0.0.post20260923`). Execution requires a Blackwell SM100/SM110 GPU.
 
 ## Decode-specialized kernel

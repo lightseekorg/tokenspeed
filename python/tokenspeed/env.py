@@ -44,7 +44,6 @@ PACKAGE_LIST = [
     "aiohttp",
     "apache-tvm-ffi",
     "compressed-tensors",
-    "dill",
     "einops",
     "fastapi",
     "flashinfer-cubin",
@@ -96,6 +95,7 @@ PACKAGE_LIST = [
     "tokenspeed-scheduler",
     "tokenspeed-smg",
     "tokenspeed-triton",
+    "tokenspeed-xgrammar",
     "torch",
     "torch-npu",
     "torch_memory_saver",
@@ -106,7 +106,6 @@ PACKAGE_LIST = [
     "uv",
     "uvicorn",
     "viztracer",
-    "xgrammar",
 ]
 
 

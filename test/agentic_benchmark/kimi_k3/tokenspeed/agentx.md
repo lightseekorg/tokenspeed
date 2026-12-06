@@ -20,7 +20,7 @@ git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferen
 git -C "$CLIENT_ROOT/inferencex" checkout ebedc2bbac4ff3e51ea9acb1f95093d017162809
 git -C "$CLIENT_ROOT/inferencex" apply \
   "$SOURCE_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed/inferencex-tokenspeed-metrics.patch"
-git clone https://github.com/SemiAnalysisAI/aiperf.git "$CLIENT_ROOT/aiperf"
+git clone https://github.com/SemiAnalysisAI/agentx-harness.git "$CLIENT_ROOT/aiperf"
 git -C "$CLIENT_ROOT/aiperf" checkout 754356e9a39acc6cc6afb242d123bb57c3fb6f75
 # AIPerf #1540 fixes child-branch cleanup when the replay stops.
 for commit in 556293ec52a7fd57f0221255ecf2de2f6a9eb363 e84e5edd1ab6f660eb5d9eb7e3c5d24124f3b6a7; do

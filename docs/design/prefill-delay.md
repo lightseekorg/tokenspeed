@@ -69,12 +69,13 @@ disaggregated launch.
 An incomplete pair raises `ValueError` at the property as well as during
 startup validation, including after programmatic configuration changes.
 
-The gate also cannot be combined with `--prefill-decode-interval` (the local
-policy for [fused prefill and decode scheduling](scheduler.md#33-fused--one-engine-everything-local)).
+The gate also cannot be combined with `--prefill-decode-interval` or
+`--prefill-decode-min-interval` (the local policies for
+[fused prefill and decode scheduling](scheduler.md#33-fused--one-engine-everything-local)).
 A local interval could close a rank's prefill after the group opens a window,
 breaking alignment; the group gate could also hold a prompt whose local delay
-budget is exhausted. `ServerArgs` refuses the combination. Leaving the gate
-unset preserves the local interval's scheduling and per-request bound.
+budget is exhausted. `ServerArgs` refuses either combination. Leaving the gate
+unset preserves the local intervals' scheduling and delay bounds.
 
 <a id="2-what-a-rank-votes-with"></a>
 <a id="_2-what-a-rank-votes-with"></a>

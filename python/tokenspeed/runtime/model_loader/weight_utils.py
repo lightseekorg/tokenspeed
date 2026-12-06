@@ -455,7 +455,7 @@ def filter_files_not_needed_for_inference(hf_weights_files: list[str]) -> list[s
     """
     Exclude files that are not needed for inference.
 
-    See https://github.com/huggingface/transformers/blob/v4.34.0/src/transformers/trainer.py#L227-L233
+    See https://github.com/huggingface/transformers/blob/v5.12.0/src/transformers/trainer.py#L243-L249
     """
     blacklist = [
         "training_args.bin",

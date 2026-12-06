@@ -1163,8 +1163,6 @@ def _shared_block(
     row sums and the value product's operand load them in their layouts."""
     HB: gl.constexpr = head_block(mb.plan)
     nw: gl.constexpr = gl.num_warps()
-    mma: gl.constexpr = _layouts(nw, HB)[0]
-    row_sum: gl.constexpr = _layouts(nw, HB)[3]
     # This block's keys have landed in this lane (its values and the next
     # keys, the two newest groups, may run: the values land during the
     # scores); the barrier makes every lane's copies visible.

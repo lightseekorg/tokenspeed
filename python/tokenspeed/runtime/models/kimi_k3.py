@@ -72,10 +72,7 @@ from tokenspeed_kernel.ops.activation.triton import (
     sigmoid_mul,
 )
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
-from tokenspeed_kernel.ops.attention.mla import (
-    mla_normalize_project_query,
-    validate_mla_query_projection,
-)
+from tokenspeed_kernel.ops.attention.mla import mla_normalize_project_query
 from tokenspeed_kernel.ops.communication import allreduce_fusion_lane
 from tokenspeed_kernel.ops.communication.flashinfer import get_flashinfer_moe_alltoall
 from tokenspeed_kernel.ops.communication.peer_weights import (
@@ -560,19 +557,6 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
             prefix=prefix,
             reduce_attn_results=reduce_attn_results,
         )
-
-        if (
-            self.use_output_gate
-            and self.q_b_proj.weight.dtype not in _FP8_WEIGHT_DTYPES
-        ):
-            validate_mla_query_projection(
-                self.fused_qk_layernorm.weight_q_a,
-                self.fused_qk_layernorm.weight_kv_a,
-                self.q_b_proj.weight,
-                eps=self.q_a_layernorm.variance_epsilon,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-            )
 
     def _split_fused_qkv_a(
         self, qkv_gate: torch.Tensor

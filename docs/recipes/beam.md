@@ -19,13 +19,13 @@ Use these supported Hub revisions for the target checkpoint:
 
 | Checkpoint | Revision |
 | --- | --- |
-| BF16 | `f40a3a29` |
-| FP8 | `21052137` |
-| NVFP4 | `81a5ab6b` |
+| BF16 | `06641076` |
+| FP8 | `deac7918` |
+| NVFP4 | `0d20e203` |
 
 Speculative decoding uses Beam's DFlash2 drafter checkpoint, which serves all
 three target checkpoints. Use the `reflection/Beam-1.0-501B-A23B-DFlash2`
-drafter at revision `8d26c952`. The drafter declares 1,048,576 positions, so
+drafter at revision `163b276b`. The drafter declares 1,048,576 positions, so
 leave `TOKENSPEED_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN` unset. With the drafter,
 the default batch limit is 80 requests, not 160.
 

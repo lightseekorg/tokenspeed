@@ -243,7 +243,6 @@ class DFlash(BaseDrafter):
         self.model = draft_model_runner.model
         # Bound by wire_target.
         self.target_model: torch.nn.Module | None = None
-        self.target_language_model: torch.nn.Module | None = None
         self.embed_tokens: torch.nn.Module | None = None
         self.lm_head: torch.nn.Module | None = None
         self.logits_processor: torch.nn.Module | None = None
@@ -267,8 +266,6 @@ class DFlash(BaseDrafter):
         self.draft_query_width = _resolve_draft_query_width(
             self.verify_width, self.sample_from_anchor
         )
-        # Legacy alias: callers that predate the verify/draft split.
-        self.block_size = self.verify_width
         self.hidden_size = int(getattr(cfg, "hidden_size"))
         # A draft-owned mask row replaces the target's; wire_target binds it.
         self.mask_embedding_partial: torch.Tensor | None = None
@@ -472,18 +469,6 @@ class DFlash(BaseDrafter):
         )
         # Set by prepare_communication; None gathers the shard maxima.
         self._dist_argmax_state: DistArgmaxState | None = None
-        self.draft_input_lengths_buf = torch.full(
-            (max_bs,),
-            self.draft_query_width,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.draft_extend_seq_lens_cpu = torch.full(
-            (max_bs,),
-            self.draft_query_width,
-            dtype=torch.int32,
-            pin_memory=self.device.type == "cuda",
-        )
         self.block_offsets = torch.arange(
             self.draft_query_width, dtype=torch.int64, device=self.device
         )
@@ -499,16 +484,10 @@ class DFlash(BaseDrafter):
         self.next_tokens_buf = torch.empty(
             (max_bs, self.spec_num_tokens), dtype=torch.int32, device=self.device
         )
-        self.current_tokens_buf = torch.empty(
-            (max_bs,), dtype=torch.int32, device=self.device
-        )
         self.decode_offsets_buf = (
             torch.arange(max_bs, dtype=torch.int64, device=self.device)
             * self.spec_num_tokens
             - 1
-        )
-        self.gather_indices_buf = torch.empty(
-            (max_bs,), dtype=torch.int64, device=self.device
         )
         # Context writes' verify starts; zeros keep stale extend rows non-negative.
         self.context_starts_buf = torch.zeros(
@@ -523,7 +502,6 @@ class DFlash(BaseDrafter):
         """Bind execution resources without changing model capture configuration."""
         language_model = getattr(target_model, "language_model", target_model)
         self.target_model = target_model
-        self.target_language_model = language_model
         # Setup may provide a local draft embedding when the target's embedding
         # lives on another stage. Resource availability determines the binding.
         self.embed_tokens = target_model.get_input_embeddings()
@@ -1270,7 +1248,6 @@ class DFlash(BaseDrafter):
 
             self._fused_kv_num_kv_heads = num_kv_heads
             self._fused_kv_head_dim = head_dim
-            self._fused_kv_kv_size = kv_size
             self._fused_kv_rotary_dim = rotary_dim
             self._fused_kv_n_layers = n_layers
             self._fused_kv_layer_out_dim = 2 * kv_size

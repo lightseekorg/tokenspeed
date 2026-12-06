@@ -24,10 +24,16 @@ did not already have — `--enable-log-request-stats` and tracing read the same
 - **Sampling happens before the record is built.** `--trace-sample-ratio`
   keeps that share of requests. The default value `0` keeps none, and
   TokenSpeed does not construct the publisher without an endpoint.
-- **IDs derive from the request ID.** The trace ID is a 128-bit mix of the
-  `rid`, so the same request resolves to the same trace ID across ranks,
-  logs, and re-derivations. Span IDs mix the `rid` with a process counter so
-  every span differs. There is no global tracing context to maintain.
+- **Native IDs derive from the request ID.** By default, the trace ID is a
+  128-bit mix of the `rid`, so the same request resolves to the same trace ID
+  across ranks, logs, and re-derivations. Span IDs mix the `rid` with a
+  process counter so every span differs.
+- **Context overrides are explicit and stay off the serving loop.**
+  `--trace-provider NAME` selects a registered plugin provider. On the export
+  thread it maps the `rid` to a trace ID and optional parent span ID, or to no
+  context. A valid result replaces the native trace ID and may add
+  `parentSpanId`; missing or invalid IDs, and a span named as its own parent,
+  preserve the native context. Sampling and span-ID generation are unchanged.
 
 <a id="the-export"></a>
 ## OTLP export format and attributes
@@ -58,17 +64,19 @@ lifecycle points ride as time-stamped events
 (`tokenspeed.request.scheduled`, `tokenspeed.request.prefill_done`, and
 `tokenspeed.request.first_token`) between the span's start (received) and
 end (finished). On a decode role, `prefill_done` is the remote key-value
-(KV) cache landing, and `first_token` is the first local decode output. The
-span's time to first token (TTFT) therefore includes the wait for a decode
-execution permit. The decode processing (`decode_process`) and time per
-output token (TPOT, `tpot`) measurements start after it.
+(KV) cache landing, and `first_token` is the first local decode output, or
+the remote bootstrap token itself when that token ends the request. When a
+local decode runs, the span's time to first token (TTFT) therefore includes
+the wait for a decode execution permit. The decode processing
+(`decode_process`) and time per output token (TPOT, `tpot`) measurements
+start after it.
 
 ## What stays out
 
-- **Context propagation.** The engine derives its own trace IDs; a request
-  joining an upstream trace (W3C `traceparent` from the agent framework
-  through the gateway) needs a metadata field on the wire request and is a
-  separate change.
+- **Implicit context propagation.** There is no ambient global tracing
+  context or built-in W3C `traceparent` field on the wire request. Recovering
+  upstream context and mapping it to IDs belongs to an explicitly selected
+  trace-provider plugin.
 - **Stage spans.** One span per request, not per round or per stage; prefill
   and decode roles each trace their own request lifetimes, as they each
   measure their own queue wait.

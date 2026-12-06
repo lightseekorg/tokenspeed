@@ -210,7 +210,7 @@ for workflow behavior and runner requirements.
 `python -m tokenspeed_kernel.plugins list` lists discovered out-of-tree backends.
 Plugins register through the same `@register_kernel` decorator from their
 own package, set their own priority, and participate in selection like
-in-tree backends. See `tokenspeed_kernel/plugins/README.md`.
+in-tree backends. See `python/tokenspeed_kernel/plugins/README.md`.
 
 Registered implementations may be `ImportRef` declarations. Stateful callables
 use `ImportRef(...).construct(...)`; selection resolves and retains one callable

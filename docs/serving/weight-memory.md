@@ -72,6 +72,8 @@ underlying pool:
 | `executor_inputs` | executor inputs and ngram input buffers | `persistent_buffers` |
 | `runtime_states` | request history and runtime state | `persistent_buffers` |
 | `attention_state` | attention backend and graph metadata | `persistent_buffers` |
+| `cache_layout` | immutable cache field-layout tables | `persistent_buffers` |
+| `cache_transfer` | Host-cache transfer geometry, device tables, and layer-ready flags | `persistent_buffers` |
 | `workspace` | shared scratch and kernel-cached workspaces, including growth | `persistent_buffers` |
 
 The adapter resolves these aliases centrally. The executor owns its adapter

@@ -331,10 +331,10 @@ stream, and consumers must finish before that workspace is reused. Input
 exchange runs inside the GEMM launch. Column input exchange uses NVLink multicast;
 borrowed intermediates avoid the copy into an independently owned output.
 
-`bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
-`bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
-`tp_projection_communication.py` holds shared publication and reduction methods.
-The `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair serves FP8.
+`_cute_dsl/bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
+`_cute_dsl/bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
+`_cute_dsl/tp_projection_communication.py` holds shared publication and reduction methods.
+The `_cute_dsl/fused_tp_projection.py` / `_cute_dsl/fused_tp_projection_kernel.py` pair serves FP8.
 
 Native projections and TP collectives follow the process PDL policy, including
 `--disable-pdl`. Independent setup precedes the wait on preceding results or

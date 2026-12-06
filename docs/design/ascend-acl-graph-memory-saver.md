@@ -12,7 +12,7 @@ and control requests, see the
 
 The standalone `torch-npu-memory-saver` package installs PTA pluggable allocators only inside explicit `MemPool`
 scopes and passes the owned pool to ACL Graph capture. Ordinary allocations
-continue to use PTA's allocator. The [native backend](https://github.com/yanlonghu/torch_npu_memory_saver/blob/0d3a5977a5d354ef9821b41f4fba64151d578499/native/README.md)
+continue to use PTA's allocator. The [native backend](https://github.com/yanlonghu/torch_npu_memory_saver/blob/425355e1eafa755aea844f0887032d56c84d1a20/README.md)
 reserves virtual addresses and maps physical pages with ACL VMM. Pause unmaps
 and releases physical backing, optionally retaining a pinned-host snapshot;
 resume maps new backing at the original addresses. Final free also releases the
@@ -102,7 +102,7 @@ Python's `atexit` processing, where PTA normally performs this cleanup.
 Atlas A3 workers with the saver enabled and local peers bind the saver to the
 node-local HCCL group before profiling device memory or allocating model
 storage. Saver-owned ranges detach before the group is destroyed.
-Build and ABI details belong to the [native README](https://github.com/yanlonghu/torch_npu_memory_saver/blob/631cb80fe0aa9fe7ef8fb5311f12d0293db97169/native/README.md).
+Build and ABI details belong to the [standalone saver README](https://github.com/yanlonghu/torch_npu_memory_saver/blob/425355e1eafa755aea844f0887032d56c84d1a20/README.md).
 
 The runtime and native host in this change provide the complete protocol 3
 transition interface. Ascend uses `acl_graph`; its communicator-owned HCCL

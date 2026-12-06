@@ -22,7 +22,7 @@
 
 Covers Llama-2 / Llama-3 / Llama-3.1 / Llama-3.2 dense checkpoints whose
 ``config.architectures`` is ``["LlamaForCausalLM"]``. MoE and Eagle3 draft
-variants have their own modules (``longcat_large.py``, ``llama_eagle3.py``).
+variants have their own modules (``longcat_flash.py``, ``llama_eagle3.py``).
 """
 
 from __future__ import annotations

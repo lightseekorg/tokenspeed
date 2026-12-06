@@ -32,5 +32,5 @@ construction. The rank's client of the owner (lookups, writes, notices) and
 the RDMA copies of its loads and writes run in the engine host
 (``shared_l2`` of ``ts-control``), and so does the owner's service, in the
 owner's own process. See the "Shared L2 pool" section of
-``docs/configuration/server.md``.
+``docs/configuration/cache-tiers.md``.
 """

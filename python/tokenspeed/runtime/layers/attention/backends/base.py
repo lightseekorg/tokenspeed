@@ -25,8 +25,9 @@ An ``AttentionBackend`` is what ``ForwardStepRunner`` / ``ModelExecutor`` /
 ``block_tables`` (raw scheduler blocks, batch-ordered) on every metadata
 call and answers the model's ``forward``. Three kinds of node implement it:
 
-* ``CacheGroupRouter`` — the paged-KV composite that maps blocks to kernel
-  pages once and fans out to ``PagedAttentionBackend`` leaves (``paged.py``);
+* ``CacheGroupRouter`` — the paged-KV composite (``paged/router.py``) that
+  maps blocks to kernel pages once and fans out to ``PagedAttentionBackend``
+  leaves (``paged/base.py``);
 * composites that wrap a router next to a state consumer (hybrid GDN/KDA,
   Inkling's conv columns, MSA's sparse layers);
 * block consumers that read raw tables of their own state groups (Mamba /

@@ -18,5 +18,5 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# Concrete backend modules are imported lazily in sampling.registry to avoid
-# circular imports (default.py imports register_backend from registry).
+# Concrete backend modules are resolved lazily by sampling.registry to avoid
+# importing unused implementations and their hardware-specific dependencies.

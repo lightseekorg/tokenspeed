@@ -36,7 +36,7 @@ existing TokenSpeed environment and continue to [Launch the server](#launch-the-
 Pull the NVIDIA container image:
 
 ```bash
-docker pull lightseekorg/tokenspeed:latest
+docker pull lightseekorg/tokenspeed:tml
 ```
 
 ### AMD
@@ -44,7 +44,7 @@ docker pull lightseekorg/tokenspeed:latest
 Pull the AMD container image:
 
 ```bash
-docker pull lightseekorg/tokenspeed-amd:latest
+docker pull lightseekorg/tokenspeed-amd:tml
 ```
 
 After you pull the image, start a container from it with access to the four

@@ -18,8 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! The copies one transfer makes (`cache_transfer_blocks` and the host's
-//! copy format).
+//! The copies one transfer makes, in the transfer engine's format.
 //!
 //! Each cache group gives one pages x fields grid ([`Copy::Pages`]) holding
 //! every copy with one contiguous span per page -- a whole field on the
@@ -356,7 +355,7 @@ impl<'a> Transfer<'a> {
     }
 }
 
-/// Spans being collected, adjacent ones merged (`coalesce_transfer_blocks`).
+/// Spans being collected, adjacent ones merged.
 #[derive(Default)]
 struct Spans {
     sources: Vec<u64>,
@@ -389,9 +388,8 @@ impl Spans {
     }
 }
 
-/// The per-page spans of a fragment with several strided rows per page
-/// (`_strided_page_copies`, expanded): rows contiguous on both sides go as
-/// one span, else one span per row.
+/// The per-page spans of a fragment with several strided rows per page: rows
+/// contiguous on both sides go as one span, else one span per row.
 fn strided_page_spans(
     fragment: &Fragment,
     (src_base, src_page_stride, src_pages): (i64, i64, &[i64]),

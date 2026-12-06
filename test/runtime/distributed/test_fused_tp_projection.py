@@ -142,7 +142,6 @@ def _check_column_projection(
     rank, world_size, device, parallel, config, input_size, output_size
 ):
     from tokenspeed_kernel.ops.communication.cute_dsl import (
-        create_fused_tp_column_projection_state,
         cute_dsl_fused_fp8_dp_column_linear,
     )
     from tokenspeed_kernel.ops.quantization import quantize_fp8

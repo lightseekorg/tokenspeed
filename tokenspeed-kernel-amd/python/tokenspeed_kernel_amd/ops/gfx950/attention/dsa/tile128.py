@@ -108,29 +108,6 @@ def _krope_gather_layout(D_ROPE, TILE_K):
 
 
 @gluon.jit
-def _gather_kv_tile(
-    dest, kv, kv_bytes, slots, stride_kv_t, dims, KV_INT64: gl.constexpr
-):
-    """Copy columns ``dims`` of the KV rows ``slots`` (all in the pool) into
-    ``dest`` (``[dims, slots]``).
-
-    A pool under 2**32 bytes takes buffer copies through a descriptor of the
-    pool's ``kv_bytes`` with unsigned 32-bit offsets, computed in 32 bits:
-    they stay below the pool's size. A larger pool takes 64-bit global
-    copies with 64-bit offsets."""
-    if KV_INT64:
-        offs = slots[None, :].to(tl.int64) * stride_kv_t + dims[:, None].to(tl.int64)
-        gl.amd.cdna4.async_copy.global_load_to_shared(dest, kv + offs)
-    else:
-        offs = slots[None, :].to(tl.uint32) * stride_kv_t.to(tl.uint32) + dims[
-            :, None
-        ].to(tl.uint32)
-        gl.amd.cdna4.buffer.load_to_shared(
-            dest, gl.amd.cdna4.buffer.make_buffer_descriptor(kv, kv_bytes), offs
-        )
-
-
-@gluon.jit
 def _wave_row_sums(x):
     """Row sums of ``x`` (``[M, N]``, its columns split evenly over the
     waves) within each wave: ``[M, waves]``."""

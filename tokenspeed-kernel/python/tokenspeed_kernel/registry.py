@@ -187,13 +187,13 @@ class KernelSpec:
     """
 
     # Identity
-    name: str  # Unique name, e.g., "flashinfer_decode_sm90"
+    name: str  # Unique name, e.g., "flashinfer_trtllm_mha_decode_with_kvcache"
     family: str  # "attention", "gemm", "moe", etc.
-    mode: str  # "decode", "mm", "experts", etc.
+    mode: str  # "mha_decode_with_kvcache", "mm", "experts", etc.
     features: frozenset[str] = (
         frozenset()
-    )  # Orthogonal features, e.g., {"paged", "mla"}
-    solution: str = ""  # "triton", "flashinfer", "cutlass", "torch", etc.
+    )  # Orthogonal features, e.g., {"batch_invariant", "cuda_graph"}
+    solution: str = ""  # "triton", "flashinfer", "cute_dsl", "torch", etc.
 
     # Capabilities
     capability: CapabilityRequirement = field(default_factory=CapabilityRequirement)
@@ -741,21 +741,25 @@ def register_kernel(
         from tokenspeed_kernel.signature import format_signatures
 
         @register_kernel(
-            "attention", "decode",
-            name="triton_attention_decode",
-            features={"paged"},
+            "attention", "mha_decode_with_kvcache",
+            name="triton_mha_decode_with_kvcache",
+            features={"cuda_graph"},
             solution="triton",
             capability=CapabilityRequirement(
                 min_arch_version=ArchVersion(10, 0),
                 required_features=frozenset({"tensor_core:f8"}),
             ),
             signatures=format_signatures(
-                ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+                ("q", "k_cache", "v_cache"),
+                "dense",
+                {torch.float16, torch.bfloat16},
             ),
             # Narrowly gated on SM100 + tcgen05 → SPECIALIZED band.
             priority=Priority.SPECIALIZED + 1,
         )
-        def triton_attention_decode(query, key_cache, value_cache, ...):
+        def triton_mha_decode_with_kvcache(
+            q, k_cache, v_cache, page_table, cache_seqlens, max_seqlen_k
+        ):
             ...
     """
     priority_int = _validate_priority(priority)

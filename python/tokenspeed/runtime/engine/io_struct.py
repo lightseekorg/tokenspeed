@@ -32,7 +32,6 @@ with large payloads moved to out-of-band ZMQ frames (see
 
 from __future__ import annotations
 
-import uuid
 from enum import Enum
 from typing import Any, Literal
 
@@ -59,14 +58,6 @@ class BaseReq(
 
     rid: str | list[str] | None = None
     http_worker_ipc: str | None = None
-
-    def regenerate_rid(self):
-        """Generate a new request ID and return it."""
-        if isinstance(self.rid, list):
-            self.rid = [uuid.uuid4().hex for _ in range(len(self.rid))]
-        else:
-            self.rid = uuid.uuid4().hex
-        return self.rid
 
 
 class BaseBatchReq(
@@ -112,9 +103,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Session info for continual prompting
     session_params: SessionParams | None = None
 
-    # Custom logit processor for advanced sampling control. Must be a serialized instance
-    # of `CustomLogitProcessor` in python/tokenspeed/runtime/sampling/custom_logit_processor.py
-    # Use the processor's `to_str()` method to generate the serialized string.
+    # Retained for wire compatibility. Ingress rejects every request that sets
+    # this field; custom logit processors are not supported by this engine host.
     custom_logit_processor: str | None = None
 
     # Whether to return hidden states

@@ -20,7 +20,6 @@
 
 """Sampling parameters for text generation."""
 
-import copy
 import zlib
 from typing import Any
 
@@ -53,9 +52,6 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     ``is_normalized`` guard keeps a decode from re-deriving fields that
     ``normalize()`` already resolved on the sending process.
 
-    See docs/backend/sampling_params.md or
-    https://docs.tokenspeed.ai/backend/sampling_params.html
-    for the documentation.
     """
 
     # --- API parameters (set by callers) ---
@@ -207,54 +203,12 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             or self.structural_tag is not None
         )
 
-    def requested_features(self) -> "set[str]":
-        """Return the set of backend-facing feature names this request needs.
-
-        `temperature`, `top_k`, `top_p`, `min_p` each appear only when the
-        corresponding field is not at its neutral default. Used by
-        SamplingBackend.register() to reject requests asking for features
-        the active backend does not implement."""
-        out: set[str] = set()
-        if abs(self.temperature - 1.0) > _SAMPLING_EPS:
-            out.add("temperature")
-        # top_k=_TOP_K_DISABLED and top_k=1 (greedy short-circuit from __post_init__) are neutral.
-        if self.top_k != _TOP_K_DISABLED and self.top_k != 1:
-            out.add("top_k")
-        if self.top_p < 1.0:
-            out.add("top_p")
-        if self.min_p > 0.0:
-            out.add("min_p")
-        if self.frequency_penalty != 0.0:
-            out.add("frequency_penalty")
-        if self.presence_penalty != 0.0:
-            out.add("presence_penalty")
-        if self.repetition_penalty != 1.0:
-            out.add("repetition_penalty")
-        if self.logit_bias:
-            out.add("logit_bias")
-        return out
-
     def resolve_seed(self, rid: str) -> None:
         """If the caller didn't supply a seed, derive one deterministically
         from rid. Called at the single request-materialization point so all
         TP/DP ranks agree on the seed."""
         if self.seed is None:
             self.seed = zlib.crc32(rid.encode("utf-8")) & 0xFFFFFFFF
-
-    def for_parallel_sample(self, replica_index: int) -> "SamplingParams":
-        """Copy of these params for replica ``replica_index`` of an n > 1 request.
-
-        All replicas start from the same resolved seed, and some backends
-        (e.g. triton) sample from (seed, position) only, so without an offset
-        every replica returns the same tokens. Greedy requests keep their
-        pinned seed.
-        """
-        if self.seed is None:
-            raise ValueError("resolve_seed() must run before fan-out.")
-        replica = copy.copy(self)
-        if replica.top_k != 1:
-            replica.seed = self.seed + replica_index
-        return replica
 
     def normalize(self, tokenizer) -> None:
         # Process stop strings

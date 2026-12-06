@@ -69,13 +69,6 @@ def make_finish_event(request_id: str) -> "ForwardEvent.Finish":
     return event
 
 
-def make_abort_event(request_id: str) -> "ForwardEvent.Abort":
-    """Finish without caching the request's KV."""
-    event = ForwardEvent.Abort()
-    event.request_id = request_id
-    return event
-
-
 def make_update_reserve_tokens_event(
     request_id: str, reserve_num_tokens: int
 ) -> "ForwardEvent.UpdateReserveNumTokens":

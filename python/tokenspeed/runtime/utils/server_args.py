@@ -2103,15 +2103,6 @@ class ServerArgs:
         return self.checkpoint_config.production.in_forward
 
     @property
-    def drops_short_prompt_end_checkpoints(self) -> bool:
-        """Whether this engine's scheduler drops short prompts' end checkpoints.
-
-        A prefill server does where it writes in-forward checkpoints; no other
-        role does (a fused server keeps its short prompt ends).
-        """
-        return self.checkpoint_config.publication.drop_short_prompt_end
-
-    @property
     def scheduler_prefill_chunk_yield_tokens(self) -> int:
         """The tokens this engine's prefill chunks give up for whole prompts
         waiting behind them: the flag on a prefill server, 0 on a decode

@@ -105,7 +105,7 @@ To run this example:
 
 .. code-block:: bash
 
-    python examples/blackwell/mla_fp16.py                                \
+    python tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp16.py \
       --batch_size 4 --latent_dim 512 --rope_dim 64                      \
       --num_heads 128 --seq_len_q 1 --seq_len_k 1024                     \
       --in_dtype Float16 --out_dtype Float16                             \
@@ -129,7 +129,7 @@ To collect performance with NCU profiler:
 
 .. code-block:: bash
 
-    ncu python examples/blackwell/mla_fp16.py                            \
+    ncu python tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp16.py \
       --batch_size 4 --latent_dim 512 --rope_dim 64                      \
       --num_heads 128 --seq_len_q 1 --seq_len_k 1024                     \
       --in_dtype Float16 --out_dtype Float16                             \
@@ -140,7 +140,7 @@ To collect performance with NCU profiler:
 
 Constraints for this example:
 * Data type requirements:
-  - Input/output: Float16
+  - Input/output: Float16 or BFloat16
   - Accumulation and LSE: Float32
 * Fixed architecture parameters:
   - Number of attention heads: up to 128
@@ -1858,9 +1858,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
                     )
                 else:
                     sPT_for_copy[None, idx, load_pt_producer_state.index].fill(0)
-            mbar_ptr = load_pt_pipeline.producer_get_barrier(
-                load_pt_producer_state
-            )  # noqa: F841
             load_pt_pipeline.producer_commit(load_pt_producer_state)
             load_pt_producer_state.advance()
             k_index += 1

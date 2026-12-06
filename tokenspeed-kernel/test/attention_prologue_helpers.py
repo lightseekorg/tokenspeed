@@ -21,7 +21,7 @@
 """Shared inputs and fp64 checks for the attention prologue tests.
 
 ``ops/attention/test_attention_prologue.py`` covers the portable solutions and
-``nvidia/ops/attention/test_fused_attention_prologue.py`` the NVIDIA ones; both
+``nvidia/ops/attention/test_attention_prologue_nvidia.py`` the NVIDIA ones; both
 check "rounded once" against the same fp64 norm and rotation.
 """
 

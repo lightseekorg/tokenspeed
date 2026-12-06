@@ -335,9 +335,8 @@ What it supports:
 
 Input/output dtype behavior:
 
-- The CuTe DSL backend accepts these input dtypes:
-  - `torch.float16`, `torch.bfloat16`, `torch.float8_e4m3fn`, `torch.float8_e5m2`
-  - MLA prefill supports only `torch.float8_e4m3fn`
+- The CuTe DSL backend accepts `torch.float16`, `torch.bfloat16`, and
+  `torch.float8_e4m3fn` inputs.
 - Prefill output tensor is BF16 (`torch.bfloat16`)
 - Optional LSE output is FP32
 
@@ -352,8 +351,9 @@ What it supports:
 - Auto `split_kv` + workspace sizing and caching
 - Supports FP16/BF16/FP8; FP8 path writes BF16 output, or FP8 output on
   SM107 when `out` is FP8 (see [SM107 decode](#sm107-decode)).
-- Supports `H <= 128` and `1 <= q_len <= 4`; for example,
-  `H=64, q_len=4` is supported.
+- Supports `H <= 128` and any positive `q_len` on the FP16/BF16 and default
+  BF16-output FP8 paths. SM107 FP8 output additionally requires at most four
+  M256 query tiles, as described in [SM107 decode](#sm107-decode).
 - The wrapper computes and caches `split_kv` and `workspace_size` from runtime shape/device info.
 - `is_var_seq`, `is_persistent`, and `enable_pdl` affect scheduling/compile variants.
 - `causal_mask` supports causal and non-causal execution on FP16/BF16/FP8 paths.
@@ -422,9 +422,9 @@ builds a source-only `py3-none-any` wheel from this repository and publishes it 
 PyPI. Packaging does not require a GPU or CUDA compiler; the kernels compile with
 CuTe DSL and Triton at runtime.
 
-Before the first release through this workflow, configure a
+The workflow requires a
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
-for the existing `tokenspeed-mla` project:
+configured for the existing `tokenspeed-mla` project with:
 
 - Owner: `lightseekorg`
 - Repository: `tokenspeed`

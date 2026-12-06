@@ -206,8 +206,8 @@ replacement setting and complete the entire downstream chain. A new run on
 
 A release candidate publishes only the CUDA kernel, engine, and TokenSpeed
 candidates, all using `rcN.postYYYYMMDD` versions. For example, candidate `1`
-gives `tokenspeed==0.1.1rc1.post20261108` and
-`tokenspeed-kernel==0.1.4rc1.post20261108`. It sorts below the normal nightly of
+gives `tokenspeed==0.1.1rc1.post20261205` and
+`tokenspeed-kernel==0.1.5rc1.post20261205`. It sorts below the normal nightly of
 the same base version.
 
 AMD and ROCm are skipped for candidates. The replacement option replaces all

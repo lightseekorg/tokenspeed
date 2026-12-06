@@ -9,7 +9,8 @@ TokenSpeed supports the flag only with the following configuration:
 
 - Use AMD GPUs on one node.
 - Configure a parallel layout with more than one rank.
-- Disable pipeline, context, and attention data parallelism.
+- Disable pipeline parallelism, query context parallelism (QCP), and attention
+  data parallelism.
 - Keep the MoE TP × EP size equal to the attention TP size.
 - Do not use `--mm-encoder-tp-mode data`, PD disaggregation, fused all-reduce,
   `--enable-eplb`, or an `--all2all-backend` transport.

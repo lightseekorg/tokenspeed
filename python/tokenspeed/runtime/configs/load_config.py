@@ -59,6 +59,10 @@ class LoadConfig:
             a numpy cache to speed up the loading.
         "dummy" will initialize the weights with random values, which is
             mainly for profiling.
+        "sharded_state" will load rank-sharded runtime state dictionaries.
+        "mistral" will load consolidated Mistral safetensors weights.
+        "extensible" will load a model wrapped with the processors configured
+            by ``ext_yaml``.
     ignore_patterns: The list of patterns to ignore when loading the model.
         Default to "original/**/*" to avoid repeated loading of llama's
         checkpoints.

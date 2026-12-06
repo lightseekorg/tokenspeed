@@ -18,9 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! One request's transferable blocks (`CachePDBlockManifest`), read off the
-//! scheduler's block tables by each group's transfer policy, and the blocks
-//! one layerwise prefill chunk makes ready.
+//! One request's transferable blocks, read off the scheduler's block tables
+//! by each group's transfer policy, and the blocks one layerwise prefill chunk
+//! makes ready.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -75,7 +75,7 @@ fn truthy(value: &Value) -> bool {
 }
 
 impl Manifest {
-    /// Parse a manifest off the wire (`CachePDBlockManifest.from_wire_bytes`).
+    /// Parse a manifest off the wire.
     pub fn from_wire(raw: &[u8]) -> Result<Self, LayoutError> {
         let name = "Cache block manifest";
         let payload = load_wire_json(raw, name, MAX_MANIFEST_WIRE_BYTES)?;
@@ -119,8 +119,7 @@ impl Manifest {
         })
     }
 
-    /// The manifest's wire form (`to_wire_bytes`): the Python sender's key
-    /// order and compact separators.
+    /// The manifest's wire form, with stable key order and compact separators.
     pub fn to_wire(&self) -> Result<Vec<u8>, LayoutError> {
         let mut out = String::from("{\"groups\":[");
         for (index, group) in self.groups.iter().enumerate() {
@@ -146,8 +145,8 @@ impl Manifest {
     }
 }
 
-/// The block-table slots one group transfers for a prompt (`_logical_slots`):
-/// a `full_suffix` group every retained block from the one holding
+/// The block-table slots one group transfers for a prompt: a `full_suffix`
+/// group every retained block from the one holding
 /// `prefix_len` through the final partial block; a replayable group sends
 /// its whole retained window because the receiver caches none of it. A
 /// sliding group also sends its initial sink blocks beyond the receiver's
@@ -204,8 +203,7 @@ pub fn logical_slot_ranges(
     })
 }
 
-/// Check a manifest against the contract whose blocks it names
-/// (`validate_cache_manifest`).
+/// Check a manifest against the contract whose blocks it names.
 pub fn validate_manifest(
     manifest: &Manifest,
     layout: &Contract,
@@ -344,8 +342,7 @@ fn blocks_at(
         .collect()
 }
 
-/// One request's manifest off its block tables
-/// (`build_cache_block_manifest`).
+/// One request's manifest off its block tables.
 pub fn build_manifest(
     tables: &BlockTables,
     layout: &Contract,
@@ -395,18 +392,16 @@ pub struct GroupSelection {
     pub destination_positions: Vec<usize>,
 }
 
-/// The blocks one layerwise prefill chunk made ready, per group
-/// (`CachePDLayerwiseBlockSelection`).
+/// The blocks one layerwise prefill chunk made ready, per group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     /// The groups, in the contract's order.
     pub groups: Vec<GroupSelection>,
 }
 
-/// The blocks that became transferable during one prefill chunk
-/// (`build_cache_layerwise_block_selection`): a history group's newly
-/// completed retained blocks (and the final partial one), a snapshot group's
-/// prompt-end state once the final chunk wrote it.
+/// The blocks that became transferable during one prefill chunk: a history
+/// group's newly completed retained blocks (and the final partial one), a
+/// snapshot group's prompt-end state once the final chunk wrote it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_selection(
     tables: &BlockTables,

@@ -356,7 +356,7 @@ class _RuntimeLongcatMoE(nn.Module):
         if config.zero_expert_num > 0 and self.experts.topk_output_format.is_bypassed():
             raise ValueError(
                 "LongCat zero experts require a MoE backend that accepts "
-                "precomputed top-k ids. Launch with --moe-runner-backend triton."
+                "precomputed top-k ids. Launch with --moe-backend triton."
             )
         # --moe-combine-order (docs/design/numerics.md): under "slot" the MoE
         # leaf folds a token's slots across the EP group itself, identity

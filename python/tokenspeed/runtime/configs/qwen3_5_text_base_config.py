@@ -72,7 +72,7 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
             `num_key_value_heads=1` the model will use Multi Query Attention (MQA) otherwise GQA is used. When
             converting a multi-head checkpoint to a GQA checkpoint, each group key and value head should be constructed
             by meanpooling all the original heads within that group. For more details checkout [this
-            paper](https://arxiv.org/pdf/2305.13245.pdf). If it is not specified, will default to `32`.
+            paper](https://arxiv.org/pdf/2305.13245.pdf). If it is not specified, will default to `2`.
         hidden_act (`str`, *optional*, defaults to `"silu"`):
             The non-linear activation function in the decoder.
         max_position_embeddings (`int`, *optional*, defaults to 32768):
@@ -118,7 +118,7 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
                     `original_max_position_embeddings`). Must be a list of numbers with the same length as the hidden
                     size divided by the number of attention heads divided by 2
                 `long_factor` (`List[float]`, *optional*):
-                    Only used with 'longrope'. The scaling factor to be applied to long contexts (<
+                    Only used with 'longrope'. The scaling factor to be applied to long contexts (>
                     `original_max_position_embeddings`). Must be a list of numbers with the same length as the hidden
                     size divided by the number of attention heads divided by 2
                 `low_freq_factor` (`float`, *optional*):
@@ -166,19 +166,6 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
             If `mlp_only_layers` is empty, `decoder_sparse_step` is used to determine the sparsity.
         layer_types (`list[str]`, *optional*, defaults to None):
             Types of each layer (attention or linear).
-
-    ```python
-    >>> from transformers import Qwen3_5TextModel, Qwen3_5BaseTextConfig
-
-    >>> # Initializing a Qwen3.5 text configuration
-    >>> configuration =  Qwen3_5BaseTextConfig()
-
-    >>> # Initializing a model from the Qwen3.5 text-80B-A3B style configuration
-    >>> model = Qwen3_5TextModel(configuration)
-
-    >>> # Accessing the model configuration
-    >>> configuration = model.config
-    ```
     """
 
     model_type = "qwen3_5_text_base"

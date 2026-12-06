@@ -13,7 +13,7 @@ pip install "evalscope[perf] @ git+https://github.com/modelscope/evalscope.git@$
 
 # Note: Only 94 conversations can be built
 [ -f agentic_dataset.json ] || python3 build_swe_smith_dataset.py \
-    --model zai-org/GLM-5.2 \
+    --model-path zai-org/GLM-5.2 \
     --first-turn-length 50000 \
     --subsequent-turn-length 800 \
     --min-turns 10 \

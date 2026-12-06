@@ -18,17 +18,18 @@ the P->D transfer see page ownership only, and `--chunked-prefill-size` keeps
 counting the whole chunk, so size it as `N x rows-per-rank`.
 
 For each layer, the rows a rank holds are its shard. Attention needs no gather
-or reduce around the shard: its weights are head-replicated by default, or its
-own head-TP tail returns the shard's rows. For more information, see [Head TP
-over the query shards](#head-tp-over-the-query-shards). The rest of the
-per-layer data flow uses the shard as follows:
+or reduce around the shard: its weights are head-replicated by default, or on
+GPU DSA its own head-TP tail returns the shard's rows. For more information,
+see [Head TP over the query shards](#head-tp-over-the-query-shards). The rest
+of the per-layer data flow uses the shard as follows:
 
 - The dense and MoE legs run the all-gather / reduce-scatter path over the
   shard's row table.
-- The KV write all-gathers each rank's rotated latent to the whole span before
-  the owner-masked store.
-- The sparse DSA indexer and attention score the gathered history of each
-  request group.
+- For GPU DSA, the KV write all-gathers each rank's rotated latent to the whole
+  span before the owner-masked store. The sparse DSA indexer and attention score
+  the gathered history of each request group.
+- For DeepSeek V4.1, gathered projections publish the packed global KV. Its
+  sliding-window and compressor state stays replicated.
 - The model exit gathers only the sampled rows (one per request) before the LM
   head.
 
@@ -45,31 +46,43 @@ rejected.
 
 ## Check requirements
 
-QCP requires all of the following configuration constraints:
+QCP requires all of the following common configuration constraints:
 
-- `--disaggregation-mode prefill` with `--kv-parallel-size N`. The query shard
-  is a layout over the sharded pages; the engine keeps the Host KVStore, the
-  retraction snapshot pool and L3 storage, as every KVP engine does, but not
-  yet `--kvstore-write-policy write_back`.
-- `N == --attn-tp-size`, attention DP 1, and no `--enable-mixed-batch`.
-- GPU DSA attention with a bf16 KV cache, checked where the attention config
-  is built.
+- `--disaggregation-mode prefill`, `N == --attn-tp-size`, attention DP 1, and
+  no `--enable-mixed-batch`.
+- `--kv-parallel-size` either 1 or `N`. GPU DSA requires `N`; DeepSeek V4.1
+  supports either replicated or sharded global KV. With KVP enabled, the engine
+  keeps the Host KVStore, retraction snapshot pool, and L3 storage, as every KVP
+  engine does, but not yet `--kvstore-write-policy write_back`.
 - `--dense-tp-size` and the MoE TP×EP group each 1 or `N`. Attention returns
   complete rows, so the drafter's replicated decode rows are never scattered
   and a narrower group would have nothing to gather.
 
-The prefill stays eager: the GPU DSA backend declares no prefill graph under a
-shard, so the launch need not say `--disable-prefill-graph`. The drafter's
-extend step is sharded like the target's; its decode steps run every row on
-every rank.
+The supported model-specific layouts are:
+
+- **GPU DSA on CUDA:** Use a bf16 or packed MXFP8 KV cache with
+  `--kv-cache-quant-method none`, checked where the attention config is built.
+  The backend declares no prefill graph under a shard, so the launch need not
+  say `--disable-prefill-graph`.
+- **DeepSeek V4.1 on CUDA or Ascend NPU:** Use eager, text-only pure prefill
+  without pipeline parallelism (`--disable-prefill-graph`) and set
+  `--disaggregation-layerwise-interval 0`. Use no speculation or DSpark. Do not
+  combine model QCP with `--attn-head-tp-size` or the operator-level
+  `--deepseek-v41-attention-query-parallel-size` and
+  `--deepseek-v41-indexer-query-parallel-size` options. See [DeepSeek V4.1
+  context parallelism](../../design/deepseek-v41-context-parallelism.md#model-wide-qcp).
+
+The drafter's extend step is sharded like the target's; its decode steps run
+every row on every rank.
 
 ## Head TP over the query shards
 
 Without `--attn-head-tp-size`, the shard group's ranks hold different rows and
 every rank holds every head of `q_b_proj`, `kv_b_proj`, and `o_proj` (the
-mapping resolves `attn.head_tp_size` to 1). `--attn-head-tp-size N` shards
-those three projections by heads over the shard group instead. This is the
-same head group the [decode-side
+mapping resolves `attn.head_tp_size` to 1). For GPU DSA,
+`--attn-head-tp-size N` shards those three projections by heads over the shard
+group instead; DeepSeek V4.1 refuses this option and keeps its heads
+replicated. This is the same head group the [decode-side
 layout](split-parallelism.md#decode-side-tp-layouts-under-attention-dp) builds
 over DP ranks, here `== qcp_group`, with the same exchange around core
 attention:
@@ -123,10 +136,10 @@ bitwise the TP1 / head-replicated form the decode engine's batch-invariant
 layout computes. For more information, see "Layout invariance of query context
 parallelism" in the [numerics design](../../design/numerics.md).
 
-## Launch the eight-GPU prefill preset
+## Launch the eight-GPU DSA prefill preset
 
 This preset enables head TP and the batch-invariant `o_proj` on an eight-GPU
-prefill engine. Confirm all [QCP requirements](#check-requirements) before
+DSA prefill engine. Confirm all [QCP requirements](#check-requirements) before
 launch. `--tp-batch-invariant attn` needs an unquantized `o_proj`, as on the
 decode side.
 

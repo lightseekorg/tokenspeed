@@ -707,7 +707,6 @@ def gluon_qsa_block_topk_select_gfx950(
     list_layout: gl.constexpr = gl.BlockedLayout(
         [1, LIST_VEC], [64, 1], [num_warps, 1], [1, 0]
     )
-    flat_layout: gl.constexpr = gl.BlockedLayout([LIST_VEC], [64], [num_warps], [0])
     out_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
     row = gl.program_id(0)
     # The launcher checks 16-byte aligned rows.

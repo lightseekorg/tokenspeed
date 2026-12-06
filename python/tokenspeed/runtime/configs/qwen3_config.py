@@ -118,7 +118,7 @@ class Qwen3Config(PretrainedConfig):
                     `original_max_position_embeddings`). Must be a list of numbers with the same length as the hidden
                     size divided by the number of attention heads divided by 2
                 `long_factor` (`List[float]`, *optional*):
-                    Only used with 'longrope'. The scaling factor to be applied to long contexts (<
+                    Only used with 'longrope'. The scaling factor to be applied to long contexts (>
                     `original_max_position_embeddings`). Must be a list of numbers with the same length as the hidden
                     size divided by the number of attention heads divided by 2
                 `low_freq_factor` (`float`, *optional*):

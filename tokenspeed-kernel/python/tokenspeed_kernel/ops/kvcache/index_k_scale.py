@@ -27,7 +27,7 @@ follows the GPU that scores the plane:
 
 - sm90 stores the fp32 scale itself.
 - Blackwell stores the scale rounded up to a power of two as four equal
-  UE8M0 exponent bytes. DeepGEMM 2.8.2's sm100 MQA logits read that word as
+  UE8M0 exponent bytes. DeepGEMM 2.9.4's sm100 MQA logits read that word as
   the MX scales of the row's four 32-element groups, and every other
   Blackwell reader decodes it the same way. Keys are quantized with the
   rounded scale, so a plane is self-consistent whichever leaf scores it.

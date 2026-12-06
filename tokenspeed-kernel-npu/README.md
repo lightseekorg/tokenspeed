@@ -65,11 +65,6 @@ MHA dispatch exposes a `block_draft` trait so providers can register noncausal
 block implementations. Decode and schedule calls require an explicit
 `block_draft` value: `False` for ordinary decode and `True` for draft blocks.
 
-LongCat OE host-table registration and packed lookup use the `custom` Torch
-namespace supplied by the unified `flash_ops` `.run` installation. Source that
-installation's environment script before starting the engine. Missing current
-operators fail during model preparation; retired namespace aliases are not used.
-
 The BF16 local-expert chain keeps FP32 router coefficients through
 FinalizeRouting. Expert GEMM inputs, weights and outputs remain BF16; routing
 coefficients are not rounded to BF16 before the weighted sum.
@@ -200,9 +195,10 @@ commits them to the cache. Execution-stream order protects the shared Torch
 buffers across successive layers. The executor synchronizes before workspace
 handoff or teardown. The process-group manager owns the communicator.
 
-Run `test/test_mla_cp_transport.py` with `torchrun` and an explicit `TEST_OUTPUT`
-directory. It checks shared history, empty/uneven owners, both planes, natural
-singleton-head shapes, partial pages and repeated layer reuse. CPU buffer tests
+Run `tokenspeed-kernel-npu/test/test_mla_cp_transport.py` with `torchrun` and an
+explicit `TEST_OUTPUT` directory. It checks shared history, empty/uneven owners,
+both planes, natural singleton-head shapes, partial pages and repeated layer
+reuse. CPU buffer tests
 use real Torch storage and substitute unavailable kernels and collectives; they do
 not establish hardware correctness or full-model serving capacity.
 

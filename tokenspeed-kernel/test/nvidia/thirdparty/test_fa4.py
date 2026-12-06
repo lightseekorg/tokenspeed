@@ -20,19 +20,15 @@
 
 from __future__ import annotations
 
-import importlib
 import math
 
 import pytest
-import tokenspeed_kernel.ops.attention.mha.cuda as flash_attn_module
 import torch
 from tokenspeed_kernel.ops.attention.mha.cuda import (
     flash_attn_func,
     flash_attn_varlen_func,
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 
 platform = current_platform()
 torch.manual_seed(42)

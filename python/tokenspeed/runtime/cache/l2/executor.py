@@ -22,7 +22,7 @@
 
 One executor, two pinned Host buffers over the same field geometry:
 
-* the **L2 prefix tier** (``--enable-kvstore``): hash-complete prefix pages the
+* the **L2 prefix tier** (``ServerArgs.enable_kvstore``): hash-complete prefix pages the
   scheduler publishes (``--kvstore-write-policy write_through``) or evicts
   (``write_back``), stored by ``WriteBackOp``, loaded by ``LoadBackOp`` with
   layerwise consumer fences, optionally backed by L3;
@@ -320,7 +320,7 @@ class HostCacheExecutor:
                 transfer layout, the runtime contract and the group order.
             draft_pool: The draft pool sharing the arena, or None.
             l2_tier: Whether to allocate the L2 prefix tier
-                (``--enable-kvstore``). Without it ``WriteBackOp`` /
+                (``ServerArgs.enable_kvstore``). Without it ``WriteBackOp`` /
                 ``LoadBackOp`` are refused and a retraction image lives
                 wholly in the snapshot pool.
             host_ratio: L2 LCM blocks as a multiple of the Device's, when

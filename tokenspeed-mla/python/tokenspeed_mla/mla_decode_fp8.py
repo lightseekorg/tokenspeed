@@ -28,6 +28,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.cute.testing as testing
 import cutlass.memory
+import torch
 from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 
 # Compat shim: get_max_tmem_alloc_cols added in cutlass-dsl 4.4;
@@ -85,7 +86,7 @@ except ImportError:
         offset_split_workspace,
     )
 
-# Please refer to https://github.com/NVIDIA/cutlass/blob/main/include/cute/arch/mma_sm100_desc.hpp#L412
+# Please refer to https://github.com/NVIDIA/cutlass/blob/main/include/cute/arch/mma_sm100_desc.hpp#L424
 # For how to construct the Instruction Descriptor value.
 # Note: this is a WAR for WS mode MMA, need to be replaced when CuTe DSL supports.
 _IDESC_F8E4M3_F32_M64_N128_KMAJ_1CTA = 0x04200010
@@ -149,7 +150,7 @@ To run this example:
 
 .. code-block:: bash
 
-    python examples/blackwell/mla_fp8.py                                 \
+    python tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp8.py \
       --batch_size 4 --latent_dim 512 --rope_dim 64                      \
       --num_heads 128 --seq_len_q 1 --seq_len_k 1024                     \
       --in_dtype Float8E4M3FN --out_dtype Float8E4M3FN                   \
@@ -173,7 +174,7 @@ To collect performance with NCU profiler:
 
 .. code-block:: bash
 
-    ncu python examples/blackwell/mla_fp8.py                             \
+    ncu python tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp8.py \
       --batch_size 4 --latent_dim 512 --rope_dim 64                      \
       --num_heads 128 --seq_len_q 1 --seq_len_k 1024                     \
       --in_dtype Float8E4M3FN --out_dtype Float8E4M3FN                   \
@@ -193,7 +194,7 @@ Constraints for this example:
 * Input query modes should be (NumHeads, LatentDim/RopeDim, SeqLenQ, BatchSize)
 * Input kv latent/rope modes should be (SeqLenK, LatentDim/RopeDim, BatchSize)
 * Query sequence length must be positive
-* Only supports 2-CTA instructions
+* M128 uses 2-CTA instructions; the SM100 M64 path uses 1-CTA instructions
 * Variable sequence length requires page table storage enabled
 """
 

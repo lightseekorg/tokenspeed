@@ -378,7 +378,7 @@ fn list<'a>(value: &'a Value, what: &str) -> Result<&'a Vec<Value>, LayoutError>
         .ok_or_else(|| LayoutError::new(format!("{what} must be a list")))
 }
 
-/// A wire payload as a JSON object (`_load_wire_json`).
+/// A wire payload as a JSON object.
 pub(crate) fn load_wire_json(
     raw: &[u8],
     name: &str,
@@ -536,7 +536,7 @@ fn parse_partition(value: &Value) -> Result<Partition, LayoutError> {
 }
 
 impl Contract {
-    /// Parse a contract off the wire (`CacheTransferContract.from_wire_bytes`).
+    /// Parse a contract off the wire.
     pub fn from_wire(raw: &[u8]) -> Result<Self, LayoutError> {
         let name = "cache transfer contract";
         let payload = load_wire_json(raw, name, MAX_CONTRACT_WIRE_BYTES)?;
@@ -824,11 +824,10 @@ fn global_shape(field: &FieldLayout, partition: Option<&Partition>) -> Vec<i64> 
     shape
 }
 
-/// Check that a peer's contract describes the same cache semantically
-/// (`validate_cache_peer_layout`): the same prefix granularity, groups in
-/// the same order with the same semantics, and the same fields per group
-/// with the same dtype, partitioning and global shape. Shard counts may
-/// differ: each side shards its groups on its own.
+/// Check that a peer's contract describes the same cache semantically: the
+/// same prefix granularity, groups in the same order with the same semantics,
+/// and the same fields per group with the same dtype, partitioning and global
+/// shape. Shard counts may differ: each side shards its groups on its own.
 pub fn validate_peer(layout: &Contract, peer: &Contract) -> Result<(), LayoutError> {
     if layout.plan.prefix_granularity != peer.plan.prefix_granularity {
         return Err(LayoutError::new(

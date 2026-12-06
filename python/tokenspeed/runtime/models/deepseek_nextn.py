@@ -488,7 +488,7 @@ class DeepseekV3ForCausalLMNextN(DeepseekNextNWeights, DeepseekV3ForCausalLM):
 
     def get_hot_token_id(self):
         # MTP drafts every vocab token; the hot-token-id mechanism is an
-        # EAGLE3-only optimization (see deepseek_v3.py:2063, llama_eagle3.py).
+        # EAGLE3-only optimization (see deepseek_v3.py, llama_eagle3.py).
         return None
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:

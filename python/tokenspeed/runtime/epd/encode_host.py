@@ -436,7 +436,7 @@ class EncodeDataPlane:
                 for modality, items in by_modality.items():
                     output = self._feature_fn(modality)(items)
                     assign_encoded_embeddings(items, output, self._model)
-        except Exception as error:  # noqa: BLE001 - fails this batch's rooms only
+        except Exception as error:  # Fails this batch's rooms only.
             logger.exception("an EPD encode batch failed")
             failure = f"the vision tower failed: {error}"
         outcomes = []

@@ -665,7 +665,6 @@ def create_dp_sampling_state(
     max_reqs_per_rank = max_pad_bs // tp_size
     v_local = vocab_size // tp_size
     swap_block_size = min(1024, _next_power_of_2(v_local))
-    gather_block_n = min(1024, _next_power_of_2(num_tokens_per_req))
     swap_max_blocks = (
         tp_size
         * max_reqs_per_rank

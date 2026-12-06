@@ -431,8 +431,9 @@ override or extend the defaults for a single runner label.
 PR workflows split runner labels by vendor and host architecture. `NVIDIA
 B200 Tests` uses the `nvidia-x86` runner group, while the disabled `PR Test
 NVIDIA ARM` workflow uses the `nvidia-arm` runner group. The CI system
-classifies GB300 as NVIDIA ARM, but no task YAML declares GB300, so it does
-not enter default CI matrices.
+classifies GB300 as NVIDIA ARM. Native GB300 tasks use `slurm-gb300-*` labels
+and their dedicated Slurm workflows; the ordinary NVIDIA ARM workflow excludes
+`slurm-*` tasks.
 
 ### Vendor path filtering
 

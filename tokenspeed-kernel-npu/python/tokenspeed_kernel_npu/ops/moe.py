@@ -359,7 +359,7 @@ def ascend_int8_precomputed_moe_apply(
 
 
 def _ascend_int8_gmm2_finalize(hidden, hidden_scale, counts, rows, ids, weights, w):
-    """Unchanged shared tail for composed and input-fused W8A8 paths."""
+    """Apply the second expert GMM and combine the routed outputs."""
     hidden = torch_npu.npu_grouped_matmul(
         [hidden],
         [w.w2_weight],

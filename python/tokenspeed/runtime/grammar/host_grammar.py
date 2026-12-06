@@ -65,9 +65,6 @@ class HostGrammarEntries:
         self.accept_token = entry("accept_token", i32, u64, i32)
         self.rollback = entry("rollback", i32, u64, i32)
         self.fill_bitmask = entry("fill_bitmask", i32, u64, usize, i64, i64, i32)
-        self.traverse_draft_tree = entry(
-            "traverse_draft_tree", i32, u64, usize, usize, usize, i64, usize, i64
-        )
         self.free = entry("free", None, u64)
         self._addresses = addresses
         # The entries for the capturable grammar's host node, made on first use.
@@ -152,32 +149,6 @@ class HostGrammar(BaseGrammarObject):
                 self.handle, vocab_mask.data_ptr(), rows, width, idx
             ),
             "a bitmask fill",
-        )
-
-    def fill_vocab_masks_along_drafts(
-        self,
-        vocab_masks: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        next_node: torch.Tensor,
-        next_sibling: torch.Tensor,
-    ) -> None:
-        """Fill ``vocab_masks[k]`` with the mask after ``draft_tokens[1..k]``
-        along the draft tree; the matcher is left as it was."""
-        columns = [
-            column.to(torch.int64).contiguous()
-            for column in (next_node, next_sibling, draft_tokens)
-        ]
-        self._check(
-            self._entries.traverse_draft_tree(
-                self.handle,
-                columns[0].data_ptr(),
-                columns[1].data_ptr(),
-                columns[2].data_ptr(),
-                columns[2].numel(),
-                vocab_masks.data_ptr(),
-                vocab_masks.shape[-1],
-            ),
-            "a draft-tree fill",
         )
 
     def release(self) -> None:

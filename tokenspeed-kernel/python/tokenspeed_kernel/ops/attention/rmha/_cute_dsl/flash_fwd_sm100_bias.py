@@ -16,7 +16,7 @@
 #
 # Based on the cutlass example and cute-dsl example:
 # https://github.com/NVIDIA/cutlass/tree/main/examples/77_blackwell_fmha
-# https://github.com/NVIDIA/cutlass/blob/main/examples/python/CuTeDSL/blackwell/fmha.py
+# https://github.com/NVIDIA/cutlass/blob/v4.3.2/examples/python/CuTeDSL/blackwell/fmha.py
 
 import argparse
 import math

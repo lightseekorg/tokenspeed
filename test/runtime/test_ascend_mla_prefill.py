@@ -715,7 +715,7 @@ def test_mla_backend_reuses_workspace_after_consumption(monkeypatch, tmp_path):
             ],
             shard_count=1,
         )
-        allocated_bytes = backend.preallocate_prefill_workspace(options)
+        backend.preallocate_prefill_workspace(options)
         backend.init_forward_metadata(
             bs=1,
             num_extends=1,

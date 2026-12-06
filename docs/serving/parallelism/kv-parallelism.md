@@ -25,9 +25,11 @@ things:
   LSE-merge code carry the DCP name and key on `kvp_size`. The drafter's steps
   on a sharded prefill engine also use this size.
 - **QCP** (query context parallelism) is the *prefill-side compute* layout. It
-  shards query rows over the attention TP group against the full, gathered KV
-  history without an LSE merge. `--query-context-parallel-size` selects this
-  layout on the [PD prefill role](query-context-parallelism.md).
+  shards query rows over the attention TP group against the full KV history
+  without an LSE merge. `--query-context-parallel-size` selects this layout on
+  the [PD prefill role](query-context-parallelism.md). GPU DSA gathers the
+  sharded history and requires KVP at the QCP width; DeepSeek V4.1 also supports
+  QCP with replicated KV (KVP 1).
 
 ## Check cache and storage requirements
 

@@ -62,8 +62,8 @@ fn pointer(value: u64) -> Bytes {
     Bytes::copy_from_slice(&value.to_ne_bytes())
 }
 
-/// A prefill rank's one registration with an encode rank
-/// (`EmbeddingArgsRegisterInfo`): where to push its statuses.
+/// A prefill rank's one registration with an encode rank: where to push its
+/// statuses.
 pub fn registration_frames(
     endpoint: &str,
     port: u16,
@@ -88,8 +88,8 @@ pub fn is_registration(frames: &[Bytes]) -> bool {
         .is_some_and(|room| room.as_ref() == REGISTER_ROOM)
 }
 
-/// A prefill rank's request for one item's rows (`EmbeddingTransferInfo`):
-/// where to write them and how many.
+/// A prefill rank's request for one item's rows: where to write them and how
+/// many.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferInfo {
     /// The item's room.
@@ -146,7 +146,7 @@ impl TransferInfo {
         ]
     }
 
-    /// Parse a request (`EmbeddingTransferInfo.from_zmq`).
+    /// Parse a request's frames.
     pub fn from_frames(frames: &[Bytes]) -> Result<Self, WireError> {
         if frames.len() != 15 {
             return Err(WireError(format!(

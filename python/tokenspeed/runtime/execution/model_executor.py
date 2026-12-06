@@ -960,11 +960,6 @@ class ModelExecutor:
         # Throttles the mm_timing line inside execute_forward_op; the
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
-        self._prev_decode_bs: int = 0
-        with self.memory_saver_adapter.named_region("executor_inputs"):
-            self._sentinel_neg1 = torch.tensor(
-                -1, device=self.device, dtype=torch.int64
-            )
         self.mm_runtime = MultimodalRuntime(
             model_is_mrope=config.model_is_mrope,
             input_buffers=self.input_buffers,
@@ -1299,11 +1294,6 @@ class ModelExecutor:
             return {}
         plan = self.drafter.extend_graph_plan(self.prefill_graph.capture_buckets)
         return {series: entries for series, entries in plan.items() if entries}
-
-    @property
-    def captures_drafter_extend_graphs(self) -> bool:
-        """Whether this boot records drafter extend graphs beside the ladders."""
-        return bool(self._drafter_extend_plan())
 
     def drafter_extend_ladders(self, entries: int | None) -> dict[str, CapturedLadder]:
         """The drafter's extend-graph ladders and the positions ``entries`` samples."""
@@ -3066,9 +3056,6 @@ class ModelExecutor:
                 input_fill_ms = (input_fill_done - timing_start) * 1000.0
 
             forward_mode = ForwardMode.from_num_extends(num_extends, bs)
-
-            if num_extends <= 0:
-                self._prev_decode_bs = bs
 
             grammar_completion = None
 

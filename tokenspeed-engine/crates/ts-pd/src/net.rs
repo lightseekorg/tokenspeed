@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 //! The P/D control sockets: one PULL socket a rank's peers push to, and
-//! PUSH sockets to the peers, one per endpoint (`DisaggManagerBase`).
+//! PUSH sockets to the peers, one per endpoint.
 //!
 //! Socket I/O runs on a small Tokio runtime; the PD threads exchange
 //! messages with it through channels.
@@ -371,7 +371,7 @@ pub fn ascii(value: impl ToString) -> Bytes {
     Bytes::from(value.to_string())
 }
 
-/// A canonical unsigned ASCII integer frame (`_bounded_ascii_uint`).
+/// A canonical unsigned ASCII integer frame.
 pub fn parse_uint(frame: &[u8], maximum: u64) -> Option<u64> {
     let digits = maximum.to_string().len();
     if frame.is_empty()

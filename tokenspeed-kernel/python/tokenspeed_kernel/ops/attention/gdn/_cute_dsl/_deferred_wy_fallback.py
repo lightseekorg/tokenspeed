@@ -185,11 +185,6 @@ class GdnDeferredWYStridedKernel:
             + payload_layer_offset
             + Int64(old_row) * 4 * width
         )
-        new_base = (
-            Int64(bank[0]) * payload_bank_stride
-            + payload_layer_offset
-            + Int64(batch) * 4 * width
-        )
         smem = cutlass.utils.SmemAllocator()
         state_layout = cute.make_layout((16, 128, 2), stride=(128, 1, 2048))
         sH = smem.allocate_tensor(cutlass.BFloat16, state_layout, byte_alignment=128)

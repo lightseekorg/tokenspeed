@@ -760,7 +760,7 @@ def _compute_logical_to_all_physical_map(
     """Invert a host ``[layers, physical]`` map into ``[layers, logical, X]`` (-1 padded)."""
     if physical_to_logical_map.device.type != "cpu":
         raise ValueError("the inverse map is built from a host tensor")
-    num_layers, num_physical_experts = physical_to_logical_map.shape
+    num_layers = physical_to_logical_map.shape[0]
     rows = physical_to_logical_map.tolist()
 
     logical_to_all_physical_map = [

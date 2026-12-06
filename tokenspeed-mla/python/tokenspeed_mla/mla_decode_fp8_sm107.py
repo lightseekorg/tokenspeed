@@ -2541,14 +2541,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             (None, None, None, (self.iterations_pv_n, None)),
         )
 
-        tStS_shape = qk_tiled_mma.partition_shape_C(
-            cute.select(self.mma_qk_tiler, mode=[0, 1])
-        )
-        # O accumulator shape in tmem (partition_shape_C of PV MMA)
-        tOtO_shape = pv_tiled_mma.partition_shape_C(
-            cute.select(self.mma_pv_tiler, mode=[0, 1])
-        )
-
         # TMA load for Q latent and rope
         tma_load_op = cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(cta_group)
 
@@ -5578,8 +5570,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         :rtype: tuple[pipeline.PipelineState, pipeline.PipelineState, pipeline.PipelineState]
         """
 
-        k_tile_total = cute.ceil_div(common_params.K, self.mma_qk_tiler[1])
-
         # 2softmax: the running (row_max, row_sum) is inherited from the peer
         # group every tile; the seed below provides the online-softmax identity
         # for the first tile.
@@ -6170,15 +6160,12 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         row_max = peer_row_max
         # (lazySum) row_sum stays group-local; peer_row_sum intentionally unused.
 
-        # critShort: no_correction decision + row_max_new rollback HOISTED
-        # above the mailbox publish (the published max must be the
-        # post-rollback value). Single source of truth: the exchange helper
-        # no longer recomputes/rolls back.
-        no_correction = cutlass.Int32(0)
+        # critShort: row_max_new rollback HOISTED above the mailbox publish
+        # (the published max must be the post-rollback value). Single source of
+        # truth: the exchange helper no longer recomputes/rolls back.
         if (
             row_max_new - row_max
         ) * softmax_params.softmax_scale_log2 <= self.skip_correction_threshold:
-            no_correction = cutlass.Int32(1)
             row_max_new = row_max
 
         # critShort: publish this tile's row_max and release the peer group
@@ -6699,9 +6686,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         rCor = cute.make_rmem_tensor(
             cute.make_layout(self.corr_words_per_row), self.acc_dtype
         )
-        rCor_int = cute.make_tensor(
-            cute.recast_ptr(rCor.iterator, dtype=cutlass.Int32), rCor.layout
-        )
         for w in range(self.corr_words_per_row):
             rCor[w] = common_params.smem_corr[tidx, w, p_cor_consumer_state.index]
         row_sum = rCor[0]
@@ -6898,8 +6882,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         :return: The MMA o consumer state
         :rtype: pipeline.PipelineState
         """
-
-        tidx = common_params.tidx % (self.num_compute_warps * self.threads_per_warp)
 
         for iter_n in cutlass.range_constexpr(self.iterations_pv_n):
             # mma_o pipeline consumer wait

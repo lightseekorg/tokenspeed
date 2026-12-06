@@ -260,7 +260,7 @@ For each performance run, emit events in this order:
 
 1. Emit `started` with `expected_configs` and `config_names`.
 2. For each configuration, emit `config_started` with the complete `config`, metadata, `warmup`, `iterations`, and `expected_samples`.
-3. Emit `sample` events with a configuration-name string, zero-based `sample_index`, and positive finite `latency_ms`.
+3. Emit `sample` events with a configuration-name string, zero-based `sample_index`, and non-negative finite `latency_ms`.
 4. Emit `config_completed` with the sample list, count, median, `threshold_ms=null`, and `performance_verdict=not_evaluated`.
 5. Emit `completed` with expected and completed configuration counts.
 
@@ -305,6 +305,6 @@ Model runner images have the following optional preinstallation and caching beha
 - The model workflow resolves build requirements before computing the existing source/environment wheel key. It restores a matching Actions cache into `RUNNER_TEMP` and saves only a successfully imported wheel under that exact key.
 - The **Ascend NPU Model Tests** push-to-`main` job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
 - On a wheel miss, the model workflow restores job-local compiler caches. CMake's C/C++ compilation, including the scheduler and xgrammar, uses ccache capped at 256 MB.
-- Images can additionally provide sccache 0.21.0 at a versioned executable path to cache Rust libraries and dependencies, capped at 512 MB. Older images continue without Rust caching. Rust binaries, dynamic libraries, procedural macros, and build-script executables still compile and link normally.
+- Images can additionally provide sccache 0.21.0 on `PATH` to cache Rust libraries and dependencies, capped at 512 MB. Older images continue without Rust caching. Rust binaries, dynamic libraries, procedural macros, and build-script executables still compile and link normally.
 - A matching build environment can reuse unchanged compilation results across source revisions. Compiler, flags, source, and header checks remain enabled. Checkout paths are normalized for cache lookup, while Rust environment dependencies that embed manifest paths retain their original values in the key. Both caches use the wheel cache's fork isolation and report per-job hits and misses. Each job owns its sccache socket and stops the server before publishing the compiler cache.
 - An image can expose a separate EvalScope 1.15.1 environment through `EVALSCOPE_VENV`; the model task validates and reuses it. Older images keep the task-local installation path.

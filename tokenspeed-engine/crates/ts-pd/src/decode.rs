@@ -1186,8 +1186,8 @@ impl DecodeOutbox {
     }
 
     /// The staged remote prefill's pages are sanitized: send each admitted
-    /// prompt's manifest to its Prefill ranks (`HostDecodePeer.execute`).
-    /// Every row is planned before any goes out.
+    /// prompt's manifest to its Prefill ranks. Every row is planned before any
+    /// goes out.
     pub fn hand_over_remote_prefill(&self) -> Result<(), String> {
         self.take_staged_remote_prefill()
             .and_then(PendingRemotePrefill::hand_over)

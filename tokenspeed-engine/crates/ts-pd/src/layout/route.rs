@@ -18,8 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Transfer routes between a Prefill rank set and a Decode rank set
-//! (`pd/transfer_plan.py`).
+//! Transfer routes between a Prefill rank set and a Decode rank set.
 //!
 //! Two source geometries compose: head partitions split a page's rows over
 //! TP ranks, and KVP page sharding (`GroupSpec::shard_count`) deals whole
@@ -35,13 +34,13 @@ use super::{
     LayoutError,
 };
 
-/// The widest attention TP a route plans for (`MAX_CACHE_TP_SIZE`).
+/// The widest attention TP a route plans for.
 pub const MAX_TP_SIZE: i64 = 1024;
 
-/// One field-relative row fragment copied for every selected page
-/// (`CacheTransferFragment`). Arena bases, page bases and page strides are
-/// resolved from the two contracts when the copies are planned, so the
-/// fragment never becomes a second, independently trusted cache ABI.
+/// One field-relative row fragment copied for every selected page. Arena
+/// bases, page bases and page strides are resolved from the two contracts when
+/// the copies are planned, so the fragment never becomes a second,
+/// independently trusted cache ABI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fragment {
     /// The field's group.
@@ -62,9 +61,8 @@ pub struct Fragment {
     pub rows_per_page: i64,
 }
 
-/// Which of a sharded group's scheduler blocks one source rank holds
-/// (`CachePageOwnerFilter`): block `v` when `(v - 1) % owner_count ==
-/// owner_rank` (block 0 is the null block).
+/// Which of a sharded group's scheduler blocks one source rank holds: block
+/// `v` when `(v - 1) % owner_count == owner_rank` (block 0 is the null block).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnerFilter {
     /// The rank's position in its KVP subgroup.
@@ -93,7 +91,7 @@ impl OwnerFilter {
 /// group and it sends nothing for it. Replicated groups are never listed.
 pub type OwnerFilters = BTreeMap<String, Option<OwnerFilter>>;
 
-/// The route to one Decode rank (`RankTransferPlan`).
+/// The route to one Decode rank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankPlan {
     /// Each serving Prefill rank's fragments; empty fragments copy every
@@ -110,10 +108,10 @@ impl RankPlan {
     }
 }
 
-/// Check one source rank's owner-filter decisions against its cache groups
-/// (`validate_rank_owner_filters`): every sharded group has a decision and
-/// no replicated one does; a filter matches the group's shard count and
-/// comes with fragments of the group, a `None` decision without.
+/// Check one source rank's owner-filter decisions against its cache groups:
+/// every sharded group has a decision and no replicated one does; a filter
+/// matches the group's shard count and comes with fragments of the group, a
+/// `None` decision without.
 pub fn validate_owner_filters(
     group_specs: &[super::contract::GroupSpec],
     fragments: &[Fragment],
@@ -221,7 +219,7 @@ fn distinct_shards(
     Ok(distinct)
 }
 
-/// The slices of a partitioned field `tp_rank` holds (`_rank_partitions`).
+/// The slices of a partitioned field `tp_rank` holds.
 fn rank_partitions(
     segment: &FieldLayout,
     partition: &Partition,
@@ -254,8 +252,7 @@ fn rank_partitions(
     Ok(partitions)
 }
 
-/// The rank that sends a partitioned field's slice for its replica group
-/// (`_is_representative_rank`).
+/// The rank that sends a partitioned field's slice for its replica group.
 fn is_representative_rank(
     segment: &FieldLayout,
     partition: &Partition,
@@ -271,9 +268,9 @@ fn product(dimensions: &[i64]) -> i64 {
     dimensions.iter().product()
 }
 
-/// One fragment of a field pair (`_make_fragment`): a whole-page copy for an
-/// unpartitioned field, else the rows of the two slices' intersection, whose
-/// contiguous rows collapse into one.
+/// One fragment of a field pair: a whole-page copy for an unpartitioned field,
+/// else the rows of the two slices' intersection, whose contiguous rows
+/// collapse into one.
 struct FragmentGeometry<'a> {
     group_id: &'a str,
     prefill: &'a FieldLayout,
@@ -332,8 +329,7 @@ impl FragmentGeometry<'_> {
     }
 }
 
-/// Routes between one Prefill rank set and one Decode rank set
-/// (`CacheTransferPlanner`).
+/// Routes between one Prefill rank set and one Decode rank set.
 #[derive(Debug, Clone)]
 pub struct Planner {
     prefill_tp_size: i64,
@@ -505,7 +501,7 @@ impl Planner {
             && !self.has_sharded_cache
     }
 
-    /// The route to `decode_tp_rank` (`plan_for_decode_rank`).
+    /// The route to `decode_tp_rank`.
     pub fn plan_for_decode_rank(&self, decode_tp_rank: i64) -> Result<RankPlan, LayoutError> {
         if !(0..self.decode_tp_size).contains(&decode_tp_rank) {
             return Err(LayoutError::new(format!(
@@ -533,10 +529,9 @@ impl Planner {
         })
     }
 
-    /// Every sharded group's decision for one source rank
-    /// (`owner_filters_for`): a rank whose fragments name the group owns the
-    /// blocks of its KVP subgroup position, one whose fragments do not
-    /// sends nothing for it.
+    /// Every sharded group's decision for one source rank: a rank whose
+    /// fragments name the group owns the blocks of its KVP subgroup position,
+    /// one whose fragments do not sends nothing for it.
     pub fn owner_filters_for(
         &self,
         prefill_rank: i64,
@@ -652,8 +647,7 @@ impl Planner {
     }
 }
 
-/// Require a nonempty stage list covering each logical field exactly once
-/// (`validate_cache_stage_fields`).
+/// Require a nonempty stage list covering each logical field exactly once.
 pub fn validate_stage_fields(
     layout: &Contract,
     fields_by_stage: &[Vec<String>],
@@ -669,9 +663,9 @@ pub fn validate_stage_fields(
     Ok(())
 }
 
-/// Every Prefill stage's route to one Decode TP rank, stage-major
-/// (`build_pipeline_transfer_plan`), and the ranks that join its completion
-/// with no data (planned for Decode TP rank 0 only).
+/// Every Prefill stage's route to one Decode TP rank, stage-major, and the
+/// ranks that join its completion with no data (planned for Decode TP rank 0
+/// only).
 pub fn pipeline_plan(
     prefill_tp_size: i64,
     decode_tp_size: i64,
@@ -719,12 +713,11 @@ pub fn pipeline_plan(
     Ok((plan, dummy))
 }
 
-/// The local pages of the block pairs both ends of a transfer edge own
-/// (`local_transfer_pages`): the input pairs logical positions, block ids
-/// are each side's own, and the owner ranks are the two ends' positions in
-/// their KVP subgroups (0 for a replicated group). Returns equally long
-/// source and destination page lists; an edge owning no pair gets empty
-/// ones and still joins the acknowledgment.
+/// The local pages of the block pairs both ends of a transfer edge own: the
+/// input pairs logical positions, block ids are each side's own, and the owner
+/// ranks are the two ends' positions in their KVP subgroups (0 for a
+/// replicated group). Returns equally long source and destination page lists;
+/// an edge owning no pair gets empty ones and still joins the acknowledgment.
 pub fn local_transfer_pages(
     source_blocks: &[i64],
     destination_blocks: &[i64],

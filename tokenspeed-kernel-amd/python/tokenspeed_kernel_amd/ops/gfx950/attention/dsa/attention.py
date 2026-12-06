@@ -32,7 +32,6 @@ from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.tile128 import (
     _attend_tile,
-    _gather_kv_tile,
     _klora_gather_layout,
     _klora_shared_layout,
     _krope_gather_layout,

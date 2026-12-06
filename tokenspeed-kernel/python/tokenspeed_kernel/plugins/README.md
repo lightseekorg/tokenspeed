@@ -44,7 +44,7 @@ import torch
 
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.registry import register_kernel
+from tokenspeed_kernel.registry import Priority, register_kernel
 
 
 def register() -> None:
@@ -52,7 +52,8 @@ def register() -> None:
 
     @register_kernel(
         "attention",
-        "decode",
+        "mha_decode_with_kvcache",
+        name="my_custom_mha_decode_with_kvcache",
         solution="my_custom",
         signatures=format_signatures(
             ("q", "k_cache", "v_cache"), "dense", {torch.bfloat16}
@@ -61,11 +62,12 @@ def register() -> None:
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(9, 0),
         ),
-        # Built-in FlashInfer decode is priority 12 (SPECIALIZED); pick 19
-        # (PLUGIN band) to win selection.
-        priority=19,
+        # Override built-in FlashInfer decode in the SPECIALIZED band.
+        priority=Priority.PLUGIN + 3,
     )
-    def my_custom_attn_decode(q, kv_cache, page_table, seq_lens, **kwargs):
+    def my_custom_mha_decode_with_kvcache(
+        q, k_cache, v_cache, page_table, cache_seqlens, max_seqlen_k, **kwargs
+    ):
         ...
 ```
 
@@ -103,12 +105,12 @@ of importing the function during registration:
 import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
-from tokenspeed_kernel.registry import register_kernel
+from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 register_kernel(
-    "attention", "decode",
-    name="my_custom_attn_decode",
+    "attention", "mha_decode_with_kvcache",
+    name="my_custom_mha_decode_with_kvcache",
     solution="my_custom",
     signatures=format_signatures(
         ("q", "k_cache", "v_cache"), "dense", {torch.bfloat16}
@@ -116,8 +118,8 @@ register_kernel(
     capability=CapabilityRequirement(
         vendors=frozenset({"nvidia"}), min_arch_version=ArchVersion(9, 0)
     ),
-    priority=19,
-)(ImportRef("my_kernels_plugin.attention", "my_custom_attn_decode"))
+    priority=Priority.PLUGIN + 3,
+)(ImportRef("my_kernels_plugin.attention", "my_custom_mha_decode_with_kvcache"))
 ```
 
 Use `ImportRef(...).construct(...)` for a stateful callable. The registry owns

@@ -106,13 +106,8 @@ def list_plugins() -> list[PluginInfo]:
 
 
 def _entry_points(group: str):
-    """Compatibility shim across importlib.metadata API variants."""
-    eps = importlib_metadata.entry_points()
-    # Python 3.10+ exposes a SelectableGroups API.
-    selector = getattr(eps, "select", None)
-    if callable(selector):
-        return list(selector(group=group))
-    return list(eps.get(group, []))  # pragma: no cover - legacy path
+    """Return the entry points in ``group``."""
+    return list(importlib_metadata.entry_points(group=group))
 
 
 def _resolve_package_and_version(ep) -> tuple[str, str]:

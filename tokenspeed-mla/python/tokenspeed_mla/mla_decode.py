@@ -1114,15 +1114,13 @@ def tokenspeed_mla_decode(
     kv_cache : torch.Tensor
         [num_pages, page_size, D_ckv + D_kpe] (3D) or [num_pages, 1, page_size, D_ckv + D_kpe] (4D)
     workspace_buffer : torch.Tensor
-        Pre-allocated workspace buffer (uint8). Required size depends on batch size
-        and split_kv (auto-computed from B, q_len, and number of SMs):
-
-        - Formula: ``B * H * q_len * split_kv * (kv_lora_rank + 1) * 4`` bytes
-          (0 when split_kv == 1, which happens when B >= num_SMs / 2)
-        - The TokenSpeed runtime backend grows this buffer from the actual
-          q_len before each decode launch.
-        - Packed M128 queries use ``B * 128 * ceil(H*q_len/128) * split_kv *
-          (kv_lora_rank + 1) * 4`` bytes (zero for split_kv=1).
+        Pre-allocated 1D ``torch.int8`` workspace. Uniform split-KV uses
+        ``B * H_eff * q_len_eff * split_kv * (kv_lora_rank + 1) * 4`` bytes,
+        where ``H_eff`` and ``q_len_eff`` are the folded query layout. Packed
+        M128 queries instead use ``B * 128 * ceil(H*q_len/128) * split_kv *
+        (kv_lora_rank + 1) * 4`` bytes. Both are zero when ``split_kv == 1``.
+        For per-request splits, reserve capacity with
+        ``tokenspeed_mla_decode_workspace_size``.
     kv_lora_rank : int
         Latent dimension (e.g. 512).
     qk_rope_head_dim : int

@@ -167,7 +167,7 @@ def resolve_retraction_pool(
 
     Args:
         request: The knobs ``ServerArgs`` resolved, plus the tail unit.
-        l2_tier: Whether the Host L2 tier exists (``--enable-kvstore``).
+        l2_tier: Whether the Host L2 tier exists (``ServerArgs.enable_kvstore``).
         device_lcm_blocks: This rank's usable Device LCM blocks, the base
             ``--kvstore-ratio`` scales too.
         host_lcm_block_bytes: Bytes of one Host LCM block.

@@ -306,7 +306,7 @@ bytes of all its slots first, then their FP32 scales.
 The in-tree DeepGEMM, Triton, and Gluon leaves score `fp8_scaled` planes.
 The four-byte scale word is the fp32 scale on sm90 and, on Blackwell, that
 scale rounded up to a power of two as four equal UE8M0 bytes
-(`kvcache/index_k_scale.py`): DeepGEMM 2.8.2's sm100 MQA logits read it as
+(`kvcache/index_k_scale.py`): DeepGEMM 2.9.4's sm100 MQA logits read it as
 the MX scales of the row's four 32-element groups, and every Blackwell
 writer and reader of the plane uses that encoding. A
 leaf scoring the checkpoint's bf16 keys registers `index_k_format={"bf16"}`

@@ -19,10 +19,10 @@
 // SOFTWARE.
 
 //! A Decode rank's messages to a Prefill rank, and the routes they imply:
-//! the registration a Prefill rank plans its route to the Decode rank from
-//! (`prepare_decode_registration`), the pre-allocation carrying a request's
-//! destination manifest, and the route a Decode rank plans from the
-//! bootstrap server's description of the Prefill node (`plan_route`).
+//! the registration a Prefill rank plans its route to the Decode rank from,
+//! the pre-allocation carrying a request's destination manifest, and the route
+//! a Decode rank plans from the bootstrap server's description of the Prefill
+//! node.
 
 use std::collections::BTreeSet;
 
@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{net::parse_uint, wire};
 
-/// A Decode rank's registration (`KVArgsRegisterInfo`).
+/// A Decode rank's registration.
 #[derive(Debug, Clone)]
 pub struct RegistrationInfo {
     /// Where its control socket listens.
@@ -60,7 +60,7 @@ pub struct RegistrationInfo {
 
 impl RegistrationInfo {
     /// Parse a registration's nine frames, or ten with the id it is
-    /// acknowledged by (`wire::registration_id`) (`KVArgsRegisterInfo.from_zmq`).
+    /// acknowledged by.
     pub fn from_frames(frames: &[Bytes]) -> Result<Self, LayoutError> {
         let (endpoint, port, cache_id) =
             wire::registration_route(frames).map_err(|error| LayoutError::new(error.0))?;
@@ -96,7 +96,7 @@ impl RegistrationInfo {
     }
 }
 
-/// A Decode rank's pre-allocation of one request (`TransferInfo`).
+/// A Decode rank's pre-allocation of one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preallocation {
     /// The request's room.
@@ -109,7 +109,7 @@ pub struct Preallocation {
 }
 
 impl Preallocation {
-    /// Parse a pre-allocation's three frames (`TransferInfo.from_zmq`).
+    /// Parse a pre-allocation's three frames.
     pub fn from_frames(frames: &[Bytes]) -> Result<Self, LayoutError> {
         let (room, cache_id) =
             wire::preallocation_route(frames).map_err(|error| LayoutError::new(error.0))?;
@@ -160,10 +160,9 @@ pub struct PlannedRegistration {
     pub expected_decode_ranks: BTreeSet<i64>,
 }
 
-/// Plan the route a Decode rank's registration asks of this Prefill rank
-/// (`prepare_decode_registration`), against the logical layout the Decode
-/// rank sees on the wire; the stage's field placement keeps only the
-/// fields this rank's arena holds.
+/// Plan the route a Decode rank's registration asks of this Prefill rank,
+/// against the logical layout the Decode rank sees on the wire; the stage's
+/// field placement keeps only the fields this rank's arena holds.
 pub fn plan_registration(
     layout: &PrefillLayout,
     registration: &RegistrationInfo,
@@ -253,7 +252,7 @@ fn integer(value: &Value, name: &str) -> Result<i64, LayoutError> {
 }
 
 /// Plan a Decode rank's route from the bootstrap server's Prefill
-/// description (its `engine_rank=-1` JSON; `HostDecodePeer.plan_route`).
+/// description (its `engine_rank=-1` JSON).
 pub fn plan_route(
     prefill_info: &str,
     decode_layout: &Contract,

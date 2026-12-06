@@ -112,9 +112,8 @@ fn integer(value: Option<&Value>, name: &str) -> Result<i64, Refusal> {
 }
 
 impl Table {
-    /// Record a cache-transfer node's layout and stage placement
-    /// (`MooncakeKVBootstrapServer._ingest_put_extra`): every rank registers
-    /// the same.
+    /// Record a cache-transfer node's layout and stage placement; every rank
+    /// registers the same.
     fn ingest_cache_layout(&mut self, data: &Value) -> Result<(), Refusal> {
         let wire = data
             .get("cache_layout")

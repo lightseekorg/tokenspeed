@@ -51,7 +51,6 @@ from __future__ import annotations
 import faulthandler
 import functools
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -2186,9 +2185,3 @@ def _build_rank(
         shared_l2_handle,
         replica_memory_transitions=replica_memory_transitions,
     )
-
-
-def notify_launcher_of_failure() -> None:
-    """Tell the launcher this rank failed: the launcher then stops the other
-    ranks."""
-    os.kill(os.getppid(), signal.SIGUSR1)

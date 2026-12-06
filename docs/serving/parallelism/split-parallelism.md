@@ -42,7 +42,7 @@ The following table describes the process-count and layer-layout controls:
 | `--data-parallel-size` | Replicated data-parallel groups. |
 | `--kv-parallel-size` | KV parallelism: shard the full-history KV pages over a consecutive subgroup of attention TP on an aggregated or PD engine (see [KV parallelism](kv-parallelism.md)). |
 | `--decode-context-parallel-size` | Decode context parallelism in aggregated or PD decode engines; required with and equal to `--kv-parallel-size` there. |
-| `--query-context-parallel-size` | Query context parallelism: the prefill role's query-row sharding over the sharded pages; equal to `--kv-parallel-size` and `--attn-tp-size` (see [Query context parallelism](query-context-parallelism.md)). |
+| `--query-context-parallel-size` | Query context parallelism: the prefill role's query-row sharding over the attention TP group; equal to `--attn-tp-size`. GPU DSA also requires an equal `--kv-parallel-size`; DeepSeek V4.1 allows KV parallelism 1 or the same width (see [Query context parallelism](query-context-parallelism.md)). |
 | `--mm-encoder-tp-mode` | `weights` (default), or TP1 whole-item DP within each attention TP group (`data`). |
 | `--enable-expert-parallel` | Expert parallelism across the selected world size. |
 | `--expert-parallel-size` | Explicit expert parallel size. |
@@ -69,7 +69,7 @@ batch-invariant numerics option:
 
 | Parameter | Use |
 | --- | --- |
-| `--attn-head-tp-size W` | Shard `q_b_proj`, `kv_b_proj`, and `o_proj` by heads over `W` contiguous ranks that hold different rows. Over DP ranks: requires attention TP 1, attention DP, `W` dividing the stage world, `num_heads % W == 0`, and a decode engine (`--disaggregation-mode decode`). Over the query shards of a prefill engine: `W` equal to `--query-context-parallel-size` (see [Query context parallelism](query-context-parallelism.md#head-tp-over-the-query-shards)). |
+| `--attn-head-tp-size W` | Shard `q_b_proj`, `kv_b_proj`, and `o_proj` by heads over `W` contiguous ranks that hold different rows. Over DP ranks: requires attention TP 1, attention DP, `W` dividing the stage world, `num_heads % W == 0`, and a decode engine (`--disaggregation-mode decode`). Over GPU DSA query shards on a prefill engine: `W` equal to `--query-context-parallel-size` (see [Query context parallelism](query-context-parallelism.md#head-tp-over-the-query-shards)). |
 | `--lm-head-tp-size W` | Vocab-shard the LM head over `W` contiguous ranks. Under attention DP the default is 1 (replicated); a wider group gathers distinct DP groups' rows before the logits GEMM and transposes the vocabulary shards back. Attention TP greater than one is supported; LM-head and attention TP widths must tile each other. Without attention DP it must equal the attention TP size. A model with tied word embeddings keeps its head on the embedding's attention TP group and refuses any other width. |
 | `--dense-tp-size W` | Already shards the dense MLPs over `W` ranks (token all-gather in, token reduce-scatter out). |
 | `--tp-batch-invariant {none,attn,attn+dense}` | Make the sharded `o_proj` (`attn`) and dense `down_proj` (`attn+dense`) column-parallel on hidden so no cross-rank sum remains outside MoE; see [batch-invariant numerics](#preserve-batch-invariant-numerics). |
@@ -123,8 +123,8 @@ heads and the latent cache for its own requests only, so no rank can expand
 the other heads of its prefix, and no other rank holds that prefix to expand
 it for it: the full-head K/V of a prefill is not available on the layout.
 TokenSpeed therefore refuses the layout over DP ranks outside
-`--disaggregation-mode decode` (head TP over the query shards of a prefill
-engine serves its extend rows through the absorbed sparse prefill instead;
+`--disaggregation-mode decode` (head TP over the query shards of a GPU DSA
+prefill engine serves its extend rows through the absorbed sparse prefill instead;
 see [head TP over the query
 shards](query-context-parallelism.md#head-tp-over-the-query-shards)), and the
 decode engine keeps every extend-shaped forward off its path:
@@ -201,10 +201,11 @@ and an all-to-all returns the rows. Every collective is then a pure
 permutation of bytes, so the result is bitwise the full-K GEMM a TP1 or
 replicated layer computes -- the point when a prefill engine with such a
 layer must agree with the decode engine. It moves about the bytes of the
-reduce-scatter it replaces and needs unquantized `o_proj` / `down_proj`.
-`attn` requires head TP, and `attn+dense` also requires a dense TP group
-wider than attention TP (never under query context parallelism, whose dense
-group is 1 or the attention TP width).
+reduce-scatter it replaces. It needs an unquantized `o_proj`; the dense
+`down_proj` must be unquantized or use weight-only block FP8
+(`w8a16_fp8_block`). `attn` requires head TP, and `attn+dense` also requires a
+dense TP group wider than attention TP (never under query context parallelism,
+whose dense group is 1 or the attention TP width).
 
 ### Launch the 128-way DP MLA decode preset
 
@@ -219,13 +220,14 @@ tokenspeed serve --headless <model> \
   --tp-batch-invariant attn+dense --disaggregation-mode decode ...
 ```
 
-`--tp-batch-invariant attn+dense` needs the checkpoint's `o_proj` and dense
-`down_proj` in the loading dtype. A quantized checkpoint qualifies only when
-its `disable_quant_module` keeps those modules unquantized (`self_attn` for
-`o_proj`; `dense_mlp`, or `mlps` for LongCat, for `down_proj`); the check
-runs against the checkpoint's resolved quantization, not only
-`--quantization`, and the layers check their own weights once built. Without
-such an exclusion drop `--tp-batch-invariant` (the ordered-fold
+`--tp-batch-invariant attn+dense` needs the checkpoint's `o_proj` in the
+loading dtype. The dense `down_proj` may instead use weight-only block FP8
+(`w8a16_fp8_block`). For other quantization methods, a quantized checkpoint
+qualifies only when its `disable_quant_module` keeps those modules unquantized
+(`self_attn` for `o_proj`; `dense_mlp`, or `mlps` for LongCat, for `down_proj`).
+The check runs against the checkpoint's resolved quantization, not only
+`--quantization`, and the layers check their own weights once built. Without a
+supported weight layout, drop `--tp-batch-invariant` (the ordered-fold
 reduce-scatter remains batch-invariant; see the
 [numerics design](../../design/numerics.md)).
 

@@ -20,6 +20,17 @@
 
 """TokenSpeed CLI package."""
 
-from tokenspeed.cli.__main__ import main
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from tokenspeed.cli.__main__ import main
 
 __all__ = ["main"]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "main":
+        from tokenspeed.cli.__main__ import main
+
+        return main
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

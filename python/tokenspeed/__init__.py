@@ -20,6 +20,4 @@
 
 from tokenspeed._logging import suppress_noisy_third_party_logs
 
-_suppress_noisy_third_party_logs = suppress_noisy_third_party_logs
-
-_suppress_noisy_third_party_logs()
+suppress_noisy_third_party_logs()

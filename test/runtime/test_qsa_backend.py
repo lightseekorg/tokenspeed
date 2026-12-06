@@ -48,7 +48,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
-    qsa_compressed_field,
     qsa_raw_key_field,
     qsa_rope_position_field,
 )

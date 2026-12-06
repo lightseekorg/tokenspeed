@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Speed-of-light TokenSpeed MLA kernels for Blackwell SM100 and SM103."""
+"""Speed-of-light TokenSpeed MLA kernels for SM100, SM103 and SM107."""
 
 try:
     from tokenspeed_mla.mla_decode import (

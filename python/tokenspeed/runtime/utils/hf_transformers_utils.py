@@ -213,8 +213,7 @@ def get_hf_text_config(config: PretrainedConfig):
         # We support non-hf version of llava models, so we do not want to
         # read the wrong values from the unused default text_config.
         # We set `dtype` of config to `torch.float16` for the weights, as
-        # `torch.float16` is default used for image features in
-        # `python/tokenspeed/runtime/models/llava.py`.
+        # `torch.float16` is the default used for image features.
         config.dtype = torch.float16
         return config
 

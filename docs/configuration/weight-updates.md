@@ -247,9 +247,9 @@ stamps the version into generation metadata.
   drafts' `q_a_proj`/`kv_a_proj_with_mqa`, GLM's FP8 indexer `wk` weight and
   scale) may straddle chunks. When the session ends, it rejects an update
   that streamed one half without the other. The session also screens every
-  chunk for KV-cache scales other than one (the runtime writes and reads KV
-  caches at unit scale): it loads such an update to completion and then
-  rejects it, like the distributed update's. Models outside `BaseCausalLM`
+  chunk for KV-cache scales other than one (a weight update preserves the
+  KV-cache scales loaded at startup): it loads such an update to completion and
+  then rejects it, like the distributed update's. Models outside `BaseCausalLM`
   take no session hooks.
   The distributed update uses the same session.
 - The engine does not roll back a failed update (`success: false`): the SDK

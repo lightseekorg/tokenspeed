@@ -51,8 +51,6 @@ from test.runtime.cache_pool_test_utils import (  # noqa: E402
     specs_for_layers,
 )
 
-import tokenspeed.runtime.engine.rank_setup as rank_setup  # noqa: E402
-import tokenspeed.runtime.engine.scheduler_utils as scheduler_utils  # noqa: E402
 from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import (  # noqa: E402

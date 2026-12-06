@@ -50,10 +50,10 @@ if __name__ == "__main__":
 from tokenspeed_mla import fmha_helpers as fmha_utils
 
 """
-A fused multi-head attention (FMHA) example for the NVIDIA Blackwell SM100 architecture using CUTE DSL
+A fused multi-head attention (FMHA) example for NVIDIA SM100, SM103 and SM107 using CUTE DSL
 
-This example demonstrates an implementation of fused multi-head attention using a TMA + Blackwell SM100
-TensorCore warp-specialized persistent kernel. The implementation integrates the Q*K^T matrix multiplication,
+This example demonstrates an implementation of fused multi-head attention using a TMA + TensorCore
+warp-specialized persistent kernel. The implementation integrates the Q*K^T matrix multiplication,
 softmax normalization, and softmax(Q*K^T)*V into a single kernel, avoiding intermediate data movement between
 global memory and shared memory, thus improving computational efficiency.
 
@@ -67,7 +67,7 @@ To run this example:
 
 .. code-block:: bash
 
-    python examples/blackwell/fmha.py                                     \
+    python tokenspeed-mla/python/tokenspeed_mla/fmha.py \
       --qk_acc_dtype Float32 --pv_acc_dtype Float32                       \
       --mma_tiler_mn 128,128                                              \
       --q_shape 4,1024,8,64 --k_shape 4,1024,8,64                         \
@@ -81,7 +81,7 @@ To collect performance with NCU profiler:
 
 .. code-block:: bash
 
-    ncu python examples/blackwell/fmha.py                                 \
+    ncu python tokenspeed-mla/python/tokenspeed_mla/fmha.py \
       --qk_acc_dtype Float32 --pv_acc_dtype Float32                       \
       --mma_tiler_mn 128,128                                              \
       --q_shape 4,1024,8,64 --k_shape 4,1024,8,64                         \
@@ -89,7 +89,7 @@ To collect performance with NCU profiler:
       --iterations 10 --skip_ref_check
 
 Constraints for this example:
-* Supported head dimensions: 32, 64, and 128
+* Supported head dimensions: 32, 64, 128, and 192 (192 requires Float8E4M3FN input)
 * Number of heads in Q must be divisible by number of heads in K
 * mma_tiler_mn must be 128,128
 * Batch size must be the same for Q, K, and V tensors

@@ -54,7 +54,6 @@ from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromMooncakeReqInput,
 )
-from tokenspeed.runtime.execution import model_runner as runner_module  # noqa: E402
 from tokenspeed.runtime.execution.ascend_memory_saver_device import (  # noqa: E402
     AscendMemorySaverDeviceHandle,
 )

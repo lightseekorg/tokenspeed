@@ -493,7 +493,6 @@ def rel_mha_decode_with_kvcache(
     dimension — unexpanded ``[batch]`` seqlens and ``[batch, W]`` table, one
     KV load per request. Non-uniform multi-query takes the fork varlen path.
     """
-    blockscaled = q_scale is not None
     gated = gate is not None
     if gated != (sink is not None):
         raise ValueError("gate and sink go together")

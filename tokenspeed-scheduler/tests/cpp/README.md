@@ -71,7 +71,8 @@ The workload fixes the following geometry and policies:
   Warmups exercise the same workload. This is a repeated workload, not a
   measurement with flushed CPU caches.
 
-Two measurements run separately against this workload:
+The default `first` mode runs cache and scheduler measurements separately
+against this workload:
 
 | JSON field | Measured work |
 | --- | --- |
@@ -95,14 +96,15 @@ historical prefix remains fully matchable after restoration and that the
 boundary tree agrees with the prefix index.
 
 
-The optional final argument `lifecycle` measures a real two-token generation:
-submission, first plan, prompt result, publication/first decode plan, final
-result plus finish, and cleanup plan. `events` runs the same lifecycle with
-KV events enabled and times draining them separately. Query suffixes (including
-any final tail) are evicted outside timing, then all missing historical prefixes
-are restored. The number of newly indexed prompt pages excludes the decode
-reserve and already cached hits. Both variants validate full restoration before
-every sample. Original seven-argument invocations retain the first-plan workload.
+An optional eighth argument selects `lifecycle` to measure a real two-token
+generation: submission, first plan, prompt result, publication/first decode
+plan, final result plus finish, and cleanup plan. `events` runs the same
+lifecycle with KV events enabled and times draining them separately. Query
+suffixes (including any final tail) are evicted outside timing, then all missing
+historical prefixes are restored. The number of newly indexed prompt pages
+excludes the decode reserve and already cached hits. Both variants validate full
+restoration before every sample. Omitting the mode retains the default `first`
+(first-plan) workload.
 
 
 An optional argument after the mode selects `sequential` (the default) or

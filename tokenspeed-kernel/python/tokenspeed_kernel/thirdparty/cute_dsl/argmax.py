@@ -18,7 +18,7 @@
 # This file contains code derived from the Quack library:
 # https://github.com/Dao-AILab/quack
 # Originally integrated into TensorRT-LLM:
-# https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/cute_dsl_kernels/argmax.py
+# https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/kernels/argmax.py
 #
 # Argmax kernel using CuTe DSL.
 #
