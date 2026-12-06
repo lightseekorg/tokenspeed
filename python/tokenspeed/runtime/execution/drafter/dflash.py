@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
+from tokenspeed_kernel.ops.copy.triton import copy_rows
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.kvcache.triton import (
     LatentPlanes,
@@ -1538,8 +1539,9 @@ class DFlash(BaseDrafter):
             )
         hidden_size = self.hidden_size
         rows = self._tap_rows[:num_tokens]
-        rows[:, capture_idx * hidden_size : (capture_idx + 1) * hidden_size].copy_(
-            hidden
+        copy_rows(
+            rows[:, capture_idx * hidden_size : (capture_idx + 1) * hidden_size],
+            hidden,
         )
         if capture_idx != self._tap_count - 1:
             return
