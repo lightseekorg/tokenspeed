@@ -259,3 +259,24 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
     assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
     assert ib.fresh_execution_slots().numel() == 0
+
+
+def test_decode_inputs_take_their_rows_clamped_into_the_vocab(buffers):
+    """A decode round gathers each request's next-input row from
+    future_input_map and clamps it into the embedding's range, a stale or
+    corrupt id included."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    for rid in ("a", "b", "c"):
+        _submit(scheduler, rid, [30, 31, 32, 33])
+    _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 0 and len(op.request_ids) == 3
+    rows = [VOCAB_SIZE + 5, -3, 77]
+    for slot, token in zip(op.request_pool_indices, rows):
+        runtime.future_input_map[slot] = token
+    total = _fill(ib, runtime, op)
+
+    ib.load_round_inputs(op, runtime, total, None, ngram_inputs=None)
+
+    assert ib.input_ids_buf[:total].tolist() == [VOCAB_SIZE - 1, 0, 77]
