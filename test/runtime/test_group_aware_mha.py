@@ -51,18 +51,18 @@ class TestRouterOverMhaLeavesTest:
         self.torch = torch
         self.MHAAttnBackend = MHAAttnBackend
 
-    def _leaf(self, kernel_page_size, draft_tokens=1):
+    def _leaf(self, kernel_page_size, draft_tokens=1, block_causal=False):
         torch = self.torch
         config = SimpleNamespace(
             device="cpu",
             dtype=torch.float16,
-            is_draft=False,
+            is_draft=block_causal,
             speculative_num_draft_tokens=draft_tokens,
             context_len=24,
             kv_cache_dtype=torch.bfloat16,
             kv_cache_mxfp8=False,
-            draft_block_decode=False,
-            draft_block_causal=False,
+            draft_block_decode=block_causal,
+            draft_block_causal=block_causal,
             max_bs=8,
             max_resident_requests=8,
             kernel_page_size=None,
@@ -77,16 +77,19 @@ class TestRouterOverMhaLeavesTest:
         )
         return self.MHAAttnBackend(config, spec, kernel_page_size=kernel_page_size)
 
-    def _router(self, group_ids=(FULL, SWA), draft_tokens=1):
+    def _router(self, group_ids=(FULL, SWA), draft_tokens=1, block_causal=False):
         from tokenspeed.runtime.layers.attention.backends.paged.router import (
             CacheGroupRouter,
         )
 
         page_sizes = {FULL: 4, SWA: 2}
-        leaves = {gid: self._leaf(page_sizes[gid], draft_tokens) for gid in group_ids}
+        leaves = {
+            gid: self._leaf(page_sizes[gid], draft_tokens, block_causal)
+            for gid in group_ids
+        }
         router = CacheGroupRouter(
             lambda gid, grain: leaves[gid],
-            is_draft=False,
+            is_draft=block_causal,
             spec_num_tokens=draft_tokens,
             device="cpu",
             consumed_group_ids=None,
@@ -190,6 +193,45 @@ class TestRouterOverMhaLeavesTest:
             metadata = leaves[gid].forward_decode_metadata
             assert metadata.seq_lens.data_ptr() == leaves[gid].seq_lens_buf.data_ptr()
             assert metadata.seq_lens.shape == (2,)
+
+    def test_a_block_draft_replay_routes_only_its_page_table(self):
+        # A block draft's live replay refresh only copies its one-entry table
+        # (the graph re-derives the block lengths), so the router writes the
+        # table and leaves the lengths alone, as the leaf's own refresh does;
+        # an eager refresh is still the leaf's own.
+        torch = self.torch
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+        router, leaves = self._router((FULL,), draft_tokens=4, block_causal=True)
+        leaf = leaves[FULL]
+        own = self._leaf(4, draft_tokens=4, block_causal=True)
+        own.init_cuda_graph_state(4)
+        assert leaf.decode_buffer_targets(2) is None
+        lengths, table = leaf.decode_buffer_targets(2, replay=True)
+        assert table.data_ptr() == leaf.page_table_buf.data_ptr()
+        assert lengths.data_ptr() != leaf.seq_lens_buf.data_ptr()
+        seq_lens = torch.tensor([9, 1], dtype=torch.int32)
+        for replay in (True, False):
+            leaf.seq_lens_buf.fill_(77)
+            own.seq_lens_buf.fill_(77)
+            router.refresh_decode_metadata(
+                2,
+                1,
+                torch.arange(2, dtype=torch.int32),
+                seq_lens,
+                forward_mode=ForwardMode.DECODE,
+                block_tables={FULL: torch.tensor([[5, 6, 7]], dtype=torch.int32)},
+                for_graph_replay=replay,
+            )
+            own.refresh_decode_metadata(
+                2, 1, seq_lens, router.stacks.table(FULL, 2), for_graph_replay=replay
+            )
+            assert leaf.page_table_buf[0, :3].tolist() == [5, 6, 7]
+            assert torch.equal(leaf.page_table_buf, own.page_table_buf)
+            assert torch.equal(leaf.seq_lens_buf, own.seq_lens_buf)
+            assert leaf.seq_lens_buf[:2].tolist() == ([77, 77] if replay else [9, 4])
+            metadata = leaf.forward_decode_metadata
+            assert metadata.page_table.data_ptr() == leaf.page_table_buf.data_ptr()
 
     def test_unknown_group_id_raises_even_with_a_sole_leaf(self):
         # The old single-group fallback (empty/unknown group_id -> the only

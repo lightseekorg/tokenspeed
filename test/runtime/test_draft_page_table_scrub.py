@@ -57,7 +57,7 @@ class _Leaf(CachePoolBinding):
     def validate_cache_group_read_range(self, cache_pool, group_id):
         pass
 
-    def decode_buffer_targets(self, bs):
+    def decode_buffer_targets(self, bs, *, replay=False):
         return None
 
     def set_request_slots(self, req_pool_indices):

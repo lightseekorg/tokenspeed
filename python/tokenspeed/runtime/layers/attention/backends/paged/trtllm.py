@@ -340,8 +340,9 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
         self.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
 
     def decode_buffer_targets(
-        self, bs: int
+        self, bs: int, *, replay: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        del replay
         if self.block_decode_active:
             return None
         return self.seq_lens_buf[:bs], self.page_table_buf[:bs]

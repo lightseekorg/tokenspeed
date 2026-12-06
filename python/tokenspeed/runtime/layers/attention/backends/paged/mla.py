@@ -667,8 +667,9 @@ class MLAMetadataBackend(PagedMLABackend):
         self.forward_decode_metadata = metadata
 
     def decode_buffer_targets(
-        self, bs: int
+        self, bs: int, *, replay: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        del replay
         # A subclass with its own refresh (Ascend's DCP work) refreshes itself.
         if (
             type(self).refresh_decode_metadata
