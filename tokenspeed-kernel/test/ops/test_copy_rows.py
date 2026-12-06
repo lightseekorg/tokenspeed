@@ -18,13 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``copy_rows``, ``scatter_rows``, ``gather_rows`` and ``fill_flagged_rows``:
-one launch each for ``copy_``, ``index_put_`` + ``index_fill_``,
-``index_select`` + ``clamp_`` and a gathered-flag ``masked_fill_``."""
+"""``copy_rows``, ``scatter_rows``, ``gather_rows``, ``fill_flagged_rows`` and
+``clamped_copy``: one launch each for ``copy_``, ``index_put_`` +
+``index_fill_``, ``index_select`` + ``clamp_``, a gathered-flag
+``masked_fill_`` and ``clone`` + a slice's ``clamp_``."""
 
 import pytest
 import torch
 from tokenspeed_kernel.ops.copy.triton import (
+    clamped_copy,
     copy_rows,
     fill_flagged_rows,
     gather_rows,
@@ -176,3 +178,27 @@ def test_fill_flagged_rows_is_masked_fill_of_the_gathered_flags(
     fill_flagged_rows(table, flags, index, -1)
 
     assert torch.equal(table, expected)
+
+
+@pytest.mark.parametrize(
+    "n,rows,dtype",
+    [
+        (1, slice(0, 1), torch.int32),
+        (4, slice(1, 4), torch.int32),
+        (8, slice(3, None), torch.int64),
+        (3000, slice(17, 2900), torch.int32),
+        (5, slice(2, 2), torch.int32),
+    ],
+)
+def test_clamped_copy_is_clone_then_clamp(n, rows, dtype):
+    gen = torch.Generator(device="cuda").manual_seed(n)
+    src = torch.randint(-3, 4, (n,), generator=gen, device="cuda").to(dtype)
+    original = src.clone()
+    expected = src.clone()
+    expected[rows].clamp_(min=1)
+
+    out = clamped_copy(src, rows, 1)
+
+    assert out.dtype == dtype and out.data_ptr() != src.data_ptr()
+    assert torch.equal(out, expected)
+    assert torch.equal(src, original)

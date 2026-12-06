@@ -29,6 +29,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
+from tokenspeed_kernel.ops.copy.triton import clamped_copy
 from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_autotune_enabled,
     hipblaslt_online_tuning,
@@ -400,9 +401,7 @@ def drafter_accept_lengths(
     Returns:
         A new ``[bs]`` tensor.
     """
-    lengths = accept_lengths.clone()
-    lengths[decode_requests].clamp_(min=1)
-    return lengths
+    return clamped_copy(accept_lengths, decode_requests, 1)
 
 
 @dataclass

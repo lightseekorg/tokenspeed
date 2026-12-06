@@ -33,6 +33,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.copy.triton import clamped_copy
 
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
@@ -556,7 +557,9 @@ def test_drafter_future_inputs_keep_original_request_rows():
         owner="ModelExecutor",
         ForwardLogprobs=ForwardLogprobs,
         drafter_accept_lengths=load_symbol(
-            RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
+            RUNTIME + "execution/model_executor.py",
+            "drafter_accept_lengths",
+            clamped_copy=clamped_copy,
         ),
     )
     future_inputs = torch.full((6, 3), 77, dtype=torch.int32)

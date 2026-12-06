@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 """Row copies into strided destinations, scattered slots and gathered rows,
-and row fills behind per-slot flags."""
+row fills behind per-slot flags, and clamped copies."""
 
 from __future__ import annotations
 
@@ -333,3 +333,56 @@ def fill_flagged_rows(
         BLOCK=block,
         num_warps=1 if block <= 64 else 4,
     )
+
+
+_CLAMPED_COPY_BLOCK = 1024
+
+
+@triton.jit
+def _clamped_copy_kernel(src, dst, n, start, stop, low, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    values = tl.load(src + offsets, mask=mask)
+    inside = (offsets >= start) & (offsets < stop)
+    values = tl.where(inside, tl.maximum(values, low), values)
+    tl.store(dst + offsets, values, mask=mask)
+
+
+def clamped_copy(src: torch.Tensor, rows: slice, low: int) -> torch.Tensor:
+    """``src.clone()`` with ``out[rows].clamp_(min=low)``.
+
+    On AMD the copy and the clamp take one launch; other tensors and
+    platforms take the two ops.
+
+    Args:
+        src: Contiguous 1-D integer tensor.
+        rows: The slice of ``src`` to clamp, with a unit step.
+        low: The lower bound.
+    """
+    n = int(src.shape[0]) if src.ndim == 1 else 0
+    start, stop, step = rows.indices(n)
+    if (
+        not current_platform().is_amd
+        or not src.is_cuda
+        or src.ndim != 1
+        or not src.is_contiguous()
+        or src.dtype not in (torch.int32, torch.int64)
+        or step != 1
+    ):
+        out = src.clone()
+        out[rows].clamp_(min=low)
+        return out
+    out = torch.empty_like(src)
+    if n == 0:
+        return out
+    _clamped_copy_kernel[(triton.cdiv(n, _CLAMPED_COPY_BLOCK),)](
+        src,
+        out,
+        n,
+        start,
+        stop,
+        low,
+        BLOCK=_CLAMPED_COPY_BLOCK,
+        num_warps=4,
+    )
+    return out
