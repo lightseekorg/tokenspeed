@@ -62,10 +62,10 @@ repos:
         entry: '^\s*(from|import)\s+tokenspeed(\.|\s|$)'
         files: ^tokenspeed-kernel/test/.*\.py$
       # Runtime test files share a GPU in CI unless they register exclusive_gpu;
-      # WireDriver([]) is the mocked driver, which starts no engine.
+      # a file that patches wire_driver.subprocess starts no engine.
       - id: runtime-tests-device-memory-exclusive
         name: runtime tests reading device memory or starting an engine register exclusive_gpu
         language: pygrep
-        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_gpu=).*\b(mem_get_info\(|RTRunner\(|WireDriver\((?!\[\]))'
+        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_gpu=)(?!.*\bwire_driver\.subprocess\b).*\b(mem_get_info\(|RTRunner\(|WireDriver\()'
         args: [--multiline]
         files: ^test/runtime/.*\.py$
