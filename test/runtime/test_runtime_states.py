@@ -63,6 +63,30 @@ def test_reset_states_preserves_unselected_rows(device, rows):
     assert states.future_input_map.tolist() == [[11, 11]] * 5
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_published_drafted_rows_are_real_candidates(device, dtype):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    states = RuntimeStates(4, 32, 32, 3, device)
+    states.future_input_map.fill_(11)
+    states.spec_candidates_ready.fill_(False)
+    indices = torch.tensor([3, 0], dtype=torch.int64, device=device)
+    rows = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=dtype, device=device)
+
+    states.publish_drafted_rows(indices, rows)
+
+    assert states.future_input_map.dtype == torch.int32
+    assert states.future_input_map.tolist() == [
+        [8, 9, 10],
+        [11, 11, 11],
+        [11, 11, 11],
+        [5, 6, 7],
+        [11, 11, 11],
+    ]
+    assert states.spec_candidates_ready.tolist() == [i in (0, 3) for i in range(5)]
+
+
 def test_draft_probs_start_as_sentinel_with_a_zero_bonus_slot():
     states = RuntimeStates(4, 32, 32, 3, "cpu")
     assert states.draft_probs is None

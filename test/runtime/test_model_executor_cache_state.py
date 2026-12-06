@@ -218,10 +218,6 @@ def test_draft_final_step_follows_the_complete_drafter_run():
             events.extend(("draft-write-0", "draft-write-1", "draft-return"))
             return torch.tensor([7], dtype=torch.int32)
 
-    class _FutureInputMap:
-        def __setitem__(self, _key, _value):
-            events.append("future-input")
-
     executor = ModelExecutor.__new__(ModelExecutor)
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -239,9 +235,8 @@ def test_draft_final_step_follows_the_complete_drafter_run():
     executor.dspark_context_producer = None
     executor.config = SimpleNamespace(spec_algo="EAGLE3", pp_size=1, output_length=4)
     executor.runtime_states = SimpleNamespace(
-        future_input_map=_FutureInputMap(),
         valid_cache_lengths=torch.zeros(1, dtype=torch.int32),
-        mark_spec_candidates_drafted=lambda _rows: events.append("candidates-real"),
+        publish_drafted_rows=lambda _rows, _ids: events.append("drafted-rows"),
         vocab_size=32,
     )
     executor.nan_guard = SimpleNamespace(
@@ -275,8 +270,7 @@ def test_draft_final_step_follows_the_complete_drafter_run():
         "draft-write-0",
         "draft-write-1",
         "draft-return",
-        "future-input",
-        "candidates-real",
+        "drafted-rows",
         "draft-final",
     ]
 

@@ -25,6 +25,7 @@ import itertools
 from collections.abc import Mapping, Sequence
 
 import torch
+from tokenspeed_kernel.ops.copy.triton import scatter_rows
 from tokenspeed_kernel.ops.metadata import apply_stop_conditions
 
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
@@ -604,13 +605,20 @@ class RuntimeStates:
             table.masked_fill_(stopped_rows, -1)
         return tables
 
-    def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
-        """The drafter wrote these slots' next-step rows: their candidates are real.
+    def publish_drafted_rows(
+        self, req_pool_indices: torch.Tensor, rows: torch.Tensor
+    ) -> None:
+        """Write the drafter's next-step rows of these slots into
+        ``future_input_map``: their candidates are real from here on.
 
-        Tensor-only (``index_fill_``), so it records into a decode graph with
-        the row writes it follows.
+        Tensor-only, so it records into a decode graph; one launch on AMD.
         """
-        self.spec_candidates_ready.index_fill_(0, req_pool_indices, True)
+        scatter_rows(
+            self.future_input_map,
+            req_pool_indices,
+            rows,
+            flags=self.spec_candidates_ready,
+        )
 
     def write_remote_spec_candidate_ids(
         self, req_pool_idx: int, candidate_ids: list[int]
