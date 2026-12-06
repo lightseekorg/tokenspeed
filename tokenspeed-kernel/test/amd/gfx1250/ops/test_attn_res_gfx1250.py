@@ -340,6 +340,170 @@ def test_attn_res_combine_partial_dual_splits_without_changing_bits(
         assert torch.equal(split, ordered)
 
 
+def _score_slots(tokens, valid_blocks):
+    # The model's two [3, 11, 32] score slots, sliced as it hands them over.
+    slots = torch.full((2, 3, 11, 32), float("nan"), device="cuda")
+    return [slot[:, :valid_blocks, :tokens] for slot in slots]
+
+
+def _score_weights(seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    return [
+        (torch.randn(HIDDEN, device="cuda", generator=generator) * 0.05).to(
+            torch.bfloat16
+        )
+        for _ in range(2)
+    ]
+
+
+def _combined(combine, blocks, weights, scratch, **scores):
+    output = torch.full_like(combine["prefix"], float("nan"))
+    attn_res.attn_res_combine_partial_dual_gfx1250(
+        combine["prefix"],
+        combine["weight"],
+        combine["out_weight"],
+        1e-5,
+        1e-5,
+        combine["partial"],
+        output,
+        blocks,
+        *weights,
+        1e-6,
+        *scratch,
+        **scores,
+    )
+    return (output, *scratch[0], *scratch[1])
+
+
+@pytest.mark.parametrize("valid_blocks", [2, 3, 4, 5, 7, 8, 11])
+@pytest.mark.parametrize("tokens", [1, 8, 32])
+def test_attn_res_column_partials_keep_the_sweeps_bits(valid_blocks, tokens):
+    """A launch that also stores a later launch's snapshot scores, and that
+    launch's column partials from them, match the plain launches bit for bit."""
+    blocks, weights = _partial_inputs(tokens, valid_blocks, seed=valid_blocks + 20)
+    later = _score_weights(tokens + 50)
+    combine = _combine_inputs(tokens, seed=tokens + 30)
+    assert attn_res.attn_res_column_partials_serve(tokens, valid_blocks)
+    expected_first = _combined(combine, blocks, weights, _partial_scratch(tokens))
+    expected_later = _combined(combine, blocks, later, _partial_scratch(tokens))
+
+    scores, _ = _score_slots(tokens, valid_blocks)
+    first = _combined(
+        combine,
+        blocks,
+        weights,
+        _partial_scratch(tokens),
+        next_scores=(*later, scores),
+    )
+    columns = _combined(combine, blocks, later, _partial_scratch(tokens), scores=scores)
+    for got, want in zip(first + columns, expected_first + expected_later, strict=True):
+        assert torch.equal(got, want)
+
+
+def test_attn_res_column_partial_chain_keeps_every_bit():
+    """The c1 decode sequence over 1 to 8 snapshots: each block's combined
+    launches fold the previous launch's side-B partial into their input and,
+    where the snapshot count allows, hand the layer after next its scores;
+    every mix and partial matches the plain chain bit for bit."""
+    tokens, launches = 8, 10
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    stored = torch.randn(8, tokens + 5, HIDDEN, device="cuda", generator=generator)
+    stored = stored.to(torch.bfloat16)[:, :tokens]
+    for valid_blocks in range(1, 9):
+        blocks = stored[:valid_blocks]
+        consumers = [_score_weights(100 * valid_blocks + i) for i in range(launches)]
+        combines = [
+            _combine_inputs(tokens, seed=valid_blocks + 40 * i) for i in range(launches)
+        ]
+        scored = attn_res.attn_res_column_partials_serve(tokens, valid_blocks)
+        results = []
+        for with_scores in (False, True):
+            chain = []
+            slots = _score_slots(tokens, valid_blocks)
+            partial = combines[0]["partial"]
+            for i in range(launches):
+                combine = dict(combines[i], partial=partial)
+                kwargs = {}
+                if with_scores and scored:
+                    if i > 0:
+                        kwargs["scores"] = slots[(i + 1) % 2]
+                    if i + 1 < launches:
+                        kwargs["next_scores"] = (*consumers[i + 1], slots[i % 2])
+                scratch = _partial_scratch(tokens)
+                chain.append(
+                    _combined(combine, blocks, consumers[i], scratch, **kwargs)
+                )
+                partial = tuple(t.clone() for t in scratch[1])
+            results.append(chain)
+        for plain, scored_launch in zip(*results, strict=True):
+            for got, want in zip(scored_launch, plain, strict=True):
+                assert torch.equal(got, want), valid_blocks
+
+
+def test_attn_res_column_partials_token_counts_reuse_compilation():
+    valid_blocks = 4
+
+    def launches(tokens):
+        blocks, weights = _partial_inputs(tokens, valid_blocks, seed=tokens)
+        combine = _combine_inputs(tokens, seed=tokens + 1)
+        later = _score_weights(tokens + 2)
+        scores, next_scores = _score_slots(tokens, valid_blocks)
+        _combined(
+            combine,
+            blocks,
+            weights,
+            _partial_scratch(tokens),
+            next_scores=(*later, scores),
+        )
+        _combined(
+            combine,
+            blocks,
+            later,
+            _partial_scratch(tokens),
+            scores=scores,
+            next_scores=(*weights, next_scores),
+        )
+        _combined(
+            combine, blocks, weights, _partial_scratch(tokens), scores=next_scores
+        )
+
+    launches(4)
+    with assert_no_triton_compile(gluon_attn_res_partial_dual_gfx1250):
+        for tokens in (1, 3, 8, 17, 32):
+            launches(tokens)
+
+
+def test_attn_res_column_partials_need_scored_sizes_and_split_combines():
+    tokens = 8
+    blocks, weights = _partial_inputs(tokens, 1, seed=1)
+    combine = _combine_inputs(tokens, seed=2)
+    scores, _ = _score_slots(tokens, 1)
+    # One snapshot runs sixteen warps, whose scores no launch stores.
+    assert not attn_res.attn_res_column_partials_serve(tokens, 1)
+    with pytest.raises(ValueError, match="column partials"):
+        _combined(combine, blocks, weights, _partial_scratch(tokens), scores=scores)
+    blocks, weights = _partial_inputs(tokens, 4, seed=3)
+    scores, _ = _score_slots(tokens, 4)
+    scratch_a, scratch_b = _partial_scratch(tokens)
+    with pytest.raises(ValueError, match="column partials"):
+        # A combine partial in side B's buffers needs the in-order launch.
+        attn_res.attn_res_combine_partial_dual_gfx1250(
+            combine["prefix"],
+            combine["weight"],
+            combine["out_weight"],
+            1e-5,
+            1e-5,
+            scratch_b,
+            torch.empty_like(combine["prefix"]),
+            blocks,
+            *weights,
+            1e-6,
+            scratch_a,
+            scratch_b,
+            scores=scores,
+        )
+
+
 def test_attn_res_partial_dual_token_counts_reuse_compilation():
     valid_blocks = 4
     for tokens in (4, 64):
