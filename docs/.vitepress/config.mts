@@ -267,10 +267,6 @@ export default defineConfig({
           {
             text: "FP8 block storage with BF16 computation",
             link: "/w8a16-fp8-block"
-          },
-          {
-            text: "投机推理 finish 检查点错位排查",
-            link: "/spec-finish-checkpoint"
           }
         ]
       },
