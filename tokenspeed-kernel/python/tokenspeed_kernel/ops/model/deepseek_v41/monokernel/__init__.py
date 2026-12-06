@@ -171,9 +171,9 @@ def deepseek_v41_ffn_decode(
     parity: int,
     bases: torch.Tensor,
     rank: int,
+    proj: bool,
+    core: tuple | None,
     tail_outputs: tuple[torch.Tensor, ...] | None = None,
-    proj: bool = False,
-    core: tuple | None = None,
 ) -> None:
     """One decode step of a packed layer's FFN half (every rank of the TP
     group runs it at once).
@@ -199,14 +199,6 @@ def deepseek_v41_ffn_decode(
             next on every rank.
         bases: int64 ``[world]`` symmetric heap bases of the group.
         rank: This rank in the group.
-        tail_outputs: None, or (for a layer packed with ``tail``) the next
-            layer's attention boundary, which the launch then ends with
-            instead of ``out`` (left unwritten): BF16 ``[rows, 4, H]`` the
-            streams after the FFN sublayer's post, FP32 ``[rows, 4]``,
-            ``[rows, 4]``, ``[rows, 4, 4]`` the next layer's attention pre,
-            post and comb mixes, BF16 ``[rows, H]`` its attention input
-            (normed), and that input's group-32 E4M3 codes ``[rows, H]``
-            and uint8 UE8M0 scales ``[rows, H / 32]``.
         proj: With a layer packed with ``head``: attn_part is instead the
             attention output, BF16 ``[rows, heads, 512]`` (rows may be
             strided), and the launch runs wo_a and wo_b first.
@@ -217,6 +209,14 @@ def deepseek_v41_ffn_decode(
             int32 top-k slots ``[rows, 512]`` and lengths, the FP32 sink,
             the positions, the FP32 inverse RoPE table ``[positions, 64]``
             and the softmax scale.
+        tail_outputs: None, or (for a layer packed with ``tail``) the next
+            layer's attention boundary, which the launch then ends with
+            instead of ``out`` (left unwritten): BF16 ``[rows, 4, H]`` the
+            streams after the FFN sublayer's post, FP32 ``[rows, 4]``,
+            ``[rows, 4]``, ``[rows, 4, 4]`` the next layer's attention pre,
+            post and comb mixes, BF16 ``[rows, H]`` its attention input
+            (normed), and that input's group-32 E4M3 codes ``[rows, H]``
+            and uint8 UE8M0 scales ``[rows, H / 32]``.
     """
     layer.decode(
         weights=layer.weights,
@@ -248,8 +248,8 @@ def deepseek_v41_ffn_compile(
     device: torch.device,
     rank: int,
     tail: bool,
-    proj: bool = False,
-    core_widths: tuple[int, int] | None = None,
+    proj: bool,
+    core_widths: tuple[int, int] | None,
 ) -> None:
     """Compile a launch without running it, so every rank holds its binary
     before the first launch that waits on the others.

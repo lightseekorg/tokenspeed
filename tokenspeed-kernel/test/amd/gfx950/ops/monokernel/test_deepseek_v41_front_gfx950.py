@@ -41,12 +41,12 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: 
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     FLASH_TP4,
+    Dims,
 )
 
 STEP = 9
 LAYER = 3
 H = FLASH_TP4.hidden
-HEADS = front.local_heads(FLASH_TP4.world)
 EPS = 1e-6
 PAGES = 8
 MAX_POS = 4096
@@ -56,22 +56,33 @@ def _swa_cache():
     return torch.zeros(PAGES, 64, 528, dtype=torch.uint8, device="cuda")
 
 
-@pytest.mark.parametrize("rows", [1, 6, 12, 24])
-def test_front_matches_regular_path(rows):
+# At TP2 wqb runs its 512 tasks in two rounds.
+@pytest.mark.parametrize(
+    "rows,dims",
+    [
+        (1, FLASH_TP4),
+        (6, FLASH_TP4),
+        (12, FLASH_TP4),
+        (24, FLASH_TP4),
+        (6, Dims(hidden=H, inter=1152, world=2)),
+    ],
+)
+def test_front_matches_regular_path(rows, dims):
     g = torch.Generator().manual_seed(300 + rows)
+    heads = front.local_heads(dims.world)
     x8, x8s = _e4m3((rows, H), g)
     wqkv, wqkv_s = _e4m3((1792, H), g)
-    wqb, wqb_s = _e4m3((HEADS * 512, 1280), g)
+    wqb, wqb_s = _e4m3((heads * 512, 1280), g)
     q_norm = (1 + torch.randn(1280, generator=g) / 8).bfloat16().cuda()
     kv_norm = (1 + torch.randn(512, generator=g) / 8).bfloat16().cuda()
     positions = torch.randint(0, MAX_POS, (rows,), generator=g).cuda()
     angles = torch.rand(MAX_POS, 32, generator=g) * 6.28
     cos_sin = torch.cat((angles.cos(), angles.sin()), -1).cuda()
     slots = (64 + torch.randperm((PAGES - 1) * 64, generator=g)[:rows]).cuda()
-    plan = layer.front_plan(FLASH_TP4, rows, 1 if rows == 1 else 6)
+    plan = layer.front_plan(dims, rows, 1 if rows == 1 else 6)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     swa = _swa_cache()
-    q_out = torch.empty(rows, HEADS, 512, dtype=torch.bfloat16, device="cuda")
+    q_out = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device="cuda")
     qc = torch.empty(rows, 1280, dtype=torch.float8_e4m3fn, device="cuda")
     qs = torch.empty(rows, 40, dtype=torch.uint8, device="cuda")
     layer.launch_gluon_deepseek_v41_front_gfx950(
@@ -117,7 +128,7 @@ def test_front_matches_regular_path(rows):
     assert (qc.view(torch.uint8) != want_qc.view(torch.uint8)).float().mean() < 1e-3
     assert (qs != want_qs).float().mean() < 1e-2
     # wq_b and the query's RoPE of the launch's own codes, bit for bit.
-    q = _regular_mm(qc, qs, wqb, wqb_s).unflatten(-1, (HEADS, 512))
+    q = _regular_mm(qc, qs, wqb, wqb_s).unflatten(-1, (heads, 512))
     want_swa = _swa_cache()
     want_q = dsv41.rope_pad_query_swa_scatter(
         q,
@@ -131,7 +142,7 @@ def test_front_matches_regular_path(rows):
         "swa",
         kv_norm,
         EPS,
-        HEADS,
+        heads,
         None,
     )
     assert torch.equal(q_out, want_q)

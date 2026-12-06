@@ -111,11 +111,15 @@ class DeepseekV41Monokernel:
         self.layers: list[FusedFfnLayer] = []
         # The layers packed with the next layer's attention boundary.
         self._joining: set[int] = set()
+        # The layers packed with the attention front and output projections.
+        self._fronted: set[int] = set()
         self.launches = 0
         # Set by prepare().
         self.state: MonokernelState | None = None
         self.bases: torch.Tensor | None = None
         self.outputs: list[tuple[torch.Tensor, ...]] = []
+        self.front_scratch: torch.Tensor | None = None
+        self.front_outputs: tuple[torch.Tensor, ...] = ()
 
     def pack(self) -> None:
         """Pack every layer from the loaded weights."""
@@ -127,11 +131,13 @@ class DeepseekV41Monokernel:
         }
         # Layers whose attention runs as the front launch and the FFN launch
         # from the attention output: their input is a joined boundary, and
-        # they score no index and write no compressed KV of their own.
+        # they score no index and write no compressed KV of their own. The
+        # attention core reads a whole local KV cache (no KV parallelism).
         self._fronted = {
             i
             for i in range(1, len(layers))
-            if i - 1 in self._joining
+            if self.mapping.attn.kvp_size == 1
+            and i - 1 in self._joining
             and not layers[i].attn.is_index_source
             and not layers[i].attn.is_kv_source
             and not layers[i].attn.wo_a_fp8
@@ -272,7 +278,9 @@ class DeepseekV41Monokernel:
         fronted = [self.layers[i] for i in sorted(self._fronted)]
         for r in self.rows:
             for join in (False, True) if self._joining else (False,):
-                deepseek_v41_ffn_compile(self.layers[0], r, device, self.rank, join)
+                deepseek_v41_ffn_compile(
+                    self.layers[0], r, device, self.rank, join, False, None
+                )
                 if fronted:
                     deepseek_v41_ffn_compile(
                         fronted[0],
@@ -318,8 +326,8 @@ class DeepseekV41Monokernel:
         comb: torch.Tensor,
         pre: torch.Tensor,
         join: bool,
-        proj: bool = False,
-        core: tuple | None = None,
+        proj: bool,
+        core: tuple | None,
     ) -> tuple[torch.Tensor, ...]:
         """Launch layer ``layer_id``'s FFN half (from the attention output,
         ``attn_part`` ``[rows, heads, 512]``, with ``proj``: a layer that

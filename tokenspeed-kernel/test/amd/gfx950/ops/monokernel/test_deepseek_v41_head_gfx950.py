@@ -57,9 +57,9 @@ def test_output_projections_match_regular_kernels(rows):
     attn = (torch.randn(rows, 8 * G, 512, generator=g) / 4).bfloat16().cuda()
     woa = (torch.randn(G, 1024, 4096, generator=g) / 64).bfloat16().cuda()
     wob, wob_s = _e4m3((H, WIDTH), g)
-    plan = layer.ffn_plan(FLASH_TP4, rows, 1 if rows == 1 else 6, False, True).only(
-        ("woa", "woq", "wob")
-    )
+    plan = layer.ffn_plan(
+        FLASH_TP4, rows, 1 if rows == 1 else 6, False, True, None
+    ).only(("woa", "woq", "wob"))
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     dummy = torch.zeros(1, device="cuda")
     # Every peer base at 0: the peer stores land in this rank's mailbox.
