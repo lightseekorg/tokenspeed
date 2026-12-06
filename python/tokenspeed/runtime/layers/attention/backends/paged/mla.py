@@ -669,7 +669,13 @@ class MLAMetadataBackend(PagedMLABackend):
     def decode_buffer_targets(
         self, bs: int
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if self._expands_block or self._dcp_active:
+        # A subclass with its own refresh (Ascend's DCP work) refreshes itself.
+        if (
+            type(self).refresh_decode_metadata
+            is not MLAMetadataBackend.refresh_decode_metadata
+            or self._expands_block
+            or self._dcp_active
+        ):
             return None
         return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
 
