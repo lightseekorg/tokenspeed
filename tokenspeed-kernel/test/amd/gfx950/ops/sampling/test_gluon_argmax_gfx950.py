@@ -398,3 +398,25 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
         run,
         (1, 2, 3, 4, 5, 8, 17, 32, 33, 48, 64, 65, 100, 128, 129, 256),
     )
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 int64 row base")
+@pytest.mark.parametrize(
+    "M,N",
+    [(3, 65536), (32, 4096), (129, 4096)],
+    ids=["fixed_split_count", "fixed_split_block", "row_per_program"],
+)
+def test_argmax_row_offsets_past_int32(M: int, N: int):
+    """The last row starts past 2^31 elements (2^32 bytes) of its base; each
+    kernel tier must still read it. A strided view touches only the M rows."""
+    stride = ((2**31 + 2**20) // (M - 1) + 63) // 64 * 64
+    pool = torch.empty((M - 1) * stride + N, device="cuda", dtype=torch.bfloat16)
+    logits = pool.as_strided((M, N), (stride, 1))
+    assert (M - 1) * logits.stride(0) > 2**31
+    torch.manual_seed(0xA950)
+    logits.copy_(torch.randn(M, N, device="cuda", dtype=torch.bfloat16))
+    rows = torch.arange(M, device="cuda")
+    want = (rows * 977 + 13) % N
+    logits[rows, want] = 100.0
+    out = _argmax(logits, out=torch.empty(M, dtype=torch.int32, device="cuda"))
+    torch.testing.assert_close(out.long(), want, atol=0, rtol=0)
