@@ -377,10 +377,8 @@ def qsa_sparse_attention(
 def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
     """Whether large QSA prefill calls attend an FP8 E4M3 cache directly.
 
-    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic, which serves
-    twelve query heads per KV head over two KV heads, beats copying the call's
-    pages into the BF16 scratch. Other GPUs and head geometries keep the
-    scratch.
+    SM107 grouped prefill reads the original cache for eight or twelve
+    query heads per KV head over two KV heads.
 
     Args:
         q_heads: Query heads per rank.
@@ -394,7 +392,7 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
         platform.is_nvidia
         and platform.arch_version == ArchVersion(10, 7)
         and kv_heads == 2
-        and q_heads == 12 * kv_heads
+        and q_heads in (16, 24)
     )
 
 
@@ -420,14 +418,14 @@ def qsa_block_prefill_if_supported(
         out: Contiguous BF16 destination matching q.
 
     Returns:
-        The filled destination, or None when the physical-slot tactic is needed.
+        The filled destination, or None when grouped prefill is unavailable.
     """
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_qsa_byte_union,
     )
 
     # The registry uses the process platform. A serving rank with a different
-    # architecture than its input device keeps the physical-slot route.
+    # architecture than its input device cannot select this grouped kernel.
     if not qsa_prefill_reads_fp8_cache(q.shape[1], k_cache.shape[1]):
         return None
     pages = -(-max_seq_len // metadata.page_size)

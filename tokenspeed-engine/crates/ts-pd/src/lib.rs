@@ -69,7 +69,9 @@ pub use control::{
     BootstrapInfo, EmbeddingChunk, EmbeddingItem, EmbeddingReceiver, EmbeddingSender, LandedItem,
     LandedItems, PdError, PdEvent, Readiness, Received, RemotePrefill, TransferPeer,
 };
-pub use decode::{DecodeConfig, DecodeOutbox, DecodePeer};
+pub use decode::{
+    DecodeConfig, DecodeOutbox, DecodePeer, PendingRemotePrefill, RemotePrefillHandoverError,
+};
 pub use layout::{
     registration::{PrefillLayout, PrefillRoute},
     LayoutError,

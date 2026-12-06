@@ -106,6 +106,7 @@ def _triton_backend(
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device=device,
+        enable_packed_verify=False,
     )
     if device != "cpu":
         return TritonSamplingBackend(config)
@@ -306,6 +307,7 @@ def test_dflash2_refuses_a_verifier_that_reads_no_sparse_q():
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device="cpu",
+        enable_packed_verify=False,
     )
     with pytest.raises(ValueError, match="records a sparse draft q"):
         _dflash2(_states()).bind_sampling_backend(FlashInferSamplingBackend(config))

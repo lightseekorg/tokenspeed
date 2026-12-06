@@ -44,6 +44,7 @@ import tokenspeed_kernel.ops.residual as residual_ops  # noqa: E402
 from tokenspeed_kernel.ops.residual import attn_res_fwd  # noqa: E402
 from tokenspeed_kernel.ops.residual.torch import torch_attn_res_fwd  # noqa: E402
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.layers.layernorm import RMSNorm  # noqa: E402
 from tokenspeed.runtime.layers.linear import ReplicatedLinear  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3  # noqa: E402
@@ -690,7 +691,7 @@ class TestAttnResTests:
                     self_attention_res_norm=norm,
                     input_layernorm=norm,
                     self_attn=mock.Mock(return_value=partial),
-                    mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1)),
+                    mapping=Mapping(rank=0, world_size=8, attn_tp_size=8),
                     mlp_res_proj=SimpleNamespace(weight=weight),
                     mlp_res_norm=norm,
                     post_attention_layernorm=norm,

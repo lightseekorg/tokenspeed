@@ -1077,18 +1077,25 @@ def test_the_row_junction_mixes_at_most_its_sources(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "staged, tp_size, moe_group, prepared",
+    "staged, attn_tp, moe_tp, moe_ep, prepared",
     [
-        (("tp", 8192), 8, (0, 1), True),
-        (None, 8, (0, 1), False),
-        (("tp", 8192), 4, (0, 1), False),
-        (("tp", 8192), 8, (2, 3), False),
+        (("tp", 8192), 8, 8, 1, True),
+        (None, 8, 8, 1, False),
+        (("tp", 8192), 4, 8, 1, False),
+        (("tp", 8192), 8, 4, 2, False),
     ],
 )
-def test_prepare_row_junction(monkeypatch, staged, tp_size, moe_group, prepared):
+def test_prepare_row_junction(monkeypatch, staged, attn_tp, moe_tp, moe_ep, prepared):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
     module, comm = _staged_projection_comm(monkeypatch, staged)
-    comm.mapping.attn.tp_size = tp_size
-    comm.mapping.moe = SimpleNamespace(tp_ep_group=moe_group)
+    comm.mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=attn_tp,
+        moe_tp_size=moe_tp,
+        moe_ep_size=moe_ep,
+    )
     monkeypatch.setattr(module.K3AttnComm, "row_junction", None)
     monkeypatch.setattr(
         module, "_get_process_group", lambda ranks: SimpleNamespace(group_name="tp")

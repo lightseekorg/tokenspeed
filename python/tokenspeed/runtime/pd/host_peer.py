@@ -27,13 +27,15 @@ the data plane knows: the rank's cache transfer contract and arena, built
 once into the settings the host starts its peer from, and the device fences
 a plan's remote stream waits on.
 
-``DeviceHandle`` calls ``execute(op)`` with the plan's remote stream once its
-device prerequisites are met -- on a Prefill rank behind the drafter's
-pending round, whose KV goes out too; on a Decode rank behind the plan's page
-zeroing, as the Prefill ranks' writes are not ordered with the device's --
-and the host then plans and sends the stream (``outbox.remote_stream_ready``).
-The outbox is an object the host provides; a sleep releases the cache's
-transfer registration through it and a wake restores it.
+``DeviceHandle`` calls ``execute(op, landing_fences=..., fence_device=...)``
+with the plan's remote stream. On a Prefill rank, device prerequisites are met
+behind the drafter's pending round (whose KV goes out too) and ``execute`` runs
+without fences. On a Decode rank, ``execute`` may precede page-zeroing and
+Host-load completion by passing ``landing_fences``; the host takes ownership of
+the staged stream immediately and synchronizes those fences on its ordered
+worker before planning and sending manifests (``outbox.remote_stream_ready``).
+The outbox is an object the host provides; a sleep releases the cache's transfer
+registration through it and a wake restores it.
 """
 
 from __future__ import annotations
@@ -42,8 +44,9 @@ import importlib.util
 import ipaddress
 import json
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from tokenspeed_kernel.platform import current_platform
 
@@ -176,20 +179,20 @@ def mooncake_protocol() -> str:
 
 def mooncake_library() -> str:
     """The Mooncake library the host loads: ``TOKENSPEED_MOONCAKE_LIBRARY``,
-    else the one the tokenspeed-mooncake wheel installs."""
+    else the one the installed Mooncake wheel ships."""
     override = envs.TOKENSPEED_MOONCAKE_LIBRARY.get()
     if override:
         return override
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
-        raise RuntimeError("PD on the Rust engine host needs tokenspeed-mooncake")
+        raise RuntimeError("PD on the Rust engine host needs Mooncake")
     path = os.path.join(
         spec.submodule_search_locations[0], "libtokenspeed_transfer_engine.so"
     )
     if not os.path.exists(path):
         raise RuntimeError(
-            f"{path} is missing: PD on the Rust engine host needs a "
-            "tokenspeed-mooncake build with the TokenSpeed C entry points"
+            f"{path} is missing: PD on the Rust engine host needs a Mooncake "
+            "build with the TokenSpeed C entry points"
         )
     return path
 
@@ -208,12 +211,39 @@ class _HostPeer:
         self.role_settings = role_settings
         self._outbox = outbox
 
-    def execute(self, op) -> None:
-        """The plan's remote stream ``op`` may go out: the host plans and
-        sends it from the plan it staged. Runs on the forward thread, inside
-        the plan's execution."""
+    def execute(
+        self,
+        op: Any,
+        *,
+        landing_fences: Sequence[Any],
+        fence_device: tuple[str, int] | None = None,
+    ) -> None:
+        """Hand off the plan's remote stream, deferring fence sync off-thread.
+
+        The host takes ownership of the staged stream immediately on the forward
+        thread. When landing fences are provided on Decode, the host
+        synchronizes them and dispatches manifests on an ordered worker thread
+        so ``ts-forward`` never stalls behind device completion.
+
+        Args:
+            op: Remote stream op from the current plan (unused; the host reads
+                the staged stream from the plan itself).
+            landing_fences: Device events that must complete before CPU-side
+                RDMA writes touch the admitted pages; empty on the no-fence
+                path.
+            fence_device: ``(device_type, device_index)`` identifying the device
+                context for off-thread fence synchronization, or ``None`` when
+                no explicit device index is available.
+        """
         del op  # The host reads the stream off the plan itself.
-        self._outbox.remote_stream_ready()
+        fences = list(landing_fences)
+        if not fences:
+            self._outbox.remote_stream_ready([])
+            return
+        device_type, device_index = (
+            fence_device if fence_device is not None else (None, None)
+        )
+        self._outbox.remote_stream_ready(fences, device_type, device_index)
 
     def release_cache_registration(self) -> None:
         """A sleep releases the cache: the host deregisters it from its

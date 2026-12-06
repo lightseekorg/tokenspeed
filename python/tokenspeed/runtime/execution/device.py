@@ -701,14 +701,12 @@ class DeviceHandle:
         peer = self._kv_transfer
         remote_decode = execution_plan.remote_decode
         remote_prefill = execution_plan.remote_prefill
-        peer_fetches = self._peer_outbox is not None and execution_plan.has_peer_fetches
         if (
             cache_ops
             or copies
             or pages
             or folds
             or fence is not None
-            or peer_fetches
             or retirement_slots
             or remote_decode is not None
             or remote_prefill is not None
@@ -773,19 +771,10 @@ class DeviceHandle:
             # and a draft round still pending from the previous forward began
             # in that forward, behind the waits for that plan's load.
             l2.submit_load_backs(cache_ops, prerequisite_stream=executor.default_stream)
-        # A landing -- a peer landing's READs or the D role's PD receive --
-        # writes this plan's blocks from outside the streams, and its end is
-        # what lets its request's first forward read them. So it starts once
-        # everything before it that touches the request's blocks ran: the
-        # forwards in flight (an abort frees its blocks at once, and this plan
-        # may grant one to a landing), the stores reading the victims this
-        # plan regranted, its copies and its zeroing, all on the default
-        # stream by now, and this plan's Host loads of the request's local hit
-        # below the landing: the request's first forward runs in a later plan,
-        # whose layerwise load waits name only that plan's loads. The
-        # landing's own blocks are never zeroed, copied or loaded into.
+        # PD receives write Device pages and must follow their previous users.
+        # Peer cache reads target exclusively reserved Host blocks.
         landing_fences = []
-        if peer_fetches or remote_prefill is not None:
+        if remote_prefill is not None:
             executor.default_stream.wait_stream(executor.execution_stream)
             fence_streams = [executor.default_stream]
             if l2 is not None and cache_ops:
@@ -810,7 +799,7 @@ class DeviceHandle:
             # KV goes too. The scheduler emits this only after the final
             # chunk's result landed, so the forwards that wrote the KV were
             # launched before it.
-            peer.execute(remote_decode)
+            peer.execute(remote_decode, landing_fences=())
         if remote_prefill is not None:
             # D role: the prompt prefills on the peer; pull its KV into the
             # pages this plan admitted (and may be zeroing). The slots are
@@ -834,15 +823,17 @@ class DeviceHandle:
             # landed, so masking continues from the right state.
             result = self._launch_forward(planned)
 
-        # Both transfer triggers are CPU-issued and write outside CUDA
-        # streams. Wait after launching this plan's forward, so that forward
-        # can overlap the loads while the landing waits for every prerequisite.
-        for fence in landing_fences:
-            fence.synchronize()
+        # A PD receive writes outside Device streams. Hand its landing fences
+        # directly to the host outbox worker after launching the independent
+        # forward so ts-forward never blocks waiting on device completion.
         if remote_prefill is not None:
-            peer.execute(remote_prefill)
-        if peer_fetches:
-            self._peer_outbox.reads_ready()
+            dev = torch.device(executor.device)
+            fence_device = (dev.type, dev.index) if dev.index is not None else None
+            peer.execute(
+                remote_prefill,
+                landing_fences=landing_fences,
+                fence_device=fence_device,
+            )
         return result
 
     @property
@@ -2043,7 +2034,12 @@ def build_device_side(
     cache_observation_capacity = cache_observation_capacity_from_env(os.environ)
     # Imported here: these pull in the model/backend registries, which
     # import execution types — a module-level import would cycle.
-    from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_runtime
+    from tokenspeed.runtime.distributed.comm_ops import (
+        prepare_all_reduce_runtime,
+        prepare_quantized_allreduce,
+        prepare_word_max,
+        reserve_quantized_allreduce,
+    )
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2098,7 +2094,22 @@ def build_device_side(
         max_forward_tokens,
         max_batch_size * decode_input_tokens,
     )
+    # The quantized fused all-reduce runs the target's fused norms and a
+    # draft's, whose width may differ; each width gets its own state.
+    quantized_allreduce_widths: set[int] = set()
+    if server_args.allreduce_quantization != "none":
+        quantized_allreduce_widths.add(model_config.hidden_size)
+        if draft_model_config is not None:
+            quantized_allreduce_widths.add(draft_model_config.hidden_size)
     with startup_phase("communication.prepare"):
+        # The quantized fused all-reduce's mailboxes join the Iris heap,
+        # which the preparations below create.
+        for hidden_size in sorted(quantized_allreduce_widths):
+            reserve_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                hidden_size,
+                max_forward_tokens,
+            )
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
@@ -2148,6 +2159,26 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        # The fused all-reduce + norm launches past the exact kernels' rows
+        # (CommManager.should_fuse), on the attention TP group: the same
+        # ranks as the dense TP group of the final norms, since
+        # resolve_communication turns the fusion off when their sizes
+        # differ. A width the kernel does not serve fails here, not on the
+        # first large prefill chunk.
+        for hidden_size in sorted(quantized_allreduce_widths):
+            prepare_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                hidden_size,
+                max_forward_tokens,
+                server_args.allreduce_quantization,
+            )
+        # The greedy argmax over the vocab-sharded head (target and draft)
+        # reduces one packed key per sampled row.
+        prepare_word_max(
+            server_args.mapping.lm_head.tp_group,
+            max_batch_size * decode_input_tokens,
+            backend=None,
+        )
     if communication_first:
         prepare_multimodal()
 
@@ -2743,16 +2774,44 @@ def build_device_side(
 
 @runtime_checkable
 class TransferPeer(Protocol):
-    """What ``DeviceHandle`` asks of a PD transfer peer.
+    """Protocol for a PD transfer peer driven by ``DeviceHandle``.
 
-    ``mode`` is the peer's role, a ``DeviceRole`` value (``"prefill"`` or
-    ``"decode"``); ``execute`` takes the plan's remote stream of that role
-    once the stream's device prerequisites are met, and sends it.
+    ``execute`` hands off the plan's remote stream either after device
+    prerequisites finish or together with deferred ``landing_fences``
+    synchronized before CPU-issued RDMA work.
+
+    Attributes:
+        mode: Peer role, a ``DeviceRole`` value (``"prefill"`` or
+            ``"decode"``).
     """
 
     mode: str
 
-    def execute(self, op) -> None: ...
+    def execute(
+        self,
+        op: Any,
+        *,
+        landing_fences: Sequence[Any],
+        fence_device: tuple[str, int] | None = None,
+    ) -> None:
+        """Hand off a plan's remote stream to the transfer peer.
+
+        When ``landing_fences`` is empty, device prerequisites are already met
+        and the peer may send immediately. Otherwise the call may precede fence
+        completion, and the peer synchronizes every fence before issuing
+        CPU-side transfer work.
+
+        Args:
+            op: Remote stream op from the current plan.
+            landing_fences: Device events that must complete before transfer
+                writes touch the admitted pages; empty when prerequisites are
+                already satisfied.
+            fence_device: ``(device_type, device_index)`` identifying the device
+                context for off-thread fence synchronization, or ``None`` when
+                the executor device has no explicit index (for example CPU test
+                devices).
+        """
+        ...
 
 
 def _only_aliases_inputs(func) -> bool:

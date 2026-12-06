@@ -233,6 +233,28 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris word max")
         self._word_maxes[group] = state
 
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_word_max_supported,
+            prepare_iris_lamport_word_max,
+        )
+
+        if not iris_lamport_word_max_supported(len(group)):
+            return False
+        from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
+
+        state = self._word_maxes.get(group)
+        if state is None:
+            # The mailboxes come from the group's shared heap, through its
+            # ordinary all-reduce state; calls past the kernel's row limit
+            # keep the all-reduce MAX.
+            state = prepare_iris_lamport_word_max(
+                self._get_or_create(group, torch.bfloat16),
+                min(max_rows, LamportWordMax.MAX_ROWS),
+            )
+            self.install_word_max(group, state)
+        return state.max_rows >= max_rows
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
         if (

@@ -419,6 +419,10 @@ OWNED_ATTENTION_OUTPUTS = ("reduce-scatter", "all-to-all")
 # Muse Spark's --prefill-collective-payload choices (the Iris state's
 # MUSE_PAYLOADS; a test checks they match).
 PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
+# --allreduce-quantization choices: the payload formats of the quantized fused
+# all-reduce + residual + RMSNorm (tokenspeed_kernel's
+# QUANTIZED_ALL_REDUCE_FORMATS), or none.
+ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
 def _require_choice(flag: str, value: str, choices: tuple[str, ...]) -> None:
@@ -736,6 +740,7 @@ class ServerArgs:
     # pages) or "host" (Host blocks before its admission). Required with
     # peer sharing; no default.
     peer_prefix_landing_tier: str | None = None
+    peer_prefix_max_host_landing_size: float | None = None
     # The Disk tier: the node's local SSD below Host L2
     # (docs/rfcs/0006-disk-tier.md). One directory per drive; None turns it
     # off. The I/O backend and the write budget have no default.
@@ -1072,6 +1077,10 @@ class ServerArgs:
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
     enable_allreduce_fusion: bool = False
+    # Payload format of the fused all-reduce + residual + RMSNorm launches
+    # past comm_fusion_max_num_tokens rows (ALLREDUCE_QUANTIZATIONS); "none"
+    # keeps those rows on the exact, unfused reduction.
+    allreduce_quantization: str = "none"
 
     enable_expert_parallel: bool = False
 
@@ -1219,13 +1228,17 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
-        if self.sampling_backend != "greedy" and not self.enable_dsv41_adaptive_dspark:
+        if (
+            self.sampling_backend not in ("greedy", "sonic")
+            and not self.enable_dsv41_adaptive_dspark
+        ):
             raise ValueError(
-                "DP-local CUDA graphs require greedy sampling "
+                "DP-local CUDA graphs require greedy, sonic, "
                 "or adaptive DSpark sampling"
             )
 
-    def validate_dsv41_adaptive_dspark(self):
+    def validate_dsv41_adaptive_dspark(self) -> None:
+        """Validate adaptive DeepSeek-V4.1 DSpark flags and backend pairing."""
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
             or self.dsv41_dspark_min_batch_size < 1
@@ -1242,10 +1255,11 @@ class ServerArgs:
         if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
             "greedy",
             "flashinfer",
+            "sonic",
         ):
             raise ValueError(
-                "V4.1 adaptive verification requires DSPARK and greedy "
-                "or flashinfer sampling"
+                "V4.1 adaptive verification requires DSPARK and greedy, "
+                "flashinfer, or sonic sampling"
             )
         if self.sampling_backend == "flashinfer" and (
             not self.enable_speculative_sampling
@@ -1285,7 +1299,10 @@ class ServerArgs:
                 "--enable-output-cumulative-probs"
             )
         if (
-            (self.enable_speculative_sampling and self.sampling_backend == "greedy")
+            (
+                self.enable_speculative_sampling
+                and self.sampling_backend in ("greedy", "sonic")
+            )
             or self.speculative_draft_tree
             or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
             or self.disable_sampling_tp_sync
@@ -1675,6 +1692,11 @@ class ServerArgs:
             ("--logprob-order", self.logprob_order, LOGPROB_ORDERS),
             ("--moe-combine-order", self.moe_combine_order, MOE_COMBINE_ORDERS),
             ("--dsa-slot-order", self.dsa_slot_order, DSA_SLOT_ORDERS),
+            (
+                "--allreduce-quantization",
+                self.allreduce_quantization,
+                ALLREDUCE_QUANTIZATIONS,
+            ),
         ):
             _require_choice(flag, value, choices)
         if self.sampling_backend is None:
@@ -3116,16 +3138,31 @@ class ServerArgs:
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
         if self.peer_prefix_port is None:
+            if self.peer_prefix_max_host_landing_size is not None:
+                raise ValueError(
+                    "--peer-prefix-max-host-landing-size requires --peer-prefix-port"
+                )
             if self.peer_prefix_landing_tier is not None:
                 raise ValueError(
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        _require_choice(
-            "--peer-prefix-landing-tier",
-            self.peer_prefix_landing_tier,
-            ("device", "host"),
-        )
+        decode_only = self.disaggregation_mode == "decode"
+        # Decode only exports cached prefixes. Accept tier values from older launchers.
+        if not decode_only or self.peer_prefix_landing_tier is not None:
+            _require_choice(
+                "--peer-prefix-landing-tier",
+                self.peer_prefix_landing_tier,
+                ("device", "host") if decode_only else ("host",),
+            )
+        if self.peer_prefix_max_host_landing_size is not None and (
+            not math.isfinite(self.peer_prefix_max_host_landing_size)
+            or self.peer_prefix_max_host_landing_size < 1e-9
+            or decode_only
+        ):
+            raise ValueError(
+                "--peer-prefix-max-host-landing-size requires a reader and a finite size of at least one byte (in decimal GB)"
+            )
         if self.enable_memory_saver:
             weight_version = self.weight_version.strip()
             missing = [
@@ -3139,10 +3176,6 @@ class ServerArgs:
                     (
                         self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
                         "one member per replica (attention TP1/KVP1)",
-                    ),
-                    (
-                        self.peer_prefix_landing_tier == "device",
-                        "--peer-prefix-landing-tier device",
                     ),
                     (
                         self.weight_memory_policy == "discard",
@@ -3172,12 +3205,11 @@ class ServerArgs:
             for setting, refused in (
                 (
                     "--disable-kvstore (device-only peer sharing requires decode "
-                    "TP1/KVP1 with --peer-prefix-landing-tier device)",
+                    "TP1/KVP1)",
                     not self.enable_kvstore
                     # Match the Decode transfer-contract topology in build_device_side.
                     and not (
-                        self.disaggregation_mode == "decode"
-                        and self.peer_prefix_landing_tier == "device"
+                        decode_only
                         and self.mapping.attn.tp_size == 1
                         and self.mapping.attn.kvp_size == 1
                     ),
@@ -3855,11 +3887,44 @@ class ServerArgs:
                 "Engram group shards use one cuMem slice per GPU; use --engram-host-table to place it in host NUMA memory"
             )
 
+    def validate_allreduce_quantization(self):
+        """--allreduce-quantization quantizes the fused all-reduce + residual
+        + RMSNorm, so it needs that fusion after every veto, on gfx950, and
+        no fused caller that asks for an output the quantized kernel lacks."""
+        if self.allreduce_quantization == "none":
+            return
+        if not current_platform().is_cdna4:
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} runs on "
+                "AMD gfx950 (Iris), not on this platform"
+            )
+        if not self.enable_allreduce_fusion or self.comm_fusion_max_num_tokens < 0:
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} quantizes "
+                "the fused all-reduce + residual + RMSNorm, which this "
+                "configuration disables (--enable-allreduce-fusion, auto-enabled "
+                "for single-node attention TP, and the numerics switches that "
+                "veto it)"
+            )
+        if self.speculative_algorithm in ("EAGLE3", "EAGLE4"):
+            # Eagle3DecoderLayer (EAGLE-4's base) asks its fused
+            # post-attention norm for block-FP8 rows whenever its MLP is
+            # quantized, at any row count; RMSNorm refuses that on quantized
+            # rows only once a prefill chunk passes the exact kernels' range.
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} cannot "
+                f"serve --speculative-algorithm {self.speculative_algorithm}: "
+                "the EAGLE draft layer fuses its post-attention all-reduce + "
+                "norm with a block-FP8 output, which the quantized fused "
+                "all-reduce does not produce"
+            )
+
     def validate(self):
         # Disaggregation resolution can disable caching (the encode role).
         self.validate_prefix_cache_eviction()
         self.validate_engram_group()
         self.validate_decode_extra_slots()
+        self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
@@ -4660,19 +4725,22 @@ class ServerArgs:
             "--peer-prefix-min-fetch-tokens",
             type=int,
             default=ServerArgs.peer_prefix_min_fetch_tokens,
-            help="The fewest tokens past the local prefix hit worth reading from "
-            "a peer holder; a shorter peer hit is computed instead.",
+            help="Minimum possible gain over the local prefix required to issue a peer lookup.",
         )
         parser.add_argument(
             "--peer-prefix-landing-tier",
             type=str,
             choices=["device", "host"],
             default=ServerArgs.peer_prefix_landing_tier,
-            help="Where a peer prefix lands: 'device' reads it into the Device "
-            "pages the request's admission allocates, which wait out the "
-            "transfer; 'host' reads it into Host blocks before the admission, "
-            "which then takes it as a Host hit at the cost of Host capacity and "
-            "one host-to-device copy. Required with --peer-prefix-port.",
+            help="Prefill and fused readers require 'host'. Omit this option on "
+            "decode-only holders, which export from their available cache tiers.",
+        )
+        parser.add_argument(
+            "--peer-prefix-max-host-landing-size",
+            type=float,
+            default=ServerArgs.peer_prefix_max_host_landing_size,
+            help="Maximum decimal GB per rank held by in-flight and ready peer landings. "
+            "Defaults to half the usable Host L2 size.",
         )
         parser.add_argument(
             "--disk-tier-paths",
@@ -5331,10 +5399,10 @@ class ServerArgs:
             "holds one maximum-length context plus one --chunked-prefill-size "
             "chunk, with that chunk's remapped slots and attention output, and "
             "is reserved from the KV cache budget before the pool is sized. "
-            "On SM107 with 24 query and 2 KV heads per rank, such calls of up "
-            "to --chunked-prefill-size rows read the FP8 cache directly with "
-            "the CuTe kernel's FP8 prefill tactic instead, without the context "
-            "limits, and only the attention output is reserved. "
+            "On SM107 with 16 or 24 query heads and two KV heads per rank, such "
+            "calls of up to --chunked-prefill-size rows read the FP8 cache "
+            "directly, without the copy's context limits, and only the "
+            "attention output is reserved. "
             "Startup fails for a model without QSA layers, another KV cache "
             "dtype (mxfp8 included), chunked prefill below 2048 tokens or "
             "disabled, or a GPU without the CuTe QSA kernel. The decode role, "
@@ -5660,8 +5728,8 @@ class ServerArgs:
             default=ServerArgs.enable_dp_local_cuda_graph,
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
-            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy or adaptive "
-            "DSpark sampling.",
+            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy, sonic, or "
+            "adaptive DSpark sampling.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",
@@ -6677,6 +6745,22 @@ class ServerArgs:
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
             help="Max num tokens for communication fusion workspace",
+        )
+        parser.add_argument(
+            "--allreduce-quantization",
+            type=str,
+            choices=list(ALLREDUCE_QUANTIZATIONS),
+            default=ServerArgs.allreduce_quantization,
+            help="Payload format of fused tensor-parallel all-reduce + residual "
+            "+ RMSNorm launches with more rows than --comm-fusion-max-num-tokens "
+            "(prefill chunks): 'int8' or 'fp8' (E4M3) codes with an FP32 scale "
+            "per 32 elements, in both halves of a two-shot exchange, about 1.1 "
+            "instead of 2 bytes per element on the fabric. Changes numerics "
+            "(the reduced rows carry two quantization errors; int8 is the more "
+            "accurate) but keeps every rank's residual stream identical. "
+            "'none' (default) keeps those rows on the exact, unfused "
+            "reduction. AMD gfx950, TP4/TP8, with --enable-allreduce-fusion; "
+            "not with EAGLE3/EAGLE4 drafts.",
         )
         parser.add_argument(
             "--enable-allreduce-fusion",

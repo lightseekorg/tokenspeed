@@ -1120,6 +1120,7 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
             enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
         ),
         speculative_sampling_pools=lambda: pools,
     )

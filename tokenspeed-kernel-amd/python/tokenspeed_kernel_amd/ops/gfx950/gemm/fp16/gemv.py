@@ -1155,6 +1155,11 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (9216, 2048): frozenset({4, 16}),  # attention QKV with the output gate
     (10240, 2048): frozenset({4, 16}),  # PLE projection
     (12352, 2048): frozenset({4, 16}),  # GDN in_proj
+    # GLM-5.3 NextN eh_proj, row-parallel over attention TP 8 / 4 / 1: beat
+    # hipBLASLt at 1-16 rows in cold-weight graph replay.
+    (6144, 1536): frozenset({1, 4, 16}),
+    (6144, 3072): frozenset({1, 4, 16}),
+    (6144, 12288): frozenset({1, 4, 16}),
 }
 
 

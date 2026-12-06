@@ -62,6 +62,15 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    _FUSED_TOPK_TOPP_MIN_VOCAB,
+)
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    dspark_topk_topp_workspace_size as _dspark_topk_topp_workspace_size,
+)
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    renorm_dspark_probabilities as _renorm_dspark_probabilities,
+)
 from tokenspeed.runtime.sampling.backends.greedy import _verify_chain_greedy
 from tokenspeed.runtime.sampling.dp_sampling_config import (
     DpSamplingRuntimeConfig,
@@ -1066,6 +1075,70 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         return predict, accept_length
 
+    def dspark_topk_topp_workspace_size(self, max_rows: int, vocab_size: int) -> int:
+        """Byte size of static scratch for in-place DSpark Top-K/Top-P renorm."""
+        return _dspark_topk_topp_workspace_size(
+            max_rows, vocab_size, device=self._temperature_pool.device
+        )
+
+    def renorm_dspark_probabilities(
+        self,
+        probs: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        *,
+        workspace: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Apply request Top-K / Top-P filtering to normalized DSpark probabilities.
+
+        Callers must pass probabilities whose ``top_k == 1`` rows are already
+        canonical one-hot argmax (lowest-index tie-broken):
+        ``fused_topk_topp_renorm(..., in_place_skip=True)`` and the
+        sub-1024-vocab fallback both leave ``top_k == 1`` rows untouched rather
+        than recomputing ``argmax`` from ``logits``.
+        """
+        return _renorm_dspark_probabilities(
+            probs,
+            top_ks,
+            top_ps,
+            workspace=workspace,
+            small_vocab_renorm=lambda p, k, top_p: self._apply_small_vocab_topk_topp(
+                p,
+                k,
+                top_p,
+                greedy_one_hot=p,
+                in_place=True,
+            ),
+        )
+
+    @staticmethod
+    def _apply_small_vocab_topk_topp(
+        probabilities: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        *,
+        greedy_one_hot: torch.Tensor | None,
+        logits: torch.Tensor | None = None,
+        in_place: bool,
+    ) -> torch.Tensor:
+        """Apply generic Top-K/Top-P renorm and pin greedy rows to one-hot argmax."""
+        filtered = top_p_renorm_prob(
+            top_k_renorm_prob(probabilities, top_ks), top_ps, is_deterministic=True
+        )
+        greedy = top_ks == 1
+        if greedy_one_hot is not None:
+            result = torch.where(greedy[:, None], greedy_one_hot, filtered)
+            if in_place and result.is_cuda:
+                probabilities.copy_(result)
+                return probabilities
+            return result
+        maximum = sampling_argmax(logits).view(-1, 1)
+        values = filtered.gather(1, maximum)
+        values = torch.where(greedy[:, None], 1.0, values)
+        filtered.mul_((~greedy)[:, None])
+        filtered.scatter_(1, maximum, values)
+        return filtered
+
     def _dspark_probabilities(self, logits, pool_indices):
         """Normalize the target and proposal with the same request filters."""
         if logits.shape[0] == 0:
@@ -1081,22 +1154,18 @@ class FlashInferSamplingBackend(SamplingBackend):
         probabilities = softmax(logits, temperature=temperatures)
         # Sub-tile vocabularies need the generic filter; the fused radix
         # implementation can leave those probability rows empty.
-        if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= 1024:
+        if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB:
             return fused_topk_topp_renorm(
                 probabilities, top_ks, top_ps, in_place_skip=False
             )
-        probabilities = top_p_renorm_prob(
-            top_k_renorm_prob(probabilities, top_ks), top_ps, is_deterministic=True
+        return self._apply_small_vocab_topk_topp(
+            probabilities,
+            top_ks,
+            top_ps,
+            greedy_one_hot=None,
+            logits=logits,
+            in_place=False,
         )
-        # Generic threshold filtering can retain tied maxima. A top-k=1
-        # request has the same canonical point mass as the fused filter.
-        greedy = top_ks == 1
-        maximum = sampling_argmax(logits).view(-1, 1)
-        values = probabilities.gather(1, maximum)
-        values = torch.where(greedy[:, None], 1.0, values)
-        probabilities.mul_((~greedy)[:, None])
-        probabilities.scatter_(1, maximum, values)
-        return probabilities
 
     def sample_dspark_proposals(
         self,

@@ -36,7 +36,9 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
     initialize_communication,
 )
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 _CONFIG = (

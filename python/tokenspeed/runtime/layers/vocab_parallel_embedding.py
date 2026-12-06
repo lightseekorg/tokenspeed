@@ -469,6 +469,31 @@ class VocabParallelEmbedding(torch.nn.Module):
         param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
         param[loaded_weight.shape[0] :].data.fill_(0)
 
+    def alias_weight(self, weight: torch.Tensor) -> None:
+        """Make another model's table (a draft sharing its target's) this
+        module's weight.
+
+        The table must have this module's partition: the lookup indexes its
+        weight by shard-local ids, so a whole table under a vocab-sharded
+        module (or a shard under a whole-vocab one) reads other tokens' rows.
+
+        Args:
+            weight: ``[num_embeddings_per_partition, embedding_dim]`` table.
+
+        Raises:
+            ValueError: The table's rows are another partition.
+        """
+        expected = (self.num_embeddings_per_partition, self.embedding_dim)
+        if tuple(weight.shape) != expected:
+            raise ValueError(
+                f"cannot alias a {tuple(weight.shape)} embedding table into a "
+                f"module holding {expected} rows of vocab shard "
+                f"{self.tp_rank}/{self.tp_size}: the lookup would read other "
+                "tokens' rows"
+            )
+        del self.weight
+        self.weight = weight
+
     def _fused_shard_gather(self, input_: torch.Tensor) -> bool:
         """Whether the plain table lookup can run as one masked gather kernel.
 
