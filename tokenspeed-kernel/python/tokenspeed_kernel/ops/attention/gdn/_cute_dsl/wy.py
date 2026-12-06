@@ -1345,6 +1345,8 @@ _WIDE_VALUES_MIN_HEADS = 256
 _STREAM_STATE_MAX_HEADS = 1024
 # The full-K V128 FP32 T16 kernel uses just under 100 KiB per CTA.
 _T16_WIDE_FP32_SMEM_BYTES = 100 * 1024
+# From this many request/head pairs, narrow FP32 T4 launches stream V128 state in K32 chunks.
+_FP32_T4_STREAM_MIN_HEADS = 2048
 
 
 def gdn_wy_launch_config(
@@ -1354,6 +1356,7 @@ def gdn_wy_launch_config(
     state_dtype: torch.dtype,
     sm_count: int,
     wide_fp32_t16: bool,
+    narrow_fp32_t4: bool,
     *,
     use_tma_qkv: bool,
     use_tma_state: bool,
@@ -1367,6 +1370,8 @@ def gdn_wy_launch_config(
         state_dtype: Recurrent-state pool dtype.
         sm_count: Number of SMs available to the launch.
         wide_fp32_t16: Whether the GPU can fit the full V128 FP32 tile.
+        narrow_fp32_t4: Whether four-token FP32 windows avoid the full-K V128
+            state tile (Blackwell).
         use_tma_qkv: Whether the input projections can use TMA.
         use_tma_state: Whether the state pool can use TMA.
 
@@ -1396,6 +1401,15 @@ def gdn_wy_launch_config(
         and request_heads > 2 * sm_count
     ):
         key_chunk, pipeline_stages = 32, 2
+    if token_bound == 4 and state_dtype == torch.float32 and narrow_fp32_t4:
+        # A full-K V128 FP32 checkpoint is 66 KB of shared memory. On Blackwell it
+        # leaves the four-token window latency-bound at two CTAs per SM; Hopper
+        # already runs it near HBM bandwidth and keeps it. Narrow tiles keep more
+        # CTAs in flight; with enough pairs, K32 streaming does so at V128.
+        if use_tma and request_heads >= _FP32_T4_STREAM_MIN_HEADS:
+            value_tile, key_chunk = 128, 32
+        else:
+            value_tile = 64
     if token_bound == 16:
         if use_tma:
             # A full value tile saves a second CTA once there is work for every SM.
@@ -1415,6 +1429,7 @@ def _warmup_launch_configs(
     state_dtype: torch.dtype,
     sm_count: int,
     wide_fp32_t16: bool,
+    narrow_fp32_t4: bool,
     *,
     use_tma_qkv: bool,
     use_tma_state: bool,
@@ -1425,6 +1440,8 @@ def _warmup_launch_configs(
         (_WIDE_VALUES_MIN_HEADS + vheads - 1) // vheads,
         _STREAM_STATE_MAX_HEADS // vheads + 1,
     }
+    if token_bound == 4:
+        batches.add((_FP32_T4_STREAM_MIN_HEADS + vheads - 1) // vheads)
     if token_bound >= 8:
         batches.add(2 * sm_count // vheads + 1)
     if token_bound == 16:
@@ -1438,6 +1455,7 @@ def _warmup_launch_configs(
                 state_dtype,
                 sm_count,
                 wide_fp32_t16,
+                narrow_fp32_t4,
                 use_tma_qkv=use_tma_qkv,
                 use_tma_state=use_tma_state,
             )
@@ -1544,9 +1562,10 @@ def launch_gdn_wy(
         else None
     )
     token_bound = 4 if T <= 4 else 8 if T <= 8 else 16
+    properties = torch.cuda.get_device_properties(q.device)
     sm_count, wide_fp32_t16 = 0, False
+    narrow_fp32_t4 = token_bound == 4 and properties.major == 10
     if token_bound >= 8:
-        properties = torch.cuda.get_device_properties(q.device)
         sm_count = properties.multi_processor_count
         wide_fp32_t16 = (
             properties.shared_memory_per_block_optin >= _T16_WIDE_FP32_SMEM_BYTES
@@ -1559,6 +1578,7 @@ def launch_gdn_wy(
         state_dtype,
         sm_count,
         wide_fp32_t16,
+        narrow_fp32_t4,
         use_tma_qkv=use_tma_qkv,
         use_tma_state=use_tma_state,
     )
@@ -1598,6 +1618,7 @@ def launch_gdn_wy(
                             state_dtype,
                             sm_count,
                             wide_fp32_t16,
+                            narrow_fp32_t4,
                             use_tma_qkv=qkv_variant,
                             use_tma_state=state_variant,
                         )
@@ -1610,6 +1631,7 @@ def launch_gdn_wy(
                                 state_dtype,
                                 sm_count,
                                 wide_fp32_t16,
+                                narrow_fp32_t4,
                                 use_tma_qkv=qkv_variant,
                                 use_tma_state=state_variant,
                             ),
