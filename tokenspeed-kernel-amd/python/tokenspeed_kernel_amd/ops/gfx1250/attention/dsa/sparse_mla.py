@@ -827,56 +827,56 @@ def _bounded_first_pass(
     LOAD_ELEMS: gl.constexpr,
     HIST_REPLICAS: gl.constexpr,
 ):
-    """Count the row's keys in first-pass buckets ``[0, high]``; two full
-    tiles load before their atomics."""
+    """Count the row's keys in first-pass buckets ``[0, high]``, each full
+    tile's loads issued before the tile ahead of it is counted (as
+    :func:`_stream_histogram_tiles`)."""
     full_end = candidate_len & -BLOCK_N
-    paired_end = candidate_len & -(2 * BLOCK_N)
-    for tile_start in range(0, paired_end, 2 * BLOCK_N):
-        _, first, first_valid = _load_topk_tile(
-            candidate_logits, tile_start, candidate_len, value_layout, BLOCK_N, False
+    num_tiles = full_end // BLOCK_N
+    last_start = gl.maximum(num_tiles - 1, 0) * BLOCK_N
+    if num_tiles > 0:
+        _, values_a, valid_a = _load_topk_tile(
+            candidate_logits, 0, candidate_len, value_layout, BLOCK_N, False
         )
-        _, second, second_valid = _load_topk_tile(
-            candidate_logits,
-            tile_start + BLOCK_N,
-            candidate_len,
-            value_layout,
-            BLOCK_N,
-            False,
-        )
-        _add_bounded_tile(
-            first,
-            first_valid,
-            histogram,
-            high,
-            value_layout,
-            BLOCK_N,
-            LOAD_ELEMS,
-            HIST_REPLICAS,
-        )
-        _add_bounded_tile(
-            second,
-            second_valid,
-            histogram,
-            high,
-            value_layout,
-            BLOCK_N,
-            LOAD_ELEMS,
-            HIST_REPLICAS,
-        )
-    for tile_start in range(paired_end, full_end, BLOCK_N):
-        _, values, valid = _load_topk_tile(
-            candidate_logits, tile_start, candidate_len, value_layout, BLOCK_N, False
-        )
-        _add_bounded_tile(
-            values,
-            valid,
-            histogram,
-            high,
-            value_layout,
-            BLOCK_N,
-            LOAD_ELEMS,
-            HIST_REPLICAS,
-        )
+        for tile in range(0, num_tiles, 2):
+            _, values_b, valid_b = _load_topk_tile(
+                candidate_logits,
+                gl.minimum((tile + 1) * BLOCK_N, last_start),
+                candidate_len,
+                value_layout,
+                BLOCK_N,
+                False,
+            )
+            gl.amd.hint.sched_barrier()
+            _add_bounded_tile(
+                values_a,
+                valid_a,
+                histogram,
+                high,
+                value_layout,
+                BLOCK_N,
+                LOAD_ELEMS,
+                HIST_REPLICAS,
+            )
+            _, values_a, valid_a = _load_topk_tile(
+                candidate_logits,
+                gl.minimum((tile + 2) * BLOCK_N, last_start),
+                candidate_len,
+                value_layout,
+                BLOCK_N,
+                False,
+            )
+            gl.amd.hint.sched_barrier()
+            if tile + 1 < num_tiles:
+                _add_bounded_tile(
+                    values_b,
+                    valid_b,
+                    histogram,
+                    high,
+                    value_layout,
+                    BLOCK_N,
+                    LOAD_ELEMS,
+                    HIST_REPLICAS,
+                )
     if full_end < candidate_len:
         _, values, valid = _load_topk_tile(
             candidate_logits, full_end, candidate_len, value_layout, BLOCK_N, True
