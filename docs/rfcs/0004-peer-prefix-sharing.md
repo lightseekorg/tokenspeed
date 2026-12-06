@@ -6,6 +6,13 @@ peer reads on both single-member and sharded replicas. The current wire,
 publication and DMA retirement rules are documented in
 [Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
+## Implementation status
+
+Peer readers now use Host landing and enter ordinary Device admission after
+publication. Device landing and its adaptive admission have been retired.
+The Device landing sections below describe the original proposal. Current
+admission and overlap rules are in the [scheduler design](../design/scheduler.md).
+
 ## Summary
 
 Let any engine reuse a prefix that another engine, or another attention-DP
@@ -384,8 +391,8 @@ parallelism. Peer sharing requires a single pipeline stage and a single query
 context rank. A prefill replica keeps Host L2 and transfers its prompt to the
 decode replica through the [ordinary PD path](0005-runtime-pd-roles.md).
 A decode replica serves its prompt and generated history to peers. With
-TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`
-and `--peer-prefix-landing-tier device`. Keep prefix caching enabled and
+TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`. Decode holders
+can omit the landing tier with or without Host L2. Keep prefix caching enabled and
 omit the Host write-back policy. This holder registers only its Device
 arena, including draft cache fields when present. Once a prefix leaves
 Device memory, the holder cannot serve it from L2. Retraction snapshots, if

@@ -815,12 +815,7 @@ def _peer_handle(trace, host_cache_executor=None):
 
 
 @pytest.mark.parametrize("forwards", [True, False])
-def test_peer_reads_start_behind_the_plans_device_work(wire_ops, forwards):
-    """A landing's READs write the plan's blocks from outside the streams:
-    the fence they wait on is recorded on the default stream behind the
-    copies, the zeroing and the forwards in flight, and the host hears of it
-    only once it passed -- after the round's forward is launched, so the wait
-    never delays that launch."""
+def test_host_peer_fetch_needs_no_device_fence(wire_ops, forwards):
     trace: list = []
     handle = _peer_handle(trace)
 
@@ -834,21 +829,10 @@ def test_peer_reads_start_behind_the_plans_device_work(wire_ops, forwards):
         _planned(num_extends=1) if forwards else None,
     )
 
-    assert trace == [
-        "copy",
-        "zero",
-        ("default waits", "execution-stream"),
-        ("record", handle._executor.default_stream),
-        *(["forward"] if forwards else []),
-        "wait_fence",
-        "reads_ready",
-    ]
+    assert trace == ["copy", "zero", *(["forward"] if forwards else [])]
 
 
-def test_peer_reads_start_behind_the_loads_of_the_local_hit(wire_ops):
-    """A landing that extends a local Host hit: the reader's first forward
-    runs in a later plan, which does not wait for this plan's loads, so the
-    READs -- whose end releases the request -- start behind them."""
+def test_host_peer_fetch_can_overlap_an_unrelated_load(wire_ops):
     trace: list = []
     handle = _peer_handle(trace, host_cache_executor=_l2_with_load_stream(trace))
 
@@ -858,17 +842,7 @@ def test_peer_reads_start_behind_the_loads_of_the_local_hit(wire_ops):
         None,
     )
 
-    assert trace == [
-        "write_backs",
-        ("default waits", "execution-stream"),
-        "load_backs",
-        ("default waits", "execution-stream"),
-        ("record", handle._executor.default_stream),
-        ("record", "load-stream"),
-        "wait_fence",
-        "wait_fence",
-        "reads_ready",
-    ]
+    assert trace == ["write_backs", ("default waits", "execution-stream"), "load_backs"]
 
 
 def test_a_plan_without_peer_landings_reports_none(wire_ops):
@@ -1470,7 +1444,7 @@ def test_landing_waits_for_host_load_without_delaying_current_forward(
     )
 
     assert device.forward_saw_load is (False if forwards else None)
-    assert device.landing_saw_load is True
+    assert device.landing_saw_load is (True if landing == "pd" else None)
 
 
 def test_a_failed_slot_preparation_never_triggers_the_pull():

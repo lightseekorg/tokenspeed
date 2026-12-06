@@ -62,7 +62,7 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
 - Rows in one batch hold distinct execution slots; a slot is released only once
   no forward is in flight for its holder.
 - `execution_slot_fresh` is true only on a request's first forward under its
-  current `ForwardResources` (after admission, peer landing, or restore),
+  current `ForwardResources` (after admission or restore),
   telling the runtime to clear that slot's workspace before the forward.
 - **Fold, then clear.** Retraction captures the victim's execution slot in
   `state_folds` (column 1 of `state_folds_arrays()`) before releasing it, so a
@@ -98,6 +98,16 @@ and reclaims inside the same `Admit` (`AdvanceRequestProgress` in
 `scheduler/operations/progress.h` is the one place that hashes those pages
 and builds it; see [cache-concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)
 for why publication rides with admission).
+
+**Only scheduler admission may grant Device cache pages to a request.**
+When the scheduling policy selects a request for a step, its admission path
+submits the per-group demands to the cache coordinator (`CacheCoordinator::Admit`).
+For a first prefill chunk, one grant covers both the Device destinations for
+loading a cached prefix and the new pages for computing that chunk. Transfer
+code must use the destinations in that grant. It must never allocate pages
+directly from the Device pool or make a separate admission call ahead of the
+policy to reserve them. A resident prompt receives capacity one chunk at a time.
+An early reservation can take the pages it needs to reach its next chunk.
 
 Pages are published only for later admissions to match
 (`SchedulerConfig::PublishesCompletedPages`). With prefix caching disabled, no
@@ -382,10 +392,9 @@ These are the two production policies. Their Schedule methods
 run one shared serial template, and PrefillSchedulingContext reuses the
 scheduler's existing admission operations. Policies carry the request pointer
 and its position in the round's stable candidate span together. The context
-checks both in constant time before peer landing or admission, rejecting
+checks both in constant time at prefill admission, rejecting
 out-of-range positions and mismatched requests without rescanning the queue.
-Peer selection and the prefill
-gate run before carry probes, preserving the bounded probe window. Head-of-line stopping,
+The prefill gate runs before carry probes, preserving the bounded probe window. Head-of-line stopping,
 oldest-request protection and P-role carry/fill retain the rules below.
 
 The serial policy stops selecting candidates after scheduling a chunk of a
@@ -435,13 +444,19 @@ shares its forward with waiting bootstrapped prompts that fit whole: they
 fill the budget it leaves and, with `prefill_chunk_yield_tokens` N
 (`--prefill-chunk-yield-tokens`, opt-in), it first gives way to them. Once per
 round, `wholePromptsAfter` probes up to eight `Submitted` candidates (for a
-new prompt's chunk, only those behind it) the way admission would. A
-candidate qualifies when its first chunk could complete it: no eviction store
-pending on its prefix, no junction cut, no in-forward checkpoint spanned from
-inside a page, and — beside a resident chunk on a model with State groups,
-with prefix caching — no page shared with what that chunk's admission is
-about to publish (its probe would be stale). What it takes is counted past its hit, replay
-included: a 100k-token prompt with 1k uncached tokens takes 1k. With N > 0,
+new prompt's chunk, only those behind it). With chunk yield enabled, a
+candidate whose confirmed peer Host prefix is still held can use its published
+end to estimate the input tokens, replay included, when they fit the yield
+budget. Other candidates use prefix matching, which screens out a pending
+eviction store that would extend the prefix or a junction that would cut the
+first chunk short. Both estimates exclude a chunk that would span an in-forward
+checkpoint from inside a page. With State groups and prefix caching, both also
+exclude a candidate whose first missing KV page the resident is about to publish.
+After the holder's chunk, complete-only Device admission matches every carried
+prompt against the current cache and checks capacity. For a candidate sized
+from its published end, this is where pending stores and junctions can prevent
+it from running, leaving some of the yielded budget unused. A 100k-token prompt
+with 1k input tokens left, including replay, needs 1k tokens of budget. With N > 0,
 `carriedPrompts` keeps those of at most N tokens in FIFO order while together
 they fit N, the batch, the free request slots and, with `max_kv_page_num`, the
 page budget. The chunk then ends on the last page (with aligned State
@@ -1705,6 +1720,19 @@ that cannot finish fills the budget it leaves with whole prompts and, with
 they complete in its forward, ahead of its row (§1.1). Each carried
 prompt's pages are then pinned until its own transfer is acknowledged, like
 any completed prompt's.
+
+Peer prefix reads land into Host before admission. The reader starts a lookup
+when its maximum possible gain meets `min_fetch_tokens`. A timely, valid offer
+that extends the prefix observed at lookup proceeds to Host reservation. The
+scheduler checks the current local hit and available Host capacity at reservation.
+Lookup and transfer can overlap another prompt's non-final chunk. The reader
+reserves only Host destinations for the fetch, subject to its per-rank byte
+limit. A completed fetch makes the prefix available in Host memory. When the
+prefill policy selects the request, ordinary first-chunk admission rechecks
+the local Device and Host hits and grants the pages for load-back and suffix
+computation together.
+A full landing quota alone does not advance either GDS watermark. Actual cache
+evictions follow the ordinary tier policy.
 
 **Reserve: the decode slot, nothing else.** The completing chunk reserves
 `decode_input_tokens` like every role, because the drafter writes the first

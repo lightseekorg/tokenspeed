@@ -81,6 +81,16 @@ class CommBackend(ABC):
         the same path."""
         return False
 
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
+        ``max_rows`` words, unless one is prepared already.
+
+        Collective: every rank of the group calls it in the same order,
+        before graph capture. Returns whether the group's word MAX takes
+        ``max_rows`` words; False keeps ``all_reduce`` MAX.
+        """
+        return False
+
     def prepare_shard_exchange(
         self, group: Group, channels: int, max_rows: int, dtype: torch.dtype
     ) -> bool:

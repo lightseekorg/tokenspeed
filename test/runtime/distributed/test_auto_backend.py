@@ -105,6 +105,14 @@ def test_iris_collection_fallback_reduces_each_tensor(monkeypatch):
     )
 
 
+def test_word_max_is_not_prepared_for_a_group_its_kernel_does_not_serve():
+    """The Lamport word MAX serves groups of 4 and 8 ranks: a 2-rank group
+    keeps the all-reduce MAX, and nothing is allocated for it."""
+    backend = IrisBackend(Mock())
+    assert not backend.prepare_word_max((0, 1), 1024)
+    assert not backend.try_word_max(torch.zeros(4, dtype=torch.int64), (0, 1))
+
+
 def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
     group = tuple(range(8))
