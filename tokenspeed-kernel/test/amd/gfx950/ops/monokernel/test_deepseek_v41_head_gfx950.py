@@ -1,0 +1,100 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The DeepSeek V4.1 attention output projections (woa, woq, wob) on a slice
+of the FFN plan, against grouped_bf16_projection_quantize_fp8 and the regular
+MXFP8 decode GEMM."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from monokernel_testing import words  # noqa: E402
+from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    grouped_bf16_projection_quantize_fp8,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+    head,
+    layer,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+    FLASH_TP4,
+)
+
+STEP = 13
+LAYER = 5
+H = FLASH_TP4.hidden
+G = head.groups(FLASH_TP4.world)
+WIDTH = G * 1024
+
+
+@pytest.mark.parametrize("rows", [1, 6, 12, 24])
+def test_output_projections_match_regular_kernels(rows):
+    g = torch.Generator().manual_seed(500 + rows)
+    attn = (torch.randn(rows, 8 * G, 512, generator=g) / 4).bfloat16().cuda()
+    woa = (torch.randn(G, 1024, 4096, generator=g) / 64).bfloat16().cuda()
+    wob, wob_s = _e4m3((H, WIDTH), g)
+    plan = layer.ffn_plan(FLASH_TP4, rows, 1 if rows == 1 else 6, False, True).only(
+        ("woa", "woq", "wob")
+    )
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    dummy = torch.zeros(1, device="cuda")
+    # Every peer base at 0: the peer stores land in this rank's mailbox.
+    layer.launch_gluon_deepseek_v41_ffn_gfx950(
+        plan,
+        scratch=scratch,
+        step=torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
+        layer=LAYER,
+        bases=torch.zeros(FLASH_TP4.world, dtype=torch.int64, device="cuda"),
+        parity=0,
+        rank=0,
+        seam_ops=(dummy,) * 12,
+        norm_ops=(dummy,),
+        router_ops=(dummy, dummy),
+        shared_ops=(dummy,) * 4,
+        expert_ops=(dummy,) * 5 + (0,) * 8,
+        trace_buf=None,
+        head_ops=(attn, attn.stride(0), woa, wob, wob_s),
+    )
+    torch.cuda.synchronize()
+    codes, scales = grouped_bf16_projection_quantize_fp8(attn.view(rows, G, 4096), woa)
+    wow = torch.stack(
+        [
+            words(scratch, plan, "wow", head.wow_words(FLASH_TP4.world), row=r)
+            for r in range(rows)
+        ]
+    )
+    got_codes = torch.empty(rows, WIDTH // 4, dtype=torch.int32, device="cuda")
+    got_codes.copy_(wow[:, : WIDTH // 4])
+    assert torch.equal(
+        got_codes.view(torch.uint8), codes.view(torch.uint8).view(rows, -1)
+    )
+    assert torch.equal(wow[:, WIDTH // 4 :].to(torch.uint8), scales)
+    want = _regular_mm(codes.view(rows, -1), scales, wob, wob_s)
+    apart = torch.stack(
+        [words(scratch, plan, "apart", H // 2, row=r) for r in range(rows)]
+    ).view(torch.bfloat16)
+    assert torch.equal(apart, want)

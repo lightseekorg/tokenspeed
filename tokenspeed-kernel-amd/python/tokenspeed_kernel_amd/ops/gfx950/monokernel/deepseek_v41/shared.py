@@ -219,17 +219,30 @@ def _group_chain(a_smem, s_smem, wts, acc):
     b_smem.store(gl.permute(scales, [1, 0]))
     gl.barrier()
     dot_a: gl.constexpr = gl.DotOperandLayout(0, acc.type.layout, 8)
-    for g in gl.static_range(len(codes)):
-        a = a_smem.slice(g * 16, 16, 0).load(dot_a)
-        sa = s_smem.slice(g * 16, 16, 0).load(gl.SliceLayout(1, acc.type.layout))
-        sb = b_smem.slice(g, 1, 0).load(acc.type.layout)  # [1, N]
-        part = cdna4.mfma(
-            a.to(gl.float8e4nv, bitcast=True).to(gl.bfloat16),
-            codes[g].to(gl.float8e4nv, bitcast=True).to(gl.bfloat16),
-            gl.zeros(acc.shape, gl.float32, acc.type.layout),
-        )
-        scale = _exp2(sa.to(gl.int32))[:, None] * _exp2(sb.to(gl.int32))
-        acc += part * scale
+    # As the regular GEMM: a batch of groups' MFMAs issue before any of them
+    # is scaled, so their latencies overlap; the sum stays in group order.
+    BATCH: gl.constexpr = 8
+    NG: gl.constexpr = len(codes)
+    for g0 in gl.static_range(0, NG, BATCH):
+        parts = ()
+        for g in gl.static_range(g0, g0 + BATCH):
+            if g < NG:
+                a = a_smem.slice(g * 16, 16, 0).load(dot_a)
+                parts += (
+                    cdna4.mfma(
+                        a.to(gl.float8e4nv, bitcast=True).to(gl.bfloat16),
+                        codes[g].to(gl.float8e4nv, bitcast=True).to(gl.bfloat16),
+                        gl.zeros(acc.shape, gl.float32, acc.type.layout),
+                    ),
+                )
+        for g in gl.static_range(g0, g0 + BATCH):
+            if g < NG:
+                sa = s_smem.slice(g * 16, 16, 0).load(
+                    gl.SliceLayout(1, acc.type.layout)
+                )
+                sb = b_smem.slice(g, 1, 0).load(acc.type.layout)  # [1, N]
+                scale = _exp2(sa.to(gl.int32))[:, None] * _exp2(sb.to(gl.int32))
+                acc += parts[g - g0] * scale
     return acc
 
 

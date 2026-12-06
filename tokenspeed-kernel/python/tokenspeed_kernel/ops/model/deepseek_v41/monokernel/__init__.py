@@ -41,6 +41,8 @@ __all__ = [
     "FusedFfnLayer",
     "deepseek_v41_ffn_compile",
     "deepseek_v41_ffn_decode",
+    "deepseek_v41_front_compile",
+    "deepseek_v41_front_decode",
     "prepare_deepseek_v41_ffn",
 ]
 
@@ -58,6 +60,11 @@ class FusedFfnLayer:
         scratch_pairs: int64 mailbox pairs the widest launch needs, on the
             TP group's symmetric heap. One buffer serves every layer.
         max_rows: The most token rows a launch serves.
+        front: The selected attention front kernel (a layer packed with
+            ``front``), else None.
+        front_compile: Its compile-only kernel.
+        front_pairs: int64 mailbox pairs the widest front needs (ordinary
+            device memory; one buffer serves every layer), else 0.
     """
 
     decode: Any
@@ -65,6 +72,9 @@ class FusedFfnLayer:
     weights: Any
     scratch_pairs: int
     max_rows: int
+    front: Any
+    front_compile: Any
+    front_pairs: int
 
 
 def _select(mode: str, max_rows: int):
@@ -98,7 +108,19 @@ def prepare_deepseek_v41_ffn(
               launches that end with it (:func:`deepseek_v41_ffn_decode`'s
               ``tail_outputs``): its mHC ``hc_fn``, ``hc_scale``, ``hc_base``
               (as above), its attention norm's BF16 weight ``norm`` and
-              ``rms_eps``.
+              ``rms_eps``;
+            * ``front`` (optional): the layer's attention front for
+              :func:`deepseek_v41_front_decode`: ``wqkv`` E4M3 ``[1792, H]``
+              (wq_a's rows, then wkv's) and ``wqkv_s`` UE8M0 ``[1792, H /
+              32]``, ``q_norm`` BF16 ``[1280]`` and ``kv_norm`` BF16
+              ``[512]`` with their epsilons ``q_eps`` and ``kv_eps``, ``wqb``
+              E4M3 ``[heads 512, 1280]`` and ``wqb_s`` ``[heads 512, 40]``,
+              and ``cos_sin``, the FP32 RoPE table ``[positions, 64]``
+              (cosines, then sines);
+            * ``head`` (optional): the output projections that a launch from
+              the attention output runs first (``proj``): ``woa`` BF16
+              ``[groups, 1024, 4096]``, ``wob`` E4M3 ``[H, groups 1024]`` and
+              ``wob_s`` UE8M0 ``[H, groups 32]``.
         world: Ranks of the tensor-parallel group.
 
     Returns:
@@ -113,13 +135,21 @@ def prepare_deepseek_v41_ffn(
             is not the one the kernel supports.
     """
     prepare = _select("deepseek_v41_ffn_prepare", max_rows)
-    weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)
+    weights, scratch_pairs, front_pairs = prepare(
+        tensors=tensors, max_rows=max_rows, world=world
+    )
+    front = "front" in tensors
     return FusedFfnLayer(
         decode=_select("deepseek_v41_ffn_decode", max_rows),
         compile=_select("deepseek_v41_ffn_compile", max_rows),
         weights=weights,
         scratch_pairs=scratch_pairs,
         max_rows=max_rows,
+        front=_select("deepseek_v41_front_decode", max_rows) if front else None,
+        front_compile=(
+            _select("deepseek_v41_front_compile", max_rows) if front else None
+        ),
+        front_pairs=front_pairs,
     )
 
 
@@ -142,6 +172,8 @@ def deepseek_v41_ffn_decode(
     bases: torch.Tensor,
     rank: int,
     tail_outputs: tuple[torch.Tensor, ...] | None = None,
+    proj: bool = False,
+    core: tuple | None = None,
 ) -> None:
     """One decode step of a packed layer's FFN half (every rank of the TP
     group runs it at once).
@@ -175,6 +207,16 @@ def deepseek_v41_ffn_decode(
             post and comb mixes, BF16 ``[rows, H]`` its attention input
             (normed), and that input's group-32 E4M3 codes ``[rows, H]``
             and uint8 UE8M0 scales ``[rows, H / 32]``.
+        proj: With a layer packed with ``head``: attn_part is instead the
+            attention output, BF16 ``[rows, heads, 512]`` (rows may be
+            strided), and the launch runs wo_a and wo_b first.
+        core: With ``proj``: None, or the attention core's operands, and
+            the launch starts from the rotated query (attn_part): the query
+            BF16 ``[rows, heads, 512]``, the layer's SWA cache, the window's
+            int32 slots ``[rows, 128]`` and lengths, the global cache, the
+            int32 top-k slots ``[rows, 512]`` and lengths, the FP32 sink,
+            the positions, the FP32 inverse RoPE table ``[positions, 64]``
+            and the softmax scale.
     """
     layer.decode(
         weights=layer.weights,
@@ -195,11 +237,19 @@ def deepseek_v41_ffn_decode(
         bases=bases,
         rank=rank,
         tail_outputs=tail_outputs,
+        proj=proj,
+        core=core,
     )
 
 
 def deepseek_v41_ffn_compile(
-    layer: FusedFfnLayer, rows: int, device: torch.device, rank: int, tail: bool
+    layer: FusedFfnLayer,
+    rows: int,
+    device: torch.device,
+    rank: int,
+    tail: bool,
+    proj: bool = False,
+    core_widths: tuple[int, int] | None = None,
 ) -> None:
     """Compile a launch without running it, so every rank holds its binary
     before the first launch that waits on the others.
@@ -213,8 +263,81 @@ def deepseek_v41_ffn_compile(
             binary).
         tail: Whether the launch ends with the next layer's attention
             boundary.
+        proj: Whether the launch starts from the attention output.
+        core_widths: The attention core's (window, top-k) widths for a launch
+            that starts from the rotated query, else None.
     """
-    layer.compile(weights=layer.weights, rows=rows, device=device, rank=rank, tail=tail)
+    layer.compile(
+        weights=layer.weights,
+        rows=rows,
+        device=device,
+        rank=rank,
+        tail=tail,
+        proj=proj,
+        core_widths=core_widths,
+    )
+
+
+def deepseek_v41_front_decode(
+    layer: FusedFfnLayer,
+    x8: torch.Tensor,
+    x8s: torch.Tensor,
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    swa: torch.Tensor,
+    q_out: torch.Tensor,
+    qc_out: torch.Tensor,
+    qs_out: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    layer_index: int,
+) -> None:
+    """One decode step of a packed layer's attention front: wq_a_wkv, the q
+    and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
+    launch. It exchanges nothing with other ranks.
+
+    Args:
+        layer: From :func:`prepare_deepseek_v41_ffn`, packed with ``front``.
+        x8, x8s: The attention input's group-32 E4M3 codes ``[rows, H]`` and
+            uint8 UE8M0 exponents ``[rows, H / 32]``.
+        positions: int64 ``[rows]`` token positions.
+        slots: int64 ``[rows]`` the rows' SWA slots (a slot of page 0, or
+            past the cache, writes nothing).
+        swa: The layer's page-planar SWA cache, uint8 ``[pages, 64, 528]``.
+        q_out: BF16 ``[rows, heads, 512]``: the rotated query.
+        qc_out, qs_out: The normed q latent's E4M3 codes ``[rows, 1280]``
+            and uint8 exponents ``[rows, 40]`` (the indexer's input).
+        scratch: int64 mailbox pairs, at least ``layer.front_pairs``.
+        step: int32 ``[1]`` device step counter.
+        layer_index: The layer's launch slot, below 64.
+    """
+    layer.front(
+        weights=layer.weights,
+        x8=x8,
+        x8s=x8s,
+        positions=positions,
+        slots=slots,
+        swa=swa,
+        q_out=q_out,
+        qc_out=qc_out,
+        qs_out=qs_out,
+        scratch=scratch,
+        step=step,
+        layer_index=layer_index,
+    )
+
+
+def deepseek_v41_front_compile(
+    layer: FusedFfnLayer, rows: int, device: torch.device
+) -> None:
+    """Compile the attention front for ``rows`` rows without running it.
+
+    Args:
+        layer: A layer packed with ``front``; every layer shares its binaries.
+        rows: The launch's token rows (at most ``layer.max_rows``).
+        device: The device to compile for.
+    """
+    layer.front_compile(weights=layer.weights, rows=rows, device=device)
 
 
 # Register the backends (side-effect imports).

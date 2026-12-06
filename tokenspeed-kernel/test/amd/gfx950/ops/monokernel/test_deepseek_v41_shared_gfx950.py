@@ -90,7 +90,7 @@ def _regular_mm(a, a_scales, b, b_scales):
 @pytest.mark.parametrize("rows", ROWS)
 def test_shared_expert_matches_regular_kernels(rows):
     g = torch.Generator().manual_seed(100 + rows)
-    plan = layer.ffn_plan(FLASH_TP4, rows, 1 if rows == 1 else 6, False).only(
+    plan = layer.ffn_plan(FLASH_TP4, rows, 1 if rows == 1 else 6, False, False).only(
         ("shu", "sha", "shd")
     )
     tag = launch_tag(STEP, LAYER)
