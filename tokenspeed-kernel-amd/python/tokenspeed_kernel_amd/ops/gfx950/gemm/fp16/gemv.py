@@ -1131,14 +1131,17 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (7168, 8192): frozenset({16}),
     (8192, 3584): frozenset({16}),
     # Qwen3.8-27B TP1 and its EAGLE-4 draft layer. Two rows of the shapes in
-    # decode_gemv's _ROWS_CONFIGS take the row-CTA GEMV's measured tile.
+    # decode_gemv's _ROWS_CONFIGS take the row-CTA GEMV's measured tile. At
+    # 5-16 rows GDN in_proj keeps the default, whose tuned solutions
+    # (_hipblaslt/configs/gcn_arch=gfx950.csv) beat this GEMV by 8-15% in
+    # cold-weight graph replay on MI355X.
     (5120, 5120): frozenset({4, 16}),  # draft attention o_proj
     (5120, 6144): frozenset({4, 16}),  # GDN out_proj, attention o_proj
     (5120, 15360): frozenset({1, 4, 16}),  # draft fc
     (5120, 16384): frozenset({4, 16}),  # draft MLP down
     (5120, 17408): frozenset({1, 4, 16}),  # MLP down
     (14336, 5120): frozenset({4, 16}),  # attention QKV with the output gate
-    (16480, 5120): frozenset({4, 16}),  # GDN in_proj_qkvzba
+    (16480, 5120): frozenset({4}),  # GDN in_proj_qkvzba
     (34816, 5120): frozenset({4, 16}),  # MLP gate-up
     (15360, 10240): frozenset({4}),  # draft attention QKV
     (32768, 5120): frozenset({4}),  # draft MLP gate-up
@@ -1169,6 +1172,15 @@ _PREFERRED_LAST_M: dict[tuple[int, int], int] = {
     # Qwen3.8-Flash-Next TP1 in_proj: 21-34% faster than hipBLASLt at 9-13
     # rows, 2-6% slower at 14-16.
     (16480, 2560): 13,
+    # Qwen3.8-27B TP1 against the tuned solutions of
+    # _hipblaslt/configs/gcn_arch=gfx950.csv (MI355X, cold-weight graph
+    # replay). MLP gate-up: within 3% at 5-10 rows, 1-7% slower at 11-16.
+    (34816, 5120): 10,
+    # MLP down: 2-8% faster at 5-10 rows, even at 11, 2-9% slower at 12-16.
+    (5120, 17408): 11,
+    # Attention QKV with the output gate: 2-3% faster at 5-10 rows, within
+    # 1% at 11-12 (no tuned solution there), 6-10% slower at 13-16.
+    (14336, 5120): 12,
 }
 
 

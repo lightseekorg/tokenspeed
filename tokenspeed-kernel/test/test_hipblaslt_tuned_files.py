@@ -90,7 +90,7 @@ def _gemm_keys(path) -> set[tuple[str, str]]:
     "arch_name, file, rows",
     [
         # Every gfx950 GPU, whatever name its driver reports, loads one file.
-        (_GFX950, "gcn_arch=gfx950.csv", 75),
+        (_GFX950, "gcn_arch=gfx950.csv", 346),
         ("gfx942", None, 0),
     ],
 )
