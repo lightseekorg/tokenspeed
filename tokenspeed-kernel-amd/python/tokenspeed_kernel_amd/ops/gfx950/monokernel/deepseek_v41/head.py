@@ -29,19 +29,19 @@ rank (``aput``'s output), bit for bit TokenSpeed's gfx950 decode path
   order through LDS, rounded to BF16 and quantized to group-32 E4M3 with a
   UE8M0 exponent (the GEMM's quantizing epilogue), stored as words under one
   flag a task (``wow``, ``woqf``).
-* wob, ``H / 32`` tasks: ``wo_b`` for 32 output columns over its one K split
+* wob, ``H / 64`` tasks: ``wo_b`` for 64 output columns over its one K split
   for every row (``shared.py``'s group chain), rounded to BF16, to every
-  rank's ``apart`` under ``aflag`` as aput puts the partial.
+  rank's ``apart`` under ``aflag`` (a flag a 32 columns) as aput puts the
+  partial.
 """
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     core,
     moe_input,
-    seam,
     shared,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
@@ -52,6 +52,7 @@ O_RANK = gl.constexpr(1024)  # output columns of a wo_a group
 GROUP_K = gl.constexpr(4096)  # input of a wo_a group: 8 heads of 512
 WOA_SPLITS = gl.constexpr(4)
 COLUMNS = gl.constexpr(32)
+WOB_COLUMNS = gl.constexpr(64)
 
 
 def groups(world: int) -> int:
@@ -81,7 +82,7 @@ def stages(
         Stage("woa", width // int(COLUMNS), woa, writes=("wow", "woqf")),
         Stage(
             "wob",
-            hidden // int(COLUMNS),
+            hidden // int(WOB_COLUMNS),
             wob,
             reads=("wow", "woqf"),
             writes=("apart", "aflag"),
@@ -207,8 +208,8 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
 
 @gluon.jit
 def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of wob: output columns ``32 task ..`` for every row, to
-    every rank's ``apart`` (aput's task ``task``)."""
+    """Task ``task`` of wob: output columns ``64 task ..`` for every row, to
+    every rank's ``apart`` (aput's tasks ``2 task``, ``2 task + 1``)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -217,10 +218,11 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     mfma: gl.constexpr = shared._mfma_layout(NW)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
     bk = gl.arange(0, 32, gl.SliceLayout(1, dot_b))[:, None]
-    bn = task * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, dot_b))[None, :]
-    sbn = task * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, mfma))
+    N: gl.constexpr = WOB_COLUMNS
+    bn = task * N + gl.arange(0, N, gl.SliceLayout(0, dot_b))[None, :]
+    sbn = task * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
     wts = shared._issue_groups(
-        ops.wob, bn * K + bk, ops.wob_s, sbn * (K // 32), COLUMNS, K // 32
+        ops.wob, bn * K + bk, ops.wob_s, sbn * (K // 32), N, K // 32
     )
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     mb.poll_flags("woqf", gl.arange(0, K // 32, lanes))
@@ -229,7 +231,7 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     ww = mb._words("wow").to(gl.pointer_type(gl.uint8), bitcast=True)
     sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
     T: gl.constexpr = H // COLUMNS
-    wl: gl.constexpr = seam._words_layout(NW)
+    wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
     for t in gl.static_range((R + 15) // 16):
         rows = t * 16 + sam
         row_word = 2 * mb.row_offset(rows)
@@ -243,15 +245,16 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
             K // 32,
         )
         acc = shared._group_chain(
-            a_smem, s_smem, wts, gl.zeros([16, COLUMNS], gl.float32, mfma)
+            a_smem, s_smem, wts, gl.zeros([16, N], gl.float32, mfma)
         )
-        words = gl.convert_layout(shared.pair_words(acc), wl)  # [16, 16]
+        mb.stamp(STAGE, trace.COMPUTED)
+        words = gl.convert_layout(shared.pair_words(acc), wl)  # [16, N / 2]
         wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
-        wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
-        index = (2 * mb.row_offset(wr) + RANK * (H // 2))[:, None] + (task * 16 + wc)[
-            None, :
-        ]
+        wc = gl.arange(0, N // 2, gl.SliceLayout(0, wl))
+        row = 2 * mb.row_offset(wr) + RANK * (H // 2)
+        index = row[:, None] + (task * (N // 2) + wc)[None, :]
         for p in gl.static_range(W):
             mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
-    mb.raise_flag_peers("aflag", RANK * T + task)
+    for j in gl.static_range(N // COLUMNS):
+        mb.raise_flag_peers("aflag", RANK * T + task * (N // COLUMNS) + j)
     mb.stamp(STAGE, trace.END)
