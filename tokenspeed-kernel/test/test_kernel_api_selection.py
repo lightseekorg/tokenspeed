@@ -6737,7 +6737,7 @@ _CASES = [
         "cdna4",
         "attention",
         "dsa_prefill_fp8_dense_rank512",
-        "gluon_dsa_prefill_fp8_dense_gfx950",
+        "gluon_dsa_prefill_union_gfx950",
         _attention_dsa_prefill_fp8_dense,
     ),
     _case(
@@ -6745,7 +6745,7 @@ _CASES = [
         "cdna4",
         "attention",
         "dsa_prefill_fp8_e5m2_dense_rank512",
-        "gluon_dsa_prefill_fp8_dense_gfx950",
+        "gluon_dsa_prefill_union_gfx950",
         _attention_dsa_prefill_fp8_e5m2_dense,
     ),
     _case(
@@ -8187,6 +8187,7 @@ def test_attn_merge_state_routes_to_triton_on_cdna4(
     [
         ("gluon_dsa_prefill_gfx950", "_dsa_prefill_impl", True, True),
         ("gluon_dsa_prefill_fp8_dense_gfx950", "_dsa_prefill_impl", True, True),
+        ("gluon_dsa_prefill_union_gfx950", "_dsa_prefill_union_impl", False, True),
         ("gluon_dsa_prefill_gfx1250", "_dsa_prefill_gfx1250_impl", False, False),
         (
             "gluon_dsa_prefill_fp8_dense_gfx1250",

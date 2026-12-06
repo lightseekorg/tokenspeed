@@ -424,3 +424,53 @@ def shared_store_i64_masked(address, index, value, live, _semantic):
         is_pure=False,
         _semantic=_semantic,
     )
+
+
+@tl.core.extern
+def shared_load_i32(address, index, _semantic):
+    """Load a 32-bit LDS element in every lane (each index inside the
+    allocation). Launch with :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "load_i32",
+        [address, index],
+        (tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_compare_swap_i32(address, index, compare, value, _semantic):
+    """Atomically replace a 32-bit LDS element equal to ``compare`` with
+    ``value`` in every lane; return the old element. Workgroup scope, relaxed
+    order. Launch with :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "compare_swap_i32",
+        [address, index, compare, value],
+        (tl.int32, tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_or_i32(address, index, value, _semantic):
+    """Atomically OR ``value`` into a 32-bit LDS element in every lane;
+    return the old element. Workgroup scope, relaxed order. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "or_i32",
+        [address, index, value],
+        (tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
