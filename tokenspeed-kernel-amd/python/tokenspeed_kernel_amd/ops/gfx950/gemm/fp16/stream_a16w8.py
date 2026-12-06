@@ -177,6 +177,22 @@ def gluon_mm_a16w8_stream_gfx950(
     ``S = cdiv(N, 16)`` slabs of 16 output columns, ``P = NUM_PROGRAMS``.
     Wave ``w`` covers ``K[i * 512 + w * 128 :][:128]`` of every K iteration
     ``i``. ``STAGED_SLABS`` slabs of output wait in LDS between flushes.
+
+    Args:
+        a_ptr: Contiguous ``[M, K]`` BF16 or FP16 activation, 16-byte
+            aligned.
+        w_ptr: Contiguous ``[N, K]`` E4M3 weight, 16-byte aligned.
+        s_ptr: ``N`` FP32 per-output-channel weight scales.
+        c_ptr: Contiguous ``[M, N]`` output in the activation's dtype,
+            16-byte aligned; rows past ``M`` are not stored.
+        M: Activation rows (runtime, not specialized).
+        N: Weight rows (output columns), a multiple of 8 and more than 16.
+        K: Inner dimension, a multiple of 512 (one K iteration of four
+            128-wide wave slices).
+        BLOCK_M: Rows of one row tile (16 or more, a power of 2); the grid
+            has ``cdiv(M, BLOCK_M) * NUM_PROGRAMS`` programs.
+        NUM_PROGRAMS: Programs that split each row tile's slabs.
+        STAGED_SLABS: Output slabs staged in LDS before each flush.
     """
     KS: gl.constexpr = gl.num_warps()
     gl.static_assert(KS == 4, "four waves: the FP8-weight GEMV's K split")
@@ -471,10 +487,14 @@ def _check_operands(
     if not supports_gluon_mm_a16w8_stream_gfx950(M, N, K):
         raise ValueError(f"FP8-weight stream GEMM does not take M={M}, N={N}, K={K}")
     config = _config(M, N, K, num_cus(A.device.index))
-    # In-program offsets are int32 bytes: a program's weight slabs from its
-    # descriptor base, a row tile's outputs from its row base.
+    # In-program offsets are int32 bytes: a program's weight slabs (1-byte
+    # elements) from its descriptor base, a row tile's 16-bit outputs from its
+    # row base. The activation tile stays within a lane's register budget.
     per_program = triton.cdiv(triton.cdiv(N, _BLOCK_N.value), config.num_programs)
-    if per_program * _BLOCK_N.value * K >= 2**31 or config.block_m * N >= 2**31:
+    if (
+        per_program * _BLOCK_N.value * K >= 2**31
+        or config.block_m * N * out.element_size() >= 2**31
+    ):
         raise ValueError(
             f"FP8-weight stream GEMM offsets overflow int32 at N={N}, K={K}"
         )

@@ -28,9 +28,9 @@ against it with the unscaled FP8 MFMA (``v_mfma_f32_32x32x64_f8f6f4``).
 With one K slice (``SPLIT_K == 1``) the program applies both scales to its
 accumulator and stores BF16 itself. With several, each K slice stores an FP32
 partial and a second launch sums the partials in split order, then applies both
-scales. The split count is fixed per weight shape (``_split_k``) and the MFMA
-order depends only on K, so a row's bits do not depend on the other rows of
-the launch.
+scales. The split count is fixed per weight shape and CU count (``_split_k``)
+and the MFMA order depends only on K, so a row's bits do not depend on the
+other rows of the launch.
 """
 
 from __future__ import annotations
@@ -62,9 +62,10 @@ SKINNY_FP8_PARTIAL_M = SKINNY_FP8_ROW_TILES[-1]
 # Rows one reduce program sums: four waves x 64 lanes x 4 FP32 values (one
 # 16-byte load) cover 1024 values, 16 rows of the 64-column reduce tile.
 SKINNY_FP8_REDUCE_M = 16
-# The fewest rows the kernel takes, for every configured shape; the warm-up
-# compiles with it.
-SKINNY_FP8_MIN_M = 17
+# The row count the warm-up compiles with (M is a runtime argument, so any
+# count in a row tile gives the same binary); not a floor on the rows a shape
+# takes, which _SKINNY_FP8_ROWS sets.
+SKINNY_FP8_WARMUP_M = 17
 # Alignment in bytes of every tensor's base address: the direct-to-LDS loads
 # need it, and it keeps the stores and scale loads vectorized. The kernels
 # state it (multiple_of) instead of specializing their pointers on it.
@@ -495,14 +496,11 @@ _REDUCE_CLOCKS = 4000
 
 
 @functools.lru_cache(maxsize=None)
-def _split_k(N: int, K: int, cus: int) -> int:
+def _feasible_split_k(N: int, K: int, cus: int) -> int | None:
     """K slices of one weight shape: the split that fits every program in one
     round of the CUs (a second round costs a whole program) and costs least,
-    for a 64-row tile, the fewest slices on a tie.
-
-    Raises:
-        ValueError: when no split of K into whole three-tile slices fits.
-    """
+    for a 64-row tile, the fewest slices on a tie; None when no split of K
+    into whole three-tile slices fits."""
     tiles = N // SKINNY_FP8_BLOCK_N
     k_tiles = K // SKINNY_FP8_BLOCK_K
     best = None
@@ -520,9 +518,19 @@ def _split_k(N: int, K: int, cus: int) -> int:
         )
         if best is None or clocks < best[0]:
             best = (clocks, split)
-    if best is None:
+    return None if best is None else best[1]
+
+
+def _split_k(N: int, K: int, cus: int) -> int:
+    """The K split of ``_feasible_split_k``.
+
+    Raises:
+        ValueError: when no split of K into whole three-tile slices fits.
+    """
+    split = _feasible_split_k(N, K, cus)
+    if split is None:
         raise ValueError(f"skinny FP8 GEMM: no K split of [{N}, {K}] fits {cus} CUs")
-    return best[1]
+    return split
 
 
 # The kernels keep tile offsets in int32, and buffer loads and stores take
@@ -558,9 +566,15 @@ for _tile in SKINNY_FP8_ROW_TILES:
 
 
 def supports_gluon_mm_fp8_skinny_gfx950(M: int, N: int, K: int) -> bool:
-    """Whether the skinny FP8 GEMM has a measured config for this problem."""
+    """Whether the skinny FP8 GEMM has a measured config for this problem and
+    a K split that fits the current device's CUs (a partitioned GPU reports
+    fewer), so selection declines to another FP8 GEMM where it cannot launch."""
     rows = _SKINNY_FP8_ROWS.get((N, K))
-    return rows is not None and rows[0] <= M <= rows[1]
+    return (
+        rows is not None
+        and rows[0] <= M <= rows[1]
+        and _feasible_split_k(N, K, num_cus(torch.cuda.current_device())) is not None
+    )
 
 
 def launch_gluon_mm_fp8_skinny_gfx950(
@@ -723,7 +737,7 @@ def warm_gluon_mm_fp8_skinny_gfx950(N: int, K: int, device: torch.device) -> Non
             scales,
             scales,
             out,
-            SKINNY_FP8_MIN_M,
+            SKINNY_FP8_WARMUP_M,
             *_main_constexprs(N, K, row_tile, split_k),
             num_warps=_main_warps(row_tile),
         )
@@ -734,7 +748,7 @@ def warm_gluon_mm_fp8_skinny_gfx950(N: int, K: int, device: torch.device) -> Non
             scales,
             scales,
             out,
-            SKINNY_FP8_MIN_M,
+            SKINNY_FP8_WARMUP_M,
             *_reduce_constexprs(N, split_k),
             num_warps=4,
         )

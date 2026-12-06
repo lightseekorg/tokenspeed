@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""gfx950 FP8-weight streaming GEMM: numerics, selection, compiles, and offsets."""
+
 from __future__ import annotations
 
 import pytest
@@ -176,6 +178,33 @@ def test_stream_weight_past_2gb_reads_the_far_end():
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     out = x.new_empty(m, n)
     launch_gluon_mm_a16w8_stream_gfx950(x, q, scale, out)
+    torch.testing.assert_close(
+        out[:, -tail:],
+        _reference(x, q_tail, scale_tail),
+        rtol=_RTOL[torch.bfloat16],
+        atol=_ATOL,
+    )
+    assert torch.count_nonzero(out[:, :-tail]) == 0
+
+
+def test_stream_output_offsets_stay_below_2gb():
+    """A row tile's output offsets are int32 bytes: 2**22 BF16 columns make a
+    256-row tile span 2**31 bytes, so the launch refuses them; eight fewer
+    columns fit, and the far end of every row lands where it belongs."""
+    k, m, n_max = 512, 256, 1 << 22
+    q = torch.zeros(n_max, k, device="cuda", dtype=torch.float8_e4m3fn)
+    scale = torch.ones(n_max, device="cuda")
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    flat = torch.empty(m * n_max, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="overflow int32"):
+        launch_gluon_mm_a16w8_stream_gfx950(x, q, scale, flat.view(m, n_max))
+    n = n_max - 8
+    tail = 256
+    q_tail, scale_tail = _quantize(torch.randn(tail, k, device="cuda") / k**0.5)
+    q[n - tail : n] = q_tail
+    scale[n - tail : n] = scale_tail
+    out = flat[: m * n].view(m, n)
+    launch_gluon_mm_a16w8_stream_gfx950(x, q[:n], scale[:n], out)
     torch.testing.assert_close(
         out[:, -tail:],
         _reference(x, q_tail, scale_tail),

@@ -642,9 +642,11 @@ pass them as they are.
   (attention QKV) and `[640, 2048]` (QSA indexer) at 1-128 rows
   (`_SKINNY_FP8_ROWS`); they are the problem filter. Within its measured rows
   an online-quantized call takes the FP8-weight GEMV instead (it ranks above;
-  only the Qwen3.8 shapes of `_A16W8_PREFERRED_MAX_M`). It offers the
-  `weight_streaming` feature. Offset, strided or unaligned operands decline
-  it through the traits. One split count per weight shape, so a row's bits do
+  only the Qwen3.8 and Qwen4-35B-A3B shapes of `_A16W8_PREFERRED_MAX_M`, up to
+  their rows there). A shape also declines when no K split fits one round of
+  the device's CUs (a partitioned GPU). It offers the `weight_streaming`
+  feature. Offset, strided or unaligned operands decline it through the
+  traits. One split count per weight shape and CU count, so a row's bits do
   not depend on `M` or on the other rows; results are deterministic.
 
 #### Algorithm

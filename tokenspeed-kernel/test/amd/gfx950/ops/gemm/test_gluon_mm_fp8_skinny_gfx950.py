@@ -534,10 +534,71 @@ def test_k_split_follows_the_shape_and_the_cus():
     }
     for (n, k), split in expected.items():
         assert _split_k(n, k, 256) == split, (n, k)
-    # 144 column tiles cannot take two slices of a 128-CU GPU's one round.
+    # 144 column tiles cannot take two slices of a 192-CU GPU's one round.
     assert _split_k(9216, 2048, 192) == 1
     with pytest.raises(ValueError, match="no K split"):
         _split_k(12352, 2048, 128)
+
+
+def test_declines_a_shape_without_a_k_split_for_the_cus(monkeypatch):
+    """On a GPU too small for one round of a shape's column tiles (a
+    partitioned MI350X reports the partition's CUs), selection declines to
+    the scaled FP8 GEMM instead of raising at launch; a direct launch still
+    raises."""
+    from tokenspeed_kernel.ops.gemm import _mm_selected_kernel_name as mm_kernel_name
+    from tokenspeed_kernel.registry import KernelRegistry
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8 import skinny
+
+    n, k, m = 12352, 2048, 8
+    weight, weight_scales = prepare_fp8_channel_weight(
+        (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+    )
+    codes, scales = _rows_fp8(torch.randn(m, k, device="cuda").bfloat16())
+
+    def name():
+        KernelRegistry.get().clear_cache()
+        return mm_kernel_name(
+            codes,
+            weight.t(),
+            A_scales=scales,
+            B_scales=weight_scales,
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+            features=None,
+        )
+
+    assert supports_gluon_mm_fp8_skinny_gfx950(m, n, k)
+    assert name() == _NAME
+    # The GPU's CU count is what the test machine cannot vary.
+    monkeypatch.setattr(skinny, "num_cus", lambda device_index: 128)
+    try:
+        assert not supports_gluon_mm_fp8_skinny_gfx950(m, n, k)
+        assert name() == "triton_mm_fp8_scaled"
+        out = mm(
+            codes,
+            weight.t(),
+            A_scales=scales,
+            B_scales=weight_scales,
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+        )
+        by_triton = mm(
+            codes,
+            weight.t(),
+            A_scales=scales,
+            B_scales=weight_scales,
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+            override="triton_mm_fp8_scaled",
+        )
+        assert torch.equal(_bits(out), _bits(by_triton))
+        with pytest.raises(ValueError, match="no config"):
+            launch_gluon_mm_fp8_skinny_gfx950(
+                codes, scales.reshape(-1), weight, weight_scales.reshape(-1), out=None
+            )
+    finally:
+        monkeypatch.undo()
+        KernelRegistry.get().clear_cache()
 
 
 @pytest.mark.parametrize("n,k", [(12352, 2048), (9216, 2048)])
