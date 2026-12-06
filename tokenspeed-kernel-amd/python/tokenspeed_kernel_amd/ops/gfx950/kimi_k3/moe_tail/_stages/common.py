@@ -46,6 +46,13 @@ def thread_ids():
     return gl.arange(0, 512, layout=gl.BlockedLayout([1], [64], [8], [0]))
 
 
+@gluon.constexpr_function
+def tok_stride(S):
+    """The words a union expert's slot holds in the per-expert pick table: one
+    per row, at most 8 up to 8 rows and 16 above."""
+    return 8 if S <= 8 else 16
+
+
 @gluon.jit
 def descriptor(ptr, nbytes=0xFFFFFFFF):
     return gl.amd.cdna3.buffer.make_buffer_descriptor(ptr, nbytes)
@@ -288,6 +295,63 @@ def gemv_dot(xl, weights, K: gl.constexpr, S: gl.constexpr, WAVE_ROWS: gl.conste
             )
             b = gl.convert_layout(x, gl.DotOperandLayout(1, ML, 8))
             acc = gl.amd.cdna3.mfma(a, b, acc)
+    return acc
+
+
+@gluon.jit
+def gemv_dot_part(
+    xl,
+    weights,
+    acc,
+    K: gl.constexpr,
+    S: gl.constexpr,
+    C0: gl.constexpr,
+    C1: gl.constexpr,
+):
+    """:func:`gemv_dot`'s products of the 128-column chunks C0 to C1 - 1
+    alone, added to ``acc``: ``xl`` stages only those chunks' columns, rows
+    (C1 - C0) * 128 + 8 apart. A wave's chunk outside the range adds zero
+    products, so the passes over a split of the chunks add each wave's
+    products in :func:`gemv_dot`'s order."""
+    ML: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=False,
+        warps_per_cta=[8, 1, 1],
+    )
+    XL: gl.constexpr = gl.DotOperandLayout(1, ML, 8)
+    KS: gl.constexpr = (C1 - C0) * 128
+    gl.static_assert(K % 1024 == 0)
+    batch = gl.arange(0, 8, layout=gl.SliceLayout(1, gl.SliceLayout(2, XL)))
+    kk = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(2, XL)))
+    token = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, XL)))
+    for i in gl.static_range(K // 1024):
+        if i * 8 + 8 > C0 and i * 8 < C1:
+            ch = batch + 8 * i
+            inside = (ch >= C0) & (ch < C1)
+            for q in gl.static_range(4):
+                offsets = (
+                    gl.minimum(token[None, None, :], S - 1) * (KS + 8)
+                    + gl.minimum(gl.maximum(ch - C0, 0), C1 - C0 - 1)[:, None, None]
+                    * 128
+                    + q * 32
+                    + kk[None, :, None]
+                )
+                x = gl.convert_layout(
+                    gl.reshape(xl.gather(gl.reshape(offsets, [4096]), 0), [8, 32, 16]),
+                    XL,
+                )
+                if i * 8 < C0 or i * 8 + 8 > C1:
+                    x = gl.where(inside[:, None, None], x, 0)
+                words = weights[i * 4 + q]
+                lo = words.to(gl.uint16).to(gl.bfloat16, bitcast=True)
+                hi = (words >> 16).to(gl.uint16).to(gl.bfloat16, bitcast=True)
+                a = gl.convert_layout(
+                    gl.reshape(gl.join(lo, hi), [8, 16, 32]),
+                    gl.DotOperandLayout(0, ML, 8),
+                )
+                b = gl.convert_layout(x, gl.DotOperandLayout(1, ML, 8))
+                acc = gl.amd.cdna3.mfma(a, b, acc)
     return acc
 
 

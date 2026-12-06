@@ -143,6 +143,9 @@ if _moe_tail is not None:
         slot: int
         starts_step: bool
         applies_attn_norm: bool
+        # The row counts a launch takes: the shape's and its multiples up
+        # to MAX_ROWS, several requests' decode steps in one launch.
+        rows: frozenset = frozenset()
 
     @register_kernel(
         "kimi_k3",
@@ -262,6 +265,11 @@ if _moe_tail is not None:
             slot=slot,
             starts_step=starts_step,
             applies_attn_norm=_moe_tail.gated_norm_rows(shape.rows),
+            rows=frozenset(
+                range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows)
+                if _moe_tail.MAX_ROWS > 8
+                else (shape.rows,)
+            ),
         )
 
     def _check_rows(tensor: torch.Tensor, rows: int, width: int, what: str) -> None:
@@ -298,6 +306,12 @@ if _moe_tail is not None:
         attn_norm: Any = None,
     ) -> None:
         build = options.build
+        if (
+            attn_output.shape[0] != build.tokens
+            and attn_output.shape[0] in options.rows
+        ):
+            # Several requests' rows: the same layer built for their count.
+            build = dataclasses.replace(build, tokens=attn_output.shape[0])
         if attn_norm is not None:
             build = dataclasses.replace(
                 build,
@@ -393,7 +407,7 @@ if _moe_tail is not None:
                 else {"gate": attn_norm.gate, "norm_w": attn_norm.weight}
             ),
         )
-        compiled = (options.slot, build.gated_norm)
+        compiled = (options.slot, build.gated_norm, build.tokens)
         if compiled not in workspace.compiled:
             # A launch waits about a minute for its peers' values, and a first
             # launch compiles for longer on some ranks than on others: every

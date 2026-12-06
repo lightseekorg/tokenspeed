@@ -56,6 +56,7 @@ __all__ = [
     "kimi_k3_moe_tail",
     "kimi_k3_moe_tail_applies_attn_norm",
     "kimi_k3_moe_tail_expert_layout",
+    "kimi_k3_moe_tail_rows",
     "pack_kimi_k3_moe_tail_layer",
     "prepare_kimi_k3_moe_tail",
 ]
@@ -343,6 +344,13 @@ def kimi_k3_moe_tail_applies_attn_norm(layer: KimiK3MoeTailLayer) -> bool:
     """Whether :func:`kimi_k3_moe_tail` can apply a KDA layer's gated output
     norm to ``layer``'s attention output."""
     return layer.options.applies_attn_norm
+
+
+def kimi_k3_moe_tail_rows(layer: KimiK3MoeTailLayer) -> frozenset[int]:
+    """The row counts :func:`kimi_k3_moe_tail` takes for ``layer``: the
+    shape's rows, and multiples of them where the kernel takes several
+    requests' steps in one launch."""
+    return getattr(layer.options, "rows", None) or frozenset((layer.tail.shape.rows,))
 
 
 # Registers the tail kernels with the registry.

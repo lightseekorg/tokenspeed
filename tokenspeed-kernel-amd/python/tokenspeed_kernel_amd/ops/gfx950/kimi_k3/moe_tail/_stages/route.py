@@ -44,6 +44,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import (
     put_pair,
     thread_ids,
+    tok_stride,
     wave_pending,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.extern import (
@@ -428,9 +429,10 @@ def stage_route(
 
 @gluon.jit
 def load_route(route, rt_route, flag, experts, kof, tag, S: gl.constexpr, guard):
+    TOKS: gl.constexpr = tok_stride(S)
     tid = thread_ids()
     lane = tid % 64
-    for i in gl.static_range(2):
+    for i in gl.static_range(max(2, S * 16 * TOKS // 512)):
         store_i32(kof, tid + 512 * i, gl.full([512], -1, gl.int32, tid.type.layout))
     store_mask_i32(flag, tid, gl.full([512], 0, gl.int32, tid.type.layout), tid < 28)
     value = poll_pairs(route, (tid,), tag, tid < S * 32, "gpu", guard)[0].to(
@@ -467,7 +469,7 @@ def load_route(route, rt_route, flag, experts, kof, tag, S: gl.constexpr, guard)
         below.to(gl.uint32).to(gl.int64)
     )
     store_mask_i32(experts, slot, expert, tid < S * 16)
-    store_mask_i32(kof, slot * 8 + token, pick, tid < S * 16)
+    store_mask_i32(kof, slot * TOKS + token, pick, tid < S * 16)
     # The union's size, from its scalar index (LDS word 60).
     total = load_i32(flag, gl.to_tensor(60))
     gl.barrier()

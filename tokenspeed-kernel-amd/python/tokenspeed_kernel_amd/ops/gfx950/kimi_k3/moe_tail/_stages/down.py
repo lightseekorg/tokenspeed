@@ -38,6 +38,7 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import (
     bf16_round,
     descriptor,
     thread_ids,
+    tok_stride,
     wave_pending,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.expert_weights import (
@@ -204,7 +205,9 @@ def stage_down(
         for j in gl.static_range(DOWN_BATCH):
             slot = gl.minimum(b0 + 8 * j, nu - 1)
             k = load_i32(
-                kof, slot[:, None, None] * 8 + gl.minimum(token[None, None, :], S - 1)
+                kof,
+                slot[:, None, None] * tok_stride(S)
+                + gl.minimum(token[None, None, :], S - 1),
             )
             picked = (k >= 0) & (token[None, None, :] < S)
             pick = gl.minimum(token[None, None, :], S - 1) * 16 + gl.maximum(k, 0)
