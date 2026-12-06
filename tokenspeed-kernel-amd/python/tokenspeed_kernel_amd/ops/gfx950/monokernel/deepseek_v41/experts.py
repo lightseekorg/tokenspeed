@@ -32,7 +32,8 @@ CDNA4-swizzled scales in place, through the regular kernels' tile loaders.
   (``decode_stage1``'s), then SwiGLU and the MXFP4 quantization of the N / 2
   intermediate values (its epilogue). Stores the E2M1 bytes and the
   exponents as words under one flag (``hw``).
-* down, ``rows x (H / 64)`` tasks: 64 output columns of row ``r``. Each
+* down, ``rows x (H / N)`` tasks: ``N`` output columns of row ``r``
+  (:func:`down_columns`: 64 for one row, else 128), a flag a 64. Each
   route's chain over the intermediate's K tiles, rounded to BF16 and times
   the route weight rounded to BF16, added in route order
   (``decode_stage2``'s slot-parallel finalize), rounded to BF16, plus the
@@ -67,7 +68,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 TOP_K = gl.constexpr(dims.TOP_K)
 LIMIT = gl.constexpr(dims.SWIGLU_LIMIT)
 M_DUP = gl.constexpr(4)  # MFMA rows: the route's row in each
-DOWN_N = gl.constexpr(64)  # output columns of a down (and red) task
+DOWN_N = gl.constexpr(64)  # output columns of a red task (a flag of down's)
 KP = gl.constexpr(64)  # packed bytes of a K tile (128 values)
 KS = gl.constexpr(4)  # scale groups of a K tile
 # Prefetched K tiles of an up task's weights.
@@ -86,6 +87,18 @@ def up_columns(rows: int) -> int:
 def up_n(rows):
     """:func:`up_columns` at compile time (the JIT scanner refuses a call to
     a plain helper)."""
+    return 64 if int(rows) == 1 else 128
+
+
+def down_columns(rows: int) -> int:
+    """Output columns of a down task: 64 for one row (more tasks for the
+    grid), else 128 (every wave a 16-column tile; fewer rounds)."""
+    return 64 if rows == 1 else 128
+
+
+@gluon.constexpr_function
+def down_n(rows):
+    """:func:`down_columns` at compile time."""
     return 64 if int(rows) == 1 else 128
 
 
@@ -128,7 +141,7 @@ def stages(
         ),
         Stage(
             "down",
-            rows * (hidden // int(DOWN_N)),
+            rows * (hidden // down_columns(rows)),
             down,
             reads=("rt", "hw", "hflag", "sd"),
             writes=("mpart", "mflag"),
@@ -601,24 +614,23 @@ def down_stage(
 ):
     """Task ``task`` of down."""
     mb.stamp(STAGE, trace.START)
-    NB: gl.constexpr = H // DOWN_N
+    DN: gl.constexpr = down_n(schedule.rows(mb.plan))
+    NB: gl.constexpr = H // DN
     r = task // NB
     cb = task % NB
     mr = mb.row(r)
-    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
-        M_DUP, DOWN_N, KS, gl.num_warps()
-    )
+    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(M_DUP, DN, KS, gl.num_warps())
     mfma: gl.constexpr = layouts[0]
     dot_a: gl.constexpr = layouts[1]
     dot_b: gl.constexpr = layouts[2]
     a_scale_l: gl.constexpr = layouts[3]
     b_scale_l: gl.constexpr = layouts[4]
     bk = gl.arange(0, KP, gl.SliceLayout(1, dot_b))[:, None]
-    bn = gl.arange(0, DOWN_N, gl.SliceLayout(0, dot_b))[None, :]
-    bsn = gl.arange(0, DOWN_N, gl.SliceLayout(1, b_scale_l))[:, None]
+    bn = gl.arange(0, DN, gl.SliceLayout(0, dot_b))[None, :]
+    bsn = gl.arange(0, DN, gl.SliceLayout(1, b_scale_l))[:, None]
     bsk = gl.arange(0, KS, gl.SliceLayout(0, b_scale_l))[None, :]
-    n_cols = cb * DOWN_N + bn
-    n_cols_s = cb * DOWN_N + bsn
+    n_cols = cb * DN + bn
+    n_cols_s = cb * DN + bsn
     K_PACKED: gl.constexpr = INTER // 2
     NKT: gl.constexpr = (K_PACKED + KP - 1) // KP
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -665,9 +677,9 @@ def down_stage(
     f = gl.arange(0, triton.next_power_of_2(NF), lanes)
     mr.poll_flags("hflag", gl.minimum(f, NF - 1))
     pl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [gl.num_warps(), 1], [1, 0])
-    sc = gl.arange(0, DOWN_N // 2, gl.SliceLayout(0, pl))[None, :]
+    sc = gl.arange(0, DN // 2, gl.SliceLayout(0, pl))[None, :]
     sm = gl.arange(0, M_DUP, gl.SliceLayout(1, pl))[:, None]
-    sd = mr.poll("sd", cb * (DOWN_N // 2) + sc + sm * 0)
+    sd = mr.poll("sd", cb * (DN // 2) + sc + sm * 0)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     hb = mr._words("hw").to(gl.pointer_type(gl.uint8), bitcast=True)
@@ -684,9 +696,9 @@ def down_stage(
         K_PACKED,
         INTER // 32,
     )
-    total = gl.zeros((M_DUP, DOWN_N), dtype=gl.float32, layout=mfma)
+    total = gl.zeros((M_DUP, DN), dtype=gl.float32, layout=mfma)
     for k in gl.static_range(TOP_K):
-        acc = gl.zeros((M_DUP, DOWN_N), dtype=gl.float32, layout=mfma)
+        acc = gl.zeros((M_DUP, DN), dtype=gl.float32, layout=mfma)
         for kt in gl.static_range(NKT):
             if k * NKT + kt + DOWN_DEPTH < NT:
                 tiles += (
@@ -723,18 +735,20 @@ def down_stage(
         (sd << 16).to(gl.float32, bitcast=True),
         (sd & -65536).to(gl.float32, bitcast=True),
     )
-    shared = gl.convert_layout(gl.reshape(shared, [M_DUP, DOWN_N]), mfma)
+    shared = gl.convert_layout(gl.reshape(shared, [M_DUP, DN]), mfma)
     moe = routed + shared
     word = _row_words(moe)
-    wl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [gl.num_warps(), 1], [1, 0])
+    wl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
     word = gl.convert_layout(word, wl)
     wr = gl.arange(0, M_DUP, gl.SliceLayout(1, wl))[:, None]
-    wc = gl.arange(0, DOWN_N // 2, gl.SliceLayout(0, wl))[None, :]
+    wc = gl.arange(0, DN // 2, gl.SliceLayout(0, wl))[None, :]
     W: gl.constexpr = schedule.world(mb.plan)
-    index = RANK * (H // 2) + cb * (DOWN_N // 2) + wc + wr * 0
+    index = RANK * (H // 2) + cb * (DN // 2) + wc + wr * 0
     for q in gl.static_range(W):
         mr.store_words_peer("mpart", q, index, word, mask=wr == 0)
-    mr.raise_flag_peers("mflag", RANK * NB + cb)
+    # A flag a 64 columns (red's and the join's unit).
+    for j in gl.static_range(DN // DOWN_N):
+        mr.raise_flag_peers("mflag", RANK * (H // DOWN_N) + cb * (DN // DOWN_N) + j)
     mb.stamp(STAGE, trace.END)
 
 
