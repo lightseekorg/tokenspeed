@@ -128,10 +128,9 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
                                              : nullptr},
       shared_l2_proxy_{config_.shared_l2_config ? std::make_unique<SharedL2Proxy>(coordinator_) : nullptr},
       peer_exports_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
-      peer_host_landings_{
-          config_.peer_config && config_.peer_config->landing_tier == PeerLandingTier::kHost
-              ? std::make_unique<PeerHostLandings>(coordinator_, config_.peer_config->max_host_landing_blocks)
-              : nullptr} {
+      peer_host_landings_{config_.peer_config && config_.role != Role::kD
+                              ? std::make_unique<PeerHostLandings>(coordinator_, *config_.peer_config)
+                              : nullptr} {
     coordinator_.ConfigureEviction(config_.ResolveEvictionConfig());
     if (!prefill_policy_) throw std::invalid_argument("Scheduler: prefill policy must not be null");
     // config_.Validate() already ran; the body only derives state from it.
@@ -604,8 +603,6 @@ std::int64_t Scheduler::PendingPrefillTokens() const {
     for (const auto& request : requests_) {
         if (const auto* admission = request->AdmissionResourcesPtr()) {
             tokens += std::int64_t{request->PrefillSize()} - admission->cached_prefix_tokens;
-        } else if (const auto* landing = request->GetIf<fsm::PeerLanding>()) {
-            tokens += std::int64_t{request->PrefillSize()} - (landing->window.begin + landing->window.size);
         } else if (request->Is<fsm::Prefilling>()) {
             tokens += std::int64_t{request->PrefillSize()} - request->NumComputedTokens();
         }
@@ -629,7 +626,7 @@ std::size_t Scheduler::ReadyWaitingSize() const {
 
 std::size_t Scheduler::PrefillSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Prefilling, fsm::RemotePrefilling, fsm::PeerLanding, fsm::PrefillAwaitingResult,
+        return request->IsAnyOf<fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillAwaitingResult,
                                 fsm::PrefillAwaitingDestination, fsm::PrefillDone>();
     }));
 }

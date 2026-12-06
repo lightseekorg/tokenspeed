@@ -150,7 +150,7 @@ std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinat
         .swa_prompt_after_hit_tokens = unscheduled,
     };
     // Every State table starts as [claimed checkpoint or null, fresh] for a
-    // local/peer chunk (null starts from the zero state and writes slot 1);
+    // local chunk (null starts from the zero state and writes slot 1);
     // the PD peer's landing fills slot 1 and leaves slot 0 null unless the
     // prompt-end checkpoint was claimed.
     std::vector<GroupDemand> demands = MakeGroupDemands(
@@ -769,33 +769,16 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                                                   Request* request, std::int32_t remaining,
                                                                   std::int32_t decode_input_tokens,
                                                                   std::int64_t kv_token_limit,
-                                                                  std::int32_t yield_tokens, bool must_complete,
-                                                                  std::int32_t peer_landing_tokens) {
+                                                                  std::int32_t yield_tokens, bool must_complete) {
     ProfileSpan profile_span{"Scheduler::schedulePrefillFirstChunk"};
     // No admission is possible while slots are full. L3 preparation runs
     // independently before forward scheduling and needs no request slot.
     if (req_pool_allocator_.AvailableSlots() == 0) {
         return FirstChunkOutcome{};
     }
-    // The D role's prompts are the peer's work, a peer landing's prefix the
-    // holder's; every other first chunk is local.
-    const fsm::PrefillSource source = config_.role == Role::kD  ? fsm::PrefillSource::kRemote
-                                      : peer_landing_tokens > 0 ? fsm::PrefillSource::kPeer
-                                                                : fsm::PrefillSource::kLocal;
+    const auto source = config_.role == Role::kD ? fsm::PrefillSource::kRemote : fsm::PrefillSource::kLocal;
     const std::int32_t prefix_granularity = coordinator_.PrefixGranularity();
     AdmissionMatch match = matchPrefixAtAdmission(request);
-    // A peer landing resumes its local hit only at a page boundary, a block
-    // boundary of every group: the block holding a tail hit's end would be
-    // filled by the admission's copy or load as well as by the landing, and
-    // the device's writes are not ordered with the reads'. A shorter probe
-    // cuts the hit to the page boundary below, or further.
-    if (source == fsm::PrefillSource::kPeer) {
-        for (std::int32_t hit = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
-             hit % prefix_granularity != 0 && !match.waits_for_eviction_store;
-             hit = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens)) {
-            match = matchPrefixAtAdmission(request, hit / prefix_granularity * prefix_granularity);
-        }
-    }
     if (match.waits_for_eviction_store) {
         // The ACK makes the segment visible. Re-probe then, without taking
         // pages or reporting a capacity failure while the copy is pending.
@@ -803,22 +786,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     }
 
     std::int32_t hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
-    // Where a landing ends: the whole prompt from the PD peer, a prefix from
-    // a holder. A local hit that already reaches the holder's leaves nothing
-    // to land.
-    const std::int32_t landing_end = source == fsm::PrefillSource::kRemote ? request->PrefillSize()
-                                     : source == fsm::PrefillSource::kPeer ? peer_landing_tokens
-                                                                           : 0;
-    if (source == fsm::PrefillSource::kPeer) {
-        if (landing_end - hit_tokens < config_.peer_config->min_fetch_tokens) {
-            request->peer_local_reason = landing_end <= hit_tokens ? "local_caught_up" : "below_min_fetch";
-            return FirstChunkOutcome{};
-        }
-        if (landing_end > kv_token_limit) {
-            request->peer_local_reason = "kv_budget";
-            return FirstChunkOutcome{};
-        }
-    }
+    const std::int32_t landing_end = request->PrefillSize();
     // KV coverage beyond the state checkpoint the hit resumes from is the
     // junction: the first chunk is cut there so its natural checkpoint lands
     // where the KV is already cached.
@@ -904,10 +872,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // never makes blocks leave one by one (docs/design/scheduler.md §1.4).
     // A prompt computed here reserves the copy-in blocks of its prompt end with
     // the blocks they serve, unless the prompt end is dead for a request
-    // resuming at the hit. That includes a holder's landing: the rest of the
-    // prompt computes here and its first decode publishes the prompt end, and
-    // the landing's admission may prepay the tail's block. The PD peer's
-    // landing computes no prompt here.
+    // resuming at the hit. The PD landing computes no prompt here.
     const std::optional<CopyInPoint> copy_in_point =
         source != fsm::PrefillSource::kRemote ? promptEndCopyInPoint(*request, hit_tokens) : std::nullopt;
     // Read before the lone-request hand-over below may take the probe.
@@ -954,8 +919,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // which can exceed a pool sized for 1x State; wait while transfers or
         // compaction are in flight, and only fall back to a cold start when
         // quiescent so the cached checkpoint can be evicted to fund slot 1.
-        if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 &&
-            source != fsm::PrefillSource::kPeer && had_state_hit && lone_requests_.QuiescentForFirstChunk()) {
+        if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 && had_state_hit &&
+            lone_requests_.QuiescentForFirstChunk()) {
             if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
@@ -989,13 +954,6 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     _assert(std::max(admission->device_prefix_tokens, admission->host_prefix_tokens) == hit_tokens,
             "an admission claims exactly the prefix it probed");
     _assert(admission->junction_tokens == junction_tokens, "the junction changed between probe and admission");
-    // A landing fills its destinations whole, unordered with the plan's
-    // device work: none is zeroed, and none is a copy or load destination.
-    std::vector<PeerPage> peer_destinations;
-    if (source == fsm::PrefillSource::kPeer) {
-        peer_destinations = peerLandingDestinations(tables, hit_tokens, landing_end);
-        excludeLandedPages(*admission, peer_destinations);
-    }
     recordAdmittedPages(plan, *admission);
     // host_prefix_tokens is a boundary: the Host loads the KV that lies beyond
     // the Device's prefix (0 when only checkpoints come from Host), and
@@ -1005,13 +963,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         spdlog::info("[PrefixCacheDiagnostic] {} device_hit_tokens={} host_hit_tokens={} host_gain_tokens={}",
                      match.prefix_diagnostic, hit_tokens - host_hit_tokens, host_hit_tokens, host_gain_tokens);
     }
-    if (source == fsm::PrefillSource::kPeer) {
-        request->pending_peer_hit = Request::PeerPrefixHit{hit_tokens, host_hit_tokens, landing_end};
-    } else {
-        prefix_hit_stats_.prompt_tokens += request->PrefillSize();
-        prefix_hit_stats_.device_hit_tokens += hit_tokens - host_hit_tokens;
-        prefix_hit_stats_.host_hit_tokens += host_hit_tokens;
-    }
+    prefix_hit_stats_.prompt_tokens += request->PrefillSize();
+    prefix_hit_stats_.device_hit_tokens += hit_tokens - host_hit_tokens;
+    prefix_hit_stats_.host_hit_tokens += host_hit_tokens;
     prefix_hit_stats_.host_gain_tokens += host_gain_tokens;
     prefix_hit_stats_.unresumable_kv_tokens += junction_tokens > 0 ? junction_tokens - hit_tokens : 0;
 
@@ -1066,23 +1020,21 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint);
     }
     return FirstChunkOutcome{.state_prefix_cached = admission->state_prefix_cached,
-                             .event =
-                                 fsm::SchedulePrefillFirstChunkEvent{
-                                     tokens_this_round,
-                                     decode_reserve,
-                                     &req_pool_allocator_,
-                                     source,
-                                     &coordinator_,
-                                     std::move(tables),
-                                     hit_tokens,
-                                     std::move(cache_progress),
-                                     std::move(admission->copy_in_blocks),
-                                     std::move(admission->load_pairs),
-                                     // The P role holds a completed prompt until its result lands: the
-                                     // remote decode that hands it off carries the bootstrap token.
-                                     config_.role == Role::kP,
-                                 },
-                             .peer_destinations = std::move(peer_destinations)};
+                             .event = fsm::SchedulePrefillFirstChunkEvent{
+                                 tokens_this_round,
+                                 decode_reserve,
+                                 &req_pool_allocator_,
+                                 source,
+                                 &coordinator_,
+                                 std::move(tables),
+                                 hit_tokens,
+                                 std::move(cache_progress),
+                                 std::move(admission->copy_in_blocks),
+                                 std::move(admission->load_pairs),
+                                 // The P role holds a completed prompt until its result lands: the
+                                 // remote decode that hands it off carries the bootstrap token.
+                                 config_.role == Role::kP,
+                             }};
 }
 
 std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
@@ -1483,22 +1435,12 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
         }
         return std::nullopt;
     }
-    const bool local_over_peer = adaptive_device_peer_ && request->GetIf<fsm::Submitted>() &&
-                                 request->GetIf<fsm::Submitted>()->admission.peer_hit.has_value();
     FirstChunkOutcome outcome = schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve,
-                                                          kv_token_limit, yield_tokens, must_complete,
-                                                          /*peer_landing_tokens=*/0);
+                                                          kv_token_limit, yield_tokens, must_complete);
     if (outcome.event) {
-        if (local_over_peer && !request->peer_local_reason) request->peer_local_reason = "local_scheduled_first";
         const auto* reason = std::exchange(request->peer_local_reason, nullptr);
         if (reason) plan.peer_local_choices.emplace_back(request->Id(), reason);
-        const auto holder_tokens =
-            local_over_peer ? request->GetIf<fsm::Submitted>()->admission.peer_hit->num_tokens : 0;
         PrefillOperation operation = applyEventAndBuildOperation(request, std::move(*outcome.event), load_backs);
-        if (local_over_peer) {
-            spdlog::debug("[PeerChoice] rid={} local reason={} local_tokens={} holder_tokens={}", request->Id(), reason,
-                          operation.extend_prefix_len, holder_tokens);
-        }
         operation.state_prefix_cached = outcome.state_prefix_cached;
         return operation;
     }
@@ -2371,10 +2313,7 @@ void Scheduler::scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& buil
 
 void Scheduler::schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                     bool new_prompts_sealed) {
-    if (!adaptive_device_peer_) schedulePeerLandings(feedback, build, candidates, new_prompts_sealed);
     scheduleLocalPrefillWork(feedback, build, candidates, new_prompts_sealed, config_.decode_input_tokens);
-    if (adaptive_device_peer_ && build.Full(config_.max_batch_size))
-        schedulePeerLandings(feedback, build, candidates, new_prompts_sealed);
 }
 
 // P role: prefill worker. Completed prompts leave on plan.remote_decode

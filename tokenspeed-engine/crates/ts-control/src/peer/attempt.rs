@@ -20,7 +20,6 @@
 
 //! Reader reservations, pin/GO agreement and asynchronous retirement.
 use super::{
-    coordinated::ReadPath,
     geometry::Spans,
     layout::PeerReadPlan,
     offers::{manifest, prefix, Vote, DONE, FREEZE, READY},
@@ -80,8 +79,7 @@ pub(super) struct Attempt {
     fenced: bool,
     voted: bool,
     freeze_voted: bool,
-    published_hit: Option<bool>,
-    read_path: Option<ReadPath>,
+    published: bool,
     deadline: i64,
     retry: i64,
     submit_until: std::time::Instant,
@@ -89,8 +87,6 @@ pub(super) struct Attempt {
     member_unknown: bool,
     abort_sent: bool,
     renewed: bool,
-    pin_started_us: Option<i64>,
-    retired_us: Option<i64>,
     retire_wait: bool,
     invalid: bool,
     frozen: bool,
@@ -124,8 +120,7 @@ impl Attempt {
             fenced: false,
             voted: false,
             freeze_voted: false,
-            published_hit: None,
-            read_path: None,
+            published: false,
             deadline,
             retry: 0,
             submit_until: std::time::Instant::now() + super::v1::SUBMIT_WINDOW,
@@ -133,8 +128,6 @@ impl Attempt {
             member_unknown: false,
             abort_sent: false,
             renewed: false,
-            pin_started_us: None,
-            retired_us: None,
             retire_wait: false,
             invalid: false,
             frozen: false,
@@ -147,7 +140,7 @@ impl Attempt {
         let Phase::Closing(disposition) = self.phase else {
             return None;
         };
-        if self.published_hit.is_none() || now < self.deadline {
+        if !self.published || now < self.deadline {
             return None;
         }
         let release = Message::Release(self.key.take()?, self.offer.take()?.id, disposition);
@@ -204,11 +197,11 @@ impl Attempt {
     pub fn awaiting_answer(&self, k: &Key, received: i64) -> bool {
         self.phase == Phase::Query && self.key.as_ref() == Some(k) && received < self.deadline
     }
-    pub fn answer(&mut self, m: &Message, now: i64, economical: bool, round: &mut PeerRound) {
+    pub fn answer(&mut self, m: &Message, received: i64, round: &mut PeerRound) {
         let Message::Offered(k, offered) = m else {
             return;
         };
-        if self.phase != Phase::Query || self.key.as_ref() != Some(k) || now >= self.deadline {
+        if !self.awaiting_answer(k, received) {
             return;
         }
         let mut e = PeerEventView {
@@ -219,7 +212,8 @@ impl Attempt {
         self.phase = Phase::Finished;
         if let Some((offer, id, pages)) = offered {
             let end = offer.end as usize;
-            if end <= self.lookup.max_tokens as usize
+            if (0..offer.end).contains(&self.lookup.local_tokens)
+                && offer.end <= self.lookup.max_tokens
                 && end <= self.lookup.tokens.len()
                 && prefix(&self.lookup.tokens[..end]) == *id
                 && manifest(pages) == offer.manifest
@@ -228,15 +222,7 @@ impl Attempt {
                         && (s.can_push_disk() || pages.iter().all(|p| p.tier != PeerTier::Disk))
                 })
             {
-                if !economical {
-                    round
-                        .decisions
-                        .push((self.lookup.request_id.clone(), "adaptive_recompute"));
-                    round.events.push(e);
-                    return;
-                }
                 e.num_tokens = offer.end;
-                e.pages = pages.clone();
                 e.checkpoint = m.encode();
                 self.offer = Some(offer.clone());
                 self.pages = pages.clone();
@@ -284,6 +270,7 @@ impl Attempt {
             || f.lease.reader != local.name
             || f.holder != key.holder.name
             || f.end_tokens != offer.end
+            || !(0..offer.end).contains(&f.begin_tokens)
             || f.tokens.len() != offer.end as usize
             || prefix(&f.tokens) != digest
             || manifest(&pages) != offer.manifest
@@ -365,47 +352,6 @@ impl Attempt {
         self.seal();
         None
     }
-    pub fn estimated_read_path(
-        &self,
-        key: &Key,
-        local: &Replica,
-        end: i32,
-        pages: &[PeerPageView],
-    ) -> Option<ReadPath> {
-        use ts_pd::layout::manifest::logical_slot_ranges;
-        let begin = self.lookup.local_tokens;
-        if begin < 0 || begin >= end {
-            return None;
-        }
-        let slots = local
-            .contract
-            .group_specs
-            .iter()
-            .map(|group| logical_slot_ranges(group, begin.into(), end.into(), false))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        let tiers = pages.iter().filter_map(|page| {
-            let ranges = slots.get(page.group_id as usize)?;
-            ranges
-                .iter()
-                .any(|r| r.contains(&i64::from(page.slot)))
-                .then_some(page.tier)
-        });
-        ReadPath::from_tiers(key, self.source.as_ref()?.members.len(), tiers)
-    }
-
-    // A frozen landing has already fallen back even if DMA retirement or
-    // a release ACK arrives later. Consume the clock only once per attempt.
-    pub fn take_read_sample(&mut self, now: i64) -> Option<(ReadPath, i32, i64, bool)> {
-        let hit = self.published_hit?;
-        let path = self.read_path?;
-        let f = self.fetch.as_ref()?;
-        let elapsed = self
-            .retired_us
-            .unwrap_or(now)
-            .checked_sub(self.pin_started_us.take()?)?;
-        Some((path, f.end_tokens - f.begin_tokens, elapsed, hit))
-    }
     pub fn reserve(
         &mut self,
         f: PeerFetchView,
@@ -427,8 +373,9 @@ impl Attempt {
             && f.destinations
                 .iter()
                 .all(|page| page.tier == PeerTier::Host);
+        self.fenced |= host_reservation;
         if f.end_tokens == o.end
-            && f.begin_tokens < o.end
+            && (0..o.end).contains(&f.begin_tokens)
             && f.holder == k.holder.name
             && f.lease == self.lookup.lease
             && (host_reservation
@@ -481,13 +428,6 @@ impl Attempt {
                             })
                             .collect::<Option<Vec<_>>>();
                         if let Some(pushes) = pushes {
-                            // All members pair the same logical slots, including slots
-                            // whose physical destination belongs to a different rank.
-                            self.read_path = ReadPath::from_tiers(
-                                k,
-                                endpoints.len(),
-                                pairs.iter().map(|(p, _)| p.tier),
-                            );
                             plan = Some(MemberPlan { reads, pushes });
                         } else {
                             tracing::warn!("peer reservation push target missing push endpoint");
@@ -535,7 +475,6 @@ impl Attempt {
             .reserve_peer_host(&self.lookup.lease, end, &mut retry)
             .map_err(|e| super::PeerError::Worker(e.to_string()))?;
         if let Some(fetch) = fetches.into_iter().next() {
-            self.fence();
             return Ok(self.reserve(fetch, local, 0, now));
         }
         if !retry || now >= self.deadline {
@@ -567,20 +506,20 @@ impl Attempt {
         self.sealed_at.get_or_insert_with(Instant::now);
     }
     fn freeze(&mut self, round: &mut PeerRound) {
-        if self.published_hit.is_some() {
+        if self.published {
             return;
         }
         if let Some(f) = &self.fetch {
             round.events.push(event(PeerEventKind::FetchFrozen, f, 0));
-            self.published_hit = Some(false);
+            self.published = true;
             self.frozen = true;
         }
     }
     fn finish(&mut self, ok: bool, round: &mut PeerRound) {
-        if self.published_hit.is_some() {
+        if self.published {
             return;
         }
-        self.published_hit = Some(ok);
+        self.published = true;
         if let Some(f) = &self.fetch {
             if ok {
                 round
@@ -595,7 +534,6 @@ impl Attempt {
         }
     }
     fn close(&mut self, d: Disposition, now: i64) -> Message {
-        self.retired_us = Some(now);
         self.phase = Phase::Closing(d);
         self.retry = now.saturating_add(50_000);
         self.deadline = now.saturating_add(2_000_000);
@@ -654,7 +592,6 @@ impl Attempt {
                 return None;
             }
             self.phase = Phase::Pin;
-            self.pin_started_us = Some(now);
             self.votes.fill(None);
             self.deadline = now.saturating_add(2_000_000);
             return Some(Message::Pin(v.key.clone(), self.offer.clone()?));
