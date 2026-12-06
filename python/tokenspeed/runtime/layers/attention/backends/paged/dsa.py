@@ -1308,6 +1308,32 @@ class DSABackend(PagedAttentionBackend):
             num_extends=num_extends,
             for_graph_replay=for_graph_replay,
         )
+        self._publish_decode_rows(bs, seq_lens)
+
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        # A subclass with its own refresh refreshes itself.
+        if type(self).refresh_decode_metadata is not DSABackend.refresh_decode_metadata:
+            return None
+        return self._dense_backend.decode_buffer_targets(bs)
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self._dense_backend.decode_seq_lens_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        self._dense_backend.publish_decode_metadata(
+            bs, seq_lens, num_extends=num_extends
+        )
+        self._publish_decode_rows(bs, seq_lens)
+
+    def _publish_decode_rows(self, bs: int, seq_lens: torch.Tensor) -> None:
+        """The sparse decode's per-token rows over the dense leaf's refreshed
+        metadata, as ``refresh_decode_metadata`` and ``publish_decode_metadata``
+        finish."""
         metadata = self.forward_decode_metadata
         if metadata._dsa_seq_lens_2d is None:
             # First refresh at a lazily-built bs (no capture ran): allocate the
