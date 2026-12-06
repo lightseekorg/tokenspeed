@@ -464,11 +464,11 @@ class _Calls:
             return self.fn(*args, **kwargs)
 
 
-def _config(*, is_draft=False, kv_cache_dtype=FP8):
+def _config(*, is_draft=False, kv_cache_dtype=FP8, heads=(2, 1)):
     spec = MHAConfig(
         backend_name="mha",
-        num_attention_heads=2,
-        num_kv_heads=1,
+        num_attention_heads=heads[0],
+        num_kv_heads=heads[1],
         head_dim=256,
         attn_tp_size=1,
     )
@@ -491,14 +491,14 @@ def _config(*, is_draft=False, kv_cache_dtype=FP8):
     )
 
 
-def _plan(*, reads_fp8_cache, max_rows=4096, context_len=CONTEXT_LEN):
+def _plan(*, reads_fp8_cache, max_rows=4096, context_len=CONTEXT_LEN, heads=(2, 1)):
     return plan_qsa_bf16_scratch(
         context_len=context_len,
         max_rows=max_rows,
         page_size=PAGE,
-        kv_heads=1,
+        kv_heads=heads[1],
         head_dim=256,
-        q_heads=2,
+        q_heads=heads[0],
         reads_fp8_cache=reads_fp8_cache,
     )
 
@@ -651,8 +651,10 @@ class _Forward:
         seed=0,
         mode=ForwardMode.EXTEND,
         num_extends=None,
+        heads=(2, 1),
     ):
         generator = torch.Generator().manual_seed(seed)
+        self.heads, kv_heads = heads
         self.router = router
         self.leaf = router.leaves[FULL_ATTENTION]
         self.requests = requests
@@ -660,7 +662,7 @@ class _Forward:
         lengths = [prefix + new for prefix, new in requests]
         self.rows = sum(new for _, new in requests)
         slots = pool_pages * PAGE
-        values = torch.rand((2, slots, 1, 256), generator=generator) * 8 - 4
+        values = torch.rand((2, slots, kv_heads, 256), generator=generator) * 8 - 4
         self.k, self.v = values.to(FP8).unbind(0)
         widths = [-(-length // PAGE) for length in lengths]
         free = (torch.randperm(pool_pages - 1, generator=generator) + 1).tolist()
@@ -708,7 +710,7 @@ class _Forward:
         )
         owners = torch.repeat_interleave(torch.arange(bs), new_tokens.long())
         self.topk = self._selection(positions, owners, table, generator)
-        self.q = torch.randn((self.rows, 2 * 256), generator=generator).to(
+        self.q = torch.randn((self.rows, self.heads * 256), generator=generator).to(
             torch.bfloat16
         )
         self.layout = QSALayout(
@@ -728,10 +730,10 @@ class _Forward:
             self.topk, torch.full((self.rows, 512), -1, dtype=torch.int32), 4
         )
         self.layer = PagedAttention(
-            num_heads=2,
+            num_heads=self.heads,
             head_dim=256,
             scaling=0.0625,
-            num_kv_heads=1,
+            num_kv_heads=kv_heads,
             layer_id=1,
             logit_cap=0.0,
             v_head_dim=256,
@@ -793,7 +795,7 @@ class _Forward:
 
     def fp8_reference(self):
         return _reference_attention(
-            self.q.view(self.rows, 2, 256),
+            self.q.view(self.rows, self.heads, 256),
             self.k,
             self.v,
             self.topk,
@@ -820,12 +822,14 @@ def test_large_extend_attends_the_bf16_copy_with_the_same_values(kernels):
 
 
 def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
-    root, router = _root(_config())
-    plan = _plan(reads_fp8_cache=True)
+    # Only 24 query and two KV heads have the physical-slot tactic.
+    heads = (24, 2)
+    root, router = _root(_config(heads=heads))
+    plan = _plan(reads_fp8_cache=True, heads=heads)
     # Only the output is reserved.
-    assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 2 * 256 * 2
+    assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 24 * 256 * 2
     scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
-    forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1)
+    forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1, heads=heads)
     output = forward.run(root)
     assert kernels.copy.count == 0 and kernels.fp8_path.count == 0
     assert kernels.attention.count == 0 and kernels.direct.count == 1
@@ -835,11 +839,13 @@ def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
 
 def test_direct_route_has_no_context_limit(kernels):
     # Past the scratch capacity and TOKENS_PER_ROW: nothing is copied.
-    plan = replace(_plan(reads_fp8_cache=True), capacity_pages=2, max_rows=MIN_ROWS)
+    plan = replace(
+        _plan(reads_fp8_cache=True, heads=(24, 2)), capacity_pages=2, max_rows=MIN_ROWS
+    )
     scratch = QSABf16PrefillScratch(plan, device="cpu")
     lengths = QSAExtendLengths(seq_lens=(CONTEXT_LEN,) * 65, rows=MIN_ROWS)
-    q = torch.zeros((MIN_ROWS, 2, 256), dtype=torch.bfloat16)
-    cache = torch.zeros((PAGE, 1, 256), dtype=FP8)
+    q = torch.zeros((MIN_ROWS, 24, 256), dtype=torch.bfloat16)
+    cache = torch.zeros((PAGE, 2, 256), dtype=FP8)
     slots = torch.full((MIN_ROWS, 2051), -1, dtype=torch.int32)
     unused = torch.zeros(1)
     output = scratch.attention(
