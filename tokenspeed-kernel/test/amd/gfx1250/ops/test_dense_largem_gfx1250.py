@@ -192,6 +192,49 @@ def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
     assert mm_mod._largem_warp_pipeline_bulk_n(m, n, k, (2, 2)) == bulk_n
 
 
+# Under 512 rows past the most 256-row tiles one round fewer of warp pipeline
+# CTAs holds run on their own on 7168-deep reductions: qkvfab past 2560 rows,
+# MLA qkv-a (one round through 4096 rows) past 4096 and 8192. Longer tails,
+# single rounds and shorter reductions keep one launch.
+@pytest.mark.parametrize(
+    "m,n,k,lead",
+    [
+        (2576, 6288, 7168, 2560),
+        (3071, 6288, 7168, 2560),
+        (3072, 6288, 7168, 3072),
+        (2560, 6288, 7168, 2560),
+        (8480, 6288, 7168, 8192),
+        (3072, 3648, 7168, 3072),
+        (4112, 3648, 7168, 4096),
+        (8480, 3648, 7168, 8192),
+        (4352, 7168, 4224, 4352),
+        (8208, 7168, 1536, 8208),
+    ],
+)
+def test_largem_warp_pipeline_lead(m, n, k, lead):
+    cluster = mm_mod._largem_warp_pipeline_cluster(m, n)
+    assert mm_mod._warp_pipeline_lead(m, n, k, cluster) == lead
+
+
+@pytest.mark.parametrize("m,n", [(2816, 6288), (8480, 3648)])
+def test_largem_row_tail_matches_launches_of_its_own(m, n):
+    k = 7168
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    lead = mm_mod._warp_pipeline_lead(
+        m, n, k, mm_mod._largem_warp_pipeline_cluster(m, n)
+    )
+    assert lead < m
+    actual = _project(a, b)
+    expected = (a.float() @ b.float().T).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+    head = gluon_mm_a16w16_largem_gfx1250(a[:lead], b)
+    rest = mm_mod.gluon_wmma_tdm_dense_gfx1250(a[lead:], b, split_k=None)
+    torch.testing.assert_close(actual[:lead], head, atol=0, rtol=0)
+    torch.testing.assert_close(actual[lead:], rest, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("m,n,k", [(8192, 6288, 7168), (7937, 2304, 1536)])
 def test_largem_warp_pipeline_wave_tail_matches_torch(monkeypatch, m, n, k):
     torch.manual_seed(m + n + k)
