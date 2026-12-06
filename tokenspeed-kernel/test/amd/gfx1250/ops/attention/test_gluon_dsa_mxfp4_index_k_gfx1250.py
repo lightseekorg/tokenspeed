@@ -48,7 +48,10 @@ if not is_cdna5():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa import sparse_mla  # isort: skip
+from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa import (  # isort: skip
+    owned_rows_logits,
+    sparse_mla,
+)
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (  # isort: skip
     launch_gluon_dsa_owned_rows_logits_gfx1250,
 )
@@ -165,10 +168,11 @@ def test_selects_mxfp4_leaves():
 # One request (the single-request kernel) and four (the balanced kernel), at
 # every row-block width; 6 is MTP's five drafts, padded to an 8-row block.
 # 24 MTP requests stream their pages through the key ring and score the six
-# rows as a four-row and a two-row block.
+# rows as a four-row and a two-row block; 8-row groups take the ring at any
+# request count.
 @pytest.mark.parametrize(
     ("requests", "q_len"),
-    [(1, 1), (4, 1), (4, 2), (4, 4), (1, 6), (4, 6), (4, 8), (24, 6)],
+    [(1, 1), (4, 1), (4, 2), (4, 4), (1, 6), (4, 6), (1, 8), (4, 8), (24, 6)],
 )
 def test_decode_scores(captured_logits, requests, q_len):
     torch.manual_seed(0)
@@ -251,9 +255,11 @@ def test_prefill_scores(captured_logits, max_logits_bytes):
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
 
 
-# KVP's owned pages: single rows, and MTP verify groups of six whose rows see
-# one more key each.
-@pytest.mark.parametrize(("requests", "group"), [(8, 1), (512, 1), (1, 6), (40, 6)])
+# KVP's owned pages: single rows, and MTP verify groups of six (and eight)
+# whose rows see one more key each.
+@pytest.mark.parametrize(
+    ("requests", "group"), [(8, 1), (512, 1), (1, 6), (40, 6), (3, 8)]
+)
 def test_owned_rows_scores(requests, group):
     torch.manual_seed(2)
     pages, owned_pages = 64, 20
@@ -286,6 +292,48 @@ def test_owned_rows_scores(requests, group):
     want = _reference(values, weights, keys[slots])
     live = torch.arange(want.shape[1], device="cuda")[None] < lengths[:, None]
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
+# The key ring scores 8-row groups as the 128-key register tiles do, bit for
+# bit: decode rows of one and of three requests, and owned rows.
+@pytest.mark.parametrize(("requests", "seq_lens"), [(1, True), (3, True), (3, False)])
+def test_ring_scores_match_register_tiles(requests, seq_lens):
+    torch.manual_seed(6)
+    pages, columns, group = 200, 196, 8
+    plane, _ = _random_plane(pages)
+    rows = requests * group
+    q, q_scales, _ = _mxfp4_query(rows)
+    weights = torch.rand(rows, 32, device="cuda")
+    table = torch.stack(
+        [torch.randperm(pages, device="cuda")[:columns] for _ in range(requests)]
+    ).to(torch.int32)
+    last = torch.tensor([12345, 64, 9][:requests], device="cuda", dtype=torch.int32)
+    offsets = torch.arange(group, device="cuda")
+    ends = (last[:, None] - (group - 1) + offsets).reshape(-1)
+    if seq_lens:
+        lengths = last
+    else:
+        table = table.repeat_interleave(group, dim=0)
+        lengths = ends.to(torch.int32)
+    common = dict(
+        rows=rows,
+        page_size=_PAGE,
+        softmax_scale=_SCALE,
+        group_size=group,
+        seq_lens=seq_lens,
+    )
+    ring = owned_rows_logits._launch_rows_logits(
+        q, q_scales, weights, plane, table, lengths, **common
+    )
+    tiles = owned_rows_logits._launch_rows_logits(
+        q, q_scales, weights, plane, table, lengths, ring=False, **common
+    )
+    for row in range(rows):
+        visible = int(ends[row])
+        assert torch.equal(
+            ring[row, :visible].view(torch.int32),
+            tiles[row, :visible].view(torch.int32),
+        )
 
 
 def test_owned_rows_scores_long_shares():
