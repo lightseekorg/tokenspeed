@@ -1997,11 +1997,66 @@ def test_gdn_decode_mtp_random_trees_match_float64_reference(
     )
 
 
+@pytest.mark.parametrize("T", range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1))
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_decode_mtp_replay_tree_sizes_match_step_form(
+    device: str, T: int, state_dtype: torch.dtype, require
+):
+    """Every ReplaySSM tree size up to the chunked limit, chunked or step by step,
+    gives the step-by-step pool-row outputs and the float64 recurrence's
+    within two bf16 ulps, Qwen3.8's 3 value heads per key head included."""
+    require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device,
+        dtype=torch.bfloat16,
+        T=T,
+        num_v_heads=12,
+        pool_size=4 + 4 * T,
+        state_dtype=state_dtype,
+    )
+    gen = torch.Generator().manual_seed(100 + T)
+    parents = [_random_tree(T, gen) for _ in range(3)] + [[t - 1 for t in range(T)]]
+    read_idx = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int32)
+    scale = q.shape[-1] ** -0.5
+    common = dict(
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state_indices=read_idx,
+        scale=scale,
+        use_qk_l2norm=True,
+        solution="triton",
+    )
+    want, _ = _torch_gdn_tree_reference(
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        pool[read_idx.long()],
+        scale,
+        parents,
+        use_qk_l2norm=True,
+    )
+
+    step, _ = _tree_verify(q, k, v, pool.clone(), parents, rows=True, **common)
+    replay_pool = pool.clone()
+    replay, _ = _tree_verify(q, k, v, replay_pool, parents, rows=False, **common)
+
+    assert torch.equal(replay_pool, pool)
+    torch.testing.assert_close(replay.double(), want, rtol=2**-7, atol=1e-4)
+    torch.testing.assert_close(replay, step, rtol=2**-7, atol=1e-4)
+
+
 @pytest.mark.parametrize(
     "T,num_v_heads,head_dim",
     [
         (GDN_TREE_VERIFY_CHUNKED_MIN_NODES, 4, 128),
         (11, 8, 128),
+        (16, 8, 128),
         (GDN_TREE_VERIFY_CHUNKED_MAX_NODES, 8, 128),
         # Too narrow to halve: the V tile stays a full tl.dot operand.
         (GDN_TREE_VERIFY_CHUNKED_MIN_NODES, 4, 16),
