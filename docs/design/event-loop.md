@@ -2183,14 +2183,12 @@ later. The protocol delivers an explicit miss for unanswered and suppressed
 lookups. This keeps the scheduler from expiring a request while a timely reply
 awaits replica agreement.
 
-For a timely offer, the reader leader prices the source pages needed beyond
-its local prefix. The decision travels with the offer in the replica report
-before HBM reservation. Estimates distinguish holder width, node locality and
-each combination of Device, Host and Disk source tiers. Reservation binds the
-feedback bucket to the source pages paired with the actual destination slots.
-The leader records one sample when the request lands or falls back. The sample
-runs from PIN through group read retirement, or through fallback if retirement
-is still unknown. A late close or retirement cannot charge the request again.
+For a timely offer that extends the local prefix, the reader reports the lease,
+token boundary and encoded offer to the scheduler. The offer records each
+source page's tier so the reader can pin the same pages when Host destinations
+become available. Fetch completion identifies the request and lease, the
+confirmed token boundary, and whether the destinations must stay frozen until
+retirement.
 
 The scheduler retains the original offer with a waiting request. At admission
 the reader can reconstruct an expired attempt from that checkpoint. If the

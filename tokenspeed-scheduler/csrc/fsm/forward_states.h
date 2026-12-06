@@ -43,7 +43,7 @@ namespace tokenspeed::fsm {
 
 // Who fills a first chunk's pages: this engine's forward, the PD peer's
 // prefill (the D role), or another replica's cache (a peer prefix landing).
-enum class PrefillSource { kLocal, kRemote, kPeer };
+enum class PrefillSource { kLocal, kRemote };
 
 // A scheduling attempt advances this in place and StagedCacheProgress
 // (scheduler/operations/progress.h) undoes the advance when the attempt
@@ -149,7 +149,6 @@ struct StorageReadyHold {
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
-    unsigned source_mask{0};               // Device=1, Host=2, Disk=4; mixed sources combine bits.
     std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
 

@@ -1681,16 +1681,16 @@ class HostBootstrap:
                     incarnation=self.peer_sharing.incarnation,
                     answer_timeout_ms=server_args.peer_prefix_answer_timeout_ms,
                     min_fetch_tokens=server_args.peer_prefix_min_fetch_tokens,
-                    landing_tier=server_args.peer_prefix_landing_tier,
+                    is_reader=server_args.disaggregation_mode != "decode",
+                    max_host_landing_size=server_args.peer_prefix_max_host_landing_size,
                     versioned_shards=bool(self.peer_sharing.semantic_id),
-                    num_host_blocks=(
-                        host_block_capacity(
-                            device.host_cache.storage,
-                            device.host_cache.ownership.shard_counts,
-                        )
+                    host_pool_bytes=(
+                        device.host_cache.storage.host_buffer_bytes
                         if device.host_cache is not None
                         else 0
                     ),
+                    host_block_bytes=device.specs.host_cache_block_bytes,
+                    host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
             geometry = specs.cache_geometry
