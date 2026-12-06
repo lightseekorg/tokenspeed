@@ -20,6 +20,15 @@ The following table lists parameters that control the API surface and weight upd
 | `--model-update-engine-type` | SDK `EngineType` member name for this engine, resolved as `EngineType[value.upper()]`. Required with `--model-update-config`. |
 | `--model-update-draft-weights` | `retain` or `refresh`: whether a Mooncake update also streams the speculative draft model's weights. Required with `--model-update-config`. |
 
+## Stop token limit
+
+A request can end on at most 16 stop token IDs. The limit counts the union of
+the request's `stop_token_ids` and the model's and tokenizer's EOS and
+additional stop token IDs. A request that exceeds it is rejected with HTTP
+status `400`; the error message states how many other `stop_token_ids` the
+request can pass. With `ignore_eos`, the request has no stop token IDs, including
+its own `stop_token_ids`. Stop strings don't count toward the limit.
+
 ## NPU top-p sampling
 
 The HF model config boolean `npu_sampling_top_p_top_k_cap` is `false` by
