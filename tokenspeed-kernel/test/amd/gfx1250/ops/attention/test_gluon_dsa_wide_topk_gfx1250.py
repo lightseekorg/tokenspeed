@@ -173,6 +173,70 @@ def test_wide_topk_selects_structured_rows_exactly():
     assert torch.equal(out, sixteen)
 
 
+def _wide_bucket_rows(columns: int, bucket_keys: int, exact_tail: bool, seed: int):
+    """1500 winners, ``bucket_keys`` keys in one first-pass bucket and, with
+    ``exact_tail``, 548 more just above them in that bucket: the second pass's
+    top bucket then holds exactly the keys still needed. Shuffled columns."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    logits = torch.rand(3, columns, device="cuda", generator=gen) * 0.1
+    for row in range(3):
+        perm = torch.randperm(columns, device="cuda", generator=gen)
+        logits[row, perm[:1500]] = 5.0
+        logits[row, perm[1500 : 1500 + bucket_keys]] = 3.0 + 0.1 * torch.rand(
+            bucket_keys, device="cuda", generator=gen
+        )
+        if exact_tail:
+            base = torch.tensor(3.2).view(torch.int32)
+            bits = base + torch.randint(0, 200, (548,), device="cuda", generator=gen)
+            logits[row, perm[1500 + bucket_keys : 2048 + bucket_keys]] = bits.to(
+                torch.int32
+            ).view(torch.float32)
+    return logits
+
+
+@pytest.mark.parametrize("segments", [2, 3, 8])
+def test_split_wide_topk_keeps_the_one_program_selection_order(segments):
+    """Splitting rows over programs keeps the selection and its order, whether
+    the first-pass bucket is compacted (up to 4096 keys), merged back into the
+    streamed order (up to the list's 16384), or finished on one program (an
+    all-ties row, a row whose sample falls short of topk)."""
+    cases = [_bounded_rows(6, 140000, seed=segments)]
+    ties = torch.zeros(3, 70000, device="cuda")
+    ties[:, 100:1600] = 5.0
+    ties[:, 20000:24000] = 3.0
+    cases.append((ties, *_full_rows(ties)))
+    structured = _structured_rows(140000)
+    cases.append((structured, *_full_rows(structured)))
+    for bucket_keys, exact_tail in ((8000, False), (8000, True), (3000, True)):
+        logits = _wide_bucket_rows(150000, bucket_keys, exact_tail, bucket_keys)
+        cases.append((logits, *_full_rows(logits)))
+    for logits, starts, ends in cases:
+        for topk in (512, 2048):
+            want, want_lens = _launch(
+                logits, starts, ends, topk, block_n=4096, num_warps=16
+            )
+            out = torch.full_like(want, -7)
+            lens = torch.full_like(want_lens, -7)
+            sparse_mla._dsa_wide_split_topk(
+                logits,
+                starts,
+                ends,
+                topk=topk,
+                out=out,
+                lens_out=lens,
+                segments=segments,
+            )
+            assert torch.equal(lens, want_lens)
+            assert torch.equal(out, want)
+
+
+def _full_rows(logits: torch.Tensor):
+    rows, columns = logits.shape
+    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    ends = torch.full((rows,), columns, device="cuda", dtype=torch.int32)
+    return starts, ends
+
+
 @pytest.mark.parametrize("topk", [512, 1024, 2048])
 def test_wide_topk_keeps_the_sixteen_warp_selection_order(topk):
     """The wide plan's warps, tiles and sampled first pass change neither the

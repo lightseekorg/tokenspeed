@@ -99,6 +99,17 @@ _SAMPLE_TAIL = gl.constexpr(4096)
 _SAMPLE_RUNS = gl.constexpr(32)
 _SAMPLE_RUN = gl.constexpr(256)
 _SAMPLE_REACH = gl.constexpr(4)
+# Wide rows up to one per compute unit split their first pass and compaction
+# sweep over segments on programs of their own, as many as leave one program
+# per unit, at most this many: a lone program per row walks its latency-bound
+# sweeps with the other units idle (real scores, ~218k-key rows: 16/32/64/128
+# rows 87/88/99/102 -> 32/32/43/68 us; past one program per unit no faster).
+_WIDE_SPLIT_MAX_SEGMENTS = 8
+# The split plan lists a row's first-pass bucket in global memory, at most this
+# many keys (larger buckets finish on one program), and ranks the list CHUNK
+# keys at a time.
+_WIDE_SPLIT_CANDIDATES = 16384
+_WIDE_SPLIT_CHUNK = 4096
 _DECODE_TOPK_BLOCK_N = 8192
 _DECODE_TOPK_NUM_WARPS = 32
 _DECODE_TOPK_WAVES_PER_EU = 1
@@ -2011,6 +2022,823 @@ def _dsa_split_topk_select_kernel(
             )
 
 
+@gluon.constexpr_function
+def _halving_steps(size):
+    return int(size).bit_length() - 1
+
+
+@gluon.jit
+def _wide_split_row(
+    row, row_starts, row_ends, SEGMENTS: gl.constexpr, BLOCK_N: gl.constexpr
+):
+    """Return a split wide row's first column, its length, and the
+    tile-aligned length of each of its segments."""
+    if row_starts is None:
+        start = gl.full([], 0, gl.int32)
+    else:
+        start = gl.load(row_starts + row).to(gl.int32)
+    length = gl.maximum(gl.load(row_ends + row).to(gl.int32) - start, 0)
+    return start, length, gl.cdiv(gl.cdiv(length, SEGMENTS), BLOCK_N) * BLOCK_N
+
+
+@gluon.jit
+def _dsa_wide_topk_count_kernel(
+    logits,
+    row_starts,
+    row_ends,
+    histograms,
+    logits_stride: tl.int64,
+    topk: gl.constexpr,
+    SEGMENTS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+    HIST_REPLICAS: gl.constexpr,
+):
+    """Count one segment of a wide row in the first-pass buckets that
+    :func:`_sampled_first_pass` bounds with a sample of the whole row."""
+    row = gl.program_id(0)
+    segment = gl.program_id(1)
+    start, length, segment_len = _wide_split_row(
+        row, row_starts, row_ends, SEGMENTS, BLOCK_N
+    )
+    segment_start = segment * segment_len
+    if (length <= topk) | (segment_start >= length):
+        return
+    first_buckets: gl.constexpr = 1 << _RADIX0_BITS
+    histogram_slots: gl.constexpr = first_buckets * HIST_REPLICAS
+    value_layout: gl.constexpr = _vector_layout(gl.num_warps(), LOAD_ELEMS)
+    slot_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), histogram_slots // (32 * gl.num_warps())
+    )
+    first_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), max(first_buckets // (32 * gl.num_warps()), 2)
+    )
+    shared_histogram = gl.allocate_shared_memory(
+        gl.int32,
+        [histogram_slots],
+        gl.PaddedSharedLayout.with_identity_for(
+            [[histogram_slots, 1]], [histogram_slots], [0]
+        ),
+    )
+    slot_zeros = gl.zeros([histogram_slots], gl.int32, layout=slot_layout)
+    shared_histogram.store(slot_zeros)
+    candidate_logits = logits + row * logits_stride + start
+    high = gl.full([], first_buckets - 1, gl.int32)
+    if length >= _SAMPLE_MIN_LEN:
+        high = _sample_threshold_bucket(
+            candidate_logits,
+            length,
+            shared_histogram,
+            slot_zeros,
+            topk,
+            slot_layout,
+            first_layout,
+            HIST_REPLICAS,
+        )
+    _bounded_first_pass(
+        candidate_logits + segment_start,
+        gl.minimum(segment_len, length - segment_start),
+        shared_histogram,
+        high,
+        value_layout,
+        BLOCK_N,
+        LOAD_ELEMS,
+        HIST_REPLICAS,
+    )
+    counts = _replica_counts(shared_histogram, slot_layout, first_layout, HIST_REPLICAS)
+    gl.store(
+        histograms
+        + (row * SEGMENTS + segment) * first_buckets
+        + gl.arange(0, first_buckets, layout=first_layout),
+        counts,
+    )
+
+
+@gluon.jit
+def _list_wide_tile(
+    values,
+    valid,
+    offsets,
+    bucket,
+    written,
+    winner_base,
+    candidate_base,
+    column_start,
+    row_out,
+    row_keys,
+    row_columns,
+):
+    """Write a tile's keys above the first-pass bucket at their places in the
+    row's column order and list the bucket's keys; return the packed counts."""
+    keys = _fp32_to_topk_key(values)
+    high = keys >> (32 - _RADIX0_BITS)
+    winner = valid & (high < bucket)
+    candidate = valid & (high == bucket)
+    flags = winner.to(gl.int32) | (candidate.to(gl.int32) << 16)
+    ranks = written + gl.cumsum(flags, 0) - flags
+    columns = column_start + offsets.to(gl.int32)
+    gl.amd.cdna5.buffer_store(
+        columns, row_out, winner_base + (ranks & 0xFFFF), mask=winner, cache=".cg"
+    )
+    positions = candidate_base + (ranks >> 16)
+    gl.amd.cdna5.buffer_store(
+        keys.to(gl.int32, bitcast=True),
+        row_keys,
+        positions,
+        mask=candidate,
+        cache=".cg",
+    )
+    gl.amd.cdna5.buffer_store(
+        columns, row_columns, positions, mask=candidate, cache=".cg"
+    )
+    return written + gl.sum(flags, axis=0)
+
+
+@gluon.jit
+def _count_below(sorted_values, count, x, SIZE: gl.constexpr):
+    """How many of the first ``count`` (< SIZE) ascending entries of
+    ``sorted_values`` lie below each of ``x``."""
+    below = gl.zeros_like(x)
+    last = gl.maximum(count, 1) - 1
+    for step in gl.static_range(_halving_steps(SIZE)):
+        probe = below + (SIZE >> (step + 1))
+        value = sorted_values.gather(gl.minimum(probe - 1, last), axis=0)
+        below = gl.where((probe <= count) & (value < x), probe, below)
+    return below
+
+
+@gluon.jit
+def _list_greater_candidates(
+    keys,
+    columns,
+    valid,
+    prefix,
+    shift,
+    remaining,
+    written,
+    shared_greater,
+    row_out,
+    topk: gl.constexpr,
+):
+    """List a chunk's bucket keys above the threshold in LDS, in column order,
+    and write its ties; return the packed running counts."""
+    above = valid & ((keys >> shift) < prefix)
+    equal = valid & ((keys >> shift) == prefix)
+    flags = above.to(gl.int32) | (equal.to(gl.int32) << 16)
+    ranks = written + gl.cumsum(flags, 0) - flags
+    equal_rank = ranks >> 16
+    shared_greater.atomic_scatter_xchg(columns, ranks & 0xFFFF, axis=0, mask=above)
+    gl.amd.cdna5.buffer_store(
+        columns,
+        row_out,
+        topk - remaining + equal_rank,
+        mask=equal & (equal_rank < remaining),
+    )
+    return written + gl.sum(flags, axis=0)
+
+
+@gluon.jit
+def _resolve_wide_candidates(
+    row_keys,
+    row_columns,
+    candidate_count,
+    prefix,
+    count_greater,
+    shared_histogram,
+    row_out,
+    topk: gl.constexpr,
+    COMPACT_CAP: gl.constexpr,
+    CHUNK: gl.constexpr,
+    histogram_layout: gl.constexpr,
+    group_layout: gl.constexpr,
+    output_layout: gl.constexpr,
+):
+    """Finish a split wide row from its listed first-pass bucket, writing what
+    the one-program plan writes: up to COMPACT_CAP listed keys, the order of
+    :func:`_finish_from_candidates`; past it, the streamed emit's order, the
+    row's keys above the threshold in column order, then its ties."""
+    chunk_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), CHUNK // (32 * gl.num_warps())
+    )
+    positions = gl.arange(0, CHUNK, layout=chunk_layout)
+    valid = positions < candidate_count
+    keys = _load_split_candidates(row_keys, positions, valid).to(
+        gl.uint32, bitcast=True
+    )
+    columns = _load_split_candidates(row_columns, positions, valid)
+    histogram = shared_histogram.slice(0, _MAX_BUCKETS)
+    bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
+    remaining = topk - count_greater
+    compact = candidate_count <= COMPACT_CAP
+    histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+    _count_split_candidates(
+        keys, valid, prefix, 32 - _RADIX0_BITS - _RADIX1_BITS, _RADIX1_BITS, histogram
+    )
+    for chunk_start in range(CHUNK, candidate_count, CHUNK):
+        more_positions = chunk_start + positions
+        more_valid = more_positions < candidate_count
+        _count_split_candidates(
+            _load_split_candidates(row_keys, more_positions, more_valid).to(
+                gl.uint32, bitcast=True
+            ),
+            more_valid,
+            prefix,
+            32 - _RADIX0_BITS - _RADIX1_BITS,
+            _RADIX1_BITS,
+            histogram,
+        )
+    bucket, greater, bucket_count = _select_bucket(
+        histogram.load(histogram_layout), remaining, bucket_offsets, group_layout
+    )
+    prefix = (prefix << _RADIX1_BITS) | bucket
+    remaining -= greater
+    prefix_shift = gl.full([], 32 - _RADIX0_BITS - _RADIX1_BITS, gl.int32)
+    # The streamed plan takes a second-pass bucket that holds exactly the keys
+    # still needed whole; the compacting plan always runs the last pass.
+    if compact | (bucket_count != remaining):
+        histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+        _count_split_candidates(keys, valid, prefix, 0, _RADIX2_BITS, histogram)
+        for chunk_start in range(CHUNK, candidate_count, CHUNK):
+            more_positions = chunk_start + positions
+            more_valid = more_positions < candidate_count
+            _count_split_candidates(
+                _load_split_candidates(row_keys, more_positions, more_valid).to(
+                    gl.uint32, bitcast=True
+                ),
+                more_valid,
+                prefix,
+                0,
+                _RADIX2_BITS,
+                histogram,
+            )
+        bucket, greater, _ = _select_bucket(
+            histogram.load(histogram_layout), remaining, bucket_offsets, group_layout
+        )
+        prefix = (prefix << _RADIX2_BITS) | bucket
+        remaining -= greater
+        prefix_shift = gl.full([], 0, gl.int32)
+
+    if compact:
+        written = _emit_split_candidates(
+            keys,
+            columns,
+            valid,
+            prefix,
+            prefix_shift,
+            count_greater,
+            remaining,
+            gl.full([], 0, gl.int32),
+            row_out,
+            topk,
+        )
+        for chunk_start in range(CHUNK, candidate_count, CHUNK):
+            more_positions = chunk_start + positions
+            more_valid = more_positions < candidate_count
+            written = _emit_split_candidates(
+                _load_split_candidates(row_keys, more_positions, more_valid).to(
+                    gl.uint32, bitcast=True
+                ),
+                _load_split_candidates(row_columns, more_positions, more_valid),
+                more_valid,
+                prefix,
+                prefix_shift,
+                count_greater,
+                remaining,
+                written,
+                row_out,
+                topk,
+            )
+    else:
+        # The first pass's winners sit at the front of the row in column order;
+        # the bucket's keys above the threshold merge in among them.
+        shared_winners = shared_histogram.slice(0, topk)
+        shared_greater = shared_histogram.slice(topk, topk)
+        output_offsets = gl.arange(0, topk, layout=output_layout)
+        winners = gl.amd.cdna5.buffer_load(
+            row_out,
+            output_offsets,
+            mask=output_offsets < count_greater,
+            other=0x7FFFFFFF,
+            cache=".cg",
+        )
+        gl.barrier()
+        shared_winners.store(winners)
+        written = _list_greater_candidates(
+            keys,
+            columns,
+            valid,
+            prefix,
+            prefix_shift,
+            remaining,
+            gl.full([], 0, gl.int32),
+            shared_greater,
+            row_out,
+            topk,
+        )
+        for chunk_start in range(CHUNK, candidate_count, CHUNK):
+            more_positions = chunk_start + positions
+            more_valid = more_positions < candidate_count
+            written = _list_greater_candidates(
+                _load_split_candidates(row_keys, more_positions, more_valid).to(
+                    gl.uint32, bitcast=True
+                ),
+                _load_split_candidates(row_columns, more_positions, more_valid),
+                more_valid,
+                prefix,
+                prefix_shift,
+                remaining,
+                written,
+                shared_greater,
+                row_out,
+                topk,
+            )
+        greater_count = written & 0xFFFF
+        gl.barrier()
+        greater_columns = shared_greater.load(output_layout)
+        gl.amd.cdna5.buffer_store(
+            winners,
+            row_out,
+            output_offsets + _count_below(shared_greater, greater_count, winners, topk),
+            mask=output_offsets < count_greater,
+        )
+        gl.amd.cdna5.buffer_store(
+            greater_columns,
+            row_out,
+            output_offsets
+            + _count_below(shared_winners, count_greater, greater_columns, topk),
+            mask=output_offsets < greater_count,
+        )
+
+
+@gluon.jit
+def _wide_histogram_sweep(
+    candidate_logits,
+    candidate_len,
+    prefix,
+    histogram,
+    shift: gl.constexpr,
+    radix_bits: gl.constexpr,
+    value_layout: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+):
+    """One later radix pass over the whole row, as the one-program plan runs it."""
+    full_end = candidate_len & -BLOCK_N
+    paired_end = candidate_len & -(2 * BLOCK_N)
+    for tile_start in range(0, paired_end, 2 * BLOCK_N):
+        _accumulate_histogram_tile_pair(
+            candidate_logits,
+            tile_start,
+            candidate_len,
+            prefix,
+            histogram,
+            shift,
+            radix_bits,
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+            1,
+            False,
+        )
+    for tile_start in range(paired_end, full_end, BLOCK_N):
+        _accumulate_histogram_tile(
+            candidate_logits,
+            tile_start,
+            candidate_len,
+            prefix,
+            histogram,
+            shift,
+            radix_bits,
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+            1,
+            False,
+            False,
+        )
+    if full_end < candidate_len:
+        _accumulate_histogram_tile(
+            candidate_logits,
+            full_end,
+            candidate_len,
+            prefix,
+            histogram,
+            shift,
+            radix_bits,
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+            1,
+            False,
+            True,
+        )
+
+
+@gluon.jit
+def _wide_serial_row(
+    candidate_logits,
+    candidate_len,
+    candidate_start,
+    recount,
+    bucket,
+    greater,
+    bucket_count,
+    shared_histogram,
+    dummy_table,
+    out,
+    row,
+    topk: gl.constexpr,
+    out_stride: gl.constexpr,
+    value_layout: gl.constexpr,
+    slot_layout: gl.constexpr,
+    first_layout: gl.constexpr,
+    first_group_layout: gl.constexpr,
+    histogram_layout: gl.constexpr,
+    group_layout: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+    HIST_REPLICAS: gl.constexpr,
+    COMPACT_CAP: gl.constexpr,
+):
+    """Finish a split wide row on one program, as the one-program plan does,
+    when the sample's bound fell short of topk (``recount``: count every
+    bucket) or the first-pass bucket is too large to list."""
+    if recount:
+        shared_histogram.store(
+            gl.zeros([HIST_REPLICAS << _RADIX0_BITS], gl.int32, layout=slot_layout)
+        )
+        _bounded_first_pass(
+            candidate_logits,
+            candidate_len,
+            shared_histogram,
+            gl.full([], (1 << _RADIX0_BITS) - 1, gl.int32),
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+            HIST_REPLICAS,
+        )
+        bucket, greater, bucket_count = _select_bucket(
+            _replica_counts(shared_histogram, slot_layout, first_layout, HIST_REPLICAS),
+            gl.full([], topk, gl.int32),
+            gl.arange(0, 1 << _RADIX0_BITS, layout=first_layout),
+            first_group_layout,
+        )
+    prefix = bucket
+    remaining = topk - greater
+    if bucket_count <= COMPACT_CAP:
+        _finish_from_candidates(
+            candidate_logits,
+            candidate_len,
+            candidate_start,
+            prefix,
+            remaining,
+            bucket_count,
+            shared_histogram,
+            out,
+            row,
+            topk,
+            out_stride,
+            value_layout,
+            histogram_layout,
+            group_layout,
+            BLOCK_N,
+            COMPACT_CAP,
+        )
+    else:
+        histogram = shared_histogram.slice(0, _MAX_BUCKETS)
+        bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
+        histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+        _wide_histogram_sweep(
+            candidate_logits,
+            candidate_len,
+            prefix,
+            histogram,
+            32 - _RADIX0_BITS - _RADIX1_BITS,
+            _RADIX1_BITS,
+            value_layout,
+            BLOCK_N,
+            LOAD_ELEMS,
+        )
+        bucket, greater, bucket_count = _select_bucket(
+            histogram.load(histogram_layout), remaining, bucket_offsets, group_layout
+        )
+        prefix = (prefix << _RADIX1_BITS) | bucket
+        remaining -= greater
+        if bucket_count == remaining:
+            _emit_topk(
+                candidate_logits,
+                dummy_table,
+                candidate_len,
+                candidate_start,
+                prefix,
+                topk - remaining,
+                remaining,
+                shared_histogram,
+                out,
+                None,
+                shared_histogram,
+                0,
+                row,
+                row,
+                0,
+                1,
+                out_stride,
+                value_layout,
+                BLOCK_N,
+                32 - _RADIX0_BITS - _RADIX1_BITS,
+                False,
+                True,
+                0,
+                0,
+                topk,
+            )
+        else:
+            histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+            _wide_histogram_sweep(
+                candidate_logits,
+                candidate_len,
+                prefix,
+                histogram,
+                0,
+                _RADIX2_BITS,
+                value_layout,
+                BLOCK_N,
+                LOAD_ELEMS,
+            )
+            bucket, greater, _ = _select_bucket(
+                histogram.load(histogram_layout),
+                remaining,
+                bucket_offsets,
+                group_layout,
+            )
+            prefix = (prefix << _RADIX2_BITS) | bucket
+            remaining -= greater
+            _emit_topk(
+                candidate_logits,
+                dummy_table,
+                candidate_len,
+                candidate_start,
+                prefix,
+                topk - remaining,
+                remaining,
+                shared_histogram,
+                out,
+                None,
+                shared_histogram,
+                0,
+                row,
+                row,
+                0,
+                1,
+                out_stride,
+                value_layout,
+                BLOCK_N,
+                0,
+                False,
+                True,
+                0,
+                0,
+                topk,
+            )
+
+
+@gluon.jit
+def _dsa_wide_topk_select_kernel(
+    logits,
+    row_starts,
+    row_ends,
+    histograms,
+    counters,
+    candidate_keys,
+    candidate_columns,
+    out,
+    lens_out,
+    logits_stride: tl.int64,
+    out_stride: gl.constexpr,
+    topk: gl.constexpr,
+    SEGMENTS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+    HIST_REPLICAS: gl.constexpr,
+    COMPACT_CAP: gl.constexpr,
+    CANDIDATES: gl.constexpr,
+    CHUNK: gl.constexpr,
+):
+    """Select one segment of a wide row from its segments' first-pass counts.
+
+    Every segment's program picks the bucket the one-program plan picks, so
+    the counts of the segments before its own place its keys above that
+    bucket in the row's output and its bucket keys in the row's list. The
+    row's last program to arrive ranks the list on the remaining digits.
+    """
+    row = gl.program_id(0)
+    segment = gl.program_id(1)
+    first_buckets: gl.constexpr = 1 << _RADIX0_BITS
+    histogram_slots: gl.constexpr = first_buckets * HIST_REPLICAS
+    value_layout: gl.constexpr = _vector_layout(gl.num_warps(), LOAD_ELEMS)
+    histogram_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), _MAX_BUCKETS // (32 * gl.num_warps())
+    )
+    slot_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), histogram_slots // (32 * gl.num_warps())
+    )
+    group_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), (_MAX_BUCKETS // 2) // (32 * gl.num_warps())
+    )
+    first_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), max(first_buckets // (32 * gl.num_warps()), 2)
+    )
+    first_group_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), max(first_buckets // (64 * gl.num_warps()), 1)
+    )
+    output_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), topk // (32 * gl.num_warps())
+    )
+    start, length, segment_len = _wide_split_row(
+        row, row_starts, row_ends, SEGMENTS, BLOCK_N
+    )
+    row_out = out + row * out_stride
+    if length <= topk:
+        if segment == 0:
+            output_offsets = gl.arange(0, topk, layout=output_layout)
+            gl.store(
+                row_out + output_offsets,
+                gl.where(output_offsets < length, start + output_offsets, -1),
+            )
+            gl.store(lens_out + row, length)
+        return
+    segments = gl.cdiv(length, segment_len)
+    if segment >= segments:
+        return
+    if segment == 0:
+        gl.store(lens_out + row, gl.full([], topk, gl.int32))
+    shared_histogram = gl.allocate_shared_memory(
+        gl.int32,
+        [histogram_slots],
+        gl.PaddedSharedLayout.with_identity_for(
+            [[histogram_slots, 1]], [histogram_slots], [0]
+        ),
+    )
+    first_offsets = gl.arange(0, first_buckets, layout=first_layout)
+    row_histograms = histograms + row * (SEGMENTS * first_buckets)
+    total = gl.zeros([first_buckets], gl.int32, layout=first_layout)
+    before = gl.zeros([first_buckets], gl.int32, layout=first_layout)
+    for other in gl.static_range(SEGMENTS):
+        counts = gl.amd.cdna5.buffer_load(
+            row_histograms,
+            other * first_buckets + first_offsets,
+            mask=(first_offsets >= 0) & (other < segments),
+            other=0,
+        )
+        total += counts
+        before += gl.where(other < segment, counts, 0)
+    candidate_logits = logits + row * logits_stride + start
+    recount = gl.sum(total, axis=0) < topk
+    bucket, greater, bucket_count = _select_bucket(
+        total, gl.full([], topk, gl.int32), first_offsets, first_group_layout
+    )
+    if recount | (bucket_count > CANDIDATES):
+        if segment == 0:
+            _wide_serial_row(
+                candidate_logits,
+                length,
+                start,
+                recount,
+                bucket,
+                greater,
+                bucket_count,
+                shared_histogram,
+                row_ends,
+                out,
+                row,
+                topk,
+                out_stride,
+                value_layout,
+                slot_layout,
+                first_layout,
+                first_group_layout,
+                histogram_layout,
+                group_layout,
+                BLOCK_N,
+                LOAD_ELEMS,
+                HIST_REPLICAS,
+                COMPACT_CAP,
+            )
+        return
+
+    # Fewer than topk keys lie above the bucket and at most CANDIDATES in it.
+    gl.static_assert(CANDIDATES < 32768, "packed counts need 15-bit bucket runs")
+    split = first_offsets < bucket.to(gl.int32)
+    bases = gl.sum(
+        gl.where(split, before, 0)
+        + gl.where(first_offsets == bucket.to(gl.int32), before << 11, 0),
+        axis=0,
+    )
+    winner_base = bases & 0x7FF
+    candidate_base = bases >> 11
+    row_keys = candidate_keys + row * CANDIDATES
+    row_columns = candidate_columns + row * CANDIDATES
+    segment_start = segment * segment_len
+    segment_end = gl.minimum(segment_start + segment_len, length)
+    full_end = gl.minimum(segment_end, length & -BLOCK_N)
+    paired_end = segment_start + ((full_end - segment_start) & -(2 * BLOCK_N))
+    written = gl.full([], 0, gl.int32)
+    for tile_start in range(segment_start, paired_end, 2 * BLOCK_N):
+        first_offsets_t, first_values, first_valid = _load_topk_tile(
+            candidate_logits, tile_start, length, value_layout, BLOCK_N, False
+        )
+        second_offsets, second_values, second_valid = _load_topk_tile(
+            candidate_logits,
+            tile_start + BLOCK_N,
+            length,
+            value_layout,
+            BLOCK_N,
+            False,
+        )
+        written = _list_wide_tile(
+            first_values,
+            first_valid,
+            first_offsets_t,
+            bucket,
+            written,
+            winner_base,
+            candidate_base,
+            start,
+            row_out,
+            row_keys,
+            row_columns,
+        )
+        written = _list_wide_tile(
+            second_values,
+            second_valid,
+            second_offsets,
+            bucket,
+            written,
+            winner_base,
+            candidate_base,
+            start,
+            row_out,
+            row_keys,
+            row_columns,
+        )
+    for tile_start in range(paired_end, full_end, BLOCK_N):
+        offsets, values, valid = _load_topk_tile(
+            candidate_logits, tile_start, length, value_layout, BLOCK_N, False
+        )
+        written = _list_wide_tile(
+            values,
+            valid,
+            offsets,
+            bucket,
+            written,
+            winner_base,
+            candidate_base,
+            start,
+            row_out,
+            row_keys,
+            row_columns,
+        )
+    if full_end < segment_end:
+        offsets, values, valid = _load_topk_tile(
+            candidate_logits, full_end, length, value_layout, BLOCK_N, True
+        )
+        written = _list_wide_tile(
+            values,
+            valid,
+            offsets,
+            bucket,
+            written,
+            winner_base,
+            candidate_base,
+            start,
+            row_out,
+            row_keys,
+            row_columns,
+        )
+    # ".cg" stores and loads work at device scope, so once every wave's stores
+    # are acknowledged the arrival needs no release or acquire of its own.
+    _wait_stores()
+    gl.barrier()
+    arrived = gl.atomic_add(counters + row, 1, sem="relaxed", scope="gpu")
+    if arrived == segments - 1:
+        gl.store(counters + row, gl.full([], 0, gl.int32))
+        _resolve_wide_candidates(
+            row_keys,
+            row_columns,
+            bucket_count,
+            bucket,
+            greater,
+            shared_histogram,
+            row_out,
+            topk,
+            COMPACT_CAP,
+            CHUNK,
+            histogram_layout,
+            group_layout,
+            output_layout,
+        )
+
+
 def _check_score_input_contract(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -2256,6 +3084,78 @@ def _dsa_split_topk(
     return out, lens_out
 
 
+_wide_split_counters: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _wide_split_counter(rows: int, device: torch.device) -> torch.Tensor:
+    """Return zero-once per-row arrival counters for the current stream; each
+    row's last program to arrive rezeroes its counter."""
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+    key = (device_index, stream, triton.next_power_of_2(rows))
+    counters = _wide_split_counters.get(key)
+    if counters is None:
+        counters = torch.zeros((key[2],), dtype=torch.int32, device=device)
+        _wide_split_counters[key] = counters
+    return counters
+
+
+def _dsa_wide_split_topk(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor | None,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    segments: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The wide plan with each row's first pass and compaction sweep split
+    over ``segments`` programs; same selection and order."""
+    rows = logits.shape[0]
+    num_warps = min(_TOPK_COMPACT_NUM_WARPS, topk // 32)
+    histograms = torch.empty(
+        (rows, segments, 1 << _RADIX_BITS[0]), dtype=torch.int32, device=logits.device
+    )
+    candidate_keys = torch.empty(
+        (rows, _WIDE_SPLIT_CANDIDATES), dtype=torch.int32, device=logits.device
+    )
+    candidate_columns = torch.empty_like(candidate_keys)
+    grid = (rows, segments)
+    common = dict(
+        topk=topk,
+        SEGMENTS=segments,
+        BLOCK_N=_TOPK_COMPACT_BLOCK_N,
+        LOAD_ELEMS=_TOPK_COMPACT_BLOCK_N // (32 * num_warps),
+        HIST_REPLICAS=_TOPK_HIST_REPLICAS,
+        num_warps=num_warps,
+        waves_per_eu=_TOPK_WAVES_PER_EU,
+    )
+    _dsa_wide_topk_count_kernel[grid](
+        logits, row_starts, row_ends, histograms, logits.stride(0), **common
+    )
+    _dsa_wide_topk_select_kernel[grid](
+        logits,
+        row_starts,
+        row_ends,
+        histograms,
+        _wide_split_counter(rows, logits.device),
+        candidate_keys,
+        candidate_columns,
+        out,
+        lens_out,
+        logits.stride(0),
+        out.stride(0),
+        COMPACT_CAP=_compact_cap(_TOPK_HIST_REPLICAS),
+        CANDIDATES=_WIDE_SPLIT_CANDIDATES,
+        CHUNK=_WIDE_SPLIT_CHUNK,
+        **common,
+    )
+    return out, lens_out
+
+
 def _dsa_topk_indices(
     logits: torch.Tensor,
     row_starts: torch.Tensor | None,
@@ -2323,6 +3223,23 @@ def _dsa_topk_indices(
         num_warps = _TOPK_NUM_WARPS
         waves_per_eu = _TOPK_WAVES_PER_EU
         if logits.shape[1] >= _TOPK_COMPACT_MIN_COLS:
+            device_index = logits.device.index
+            if device_index is None:
+                device_index = torch.cuda.current_device()
+            segments = min(
+                _WIDE_SPLIT_MAX_SEGMENTS,
+                _device_compute_units(device_index) // logits.shape[0],
+            )
+            if segments > 1 and scores_out is None:
+                return _dsa_wide_split_topk(
+                    logits,
+                    row_starts,
+                    row_ends,
+                    topk=topk,
+                    out=out,
+                    lens_out=lens_out,
+                    segments=segments,
+                )
             block_n = _TOPK_COMPACT_BLOCK_N
             num_warps = min(_TOPK_COMPACT_NUM_WARPS, topk // 32)
             hist_replicas = _TOPK_HIST_REPLICAS
