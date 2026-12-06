@@ -99,12 +99,15 @@ _SAMPLE_TAIL = gl.constexpr(4096)
 _SAMPLE_RUNS = gl.constexpr(32)
 _SAMPLE_RUN = gl.constexpr(256)
 _SAMPLE_REACH = gl.constexpr(4)
-# Wide rows up to one per compute unit split their first pass and compaction
-# sweep over segments on programs of their own, as many as leave one program
-# per unit, at most this many: a lone program per row walks its latency-bound
-# sweeps with the other units idle (real scores, ~218k-key rows: 16/32/64/128
-# rows 87/88/99/102 -> 32/32/43/68 us; past one program per unit no faster).
+# Wide rows up to two per compute unit split their first pass and compaction
+# sweep over segments on programs of their own, at most this many: a lone
+# program per row walks its latency-bound sweeps with other units idle (real
+# scores of ~218k-key rows: 16/32/64/80 rows 95/90/97/100 -> 33/33/43/50 us).
+# While one program per unit leaves a row at least _WIDE_SPLIT_LONE_SEGMENTS
+# segments, it takes as many; more rows share units two programs each, whose
+# sweeps store through branches (128/192/256 rows 107/115/122 -> 66/97/105 us).
 _WIDE_SPLIT_MAX_SEGMENTS = 8
+_WIDE_SPLIT_LONE_SEGMENTS = 3
 # The split plan lists a row's first-pass bucket in global memory, at most this
 # many keys (larger buckets finish on one program), and ranks the list CHUNK
 # keys at a time.
@@ -2127,9 +2130,15 @@ def _list_wide_tile(
     row_out,
     row_keys,
     row_columns,
+    GLOBAL_STORES: gl.constexpr,
 ):
     """Write a tile's keys above the first-pass bucket at their places in the
-    row's column order and list the bucket's keys; return the packed counts."""
+    row's column order and list the bucket's keys; return the packed counts.
+
+    Few keys of a tile are written. GLOBAL_STORES branches around the stores
+    of elements no lane writes, which pays once programs share compute units;
+    buffer stores issue every element's store, which suits a lone program.
+    """
     keys = _fp32_to_topk_key(values)
     high = keys >> (32 - _RADIX0_BITS)
     winner = valid & (high < bucket)
@@ -2137,20 +2146,35 @@ def _list_wide_tile(
     flags = winner.to(gl.int32) | (candidate.to(gl.int32) << 16)
     ranks = written + gl.cumsum(flags, 0) - flags
     columns = column_start + offsets.to(gl.int32)
-    gl.amd.cdna5.buffer_store(
-        columns, row_out, winner_base + (ranks & 0xFFFF), mask=winner, cache=".cg"
-    )
     positions = candidate_base + (ranks >> 16)
-    gl.amd.cdna5.buffer_store(
-        keys.to(gl.int32, bitcast=True),
-        row_keys,
-        positions,
-        mask=candidate,
-        cache=".cg",
-    )
-    gl.amd.cdna5.buffer_store(
-        columns, row_columns, positions, mask=candidate, cache=".cg"
-    )
+    if GLOBAL_STORES:
+        gl.store(
+            row_out + winner_base + (ranks & 0xFFFF),
+            columns,
+            mask=winner,
+            cache_modifier=".cg",
+        )
+        gl.store(
+            row_keys + positions,
+            keys.to(gl.int32, bitcast=True),
+            mask=candidate,
+            cache_modifier=".cg",
+        )
+        gl.store(row_columns + positions, columns, mask=candidate, cache_modifier=".cg")
+    else:
+        gl.amd.cdna5.buffer_store(
+            columns, row_out, winner_base + (ranks & 0xFFFF), mask=winner, cache=".cg"
+        )
+        gl.amd.cdna5.buffer_store(
+            keys.to(gl.int32, bitcast=True),
+            row_keys,
+            positions,
+            mask=candidate,
+            cache=".cg",
+        )
+        gl.amd.cdna5.buffer_store(
+            columns, row_columns, positions, mask=candidate, cache=".cg"
+        )
     return written + gl.sum(flags, axis=0)
 
 
@@ -2623,6 +2647,7 @@ def _dsa_wide_topk_select_kernel(
     COMPACT_CAP: gl.constexpr,
     CANDIDATES: gl.constexpr,
     CHUNK: gl.constexpr,
+    GLOBAL_STORES: gl.constexpr,
 ):
     """Select one segment of a wide row from its segments' first-pass counts.
 
@@ -2767,6 +2792,7 @@ def _dsa_wide_topk_select_kernel(
             row_out,
             row_keys,
             row_columns,
+            GLOBAL_STORES,
         )
         written = _list_wide_tile(
             second_values,
@@ -2780,6 +2806,7 @@ def _dsa_wide_topk_select_kernel(
             row_out,
             row_keys,
             row_columns,
+            GLOBAL_STORES,
         )
     for tile_start in range(paired_end, full_end, BLOCK_N):
         offsets, values, valid = _load_topk_tile(
@@ -2797,6 +2824,7 @@ def _dsa_wide_topk_select_kernel(
             row_out,
             row_keys,
             row_columns,
+            GLOBAL_STORES,
         )
     if full_end < segment_end:
         offsets, values, valid = _load_topk_tile(
@@ -2814,6 +2842,7 @@ def _dsa_wide_topk_select_kernel(
             row_out,
             row_keys,
             row_columns,
+            GLOBAL_STORES,
         )
     # ".cg" stores and loads work at device scope, so once every wave's stores
     # are acknowledged the arrival needs no release or acquire of its own.
@@ -3111,6 +3140,7 @@ def _dsa_wide_split_topk(
     out: torch.Tensor,
     lens_out: torch.Tensor,
     segments: int,
+    global_stores: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The wide plan with each row's first pass and compaction sweep split
     over ``segments`` programs; same selection and order."""
@@ -3151,9 +3181,22 @@ def _dsa_wide_split_topk(
         COMPACT_CAP=_compact_cap(_TOPK_HIST_REPLICAS),
         CANDIDATES=_WIDE_SPLIT_CANDIDATES,
         CHUNK=_WIDE_SPLIT_CHUNK,
+        GLOBAL_STORES=global_stores,
         **common,
     )
     return out, lens_out
+
+
+def _wide_split_plan(rows: int, device: torch.device) -> tuple[int, bool]:
+    """Segments per row of the split wide plan (1: the one-program plan) and
+    whether its sweep stores through branches (see :func:`_list_wide_tile`)."""
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    units = _device_compute_units(device_index)
+    if units // rows >= _WIDE_SPLIT_LONE_SEGMENTS:
+        return min(_WIDE_SPLIT_MAX_SEGMENTS, units // rows), False
+    return min(_WIDE_SPLIT_MAX_SEGMENTS, 2 * units // rows), True
 
 
 def _dsa_topk_indices(
@@ -3223,13 +3266,7 @@ def _dsa_topk_indices(
         num_warps = _TOPK_NUM_WARPS
         waves_per_eu = _TOPK_WAVES_PER_EU
         if logits.shape[1] >= _TOPK_COMPACT_MIN_COLS:
-            device_index = logits.device.index
-            if device_index is None:
-                device_index = torch.cuda.current_device()
-            segments = min(
-                _WIDE_SPLIT_MAX_SEGMENTS,
-                _device_compute_units(device_index) // logits.shape[0],
-            )
+            segments, global_stores = _wide_split_plan(logits.shape[0], logits.device)
             if segments > 1 and scores_out is None:
                 return _dsa_wide_split_topk(
                     logits,
@@ -3239,6 +3276,7 @@ def _dsa_topk_indices(
                     out=out,
                     lens_out=lens_out,
                     segments=segments,
+                    global_stores=global_stores,
                 )
             block_n = _TOPK_COMPACT_BLOCK_N
             num_warps = min(_TOPK_COMPACT_NUM_WARPS, topk // 32)

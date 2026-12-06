@@ -194,8 +194,9 @@ def _wide_bucket_rows(columns: int, bucket_keys: int, exact_tail: bool, seed: in
     return logits
 
 
+@pytest.mark.parametrize("global_stores", [False, True])
 @pytest.mark.parametrize("segments", [2, 3, 8])
-def test_split_wide_topk_keeps_the_one_program_selection_order(segments):
+def test_split_wide_topk_keeps_the_one_program_selection_order(segments, global_stores):
     """Splitting rows over programs keeps the selection and its order, whether
     the first-pass bucket is compacted (up to 4096 keys), merged back into the
     streamed order (up to the list's 16384), or finished on one program (an
@@ -225,6 +226,7 @@ def test_split_wide_topk_keeps_the_one_program_selection_order(segments):
                 out=out,
                 lens_out=lens,
                 segments=segments,
+                global_stores=global_stores,
             )
             assert torch.equal(lens, want_lens)
             assert torch.equal(out, want)
