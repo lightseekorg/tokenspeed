@@ -234,8 +234,6 @@ def _launch_paged_score(
 class PagedDSAScore:
     """Score the visible Token K history in logical token order."""
 
-    metadata_entries = 1  # One logical tile origin, or -64 for an invalid page.
-
     def __init__(
         self,
         heads: int,
@@ -369,9 +367,120 @@ class PagedDSAScore:
         qolen: cutlass.Int32,
         partitions: cutlass.Int32,
     ):
-        row, cta_id_in_query, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
+        group, part, _ = cute.arch.block_idx()
+        width = output.shape[1]
+        tiles = self.group_tiles(group, width, context_lens)
+        # Padding stays on the original rectangular grid, including all-empty rows.
+        self.fill_score_tail(
+            output, cutlass.Int64(group) * self.group_size, tiles, partitions
+        )
+        if cutlass.const_expr(self.group_size > 1):
+            if query.shape[0] > 1 and partitions > 1:
+                group, part, partitions, tiles = self.partition_work(
+                    group, part, partitions, tiles, query.shape[0], width, context_lens
+                )
+        tiles_per_cta = cutlass.Int32(cute.ceil_div(tiles, partitions))
+        tile_begin = part * tiles_per_cta
+        if tile_begin < tiles:
+            self.score_range(
+                group,
+                tile_begin,
+                cutlass.min(tiles_per_cta, tiles - tile_begin),
+                k_tma_map,
+                key,
+                q_tma_map,
+                query,
+                weights,
+                page_table,
+                context_lens,
+                output,
+                mma,
+                k_smem_layout,
+                q_smem_layout,
+                qolen,
+            )
 
+    @cute.jit
+    def group_tiles(self, group, width, context_lens):
+        first_row = cutlass.Int64(group) * self.group_size
+        longest = cutlass.Int32(0)
+        for q in cutlass.range_constexpr(self.group_size):
+            longest = cutlass.max(longest, context_lens[first_row + q])
+        return self.tiles_in_row(width, longest)
+
+    @cute.jit
+    def partition_work(
+        self, group, part, partitions, tiles, groups, width, context_lens
+    ):
+        # One lane per group in small batches. For larger batches each lane
+        # sums a contiguous range, then the owning lane's range is refined.
+        lane = cute.arch.lane_idx()
+        span = cutlass.Int32(cute.ceil_div(groups, 32))
+        first = lane * span
+        first_tiles = cutlass.Int32(0)
+        if first < groups:
+            first_tiles = self.group_tiles(first, width, context_lens)
+        weight = cutlass.Int64(first_tiles)
+        mixed = (first < groups) & (first_tiles != tiles)
+        for g in cutlass.range(first + 1, cutlass.min(first + span, groups), unroll=1):
+            n = self.group_tiles(g, width, context_lens)
+            weight += n
+            mixed |= n != tiles
+
+        if cute.arch.vote_ballot_sync(mixed) != 0:
+            prefix = weight
+            for level in cutlass.range_constexpr(5):
+                delta = cute.arch.shuffle_sync_up(prefix, 1 << level)
+                if lane >= 1 << level:
+                    prefix += delta
+            total = cute.arch.shuffle_sync(prefix, 31)
+            # Group g owns the CTAs between successive cumulative limits.
+            # Give each group one CTA, distributing the rest by visible tiles.
+            extra = cutlass.Int64(groups) * (partitions - 1)
+            cta = cutlass.Int64(group) * partitions + part
+            limit = cutlass.min(first + span, groups) + prefix * extra // total
+            owner = cute.arch.popc(cute.arch.vote_ballot_sync(limit <= cta))
+            group = cutlass.Int32(owner) * span
+            before = cute.arch.shuffle_sync(prefix - weight, owner)
+            tiles = cute.arch.shuffle_sync(first_tiles, owner)
+            begin = group + before * extra // total
+            end = group + 1 + (before + tiles) * extra // total
+            while end <= cta:
+                group += 1
+                before += tiles
+                tiles = self.group_tiles(group, width, context_lens)
+                begin = end
+                end = group + 1 + (before + tiles) * extra // total
+            part = cutlass.Int32(cta - begin)
+            partitions = cutlass.Int32(end - begin)
+        return (
+            cute.arch.make_warp_uniform(group),
+            cute.arch.make_warp_uniform(part),
+            cute.arch.make_warp_uniform(partitions),
+            cute.arch.make_warp_uniform(tiles),
+        )
+
+    @cute.jit
+    def score_range(
+        self,
+        row,
+        tile_begin,
+        count,
+        k_tma_map,
+        key,
+        q_tma_map,
+        query,
+        weights,
+        page_table,
+        context_lens,
+        output,
+        mma,
+        k_smem_layout,
+        q_smem_layout,
+        qolen,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        first_row = cutlass.Int64(row) * self.group_size
         smem = utils.SmemAllocator()
 
         # k_smem: [SM90_WGMMA_M, k, stages]
@@ -389,8 +498,8 @@ class PagedDSAScore:
             byte_alignment=1024,
             swizzle=q_smem_layout.inner,
         )
-        metadata = smem.allocate_tensor(
-            cutlass.Int64, cute.make_layout((self.stages, self.metadata_entries))
+        mapped_pages = smem.allocate_tensor(
+            cutlass.Int32, cute.make_layout(self.stages)
         )
 
         # Full/empty barriers; first K tile shares its full barrier with Q.
@@ -460,25 +569,8 @@ class PagedDSAScore:
         acc0 = cute.make_rmem_tensor(accumulator_coords.shape, cutlass.Float32)
         acc1 = cute.make_rmem_tensor(accumulator_coords.shape, cutlass.Float32)
 
-        # query-view
-        # output.shape[1] is max_histo_length
-        first_row = cutlass.Int64(row) * self.group_size
-        longest = cutlass.Int32(0)
-        for q in cutlass.range_constexpr(self.group_size):
-            longest = cutlass.max(longest, context_lens[first_row + q])
-        tiles = self.tiles_in_row(output.shape[1], longest)
-        self.fill_score_tail(output, first_row, tiles, partitions)
-
-        # cta-in-query-view
-        tiles_per_cta = cutlass.Int32(cute.ceil_div(tiles, partitions))
-
-        tile_begin = cta_id_in_query * tiles_per_cta
-        count = cutlass.Int32(0)
-        if tile_begin < tiles:
-            count = cutlass.min(tiles_per_cta, cutlass.Int32(tiles - tile_begin))
-
         if tid >= (self.compute_warps * 32):
-            if cutlass.const_expr(self.group_size == 1):
+            if cutlass.const_expr(self.group_size == 1 or self.compute_wgs == 2):
                 cute.arch.setmaxregister_decrease(48)
             if (tid // 32) == self.compute_warps:
                 self.produce(
@@ -490,7 +582,7 @@ class PagedDSAScore:
                     q_tma_dst_smem,
                     full_barriers,
                     empty_barriers,
-                    metadata,
+                    mapped_pages,
                     tile_begin,
                     count,
                     page_table,
@@ -500,6 +592,10 @@ class PagedDSAScore:
         else:
             if cutlass.const_expr(self.group_size == 1):
                 cute.arch.setmaxregister_increase(248)
+            elif cutlass.const_expr(self.compute_wgs == 2):
+                # Two N=128 consumers keep both accumulators. The producer
+                # gives back registers: 128 * (48 + 2 * 224) = 63,488 per CTA.
+                cute.arch.setmaxregister_increase(224)
             self.consume(
                 mma,
                 k_mma_desc,
@@ -508,9 +604,10 @@ class PagedDSAScore:
                 acc1,
                 full_barriers,
                 empty_barriers,
-                metadata,
+                mapped_pages,
                 tile_begin,
                 count,
+                first_row,
                 weights,
                 context_lens,
                 output,
@@ -559,7 +656,7 @@ class PagedDSAScore:
         q_tma_dst_smem,
         full_barriers,
         empty_barriers,
-        metadata,
+        mapped_pages,
         tile_begin,
         count,
         page_table,
@@ -568,6 +665,10 @@ class PagedDSAScore:
     ):
         empty_phase = cutlass.Int32(0)
         for i in cutlass.range(count, unroll=1):
+            token_begin = cutlass.Int64(tile_begin + i) * SM90_WGMMA_M
+            phy_begin = self.resolve_key_slot(
+                token_begin, page_table, req_id, cache_length
+            )
             slot = i % self.stages
             if i >= self.stages:
                 empty_phase = (i // self.stages - 1) % 2
@@ -578,11 +679,9 @@ class PagedDSAScore:
                 k_tma_dst_smem,
                 k_tma_src_hbm,
                 full_barriers,
-                metadata,
+                mapped_pages,
                 slot,
-                tile_begin + i,  # cta_id_in_query * tiles_per_cta + i
-                page_table,
-                req_id,
+                phy_begin,
                 cache_length,
                 i == 0,
             )
@@ -622,27 +721,19 @@ class PagedDSAScore:
         k_tma_dst_smem: cute.Tensor,
         k_tma_src_hbm: cute.Tensor,
         full_barriers: cute.Pointer,
-        metadata: cute.Tensor,
+        mapped_pages: cute.Tensor,
         slot: cutlass.Int32,
-        tile: cutlass.Int32,
-        page_table: cute.Tensor,
-        req_id: cutlass.Int64,
+        phy_begin: cutlass.Int64,
         cache_length: cutlass.Int64,
         first_tile: cutlass.Boolean,
     ):
-        token_begin = cutlass.Int64(tile) * SM90_WGMMA_M
-        phy_begin = self.resolve_key_slot(token_begin, page_table, req_id, cache_length)
-
         element_bytes = cutlass.BFloat16.width // 8  # sizeof(BF16)
         transaction_bytes = SM90_WGMMA_M * self.dim * element_bytes  # a
         if first_tile:
             transaction_bytes += self.group_heads * self.dim * element_bytes
 
         with cute.arch.elect_one():
-            origin = cutlass.Int64(-SM90_WGMMA_M)
-            if phy_begin < cache_length:
-                origin = token_begin
-            metadata[slot, 0] = origin
+            mapped_pages[slot] = cutlass.Int32(phy_begin < cache_length)
             cute.arch.mbarrier_arrive_and_expect_tx(
                 full_barriers + slot, transaction_bytes
             )
@@ -686,18 +777,16 @@ class PagedDSAScore:
         acc1,
         full_barriers,
         empty_barriers,
-        metadata,
+        mapped_pages,
         tile_begin,
         count,
+        first_row,
         weights,
         context_lens,
         output,
     ):
         tid, _, _ = cute.arch.thread_idx()
-        row, _, _ = cute.arch.block_idx()
-        first_row = (
-            cutlass.Int64(row) * self.group_size + (tid // 128) * self.queries_per_wg
-        )
+        first_row += (tid // 128) * self.queries_per_wg
         contexts = cute.make_rmem_tensor(
             cute.make_layout(self.queries_per_wg), cutlass.Int32
         )
@@ -755,14 +844,10 @@ class PagedDSAScore:
                 head_weights,
                 output,
                 tile,
-                metadata,
-                slot0,
+                self.release_stage(mapped_pages, empty_barriers, slot0),
                 first_row,
                 contexts,
             )
-            cute.arch.sync_warp()
-            if tid % 32 == 0:
-                cute.arch.mbarrier_arrive(empty_barriers + slot0)
 
             if is_double:
                 cute.nvgpu.warpgroup.wait_group(0)
@@ -771,22 +856,24 @@ class PagedDSAScore:
                     head_weights,
                     output,
                     tile + 1,
-                    metadata,
-                    slot1,
+                    self.release_stage(mapped_pages, empty_barriers, slot1),
                     first_row,
                     contexts,
                 )
-                cute.arch.sync_warp()
-                if tid % 32 == 0:
-                    cute.arch.mbarrier_arrive(empty_barriers + slot1)
         cute.nvgpu.warpgroup.wait_group(0)
 
     # ========================================================================
     # SECTION 6/6 — Epilogue: Reduce head scores to one score per token
     # ========================================================================
     @cute.jit
-    def logical_token(self, metadata, slot, warp_id, lane_id, r):
-        return metadata[slot, 0] + warp_id * 16 + lane_id // 4 + r * 8
+    def release_stage(self, mapped_pages, empty_barriers, slot):
+        # WGMMA is done with K. Snapshot page validity before releasing the
+        # stage so the producer can refill it during the head reduction.
+        mapped = cutlass.Int32(0)
+        if cute.arch.lane_idx() == 0:
+            mapped = mapped_pages[slot]
+            cute.arch.mbarrier_arrive(empty_barriers + slot)
+        return cute.arch.shuffle_sync(mapped, 0)
 
     @cute.jit
     def epilogue(
@@ -795,8 +882,7 @@ class PagedDSAScore:
         head_weights: cute.Tensor,
         output: cute.Tensor,
         tile: cutlass.Int32,
-        metadata: cute.Tensor,
-        slot: cutlass.Int32,
+        mapped: cutlass.Int32,
         first_row: cutlass.Int64,
         contexts: cute.Tensor,
     ):
@@ -808,7 +894,6 @@ class PagedDSAScore:
         flat = cute.make_tensor(acc.iterator, cute.make_layout(self.n // 2))
         r = lane_id % 4
         col = tile * SM90_WGMMA_M + warp_id * 16 + lane_id // 4 + r * 8
-        token = self.logical_token(metadata, slot, warp_id, lane_id, r)
         for q in cutlass.range_constexpr(self.queries_per_wg):
             v0 = cutlass.Float32(0)
             v1 = cutlass.Float32(0)
@@ -832,6 +917,6 @@ class PagedDSAScore:
             v1 = v1 + cute.arch.shuffle_sync_bfly(v1, 2)
             if r < 2 and col < output.shape[1]:
                 value = v0 if r == 0 else v1
-                if token < 0 or token >= contexts[q]:
+                if mapped == 0 or col >= contexts[q]:
                     value = -float("inf")
                 output[first_row + q, cutlass.Int64(col)] = value

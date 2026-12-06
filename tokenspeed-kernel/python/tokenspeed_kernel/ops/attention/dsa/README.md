@@ -464,7 +464,10 @@ The paged scorer estimates the K tile count from the number of query groups
 and the history width rounded down to a power of two. It targets
 eight tiles per CTA and caps the budget at three CTA waves when the estimate
 is at most 8,192 tiles. Larger estimates use the default partition policy.
-Fewer partitions reduce CTA setup and repeated Q loads.
+For grouped queries with different visible K tile counts, each group receives
+one CTA and shares the remaining CTAs in proportion to its tile count. Equal
+tile counts retain the rectangular assignment. The original grid fills masked
+output tails independently, including rows with zero visible tokens.
 
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 
