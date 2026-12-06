@@ -45,7 +45,10 @@ _MAX_GROUP = 8
 _PROGRAMS_PER_CU = 2
 # From this many 6-row requests on, mxfp4 calls stream page tiles through a
 # TDM ring of _KEY_RING slots per program, _RING_PROGRAMS_PER_CU programs per
-# compute unit.
+# compute unit. 8-row groups take the ring at any request count: its 249-VGPR
+# programs run four per compute unit where 128-key register tiles run two
+# (one request over 131k / 217k / 629k keys: 7.6 / 11.2 / 22.4 -> 7.0 / 9.2 /
+# 16.7 us; two and four requests over 217k: 17.0 / 30.6 -> 13.0 / 22.0 us).
 _RING_MIN_REQUESTS = 20
 _KEY_RING = 4
 _RING_PROGRAMS_PER_CU = 4
@@ -1321,7 +1324,9 @@ def _launch_rows_logits(
     softmax_scale,
     group_size,
     seq_lens,
+    ring=None,
 ):
+    """``ring`` overrides the choice of the TDM page ring (mxfp4 only)."""
     width = pages.shape[1] * page_size
     logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
     if rows == 0 or width == 0:
@@ -1335,7 +1340,10 @@ def _launch_rows_logits(
     operands, q_scale_strides, row_bytes, mxfp4 = _plane_inputs(
         q, q_scales, index_k_cache
     )
-    ring = mxfp4 and group_size == 6 and requests >= _RING_MIN_REQUESTS
+    if ring is None:
+        ring = mxfp4 and (
+            group_size == 8 or (group_size == 6 and requests >= _RING_MIN_REQUESTS)
+        )
     programs = (
         _RING_PROGRAMS_PER_CU if ring else _PROGRAMS_PER_CU
     ) * _device_compute_units(device_index)
@@ -1361,7 +1369,7 @@ def _launch_rows_logits(
         MXFP4=mxfp4,
         num_warps=num_warps,
     )
-    if requests == 1:
+    if requests == 1 and not ring:
         # One request leaves nothing to balance, and programs that know their
         # request load its queries without waiting on the lengths first.
         splits = max(1, min(programs, triton.cdiv(width, _BLOCK_N)))
@@ -1380,7 +1388,11 @@ def _launch_rows_logits(
         )
     else:
         if ring:
-            meta.update(BLOCK_N=page_size, KEY_RING=_KEY_RING, TAIL_ROWS=2)
+            meta.update(
+                BLOCK_N=page_size,
+                KEY_RING=_KEY_RING,
+                TAIL_ROWS=2 if group_size == 6 else 0,
+            )
         _balanced_rows_logits_kernel[(programs,)](
             *inputs,
             lengths,
