@@ -14,7 +14,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 ## Inkling
 
-- <a id="docker"></a><a id="launch-command"></a>[Serve Inkling on NVIDIA or AMD](inkling.md): Set up Docker and launch a four-GPU FP4 configuration with multi-token prediction (MTP).
+- <a id="Inkling"></a><a id="docker"></a><a id="launch-command"></a>[Serve Inkling on NVIDIA or AMD](inkling.md): Set up Docker and launch a four-GPU FP4 configuration with multi-token prediction (MTP).
 - <a id="inkling-2"></a><a id="inkling-2-mini"></a>[Serve Inkling 2 Small or Mini](inkling-2.md): Use validated four-GPU configurations and bundled DSpark drafts.
 
 ## MiniMax
