@@ -677,15 +677,18 @@ def _launch_decode(
     beta: float,
     linear_beta: float | None,
     config: _SmallBatchConfig | _NoSplitConfig,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate the outputs and launch the kernel ``config`` selects."""
+    """Launch the kernel ``config`` selects into ``outputs`` (contiguous
+    rows), allocating them unless given."""
     tokens = hidden_states.shape[0]
     device = hidden_states.device
-    outputs = (
-        torch.empty((tokens, _ROUTER_N), dtype=torch.float32, device=device),
-        torch.empty((tokens, _LATENT_N), dtype=torch.bfloat16, device=device),
-        torch.empty((tokens, _SHARED_N), dtype=torch.bfloat16, device=device),
-    )
+    if outputs is None:
+        outputs = (
+            torch.empty((tokens, _ROUTER_N), dtype=torch.float32, device=device),
+            torch.empty((tokens, _LATENT_N), dtype=torch.bfloat16, device=device),
+            torch.empty((tokens, _SHARED_N), dtype=torch.bfloat16, device=device),
+        )
     if isinstance(config, _SmallBatchConfig):
         _launch_small_batch(
             hidden_states, packed_weight, outputs, beta, linear_beta, config
