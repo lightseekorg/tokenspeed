@@ -139,13 +139,15 @@ def test_shared_expert_matches_regular_kernels(rows):
     got_codes.copy_(hsw[:, : I // 4])
     got_codes = got_codes.view(torch.uint8)
     got_scales = hsw[:, I // 4 :].to(torch.uint8).clone()
-    # The sigmoid is TokenSpeed's math, not its libdevice call: a code may
-    # land one step off where the product sits on a rounding boundary.
+    # The gate / up sums add in another order than the regular GEMM's (scaled
+    # MFMA K steps on warp-group chains), and the sigmoid is TokenSpeed's
+    # math, not its libdevice call: a code may land one step off where the
+    # product sits on a rounding boundary.
     mismatch = (got_codes != h_codes.view(torch.uint8)).float().mean().item()
-    assert mismatch < 1e-3, mismatch
+    assert mismatch < 1e-2, mismatch
     assert (got_scales != h_scales.view(torch.uint8)).float().mean().item() < 1e-2
-    # The down projection of the kernel's own intermediate (its four
-    # warp-group chains add in another order than the regular GEMM's).
+    # The down projection of the kernel's own intermediate (its warp-group
+    # chains add in another order than the regular GEMM's).
     want = _regular_mm(
         got_codes.view(torch.float8_e4m3fn), got_scales.contiguous(), w2, w2_s
     )

@@ -136,42 +136,15 @@ def _stage_rows(
     ``GROUPS`` groups from column ``col0`` of 16 rows ``rows`` (``live`` of
     them), row-major ``ROW_BYTES`` codes and ``ROW_BYTES / 32`` exponents a
     row."""
-    GP: gl.constexpr = triton.next_power_of_2(GROUPS)
-    NW: gl.constexpr = gl.num_warps()
-    codes = codes.to(gl.pointer_type(gl.uint8), bitcast=True)
-    l3: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 4], [NW, 1, 1], [2, 1, 0])
-    g3 = gl.arange(0, GP, gl.SliceLayout(1, gl.SliceLayout(2, l3)))[:, None, None]
-    j3 = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, l3)))[None, None, :]
-    r3 = gl.convert_layout(rows, gl.SliceLayout(0, gl.SliceLayout(2, l3)))[
-        None, :, None
-    ]
-    lv = gl.convert_layout(live, gl.SliceLayout(0, gl.SliceLayout(2, l3)))[
-        None, :, None
-    ]
-    a = cdna4.buffer_load(
+    return shared.stage_steps(
         codes,
-        r3 * ROW_BYTES + col0 + g3 * 32 + j3,
-        mask=(g3 < GROUPS) & lv,
-        other=0,
-    )
-    l2: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [NW, 1], [1, 0])
-    g2 = gl.arange(0, GP, gl.SliceLayout(1, l2))[:, None]
-    r2 = gl.convert_layout(rows, gl.SliceLayout(0, l2))[None, :]
-    l2v = gl.convert_layout(live, gl.SliceLayout(0, l2))[None, :]
-    s = cdna4.buffer_load(
+        rows * ROW_BYTES + col0,
         scales,
-        r2 * (ROW_BYTES // 32) + col0 // 32 + g2,
-        mask=(g2 < GROUPS) & l2v,
-        other=127,
+        rows * (ROW_BYTES // 32) + col0 // 32,
+        live,
+        1,
+        GROUPS,
     )
-    flat2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    flat1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    a_smem = gl.allocate_shared_memory(gl.uint8, [GP * 16, 32], flat2)
-    s_smem = gl.allocate_shared_memory(gl.uint8, [GP * 16], flat1)
-    a_smem.store(gl.reshape(a, [GP * 16, 32]))
-    s_smem.store(gl.reshape(s, [GP * 16]))
-    gl.barrier()
-    return a_smem, s_smem
 
 
 @gluon.jit
@@ -187,13 +160,10 @@ def qkv_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     cb = task // SPLITS
     KS: gl.constexpr = H // SPLITS
     mfma: gl.constexpr = shared._mfma_layout(NW)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    bk = gl.arange(0, 32, gl.SliceLayout(1, dot_b))[:, None]
-    bn = cb * QKV_COLUMNS + gl.arange(0, QKV_COLUMNS, gl.SliceLayout(0, dot_b))[None, :]
     sbn = cb * QKV_COLUMNS + gl.arange(0, QKV_COLUMNS, gl.SliceLayout(0, mfma))
     wts = shared._issue_groups(
         ops.wqkv,
-        bn * H + s * KS + bk,
+        sbn * H + s * KS,
         ops.wqkv_s,
         sbn * (H // 32) + s * (KS // 32),
         QKV_COLUMNS,
@@ -408,13 +378,10 @@ def kv_stage(mb, row, ops, page_stride, pages, EPS: gl.constexpr, STAGE: gl.cons
 def wqb_weights(task, ops):
     """Issue the loads of wqb task ``task``'s weights (for :func:`wqb_stage`)."""
     mfma: gl.constexpr = shared._mfma_layout(gl.num_warps())
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    bk = gl.arange(0, 32, gl.SliceLayout(1, dot_b))[:, None]
-    bn = task * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, dot_b))[None, :]
     sbn = task * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, mfma))
     return shared._issue_groups(
         ops.wqb,
-        bn * Q_RANK + bk,
+        sbn * Q_RANK,
         ops.wqb_s,
         sbn * (Q_RANK // 32),
         COLUMNS,

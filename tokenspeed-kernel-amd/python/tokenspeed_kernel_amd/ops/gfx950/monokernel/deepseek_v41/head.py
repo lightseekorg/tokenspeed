@@ -216,14 +216,9 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     W: gl.constexpr = schedule.world(mb.plan)
     K: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
     mfma: gl.constexpr = shared._mfma_layout(NW)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    bk = gl.arange(0, 32, gl.SliceLayout(1, dot_b))[:, None]
     N: gl.constexpr = WOB_COLUMNS
-    bn = task * N + gl.arange(0, N, gl.SliceLayout(0, dot_b))[None, :]
     sbn = task * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
-    wts = shared._issue_groups(
-        ops.wob, bn * K + bk, ops.wob_s, sbn * (K // 32), N, K // 32
-    )
+    wts = shared._issue_groups(ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32)
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     mb.poll_flags("woqf", gl.arange(0, K // 32, lanes))
     gl.barrier()
