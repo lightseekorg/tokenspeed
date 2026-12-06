@@ -202,6 +202,91 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     assert transposed[:5].eq(1).all() and transposed[5:].eq(0).all()
 
 
+def _scrubbed_inputs(rows):
+    """A layer's scrubbed inputs: projection column views (q|k|v, f_a, beta)
+    around an unscrubbed gate, plus inputs of other widths, dtypes and ranks."""
+    projection = torch.randn(rows, 640, device="cuda", dtype=torch.bfloat16)
+    scrubbed = [
+        projection[:, :384],
+        projection[:, 512:528],
+        projection[:, 528:531],
+        torch.randn(rows, 7, device="cuda"),
+        torch.randn(rows, 4, 33, device="cuda", dtype=torch.bfloat16),
+        torch.ones(rows, device="cuda", dtype=torch.int32),
+    ]
+    return projection, scrubbed
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("past_programs", [False, True])
+def test_capacity_scrub_zeroes_exactly_the_padding_rows_of_every_input(
+    past_programs,
+):
+    """One scrub of several inputs zeroes each one's rows from the bound on,
+    bit for bit as a per-input masked fill, at every bound: none, one row,
+    mid-bucket, all but one, and all rows live. Past the program count, a
+    program zeroes several rows."""
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
+        _ZERO_ROWS_PROGRAMS_PER_SM,
+        _zero_rows_from,
+    )
+
+    programs = _ZERO_ROWS_PROGRAMS_PER_SM * current_platform().sm_count
+    rows = 2 * programs + 5 if past_programs else 7
+    for live in sorted({0, 1, rows // 2 + 3, rows - 1, rows}):
+        projection, scrubbed = _scrubbed_inputs(rows)
+        other_rows = torch.randn(rows + 5, 9, device="cuda")
+        transposed = torch.randn(12, rows, device="cuda").T
+        inputs = [*scrubbed, other_rows, transposed]
+        expected = [tensor.clone() for tensor in inputs]
+        for tensor in expected:
+            tensor[live:] = 0
+        # The gate and the columns past beta are no input: they keep every row.
+        expected_projection = projection.clone()
+        expected_projection[live:, :384] = 0
+        expected_projection[live:, 512:531] = 0
+        _zero_rows_from(torch.tensor([live], dtype=torch.int32, device="cuda"), *inputs)
+        for tensor, reference in zip(inputs, expected):
+            assert torch.equal(tensor, reference)
+        assert torch.equal(projection, expected_projection)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_captured_capacity_scrub_follows_the_refreshed_live_total():
+    """A captured scrub reads the bound at replay, so each refresh of the
+    retained shape moves the zeroed rows without recapture."""
+    retained = prepare_capacity_prefill_metadata(
+        _live_metadata([100] * 4, "cuda"),
+        512,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    projection, scrubbed = _scrubbed_inputs(512)
+    retained.scrub_padding(*scrubbed)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        retained.scrub_padding(scrubbed[0], None, *scrubbed[1:])
+    for lengths in ([128] * 4, [3, 2], [129, 130, 131], [1] * 4):
+        prepare_capacity_prefill_metadata(
+            _live_metadata(lengths, "cuda"),
+            512,
+            retained,
+            checkpoints=None,
+            allow_empty_slots=False,
+        )
+        projection.fill_(1)
+        for tensor in scrubbed[3:]:
+            tensor.fill_(1)
+        graph.replay()
+        live = sum(lengths)
+        for tensor in scrubbed:
+            assert tensor[:live].eq(1).all() and tensor[live:].eq(0).all()
+        assert projection[:, 384:512].eq(1).all() and projection[:, 531:].eq(1).all()
+
+
 def _kernel_test_utils():
     """tokenspeed-kernel's test helpers, for ``assert_no_triton_compile``."""
     import importlib.util
@@ -229,10 +314,12 @@ def test_capacity_scrub_compiles_nothing_new_across_forwards():
             checkpoints=None,
             allow_empty_slots=False,
         )
-        rows = torch.ones(bucket, 96, device="cuda", dtype=torch.bfloat16)
-        metadata.scrub_padding(rows)
+        # Column views of one projection, grouped in one launch as the KDA prologue scrubs them.
+        projection = torch.ones(bucket, 144, device="cuda", dtype=torch.bfloat16)
+        group = (projection[:, :96], projection[:, 96:128], projection[:, 128:])
+        metadata.scrub_padding(*group)
         live = sum(lengths)
-        assert rows[:live].eq(1).all() and rows[live:].eq(0).all()
+        assert projection[:live].eq(1).all() and projection[live:].eq(0).all()
 
     scrub([3], 8)
     with _kernel_test_utils().assert_no_triton_compile(_zero_rows_from_kernel):
@@ -261,7 +348,7 @@ def test_capacity_scrub_reaches_rows_past_int32_offsets():
     view = torch.as_strided(storage, (rows, 64), (row_stride, 1))
     view[-2:].fill_(1)
     storage[-row_stride + 64 :].fill_(7)
-    _zero_rows_from(view, torch.tensor([rows - 1], dtype=torch.int32, device="cuda"))
+    _zero_rows_from(torch.tensor([rows - 1], dtype=torch.int32, device="cuda"), view)
     assert view[-2].eq(1).all() and view[-1].eq(0).all()
     assert storage[-row_stride + 64 :].eq(7).all()
 
