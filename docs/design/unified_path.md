@@ -2895,12 +2895,15 @@ storage](cache-concepts.md#sparse-kv-offloading-and-physical-storage) for
 allocation and admission.
 
 At each sparse layer, `prepare_sparse_kv_access` returns the projection's
-compute write slots and publishes mapped attention reads. A declared
+compute write slots and publishes mapped attention reads (which custom sparse
+attention callers outside router leaf dispatch can retrieve via
+`offloads_sparse_kv` and `sparse_kv_read_indices`). A declared
 selection producer can call `prefetch_sparse_kv` for an offloaded consumer:
 current-slot preparation runs on the execution stream, the prefetch stream
 waits for it, and lookup plus swap-in record the field's `ready` event. The
-consumer's prepare joins that event. Inline resolve and prefetched resolve
-produce the same ordered selection mapping.
+consumer's prepare joins that event without re-seeding the prefetched field.
+Inline resolve and prefetched resolve produce the same ordered selection
+mapping.
 
 Verification supplies accepted input lengths directly to GPU writeback
 masking. The write stream waits for execution, copies accepted rows to Host
