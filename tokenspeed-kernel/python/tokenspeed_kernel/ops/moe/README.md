@@ -1068,6 +1068,45 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
 
+## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
+
+With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
+symmetric-buffer views of a launch (`MegaMoEStagingBuffers`): the FP8 codes,
+the routed experts' scales, the shared expert's scales laid out for the
+launch's BLOCK_M, and the routing weights and ids. Producers can write their
+outputs there instead of staging them: the shifted mHC join's FP8 quantize
+(`try_mhc_shifted_post_pre_norm_quantize_fp8(y_fp8_out=..., y_routed_sf_out=...,
+y_shared_sf_out=..., shared_sf_block_m=...)`, when the installed DeepGEMM
+`mega_mhc` takes these targets) and the fused router (`moe_topk(..., out=...)`
+with `deep_gemm_bf16_mega_gate`). The apply then takes `x_quantized` and stages
+only the routing (`stage_mega_moe_routing_inputs`, the staging kernel without
+its activation tiles), or nothing with `routing_staged=True`. Routing staging
+still maps EPLB's logical ids and counts their loads (`routing_prepared`), so
+staged routing excludes EPLB. Only uncaptured forwards stage directly: a padded
+graph replay needs the staging kernel to mask its filler rows. Warmup compiles
+the routing-only staging at every tile size.
+
+## Fused BF16 sqrt-softplus router (`deep_gemm_bf16_mega_gate`)
+
+`moe_topk(None, ..., "sqrt_softplus", "topk", hidden_states=..., gate_weight=...)`
+selects `deep_gemm_bf16_mega_gate` (`Priority.SPECIALIZED`) on SM100-family GPUs
+for contiguous BF16 inputs with `hidden % 256 == 0`, up to 512 experts in
+multiples of four, `top_k <= 32` and normalized weights. One DeepGEMM launch
+computes the router GEMM, selects with the correction bias (or `image_bias` on
+the rows `image_token_mask` marks), and normalizes and scales the unbiased
+`sqrt(softplus(logit))` scores. It writes FP32 weights and INT64 logical ids,
+into `out` when given; expert placement maps the ids afterwards.
+
+DeepGEMM caches one zeroed barrier per CUDA stream at the stream's first
+launch. That launch runs inside the runtime's persistent workspace region
+(`tokenspeed_kernel.workspace.persistent_workspace_region`), so the barrier
+keeps its address and zeros across a memory release, and a capture on a stream
+without an uncaptured launch first raises. Token counts are passed unpadded:
+DeepGEMM specializes only on the configuration its heuristic picks for a count,
+and `mega_gate_warmup_token_counts` mirrors that heuristic to return one count
+per configuration up to `MEGA_GATE_MAX_TOKENS` (65536). Larger batches take the
+unfused router (the kernel's `tokens_max` trait).
+
 ## Kimi-K3 TP8 decode chain (`_cute_dsl/k3_decode.py`)
 
 On Blackwell with one TP8 group shared by attention and MoE, a decode forward

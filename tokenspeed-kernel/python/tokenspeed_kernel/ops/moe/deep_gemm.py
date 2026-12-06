@@ -27,7 +27,7 @@ from dataclasses import dataclass, replace
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel.ops.moe import EplbDispatch
+from tokenspeed_kernel.ops.moe import EplbDispatch, MegaMoEStagingBuffers
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 # DeepGEMM implementation of the DeepSeek V4/V4.1 MegaMoE boundary.
 
 _HAS_DEEP_GEMM = platform.is_blackwell and has_optional_package("deep_gemm")
+_HAS_MEGA_GATE = False
 
 if _HAS_DEEP_GEMM:
     prepare_cuda_toolkit_env()
@@ -61,8 +62,16 @@ if _HAS_DEEP_GEMM:
         set_pdl,
     )
     from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (
+        stage_mega_moe_routing_inputs,
         stage_mxfp4_mega_moe_inputs,
     )
+    from tokenspeed_kernel.thirdparty.cuda.mega_gate import (
+        MEGA_GATE_MAX_TOKENS,
+        bf16_mega_gate,
+        is_bf16_mega_gate_available,
+    )
+
+    _HAS_MEGA_GATE = is_bf16_mega_gate_available()
 
 
 _MXFP4_BLOCK_SIZE = 32
@@ -388,6 +397,60 @@ def _warmup_m_values(max_tokens: int) -> list[int]:
     return sorted(values)
 
 
+def _check_staged_activations(
+    symm_buffer: object,
+    num_tokens: int,
+    hidden_size: int,
+    x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> None:
+    """Require ``x_quantized`` to be the symmetric buffer's input views."""
+    if len(x_quantized) != 3:
+        raise ValueError(
+            "DeepGEMM MegaMoE x_quantized must be (x_fp8, x_sf, shared_x_sf)"
+        )
+    x_fp8, x_sf, shared_x_sf = x_quantized
+    expected = (
+        (x_fp8, symm_buffer.x, (num_tokens, hidden_size), torch.float8_e4m3fn),
+        (x_sf, symm_buffer.x_sf, (num_tokens, hidden_size // 128), torch.int32),
+        (
+            shared_x_sf,
+            symm_buffer.shared_l1_acts_sf,
+            (num_tokens, hidden_size // 128),
+            torch.int32,
+        ),
+    )
+    for view, buffer, shape, dtype in expected:
+        if (
+            view.data_ptr() != buffer.data_ptr()
+            or tuple(view.shape) != shape
+            or view.stride() != buffer.stride()
+            or view.dtype != dtype
+        ):
+            raise ValueError(
+                "DeepGEMM MegaMoE x_quantized must be the symmetric buffer's "
+                "activation and scale views"
+            )
+
+
+def _check_staged_routing(
+    symm_buffer: object, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+) -> None:
+    """Require the routing to be the symmetric buffer's routing views."""
+    for view, buffer, dtype in (
+        (topk_weights, symm_buffer.topk_weights, torch.float32),
+        (topk_ids, symm_buffer.topk_idx, torch.int64),
+    ):
+        if (
+            view.data_ptr() != buffer.data_ptr()
+            or view.stride() != buffer.stride()
+            or view.dtype != dtype
+        ):
+            raise ValueError(
+                "Staged DeepGEMM MegaMoE routing must be the symmetric buffer's "
+                "topk_weights and topk_idx views"
+            )
+
+
 def _run_mega_moe(
     state: _DeepGemmMegaMoEState,
     symm_buffer: object,
@@ -398,9 +461,22 @@ def _run_mega_moe(
     activation_clamp: float | None,
     fast_math: bool,
     routing_prepared: tuple[EplbDispatch, torch.Tensor] | None,
+    *,
+    x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    routing_staged: bool,
 ) -> None:
-    """Stage ``x`` and its routing into the symmetric buffer and launch."""
+    """Stage ``x`` and its routing into the symmetric buffer and launch.
+
+    ``x_quantized`` holds the buffer's input views a producer already wrote
+    for ``x`` (``moe_prepare_mega_moe_staging_buffers``); then only the
+    routing is staged, or nothing when ``routing_staged`` says the router
+    wrote ``topk_weights`` and ``topk_ids`` as the buffer's routing views.
+    """
     num_tokens = x.shape[0]
+    if routing_staged and (x_quantized is None or routing_prepared is not None):
+        raise ValueError(
+            "Staged MegaMoE routing needs staged activations and no EPLB mapping"
+        )
     shared_x_sf = shared_block_m = None
     shared_kwargs = {}
     if state.num_shared_experts:
@@ -419,21 +495,40 @@ def _run_mega_moe(
             "shared_l1_weights": state.shared_l1_weights,
             "shared_l2_weights": state.shared_l2_weights,
         }
-    stage_mxfp4_mega_moe_inputs(
-        x,
-        topk_weights,
-        topk_ids,
-        symm_buffer.x[:num_tokens],
-        symm_buffer.x_sf[:num_tokens],
-        symm_buffer.topk_idx[:num_tokens],
-        symm_buffer.topk_weights[:num_tokens],
-        shared_x_sf,
-        shared_block_m,
-        # Every launch reads the pair, so warmup compiles the variant that
-        # captured graphs replay.
-        mega_moe_live_requests(x.device),
-        routing_prepared,
-    )
+    # Every launch reads the pair, so warmup compiles the variant that
+    # captured graphs replay.
+    live_requests = mega_moe_live_requests(x.device)
+    if x_quantized is None:
+        stage_mxfp4_mega_moe_inputs(
+            x,
+            topk_weights,
+            topk_ids,
+            symm_buffer.x[:num_tokens],
+            symm_buffer.x_sf[:num_tokens],
+            symm_buffer.topk_idx[:num_tokens],
+            symm_buffer.topk_weights[:num_tokens],
+            shared_x_sf,
+            shared_block_m,
+            live_requests,
+            routing_prepared,
+        )
+    else:
+        if shared_x_sf is None:
+            raise ValueError(
+                "Staged MegaMoE activations need a fused shared expert's scales"
+            )
+        _check_staged_activations(symm_buffer, num_tokens, x.shape[1], x_quantized)
+        if routing_staged:
+            _check_staged_routing(symm_buffer, topk_weights, topk_ids)
+        else:
+            stage_mega_moe_routing_inputs(
+                topk_weights,
+                topk_ids,
+                symm_buffer.topk_idx[:num_tokens],
+                symm_buffer.topk_weights[:num_tokens],
+                live_requests,
+                routing_prepared,
+            )
     fp8_fp4_mega_moe(
         output,
         state.l1_weights,
@@ -496,7 +591,20 @@ def _warmup_mega_moe_jit(
             activation_clamp,
             fast_math,
             routing_prepared,
+            x_quantized=None,
+            routing_staged=False,
         )
+        if state.num_shared_experts:
+            # Eager batches whose producer staged the activations stage only
+            # their routing; compile that variant's tile sizes too.
+            stage_mega_moe_routing_inputs(
+                topk_weights,
+                topk_ids,
+                symm_buffer.topk_idx[:num_tokens],
+                symm_buffer.topk_weights[:num_tokens],
+                mega_moe_live_requests(state.device),
+                routing_prepared,
+            )
 
     torch.cuda.synchronize()
 
@@ -624,7 +732,14 @@ if _HAS_DEEP_GEMM:
         do_finalize: bool,
         enable_pdl: bool,
         routing_prepared: tuple[EplbDispatch, torch.Tensor] | None = None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        routing_staged: bool = False,
     ) -> torch.Tensor:
+        """Run MegaMoE over ``x``'s precomputed routes.
+
+        ``x_quantized`` and ``routing_staged`` declare inputs a producer wrote
+        into the symmetric buffer's views (``_run_mega_moe``).
+        """
         if not do_finalize:
             raise ValueError("DeepGEMM MegaMoE requires complete finalization")
         if not isinstance(x, torch.Tensor):
@@ -662,7 +777,8 @@ if _HAS_DEEP_GEMM:
         )
         # Physical-ID callers share the warmed int32 input. EPLB staging reads
         # the router's logical IDs directly and widens the mapped slots on store.
-        if routing_prepared is None:
+        # Staged routing is the buffer's INT64 ids and is not read again.
+        if routing_prepared is None and not routing_staged:
             topk_ids = topk_ids.to(torch.int32)
         output = torch.empty_like(x, dtype=torch.bfloat16)
         _run_mega_moe(
@@ -675,8 +791,49 @@ if _HAS_DEEP_GEMM:
             None if w.swiglu_arg is None else w.swiglu_arg.limit,
             plan["fast_math"],
             routing_prepared,
+            x_quantized=x_quantized,
+            routing_staged=routing_staged,
         )
         return output
+
+    def _prepare_deep_gemm_mega_moe_staging_buffers(
+        plan: dict, w: torch.nn.Module, num_tokens: int
+    ) -> MegaMoEStagingBuffers | None:
+        """The symmetric-buffer views of a ``num_tokens`` launch, or None.
+
+        None when no shared expert runs in the launch (direct staging writes
+        its scales too) or the batch does not fit the buffer.
+        """
+        state = w._moe_backend_state
+        if not isinstance(state, _DeepGemmMegaMoEState):
+            raise TypeError("invalid DeepGEMM MegaMoE state")
+        max_num_tokens = plan["persistent_max_num_tokens_per_gpu"]
+        if not state.num_shared_experts or not 0 < num_tokens <= max_num_tokens:
+            return None
+        symm_buffer = _get_symm_buffer(
+            state=state,
+            process_group=plan.get("process_group"),
+            num_experts=w.num_experts,
+            top_k=w.top_k,
+            hidden_size=w.hidden_size,
+            intermediate_size=w.intermediate_size,
+            max_num_tokens=max_num_tokens,
+        )
+        return MegaMoEStagingBuffers(
+            x=symm_buffer.x[:num_tokens],
+            x_sf=symm_buffer.x_sf[:num_tokens],
+            shared_x_sf=symm_buffer.shared_l1_acts_sf[:num_tokens],
+            shared_block_m=get_block_m_for_mega_moe(
+                symm_buffer.group.size(),
+                symm_buffer.num_experts,
+                symm_buffer.num_max_tokens_per_rank,
+                num_tokens,
+                symm_buffer.num_topk,
+                symm_buffer.mma_type,
+            ),
+            topk_weights=symm_buffer.topk_weights[:num_tokens],
+            topk_idx=symm_buffer.topk_idx[:num_tokens],
+        )
 
     deep_gemm_mxfp4_mega_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]
         warmup_deep_gemm_mxfp4_mega_moe
@@ -684,3 +841,74 @@ if _HAS_DEEP_GEMM:
     deep_gemm_mxfp4_mega_moe_apply._tokenspeed_fuse_shared_expert = (  # type: ignore[attr-defined]
         fuse_deep_gemm_mxfp4_mega_moe_shared_expert
     )
+    deep_gemm_mxfp4_mega_moe_apply._tokenspeed_prepare_mega_moe_staging_buffers = (  # type: ignore[attr-defined]
+        _prepare_deep_gemm_mega_moe_staging_buffers
+    )
+
+
+if _HAS_MEGA_GATE:
+
+    @register_kernel(
+        "moe",
+        "router_topk",
+        name="deep_gemm_bf16_mega_gate",
+        solution="deep_gemm",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"nvidia"}),
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 9),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    gate_weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            # Warmup compiles every configuration up to this many tokens.
+            "tokens_max": frozenset({MEGA_GATE_MAX_TOKENS}),
+            "experts": frozenset(range(4, 513, 4)),
+            "hidden_alignment": frozenset({256}),
+            "top_k": frozenset(range(1, 33)),
+            "renormalize": frozenset({True}),
+            "routing_kind": frozenset({"plain", "bias"}),
+            "score_function": frozenset({"sqrt_softplus"}),
+            "supports_out": frozenset({False, True}),
+            "supports_image_bias": frozenset({False, True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def deep_gemm_bf16_mega_gate(
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        correction_bias: torch.Tensor | None,
+        hash_indices_table: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        routed_scaling_factor: float,
+        *,
+        image_bias: torch.Tensor | None = None,
+        image_token_mask: torch.Tensor | None = None,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 router GEMM and sqrt-softplus top-k in one DeepGEMM launch.
+
+        Returns FP32 weights and INT64 ids; ``out``, when given, is written
+        in place and returned (see ``bf16_mega_gate``).
+        """
+        if hash_indices_table is not None or input_ids is not None:
+            raise ValueError("deep_gemm_bf16_mega_gate does not route by hash")
+        return bf16_mega_gate(
+            hidden_states,
+            gate_weight,
+            top_k,
+            renormalize=renormalize,
+            routed_scaling_factor=routed_scaling_factor,
+            correction_bias=correction_bias,
+            image_bias=image_bias,
+            image_token_mask=image_token_mask,
+            out=out,
+        )

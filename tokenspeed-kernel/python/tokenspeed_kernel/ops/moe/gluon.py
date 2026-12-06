@@ -427,6 +427,8 @@ if platform.is_amd:
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
             "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -545,6 +547,8 @@ if platform.is_amd:
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
             "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -676,6 +680,8 @@ if platform.is_amd:
             "top_k": frozenset(range(1, 17)),
             "routing_kind": frozenset({"bias"}),
             "score_function": frozenset({"sigmoid"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
