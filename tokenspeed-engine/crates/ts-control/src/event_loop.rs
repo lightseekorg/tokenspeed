@@ -1627,6 +1627,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 total_pages,
                 self.config.kv_token_capacity,
             );
+            metrics.record_host_cache_blocks(
+                sizes.host_total_blocks,
+                sizes.host_free_blocks,
+                sizes.host_cached_entries,
+                sizes.host_pinned_entries,
+            );
             match self.outputs.role() {
                 crate::output::Role::Prefill => metrics.record_prefill_queues(
                     sizes.bootstrapping as i64,
@@ -1770,6 +1776,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// every rank, frozen or not: the attention-DP ranks forward in step,
     /// so their counts, and the steps that follow, stay rank-identical.
     fn note_forward(&mut self, forwarded: bool) -> Result<(), LoopError> {
+        if forwarded {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_target_forward_dispatch();
+            }
+        }
         if let Some(controller) = self.eplb.as_mut() {
             let before = controller.recording();
             let due = controller.note_round(forwarded);
@@ -4291,6 +4302,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            if let Some(metrics) = &self.metrics {
+                let prefill_requests = batch.num_extends as usize;
+                let prefill_tokens = batch.input_lengths[..prefill_requests]
+                    .iter()
+                    .map(|&length| i64::from(length))
+                    .sum();
+                metrics.record_forward_completed(
+                    prefill_requests,
+                    batch.request_ids.len() - prefill_requests,
+                    prefill_tokens,
+                );
+            }
             self.forwards_completed += 1;
             if self
                 .copies_confirmed_at

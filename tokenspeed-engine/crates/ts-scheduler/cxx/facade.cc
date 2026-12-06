@@ -565,6 +565,10 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
         .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .host_total_blocks = scheduler.HostPoolTotalBlocks(),
+        .host_free_blocks = scheduler.HostPoolFreeBlocks(),
+        .host_cached_entries = scheduler.HostPoolCachedBlocks(),
+        .host_pinned_entries = scheduler.HostPoolPinnedBlocks(),
     };
 }
 
