@@ -255,6 +255,41 @@ def test_prefill_scores(captured_logits, max_logits_bytes):
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
 
 
+def test_prefill_rows_count_nan_head_scores_as_zero():
+    # NaN UE8M0 scales (0xFF) for some keys and for one query head: those head
+    # scores add zero to their rows' logits, as negative ones do.
+    torch.manual_seed(4)
+    pages, rows, tokens = 8, 512, 16
+    plane, keys = _random_plane(pages)
+    page_bytes = plane.view(-1, _PAGE * 68)
+    for slot in (5, 100, 333):
+        base = _PAGE * 64 + 4 * (slot % _PAGE)
+        page_bytes[slot // _PAGE, base : base + 4] = 0xFF
+        keys[slot] = float("nan")
+    workspace = torch.randperm(pages * _PAGE, device="cuda")[:rows]
+    q, q_scales, values = _mxfp4_query(tokens)
+    q_scales.view(torch.uint8).view(tokens, 32, -1)[3, 7] = 0xFF
+    values[3, 7] = float("nan")
+    weights = torch.rand(tokens, 32, device="cuda")
+    starts = torch.zeros(tokens, device="cuda", dtype=torch.int32)
+    ends = torch.full((tokens,), rows, device="cuda", dtype=torch.int32)
+    logits = owned_rows_logits.launch_gluon_dsa_prefill_rows_logits_gfx1250(
+        q,
+        q_scales,
+        weights,
+        plane,
+        workspace,
+        starts,
+        ends,
+        page_size=_PAGE,
+        softmax_scale=_SCALE,
+    )
+    dots = torch.einsum("thd,nd->thn", values, keys[workspace]).nan_to_num(nan=0.0)
+    want = _SCALE * (torch.relu(dots) * weights[:, :, None]).sum(1)
+    assert torch.isfinite(logits).all()
+    _assert_scores(logits, want)
+
+
 # KVP's owned pages: single rows, and MTP verify groups of six (and eight)
 # whose rows see one more key each.
 @pytest.mark.parametrize(
