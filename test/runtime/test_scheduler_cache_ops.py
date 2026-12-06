@@ -24,12 +24,15 @@ rank-sync payload, and the retraction and prefetch fields of ``make_config``."""
 
 from __future__ import annotations
 
+from test.ci_system.ci_register import register_cuda_ci
 from test.l3_test_utils import storage_ops, storage_scheduler
 from types import SimpleNamespace
 
 import pytest
 
-ts = pytest.importorskip("tokenspeed_scheduler")
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+ts = pytest.importorskip("tokenspeed_engine.scheduler")
 
 from tokenspeed.runtime.cache.transfer.ops import (  # noqa: E402
     CacheTransfer,
@@ -76,6 +79,10 @@ def wire(monkeypatch):
             StorageGetOp=ts.Cache.StorageGetOp,
             StoragePutOp=ts.Cache.StoragePutOp,
             StorageCancelOp=ts.Cache.StorageCancelOp,
+            DiskOp=ts.Cache.DiskOp,
+            SharedL2ReleaseOp=ts.Cache.SharedL2ReleaseOp,
+            SharedL2WriteOp=ts.Cache.SharedL2WriteOp,
+            SharedL2TouchOp=ts.Cache.SharedL2TouchOp,
         ),
     )
 
@@ -122,7 +129,9 @@ def test_plan_adapter_passes_l2_batches_and_expands_snapshot_batches(wire):
         ]
     )
 
-    ops = cache_ops_from_plan(plan).device
+    ops = cache_ops_from_plan(
+        plan, request_admission={"a": 1, "b": 2}.__getitem__
+    ).device
 
     assert ops[0] is write_back and ops[3] is load_back
     assert ops[1] == SnapshotOp(
@@ -134,10 +143,16 @@ def test_plan_adapter_passes_l2_batches_and_expands_snapshot_batches(wire):
             CacheTransfer(0, 3, 7, "", 0),
             CacheTransfer(1, 1, 2, "", 0),
         ),
+        admission_id=1,
     )
     # A victim whose every page went to L2 images its slot state alone.
     assert ops[2] == SnapshotOp(
-        op_id=5, request_id="b", request_pool_index=2, snapshot_slot=1, transfers=()
+        op_id=5,
+        request_id="b",
+        request_pool_index=2,
+        snapshot_slot=1,
+        transfers=(),
+        admission_id=2,
     )
     assert ops[4] == RestoreOp(
         op_id=6,
@@ -150,33 +165,88 @@ def test_plan_adapter_passes_l2_batches_and_expands_snapshot_batches(wire):
             CacheTransfer(1, 2, 4, "", 0),
         ),
         source_tier=(HostTier.L2, HostTier.SNAPSHOT_POOL, HostTier.SNAPSHOT_POOL),
+        admission_id=1,
     )
-    assert cache_ops_from_plan(SimpleNamespace(cache=[])).device == ()
+    assert (
+        cache_ops_from_plan(
+            SimpleNamespace(cache=[]), request_admission={"a": 1, "b": 2}.__getitem__
+        ).device
+        == ()
+    )
 
 
 def test_plan_adapter_rejects_ragged_batches_and_unknown_kinds(wire):
     with pytest.raises(ValueError, match="ragged _SnapshotBatch batch"):
         cache_ops_from_plan(
-            SimpleNamespace(cache=[_snapshot_batch(snapshot_slots=[0])])
+            SimpleNamespace(cache=[_snapshot_batch(snapshot_slots=[0])]),
+            request_admission={"a": 1, "b": 2}.__getitem__,
         )
     with pytest.raises(ValueError, match="ragged cache operation 4"):
         cache_ops_from_plan(
-            SimpleNamespace(cache=[_snapshot_batch(dst_pages=[[7], []])])
+            SimpleNamespace(cache=[_snapshot_batch(dst_pages=[[7], []])]),
+            request_admission={"a": 1, "b": 2}.__getitem__,
         )
     with pytest.raises(ValueError, match="ragged cache operation 6"):
         cache_ops_from_plan(
-            SimpleNamespace(cache=[_restore_batch(source_tiers=[[0, 1]])])
+            SimpleNamespace(cache=[_restore_batch(source_tiers=[[0, 1]])]),
+            request_admission={"a": 1, "b": 2}.__getitem__,
         )
     with pytest.raises(ValueError):
         cache_ops_from_plan(
-            SimpleNamespace(cache=[_restore_batch(source_tiers=[[0, 1, 7]])])
+            SimpleNamespace(cache=[_restore_batch(source_tiers=[[0, 1, 7]])]),
+            request_admission={"a": 1, "b": 2}.__getitem__,
         )
     with pytest.raises(TypeError, match="unsupported cache op kind: str"):
-        cache_ops_from_plan(SimpleNamespace(cache=["op"]))
+        cache_ops_from_plan(
+            SimpleNamespace(cache=["op"]),
+            request_admission={"a": 1, "b": 2}.__getitem__,
+        )
+
+
+def test_plan_adapter_leaves_a_shared_l2_pools_commands_to_the_host():
+    scheduler = ts.Scheduler(_pool_config())
+    spec = ts.RequestSpec()
+    spec.request_id = "r"
+    spec.tokens = list(range(1, 8))
+    scheduler.submit_requests([spec])
+    [lookup] = scheduler.start_shared_l2_lookups()
+    # The pool holds the prompt's first two pages.
+    slots = [
+        ((0, 0, page_hash, 0), 0, 11 + i) for i, page_hash in enumerate(lookup[1][:2])
+    ]
+    assert (
+        len(scheduler.apply_shared_l2_answers([(lookup[0], 7, 4, 4, None, slots)])) == 2
+    )
+
+    # The load-back from the proxy blocks is the device's.
+    plan = scheduler.next_execution_plan()
+    ops = cache_ops_from_plan(plan, request_admission={}.__getitem__)
+    [load_back] = ops.device
+    assert type(load_back).__name__ == "LoadBackOp"
+    assert ops.storage == ()
+
+    # The release of the answer's ticket and the write of what the prompt
+    # computed are the pool client's: the adapter passes them to no one, and
+    # the host's loop reads them from the plan.
+    event = ts.ExecutionEvent()
+    event.add_event(ts.Cache.LoadBackDoneEvent(load_back.op_ids[0]))
+    scheduler.advance(event)
+    plan = scheduler.next_execution_plan()
+    assert [type(op).__name__ for op in plan.cache] == [
+        "SharedL2ReleaseOp",
+        "SharedL2WriteOp",
+    ]
+    assert cache_ops_from_plan(plan, request_admission={}.__getitem__) == ((), ())
 
 
 @pytest.mark.parametrize(
-    "kind", ["WriteBackDoneEvent", "SnapshotDoneEvent", "RestoreDoneEvent"]
+    "kind",
+    [
+        "WriteBackDoneEvent",
+        "SnapshotDoneEvent",
+        "RestoreDoneEvent",
+        "StateCommitDoneEvent",
+    ],
 )
 def test_cache_acks_become_the_payload_the_host_reads(kind):
     event = getattr(ts.Cache, kind)()
@@ -192,20 +262,50 @@ def test_load_back_acks_become_payloads():
 
 def _config(**overrides):
     fields = dict(
+        prefix_cache_evict_policy="lru",
+        prefix_cache_gds_prefill_cost=None,
+        prefix_cache_gds_disk_block_costs=(),
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,
+        max_resident_requests=8,
         prefix_granularity=2,
         num_host_pages=0,
         disable_l2_cache=True,
         enable_l3_storage=False,
         role="fused",
         num_snapshot_pages=1,
+        host_group_packing=(),
         max_retracted_requests=0,
+        host_write_policy="write_through",
+        prefill_decode_interval=0,
+        prefill_decode_min_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
         storage_config=None,
+        num_disk_pages=0,
+        disk_config=None,
     )
     fields.update(overrides)
     return make_config(**fields)
+
+
+def _pool_config():
+    return _config(
+        num_host_pages=65,
+        disable_l2_cache=False,
+        host_group_packing=(1,),
+        cache_groups=[ts.CacheGroupConfig("full", 2, 32, ts.AttnKind.Full)],
+        shared_l2_config=ts.SharedL2Config(
+            max_writes_in_flight=2, max_keys_per_write=8
+        ),
+    )
+
+
+def test_make_config_makes_the_host_tier_a_shared_l2_pools_proxy():
+    assert _config().shared_l2_config is None
+    limits = _pool_config().shared_l2_config
+    assert (limits.max_writes_in_flight, limits.max_keys_per_write) == (2, 8)
 
 
 def test_make_config_states_the_snapshot_pool_on_every_role():
@@ -243,6 +343,7 @@ def test_make_config_requires_storage_limits_exactly_with_l3():
         _config(num_host_pages=8, disable_l2_cache=False, enable_l3_storage=True)
     config = _config(
         num_host_pages=8,
+        host_group_packing=(1,),
         disable_l2_cache=False,
         enable_l3_storage=True,
         storage_config=limits,
@@ -263,7 +364,9 @@ def test_make_config_requires_storage_limits_exactly_with_l3():
 
 def test_cache_plan_keeps_storage_cancel_before_the_next_query():
     scheduler = storage_scheduler()
-    first = cache_ops_from_plan(scheduler.next_execution_plan())
+    first = cache_ops_from_plan(
+        scheduler.next_execution_plan(), request_admission={"a": 1, "b": 2}.__getitem__
+    )
     assert first.device == () and len(first.storage) == 1
     original = first.storage[0]
     assert isinstance(original, ts.Cache.StorageQueryOp)
@@ -275,7 +378,9 @@ def test_cache_plan_keeps_storage_cancel_before_the_next_query():
     request.request_id = "next"
     request.tokens = [5, 6, 7, 8]
     scheduler.submit_requests([request])
-    prepared = cache_ops_from_plan(scheduler.next_execution_plan())
+    prepared = cache_ops_from_plan(
+        scheduler.next_execution_plan(), request_admission={"a": 1, "b": 2}.__getitem__
+    )
     assert prepared.device == ()
     assert [op.kind for op in prepared.storage] == [
         ts.StorageKind.Cancel,
@@ -283,3 +388,13 @@ def test_cache_plan_keeps_storage_cancel_before_the_next_query():
     ]
     assert prepared.storage[0].op_id == original.op_id
     assert prepared.storage[1].op_id > original.op_id
+
+
+@pytest.mark.parametrize("cap", [None, 0, 1, 64, 2**31 - 1])
+def test_make_config_preserves_optional_forced_cap_exactly(cap):
+    # Validation belongs to ServerArgs/native scheduler. This adapter must not
+    # turn the invalid explicit zero into the valid unlimited None value.
+    config = _config(
+        debug_force_retraction_interval=3, debug_force_retraction_max_per_request=cap
+    )
+    assert config.debug_force_retraction_max_per_request == cap

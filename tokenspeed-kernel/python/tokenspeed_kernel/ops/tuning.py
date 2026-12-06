@@ -23,16 +23,22 @@
 from __future__ import annotations
 
 import contextlib
+import csv
+import functools
 import hashlib
+import importlib.metadata
 import json
 import logging
 import os
+import sys
 import tempfile
 from collections.abc import Generator
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 
 import torch.distributed as dist
+from tokenspeed_kernel.platform import current_platform
 
 try:
     import flashinfer.autotuner as _autotuner
@@ -42,6 +48,7 @@ except ImportError:
 __all__ = [
     "autotune",
     "autotune_cache_path",
+    "extra_warmup_forward_rows",
     "get_autotune_max_num_tokens",
     "is_autotuning",
     "is_warming_up",
@@ -57,10 +64,33 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS = 8192
 _AUTOTUNE_CACHE_DIR_ENV = "TOKENSPEED_FLASHINFER_AUTOTUNE_CACHE_DIR"
+# Installer and bytecode files inside *.dist-info / site-packages that vary per
+# host or across restarts (e.g. uv_cache.json install timestamps, direct_url.json
+# host-specific wheel paths, *.pyc) without changing the installed package's
+# code or binaries.
+_EPHEMERAL_RECORD_NAMES = frozenset(
+    {"RECORD", "INSTALLER", "REQUESTED", "uv_cache.json", "direct_url.json"}
+)
 
 _autotune_max_num_tokens = _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS
 _autotune_process_group: dist.ProcessGroup | None = None
 _warmup_enabled: ContextVar[bool] = ContextVar("kernel_warmup_enabled", default=False)
+
+# A max-budget forward does not reach gfx950's small-row GEMV and gather
+# families: one, two and four rows, one 16-row tile, and several tiles.
+_CDNA4_EXTRA_WARMUP_FORWARD_ROWS = (1, 2, 4, 16, 128)
+
+# These token-row GEMMs use native input-derived buckets. Small-M BF16 has
+# its own bounded discovery, while MoE already receives the token ceiling.
+_TOKEN_GEMMS = frozenset(
+    {
+        "mxfp8_gemm",
+        "fp8_gemm",
+        "fp4_gemm",
+        "bf16_fp4_cute_dsl_sm100_gemm",
+        "nvfp4_gemm_swiglu_nvfp4_quant",
+    }
+)
 
 
 @contextlib.contextmanager
@@ -89,6 +119,59 @@ def is_warming_up() -> bool:
     return _warmup_enabled.get()
 
 
+def extra_warmup_forward_rows(max_rows: int) -> tuple[int, ...]:
+    """Return extra platform row counts below an already-warmed full-budget size.
+
+    ``max_rows`` is an exclusive bound: the caller separately runs a
+    full-budget forward at that row count. The result contains only smaller
+    row classes that need eager warmup, and is empty off CDNA4.
+    """
+    if not current_platform().is_cdna4:
+        return ()
+    return tuple(rows for rows in _CDNA4_EXTRA_WARMUP_FORWARD_ROWS if rows < max_rows)
+
+
+@functools.cache
+def _gemm_tuning_config(config, num_tokens: int):
+    """Cover num_tokens with generated buckets; preserve explicit buckets."""
+    (spec,) = config.dynamic_tensor_specs
+    if not callable(spec.gen_tuning_buckets):
+        # Explicit native buckets (including an enclosing TS scope) own
+        # their range. FlashInfer context overrides are applied later.
+        return config
+    # Include the enclosing bucket for non-bucket capacities. Keep the
+    # serving mapper and every scale/output/workspace constraint unchanged.
+    buckets = tuple(spec.gen_tuning_buckets(spec.map_to_tuning_buckets(num_tokens)))
+    return replace(
+        config,
+        dynamic_tensor_specs=(replace(spec, gen_tuning_buckets=buckets),),
+    )
+
+
+@contextlib.contextmanager
+def _gemm_token_buckets():
+    """Expose the startup token capacity when a supported GEMM is dispatched."""
+    AutoTuner = _autotuner.AutoTuner
+    original_choose = AutoTuner.choose_one
+    capacity = get_autotune_max_num_tokens()
+
+    def choose(tuner, custom_op, runners, tuning_config, inputs, **kwargs):
+        if custom_op in _TOKEN_GEMMS and tuner.is_tuning_mode:
+            (spec,) = tuning_config.dynamic_tensor_specs
+            rows = inputs[spec.input_idx[0]].shape[spec.dim_idx[0]]
+            # Never shrink the native coverage of an encountered larger input.
+            tuning_config = _gemm_tuning_config(tuning_config, max(capacity, int(rows)))
+        return original_choose(
+            tuner, custom_op, runners, tuning_config, inputs, **kwargs
+        )
+
+    AutoTuner.choose_one = choose
+    try:
+        yield
+    finally:
+        AutoTuner.choose_one = original_choose
+
+
 @contextlib.contextmanager
 def _reuse_autotune_cache():
     """Reuse serving entries while preserving explicit cache lookup policies."""
@@ -108,6 +191,8 @@ def _reuse_autotune_cache():
         inputs=None,
         *,
         require_profiling_policy: bool = False,
+        profiling_candidates=None,
+        validation_profile=None,
     ):
         with tuner._lock:
             # FI 0.7 skips persisted entries for cold-L2 tuning. Use serving
@@ -125,6 +210,8 @@ def _reuse_autotune_cache():
                     tuning_config,
                     inputs=inputs,
                     require_profiling_policy=require_profiling_policy,
+                    profiling_candidates=profiling_candidates,
+                    validation_profile=validation_profile,
                 )
             finally:
                 tuner.is_tuning_mode = was_tuning
@@ -205,6 +292,138 @@ def _ep_moe_candidates():
         AutoTuner.choose_one = original_choose
 
 
+def _is_ephemeral_record_path(rel_path: str) -> bool:
+    normalized = rel_path.replace("\\", "/")
+    parts = normalized.split("/")
+    name = parts[-1]
+    if (
+        len(parts) >= 2
+        and parts[-2].endswith(".dist-info")
+        and name in _EPHEMERAL_RECORD_NAMES
+    ):
+        return True
+    # Rows escaping site-packages (../../../bin/<script>) are installer-generated
+    # entry-point scripts whose shebang embeds the venv's absolute interpreter
+    # path, varying with the install prefix.
+    if parts[0] == "..":
+        return True
+    return name.endswith((".pyc", ".pyo")) or "__pycache__" in parts
+
+
+@functools.cache
+def _stable_package_record_digest(pkg_name: str, expected_version: str) -> str | None:
+    """Hash a distribution's ``RECORD`` entries excluding ephemeral files.
+
+    Tradeoff: this trusts the wheel installer's ``RECORD`` metadata rather than
+    re-hashing installed files on disk, so an in-place edit under
+    ``site-packages`` that leaves ``RECORD`` unchanged will not invalidate the
+    autotune cache. That is acceptable for a tactic cache keyed on wheel
+    installs; installs whose ``RECORD`` carries no content hashes fall back to
+    FlashInfer's original token.
+
+    Returns ``None`` when the distribution is missing, its version disagrees,
+    or its ``RECORD`` carries no content hashes, so callers keep FlashInfer's
+    original token unchanged.
+    """
+    try:
+        dist_info = importlib.metadata.distribution(pkg_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    if dist_info.version != expected_version:
+        return None
+    record_text = dist_info.read_text("RECORD")
+    if not record_text:
+        return None
+    kept_lines: list[str] = []
+    has_content_hash = False
+    for row in csv.reader(record_text.splitlines()):
+        if not row:
+            continue
+        rel_path = row[0].strip()
+        if not rel_path or _is_ephemeral_record_path(rel_path):
+            continue
+        digest = row[1].strip() if len(row) > 1 else ""
+        size = row[2].strip() if len(row) > 2 else ""
+        if digest:
+            has_content_hash = True
+        kept_lines.append(f"{rel_path},{digest},{size}")
+    if not kept_lines or not has_content_hash:
+        return None
+    kept_lines.sort()
+    return hashlib.sha256("\n".join(kept_lines).encode("utf-8")).hexdigest()[:16]
+
+
+def _stable_cutlass_dsl_version(raw_value: str) -> str:
+    """Stabilize ``cutlass_dsl_version`` against ephemeral dist-info files.
+
+    FlashInfer hashes installed package files into semicolon-separated
+    ``<pkg>==<ver>:<hash>`` entries. Ephemeral files such as ``uv_cache.json``
+    (per-host ``uv`` install timestamps) or newly generated ``*.pyc`` bytecode
+    cause identical multi-node wheel installs or restarts to miss the cache.
+    Replace each package's hash with a deterministic digest over its non-ephemeral
+    ``RECORD`` entries so real package or file changes still invalidate caches.
+    """
+    parts: list[str] = []
+    for entry in raw_value.split(";"):
+        spec, sep, _raw_hash = entry.partition(":")
+        if not sep or "==" not in spec:
+            parts.append(entry)
+            continue
+        pkg_name, version = spec.split("==", 1)
+        stable_digest = _stable_package_record_digest(pkg_name.strip(), version.strip())
+        if stable_digest is None:
+            parts.append(entry)
+        else:
+            parts.append(f"{spec}:{stable_digest}")
+    return ";".join(parts)
+
+
+def _stable_autotune_metadata(metadata: dict[str, object]) -> dict[str, object]:
+    if not isinstance(metadata, dict):
+        return metadata
+    raw_dsl = metadata.get("cutlass_dsl_version")
+    if not isinstance(raw_dsl, str) or not raw_dsl:
+        return metadata
+    stable_dsl = _stable_cutlass_dsl_version(raw_dsl)
+    if stable_dsl == raw_dsl:
+        return metadata
+    updated = dict(metadata)
+    updated["cutlass_dsl_version"] = stable_dsl
+    return updated
+
+
+@contextlib.contextmanager
+def _stable_flashinfer_metadata(tuner) -> Generator[None]:
+    """Stabilize FlashInfer's private ``_collect_metadata`` during cache save/load.
+
+    Temporary shim until upstream FlashInfer excludes ephemeral installer and
+    bytecode files (``uv_cache.json``, ``INSTALLER``, ``*.pyc``) from its
+    environment hash.
+    """
+    modules = []
+    seen_ids: set[int] = set()
+    for mod in (_autotuner, sys.modules.get(type(tuner).__module__)):
+        if mod is None or id(mod) in seen_ids:
+            continue
+        if callable(getattr(mod, "_collect_metadata", None)):
+            modules.append((mod, mod._collect_metadata))
+            seen_ids.add(id(mod))
+    if not modules:
+        yield
+        return
+    try:
+        for mod, original in modules:
+            mod._collect_metadata = (
+                lambda *args, orig=original, **kwargs: _stable_autotune_metadata(
+                    orig(*args, **kwargs)
+                )
+            )
+        yield
+    finally:
+        for mod, original in modules:
+            mod._collect_metadata = original
+
+
 def autotune_cache_path(cache_key: dict[str, object]) -> str | None:
     """Build a cache path from model/layout facts and FlashInfer metadata.
 
@@ -219,7 +438,7 @@ def autotune_cache_path(cache_key: dict[str, object]) -> str | None:
 
     payload = {
         "config": cache_key,
-        "environment": _autotuner._collect_metadata(),
+        "environment": _stable_autotune_metadata(_autotuner._collect_metadata()),
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -232,7 +451,7 @@ def autotune_cache_path(cache_key: dict[str, object]) -> str | None:
 
 
 def set_autotune_max_num_tokens(num_tokens: int) -> None:
-    """Set the token count MoE tuning buckets are generated up to.
+    """Set the token ceiling for MoE and token-row GEMM tuning buckets.
 
     Call once at startup, before :func:`autotune` is first entered. The value must stay
     constant for the process lifetime: flashinfer builds the bucket *mapper*
@@ -241,19 +460,17 @@ def set_autotune_max_num_tokens(num_tokens: int) -> None:
     resolve to the wrong bucket.
 
     Args:
-        num_tokens: Largest token count a single forward can carry (the
-            runtime's ``chunked_prefill_size``). Raised to flashinfer's own
-            default floor when smaller.
+        num_tokens: Token ceiling supplied by the runtime at startup.
     """
     global _autotune_max_num_tokens
-    _autotune_max_num_tokens = max(int(num_tokens), _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS)
+    _autotune_max_num_tokens = int(num_tokens)
 
 
 def get_autotune_max_num_tokens() -> int:
-    """Token count MoE tuning buckets are generated up to.
+    """Token ceiling for MoE and token-row GEMM tuning buckets.
 
     Returns:
-        The value set by :func:`set_autotune_max_num_tokens`, or the default floor.
+        The configured token ceiling, or the default before startup configuration.
     """
     return _autotune_max_num_tokens
 
@@ -269,7 +486,9 @@ def autotune(
 
     Kernels invoked inside the block profile their candidate tactics and cache
     the winner per shape bucket; outside it they are a cache lookup with a
-    heuristic fallback. A no-op when the tuning backend is unavailable.
+    heuristic fallback. Token-row GEMMs expose the configured capacity even
+    when their first input is small. Explicit buckets still take precedence.
+    A no-op when the tuning backend is unavailable.
 
     Args:
         tune_mode: Profile missing configs when true; lookup only when false.
@@ -286,14 +505,26 @@ def autotune(
     if tune_mode:
         # FI 0.6.18: TGV tactics 16-28 are 2-CTA and can fail during replay.
         # The heuristic uses 1-CTA tactic 1. Keep this blocklist after tuning.
+        # It binds FI's tuner only. FI 0.7.2.post1 runs TGV as a CuTe DSL
+        # rewrite of that C++ kernel, and mm() launches three of its 2-CTA
+        # tiles directly for decode GEMMs on small weights (README "Decode
+        # GEMMs on small weights" in ops/gemm); test_bf16_tgv_decode_gemm.py
+        # replays them from captured graphs, alone and in a chain of PDL
+        # kernels.
         tuner = _autotuner.AutoTuner.get()
         tuner._blocklist._invalid.setdefault("bf16_gemm::TGVRunner", set()).update(
             range(16, 29)
         )
     candidates = _ep_moe_candidates() if tune_mode else contextlib.nullcontext()
     cache = _reuse_autotune_cache() if tune_mode else contextlib.nullcontext()
-    with cache, candidates, _autotuner.autotune(
-        tune_mode, tuning_buckets=tuning_buckets, round_up=round_up
+    gemms = _gemm_token_buckets() if tune_mode else contextlib.nullcontext()
+    with (
+        cache,
+        candidates,
+        gemms,
+        _autotuner.autotune(
+            tune_mode, tuning_buckets=tuning_buckets, round_up=round_up
+        ),
     ):
         yield
 
@@ -419,7 +650,10 @@ def load_autotune_cache(
         if payload is not None:
             try:
                 # All ranks load the broadcast bytes; a rewrite cannot split them.
-                with tempfile.NamedTemporaryFile() as tmp:
+                with (
+                    _stable_flashinfer_metadata(tuner),
+                    tempfile.NamedTemporaryFile() as tmp,
+                ):
                     tmp.write(payload)
                     tmp.flush()
                     loaded = bool(tuner.load_configs(tmp.name))
@@ -458,8 +692,12 @@ def save_autotune_cache(
         return False
     payload = None
     try:
-        with tempfile.NamedTemporaryFile() as tmp:
-            _autotuner.AutoTuner.get().save_configs(tmp.name)
+        tuner = _autotuner.AutoTuner.get()
+        with (
+            _stable_flashinfer_metadata(tuner),
+            tempfile.NamedTemporaryFile() as tmp,
+        ):
+            tuner.save_configs(tmp.name)
             payload = Path(tmp.name).read_bytes()
     except Exception:
         logger.warning(f"Could not save FlashInfer cache {path}", exc_info=True)

@@ -28,6 +28,30 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexGeometry, IndexMetadata
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+
+def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
+    if cache_2d.ndim != 2 or cache_2d.dtype != torch.uint8:
+        raise ValueError(
+            "index_k_cache must be a 2-D uint8 page matrix, got "
+            f"{tuple(cache_2d.shape)} {cache_2d.dtype}"
+        )
+    if page_size <= 0 or cache_2d.shape[1] % page_size != 0:
+        raise ValueError(
+            "index-K cache row size must be divisible by page_size, got "
+            f"shape={tuple(cache_2d.shape)}, page_size={page_size}"
+        )
+    return cache_2d.shape[1] // page_size
+
+
+def _mxfp4_cache_view(cache_2d: torch.Tensor, page_size: int) -> torch.Tensor:
+    row_bytes = _cache_row_bytes(cache_2d, page_size)
+    return torch.as_strided(
+        cache_2d,
+        (cache_2d.shape[0], page_size, 1, row_bytes),
+        (cache_2d.stride(0), row_bytes, row_bytes, 1),
+    )
 
 
 @triton.jit(
@@ -83,7 +107,7 @@ def clean_logits_and_block_max(
 ):
     """Return fully cleaned logits, aligned eight-row maxima and block ends.
 
-    FP32 values and integer lengths follow the internal clean_logits contract;
+    FP32/BF16 values and integer lengths follow the internal clean_logits contract;
     table is the original logical page table (None for unpaged input). Invalid
     pages and future positions are -inf. Both output matrices, including their
     alignment tails, are completely initialized. The newest visible block is
@@ -98,13 +122,13 @@ def clean_logits_and_block_max(
         or values.shape[0] != lengths.numel()
         or values.shape[1] < capacity
         or values.stride(1) != 1
-        or values.dtype != torch.float32
+        or values.dtype not in (torch.float32, torch.bfloat16)
     ):
-        raise RuntimeError("DeepGEMM returned incompatible FP32 score geometry")
+        raise RuntimeError("DeepGEMM returned incompatible score geometry")
     alignment = input_alignment // 4
     stride = triton.cdiv(triton.cdiv(capacity, 8), alignment) * alignment
     cleaned = torch.empty(
-        (values.shape[0], capacity), device=values.device, dtype=torch.float32
+        (values.shape[0], capacity), device=values.device, dtype=values.dtype
     )
     blocks = torch.empty(
         (values.shape[0], stride), device=values.device, dtype=torch.float32
@@ -301,6 +325,12 @@ def _warmup_sparse_mqa(api, blocks, device, enable_pdl):
     )
 
 
+def _sparse_blocks(count: int) -> int:
+    """Native sparse block slots for count candidates: DeepSelect-aligned rows."""
+    alignment = deep_select_alignment()[0] // 2
+    return triton.cdiv(count, alignment // 8) * (alignment // 8)
+
+
 def _sparse_candidate_scores(
     queries: tuple[torch.Tensor, torch.Tensor],
     weights: torch.Tensor,
@@ -326,11 +356,95 @@ def _sparse_candidate_scores(
     fit return zero valid logits and submit no scoring work, using live GPU
     lengths. Only the selected set is meaningful for those rows.
     """
+    scores, ends, normalized = _sparse_candidate_logits(
+        queries,
+        weights,
+        cache,
+        page_table,
+        visible,
+        candidates,
+        api,
+        skip_score_topk=skip_score_topk,
+        index_metadata=index_metadata,
+    )
+    tokens, count = candidates.shape
+    width = _sparse_blocks(count) * 8
+    _mask_candidate_logits[(tokens, triton.cdiv(width, 1024))](
+        scores,
+        ends,
+        scores.stride(0),
+        width,
+        skip_score_topk,
+        1024,
+    )
+    return scores, ends, normalized
+
+
+def _sparse_candidate_logits(
+    queries: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    visible: torch.Tensor,
+    candidates: torch.Tensor,
+    api: object,
+    *,
+    skip_score_topk: int,
+    index_metadata: IndexMetadata | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """_sparse_candidate_scores without its candidate mask.
+
+    Only [0, end) of a row whose candidate end exceeds skip_score_topk holds
+    logits; the rest of it, and every row whose pool fits skip_score_topk, is
+    left as the native scorer wrote it (possibly uninitialized). The consumer
+    selects a fitting pool whole without reading its logits
+    (finish_write_selection's short_rows_unscored).
+    """
+    normalized, ends, schedule, blocks = _sparse_geometry(
+        cache,
+        page_table,
+        visible,
+        candidates,
+        api,
+        skip_score_topk=skip_score_topk,
+        index_metadata=index_metadata,
+    )
+    scores = api.fp8_fp4_paged_sparse_mqa_logits(
+        q=(
+            queries[0].contiguous().view(torch.int8).unsqueeze(1),
+            queries[1].contiguous().unsqueeze(1),
+        ),
+        kv_cache=cache.as_strided(
+            (cache.shape[0], 64, 1, 68), (cache.stride(0), 68, 68, 1)
+        ),
+        weights=weights.contiguous(),
+        metadata=schedule,
+        num_max_sparse_blocks=blocks,
+        sparse_block_kv=8,
+    )
+    return scores, ends, normalized
+
+
+def _sparse_geometry(
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    visible: torch.Tensor,
+    candidates: torch.Tensor,
+    api: object,
+    *,
+    skip_score_topk: int,
+    index_metadata: IndexMetadata | None,
+) -> tuple[torch.Tensor, torch.Tensor, object, int]:
+    """Normalized blocks, candidate-row ends, schedule and block width of a tile.
+
+    The candidate geometry _sparse_candidate_logits scores against, built once
+    per index_metadata for these exact table, length and candidate views
+    (pointer-keyed) and reused by later calls, also from other streams;
+    prepare_index_topk builds it ahead with the same arguments.
+    """
     tokens, count = candidates.shape
     capacity = page_table.shape[1] * 64
-    alignment = deep_select_alignment()[0] // 2
-    blocks = triton.cdiv(count, alignment // 8) * (alignment // 8)
-    width = blocks * 8
+    blocks = _sparse_blocks(count)
     _warmup_sparse_mqa(api, blocks, cache.device, api.get_pdl())
     key = (
         cache.shape[0],
@@ -352,7 +466,7 @@ def _sparse_candidate_scores(
         ends = torch.empty(tokens, dtype=torch.int32, device=cache.device)
         sparse = torch.empty_like(normalized)
         context = torch.empty_like(ends)
-        _normalize_candidate_blocks[(tokens,)](
+        kernel_launcher(_normalize_candidate_blocks, (tokens,))(
             candidates,
             visible,
             page_table,
@@ -401,25 +515,12 @@ def _sparse_candidate_scores(
             )
     else:
         normalized, ends, schedule, *_ = geometry.acquire()
-    scores = api.fp8_fp4_paged_sparse_mqa_logits(
-        q=(
-            queries[0].contiguous().view(torch.int8).unsqueeze(1),
-            queries[1].contiguous().unsqueeze(1),
-        ),
-        kv_cache=cache.as_strided(
-            (cache.shape[0], 64, 1, 68), (cache.stride(0), 68, 68, 1)
-        ),
-        weights=weights.contiguous(),
-        metadata=schedule,
-        num_max_sparse_blocks=blocks,
-        sparse_block_kv=8,
-    )
-    _mask_candidate_logits[(tokens, triton.cdiv(width, 1024))](
-        scores,
-        ends,
-        scores.stride(0),
-        width,
-        skip_score_topk,
-        1024,
-    )
-    return scores, ends, normalized
+    return normalized, ends, schedule, blocks
+
+
+# Candidate budgets up to 2048 bucket via next_power_of_2(blocks).
+_NORMALIZE_BLOCKS = tuple(1 << bit for bit in range(12))
+register_triton_warmup(
+    _normalize_candidate_blocks,
+    variants=({"BLOCK": _NORMALIZE_BLOCKS},),
+)

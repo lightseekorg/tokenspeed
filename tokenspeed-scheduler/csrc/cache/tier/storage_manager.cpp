@@ -25,6 +25,10 @@
 #include <stdexcept>
 #include <utility>
 
+#include <spdlog/spdlog.h>
+
+#include "utils.h"
+
 namespace tokenspeed {
 
 void StoragePressure::Validate() const {
@@ -61,7 +65,75 @@ std::uint64_t StorageTransferManager::nextId() {
 
 bool StorageTransferManager::CanStart() const {
     return !pressure_gate_closed_ && operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
-           NumQuarantined() == 0;
+           NumBlockingQuarantined() == 0;
+}
+
+bool StorageTransferManager::HasRetainedOperations() const {
+    return std::ranges::any_of(operations_, [](const auto& entry) { return entry.second.retained_after_clear; });
+}
+
+bool StorageTransferManager::HasCurrentPending() const {
+    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.retained_after_clear; });
+}
+
+bool StorageTransferManager::HasProgressPending() const {
+    return std::ranges::any_of(
+        operations_, [](const auto& entry) { return !entry.second.retained_after_clear && !entry.second.quarantined; });
+}
+
+std::size_t StorageTransferManager::NumRetainedOperations() const {
+    return std::ranges::count_if(operations_, [](const auto& entry) { return entry.second.retained_after_clear; });
+}
+
+std::size_t StorageTransferManager::NumRetainedHostBlocks() const {
+    std::size_t count = 0;
+    for (const auto& [id, ticket] : operations_) {
+        if (ticket.retained_after_clear) count += ticket.blocks.size();
+    }
+    return count;
+}
+
+void StorageTransferManager::UpdateRetainedCapacityWarning() {
+    const bool exhausted =
+        HasRetainedOperations() &&
+        (operations_.size() >= static_cast<std::size_t>(config_.max_operations) || availableHostCredits() == 0);
+    if (exhausted && !retained_capacity_exhausted_) {
+        ++retained_capacity_warnings_;
+        spdlog::warn(
+            "[L3] storage capacity exhausted with retained I/O: retained_operations={} "
+            "retained_host_blocks={} operations={}/{} held_host_blocks={}/{}; "
+            "retained buffers remain protected until native retirement",
+            NumRetainedOperations(), NumRetainedHostBlocks(), NumOperations(), config_.max_operations, NumHeldBlocks(),
+            config_.max_host_blocks);
+    }
+    retained_capacity_exhausted_ = exhausted;
+}
+
+std::vector<const CacheBlockRef*> StorageTransferManager::HeldBlockRefs() const {
+    std::vector<const CacheBlockRef*> refs;
+    for (const auto& [id, ticket] : operations_) {
+        for (const auto& block : ticket.blocks) {
+            if (block) refs.push_back(&block);
+        }
+    }
+    return refs;
+}
+
+bool StorageTransferManager::CanRetainForClear(std::span<const std::uint64_t> request_lease_ids) const {
+    for (const auto& [id, ticket] : operations_) {
+        if (!ticket.detached && ticket.kind != StorageKind::kPut &&
+            std::ranges::find(request_lease_ids, id) == request_lease_ids.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void StorageTransferManager::RetainForClear() {
+    FatalCheck(std::ranges::all_of(operations_, [](const auto& item) { return item.second.detached; }),
+               "request leases and backups detach before old storage operations are retained");
+    for (auto& [id, ticket] : operations_) ticket.retained_after_clear = true;
+    clearMetadata();
 }
 
 void StorageTransferManager::UpdatePressure(const StoragePressure& pressure) {
@@ -96,27 +168,55 @@ std::size_t StorageTransferManager::NumQuarantined() const {
     return std::ranges::count_if(operations_, [](const auto& entry) { return entry.second.quarantined; });
 }
 
+std::size_t StorageTransferManager::NumBlockingQuarantined() const {
+    return std::ranges::count_if(
+        operations_, [](const auto& entry) { return entry.second.quarantined && !entry.second.retained_after_clear; });
+}
+
 std::size_t StorageTransferManager::availableHostCredits() const {
     const auto used = NumHeldBlocks();
     const auto limit = static_cast<std::size_t>(config_.max_host_blocks);
     return used < limit ? limit - used : 0;
 }
 
-std::uint64_t StorageTransferManager::StartQuery(std::vector<CacheKey> keys) {
+StorageLease::StorageLease(StorageLease&& other) noexcept
+    : manager_{std::exchange(other.manager_, nullptr)}, operation_id_{std::exchange(other.operation_id_, 0)} {}
+
+StorageLease& StorageLease::operator=(StorageLease&& other) noexcept {
+    if (this != &other) {
+        reset();
+        manager_ = std::exchange(other.manager_, nullptr);
+        operation_id_ = std::exchange(other.operation_id_, 0);
+    }
+    return *this;
+}
+
+StorageLease::~StorageLease() {
+    reset();
+}
+
+void StorageLease::reset() noexcept {
+    if (StorageLeaseIssuer* manager = std::exchange(manager_, nullptr)) {
+        manager->detach(std::exchange(operation_id_, 0));
+    }
+}
+
+StorageLease StorageTransferManager::StartQuery(std::vector<CacheKey> keys, std::vector<std::int32_t> key_tokens) {
     if (keys.empty() || !CanStart() || availableHostCredits() == 0 ||
         keys.size() > static_cast<std::size_t>(config_.max_keys_per_operation)) {
-        return 0;
+        return {};
     }
+    _assert(keys.size() == key_tokens.size(), "Each storage query key needs a token span");
     StorageQueryOperation op{nextId(), std::move(keys)};
     const auto id = op.op_id;
-    operations_.emplace(id, Ticket{decltype(op)::kKind, op.keys, {}, {}});
+    operations_.emplace(id, Ticket{decltype(op)::kKind, op.keys, std::move(key_tokens), {}, {}});
     commands_.push_back(std::move(op));
-    return id;
+    return StorageLease{*this, id};
 }
 
 bool StorageTransferManager::Completed(std::uint64_t id) const {
     const auto it = operations_.find(id);
-    return it == operations_.end() || it->second.completed;
+    return it == operations_.end() || it->second.Completed();
 }
 
 bool StorageTransferManager::IsQuery(std::uint64_t id) const {
@@ -124,34 +224,37 @@ bool StorageTransferManager::IsQuery(std::uint64_t id) const {
     return it != operations_.end() && it->second.kind == StorageKind::kQuery;
 }
 
-std::vector<CacheKey> StorageTransferManager::QueryHits(std::uint64_t id) const {
-    const Ticket& ticket = operations_.at(id);
+std::vector<CacheKey> StorageTransferManager::RecordQueryHits(std::uint64_t id) {
+    Ticket& ticket = operations_.at(id);
     std::vector<CacheKey> keys;
     for (std::size_t i = 0; i < ticket.success.size(); ++i) {
-        if (ticket.success[i] && !IsNegative(ticket.keys[i])) keys.push_back(ticket.keys[i]);
+        if (!ticket.success[i] || IsNegative(ticket.keys[i])) continue;
+        keys.push_back(ticket.keys[i]);
+        query_hit_tokens_ += std::exchange(ticket.key_tokens[i], 0);
     }
     return keys;
 }
 
-std::uint64_t StorageTransferManager::StartRead(const CacheCoordinator::PromptPrefix& prompt,
-                                                std::span<const CacheKey> hits) {
-    if (!CanStart() || hits.empty()) return 0;
-    auto reservation = coordinator_.ReserveStoragePrefix(prompt, hits, availableHostCredits());
-    if (reservation.keys.empty()) return 0;
+StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::span<const CacheKey> hits) {
+    if (!CanStart() || hits.empty()) return {};
+    auto reservation = coordinator_.Storage().ReserveStoragePrefix(prompt, hits, availableHostCredits());
+    if (reservation.keys.empty()) return {};
     StorageGetOperation op{nextId(), reservation.keys, {}};
     for (std::size_t i = 0; i < reservation.blocks.size(); ++i) {
         op.host_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(op.keys[i].group_id))
-                                     .ResolveCacheBlockId(reservation.blocks[i]->Location()));
+                                     .ResolveCacheBlockId(*reservation.blocks[i]));
     }
     const auto id = op.op_id;
     operations_.emplace(id, Ticket{decltype(op)::kKind,
                                    op.keys,
+                                   {},
                                    std::move(reservation.blocks),
                                    {},
                                    std::move(reservation.tail_prior),
                                    std::move(reservation.tail)});
+    operations_.at(id).recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens);
     commands_.push_back(std::move(op));
-    return id;
+    return StorageLease{*this, id};
 }
 
 void StorageTransferManager::rememberNegative(const CacheKey& key) {
@@ -163,9 +266,18 @@ void StorageTransferManager::rememberNegative(const CacheKey& key) {
     }
 }
 
+void StorageTransferManager::rememberPublished(const CacheKey& key) {
+    if (!published_.insert(key).second) return;
+    published_order_.push_back(key);
+    while (published_order_.size() > static_cast<std::size_t>(config_.metadata_entries)) {
+        published_.erase(published_order_.front());
+        published_order_.pop_front();
+    }
+}
+
 void StorageTransferManager::Complete(const cache::StorageDone& event) {
     const auto it = operations_.find(event.op_id);
-    if (it == operations_.end() || it->second.completed) return;
+    if (it == operations_.end() || it->second.Completed()) return;
     Ticket& ticket = it->second;
     if (event.success.size() != ticket.keys.size() || event.object_failures.size() != event.success.size()) {
         throw std::invalid_argument("L3 completion size differs from its immutable operation");
@@ -177,34 +289,44 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
         }
     }
     ticket.success = event.success;
-    ticket.completed = true;
     ticket.quarantined = !event.retired;
     const auto kind = ticket.kind;
     if (kind == StorageKind::kGet) {
         for (std::size_t i = 0; i < ticket.success.size(); ++i) {
             if (!ticket.detached && event.object_failures[i]) {
                 rememberNegative(ticket.keys[i]);
+                published_.erase(ticket.keys[i]);
+                std::erase(published_order_, ticket.keys[i]);
             }
             if (event.retired && !ticket.detached && ticket.success[i]) {
-                coordinator_.CacheHostBlock(ticket.blocks[i], ticket.keys[i]);
+                coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
+                                                   /*inherited_metadata=*/std::nullopt);
+                // A successful accepted GET proves the immutable object also
+                // existed remotely. A later producer need not PUT it again.
+                rememberPublished(ticket.keys[i]);
             }
         }
         if (event.retired && !ticket.detached && ticket.tail) {
-            coordinator_.CacheHostTail(ticket.tail_prior, *ticket.tail);
+            coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
         }
     }
     if (!event.retired) return;  // Quarantine is charged until a process/transport teardown proves safety.
+    if (kind == StorageKind::kPut && !ticket.detached) {
+        for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
+            if (ticket.success[i]) rememberPublished(ticket.keys[i]);
+        }
+    }
     if (ticket.detached || kind == StorageKind::kPut) operations_.erase(it);
 }
 
-void StorageTransferManager::Detach(std::uint64_t id) {
-    auto it = operations_.find(id);
-    if (it == operations_.end()) return;
+void StorageTransferManager::detach(std::uint64_t id) noexcept {
+    const auto it = operations_.find(id);
+    // An attached ticket stays until its one lease detaches it.
+    FatalCheck(it != operations_.end() && !it->second.detached, "a storage lease names an attached operation");
     Ticket& ticket = it->second;
-    if (ticket.detached) return;
     ticket.detached = true;
     if (ticket.quarantined) return;
-    if (ticket.completed) {
+    if (ticket.Completed()) {
         operations_.erase(it);
         return;
     }
@@ -246,7 +368,7 @@ void StorageTransferManager::StartBackups() {
     std::size_t backup_blocks = 0;
     std::unordered_set<CacheKey, CacheKeyHash> pending;
     for (const auto& [id, ticket] : operations_) {
-        if (ticket.kind == StorageKind::kPut) {
+        if (ticket.kind == StorageKind::kPut && !ticket.retained_after_clear) {
             ++backup_operations;
             backup_blocks += ticket.blocks.size();
             pending.insert(ticket.keys.begin(), ticket.keys.end());
@@ -268,19 +390,19 @@ void StorageTransferManager::StartBackups() {
         CacheKey key = std::move(backup_candidates_.front());
         backup_candidates_.pop_front();
         if (!pending.insert(key).second) continue;
-        CacheBlockRef ref = coordinator_.AcquireHostCachedBlock(key);
+        CacheBlockRef ref = coordinator_.Store().AcquireHostCachedBlock(key);
         if (!ref) {
             ++unavailable_dropped_backup_keys_;
             continue;
         }
         op.host_blocks.push_back(
-            coordinator_.Allocator(static_cast<std::int32_t>(key.group_id)).ResolveCacheBlockId(ref->Location()));
+            coordinator_.Allocator(static_cast<std::int32_t>(key.group_id)).ResolveCacheBlockId(*ref));
         op.keys.push_back(std::move(key));
         refs.push_back(std::move(ref));
     }
     if (refs.empty()) return;
     op.op_id = nextId();
-    operations_.emplace(op.op_id, Ticket{decltype(op)::kKind, op.keys, std::move(refs), {}});
+    operations_.emplace(op.op_id, Ticket{decltype(op)::kKind, op.keys, {}, std::move(refs), {}});
     commands_.push_back(std::move(op));
 }
 
@@ -289,11 +411,29 @@ void StorageTransferManager::DropBackups() {
     backup_candidates_.clear();
 }
 
+void StorageTransferManager::CancelBackups() {
+    DropBackups();
+    // detach can erase an operation that is still in our outbox. Collect ids
+    // first, and use the same cancellation/retirement ownership as GET leases.
+    std::vector<std::uint64_t> ids;
+    for (const auto& [id, ticket] : operations_) {
+        if (ticket.kind == StorageKind::kPut && !ticket.detached) ids.push_back(id);
+    }
+    for (const auto id : ids) detach(id);
+}
+
 void StorageTransferManager::ClearMetadata() {
     if (HasPending()) throw std::logic_error("cannot clear L3 metadata while operations hold resources");
+    clearMetadata();
+}
+
+void StorageTransferManager::clearMetadata() {
     DropBackups();
     negative_.clear();
     negative_order_.clear();
+    published_.clear();
+    published_order_.clear();
+    ++publication_epoch_;
 }
 
 std::vector<StorageOperation> StorageTransferManager::TakeCommands() {

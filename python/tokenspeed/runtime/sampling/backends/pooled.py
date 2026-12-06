@@ -32,6 +32,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
 )
 from tokenspeed.runtime.sampling.dp_sampling_config import DpSamplingRuntimeConfig
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.utils import coin_eps
 
 if TYPE_CHECKING:
@@ -152,6 +153,9 @@ class PooledSamplingBackend(SamplingBackend):
             (pool_rows,), dtype=torch.int64, device=config.device
         )
 
+        # sample() uses a persistent buffer because it may run in a graph.
+        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._prefill_state = PrefillSamplingState(self._sample_count_weights)
         self._cpu_generator_per_slot: list[torch.Generator | None] = [None] * pool_rows
         self._cpu_generator_per_slot[0] = self._capture_gen
 
@@ -223,6 +227,7 @@ class PooledSamplingBackend(SamplingBackend):
 
         cpu_coins = torch.empty((bs, n), dtype=torch.float32, pin_memory=True)
         cpu_final = torch.empty((bs,), dtype=torch.float32, pin_memory=True)
+        assert self._prefill_state is not None
         for i, pool_idx in enumerate(request_pool_indices):
             gen = self._cpu_generator_per_slot[pool_idx]
             if gen is None:
@@ -230,28 +235,9 @@ class PooledSamplingBackend(SamplingBackend):
                     f"sampling slot {pool_idx} was not initialized before "
                     "coin-buffer refill"
                 )
+            gen = self._prefill_state.generator_for_row(i, gen)
             cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
             cpu_final[i].uniform_(lo, 1.0, generator=gen)
 
         self._coins_buf[:bs, :n].copy_(cpu_coins, non_blocking=True)
         self._final_coins_buf[:bs].copy_(cpu_final, non_blocking=True)
-
-    def get_packed_output_d2h(
-        self,
-        output_tokens: torch.Tensor,
-        output_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if (
-            output_tokens.data_ptr() != self._output_pack_buf.data_ptr()
-            or output_lengths.data_ptr() != self._accept_length_buf.data_ptr()
-        ):
-            return None
-        n_t = output_tokens.numel()
-        n_l = output_lengths.numel()
-        size = self._predict_max + n_l
-        cpu_pack = torch.empty(size, dtype=torch.int32, pin_memory=True)
-        cpu_pack.copy_(self._output_pack_buf[:size], non_blocking=True)
-        return (
-            cpu_pack[:n_t].view(output_tokens.shape),
-            cpu_pack[self._predict_max : self._predict_max + n_l],
-        )

@@ -40,7 +40,7 @@ from test.l3_test_utils import (
 )
 
 import pytest
-import tokenspeed_scheduler as ts
+import tokenspeed_engine.scheduler as ts
 import torch
 
 # Every group's 8-byte blocks, one per LCM block: block ``b`` of any group is
@@ -72,8 +72,11 @@ def _scheduler(kinds):
     config.num_snapshot_pages = 1
     config.num_device_pages = 64
     config.num_host_pages = _HOST_BLOCKS + 1
+    config.host_group_packing = [1 for _ in kinds]
+    config.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
     config.max_scheduled_tokens = 64
     config.max_batch_size = 8
+    config.max_resident_requests = 8
     config.enable_l3_storage = True
     config.storage_config = ts.StorageConfig(
         8,

@@ -20,17 +20,21 @@
 
 """An EPD encode rank's data plane: admitting requests (their cache lookups
 and shared-memory pixels, opened on every rank before any consumes them),
-embedding batches and copying each item's rows into its send slot, and
-reporting the finished copies. The host's loop and sender are tested in
+embedding batches and copying each item's rows into its send slot,
+reporting the finished copies, and collecting garbage every few batches.
+The host's loop and sender are tested in
 Rust (``ts-control``'s ``encode``, ``ts-pd``'s ``epd::sender``); the vision
 tower here is a stand-in that returns the items' pixels.
 """
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
+import threading
 import time
+from dataclasses import replace
 from datetime import timedelta
 from multiprocessing import shared_memory
 
@@ -49,9 +53,14 @@ from tokenspeed.runtime.cache.embedding_cache import (  # noqa: E402
     EmbeddingCache,
     TieredEmbeddingCache,
 )
+from tokenspeed.runtime.engine.gc_hooks import (  # noqa: E402
+    FULL_COLLECTION_INTERVAL,
+    freeze_startup_heap,
+)
 from tokenspeed.runtime.engine.io_struct import MsgpackEncoder  # noqa: E402
 from tokenspeed.runtime.epd.encode_host import (  # noqa: E402
     EncodeDataPlane,
+    EncodeSettings,
     SendRing,
     assign_encoded_embeddings,
     embedding_cache_bytes,
@@ -67,6 +76,44 @@ from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle  # noqa:
 from tokenspeed.runtime.utils.env import envs  # noqa: E402
 
 HIDDEN = 4
+
+
+@pytest.mark.parametrize(
+    "rank,tp_ranks,expected", [(0, (0,), 0), (3, (3, 7), 0), (7, (3, 7), 1)]
+)
+def test_native_encode_settings_report_the_group_local_metric_rank(
+    rank, tp_ranks, expected
+):
+    settings = EncodeSettings(
+        rank=rank,
+        tp_ranks=tp_ranks,
+        collective_bind_host="127.0.0.1",
+        handshake_address=None,
+        engine_index=0,
+        ready_response=None,
+        bootstrap_port=None,
+        bootstrap_url="http://127.0.0.1:1/route",
+        library="unused-mooncake-library",
+        local_ip="127.0.0.1",
+        protocol="tcp",
+        ib_device="",
+        bootstrap_timeout_s=1.0,
+        transfer_workers=1,
+        ring_slots=2,
+        ring_slot_bytes=1024,
+        ring_base=0,
+        ring_deepstack_base=0,
+        max_batch_tokens=128,
+        max_batch_items=2,
+        metrics_enabled=True,
+        metrics_prometheus_dir=None,
+        metrics_relay_endpoint=None,
+        metrics_model_name="test-encoder",
+        metrics_app_key="",
+    )
+    assert settings.attn_tp_rank == expected
+    with pytest.raises(ValueError):
+        _ = replace(settings, rank=max(tp_ranks) + 1).attn_tp_rank
 
 
 class _Tower:
@@ -108,7 +155,15 @@ def _frames(*items: MultimodalDataItem, room: int = 1) -> list[bytes]:
     return [bytes(frame) for frame in MsgpackEncoder().encode(request)]
 
 
-def _plane(tower, *, slots=4, slot_bytes=1024, cache_bytes=1 << 20, deepstack=False):
+def _plane(
+    tower,
+    *,
+    slots=4,
+    slot_bytes=1024,
+    cache_bytes=1 << 20,
+    deepstack=False,
+    metrics_options=None,
+):
     ring = SendRing(
         slots=slots, slot_bytes=slot_bytes, deepstack=deepstack, device="cpu"
     )
@@ -118,6 +173,7 @@ def _plane(tower, *, slots=4, slot_bytes=1024, cache_bytes=1 << 20, deepstack=Fa
         ring=ring,
         device="cpu",
         tp_cpu_group=None,
+        metrics_options=metrics_options,
     )
     return plane, ring
 
@@ -223,6 +279,33 @@ def test_a_request_with_two_items_is_taken_but_not_kept():
     plane.release([1])
     with pytest.raises(KeyError):
         plane.encode([(1, 0)])
+
+
+def test_a_full_collection_runs_every_interval_of_batches():
+    # Serving's collector: CPython starts no full collection by itself, so
+    # every one recorded here is the data plane's.
+    thresholds = gc.get_threshold()
+    freeze_startup_heap()
+    full_collections: list[int] = []
+    batch = 0
+
+    def record(phase: str, info: dict) -> None:
+        if phase == "stop" and info["generation"] == 2:
+            full_collections.append(batch)
+
+    gc.callbacks.append(record)
+    try:
+        plane, _ = _plane(_Tower())
+        for batch in range(1, 2 * FULL_COLLECTION_INTERVAL + 1):
+            plane.admit([(batch, _frames(_item(7, 1), room=batch))])
+            plane.encode([(batch, 0)])
+            plane.encoded()
+    finally:
+        gc.callbacks.remove(record)
+        gc.unfreeze()
+        gc.set_threshold(*thresholds)
+        gc.collect()
+    assert full_collections == [FULL_COLLECTION_INTERVAL, 2 * FULL_COLLECTION_INTERVAL]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -345,5 +428,83 @@ def test_the_cache_capacity_knobs(monkeypatch):
     assert type(make_embedding_cache(4 << 30, 0, "cuda:0")) is EmbeddingCache
 
 
+def test_npu_encode_lands_rows_on_selected_device():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("needs an NPU")
+    tower = _Tower()
+    device = torch.device("npu", torch.npu.current_device())
+    ring = SendRing(slots=1, slot_bytes=1024, deepstack=False, device=device)
+    plane = EncodeDataPlane(
+        model=tower,
+        cache=EmbeddingCache(1 << 20),
+        ring=ring,
+        device=device,
+        tp_cpu_group=None,
+    )
+    thread = threading.current_thread()
+    original_name = thread.name
+    try:
+        plane.enter_forward_thread()
+        item = _item(7, 3)
+        item.feature = item.feature.to(device)
+        # Admission reads CPU wire frames; seed an NPU tensor to test the device copy.
+        plane._items[1] = item
+        plane.encode([(1, 0)])
+        torch.npu.synchronize()
+        assert plane.encoded()[0][:3] == (1, None, 3)
+        assert plane.encoded() == []
+        assert torch.equal(_slot(ring, 0, 3).cpu(), torch.full((3, HIDDEN), 7.0))
+    finally:
+        thread.name = original_name
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_metric_observer_sees_cached_admissions_and_disables_on_failure():
+    calls = []
+
+    def factory(**options):
+        def observe(phase, items):
+            calls.append((phase, len(items)))
+            if phase == "encoded":
+                raise RuntimeError("monitoring unavailable")
+
+        return observe
+
+    class Tower(_Tower):
+        def get_multimodal_encoder_specs(self):
+            return {
+                Modality.IMAGE: EncoderSpec(
+                    self.image_encoder, make_metrics_observer=factory
+                )
+            }
+
+    plane, _ = _plane(Tower(), metrics_options={})
+    plane.enter_forward_thread()
+    for admission in (1, 2):
+        assert plane.admit([(admission, _frames(_item(7, 2)))]) == [admission == 2]
+        plane.encode([(admission, 0)])
+        assert plane.encoded()[0][1] is None
+    assert calls == [("start", 0), ("admit", 1), ("encoded", 0)]
+
+
+def test_metric_observer_is_not_created_when_metrics_disabled():
+    def factory(**options):
+        raise AssertionError("disabled metrics must not construct observers")
+
+    class Tower(_Tower):
+        def get_multimodal_encoder_specs(self):
+            return {
+                Modality.IMAGE: EncoderSpec(
+                    self.image_encoder, make_metrics_observer=factory
+                )
+            }
+
+    plane, _ = _plane(Tower())
+    plane.enter_forward_thread()
+    plane.admit([(1, _frames(_item(7, 2)))])
+    plane.encode([(1, 0)])
+    assert plane.encoded()[0][1] is None

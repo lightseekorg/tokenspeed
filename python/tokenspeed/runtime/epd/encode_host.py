@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import faulthandler
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
@@ -54,8 +55,16 @@ from tokenspeed.runtime.cache.embedding_cache import (
     EmbeddingCache,
     TieredEmbeddingCache,
 )
+from tokenspeed.runtime.engine import zmq_wire
+from tokenspeed.runtime.engine.gc_hooks import (
+    FULL_COLLECTION_INTERVAL,
+    GcHooks,
+    freeze_startup_heap,
+)
 from tokenspeed.runtime.engine.io_struct import MsgpackDecoder
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest
+from tokenspeed.runtime.metrics.config import metrics_enabled
+from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
 from tokenspeed.runtime.pd.host_peer import (
@@ -73,6 +82,7 @@ from tokenspeed.runtime.utils.network import (
     get_ip,
     get_local_ip_by_remote,
     join_host_port,
+    split_host_port,
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
@@ -216,10 +226,15 @@ class EncodeSettings:
         rank: This rank.
         tp_ranks: The attention-TP group, in rank order; its first rank takes
             the frontend's requests and hosts the bootstrap server.
+        attn_tp_rank: This rank's position in that group, used by native
+            transfer metrics.
         collective_bind_host: Where the rank listens for the other ranks'
             collective connections.
-        intake: On the first rank, where the frontend pushes encode requests
-            (``scheduler_input_ipc_name``); else None.
+        handshake_address: On the first rank, the frontend's handshake
+            endpoint it dials to take encode requests; else None.
+        engine_index: The engine identity the first rank registers as.
+        ready_response: On the first rank, the msgpack-encoded
+            ``WireEngineCoreReadyResponse`` it registers with; else None.
         bootstrap_port: On the first rank, the bootstrap server's port; else
             None.
         bootstrap_url: The bootstrap server's ``/route``, which every rank
@@ -228,8 +243,9 @@ class EncodeSettings:
         local_ip: Where prefill ranks reach this rank.
         protocol: The Mooncake transport selected for this rank's device.
         ib_device: The RDMA devices to use, comma-separated; empty for all.
-        bootstrap_timeout_s: How long a handed-over item waits for its
-            prefill ranks to ask (``TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT``).
+        bootstrap_timeout_s: How long an item waits for its prefill ranks to
+            ask before it fails
+            (``TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT``).
         transfer_workers: Rooms written concurrently
             (``TOKENSPEED_DISAGGREGATION_QUEUE_SIZE``).
         ring_slots: The send ring's slots.
@@ -244,7 +260,9 @@ class EncodeSettings:
     rank: int
     tp_ranks: tuple[int, ...]
     collective_bind_host: str
-    intake: str | None
+    handshake_address: str | None
+    engine_index: int
+    ready_response: bytes | None
     bootstrap_port: int | None
     bootstrap_url: str
     library: str
@@ -259,6 +277,16 @@ class EncodeSettings:
     ring_deepstack_base: int
     max_batch_tokens: int
     max_batch_items: int
+    metrics_enabled: bool
+    metrics_prometheus_dir: str | None
+    metrics_relay_endpoint: str | None
+    metrics_model_name: str
+    metrics_app_key: str
+
+    @property
+    def attn_tp_rank(self) -> int:
+        """The group-local rank consumed by the native encode host."""
+        return self.tp_ranks.index(self.rank)
 
 
 class EncodeDataPlane:
@@ -270,8 +298,17 @@ class EncodeDataPlane:
     """
 
     def __init__(
-        self, *, model, cache, ring: SendRing, device: Any, tp_cpu_group
+        self,
+        *,
+        model,
+        cache,
+        ring: SendRing,
+        device: Any,
+        tp_cpu_group,
+        metrics_options: dict | None = None,
     ) -> None:
+        self._metrics_options = metrics_options
+        self._metric_observers = []
         self._model = model
         self._cache = cache
         self._ring = ring
@@ -285,15 +322,38 @@ class EncodeDataPlane:
         # (the event after a batch's ring copies, its items' outcomes), in
         # batch order: appended by the forward thread, read by the control
         # thread.
-        self._copies: list[tuple[torch.cuda.Event | None, list[tuple]]] = []
+        self._copies: list[tuple[Any | None, list[tuple]]] = []
         self._lock = threading.Lock()
+        self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+
+    def _observe(self, phase: str, items: list) -> None:
+        active = []
+        for observer in self._metric_observers:
+            try:
+                observer(phase, items)
+                active.append(observer)
+            except Exception:
+                logger.warning("encoder metric observer disabled", exc_info=True)
+        self._metric_observers = active
 
     def enter_forward_thread(self) -> None:
         """Called once by the host's forward thread, before its first
         operation."""
         threading.current_thread().name = "tokenspeed::forward"
-        if self._device.type == "cuda":
-            torch.cuda.set_device(self._device)
+        if self._device.type in ("cuda", "npu"):
+            torch.get_device_module(self._device.type).set_device(self._device)
+        if self._metrics_options is not None:
+            factories = {
+                spec.make_metrics_observer
+                for spec in self._model.get_multimodal_encoder_specs().values()
+                if spec.make_metrics_observer is not None
+            }
+            for factory in factories:
+                try:
+                    self._metric_observers.append(factory(**self._metrics_options))
+                except Exception:
+                    logger.warning("encoder metric observer unavailable", exc_info=True)
+        self._observe("start", [])
 
     def admit(self, requests: list[tuple[int, list[bytes]]]) -> list[bool]:
         """Take encode requests ``(admission, wire frames)``; say for each
@@ -338,7 +398,9 @@ class EncodeDataPlane:
                     item.encoded, item.encoded_deepstack = entry
                     hit = True
             if single:
-                self._items[admission] = request.items[0]
+                item = request.items[0]
+                self._observe("admit", [item])
+                self._items[admission] = item
             cached.append(hit)
         return cached
 
@@ -397,11 +459,15 @@ class EncodeDataPlane:
                     nbytes += deep.numel() * deep.element_size()
                 self._cache.put(item.hash, (item.encoded, deep), nbytes)
         event = None
-        if self._device.type == "cuda":
-            event = torch.cuda.Event()
+        if self._device.type in ("cuda", "npu"):
+            event = torch.get_device_module(self._device.type).Event()
             event.record()
         with self._lock:
             self._copies.append((event, outcomes))
+        # Every rank embeds the same batches, so the ranks collect in the
+        # same one.
+        self._observe("encoded", [])
+        self._gc_hooks.note_round(forwarded=True)
 
     def encoded(self) -> list[tuple]:
         """The items whose rows reached their slots since the last call:
@@ -436,7 +502,11 @@ class EncodeBootstrap:
     mode = "encode"
 
     def __init__(
-        self, server_args: ServerArgs, port_args: PortArgs, connection: Connection
+        self,
+        server_args: ServerArgs,
+        port_args: PortArgs,
+        connection: Connection,
+        metrics_relay_endpoint: str | None,
     ) -> None:
         from tokenspeed.runtime.configs.model_config import ModelConfig
         from tokenspeed.runtime.distributed.process_group_manager import (
@@ -458,8 +528,8 @@ class EncodeBootstrap:
             )
         global_rank = mapping.rank
         attn_tp_rank = mapping.attn.tp_rank
-        gpu_id = mapping.rank % mapping.nprocs_per_node + server_args.base_gpu_id
-        device = f"cuda:{gpu_id}"
+        gpu_id = mapping.gpu_id
+        device = torch.device(server_args.device, gpu_id)
         faulthandler.enable()
         configure_logger(server_args, prefix=f" ATTN TP RANK {attn_tp_rank}")
         install_jit_compile_check()
@@ -525,18 +595,26 @@ class EncodeBootstrap:
         # Rank 0 hosts the node's bootstrap server; every rank registers with
         # it.
         bootstrap_host = (
-            server_args.dist_init_addr.split(":", 1)[0]
+            split_host_port(server_args.dist_init_addr)[0]
             if server_args.dist_init_addr
             else local_ip
         )
         first = attn_tp_rank == 0
         regions = ring.regions()
+        ready_response = zmq_wire.encode_ready_response(
+            server_args=server_args,
+            hf_config=model_config.hf_config,
+            dtype=self._multimodal_encoder_dtype or model_config.dtype,
+            bootstrap=(bootstrap_host, server_args.disaggregation_bootstrap_port),
+        )
         #: What the host starts from.
         self.config = EncodeSettings(
             rank=global_rank,
             tp_ranks=tp_ranks,
             collective_bind_host=self._collective_host,
-            intake=port_args.scheduler_input_ipc_name if first else None,
+            handshake_address=(server_args.zmq_handshake_endpoint() if first else None),
+            engine_index=server_args.zmq_engine_index,
+            ready_response=zmq_wire.encode(ready_response) if first else None,
             bootstrap_port=server_args.disaggregation_bootstrap_port if first else None,
             bootstrap_url=(
                 f"http://{join_host_port(bootstrap_host, server_args.disaggregation_bootstrap_port)}"
@@ -556,7 +634,29 @@ class EncodeBootstrap:
             ring_deepstack_base=regions[1][0] if len(regions) > 1 else 0,
             max_batch_tokens=server_args.chunked_prefill_size or 8192,
             max_batch_items=server_args.max_num_seqs,
+            metrics_enabled=server_args.enable_metrics,
+            metrics_prometheus_dir=(
+                os.environ["PROMETHEUS_MULTIPROC_DIR"]
+                if metrics_enabled(server_args, "prometheus")
+                else None
+            ),
+            metrics_relay_endpoint=metrics_relay_endpoint,
+            metrics_model_name=server_args.served_model_name,
+            metrics_app_key=server_args.app_key or "",
         )
+        metrics_options = None
+        if server_args.enable_metrics and first:
+            metrics_service.connect(port_args.metrics_producer_configs)
+            metrics_options = dict(
+                labels={
+                    "model_name": server_args.served_model_name,
+                    "app_key": server_args.app_key or "",
+                    "dp_rank": "0",
+                },
+                enabled=True,
+                reporters=server_args.metrics_reporters or ["prometheus"],
+                event_sink=metrics_service.get_event_sink(),
+            )
         #: The data plane the host's threads call.
         self.data_plane = EncodeDataPlane(
             model=model,
@@ -564,6 +664,7 @@ class EncodeBootstrap:
             ring=ring,
             device=device,
             tp_cpu_group=tp_cpu_group,
+            metrics_options=metrics_options,
         )
 
     def collective_addresses(self, port: int) -> list[str]:
@@ -598,5 +699,7 @@ class EncodeBootstrap:
         )
 
     def enter_serving(self) -> None:
-        """End startup: from here on a kernel compilation is a stall."""
+        """End startup: from here on a kernel compilation is a stall, and
+        full garbage collections run between batches (``GcHooks``)."""
         mark_jit_compile_serving()
+        freeze_startup_heap()

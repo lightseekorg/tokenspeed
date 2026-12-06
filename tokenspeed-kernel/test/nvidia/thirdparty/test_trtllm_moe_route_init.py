@@ -25,10 +25,12 @@ import inspect
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
     _clone,
     _entrypoints,
-    _prefer_qwen38_decode_tile_32,
+    _kimi_k3_decode_tile,
+    _prefer_tile,
     _register_private,
     _require_runner_rebinding,
     _require_tactic_hooks,
@@ -62,7 +64,7 @@ def test_operator_names_are_private():
         _register_private(register, "another::moe", mutates_args=())
 
 
-def test_qwen38_decode_tactic_filter_accepts_ffi_arrays():
+def test_tile_filter_accepts_ffi_arrays():
     tvm_ffi = pytest.importorskip("tvm_ffi")
     tactics = [
         tvm_ffi.Array([8, 1]),
@@ -70,17 +72,45 @@ def test_qwen38_decode_tactic_filter_accepts_ffi_arrays():
         tvm_ffi.Array([16, 3]),
         tvm_ffi.Array([32, 4]),
     ]
-    assert _prefer_qwen38_decode_tile_32(tactics) == [tactics[1], tactics[3]]
+    assert _prefer_tile(tactics, 32) == [tactics[1], tactics[3]]
+    assert _prefer_tile(tactics, 16) == [tactics[2]]
     without_tile_32 = [tactics[0], tactics[2]]
-    assert _prefer_qwen38_decode_tile_32(without_tile_32) is without_tile_32
+    assert _prefer_tile(without_tile_32, 32) is without_tile_32
 
 
-def _moe_runner_and_inputs(num_tokens, hidden_size, weight_dtype):
+_QWEN38 = dict(top_k=10, num_local_experts=128, intermediate_size=640, num_experts=512)
+_QWEN38_TP1 = {**_QWEN38, "num_local_experts": 512}
+_KIMI_K3 = dict(top_k=16, num_local_experts=896, intermediate_size=384, num_experts=896)
+_SM107 = current_platform().arch_version == ArchVersion(10, 7)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "sm107", "tile"),
+    [
+        (64, True, None),
+        (65, True, 16),
+        (128, True, 16),
+        (256, True, 16),
+        (257, True, 32),
+        (512, True, 32),
+        (768, True, None),
+        (128, False, None),
+        (256, False, 32),
+        (512, False, 32),
+    ],
+)
+def test_kimi_k3_decode_tile_by_bucket_and_arch(num_tokens, sm107, tile):
+    shape = dict(num_tokens=num_tokens, hidden_size=3584, **_KIMI_K3)
+    assert _kimi_k3_decode_tile(**shape, mxfp4=True, sm107=sm107) == tile
+    assert _kimi_k3_decode_tile(**shape, mxfp4=False, sm107=sm107) is None
+
+
+def _moe_runner_and_inputs(num_tokens, hidden_size, weight_dtype, geometry=_QWEN38):
     core = pytest.importorskip("flashinfer.fused_moe.core")
     inputs_module = pytest.importorskip("flashinfer.fused_moe.shared.inputs")
     enums = pytest.importorskip("flashinfer.tllm_enums")
     tvm_ffi = pytest.importorskip("tvm_ffi")
-    tactics = [tvm_ffi.Array([8, 1]), tvm_ffi.Array([32, 2])]
+    tactics = [tvm_ffi.Array([8, 1]), tvm_ffi.Array([32, 2]), tvm_ffi.Array([16, 3])]
 
     class MoeOp:
         def trtllm_get_valid_moe_configs(self, *query_key):
@@ -88,14 +118,14 @@ def _moe_runner_and_inputs(num_tokens, hidden_size, weight_dtype):
 
     runner = _entrypoints()["TrtllmMoERunner"](
         MoeOp(),
-        top_k=10,
-        num_local_experts=128,
+        top_k=geometry["top_k"],
+        num_local_experts=geometry["num_local_experts"],
         dtype_act=enums.DtypeTrtllmGen.Bfloat16,
         dtype_weights=enums.DtypeTrtllmGen[weight_dtype],
         fp8_quantization_type=enums.Fp8QuantizationType.NoneFp8,
         hidden_size=hidden_size,
-        intermediate_size=640,
-        num_experts=512,
+        intermediate_size=geometry["intermediate_size"],
+        num_experts=geometry["num_experts"],
     )
     inputs = [None] * len(inputs_module.MoeRunnerInputs._FIELDS)
     hidden_index = inputs_module.MoeRunnerInputs._FIELDS.index("hidden_states")
@@ -113,6 +143,7 @@ def _input_shapes(inputs):
         (4, 2560, "E2m1", True),
         (32, 2560, "E2m1", True),
         (33, 2560, "E2m1", False),
+        (128, 2560, "E2m1", False),
         (4, 4096, "E2m1", False),
         (4, 2560, "Bfloat16", False),
     ],
@@ -136,10 +167,116 @@ def test_tactic_cache_key_changes_only_for_target_shape(
     )
     if targeted:
         assert key.extras == (*upstream_extras, "tokenspeed-qwen38-tile32-v1")
-        assert runner.get_valid_tactics(inputs, None) == [tactics[1]]
     else:
         assert key.extras == upstream_extras
-        assert runner.get_valid_tactics(inputs, None) is tactics
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size", "weight_dtype", "geometry", "targeted"),
+    [
+        (64, 2560, "E2m1", _QWEN38_TP1, False),
+        (128, 2560, "E2m1", _QWEN38_TP1, True),
+        (256, 2560, "E2m1", _QWEN38_TP1, True),
+        (512, 2560, "E2m1", _QWEN38_TP1, True),
+        (768, 2560, "E2m1", _QWEN38_TP1, False),
+        (1024, 2560, "E2m1", _QWEN38_TP1, False),
+        (128, 2560, "Bfloat16", _QWEN38_TP1, False),
+        (128, 2560, "E2m1", {**_QWEN38_TP1, "num_local_experts": 256}, False),
+        (128, 2560, "E2m1", {**_QWEN38_TP1, "num_local_experts": 384}, False),
+        (128, 2048, "E2m1", {**_QWEN38_TP1, "intermediate_size": 512}, False),
+        (128, 2560, "E2m1", {**_QWEN38_TP1, "top_k": 8}, False),
+    ],
+)
+def test_qwen38_tp1_decode_policy_tags_only_its_buckets(
+    num_tokens, hidden_size, weight_dtype, geometry, targeted
+):
+    core, runner, inputs, _, _ = _moe_runner_and_inputs(
+        num_tokens, hidden_size, weight_dtype, geometry
+    )
+    autotuner = pytest.importorskip("flashinfer.autotuner")
+    extras = runner.get_cache_key_extras(inputs)
+    key = core.AutoTuner._get_cache_key(
+        "test_moe", runner, _input_shapes(inputs), autotuner.TuningConfig(), extras
+    )
+    if targeted:
+        assert key.extras == (*extras, "tokenspeed-qwen38-tile32-v1")
+    else:
+        assert key.extras == extras
+
+
+# Tile on SM107, tile elsewhere (None: no policy tag).
+@pytest.mark.parametrize(
+    ("num_tokens", "weight_dtype", "geometry", "sm107_tile", "tile"),
+    [
+        (128, "MxE2m1", _KIMI_K3, 16, None),
+        (256, "MxE2m1", _KIMI_K3, 16, 32),
+        (512, "MxE2m1", _KIMI_K3, 32, 32),
+        (64, "MxE2m1", _KIMI_K3, None, None),
+        (768, "MxE2m1", _KIMI_K3, None, None),
+        (256, "E2m1", _KIMI_K3, None, None),
+        (128, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, None, None),
+        (256, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, None, None),
+    ],
+)
+def test_kimi_k3_decode_policy_tags_only_its_buckets(
+    num_tokens, weight_dtype, geometry, sm107_tile, tile
+):
+    core, runner, inputs, _, _ = _moe_runner_and_inputs(
+        num_tokens, 3584, weight_dtype, geometry
+    )
+    autotuner = pytest.importorskip("flashinfer.autotuner")
+    extras = runner.get_cache_key_extras(inputs)
+    key = core.AutoTuner._get_cache_key(
+        "test_moe", runner, _input_shapes(inputs), autotuner.TuningConfig(), extras
+    )
+    tile = sm107_tile if _SM107 else tile
+    tag = () if tile is None else (f"tokenspeed-kimi-k3-tile{tile}-v1",)
+    assert key.extras == (*extras, *tag)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size", "targeted"),
+    [(4, 2560, True), (33, 2560, False), (4, 4096, False)],
+)
+def test_valid_tactics_apply_the_target_policy(num_tokens, hidden_size, targeted):
+    _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
+        num_tokens, hidden_size, "E2m1"
+    )
+    expected = [tactics[1]] if targeted else tactics
+    assert runner.get_valid_tactics(inputs, None) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "targeted"), [(64, False), (128, True), (1024, False)]
+)
+def test_qwen38_tp1_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
+    _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
+        num_tokens, 2560, "E2m1", _QWEN38_TP1
+    )
+    expected = [tactics[1]] if targeted else tactics
+    assert runner.get_valid_tactics(inputs, None) == expected
+
+
+# Tile on SM107, tile elsewhere (None: every tactic).
+@pytest.mark.parametrize(
+    ("num_tokens", "sm107_tile", "tile"),
+    [
+        (64, None, None),
+        (128, 16, None),
+        (256, 16, 32),
+        (512, 32, 32),
+        (768, None, None),
+    ],
+)
+def test_kimi_k3_decode_valid_tactics_keep_the_bucket_tile(
+    num_tokens, sm107_tile, tile
+):
+    _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
+        num_tokens, 3584, "MxE2m1", _KIMI_K3
+    )
+    tile = sm107_tile if _SM107 else tile
+    expected = tactics if tile is None else [t for t in tactics if int(t[0]) == tile]
+    assert runner.get_valid_tactics(inputs, None) == expected
 
 
 @pytest.mark.parametrize(
@@ -203,6 +340,18 @@ def test_serving_lookup_uses_mapped_profile_for_policy_tag():
     )
     assert key.nearest_profile[hidden_index][0] == 32
     assert key.extras[-1] == "tokenspeed-qwen38-tile32-v1"
+    profile_shapes = list(key.nearest_profile)
+    profile_shapes[hidden_index] = (64, 2560)
+    explicit = core.AutoTuner._get_cache_key(
+        "test_moe",
+        runner,
+        _input_shapes(inputs),
+        config,
+        runner.get_cache_key_extras(inputs),
+        nearest_profile=tuple(profile_shapes),
+    )
+    assert explicit.nearest_profile[hidden_index][0] == 64
+    assert "tokenspeed-qwen38-tile32-v1" not in explicit.extras
 
 
 def test_cache_key_hook_preserves_stock_runner_keys():
@@ -275,7 +424,73 @@ def test_upstream_dispatch_and_caches_are_unchanged():
         assert inspect.signature(private[name]) == inspect.signature(
             getattr(core, name)
         )
-    factory = private.get("_get_trtllm_moe_sm100_module_impl")
-    if factory is not None:
-        assert isinstance(factory, functools._lru_cache_wrapper)
-        assert factory is not core._get_trtllm_moe_sm100_module_impl
+    factory = private["_get_trtllm_moe_sm100_module_impl"]
+    assert isinstance(factory, functools._lru_cache_wrapper)
+    assert factory is not core._get_trtllm_moe_sm100_module_impl
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_private_fp4_dispatch_matches_upstream_output():
+    """Factory/builder splits must retain working operators and their arguments."""
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        trtllm_fp4_block_scale_routed_moe,
+    )
+
+    if not current_platform().is_nvidia or current_platform().arch_version.major != 10:
+        pytest.skip("requires Blackwell or Rubin")
+    core = pytest.importorskip("flashinfer.fused_moe.core")
+    from flashinfer import fp4_quantize
+
+    torch.manual_seed(6604)
+    batch, experts, hidden, intermediate, top_k = 8, 16, 256, 256, 2
+
+    def codes(*shape):
+        return torch.randint(0, 256, shape, device="cuda", dtype=torch.uint8)
+
+    def scales(*shape):
+        return torch.full(shape, 0.015625, device="cuda").to(torch.float8_e4m3fn)
+
+    ids = torch.arange(batch * top_k, device="cuda", dtype=torch.int32)
+    ids = ids.reshape(batch, top_k) % experts
+    hidden_states, hidden_states_scale = fp4_quantize(
+        torch.randn(batch, hidden, device="cuda", dtype=torch.bfloat16) * 0.1,
+        torch.ones(1, device="cuda"),
+        is_sf_swizzled_layout=False,
+    )
+    kwargs = dict(
+        topk_ids=(
+            ids,
+            torch.full((batch, top_k), 0.5, device="cuda", dtype=torch.bfloat16),
+        ),
+        routing_bias=None,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale.view(torch.float8_e4m3fn),
+        gemm1_weights=codes(experts, 2 * intermediate, hidden // 2),
+        gemm1_weights_scale=scales(experts, 2 * intermediate, hidden // 16),
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=codes(experts, hidden, intermediate // 2),
+        gemm2_weights_scale=scales(experts, hidden, intermediate // 16),
+        gemm2_bias=None,
+        output1_scale_scalar=torch.ones(experts, device="cuda"),
+        output1_scale_gate_scalar=torch.ones(experts, device="cuda"),
+        output2_scale_scalar=torch.ones(experts, device="cuda"),
+        num_experts=experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate,
+        local_expert_offset=0,
+        local_num_experts=experts,
+        routed_scaling_factor=1.0,
+        routing_method_type=0,
+        do_finalize=True,
+        enable_pdl=False,
+    )
+    expected = core.trtllm_fp4_block_scale_routed_moe(**kwargs)[0].clone()
+    actual = trtllm_fp4_block_scale_routed_moe(**kwargs)[0]
+    assert torch.isfinite(actual).all() and torch.count_nonzero(actual) > 0
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

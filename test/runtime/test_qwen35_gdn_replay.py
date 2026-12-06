@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import os
 import sys
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -50,7 +49,6 @@ from test.runtime.test_gdn_state_paging import (
 
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
-    gdn_decode_mtp,
     gdn_replay_commit_supported,
     gdn_tree_verify_needs_node_states,
 )
@@ -418,6 +416,49 @@ def test_staged_verify_reading_committed_state_matches_seeded_scratch(
     torch.testing.assert_close(in_place_state, seeded_state, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_chain_verify_conv_rows_match_the_split(state_dtype, replay):
+    """A chain verify whose conv update writes dense q/k/v rows and the
+    ReplaySSM payload, with the gates left as projection views, verifies and
+    commits exactly like the split of the convolved projection."""
+    conv, recurrent = _initial_pools(state_dtype=state_dtype)
+    inputs = _inputs()
+    # The model hands over views into one projection row: q | k | v | z | b | a.
+    projection = torch.cat(
+        (
+            inputs["mixed_qkv"],
+            torch.zeros_like(inputs["mixed_qkv"][:, :VALUE_DIM]),
+            inputs["b"],
+            inputs["a"],
+        ),
+        dim=-1,
+    )
+    inputs = dict(
+        inputs,
+        mixed_qkv=projection[:, :CONV_DIM],
+        b=projection[:, -2 * NUM_V_HEADS : -NUM_V_HEADS],
+        a=projection[:, -NUM_V_HEADS:],
+    )
+    accepted = torch.tensor([1, 3], dtype=torch.int32, device=DEVICE)
+    results = []
+    for conv_rows in (False, True):
+        backend, pool = _make_backend(conv.clone(), recurrent.clone(), replay=replay)
+        backend._verify_conv_writes_rows = conv_rows
+        out = _prepare_verify(backend, pool, inputs)
+        backend.commit_verified_state(accepted, accepted_path=None)
+        torch.cuda.synchronize()
+        results.append(
+            (
+                out,
+                pool.get_component(0, "conv_state").clone(),
+                pool.get_component(0, "recurrent_state").clone(),
+            )
+        )
+    for split, rows in zip(*results):
+        torch.testing.assert_close(rows, split, atol=0.0, rtol=0.0)
+
+
 def test_gdn_backend_resolves_verify_state_path_from_the_kernel():
     """GdnAttnBackend reads the committed state in place and the packed q/k/v
     views exactly where the selected verify kernel accepts them."""
@@ -429,12 +470,28 @@ def test_gdn_backend_resolves_verify_state_path_from_the_kernel():
 
     conv, recurrent = _initial_pools()
     pool = _ContractPool({0: ("linear_attention", conv, recurrent)})
-    backend = GdnAttnBackend(*_config(replay=False))
+    backend = GdnAttnBackend(
+        *_config(replay=False),
+        writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=False,
+    )
     backend.set_kv_pool(pool)
 
     def supports(op, trait):
+        traits = {"head_dim": HEAD_K_DIM, "value_head_dim": HEAD_V_DIM}
+        if op == "gdn_decode_mtp":
+            traits.update(
+                verify_tokens=DRAFT_TOKENS,
+                output_only=False,
+                tree=False,
+            )
         return gdn_decode_supports(
-            op, torch.bfloat16, head_dim=HEAD_K_DIM, trait=trait, solution=None
+            op,
+            torch.bfloat16,
+            state_dtype=recurrent.dtype,
+            traits=traits,
+            trait=trait,
+            solution=None,
         )
 
     assert backend._verify_reads_committed_recurrent_state == supports(
@@ -446,12 +503,10 @@ def test_gdn_backend_resolves_verify_state_path_from_the_kernel():
     )
 
 
-@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("draft_tokens", [3, GDN_TREE_VERIFY_CHUNKED_MAX_NODES])
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_qwen_replay_chain_verifies_chunked_where_faster(state_dtype, chunked):
-    """A ReplaySSM chain hands the GDN verify its ancestor masks exactly where the
-    chunked form is faster, and matches the per-position scratch verify."""
-    draft_tokens = GDN_TREE_VERIFY_CHUNKED_MAX_NODES
+def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
+    """Unsupported WY geometry retains exact chain outputs and read-only state."""
     conv, recurrent = _initial_pools(state_dtype=state_dtype)
     replay_backend, replay_pool = _make_backend(
         conv.clone(), recurrent.clone(), replay=True, draft_tokens=draft_tokens
@@ -461,20 +516,11 @@ def test_qwen_replay_chain_verifies_chunked_where_faster(state_dtype, chunked):
     )
     inputs = _inputs(draft_tokens=draft_tokens)
 
-    module = MambaAttnBackend.__module__
-    with (
-        patch(
-            f"{module}.gdn_chain_verify_is_chunked", return_value=chunked
-        ) as is_chunked,
-        patch(f"{module}.gdn_decode_mtp", wraps=gdn_decode_mtp) as verify,
-    ):
-        replay_out = _prepare_verify(replay_backend, replay_pool, inputs)
+    before = replay_pool.get_component(0, "recurrent_state").clone()
+    replay_out = _prepare_verify(replay_backend, replay_pool, inputs)
     scratch_out = _prepare_verify(scratch_backend, scratch_pool, inputs)
-    is_chunked.assert_called_with(draft_tokens, BATCH * NUM_V_HEADS)
-    assert (verify.call_args.kwargs["tree_ancestors"] is not None) == chunked
-    # The chunked verify and the step-by-step one round differently.
-    tol = dict(atol=1e-4, rtol=2**-7) if chunked else dict(atol=0.0, rtol=0.0)
-    torch.testing.assert_close(replay_out, scratch_out, **tol)
+    assert torch.equal(replay_pool.get_component(0, "recurrent_state"), before)
+    torch.testing.assert_close(replay_out, scratch_out, atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize(

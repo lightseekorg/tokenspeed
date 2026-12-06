@@ -32,8 +32,10 @@ def scheduler(*, role, groups=1, host=32, timeout=100):
     cfg.num_snapshot_pages = 1
     cfg.num_device_pages = 64
     cfg.num_host_pages = host
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
     cfg.max_scheduled_tokens = 64
     cfg.max_batch_size = 8
+    cfg.max_resident_requests = cfg.max_batch_size
     cfg.enable_l3_storage = True
     cfg.storage_config = ts.StorageConfig(
         8,
@@ -57,6 +59,7 @@ def scheduler(*, role, groups=1, host=32, timeout=100):
         )
         for i in range(groups)
     ]
+    cfg.host_group_packing = [1] * groups
     result = ts.Scheduler(cfg)
     tick(result, 1, forward=True, storage=True)
     return result
@@ -254,7 +257,7 @@ def test_d2h_publishes_before_put_and_freeze_drops_unowned_candidates():
 
 def test_query_credits_never_split_a_prefix_boundary_across_groups():
     s = scheduler(role=ts.SchedulerConfig.Role.Fused, groups=6)
-    s.submit_requests([_spec("bounded", list(range(16)))])
+    s.submit_requests([_spec("bounded", list(range(14)))])
     op = storage_ops(s.next_execution_plan())[0]
     assert op.kind == ts.StorageKind.Query
     # 32 keys fit five whole six-group boundaries. A partial sixth boundary
@@ -430,9 +433,11 @@ def mixed_replay_scheduler():
     cfg.prefix_granularity = 2
     cfg.num_device_pages = 64
     cfg.num_host_pages = 32
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
     cfg.num_snapshot_pages = 1
     cfg.max_scheduled_tokens = 4
     cfg.max_batch_size = 8
+    cfg.max_resident_requests = cfg.max_batch_size
     cfg.enable_mixed_prefill_decode = True
     cfg.enable_l3_storage = True
     cfg.storage_config = ts.StorageConfig(
@@ -463,6 +468,7 @@ def mixed_replay_scheduler():
             replayable=True,
         ),
     ]
+    cfg.host_group_packing = [1, 1]
     result = ts.Scheduler(cfg)
     tick(result, 1, forward=True, storage=True)
     return result

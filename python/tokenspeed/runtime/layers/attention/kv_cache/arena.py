@@ -33,7 +33,10 @@ from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import CacheMemoryPlan
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    CacheMemoryPlan,
+    is_flat_kv_plane,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
@@ -47,26 +50,65 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 logger = get_colorful_logger(__name__)
 
 
-def _copy_waves(pairs: np.ndarray) -> list[np.ndarray]:
-    """Order ``(source, destination)`` pairs so a block is read before it is
-    overwritten: a pair runs in the wave after every pair that still reads
-    its destination. A destination is a block granted fresh this plan and a
-    source one published before it, so the pairs never form a cycle.
+def _copy_waves(
+    pairs_by_group: Mapping[str, np.ndarray],
+    field_layouts: Mapping[str, Sequence[tuple[int, int, int]]],
+) -> list[dict[str, np.ndarray]]:
+    """Read each source before any group overwrites its field byte ranges.
+
+    Groups can reuse the same LCM parent with different packing. Block ids
+    alone cannot express that aliasing, while ordering whole parents would
+    invent dependencies between disjoint child blocks. Use the plan's field
+    ranges, which also retain their identity when storage is split into
+    separate Host and Device regions.
 
     Raises:
         ValueError: The pairs copy blocks in a cycle.
     """
-    waves: list[np.ndarray] = []
-    remaining = pairs
-    while remaining.shape[0]:
-        ready = ~np.isin(remaining[:, 1], remaining[:, 0])
-        if not ready.any():
+    waves: list[dict[str, np.ndarray]] = []
+    remaining = {group: pairs for group, pairs in pairs_by_group.items() if len(pairs)}
+    sources: dict[str, np.ndarray] = {}
+    destinations: dict[str, np.ndarray] = {}
+    for group, pairs in remaining.items():
+        fields = np.asarray(field_layouts[group], dtype=np.int64)
+        ids = pairs.astype(np.int64, copy=False)
+        source_start = fields[:, 0] + ids[:, :1] * fields[:, 1]
+        destination_start = fields[:, 0] + ids[:, 1:] * fields[:, 1]
+        sources[group] = np.stack((source_start, source_start + fields[:, 2]), axis=-1)
+        destinations[group] = np.stack(
+            (destination_start, destination_start + fields[:, 2]), axis=-1
+        )
+    while remaining:
+        reads = np.concatenate([ranges.reshape(-1, 2) for ranges in sources.values()])
+        order = np.argsort(reads[:, 0])
+        starts = reads[order, 0]
+        # For a destination [a, b), a source overlaps iff a source starting
+        # before b ends after a. Prefix maxima answer all fields together
+        # without constructing a quadratic matrix of copy dependencies.
+        past_ends = np.maximum.accumulate(reads[order, 1])
+        wave: dict[str, np.ndarray] = {}
+        for group, pairs in tuple(remaining.items()):
+            writes = destinations[group]
+            last = np.searchsorted(starts, writes[..., 1], side="left") - 1
+            overlaps = (last >= 0) & (past_ends[np.maximum(last, 0)] > writes[..., 0])
+            ready = ~overlaps.any(axis=1)
+            if ready.any():
+                wave[group] = pairs[ready]
+            if ready.all():
+                del remaining[group], sources[group], destinations[group]
+            else:
+                remaining[group] = pairs[~ready]
+                sources[group] = sources[group][~ready]
+                destinations[group] = writes[~ready]
+        if not wave:
+            remaining_pairs = {
+                group: pairs.tolist() for group, pairs in remaining.items()
+            }
             raise ValueError(
-                f"block pairs copy in a cycle: {remaining.tolist()}; no order "
-                "reads every block before it is overwritten"
+                f"block pairs copy in a cycle: {remaining_pairs}; "
+                "no order reads every byte range before it is overwritten"
             )
-        waves.append(remaining[ready])
-        remaining = remaining[~ready]
+        waves.append(wave)
     return waves
 
 
@@ -92,6 +134,7 @@ class CacheArena:
         cache_group_specs: tuple[CacheGroupSpec, ...],
         token_capacity: int | None = None,
         enable_memory_saver: bool = False,
+        backup_device_kv: bool | None = None,
         storage_plan: CacheStoragePlan | None = None,
     ):
         if not cache_group_specs:
@@ -100,6 +143,15 @@ class CacheArena:
             )
         self.plan = plan
         self.device = device
+        if (
+            enable_memory_saver
+            and str(device).split(":", 1)[0] == "npu"
+            and backup_device_kv is None
+        ):
+            raise ValueError(
+                "An enabled Ascend saver requires the target KV backup policy"
+            )
+        self.backup_device_kv = bool(backup_device_kv)
         # Materialize immutable byte geometry at setup, not on first hand-out.
         # zero_blocks and copy_blocks ship only page ids per call; each group's
         # field table (page-0 offset, page stride, payload bytes) lives on the
@@ -107,33 +159,31 @@ class CacheArena:
         # once here.
         # A group may have no fields on this rank: pipeline parallelism keeps
         # every group but drops the fields of layers another stage owns.
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=enable_memory_saver, device=device
+        )
         self._zero_field_tables: dict[str, tuple[int, torch.Tensor, int]] = {}
-        for group in plan.groups:
-            page_count, fields = plan.page_field_layout(group.group_id)
-            for base, stride, size in fields:
-                if base + (page_count - 1) * stride + size > plan.arena_bytes:
-                    raise ValueError(
-                        f"cache group {group.group_id!r} field geometry reaches "
-                        f"past the {plan.arena_bytes}-byte arena"
-                    )
-            self._zero_field_tables[group.group_id] = (
-                page_count,
-                torch.tensor(fields, dtype=torch.int64, device=device).reshape(
-                    len(fields), 3
-                ),
-                max((size for _, _, size in fields), default=0),
-            )
+        with self.memory_saver_adapter.named_region("cache_layout"):
+            for group in plan.groups:
+                page_count, fields = plan.page_field_layout(group.group_id)
+                for base, stride, size in fields:
+                    if base + (page_count - 1) * stride + size > plan.arena_bytes:
+                        raise ValueError(
+                            f"cache group {group.group_id!r} field geometry reaches "
+                            f"past the {plan.arena_bytes}-byte arena"
+                        )
+                self._zero_field_tables[group.group_id] = (
+                    page_count,
+                    torch.tensor(fields, dtype=torch.int64, device=device).reshape(
+                        len(fields), 3
+                    ),
+                    max((size for _, _, size in fields), default=0),
+                )
         self._cache_group_specs_by_id = {
             spec.group_id: spec for spec in cache_group_specs
         }
-        # One adapter for the whole arena. The allocation happens inside its
-        # region, so the sleep/wake lifetime is a property of the arena.
-        # Tag as "kv_cache", no CPU backup: cache bytes are discarded on
-        # sleep and rebuilt after wake (paging overwrites; clear() zeros the
-        # remapped pages).
-        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
-            enable=enable_memory_saver
-        )
+        # The payload and geometry share an adapter but have distinct lifetimes.
+        # Preserve bytes only when the target can resume its original weights.
         self.storage_plan = storage_plan or plan_cache_storage(
             plan,
             cache_group_specs,
@@ -151,8 +201,14 @@ class CacheArena:
         self.regions: dict[str, torch.Tensor] = {}
         # Only device regions live in the memory saver's pool; pinned Host
         # regions (sparse offload history) are ordinary Host allocations and
-        # stay mapped across sleep. Wake zeroes both (clear()).
-        with self.memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=False):
+        # stay mapped across sleep. An invalidated image clears both on wake.
+        with self.memory_saver_adapter.kv_cache_region(
+            device=device,
+            has_device_regions=any(
+                r.placement == "device" for r in self.storage_plan.regions
+            ),
+            enable_cpu_backup=self.backup_device_kv,
+        ):
             for region in self.storage_plan.regions:
                 host = region.placement == "host"
                 self.regions[region.region_id] = torch.zeros(
@@ -289,7 +345,38 @@ class CacheArena:
             and field.field_id in self.offload_config.field_ids
         ):
             token_rows = spec.rows_per_page
-        if spec.attn_kind == "state" or field.shape[0] != token_rows:
+        if (
+            is_flat_kv_plane(field.plane_id)
+            and spec.attn_kind == "full_history"
+            and field.shape[0] == spec.rows_per_page
+        ):
+            # History readers use translated atom-page IDs. State and recent
+            # windows retain scheduler IDs and their explicit physical stride.
+            row_bytes = field.payload_bytes // field.shape[0]
+            if field.page_stride_bytes % row_bytes:
+                raise ValueError(
+                    f"cache field {field.field_id!r} stride does not cover "
+                    "a whole number of atom rows"
+                )
+            if field.page_stride_bytes % field.payload_bytes:
+                raise ValueError(
+                    f"cache field {field.field_id!r} stride does not cover "
+                    "a whole number of atom pages"
+                )
+            span_bytes = (
+                group.page_count - 1
+            ) * field.page_stride_bytes + field.payload_bytes
+            pages = pages.as_strided(
+                (span_bytes // field.payload_bytes, *field.shape),
+                (field.payload_bytes // field.element_size, *reversed(element_strides)),
+            )
+            if field.shape[0] != token_rows:
+                return pages
+        elif (
+            spec.attn_kind == "state"
+            or field.shape[0] != token_rows
+            or field.page_stride_bytes != field.payload_bytes
+        ):
             return pages
         return pages.view(-1, *field.shape[1:])
 
@@ -298,7 +385,9 @@ class CacheArena:
 
         The view is shaped the way the field is addressed. A history field whose
         planned shape leads with the prefix grain stores an entry per token,
-        so its page axis is folded away and consumers index entries directly.
+        so its page axis is folded away when pages are contiguous. FlatKV
+        fields expose contiguous atom rows with translated page IDs; other
+        padded pages retain the page axis and its explicit stride.
         Offloaded fields use their group's physical row grain for this fold.
         Other fields (recurrent state, compressor state, block-scaled scale
         planes, V4's byte-shaped planes) retain page-indexed views.
@@ -459,13 +548,11 @@ class CacheArena:
     def copy_blocks(self, block_pairs_by_group: Mapping[str, np.ndarray]) -> None:
         """Copy local physical blocks whole onto other blocks of their group.
 
-        The same O(pages) path as :meth:`zero_blocks`: one pinned upload of
-        the ``(source, destination)`` pairs, one page x field expansion per
-        group and wave in the kernel. Every source is read as it was before
-        any of the plan's copies: a block the plan both reads and overwrites
-        (a published tail some hitter copies, evicted and re-granted as a
-        copy-in's destination in the same plan) is read in an earlier wave
-        than it is written. Pairs of one wave copy in parallel.
+        One pinned upload of the ``(source, destination)`` pairs, one page x
+        field expansion per group and wave in the kernel. Waves order all
+        groups by their source and destination byte ranges: a published
+        block evicted and re-granted to another group is read before the
+        new owner's copy overwrites it. Pairs of one wave copy in parallel.
 
         Args:
             block_pairs_by_group: Local ``[n, 2]`` integer arrays per group of
@@ -475,11 +562,10 @@ class CacheArena:
         Raises:
             IndexError: A block ID is outside its group's physical range.
             TypeError: A group's pairs are not an ``[n, 2]`` integer array.
-            ValueError: A pair copies a block onto itself or two pairs share
-                a destination.
+            ValueError: A pair copies a block onto itself, two pairs share a
+                destination, or the byte ranges form a copy cycle.
         """
-        groups: list[str] = []
-        arrays: list[np.ndarray] = []
+        validated: dict[str, np.ndarray] = {}
         for group_id, pairs in block_pairs_by_group.items():
             if not self._validate_block_ids(group_id, pairs, expected_ndim=2):
                 continue
@@ -497,11 +583,19 @@ class CacheArena:
                     f"block pairs for group {group_id!r} write one destination "
                     "twice; the copies of a wave run in parallel"
                 )
-            for wave in _copy_waves(pairs):
-                groups.append(group_id)
-                arrays.append(wave)
-        if not arrays:
+            validated[group_id] = pairs
+        if not validated:
             return
+        waves = _copy_waves(
+            validated,
+            {group: self.plan.page_field_layout(group)[1] for group in validated},
+        )
+        groups: list[str] = []
+        arrays: list[np.ndarray] = []
+        for wave in waves:
+            for group_id, pairs in wave.items():
+                groups.append(group_id)
+                arrays.append(pairs)
         if not self.storage_plan.monolithic:
             self._copy_block_byte_ranges(groups, arrays)
             return
@@ -582,6 +676,20 @@ class CacheArena:
         """
         if self.offload is not None:
             self.offload.synchronize()
+
+    def release_probe_storage(self) -> None:
+        """Discard a quiesced startup probe arena before allocating its replacement.
+
+        The startup caller has synchronized the device and dropped the captured
+        graphs. Cache views can still hold the arena until rebinding, so release
+        the shared storage in place. The retired arena is only a source of
+        geometry until the replacement binds; its fields must not be read or
+        written.
+        """
+        if self.offload is not None:
+            self.offload.release_probe_storage()
+        for buffer in self.regions.values():
+            buffer.untyped_storage().resize_(0)
 
     @torch.no_grad()
     def clear(self) -> None:

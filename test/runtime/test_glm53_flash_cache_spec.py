@@ -15,7 +15,6 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.glm53_flash import (
-    GLM53_FLASH_LOGICAL_BLOCK_TOKENS,
     Glm53FlashPoolOptions,
     Glm53FlashRecipe,
 )
@@ -48,6 +47,8 @@ def _recipe(
     linear_tp_size: int | None = None,
     pd_disaggregation_enabled: bool = False,
     index_k_format: str = "fp8_scaled",
+    mamba_ssm_dtype: str = "float32",
+    kda_history_capacity: int | None = None,
 ) -> Glm53FlashRecipe:
     linear_tp_size = linear_tp_size or tp_size
     dsa = DSAConfig(
@@ -68,6 +69,7 @@ def _recipe(
         index_n_heads=32,
         index_k_format=index_k_format,
         index_kpool=4,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=64,
@@ -77,15 +79,16 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
+        kda_history_capacity=kda_history_capacity,
     )
     attn_config = AttnConfig(
         device="cpu",
         dtype=torch.bfloat16,
         kv_cache_dtype=mla_cache_dtype,
         kv_cache_quant_method="none",
-        prefix_granularity=GLM53_FLASH_LOGICAL_BLOCK_TOKENS,
         context_len=4096,
         max_bs=16,
+        max_resident_requests=16,
         pd_disaggregation_enabled=pd_disaggregation_enabled,
         speculative_num_steps=2 if draft_layers else 0,
         speculative_num_draft_tokens=3 if draft_layers else 1,
@@ -109,6 +112,7 @@ def _recipe(
             enable_prefix_caching=True,
             speculative_algorithm="MTP" if draft_layers else None,
             speculative_num_draft_tokens=3,
+            mamba_ssm_dtype=mamba_ssm_dtype,
         ),
         model_config=SimpleNamespace(num_attention_layers=_NUM_LAYERS),
         attn_config=attn_config,
@@ -129,12 +133,14 @@ def _layout(
     mla_cache_dtype: torch.dtype,
     draft_layers: int = 0,
     linear_tp_size: int | None = None,
+    mamba_ssm_dtype: str = "float32",
 ) -> CacheLayout:
     recipe = _recipe(
         tp_size=tp_size,
         linear_tp_size=linear_tp_size,
         mla_cache_dtype=mla_cache_dtype,
         draft_layers=draft_layers,
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
     groups = recipe.groups()
     return pack(
@@ -187,6 +193,35 @@ def test_lcm_reference_geometry_is_exact() -> None:
     }
 
 
+def test_bf16_kda_state_halves_the_parent_at_tp8() -> None:
+    """``--mamba-ssm-dtype bfloat16`` halves the KDA page, so the MLA packing
+    that covers one page halves too and so does the parent."""
+    plan = _layout(
+        tp_size=8, mla_cache_dtype=torch.float8_e4m3fn, mamba_ssm_dtype="bfloat16"
+    ).bind(7)
+
+    assert {
+        group.group_id: group.cache_blocks_per_lcm_block for group in plan.groups
+    } == {
+        "full_attention": 9,
+        "linear_attention_0": 1,
+        "linear_attention_1": 1,
+        "linear_attention_2": 1,
+    }
+    assert plan.lcm_block_bytes == 7_077_888 // 2
+    recurrent = next(
+        field for field in plan.fields if field.field_id.endswith(".recurrent_state")
+    )
+    assert recurrent.dtype == "bfloat16"
+
+
+def test_bf16_kda_state_rejects_tp8_with_a_bf16_mla_cache() -> None:
+    """Half of the FP32-state packing is too narrow for TP8 with a BF16 MLA
+    cache, so that shape raises instead of mis-packing the layout."""
+    with pytest.raises(NotImplementedError, match="no verified LCM packing"):
+        _layout(tp_size=8, mla_cache_dtype=torch.bfloat16, mamba_ssm_dtype="bfloat16")
+
+
 def test_mtp_layout_reserves_a_separate_index_plane() -> None:
     layout = _layout(
         tp_size=4,
@@ -203,6 +238,7 @@ def test_mtp_layout_reserves_a_separate_index_plane() -> None:
     )
 
 
+@pytest.mark.parametrize("mamba_ssm_dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize(
     ("tp_size", "mla_cache_dtype", "draft_layers"),
     [
@@ -213,11 +249,17 @@ def test_mtp_layout_reserves_a_separate_index_plane() -> None:
     ],
 )
 def test_kda_layers_share_one_page_stride(
-    tp_size: int, mla_cache_dtype: torch.dtype, draft_layers: int
+    tp_size: int,
+    mla_cache_dtype: torch.dtype,
+    draft_layers: int,
+    mamba_ssm_dtype: str,
 ) -> None:
     # Batched KDA replay addresses every layer's state pages with one stride.
     layout = _layout(
-        tp_size=tp_size, mla_cache_dtype=mla_cache_dtype, draft_layers=draft_layers
+        tp_size=tp_size,
+        mla_cache_dtype=mla_cache_dtype,
+        draft_layers=draft_layers,
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
     strides = {
         field.page_stride_bytes
@@ -307,13 +349,17 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
             ),
         )
     )
-    # Dense MLA history plus one unaligned tail page per live request; each
-    # linear-attention state group holds its fixed per-request working set.
-    assert pages[FULL_ATTENTION] == 131_072 // 64 + 16
+    # Full history reserves an unaligned tail, prefix handover, and prompt-end
+    # copy-in page per resident request. State keeps its live page.
+    resident_requests = recipe.scheduler_limits.max_resident_requests
+    assert (
+        pages[FULL_ATTENTION]
+        == token_capacity // layout.prefix_granularity + 3 * resident_requests
+    )
     state_ids = [
         spec.group_id for spec in recipe._group_specs if spec.attn_kind == "state"
     ]
-    assert state_ids and all(pages[gid] == 16 * 4 for gid in state_ids)
+    assert state_ids and all(pages[gid] == resident_requests for gid in state_ids)
     expected = sum(-(-pages[gid] // packing[gid]) for gid in pages)
     assert expected == recipe.parents_needed(layout, token_capacity)
     assert expected != sum(pages.values()) // max(packing.values())
@@ -336,20 +382,62 @@ def test_lcm_parent_budget_preserves_heterogeneous_group_demand(
     )
     budgeted = expected + budget_slack
 
-    class Recipe:
-        family = "GLM-5.3-Flash"
-        cache_budget_bytes = (budgeted + 1) * layout.lcm_block_bytes
-        _budgeted_parents = CacheRecipe._budgeted_parents
-
-        def workspace_bytes(self) -> int:
-            return 0
-
-        def parents_needed(self, candidate_layout, token_capacity: int) -> int:
-            assert candidate_layout is layout
-            assert token_capacity == token_limit
-            return expected
-
-    recipe = Recipe()
+    recipe = _recipe(tp_size=4, mla_cache_dtype=torch.bfloat16, draft_layers=1)
     recipe.token_limit = token_limit
+    assert recipe.select_num_lcm_blocks(layout, max_lcm_blocks=budgeted) == expected
 
-    assert Glm53FlashRecipe.num_lcm_blocks(recipe, layout) == expected
+
+@pytest.mark.parametrize(
+    ("width", "history_capacity", "capacity"),
+    [(1, None, 16), (4, None, 16), (20, 20, 20)],
+)
+def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
+    width: int, history_capacity: int | None, capacity: int
+) -> None:
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
+    recipe.attn_config = replace(
+        recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
+    )
+    layers, batch, heads, dim = 34, 16, 8, 128
+    conv_channels = 3 * heads * dim
+    # The 16 execution slots plus the null and graph-padding rows each hold
+    # FP32 U/K/decay records per layer, plus one INT32 accepted count every
+    # layer shares. The 8 resident requests past max_bs hold none; the
+    # request-keyed KPool tail still has a row for each of the 26.
+    slots = 18
+    assert recipe.pool_options().num_request_slots == 26
+    expected = (
+        layers * batch * width * conv_channels * 2
+        + slots * (layers * 3 * heads * capacity * dim * 4 + 4)
+        + layers * (12 * 8 + 4)
+        + batch * 8
+    )
+    assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
+    recipe.server_args.disaggregation_mode = "prefill"
+    assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes
+
+
+@pytest.mark.parametrize(
+    ("width", "history_capacity"), [(1, None), (4, None), (20, 20)]
+)
+def test_glm_checkpoint_fields_are_independent_of_verify_width(width, history_capacity):
+    """Retained decode history stays in the request-slot workspace."""
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
+    schema = recipe.groups()
+    recipe.attn_config = replace(recipe.attn_config, speculative_num_draft_tokens=width)
+    assert recipe.groups() == schema
+    fields = {
+        field.field_id: field for _, fields in recipe.groups() for field in fields
+    }
+    assert {name for name in fields if name.startswith("layer.0.")} == {
+        "layer.0.conv_state",
+        "layer.0.recurrent_state",
+    }

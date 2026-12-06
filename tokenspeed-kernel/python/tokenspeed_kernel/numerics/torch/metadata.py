@@ -51,3 +51,84 @@ def torch_advance_accepted_frontier(
     deltas = torch.cat([input_lengths[:num_extends], accept_lengths[num_extends:]])
     deltas = torch.where(req_pool_indices != padding_index, deltas, 0).to(torch.int32)
     valid_cache_lengths.index_add_(0, req_pool_indices, deltas)
+
+
+@register_kernel(
+    "metadata",
+    "expand_block_table_rows",
+    name="torch_expand_block_table_rows",
+    solution="torch",
+    signatures=format_signatures("rows", "dense", {torch.int32}),
+    priority=Priority.REFERENCE,
+)
+def torch_expand_block_table_rows(
+    rows: torch.Tensor, values: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Fill each block-table row of ``out`` from its span, one row at a time:
+    null holes (0) before the span, its ``values``, then padding (-1)."""
+    for offset, width, start, end, source in rows.tolist():
+        row = out[offset : offset + width]
+        row[:start] = 0
+        row[start:end] = values[source : source + end - start]
+        row[end:] = -1
+
+
+@register_kernel(
+    "metadata",
+    "prepare_decode_tables",
+    name="torch_prepare_decode_tables",
+    solution="torch",
+    signatures=format_signatures("tables", "dense", {torch.int32}),
+    priority=Priority.REFERENCE,
+)
+def torch_prepare_decode_tables(
+    sources: tuple[torch.Tensor, ...],
+    tables: torch.Tensor,
+    locations: torch.Tensor,
+    lengths: torch.Tensor,
+    actual_bs: int,
+    tokens_per_req: int,
+    ratios: tuple[int, ...],
+    atom_pages_per_block: tuple[int, ...],
+    pages: tuple[int, ...],
+    page_sizes: tuple[int, ...],
+    targets: tuple[tuple[torch.Tensor, torch.Tensor, int] | None, ...],
+) -> None:
+    """Torch implementation of ``prepare_decode_tables``' in-place contract."""
+    bs = lengths.numel()
+    if bs == 0:
+        return
+    steps = torch.arange(tokens_per_req, device=tables.device)
+    positions = (lengths.to(torch.int64)[:, None] - tokens_per_req + steps).clamp_min(0)
+    for g, source in enumerate(sources):
+        dst = tables[g, :bs]
+        if actual_bs:
+            num_blocks = min(source.shape[1], -(-pages[g] // ratios[g]))
+            blocks = source[:actual_bs, :num_blocks].to(torch.int64).unsqueeze(-1)
+            offsets = torch.arange(ratios[g], device=blocks.device)
+            live = torch.where(
+                blocks > 0, blocks * atom_pages_per_block[g] + offsets, 0
+            ).reshape(actual_bs, -1)
+            num_pages = min(live.shape[1], pages[g])
+            dst[:actual_bs, :num_pages].copy_(live[:, :num_pages])
+            dst[:actual_bs, num_pages:].zero_()
+        dst[actual_bs:].zero_()
+        page_index = positions // page_sizes[g]
+        page = dst.gather(1, page_index.clamp_max(dst.shape[1] - 1)).to(torch.int64)
+        slots = page * page_sizes[g] + positions % page_sizes[g]
+        slots = torch.where((page_index >= dst.shape[1]) | (page <= 0), 0, slots)
+        locations[g, : bs * tokens_per_req].copy_(slots.flatten())
+    copies = [(g, target) for g, target in enumerate(targets) if target is not None]
+    if copies:
+        floored = {
+            floor: lengths if floor <= 1 else lengths.clamp_min(floor)
+            for floor in {target[2] for _, target in copies}
+        }
+        torch._foreach_copy_(
+            [buf for _, target in copies for buf in target[:2]],
+            [
+                src
+                for g, target in copies
+                for src in (floored[target[2]], tables[g, :bs, : pages[g]])
+            ],
+        )

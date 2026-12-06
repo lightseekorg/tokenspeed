@@ -40,7 +40,19 @@ from __future__ import annotations
 from typing import Callable, NamedTuple
 
 import torch
+from tokenspeed_kernel_amd._scratch import growing_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
+    gluon_mm_fp8_blockscale_decode_num_counters_gfx950,
+    gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
+    launch_gluon_mm_fp8_blockscale_decode_gfx950,
+    prefers_gluon_mm_fp8_blockscale_decode_gfx950,
+)
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
+    gluon_mm_fp8_blockscale_midm_num_counters_gfx950,
+    launch_gluon_mm_fp8_blockscale_midm_gfx950,
+    prefers_gluon_mm_fp8_blockscale_midm_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
@@ -86,11 +98,12 @@ _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 def _mxfp8_launch_metadata(grid, kernel, args):
     """Expose algorithmic FLOPs and tensor traffic to Proton."""
     m, n, k = args["M"], args["N"], args["K"]
-    scale_values = (
-        4 * (m + triton.cdiv(n, 128)) * triton.cdiv(k, 128)
-        if args["FP32_SCALES"]
-        else (m + n) * (k // MXFP8_SCALE_GROUP)
-    )
+    if args["CHANNEL_SCALES"]:
+        scale_values = 4 * (m + n)
+    elif args["FP32_SCALES"]:
+        scale_values = 4 * (m + triton.cdiv(n, 128)) * triton.cdiv(k, 128)
+    else:
+        scale_values = (m + n) * (k // MXFP8_SCALE_GROUP)
     return {
         "name": kernel.name,
         "flops8": 2 * m * n * k,
@@ -202,13 +215,25 @@ def _copy_k_tile(
 
 
 @gluon.jit
-def _load_scales(base, offsets, offs_k, k_group, shift_groups, EVEN_K: gl.constexpr):
+def _load_scales(
+    base,
+    offsets,
+    offs_k,
+    k_group,
+    shift_groups,
+    EVEN_K: gl.constexpr,
+    CHANNEL_SCALES: gl.constexpr,
+):
     """Directly load a scale fragment, using 2^0 below the shifted K origin.
 
     The matching values are zero-filled; the fill only keeps a stray E8M0 NaN
-    (0xFF) from turning those zero products into NaN.
+    (0xFF) from turning those zero products into NaN. With ``CHANNEL_SCALES``
+    the K loop has no scales: constant zero operands make the compiler emit
+    the unscaled FP8 MFMA, and the epilogue applies the row and column scales.
     """
-    if EVEN_K:
+    if CHANNEL_SCALES:
+        return gl.full(offsets.shape, 0, gl.uint8, offsets.type.layout)
+    elif EVEN_K:
         return gl.load(base + offsets)
     elif base.dtype.element_ty == gl.float32:
         # One exact K128 scale per accumulator row/column, already in its
@@ -225,7 +250,14 @@ def _load_scales(base, offsets, offs_k, k_group, shift_groups, EVEN_K: gl.conste
 
 @gluon.jit
 def _load_weight_scales(
-    table, base, offsets, offs_k, k_group, shift_groups, EVEN_K: gl.constexpr
+    table,
+    base,
+    offsets,
+    offs_k,
+    k_group,
+    shift_groups,
+    EVEN_K: gl.constexpr,
+    CHANNEL_SCALES: gl.constexpr,
 ):
     """Read exact K128 coefficients from a bounded table or the original path."""
     if table is not None:
@@ -233,12 +265,21 @@ def _load_weight_scales(
         # The existing walk counts K32 groups, while FP32 coefficients use K128.
         index = gl.full([1], k_group // 4, gl.int32, singleton)
         return gl.sum(table.gather(index, 0), 0)
-    return _load_scales(base, offsets, offs_k, k_group, shift_groups, EVEN_K)
+    return _load_scales(
+        base, offsets, offs_k, k_group, shift_groups, EVEN_K, CHANNEL_SCALES
+    )
 
 
 @gluon.jit
 def _mfma_with_scales(a, a_scales, b, b_scales, acc, layout: gl.constexpr):
-    """Apply arbitrary K128 scales after the unscaled FP8 partial."""
+    """Apply arbitrary K128 scales after the unscaled FP8 partial.
+
+    In 256-row tiles a weight scale shared by the whole quadrant
+    (``b_scales.numel == 1``) is first multiplied into the per-row activation
+    scales, so each output takes one FMA instead of a multiply and an FMA
+    (measured faster there); see the ops README for how this differs from
+    applying the two scales in turn, which smaller tiles keep.
+    """
     if a_scales.dtype == gl.float32:
         if acc.shape[0] >= 128:
             # Register-only half-quadrants reduce the unscaled producer size;
@@ -261,7 +302,7 @@ def _mfma_with_scales(a, a_scales, b, b_scales, acc, layout: gl.constexpr):
                     )
                     if b_scales.numel == 1:
                         acc_top = gl.fma(
-                            partial * scale_half[:, None], b_scales, acc_top
+                            partial, (scale_half * b_scales)[:, None], acc_top
                         )
                     else:
                         acc_top = gl.fma(
@@ -281,7 +322,7 @@ def _mfma_with_scales(a, a_scales, b, b_scales, acc, layout: gl.constexpr):
                     )
                     if b_scales.numel == 1:
                         acc_bot = gl.fma(
-                            partial * scale_half[:, None], b_scales, acc_bot
+                            partial, (scale_half * b_scales)[:, None], acc_bot
                         )
                     else:
                         acc_bot = gl.fma(
@@ -436,8 +477,15 @@ def gluon_mm_mxfp8_gfx950(
     ALIGNED_VALUES: gl.constexpr,
     UNIFORM_FP32_B_SCALE: gl.constexpr,
     FP32_B_PRELOAD_GROUPS: gl.constexpr,
+    # Per-token x per-channel FP8: FP32 a_scales [M] and b_scales [N] apply to
+    # the FP32 accumulator in the epilogue; the K loop runs unscaled MFMAs.
+    CHANNEL_SCALES: gl.constexpr,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
+    gl.static_assert(
+        not CHANNEL_SCALES or (not FP32_SCALES and SCALE_MODE == MXFP8_SCALES_DIRECT),
+        "channel scales use the native-scale walk without scale staging",
+    )
     SMALL_PIPELINE: gl.constexpr = FP32_SCALES and BLOCK_M == 64 and BLOCK_N == 64
     WAVES: gl.constexpr = WARPS_M * WARPS_N
     SCALE_GROUP: gl.constexpr = 32
@@ -1148,6 +1196,7 @@ def gluon_mm_mxfp8_gfx950(
             k_group,
             shift_groups,
             EVEN_K,
+            CHANNEL_SCALES,
         )
     a_top = smem_a_top.index(0).load(dot_a)
     if A_LDS_SCALES:
@@ -1161,7 +1210,13 @@ def gluon_mm_mxfp8_gfx950(
         )
     else:
         as_top = _load_scales(
-            as_base, as_off_top, offs_as_k, k_group, shift_groups, EVEN_K
+            as_base,
+            as_off_top,
+            offs_as_k,
+            k_group,
+            shift_groups,
+            EVEN_K,
+            CHANNEL_SCALES,
         )
     gl.assume(iterations > 3)
 
@@ -1191,6 +1246,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     else:
                         a_bot = smem_a_bot.index(0).load(dot_a)
@@ -1211,6 +1267,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     _copy_k_tile(
                         smem_b_left.index(0),
@@ -1265,6 +1322,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     else:
                         b_right = smem_b_right.index(0).load(dot_b)
@@ -1277,6 +1335,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     _copy_k_tile(
                         smem_a_top.index(0),
@@ -1322,6 +1381,7 @@ def gluon_mm_mxfp8_gfx950(
                             k_group + 4,
                             shift_groups,
                             EVEN_K,
+                            CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
                         _copy_k_tile(
@@ -1389,6 +1449,7 @@ def gluon_mm_mxfp8_gfx950(
                             k_group + 4,
                             shift_groups,
                             EVEN_K,
+                            CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
                         _copy_k_tile(
@@ -1447,6 +1508,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group + 4,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     else:
                         a_bot = smem_a_bot.index(1).load(dot_a)
@@ -1467,6 +1529,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group + 4,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     _copy_k_tile(
                         smem_b_left.index(1),
@@ -1515,6 +1578,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group + 4,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     else:
                         b_right = smem_b_right.index(1).load(dot_b)
@@ -1527,6 +1591,7 @@ def gluon_mm_mxfp8_gfx950(
                                 k_group + 4,
                                 shift_groups,
                                 EVEN_K,
+                                CHANNEL_SCALES,
                             )
                     _copy_k_tile(
                         smem_a_top.index(1),
@@ -1572,6 +1637,7 @@ def gluon_mm_mxfp8_gfx950(
                             k_group + 8,
                             shift_groups,
                             EVEN_K,
+                            CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
                         _copy_k_tile(
@@ -1651,6 +1717,7 @@ def gluon_mm_mxfp8_gfx950(
                             k_group + 8,
                             shift_groups,
                             EVEN_K,
+                            CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
                         _copy_k_tile(
@@ -1736,6 +1803,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group + 4,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
         b_left_second = smem_b_left.index(global_index).load(dot_b)
         bs_left_second = _load_weight_scales(
@@ -1746,6 +1814,7 @@ def gluon_mm_mxfp8_gfx950(
             k_group + 4,
             shift_groups,
             EVEN_K,
+            CHANNEL_SCALES,
         )
         acc_tl = _mfma_with_scales(
             a_top_second, as_top_second, b_left_second, bs_left_second, acc_tl, mfma
@@ -1775,6 +1844,7 @@ def gluon_mm_mxfp8_gfx950(
             k_group,
             shift_groups,
             EVEN_K,
+            CHANNEL_SCALES,
         )
         acc_tr = _mfma_with_scales(
             a_top_first, as_top_first, b_right_first, bs_right_first, acc_tr, mfma
@@ -1788,6 +1858,7 @@ def gluon_mm_mxfp8_gfx950(
             k_group + 4,
             shift_groups,
             EVEN_K,
+            CHANNEL_SCALES,
         )
         acc_tr = _mfma_with_scales(
             a_top_second, as_top_second, b_right_second, bs_right_second, acc_tr, mfma
@@ -1819,6 +1890,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
         b_left_first = smem_b_left.index(local_index).load(dot_b)
         bs_left_first = _load_weight_scales(
@@ -1829,6 +1901,7 @@ def gluon_mm_mxfp8_gfx950(
             k_group,
             shift_groups,
             EVEN_K,
+            CHANNEL_SCALES,
         )
         acc_bl = _mfma_with_scales(
             a_bot_first, as_bot_first, b_left_first, bs_left_first, acc_bl, mfma
@@ -1844,6 +1917,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group + 4,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
         acc_bl = _mfma_with_scales(
             a_bot_second, as_bot_second, b_left_second, bs_left_second, acc_bl, mfma
@@ -1909,6 +1983,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
 
         acc_bl = _mfma_with_scales(a_bot, as_bot, b_left, bs_left, acc_bl, mfma)
@@ -1923,6 +1998,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
 
         acc_tr = _mfma_with_scales(a_top, as_top, b_right, bs_right, acc_tr, mfma)
@@ -1938,6 +2014,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group + 4,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
 
         acc_br = _mfma_with_scales(a_bot, as_bot, b_right, bs_right, acc_br, mfma)
@@ -1963,6 +2040,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group + 4,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
 
         acc_tl = _mfma_with_scales(a_top, as_top, b_left, bs_left, acc_tl, mfma)
@@ -1985,6 +2063,7 @@ def gluon_mm_mxfp8_gfx950(
                 k_group + 4,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
 
         acc_bl = _mfma_with_scales(a_bot, as_bot, b_left, bs_left, acc_bl, mfma)
@@ -1999,10 +2078,39 @@ def gluon_mm_mxfp8_gfx950(
                 k_group + 4,
                 shift_groups,
                 EVEN_K,
+                CHANNEL_SCALES,
             )
 
         acc_tr = _mfma_with_scales(a_top, as_top, b_right, bs_right, acc_tr, mfma)
         acc_br = _mfma_with_scales(a_bot, as_bot, b_right, bs_right, acc_br, mfma)
+
+        if CHANNEL_SCALES:
+            # Token scale first, then channel scale, on the FP32 sums (split-K
+            # partials are scaled the same way before the reduce adds them).
+            scale_rows = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, mfma))
+            scale_cols = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, mfma))
+            if SMALL_M:
+                rows_top = gl.minimum(scale_rows, m_rem - 1)
+                rows_bot = gl.minimum(scale_rows + BLOCK_M // 2, m_rem - 1)
+            else:
+                rows_top = scale_rows
+                rows_bot = scale_rows + BLOCK_M // 2
+            if SMALL_N:
+                cols_left = gl.minimum(scale_cols, n_rem - 1)
+                cols_right = gl.minimum(scale_cols + BLOCK_N // 2, n_rem - 1)
+            else:
+                cols_left = scale_cols
+                cols_right = scale_cols + BLOCK_N // 2
+            a_scale_base = a_scales_ptr + m_start * stride_asm
+            b_scale_base = b_scales_ptr + n_start * stride_bsn
+            sa_top = cdna4.buffer_load(a_scale_base, rows_top * stride_asm)
+            sa_bot = cdna4.buffer_load(a_scale_base, rows_bot * stride_asm)
+            sb_left = cdna4.buffer_load(b_scale_base, cols_left * stride_bsn)
+            sb_right = cdna4.buffer_load(b_scale_base, cols_right * stride_bsn)
+            acc_tl = acc_tl * sa_top[:, None] * sb_left[None, :]
+            acc_bl = acc_bl * sa_bot[:, None] * sb_left[None, :]
+            acc_tr = acc_tr * sa_top[:, None] * sb_right[None, :]
+            acc_br = acc_br * sa_bot[:, None] * sb_right[None, :]
 
         if SMALL_M or SMALL_N:
             top_mask = offs_cm[:, None] < m_rem
@@ -2132,8 +2240,14 @@ def _validate_fp32_scale(name: str, scale: torch.Tensor, rows: int, k: int) -> N
 
 
 def _uniform_fp32_weight_block(n: int, block_n: int) -> bool:
-    """Whether shifted/clamped N half-tiles each share one exact scale."""
-    return n % 128 == 0 and block_n // 2 == 128
+    """Whether shifted/clamped N half-tiles each share one exact scale.
+
+    With N a multiple of 128, every 128- or 256-column tile, including the
+    shifted last one, starts on a 128-row weight-scale block, so each of its
+    column halves lies inside one block. (64-column tiles would as well, but
+    their four-wave pipeline has no shared-scale path.)
+    """
+    return n % 128 == 0 and block_n // 2 in (64, 128)
 
 
 def _fp32_weight_scale_table_groups(n: int, k: int, block_n: int) -> int:
@@ -2183,7 +2297,48 @@ def _fp32_reducer_tile(m: int, n: int, k: int):
     )
 
 
+# Measured overrides of the shape-derived FP32 policy below, keyed by (N, K)
+# with inclusive row ranges: GLM-5.3 projections on MI355X under HIP graph
+# replay with cold weights. Row counts outside every range keep the derived
+# policy. (Aligned operands of these shapes take the moderate-M kernel up to
+# its last tuned bucket, 1024 to 2048 rows.)
+_FP32_TUNED_CONFIGS: dict[
+    tuple[int, int], tuple[tuple[int, int, _FP32LaunchConfig], ...]
+] = {
+    # Fused q_a/kv_a: replicated 2688 x 6144.
+    (2688, 6144): (
+        (1, 64, _FP32LaunchConfig(64, 64, 4, 8)),
+        (65, 128, _FP32LaunchConfig(128, 128, 8, 8)),
+        (129, 256, _FP32LaunchConfig(128, 128, 8, 6)),
+        # Past one wave of the moderate-M kernel's tiles: at most 77 (121)
+        # large tiles, so three (two) K splits fill the GPU.
+        (1537, 1792, _FP32LaunchConfig(256, 256, 8, 3)),
+        (1793, 2816, _FP32LaunchConfig(256, 256, 8, 2)),
+        # Two whole waves of 128x128 tiles.
+        (2817, 3072, _FP32LaunchConfig(128, 128, 8, 1)),
+    ),
+    # o_proj at TP4. Below 64 rows the derived eight-way K split is faster.
+    (6144, 4096): (
+        (64, 64, _FP32LaunchConfig(64, 64, 4, 4)),
+        (65, 128, _FP32LaunchConfig(128, 128, 8, 4)),
+        (129, 256, _FP32LaunchConfig(128, 128, 8, 2)),
+    ),
+    # q_b at TP4 and the indexer wq_b.
+    (4096, 2048): ((1, 512, _FP32LaunchConfig(64, 64, 4, 1)),),
+    # q_b at TP8: the derived policy would split K across 128x128 tiles
+    # from 1025 rows and switch to 256x256 tiles from 3841.
+    (2048, 2048): ((1025, 4096, _FP32LaunchConfig(128, 128, 8, 1)),),
+}
+
+
 def _fp32_launch_config(m: int, n: int, k: int) -> _FP32LaunchConfig:
+    for first_m, last_m, config in _FP32_TUNED_CONFIGS.get((n, k), ()):
+        if first_m <= m <= last_m:
+            return config
+    return _fp32_derived_launch_config(m, n, k)
+
+
+def _fp32_derived_launch_config(m: int, n: int, k: int) -> _FP32LaunchConfig:
     if m <= 256 or n <= 256:
         block_m = 16 if m <= 16 else 32
         if n > 256 and k > 512 and triton.cdiv(m, 64) * 64 == triton.cdiv(m, 32) * 32:
@@ -2214,6 +2369,39 @@ def _fp32_launch_config(m: int, n: int, k: int) -> _FP32LaunchConfig:
         return _FP32LaunchConfig(128, 128, 8, splits)
     # Filled, aligned grids retain the large tile and its split cost model.
     return _FP32LaunchConfig(256, 256, 8, _num_splits_for_tile(m, n, k, 256, 256))
+
+
+_FP32_LARGE_TILE = _FP32LaunchConfig(256, 256, 8, 1)
+
+
+def _fp32_full_wave_rows(m: int, n: int, k: int) -> int:
+    """Leading rows to launch on their own as whole waves of 256x256 tiles.
+
+    A launch whose last wave of 256x256 workgroups is mostly idle still pays
+    about one full tile time for that wave. When the rows past the last whole
+    wave need at most half a wave of tiles, launching the whole-wave rows
+    first and dispatching the remaining rows as a separate, smaller problem
+    measured faster (see the ops README). Returns 0 otherwise.
+    """
+    tiles_n = triton.cdiv(n, 256)
+    if tiles_n > MXFP8_NUM_CUS:
+        return 0
+    rows_per_wave = MXFP8_NUM_CUS // tiles_n * 256
+    waves = m // rows_per_wave
+    rows = waves * rows_per_wave
+    remainder_tiles = triton.cdiv(m - rows, 256) * tiles_n
+    single_launch_waves = triton.cdiv(triton.cdiv(m, 256) * tiles_n, MXFP8_NUM_CUS)
+    if (
+        waves == 0
+        or remainder_tiles == 0
+        or remainder_tiles > MXFP8_NUM_CUS // 2
+        # The remainder fits in the single launch's last whole wave.
+        or single_launch_waves == waves
+        or _fp32_launch_config(m, n, k) != _FP32_LARGE_TILE
+        or _fp32_launch_config(rows, n, k) != _FP32_LARGE_TILE
+    ):
+        return 0
+    return rows
 
 
 def launch_gluon_mm_mxfp8_gfx950(
@@ -2320,7 +2508,11 @@ def launch_gluon_mm_mxfp8_gfx950(
         else _num_splits_for_tile(m, n, k, block_m, block_n)
     )
     if splits > 1:
-        target = torch.empty((splits, m, n), device=A.device, dtype=torch.float32)
+        # Per-stream partials (``_scratch``): one buffer that grows to the
+        # largest launch, in the region that survives a memory release.
+        target = growing_stream_scratch(
+            ("mxfp8_split_k_partials",), splits * m * n, torch.float32, A.device
+        ).view(splits, m, n)
     else:
         target = output
     _launch_pipeline_fp32_or_native(
@@ -2345,6 +2537,7 @@ def launch_gluon_mm_mxfp8_gfx950(
             if fp32_scales
             else MXFP8_WAVES_PER_EU
         ),
+        channel_scales=False,
     )
     if splits > 1:
         reduce_m, reduce_n = (
@@ -2390,6 +2583,8 @@ def _launch_pipeline_fp32_or_native(
     fp32_scales,
     waves,
     waves_per_eu,
+    *,
+    channel_scales: bool,
 ):
     warps_m, warps_n = (
         (2, 2) if fp32_scales and block_m == 64 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -2441,10 +2636,167 @@ def _launch_pipeline_fp32_or_native(
         FP32_B_PRELOAD_GROUPS=(
             _fp32_weight_scale_table_groups(n, k, block_n) if fp32_scales else 0
         ),
+        CHANNEL_SCALES=channel_scales,
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+        # The FP32-scale 256x256 tile runs at the register limit and spills;
+        # unbounded SLP vectorizer scheduling lengthens live ranges and spills
+        # more. Bounding it removes the spills there, but slows the smaller
+        # tiles and no longer helps the native-scale tile.
+        **(
+            {"llvm_cl_opts": "slp-schedule-budget=100"}
+            if fp32_scales and (block_m, block_n) == (256, 256)
+            else {}
+        ),
     )
+
+
+# Fewest rows the per-channel GEMM takes: with fewer, 256-row tiles leave most
+# CUs idle and the decode kernels are faster.
+FP8_CHANNEL_MIN_M = 256
+# (N, K) -> fewest rows from which the per-channel GEMM measured faster than
+# the Triton row-wise GEMM (MI355X graph replay, cold weights; both after the
+# same token quantizer), the Qwen3.8-Flash-Next TP1 projections. Below each
+# bound the Triton GEMM is faster: the narrower the output, the more rows the
+# 256-row tiles need before they keep the CUs busy.
+FP8_CHANNEL_PREFERRED_MIN_M: dict[tuple[int, int], int] = {
+    (16480, 2560): 512,
+    (13312, 2560): 1024,
+    (2560, 6144): 4096,
+    (640, 2560): 16384,
+}
+
+
+def supports_gluon_mm_fp8_channel_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether the per-token x per-channel FP8 GEMM covers ``[m, k] x [n, k]``:
+    at least ``FP8_CHANNEL_MIN_M`` rows, 16-byte output rows and K holding
+    at least three whole 128-wide K tiles (the native walk's contract)."""
+    return m >= FP8_CHANNEL_MIN_M and supports_mxfp8_gemm_shape(m, n, k)
+
+
+def prefers_gluon_mm_fp8_channel_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether the per-channel GEMM measured faster than the Triton row-wise
+    GEMM for this problem (``FP8_CHANNEL_PREFERRED_MIN_M``)."""
+    min_m = FP8_CHANNEL_PREFERRED_MIN_M.get((n, k))
+    return (
+        min_m is not None
+        and m >= min_m
+        and supports_gluon_mm_fp8_channel_gfx950(m, n, k)
+    )
+
+
+def launch_gluon_mm_fp8_channel_gfx950(
+    A: torch.Tensor,
+    A_scales: torch.Tensor,
+    B: torch.Tensor,
+    B_scales: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compute ``(A * A_scales) @ (B * B_scales).T`` with E4M3 codes and FP32
+    per-row and per-output-channel scales.
+
+    It is the MXFP8 GEMM's native-scale walk with unscaled MFMAs; both scales
+    multiply the FP32 accumulator once, token scale first, before the output
+    rounding (split-K partials are scaled before they are summed).
+
+    Args:
+        A: K-contiguous ``[M, K]`` E4M3 activation codes.
+        A_scales: FP32 per-row scales, ``M`` contiguous values.
+        B: K-contiguous ``[N, K]`` E4M3 weight codes.
+        B_scales: FP32 per-output-channel scales, ``N`` contiguous values.
+        out_dtype: BF16 or FP16 output dtype.
+        out: Optional ``[M, N]`` output with a unit inner stride.
+
+    Returns:
+        ``out`` or a new ``[M, N]`` tensor.
+    """
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
+        raise ValueError(
+            f"FP8 channel GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
+        )
+    if A.dtype != torch.float8_e4m3fn or B.dtype != torch.float8_e4m3fn:
+        raise TypeError("FP8 channel GEMM requires E4M3 A and B")
+    if not A.is_cuda or B.device != A.device:
+        raise ValueError("FP8 channel GEMM requires colocated GPU operands")
+    if A.stride(-1) != 1 or B.stride(-1) != 1:
+        raise ValueError("FP8 channel GEMM requires K-contiguous A and B")
+    if out_dtype not in _SUPPORTED_OUTPUT_DTYPES:
+        raise TypeError(f"FP8 channel GEMM does not support output {out_dtype}")
+    m, k = A.shape
+    n = B.shape[0]
+    if not supports_gluon_mm_fp8_channel_gfx950(m, n, k):
+        raise ValueError(f"FP8 channel GEMM does not cover M={m}, N={n}, K={k}")
+    for name, scale, rows in (("A_scales", A_scales, m), ("B_scales", B_scales, n)):
+        if (
+            scale.dtype != torch.float32
+            or scale.numel() != rows
+            or not scale.is_contiguous()
+            or scale.device != A.device
+        ):
+            raise ValueError(f"{name} must be {rows} contiguous FP32 values")
+    if out is None:
+        output = torch.empty((m, n), device=A.device, dtype=out_dtype)
+    else:
+        output = out
+        if (
+            tuple(output.shape) != (m, n)
+            or output.dtype != out_dtype
+            or output.device != A.device
+            or output.stride(1) != 1
+        ):
+            raise ValueError(
+                "FP8 channel GEMM out must have matching shape/device/dtype and "
+                "unit inner stride"
+            )
+    block_m, block_n = MXFP8_BLOCK_M, MXFP8_BLOCK_N
+    grid_mn = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+    splits = _num_splits_for_tile(m, n, k, block_m, block_n)
+    target = (
+        torch.empty((splits, m, n), device=A.device, dtype=torch.float32)
+        if splits > 1
+        else output
+    )
+    # One scale per row: unit strides along M and N, none along K.
+    _launch_pipeline_fp32_or_native(
+        A,
+        B,
+        A_scales.view(m, 1).expand(m, 1),
+        B_scales.view(n, 1).expand(n, 1),
+        target,
+        m,
+        n,
+        k,
+        block_m,
+        block_n,
+        grid_mn,
+        splits,
+        MXFP8_SCALES_DIRECT,
+        k % MXFP8_K_UNROLL == 0,
+        False,
+        MXFP8_NUM_WARPS,
+        MXFP8_WAVES_PER_EU,
+        channel_scales=True,
+    )
+    if splits > 1:
+        gluon_mm_mxfp8_reduce_gfx950[
+            (triton.cdiv(n, MXFP8_REDUCE_BLOCK_N), triton.cdiv(m, MXFP8_REDUCE_BLOCK_M))
+        ](
+            target,
+            output,
+            m,
+            n,
+            splits,
+            target.stride(0),
+            target.stride(1),
+            output.stride(0),
+            BLOCK_M=MXFP8_REDUCE_BLOCK_M,
+            BLOCK_N=MXFP8_REDUCE_BLOCK_N,
+            num_warps=MXFP8_REDUCE_BLOCK_M // 4,
+        )
+    return output
 
 
 def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
@@ -2456,6 +2808,25 @@ def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
         and supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
         and not (m >= 64 and n * k >= 1 << 26)
     )
+
+
+def _blockscale_decode_operands_aligned(A: torch.Tensor, B: torch.Tensor) -> bool:
+    # The decode GEMM loads 16-byte vectors from every row of A and B.
+    return all(
+        value.stride(1) == 1
+        and value.stride(0) * value.element_size() % 16 == 0
+        and value.data_ptr() % 16 == 0
+        for value in (A, B)
+    )
+
+
+def quantizes_gluon_mm_fp8_blockscale_gfx950(A: torch.Tensor, B: torch.Tensor) -> bool:
+    """Whether the FP32 block-scale GEMM should take BF16 ``A`` unquantized
+    for ``A @ B.T``: its decode kernel then quantizes the activations while it
+    streams the weight. Otherwise quantize ``A`` first."""
+    return gluon_mm_fp8_blockscale_decode_quantizes_gfx950(
+        A.shape[0], B.shape[0], A.shape[1]
+    ) and _blockscale_decode_operands_aligned(A, B)
 
 
 def launch_gluon_mm_fp8_blockscale_gfx950(
@@ -2475,12 +2846,21 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     Activation scales have shape ``[M, ceil(K/128)]`` and weight scales
     ``[ceil(N/128), ceil(K/128)]``. Scale strides are unrestricted; values
     and the optional BF16 output require unit inner stride. Shape-based
-    dispatch selects streaming decode or the general matrix launcher;
-    native E8M0 registration remains separate. ``allocate_zeroed`` supplies
-    stream/capture-owned counter workspace and is called only for decode.
+    dispatch selects the block-scale decode kernel, the streaming MXFP8
+    decode kernel or the general matrix launcher; native E8M0 registration
+    remains separate. BF16 ``A`` without ``A_scales`` is accepted where
+    ``quantizes_gluon_mm_fp8_blockscale_gfx950`` holds: the decode kernel
+    quantizes it per row and 128-column group itself. Tuned moderate-M
+    shapes (up to 1024-2048 rows) select the moderate-M block-scale kernel.
+    Large-M launches whose last wave of 256x256 tiles would be mostly idle
+    run the whole-wave rows first and dispatch the remaining rows
+    separately (``_fp32_full_wave_rows``). ``allocate_zeroed`` supplies
+    stream/capture-owned split-K counter workspace for the decode and
+    moderate-M kernels.
     """
+    quantize = A_scales is None and A.dtype == torch.bfloat16
     if (
-        A_scales is None
+        (A_scales is None and not quantize)
         or B_scales is None
         or block_size is None
         or list(block_size) != [128, 128]
@@ -2488,11 +2868,58 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
         raise ValueError(
             "gfx950 FP32 block-scale GEMM requires both scales and block_size=[128, 128]"
         )
-    if is_fp32_blockscale_decode_problem(A.shape[0], B.shape[0], A.shape[1]):
+    m, k = A.shape
+    n = B.shape[0]
+    if not quantize:
+        _validate_fp32_scale("A_scales", A_scales, m, k)
+    _validate_fp32_scale("B_scales", B_scales, triton.cdiv(n, 128), k)
+    if quantize and not quantizes_gluon_mm_fp8_blockscale_gfx950(A, B):
+        raise ValueError(
+            "gfx950 FP32 block-scale GEMM takes BF16 activations only where "
+            f"its decode kernel quantizes them, not for M={m}, N={n}, K={k}"
+        )
+    if quantize or (
+        prefers_gluon_mm_fp8_blockscale_decode_gfx950(m, n, k)
+        and _blockscale_decode_operands_aligned(A, B)
+    ):
         counters = allocate_zeroed(
-            gluon_mm_mxfp8_decode_num_counters_gfx950(
-                A.shape[0], B.shape[0], A.shape[1]
+            gluon_mm_fp8_blockscale_decode_num_counters_gfx950(
+                m, n, k, quantize=quantize
             ),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return launch_gluon_mm_fp8_blockscale_decode_gfx950(
+            A,
+            B,
+            A_scales,
+            B_scales,
+            out_dtype,
+            alpha=alpha,
+            counters=counters,
+            out=out,
+        )
+    if prefers_gluon_mm_fp8_blockscale_midm_gfx950(
+        m, n, k
+    ) and _blockscale_decode_operands_aligned(A, B):
+        counters = allocate_zeroed(
+            gluon_mm_fp8_blockscale_midm_num_counters_gfx950(m, n, k),
+            dtype=torch.int32,
+            device=A.device,
+        )
+        return launch_gluon_mm_fp8_blockscale_midm_gfx950(
+            A,
+            B,
+            A_scales,
+            B_scales,
+            out_dtype,
+            alpha=alpha,
+            counters=counters,
+            out=out,
+        )
+    if is_fp32_blockscale_decode_problem(m, n, k):
+        counters = allocate_zeroed(
+            gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=True),
             dtype=torch.int32,
             device=A.device,
         )
@@ -2507,6 +2934,41 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             counters=counters,
             out=out,
         )
+    rows = _fp32_full_wave_rows(m, n, k)
+    if rows:
+        # Whole waves of 256x256 tiles first, then the remaining rows through
+        # this same selection (usually a smaller, better-filled launch).
+        if out is None:
+            out = torch.empty((m, n), device=A.device, dtype=out_dtype)
+        elif tuple(out.shape) != (m, n):
+            raise ValueError(
+                f"gfx950 FP32 block-scale GEMM out must be [{m}, {n}], "
+                f"got {tuple(out.shape)}"
+            )
+        launch_gluon_mm_mxfp8_gfx950(
+            A[:rows],
+            B,
+            A_scales[:rows],
+            B_scales,
+            out_dtype,
+            alpha=None,
+            block_size=block_size,
+            out=out[:rows],
+        )
+        launch_gluon_mm_fp8_blockscale_gfx950(
+            A[rows:],
+            B,
+            A_scales[rows:],
+            B_scales,
+            out_dtype,
+            alpha=None,
+            block_size=block_size,
+            out=out[rows:],
+            allocate_zeroed=allocate_zeroed,
+        )
+        if alpha is not None:
+            out.mul_(alpha.to(device=out.device, dtype=out.dtype))
+        return out
     return launch_gluon_mm_mxfp8_gfx950(
         A,
         B,
@@ -2520,8 +2982,13 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
 
 
 __all__ = [
+    "FP8_CHANNEL_MIN_M",
     "is_fp32_blockscale_decode_problem",
     "launch_gluon_mm_fp8_blockscale_gfx950",
+    "launch_gluon_mm_fp8_channel_gfx950",
     "launch_gluon_mm_mxfp8_gfx950",
+    "prefers_gluon_mm_fp8_channel_gfx950",
+    "quantizes_gluon_mm_fp8_blockscale_gfx950",
+    "supports_gluon_mm_fp8_channel_gfx950",
     "supports_mxfp8_gemm_shape",
 ]

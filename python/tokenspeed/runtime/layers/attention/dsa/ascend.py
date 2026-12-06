@@ -23,228 +23,32 @@
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import torch
-import torch.distributed as dist
-from tokenspeed_kernel.ops.attention.dsa.ascend import ascend_dsa_kernels
+from tokenspeed_kernel.ops.attention.prologue import latent_store
 from torch import nn
+from torch.nn import functional as F
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
-from tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa import (
-    prepare_ascend_dsa_cp_metadata,
+from tokenspeed.runtime.distributed.comm_ops import all_gather
+from tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa_tp_kvp_decode import (
+    DSA_DECODE_ROWS,
 )
 from tokenspeed.runtime.layers.layernorm import RMSNorm
-from tokenspeed.runtime.layers.linear import ColumnParallelLinear, ReplicatedLinear
+from tokenspeed.runtime.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
-from tokenspeed.runtime.layers.rotary_embedding import get_rope
+from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
 from tokenspeed.runtime.models.deepseek_v3 import (
-    DeepseekV3AttentionMLA,
     _prepare_mla_kv_b_proj_weights,
 )
 from tokenspeed.runtime.utils import add_prefix
-
-
-def _nk(weight, widths, kl1=512):
-    # Bit-preserving private NK panel stream; no dtype conversion.
-    assert sum(widths) == weight.shape[0] and weight.shape[1] % kl1 == 0
-    panels = []
-    col = 0
-    for width in widths:
-        for start in range(0, weight.shape[1], kl1):
-            tile = weight[col : col + width, start : start + kl1]
-            panels.append(
-                tile.reshape(width // 16, 16, kl1 // 16, 16)
-                .permute(2, 0, 1, 3)
-                .contiguous()
-                .view(-1)
-            )
-        col += width
-    return torch.cat(panels)
-
-
-def pack_qb_panels(qb):
-    """160 uniform N128 tiles; NZ carrier restores the exact raw stream."""
-    if qb.device.type != "cpu" or tuple(qb.shape) != (20480, 1536):
-        raise ValueError("Expected CPU QB [20480,1536]")
-    packed = _nk(qb, [128] * 160)
-    return packed.reshape(-1, 16, 16).permute(1, 0, 2).contiguous().reshape(16, 1966080)
-
-
-def pack_down_qa_panels(down):
-    """Sixteen N96 QA tiles plus the original genuine-NZ auxiliary suffix."""
-    if down.device.type != "cpu" or tuple(down.shape) != (2240, 4096):
-        raise ValueError("Expected CPU down [2240,4096]")
-    qa = _nk(down[:1536], [96] * 16)
-    aux = down[1536:].reshape(44, 16, 256, 16).permute(0, 2, 3, 1).contiguous().view(-1)
-    packed = torch.cat((qa, aux))
-    return (
-        packed.reshape(140, 256, 16, 16)
-        .permute(1, 2, 0, 3)
-        .contiguous()
-        .reshape(4096, 2240)
-    )
-
-
-def pack_score_fp32(weight):
-    """Opaque ND buffer containing FP32 NZ_KN coefficients, bit preserving."""
-    if tuple(weight.shape) != (64, 4096) or weight.dtype != torch.float32:
-        raise ValueError("FP32 score pack requires [64,4096] float32 weights")
-    return (
-        weight.reshape(8, 8, 256, 16).permute(0, 2, 3, 1).contiguous().reshape(64, 4096)
-    )
-
-
-class FusedDSADecode:
-    def __init__(self, layer, *, rank, group, eps_q, eps_kv):
-        if layer.num_local_heads != 8 or layer.indexer.index_n_heads != 64:
-            raise ValueError(
-                "Fused projections require eight local and 64 global heads"
-            )
-        self.rank = rank
-        self.layer_id = layer.layer_id
-        self.attention_layer = layer.attn_mqa
-        self.initial_tokens = layer.index_init_tokens
-        self.window_tokens = layer.index_local_tokens
-        self.kernels = ascend_dsa_kernels()
-        self.eps_q, self.eps_kv = eps_q, eps_kv
-        self.eps_index = 1e-6
-
-        def gathered(value):
-            value = value.detach().contiguous()
-            outputs = [torch.empty_like(value) for _ in range(8)]
-            dist.all_gather(outputs, value, group=group)
-            return torch.cat(outputs, 0)
-
-        qb = gathered(layer.q_b_proj.weight).cpu().view(64, 192, 1536)
-        iqb = layer.indexer.wq_b.weight.detach().cpu().view(64, 128, 1536)
-        self.qb = self.kernels.prepare_projection_weight(
-            pack_qb_panels(torch.cat((qb, iqb), 1).reshape(20480, 1536)).npu()
-        )
-        down = torch.cat(
-            (
-                layer.q_a_proj.weight.detach(),
-                layer.kv_a_proj_with_mqa.weight.detach(),
-                layer.indexer.wk.weight.detach(),
-            ),
-            0,
-        )
-        self.down = self.kernels.prepare_projection_weight(
-            pack_down_qa_panels(down.detach().cpu()).npu()
-        )
-        self.uk = gathered(layer.w_kc)
-        self.gamma_q = layer.q_a_layernorm.weight.detach().contiguous()
-        self.gamma_kv = layer.kv_a_layernorm.weight.detach().contiguous()
-        self.gamma_index = layer.indexer.k_norm.weight.detach().contiguous()
-        self.score_weight = pack_score_fp32(
-            layer.indexer.weights_proj.weight.detach().float().contiguous()
-        )
-        self.w_vc = layer.w_vc.detach().contiguous()
-        self.w_o = layer.o_proj.weight.detach().contiguous()
-        self.rotary_mode = int(layer.rotary_emb is not None) | (
-            int(layer.indexer.use_rotary) << 1
-        )
-        self.rotary_emb = (
-            layer.rotary_emb
-            if layer.rotary_emb is not None
-            else layer.indexer.rotary_emb
-        )
-        if self.rotary_emb is not None:
-            if self.rotary_emb.is_neox_style or self.rotary_emb.rotary_dim != 64:
-                raise ValueError("Fused DSA RoPE requires 64 adjacent-pair channels")
-            self.cos_sin = self.rotary_emb.cos_sin_cache.float().contiguous().npu()
-        else:
-            self.cos_sin = torch.zeros((1, 64), dtype=torch.float32, device="npu")
-        self.nope_positions = {
-            rows: torch.zeros(rows, dtype=torch.int64, device="npu")
-            for rows in (64, 128, 256, 512)
-        }
-        self.window = None
-        self.outputs = {
-            rows: tuple(
-                torch.empty(shape, dtype=torch.bfloat16, device="npu")
-                for shape in (
-                    (8, rows, 8, 576),
-                    (rows, 64, 128),
-                    (rows, 64),
-                    (rows, 1536),
-                    (rows, 768),
-                )
-            )
-            for rows in (64, 128, 256, 512)
-        }
-
-    def prolog(self, hidden, positions, ctx):
-        if self.window is None:
-            raise RuntimeError("Initialize DSA transport before forward/capture")
-        query, index_query, score, all_qnorm, all_aux = self.outputs[hidden.shape[0]]
-        torch.npu.set_stream_limit(
-            torch.npu.current_stream(), cube_num=24, vector_num=48
-        )
-        pool = ctx.token_to_kv_pool
-        placement = ctx.attn_backend.cache_placement(self.attention_layer)
-        locations = ctx.attn_backend.write_locations(
-            self.attention_layer, ctx.forward_mode
-        )
-        slots = prepare_ascend_dsa_cp_metadata(
-            locations,
-            placement,
-            initial_tokens=self.initial_tokens,
-            window_tokens=self.window_tokens,
-        )
-        kv_buffer = pool.get_key_buffer(self.layer_id)
-        if kv_buffer.dtype != torch.bfloat16:
-            raise ValueError("Native DSA requires BF16 KV cache")
-        kv = kv_buffer.view(-1, 576)
-        index_k = pool.get_component(self.layer_id, "dsa_index_k").view(-1, 128)
-        if self.rotary_mode:
-            if (
-                positions is None
-                or positions.ndim != 1
-                or positions.numel() != hidden.shape[0]
-                or positions.dtype not in (torch.int32, torch.int64)
-            ):
-                raise ValueError(
-                    "RoPE positions must be integer indices for all gathered DSA rows"
-                )
-            positions = positions.to(dtype=torch.int64).contiguous()
-        else:
-            positions = self.nope_positions[hidden.shape[0]]
-        self.kernels.fused_prolog(
-            hidden.contiguous(),
-            self.down,
-            self.gamma_q,
-            self.gamma_kv,
-            self.gamma_index,
-            self.score_weight,
-            self.qb,
-            self.uk,
-            self.window,
-            query,
-            index_query,
-            score,
-            kv,
-            index_k,
-            slots,
-            all_qnorm,
-            all_aux,
-            "dsa_prolog_fused",
-            self.eps_q,
-            self.eps_kv,
-            self.eps_index,
-            self.rank * 8,
-            24,
-            0,
-            64,
-            0,
-            4,
-            rotary=(positions, self.cos_sin, self.rotary_mode),
-        )
-        return query, index_query, score
-
-    def output_projection(self, output):
-        return self.kernels.output_projection_partial(output, self.w_vc, self.w_o)
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 class AscendDSAIndexer(nn.Module):
@@ -260,19 +64,7 @@ class AscendDSAIndexer(nn.Module):
     ) -> None:
         super().__init__()
         self.index_n_heads = config.index_n_heads
-        self.use_rotary = bool(getattr(config, "index_use_rope", False))
-        self.rotary_emb = (
-            get_rope(
-                64,
-                rotary_dim=64,
-                max_position=config.max_position_embeddings,
-                base=config.rope_theta,
-                rope_scaling=config.rope_scaling,
-                is_neox_style=False,
-            )
-            if self.use_rotary
-            else None
-        )
+        self.rotary_emb = None
         self.index_head_dim = config.index_head_dim
         self.weights_softmax_scale = self.index_head_dim**-0.5 * (
             self.index_n_heads**-0.5
@@ -284,7 +76,7 @@ class AscendDSAIndexer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("wq_b", prefix),
         )
-        self.k_norm = RMSNorm(self.index_head_dim, eps=1e-6)
+        self.k_norm = RMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.wk = ReplicatedLinear(
             hidden_size,
             self.index_head_dim,
@@ -301,12 +93,20 @@ class AscendDSAIndexer(nn.Module):
             prefix=add_prefix("weights_proj", prefix),
         )
 
+    def forward(self, hidden_states, q_lora):
+        """Project Index-Q/K and scores from the unscaled normalized Q latent."""
+        query = self.wq_b(q_lora)[0].view(-1, self.index_n_heads, self.index_head_dim)
+        key = self.k_norm(self.wk(hidden_states)[0]).unsqueeze(1)
+        weights = (
+            self.weights_proj(hidden_states.float())[0] * self.weights_softmax_scale
+        )
+        return query, key, weights
 
-class AscendDSAAttention(DeepseekV3AttentionMLA):
+
+class AscendDSAAttention(nn.Module):
     """DSA projections and attention with one independent indexer per layer."""
 
-    _RAGGED_PREFILL_BACKENDS = ("trtllm_mla", "tokenspeed_mla", "dsa")
-    rope_is_neox_style = False
+    supports_head_tp = False
 
     def __init__(
         self,
@@ -319,84 +119,135 @@ class AscendDSAAttention(DeepseekV3AttentionMLA):
         v_head_dim: int,
         q_lora_rank: int,
         kv_lora_rank: int,
-        rope_theta: float = 10000,
-        rope_scaling: dict[str, Any] | None = None,
-        max_position_embeddings: int = 8192,
         quant_config: QuantizationConfig | None = None,
         layer_id: int | None = None,
         prefix: str = "",
         reduce_attn_results: bool = True,
-        alt_stream: torch.cuda.Stream | None = None,
         *,
         lora_norm_eps: float,
-        independent_selection: bool,
-        separate_mla_projections: bool,
+        prefill_enabled: bool,
+        decode_enabled: bool | None = None,
     ) -> None:
-        if not independent_selection:
-            raise ValueError("Ascend DSA requires independent per-layer selection")
+        if config.index_n_heads not in (16, 32):
+            raise NotImplementedError("Ascend DSA supports only Indexer16/32")
+        if not config.mla_use_nope or config.index_use_rope:
+            raise ValueError(
+                "Ascend DSA requires both attention and Indexer RoPE disabled"
+            )
         self.use_output_gate = bool(getattr(config, "mla_use_output_gate", False))
         self.scale_q_lora = bool(getattr(config, "mla_scale_q_lora", False))
         self.scale_kv_lora = bool(getattr(config, "mla_scale_kv_lora", False))
-        self.separate_mla_projections = bool(separate_mla_projections)
         if self.use_output_gate:
             raise ValueError("Native DSA requires no output gate")
-        if not separate_mla_projections:
-            raise ValueError("Native DSA requires separate checkpoint projections")
-        super().__init__(
-            config=config,
-            mapping=mapping,
-            hidden_size=hidden_size,
-            num_heads=num_heads,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=qk_rope_head_dim,
-            v_head_dim=v_head_dim,
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=kv_lora_rank,
-            rope_theta=rope_theta,
-            rope_scaling=rope_scaling,
-            max_position_embeddings=max_position_embeddings,
-            quant_config=quant_config,
-            layer_id=layer_id,
-            prefix=prefix,
-            reduce_attn_results=reduce_attn_results,
-            alt_stream=alt_stream,
-            skip_rope=bool(getattr(config, "mla_use_nope", False)),
-        )
+        super().__init__()
         if mapping.attn.has_head_tp:
             raise NotImplementedError(
                 "Ascend DSA does not yet implement the head-TP token exchange"
             )
+        if global_server_args_dict["tp_batch_invariant"] != "none":
+            raise ValueError("--tp-batch-invariant requires supported head-TP exchange")
         if q_lora_rank is None:
             raise ValueError("Ascend DSA requires q_lora_rank")
+        self.config, self.mapping = config, mapping
+        self.layer_id, self.hidden_size = layer_id, hidden_size
+        self.qk_nope_head_dim, self.qk_rope_head_dim = (
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+        )
+        self.qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
+        self.v_head_dim = v_head_dim
+        self.q_lora_rank, self.kv_lora_rank = q_lora_rank, kv_lora_rank
+        self.num_heads = num_heads
+        # Earlier callers select only Prefill capability. Their full projections
+        # also serve local (KVP1) Decode. Sharded Decode must be requested on
+        # replicas that serve both phases.
+        if decode_enabled is None:
+            if (
+                prefill_enabled
+                and mapping.attn.kvp_size > 1
+                and global_server_args_dict.get("disaggregation_mode") in (None, "null")
+            ):
+                raise ValueError(
+                    "Unified DSA with KVP>1 needs explicit decode_enabled=True. "
+                    "Upgrade the model plugin or configure a Prefill-only worker."
+                )
+            decode_enabled = not prefill_enabled or mapping.attn.kvp_size == 1
+        use_decode_shards = not prefill_enabled or (
+            decode_enabled and mapping.attn.kvp_size > 1
+        )
+        self.head_tp_size = mapping.attn.head_tp_size if use_decode_shards else 1
+        self.head_tp_rank = mapping.attn.head_tp_rank if use_decode_shards else 0
+        self.head_tp_group = mapping.attn.head_tp_group if use_decode_shards else None
+        if decode_enabled and mapping.attn.kvp_size == 1 and self.head_tp_size != 1:
+            raise ValueError("Local DSA Decode requires TP1/KVP1 projections")
+        if num_heads % self.head_tp_size:
+            raise ValueError(
+                f"num_heads={num_heads} must be divisible by head TP size {self.head_tp_size}"
+            )
+        self.num_local_heads = num_heads // self.head_tp_size
+        self.scaling = self.qk_head_dim**-0.5
+
+        # Construct only the checkpoint projections this layer actually uses.
+        self.q_a_proj = ReplicatedLinear(
+            hidden_size,
+            q_lora_rank,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            prefix=add_prefix("q_a_proj", prefix),
+        )
+        self.kv_a_proj_with_mqa = ReplicatedLinear(
+            hidden_size,
+            kv_lora_rank + qk_rope_head_dim,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            prefix=add_prefix("kv_a_proj_with_mqa", prefix),
+        )
+        self.q_b_proj = ColumnParallelLinear(
+            q_lora_rank,
+            num_heads * self.qk_head_dim,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            tp_rank=self.head_tp_rank,
+            tp_size=self.head_tp_size,
+            tp_group=self.head_tp_group,
+            prefix=add_prefix("q_b_proj", prefix),
+        )
+        self.kv_b_proj = ColumnParallelLinear(
+            kv_lora_rank,
+            num_heads * (qk_nope_head_dim + v_head_dim),
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("kv_b_proj", prefix),
+            tp_rank=self.head_tp_rank,
+            tp_size=self.head_tp_size,
+            tp_group=self.head_tp_group,
+        )
+        self.o_proj = RowParallelLinear(
+            num_heads * v_head_dim,
+            hidden_size,
+            bias=False,
+            reduce_results=reduce_attn_results,
+            quant_config=quant_config,
+            prefix=add_prefix("o_proj", prefix),
+            tp_rank=self.head_tp_rank,
+            tp_size=self.head_tp_size,
+            tp_group=self.head_tp_group,
+        )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=lora_norm_eps)
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=lora_norm_eps)
-        if self.separate_mla_projections:
-            del self.fused_qkv_a_proj_with_mqa
-            qk_dim = qk_nope_head_dim + qk_rope_head_dim
-            self.q_a_proj = ReplicatedLinear(
-                hidden_size,
-                q_lora_rank,
-                bias=False,
-                params_dtype=torch.bfloat16,
-                prefix=add_prefix("q_a_proj", prefix),
-            )
-            self.kv_a_proj_with_mqa = ReplicatedLinear(
-                hidden_size,
-                kv_lora_rank + qk_rope_head_dim,
-                bias=False,
-                params_dtype=torch.bfloat16,
-                prefix=add_prefix("kv_a_proj_with_mqa", prefix),
-            )
-            self.q_b_proj = ColumnParallelLinear(
-                q_lora_rank,
-                num_heads * qk_dim,
-                bias=False,
-                params_dtype=torch.bfloat16,
-                tp_rank=mapping.attn.head_tp_rank,
-                tp_size=mapping.attn.head_tp_size,
-                tp_group=mapping.attn.head_tp_group,
-                prefix=add_prefix("q_b_proj", prefix),
-            )
+        self.rotary_emb = None
+        self.attn_mqa = PagedAttention(
+            self.num_local_heads,
+            kv_lora_rank + qk_rope_head_dim,
+            self.scaling,
+            num_kv_heads=1,
+            layer_id=layer_id,
+            v_head_dim=kv_lora_rank,
+            rotary_emb=self.rotary_emb,
+            qk_norm=None,
+        )
+        self.w_kc = None
+        self.w_vc = None
         self.index_topk = int(config.index_topk)
         self.index_init_tokens = int(config.index_init_tokens)
         self.index_local_tokens = int(config.index_local_tokens)
@@ -408,49 +259,57 @@ class AscendDSAAttention(DeepseekV3AttentionMLA):
             prefix=add_prefix("indexer", prefix),
         )
         self._scales_prepared = False
-        self._fused_decode_runtime = None
+        self._fused_tp_kvp_decode_runtime = None
+        self.prefill_enabled = prefill_enabled
+        self.decode_enabled = decode_enabled
+        self._prefill_weights: tuple[torch.Tensor, ...] | None = None
 
-    def configure_fused_decode(self, runtime) -> None:
+    def configure_fused_tp_kvp_decode(self, runtime) -> None:
         """Attach prepared weights and communication state outside forward."""
-        self._fused_decode_runtime = runtime
+        self._fused_tp_kvp_decode_runtime = runtime
+
+    def _prepare_lora_scales(self):
+        """Fold native KV scaling; numerical variants may keep it in forward."""
+        # The Indexer consumes unscaled normalized Q latent, so Q scaling
+        # stays after the main projection and never enters the shared norm.
+        if self.scale_kv_lora:
+            self.kv_a_layernorm.weight.data.mul_(
+                math.sqrt(self.hidden_size / self.kv_lora_rank)
+            )
 
     def process_weights_after_loading(self, _module=None):
         if not self._scales_prepared:
-            if self.scale_q_lora:
-                self.q_a_layernorm.weight.data.mul_(
-                    math.sqrt(self.hidden_size / self.q_lora_rank)
-                )
-            if self.scale_kv_lora:
-                self.kv_a_layernorm.weight.data.mul_(
-                    math.sqrt(self.hidden_size / self.kv_lora_rank)
-                )
+            self._prepare_lora_scales()
             self._scales_prepared = True
-            self.w_kc, self.w_vc = _prepare_mla_kv_b_proj_weights(
-                self.kv_b_proj.weight, self
-            )
 
-    def forward(self, positions, hidden_states, ctx, comm_manager):
-        if hidden_states.shape[0] == 0:
-            return hidden_states
-        if self._fused_decode_runtime is None:
-            raise RuntimeError("Initialize native DSA resources before forward/capture")
-        if (
-            hidden_states.ndim != 2
-            or hidden_states.shape[0] not in (64, 128, 256, 512)
-            or hidden_states.shape[1] != 4096
-            or not ctx.forward_mode.is_decode()
-            or ctx.num_extends != 0
-            or ctx.bs != hidden_states.shape[0] // 8
-        ):
-            raise ValueError(
-                "Native DSA requires decode-only [64/128/256/512,4096] "
-                "and draft8; the requested shape is unsupported"
+        self.w_kc, self.w_vc = _prepare_mla_kv_b_proj_weights(
+            self.kv_b_proj.weight, self
+        )
+        if not self.prefill_enabled:
+            return
+
+        local = (self.q_b_proj.weight, self.w_kc, self.w_vc, self.o_proj.weight)
+        if self.head_tp_size == 1:
+            # Keep the original absorbed strides and avoid redundant copies.
+            self._prefill_weights = local
+            return
+
+        # QB, KC and VC are partitioned by head; O is partitioned by input.
+        # Reuse each prepared buffer when the model reloads its coefficients.
+        previous = self._prefill_weights or (None, None, None, None)
+        self._prefill_weights = tuple(
+            bind_or_copy(
+                buffer, all_gather(weight.contiguous(), self.head_tp_group, dim)
             )
-        packed_query, index_query, index_weights = self._fused_decode_runtime.prolog(
-            hidden_states, positions, ctx
+            for buffer, weight, dim in zip(previous, local, (0, 0, 0, 1), strict=True)
+        )
+
+    def _forward_fused_tp_kvp_decode(self, positions, hidden_states, ctx, comm_manager):
+        packed_query, index_query, index_weights = (
+            self._fused_tp_kvp_decode_runtime.prolog(hidden_states, positions, ctx)
         )
         out = ctx.attn_backend.forward(
-            packed_query[self._fused_decode_runtime.rank],
+            packed_query[self._fused_tp_kvp_decode_runtime.rank],
             None,
             None,
             self.attn_mqa,
@@ -458,6 +317,7 @@ class AscendDSAAttention(DeepseekV3AttentionMLA):
             ctx.forward_mode,
             ctx.bs,
             save_kv_cache=False,
+            record_kv_cache=False,
             fused=True,
             index_query=index_query,
             index_key=None,
@@ -468,14 +328,157 @@ class AscendDSAAttention(DeepseekV3AttentionMLA):
             index_cache_written=True,
             packed_query=packed_query,
         )
-        return self._fused_decode_runtime.output_projection(out)
+        return self._fused_tp_kvp_decode_runtime.output_projection(out)
+
+    def _forward_prefill(self, positions, hidden, ctx):
+        if self._prefill_weights is None:
+            raise RuntimeError("Prepare token-local DSA Prefill weights before forward")
+        qb, kc, vc, wo = self._prefill_weights
+        indexer = self.indexer
+        if hidden.shape[0]:
+            q_lora = self.q_a_layernorm(self.q_a_proj(hidden)[0])
+            iq, ik, weights = indexer(hidden, q_lora)
+            kv = self.kv_a_proj_with_mqa(hidden)[0]
+            q = F.linear(q_lora, qb).view(
+                -1, kc.shape[0], self.qk_nope_head_dim + self.qk_rope_head_dim
+            )
+            if self.scale_q_lora:
+                q = q * math.sqrt(self.hidden_size / self.q_lora_rank)
+            latent = self.kv_a_layernorm(kv[:, : self.kv_lora_rank].contiguous())
+            query = torch.cat(
+                (
+                    torch.bmm(
+                        q[..., : self.qk_nope_head_dim].transpose(0, 1), kc
+                    ).transpose(0, 1),
+                    q[..., self.qk_nope_head_dim :],
+                ),
+                dim=-1,
+            )
+            latent = torch.cat((latent, kv[:, self.kv_lora_rank :]), dim=-1)
+            if ctx.token_to_kv_pool.latent_write_sanitizes:
+                latent = torch.nan_to_num(latent)
+        else:
+            iq = hidden.new_empty((0, indexer.index_n_heads, indexer.index_head_dim))
+            ik = hidden.new_empty((0, 1, indexer.index_head_dim))
+            weights = torch.empty(
+                (0, indexer.index_n_heads), dtype=torch.float32, device=hidden.device
+            )
+            query = hidden.new_empty(
+                (0, kc.shape[0], self.kv_lora_rank + self.qk_rope_head_dim)
+            )
+            latent = hidden.new_empty((0, self.kv_lora_rank + self.qk_rope_head_dim))
+        output = ctx.attn_backend.forward(
+            query,
+            None,
+            None,
+            self.attn_mqa,
+            ctx.token_to_kv_pool,
+            ctx.forward_mode,
+            ctx.bs,
+            fused=False,
+            save_kv_cache=False,
+            record_kv_cache=False,
+            index_query=iq,
+            prefill_latent=latent.contiguous(),
+            index_key=ik.contiguous(),
+            index_weights=weights,
+            index_init_tokens=self.index_init_tokens,
+            index_local_tokens=self.index_local_tokens,
+            head_major_output=True,
+        )
+        if hidden.shape[0] == 0:
+            return hidden
+        projected = torch.bmm(output, vc).transpose(0, 1).contiguous()
+        return F.linear(projected.flatten(1), wo)
+
+    def forward(self, positions, hidden_states, ctx, comm_manager):
+        if ctx.forward_mode.is_extend_or_mixed():
+            if not self.prefill_enabled:
+                raise RuntimeError(
+                    "DSA Prefill weights were disabled for this decode-only model"
+                )
+            return self._forward_prefill(positions, hidden_states, ctx)
+        if not self.decode_enabled:
+            raise RuntimeError(
+                "DSA Decode weights were disabled for this Prefill-only model"
+            )
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        if self.head_tp_size == 1 and self.mapping.attn.kvp_size == 1:
+            return self._forward_decode(hidden_states, ctx)
+        return self._forward_tp_kvp_decode(positions, hidden_states, ctx, comm_manager)
+
+    def _forward_tp_kvp_decode(self, positions, hidden_states, ctx, comm_manager):
+        if (
+            self._fused_tp_kvp_decode_runtime is not None
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] in DSA_DECODE_ROWS
+            and hidden_states.shape[1] == self._fused_tp_kvp_decode_runtime.hidden_size
+            and ctx.forward_mode.is_decode()
+            and ctx.num_extends == 0
+            and 1 <= ctx.bs <= 64
+            and ctx.output_layout.decode_width in (1, 8)
+            and hidden_states.shape[0] == ctx.bs * ctx.output_layout.decode_width
+        ):
+            return self._forward_fused_tp_kvp_decode(
+                positions, hidden_states, ctx, comm_manager
+            )
+        return self._forward_decode(hidden_states, ctx)
+
+    def _forward_decode(self, hidden_states, ctx):
+        """Ordinary projections and owner-local stores; the backend owns attention."""
+        if self.w_kc is None:
+            raise RuntimeError("Prepare DSA weights before forward/capture")
+        # CommManager has already gathered this attention group's input rows.
+        q_lora = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
+        kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        q = self.q_b_proj(q_lora)[0].view(
+            -1, self.num_local_heads, self.qk_nope_head_dim + self.qk_rope_head_dim
+        )
+        if self.scale_q_lora:
+            q = q * math.sqrt(self.hidden_size / self.q_lora_rank)
+        latent = self.kv_a_layernorm(kv[:, : self.kv_lora_rank].contiguous())
+        query = torch.cat(
+            (
+                torch.bmm(
+                    q[..., : self.qk_nope_head_dim].transpose(0, 1), self.w_kc
+                ).transpose(0, 1),
+                q[..., self.qk_nope_head_dim :],
+            ),
+            dim=-1,
+        )
+        latent_cache = torch.cat((latent, kv[:, self.kv_lora_rank :]), dim=-1)
+        slots = ctx.attn_backend.padded_write_locations(
+            self.attn_mqa, ctx.forward_mode, query.shape[0]
+        )
+        latent_store(
+            latent_cache,
+            kv_lora_rank=self.kv_lora_rank,
+            cache=self.attn_mqa._local_target(slots, ctx),
+        )
+        index_query, index_key, index_weights = self.indexer(hidden_states, q_lora)
+        output = ctx.attn_backend.forward(
+            query,
+            None,
+            None,
+            self.attn_mqa,
+            ctx.token_to_kv_pool,
+            ctx.forward_mode,
+            ctx.bs,
+            fused=False,
+            save_kv_cache=False,
+            # The Ascend leaf publishes after writing its Index-K cache too.
+            record_kv_cache=False,
+            index_query=index_query,
+            index_key=index_key,
+            prefill_latent=None,
+            index_weights=index_weights,
+            index_init_tokens=self.index_init_tokens,
+            index_local_tokens=self.index_local_tokens,
+            head_major_output=True,
+        )
+        projected = torch.bmm(output, self.w_vc).transpose(0, 1).contiguous()
+        return self.o_proj(projected.flatten(1))[0]
 
 
-__all__ = [
-    "AscendDSAAttention",
-    "AscendDSAIndexer",
-    "FusedDSADecode",
-    "pack_qb_panels",
-    "pack_down_qa_panels",
-    "pack_score_fp32",
-]
+__all__ = ["AscendDSAAttention", "AscendDSAIndexer"]

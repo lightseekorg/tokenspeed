@@ -28,12 +28,14 @@ import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
 from tokenspeed.runtime.layers.attention import registry
+from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 from tokenspeed.runtime.layers.attention.backends.state import kda
-from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig, resolve_dtype
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
@@ -55,6 +57,28 @@ class TestAttentionBackendChoices:
             if action.dest == dest:
                 return action
         raise AssertionError(f"no action with dest={dest!r}")
+
+    @pytest.mark.parametrize(
+        ("flags", "enabled"),
+        [
+            ([], True),
+            (["--qwen4-exp-flat-kv"], True),
+            (["--no-qwen4-exp-flat-kv"], False),
+            (["--qwen4-exp-flat-kv", "--no-qwen4-exp-flat-kv"], False),
+            (["--no-qwen4-exp-flat-kv", "--qwen4-exp-flat-kv"], True),
+        ],
+    )
+    def test_qwen4_exp_flat_kv_default_and_overrides(self, flags, enabled):
+        args = prepare_server_args(["--model", "x", *flags])
+        assert args.qwen4_exp_flat_kv is enabled
+
+    def test_nvfp4_kv_cache_dtype_selects_packed_fp4(self):
+        args = prepare_server_args(["--model", "x", "--kv-cache-dtype", "nvfp4"])
+        assert resolve_dtype(args.kv_cache_dtype) is torch.float4_e2m1fn_x2
+
+    def test_legacy_fp4_kv_cache_dtype_is_rejected(self):
+        with pytest.raises(SystemExit):
+            prepare_server_args(["--model", "x", "--kv-cache-dtype", "fp4_e2m1"])
 
     def test_attention_backend_accepts_trtllm_mla(self):
         args = self._build_parser().parse_args(
@@ -115,7 +139,7 @@ class TestAttentionBackendChoices:
         import tokenspeed.runtime.layers.attention.backends  # noqa: F401
 
         for flag in ("--attention-backend", "--drafter-attention-backend"):
-            registry.validate_attention_backend_name("trtllm_mla", flag=flag)
+            registry.validate_attention_backend_name("mla", flag=flag)
             registry.validate_attention_backend_name(
                 registry.HYBRID_LINEAR_ATTN_BACKEND, flag=flag
             )
@@ -123,30 +147,28 @@ class TestAttentionBackendChoices:
             with pytest.raises((ValueError), match=(f"Unknown {flag} 'bogus'")):
                 registry.validate_attention_backend_name("bogus", flag=flag)
 
-    def test_inline_detokenizer_is_forced_on(self):
-        args = prepare_server_args(["--model", "x"])
-        assert args.enable_inline_detokenizer
-
     def test_kda_prefill_graph_uses_shared_args_not_worker_environment(self, subtests):
         spec = MHAConfig(
             num_attention_heads=4, num_kv_heads=4, head_dim=128, attn_tp_size=1
         )
-        components = {
-            SoftmaxAttnConfig: spec,
-            LinearAttnConfig: SimpleNamespace(
-                layer_ids=(0,),
-                replay_ssm=False,
-                draft_tree=False,
-                tree_node_state_workspace=True,
-            ),
-        }
-        config = SimpleNamespace(
+        linear = LinearAttnConfig(
+            num_k_heads=4,
+            num_v_heads=4,
+            head_k_dim=128,
+            head_v_dim=128,
+            conv_kernel_size=4,
+            layer_ids=(0,),
+            tp_size=1,
+        )
+        config = AttnConfig(
             device="cpu",
-            dtype=None,
-            is_draft=False,
-            speculative_num_draft_tokens=1,
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
+            context_len=256,
             max_bs=4,
-            component=components.get,
+            max_resident_requests=4,
+            components=(spec, linear),
         )
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(full_attention_layer_ids=[1]),
@@ -256,12 +278,12 @@ class TestAttentionBackendChoices:
             dtype=torch.bfloat16,
             kv_cache_dtype=torch.float8_e4m3fn,
             kv_cache_quant_method="none",
-            prefix_granularity=128,
             is_draft=True,
             speculative_num_draft_tokens=4,
             context_len=65536,
             kernel_page_size=64,
             max_bs=8,
+            max_resident_requests=8,
             components=(spec,),
         )
 
@@ -348,6 +370,86 @@ class TestAttentionBackendChoices:
                 prefix_granularity=128,
             )
 
+    def _pin_config(self, spec, *, kernel_page_size=None):
+        import torch
+
+        from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+
+        return AttnConfig(
+            device="cpu",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kernel_page_size=kernel_page_size,
+            context_len=256,
+            max_bs=2,
+            max_resident_requests=2,
+            kv_cache_quant_method="none",
+            components=(spec,),
+        )
+
+    def test_fixed_page_leaf_pins_its_page_before_planning(self):
+        from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
+        from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
+            MLA_PAGE_SIZE,
+        )
+
+        mla = MLAConfig(
+            backend_name="mla",
+            num_attention_heads=1,
+            num_kv_heads=1,
+            head_dim=8,
+            attn_tp_size=1,
+            kv_lora_rank=4,
+            qk_nope_head_dim=2,
+            qk_rope_head_dim=2,
+            v_head_dim=4,
+            scaling=1.0,
+            kv_cache_dim=6,
+        )
+        model_config = SimpleNamespace(attention_arch=AttentionArch.MLA)
+        pinned = registry._pin_fixed_kernel_page(
+            self._pin_config(mla), model_config, "mla"
+        )
+        assert pinned.kernel_page_size == MLA_PAGE_SIZE
+        # The leaf resolves the same page from the pinned value.
+        leaf_cls = registry._get_backend_cls("mla", AttentionArch.MLA)
+        assert leaf_cls.resolve_kernel_page_size(pinned, 4096) == MLA_PAGE_SIZE
+        # An explicit page is kept as given.
+        explicit = self._pin_config(mla, kernel_page_size=32)
+        assert (
+            registry._pin_fixed_kernel_page(explicit, model_config, "mla") is explicit
+        )
+
+    def test_flexible_and_msa_leaves_pin_nothing(self):
+        mha = MHAConfig(
+            backend_name="mha",
+            num_attention_heads=2,
+            num_kv_heads=2,
+            head_dim=8,
+            attn_tp_size=1,
+        )
+        config = self._pin_config(mha)
+        mha_model = SimpleNamespace(attention_arch=AttentionArch.MHA)
+        assert registry._pin_fixed_kernel_page(config, mha_model, "mha") is config
+        msa = MSAConfig(
+            backend_name="msa",
+            num_attention_heads=1,
+            num_kv_heads=1,
+            head_dim=2,
+            attn_tp_size=1,
+            compute_layer_types=("full_attention", "sparse_attention"),
+            sparse_layer_ids=frozenset({1}),
+            index_head_dim=4,
+            index_n_heads=1,
+            index_topk_blocks=1,
+            index_init_blocks=1,
+            index_local_blocks=1,
+        )
+        # MSA builds a dense and a sparse leaf; its recipe adds the sparse page.
+        config = self._pin_config(msa)
+        msa_model = SimpleNamespace(attention_arch=AttentionArch.MSA)
+        assert registry._pin_fixed_kernel_page(config, msa_model, "msa") is config
+
     def test_mha_config_propagates_speculative_settings(self):
         # world_size=2 resolves mapping.attn.tp_size=2; spec_context_pad
         # derives from the speculative widths (3 overshoot spans * 4 tokens).
@@ -360,7 +462,6 @@ class TestAttentionBackendChoices:
             kv_cache_dtype="auto",
             max_num_seqs=8,
             data_parallel_size=None,
-            prefix_granularity=64,
             disaggregation_mode="null",
             kv_cache_quant_method="none",
             speculative_algorithm="EAGLE3",
@@ -386,15 +487,12 @@ class TestAttentionBackendChoices:
         assert (config.context_len) == (4108)
 
 
-class _GpuBackendStandIn:
+class _GpuBackendStandIn(CachePoolBinding):
     """Stands in for GPU backend construction, injected through the
     ``reuse_*_backend`` seam of ``create_attn_components``."""
 
     def __init__(self):
-        self.cache_pool = None
-
-    def set_cache_pool(self, pool):
-        self.cache_pool = pool
+        self._init_pool_binding()
 
 
 class TestCacheBackendIdentity:
@@ -511,7 +609,6 @@ class TestCacheBackendIdentity:
             max_model_len=512,
             attention_backend=attention_backend,
             drafter_attention_backend=drafter_attention_backend,
-            prefix_granularity=64,
             load_format="auto",
             speculative_algorithm=None,
             world_size=1,
@@ -638,12 +735,12 @@ class TestKdaBackendPolicy:
             # AMD keeps kernel-registry selection, including explicit NVIDIA policies.
             (True, False, False, "auto", "auto"),
             (True, False, False, "cutedsl_kda", "auto"),
-            # NVIDIA auto prefers CuteDSL, then FlashKDA, then FLA.
+            # NVIDIA auto prefers CuteDSL, then FlashKDA, then Triton.
             (False, True, True, "auto", "cutedsl_kda"),
             (False, True, False, "auto", "flashkda"),
-            (False, False, False, "auto", "fla"),
+            (False, False, False, "auto", "triton"),
             # Explicit NVIDIA choices remain authoritative.
-            (False, True, True, "fla", "fla"),
+            (False, True, True, "triton", "triton"),
             (False, True, True, "flashkda", "flashkda"),
             (False, True, True, "cutedsl_kda", "cutedsl_kda"),
         )
@@ -677,7 +774,9 @@ class TestKdaBackendPolicy:
                 "tokenspeed_kernel.ops.attention.kda.cute_dsl.cutedsl_kda_supported",
                 return_value=False,
             ),
-            pytest.raises((ValueError), match=("requires an NVIDIA sm_100 or sm_103")),
+            pytest.raises(
+                (ValueError), match=("requires an NVIDIA sm_100, sm_103 or sm_107")
+            ),
         ):
             kda.resolve_kda_backend("cutedsl_kda")
 
@@ -703,10 +802,10 @@ class TestPagedRouterNameResolution:
             device="cpu",
             dtype=torch.bfloat16,
             kv_cache_dtype=torch.bfloat16,
-            prefix_granularity=64,
             kernel_page_size=64,
             context_len=256,
             max_bs=2,
+            max_resident_requests=2,
             kv_cache_quant_method="none",
             components=(spec,),
         )
@@ -735,7 +834,8 @@ class TestPagedRouterNameResolution:
 
 
 class TestDecodeHostL2:
-    def test_decode_enables_host_l2_without_prefix_matching(self):
+    @pytest.mark.parametrize("in_forward", [False, True])
+    def test_decode_enables_host_l2_without_prefix_matching(self, in_forward):
         args = object.__new__(ServerArgs)
         args.disaggregation_mode = "decode"
         args.kv_parallel_size = 1
@@ -743,11 +843,24 @@ class TestDecodeHostL2:
         args.enable_kvstore = False
         args.enable_prefix_caching = False
         args.kvstore_io_backend = "kernel"
+        args.enable_state_checkpoint_in_forward = in_forward
 
         args._handle_kvstore()
         args.validate_cache_options()
 
         assert args.enable_kvstore
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "encode"])
+def test_cache_validation_rejects_in_forward_checkpoints_without_prefix_caching(role):
+    args = object.__new__(ServerArgs)
+    args.disaggregation_mode = role
+    args.enable_kvstore = False
+    args.enable_prefix_caching = False
+    args.enable_state_checkpoint_in_forward = True
+
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        args.validate_cache_options()
 
 
 class TestDisaggregationGraphFlags:

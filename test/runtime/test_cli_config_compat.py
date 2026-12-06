@@ -118,6 +118,25 @@ class TestCLIConfigCompat:
         with pytest.raises((ValueError)):
             self._from_cli_args_no_init(args)
 
+    def test_server_args_remote_code_requires_opt_in(self, tmp_path):
+        model = str(tmp_path)
+        assert ServerArgs(model=model).trust_remote_code is False
+        assert ServerArgs(model=model, trust_remote_code=True).trust_remote_code is True
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ([], False),
+            (["--trust-remote-code"], True),
+            (["--no-trust-remote-code"], False),
+        ],
+    )
+    def test_cli_remote_code_requires_opt_in(self, tmp_path, flags, expected):
+        server_args = server_args_module.prepare_server_args(
+            ["--model", str(tmp_path), *flags]
+        )
+        assert server_args.trust_remote_code is expected
+
     # ---- Tensor parallel size ----
 
     def test_tensor_parallel_size_maps_to_attn_tp_size(self):
@@ -262,17 +281,14 @@ class TestCLIConfigCompat:
                 "1",
                 "2",
                 "4",
-                "--block-size",
-                "128",
                 "--moe-backend",
                 "deep_gemm_mega_moe",
                 "--sampling-backend",
                 "triton_full",
                 "--tokenizer-mode",
-                "deepseek_v4",
+                "slow",
                 "--hf-overrides",
                 '{"rope_scaling": null}',
-                "--no-enable-log-requests",
                 "--no-trust-remote-code",
                 "--disable-prefix-caching",
                 "--quantization",
@@ -297,12 +313,10 @@ class TestCLIConfigCompat:
             "enforce_eager": True,
             "max_cudagraph_capture_size": 32,
             "cudagraph_capture_sizes": [1, 2, 4],
-            "prefix_granularity": 128,
             "moe_backend": "deep_gemm_mega_moe",
             "sampling_backend": "triton_full",
-            "tokenizer_mode": "deepseek_v4",
+            "tokenizer_mode": "slow",
             "hf_overrides": '{"rope_scaling": null}',
-            "enable_log_requests": False,
             "trust_remote_code": False,
             "enable_prefix_caching": False,
             "quantization": "mxfp4",
@@ -376,11 +390,6 @@ class TestCLIConfigCompat:
         sa.resolve_basic_defaults()
         assert (sa.kv_cache_dtype) == ("fp8_e4m3")
 
-    def test_log_requests_default_on(self):
-        args = self._parse_args(["--model", "test/model"])
-        assert args.enable_log_requests
-        assert (args.log_requests_level) == (0)
-
     def test_kv_events_config_arg(self):
         config = (
             '{"publisher":"zmq","endpoint":"tcp://*:5557",'
@@ -390,7 +399,11 @@ class TestCLIConfigCompat:
         sa = self._from_cli_args_no_init(args)
         assert (sa.kv_events_config) == (config)
 
-    def test_l2_cache_options_across_engine_roles(self, subtests):
+    @pytest.mark.parametrize("in_forward", [False, True])
+    @pytest.mark.parametrize("eviction_policy", ["lru", "gds"])
+    def test_l2_cache_options_across_engine_roles(
+        self, subtests, in_forward, eviction_policy
+    ):
         for role in ("null", "prefill", "decode", "encode"):
             for io_backend in ("direct", "kernel"):
                 for disabled in (False, True):
@@ -410,16 +423,22 @@ class TestCLIConfigCompat:
                             "8",
                             "--max-num-seqs",
                             "16",
+                            "--prefix-cache-evict-policy",
+                            eviction_policy,
                         ]
+                        if in_forward:
+                            argv.append("--enable-state-checkpoint-in-forward")
+                        if eviction_policy == "gds":
+                            argv.extend(["--prefix-cache-gds-prefill-cost", "1", "0"])
                         if disabled:
                             argv.append("--disable-kvstore")
-                        if role == "decode":
+                        if role == "decode" and eviction_policy == "lru":
                             argv.append("--disable-prefix-caching")
                         sa = self._from_cli_args_no_init(self._parse_args(argv))
-                        # resolve_cache derives the retraction snapshot request
-                        # cap from max_num_seqs per attention-DP rank, so the
-                        # mapping must be resolved first, as in __post_init__.
+                        # Resolve rank-local execution capacity and decode extra
+                        # slots before sizing snapshots, as in __post_init__.
                         sa.resolve_parallelism()
+                        sa.resolve_memory_and_scheduling()
                         sa.resolve_cache()
 
                         assert (sa.enable_kvstore) == (
@@ -428,6 +447,18 @@ class TestCLIConfigCompat:
                         assert (sa.kvstore_io_backend) == (io_backend)
                         assert (sa.kvstore_ratio) == (3)
                         assert (sa.kvstore_size) == (8)
+                        checkpoints = sa.checkpoint_config
+                        produces = in_forward and role != "decode"
+                        assert checkpoints.production.in_forward is produces
+                        assert (
+                            checkpoints.publication.filter_covered_endpoints is produces
+                        )
+                        assert checkpoints.publication.drop_short_prompt_end is (
+                            in_forward and role == "prefill"
+                        )
+                        assert checkpoints.retention.demote_superseded is (
+                            produces and eviction_policy == "lru"
+                        )
 
     def test_speculative_draft_quantization_defaults_to_unquant(self):
         args = self._parse_args(["--model", "test/model", "--quantization", "nvfp4"])

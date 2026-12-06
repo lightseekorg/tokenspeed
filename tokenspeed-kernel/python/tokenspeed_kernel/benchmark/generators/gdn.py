@@ -54,8 +54,11 @@ class _GdnModelProfile:
 
 
 # Per-rank GDN geometry: Qwen3.8-Flash-Next has 16 key / 48 value heads of
-# 128 dims, split over TP2.
+# 128 dims, unsplit at TP1 and halved at TP2.
 _MODEL_PROFILES = {
+    "qwen38_flash_tp1": _GdnModelProfile(
+        num_q_heads=16, num_v_heads=48, head_dim=128, value_head_dim=128
+    ),
     "qwen38_flash_tp2": _GdnModelProfile(
         num_q_heads=8, num_v_heads=24, head_dim=128, value_head_dim=128
     ),
@@ -116,6 +119,11 @@ def _select_registration(
             BenchmarkStatus.REGISTRATION_MISSING,
             f"Selected registration {selected.name!r} is not available",
         )
+    if spec.traits.get("pending_replay") == frozenset({True}):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            "Deferred replay requires the continuous GDN benchmark with owned payload banks",
+        )
     return spec
 
 
@@ -138,12 +146,21 @@ def _decode_inputs(
     }
 
 
-def _state_pool(rows: int, profile: _GdnModelProfile) -> torch.Tensor:
-    # FP32 K-last recurrent states, as the runtime's SSM pool stores them.
+def _state_dtype(request: BenchmarkRequest) -> torch.dtype:
+    name = request.parameters.get("state_dtype")
+    if name not in ("float32", "bfloat16"):
+        raise _invalid("GDN state_dtype must be explicit: float32 or bfloat16")
+    return torch.float32 if name == "float32" else torch.bfloat16
+
+
+def _state_pool(
+    rows: int, profile: _GdnModelProfile, dtype: torch.dtype
+) -> torch.Tensor:
+    # K-last recurrent states, as the runtime's SSM pool stores them.
     return torch.zeros(
         (rows, profile.num_v_heads, profile.value_head_dim, profile.head_dim),
         device="cuda",
-        dtype=torch.float32,
+        dtype=dtype,
     )
 
 
@@ -153,14 +170,24 @@ def prepare_gdn_decode_step(
 ) -> PreparedBenchmark:
     """Prepare one single-token GDN decode step over ``batch`` requests.
 
-    Each request reads and writes back its own row of an FP32 state pool.
+    Each request reads and writes back its own row. ``state_dtype`` explicitly
+    selects float32 or bfloat16 for both dispatch and the state pool.
     """
 
     model_profile, profile = _profile(request)
     batch = _positive(request.parameters, "batch")
-    spec = _select_registration(request, platform, {"head_dim": profile.head_dim})
+    state_dtype = _state_dtype(request)
+    traits = {
+        "head_dim": profile.head_dim,
+        "value_head_dim": profile.value_head_dim,
+        "padding_safe": False,
+        "strided_state": False,
+    }
+    if request.solution != "flashinfer":
+        traits["state_dtype"] = state_dtype
+    spec = _select_registration(request, platform, traits)
     inputs = _decode_inputs(request.seed, batch, 1, profile)
-    state = _state_pool(batch, profile)
+    state = _state_pool(batch, profile, state_dtype)
     indices = torch.arange(batch, device="cuda", dtype=torch.int32)
 
     from tokenspeed_kernel.ops.attention.gdn import gdn_decode_step
@@ -182,7 +209,7 @@ def prepare_gdn_decode_step(
             "model_profile": model_profile,
             "batch": batch,
             "dtype": "bfloat16",
-            "state_dtype": "float32",
+            "state_dtype": request.parameters["state_dtype"],
         },
         validation=None,
     )
@@ -197,22 +224,44 @@ def prepare_gdn_decode_mtp(
     ``state_writes="per_token"`` writes every position's post-update state to
     its own pool row, as the staged verify does; ``"none"`` leaves the pool
     untouched, as the ReplaySSM verify does.
+    ``state_dtype`` explicitly selects float32 or bfloat16 for the pool.
+    It is required for output-only verify as well as state-writing calls.
     """
 
     model_profile, profile = _profile(request)
     batch = _positive(request.parameters, "batch")
     tokens = _positive(request.parameters, "tokens")
+    state_dtype = _state_dtype(request)
     state_writes = request.parameters["state_writes"]
     if state_writes not in _IMPLEMENTED_STATE_WRITES:
         raise _invalid(
             "GDN state_writes must be one of: "
             f"{', '.join(sorted(_IMPLEMENTED_STATE_WRITES))}"
         )
-    spec = _select_registration(request, platform, {"head_dim": profile.head_dim})
-    inputs = _decode_inputs(request.seed, batch, tokens, profile)
     per_token = state_writes == "per_token"
+    traits = {
+        "head_dim": profile.head_dim,
+        "value_head_dim": profile.value_head_dim,
+        "verify_tokens": tokens,
+        "output_only": not per_token,
+        "padding_safe": False,
+        "strided_state": False,
+        "tree": False,
+        # Probe the general verify registration, not the serving-time chain candidate.
+        "chunked_chain": False,
+        "replay_payload": False,
+        "pending_replay": False,
+        "output_norm": False,
+    }
+    if request.solution != "flashinfer" and per_token:
+        # State-writing calls select by state dtype, as the facade does.
+        traits["state_dtype"] = state_dtype
+    spec = _select_registration(request, platform, traits)
+    inputs = _decode_inputs(request.seed, batch, tokens, profile)
     # Committed rows first, then one scratch row per verified position.
-    state = _state_pool(batch * (1 + tokens) if per_token else batch, profile)
+    state = _state_pool(
+        batch * (1 + tokens) if per_token else batch, profile, state_dtype
+    )
     initial_indices = torch.arange(batch, device="cuda", dtype=torch.int32)
     output_indices = (
         (batch + torch.arange(batch * tokens, device="cuda", dtype=torch.int32)).view(
@@ -235,6 +284,7 @@ def prepare_gdn_decode_mtp(
             tree_ancestors=None,
             override=request.registration,
             solution=request.solution,
+            pending_replay=None,
         )
 
     return PreparedBenchmark(
@@ -246,7 +296,7 @@ def prepare_gdn_decode_mtp(
             "tokens": tokens,
             "state_writes": state_writes,
             "dtype": "bfloat16",
-            "state_dtype": "float32",
+            "state_dtype": request.parameters["state_dtype"],
         },
         validation=None,
     )
@@ -258,14 +308,16 @@ def prepare_gdn_chunk_prefill(
 ) -> PreparedBenchmark:
     """Prepare one chunked GDN prefill of ``sequences`` equal-length prompts.
 
-    Inputs mirror the runtime's prefill scan: FP32 log gates, BF16 betas,
-    in-kernel Q/K L2 normalization and an FP32 initial and final state.
-    This case does not request intermediate state checkpoints.
+    Inputs mirror the runtime's prefill scan: FP32 log gates, BF16 betas and
+    in-kernel Q/K L2 normalization. ``state_dtype`` explicitly selects float32
+    or bfloat16 for the initial state, as the runtime reads it from its SSM
+    pool. This case does not request intermediate state checkpoints.
     """
 
     model_profile, profile = _profile(request)
     sequences = _positive(request.parameters, "sequences")
     tokens_per_sequence = _positive(request.parameters, "tokens_per_sequence")
+    state_dtype = _state_dtype(request)
     total = sequences * tokens_per_sequence
     traits = {
         "head_dim": profile.head_dim,
@@ -292,7 +344,7 @@ def prepare_gdn_chunk_prefill(
         generator=generator,
     )
     beta = randn(1, total, profile.num_v_heads).sigmoid()
-    state = _state_pool(sequences, profile)
+    state = _state_pool(sequences, profile, state_dtype)
     cu_seqlens = torch.arange(
         0, total + 1, tokens_per_sequence, device="cuda", dtype=torch.int32
     )
@@ -324,7 +376,7 @@ def prepare_gdn_chunk_prefill(
             "sequences": sequences,
             "tokens_per_sequence": tokens_per_sequence,
             "dtype": "bfloat16",
-            "state_dtype": "float32",
+            "state_dtype": request.parameters["state_dtype"],
         },
         validation=None,
     )

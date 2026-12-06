@@ -23,11 +23,19 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
+    qwen4_exp_mtp_fuse_inputs,
+    select_qwen4_exp_mtp_fuse_inputs_kernel,
+)
+from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton import (
+    MTP_FUSE_INPUTS_MAX_ROWS,
+)
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -35,21 +43,36 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
-from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.linear import LinearBase, ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    Mxfp4Config,
+    quantize_bf16_to_mxfp4,
+)
 from tokenspeed.runtime.layers.quantization.utils import (
     should_exclude_quant_module,
     should_ignore_quant_layer,
 )
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+from tokenspeed.runtime.model_loader.weight_utils import bind_checkpoint_dir
 from tokenspeed.runtime.models.qwen4_exp import (
     Qwen4ExpAttentionDecoderLayer,
     Qwen4ExpModel,
+    _warmup_qwen4_kernels,
     load_qwen4_exp_weights,
 )
+from tokenspeed.runtime.models.qwen4_exp_monokernel import (
+    QSAMonokernelLayer,
+    enable_decode_monokernels,
+)
 from tokenspeed.runtime.utils import add_prefix
+
+# The draft's embedding input projection, BF16 in every Quark export.
+_MTP_FC_EMBEDDING = "mtp.fc_embedding"
 
 
 def _resolve_mtp_quant_config(
@@ -59,6 +82,11 @@ def _resolve_mtp_quant_config(
         return None
     if should_exclude_quant_module("mtp.layers.0", quant_config.exclude_modules):
         return None
+    if (
+        not isinstance(quant_config, Mxfp4Config)
+        or quant_config.quant_method != "quark"
+    ):
+        return quant_config
     # AMD Quark expands an ``mtp.*`` exclusion into the MTP layer's linear
     # module names only; its fused routed experts (and ``fc_embedding``) are
     # left out of the list but stay BF16 as well.
@@ -72,7 +100,109 @@ def _resolve_mtp_quant_config(
         )
     ):
         return None
-    return quant_config
+    # A quantized MTP layer (e.g. FP8 attention and MXFP4 experts) keeps the
+    # draft's input projection BF16, but Quark leaves ``fc_embedding`` out of
+    # the exclude list; exclude it here so it does not load as MXFP4.
+    if should_ignore_quant_layer(_MTP_FC_EMBEDDING, quant_config.ignored_layers):
+        return quant_config
+    draft_config = copy.copy(quant_config)
+    draft_config.ignored_layers = [*quant_config.ignored_layers, _MTP_FC_EMBEDDING]
+    return draft_config
+
+
+# The MTP layer's MoE block: the one module the draft's MXFP4 expert config
+# quantizes (its routed experts).
+_MTP_MOE_PREFIX = "mtp.layers.0.mlp"
+# A routed expert projection of the MTP layer in the checkpoint.
+_MTP_EXPERT_WEIGHT = re.compile(
+    r"mtp\.layers\.0\.mlp\.experts\.\d+\.(gate|up|down)_proj\.weight"
+)
+
+
+def _mtp_mxfp4_experts_config(quant_config: QuantizationConfig | None) -> Mxfp4Config:
+    """The quantization config of a draft whose BF16 routed experts quantize
+    to MXFP4 at load (``--speculative-draft-moe-quantization mxfp4``).
+
+    It is the target's Quark MXFP4 scheme (weights and, when the target has
+    them, dynamic MXFP4 or FP8 activations), with every module but the MTP
+    layer's MoE block ignored: the routed experts take the target's MXFP4 MoE
+    kernels, and every other draft module stays BF16 as the checkpoint
+    holds it.
+    """
+    if (
+        not isinstance(quant_config, Mxfp4Config)
+        or quant_config.quant_method != "quark"
+        or _resolve_mtp_quant_config(quant_config) is not None
+    ):
+        raise ValueError(
+            "--speculative-draft-moe-quantization mxfp4 needs an AMD Quark MXFP4 "
+            "target whose checkpoint keeps the MTP layer BF16, got "
+            f"{type(quant_config).__name__}"
+        )
+    return Mxfp4Config(
+        ignored_layers=[f"re:(?!{re.escape(_MTP_MOE_PREFIX)}$)"],
+        is_checkpoint_mxfp4_serialized=True,
+        is_w4a8_fp8=quant_config.is_w4a8_fp8,
+        use_dynamic_mxfp4_activations=quant_config.use_dynamic_mxfp4_activations,
+        quant_method=quant_config.quant_method,
+        fp8_layer_patterns=[],
+        fp8_table_patterns=[],
+    )
+
+
+def _draft_quant_config(
+    quant_config: QuantizationConfig | None, moe_quantization: str
+) -> QuantizationConfig | None:
+    """The MTP draft's quantization config under
+    ``--speculative-draft-moe-quantization`` (``moe_quantization``)."""
+    if moe_quantization == "none":
+        return _resolve_mtp_quant_config(quant_config)
+    if moe_quantization == "mxfp4":
+        return _mtp_mxfp4_experts_config(quant_config)
+    raise ValueError(f"unknown draft MoE quantization {moe_quantization!r}")
+
+
+def quantize_mtp_experts_to_mxfp4(
+    weights: Iterable[tuple[str, torch.Tensor]], device: torch.device
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Serialize the MTP layer's BF16 routed experts as MXFP4 in the stream.
+
+    Each expert projection's ``weight`` becomes the packed E2M1 codes and a
+    ``weight_scale`` of E8M0 exponents, as the target's Quark experts are
+    stored (:func:`quantize_bf16_to_mxfp4`), so the MoE loader takes them like
+    the target's. Every other tensor passes through.
+
+    Args:
+        weights: The checkpoint's ``(name, tensor)`` stream.
+        device: Where to quantize.
+    """
+    for name, weight in weights:
+        if _MTP_EXPERT_WEIGHT.fullmatch(name) is None:
+            yield name, weight
+            continue
+        if weight.dtype != torch.bfloat16:
+            raise ValueError(
+                f"{name}: MXFP4 draft experts quantize the BF16 checkpoint "
+                f"weights, got {weight.dtype}"
+            )
+        packed, scales = quantize_bf16_to_mxfp4(weight.to(device))
+        yield name, packed
+        yield f"{name}_scale", scales
+
+
+def _check_only_experts_quantized(model: nn.Module) -> None:
+    """Fail unless the MXFP4 expert config left every dense linear BF16."""
+    quantized = [
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, LinearBase)
+        and not isinstance(module.quant_method, UnquantizedLinearMethod)
+    ]
+    if quantized:
+        raise RuntimeError(
+            "the MXFP4 draft expert config quantized dense draft modules "
+            f"{quantized}; only the routed experts take MXFP4"
+        )
 
 
 def _mtp_index_sharing_enabled(config) -> bool:
@@ -81,7 +211,7 @@ def _mtp_index_sharing_enabled(config) -> bool:
 
 
 def _build_mtp_lm_head(config, mapping: Mapping, quant_config, prefix: str):
-    if mapping.attn.has_dp:
+    if mapping.attn.has_dp and not mapping.lm_head.has_tp:
         return ReplicatedLinear(
             config.hidden_size,
             config.vocab_size,
@@ -94,9 +224,9 @@ def _build_mtp_lm_head(config, mapping: Mapping, quant_config, prefix: str):
         config.hidden_size,
         quant_config=quant_config,
         prefix=add_prefix("model.shared_head.head", prefix),
-        tp_rank=mapping.attn.tp_rank,
-        tp_size=mapping.attn.tp_size,
-        tp_group=mapping.attn.tp_group,
+        tp_rank=mapping.lm_head.tp_rank,
+        tp_size=mapping.lm_head.tp_size,
+        tp_group=mapping.lm_head.tp_group,
     )
 
 
@@ -137,6 +267,24 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
             sigmoid_mul(output, gate.index_select(0, rows))
         return output
 
+    def write_kv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        locations: tuple[torch.Tensor, ...],
+        ctx: ForwardContext,
+    ) -> None:
+        """The layer up to its prologue: write each row's K/V and index key."""
+        slots, *index = locations
+        mixed, _ = self._prepare_attention(hidden_states, None, input_ids, ctx)
+        q, k, v, _ = self._project_qkv(mixed)
+        self.attn.write_kv_at(q, k, v, positions, slots, ctx)
+        if self.indexer is not None:
+            self.indexer.write_split_keys(
+                mixed, positions, tuple(index), ctx.token_to_kv_pool
+            )
+
     def forward(self, *args, **kwargs):
         ctx = kwargs["ctx"]
         hidden_states = kwargs["hidden_states"]
@@ -157,19 +305,39 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
         return self._run_mlp(mixed, residuals, ctx)
 
 
+class Qwen4ExpMonokernelDraftAttentionDecoderLayer(
+    QSAMonokernelLayer, Qwen4ExpDraftAttentionDecoderLayer
+):
+    """The MTP draft's QSA layer whose decode steps run as one monokernel
+    launch."""
+
+
 class Qwen4ExpDraftModel(Qwen4ExpModel):
     ATTENTION_LAYER_CLS = Qwen4ExpDraftAttentionDecoderLayer
+    MONOKERNEL_ATTENTION_LAYER_CLS = Qwen4ExpMonokernelDraftAttentionDecoderLayer
+
+    def _decode_monokernel(self) -> bool:
+        # Draft steps that reuse the first step's top-k keep the regular
+        # layer: the monokernel selects its own top-k.
+        return super()._decode_monokernel() and not _mtp_index_sharing_enabled(
+            self.config
+        )
 
     def __init__(self, config, mapping, quant_config=None, prefix: str = ""):
         if config.num_hidden_layers != 1:
             raise ValueError("Qwen4-Exp MTP requires exactly one decoder layer")
-        super().__init__(config, mapping, quant_config, prefix)
+        super().__init__(
+            config, mapping, quant_config, prefix, enable_fp8_attn_proj=False
+        )
 
 
 class Qwen4ExpForCausalLMNextN(nn.Module):
     """One-layer Qwen4-Exp MTP head used by TokenSpeed's MTP drafter."""
 
+    bind_checkpoint_dir = bind_checkpoint_dir
     compute_dsa_topk_first_step = True
+    # Later steps use draft-owned inputs, QSA indices and cache metadata.
+    supports_draft_overlap = True
 
     def __init__(
         self,
@@ -179,8 +347,11 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self._checkpoint_dir: str | None = None
         config = copy.deepcopy(getattr(config, "text_config", config))
-        quant_config = _resolve_mtp_quant_config(quant_config)
+        # --speculative-draft-moe-quantization, declared on every draft config.
+        self.moe_quantization: str = config.draft_moe_quantization
+        quant_config = _draft_quant_config(quant_config, self.moe_quantization)
         config.num_hidden_layers = 1
         config.layer_types = ["full_attention"]
         config.ple_layer_ids = []
@@ -219,22 +390,80 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         )
         for indexer in self.model.qsa_indexers:
             indexer.share_topk_for_mtp_iteration = self.index_share_for_mtp_iteration
+        if self.moe_quantization != "none":
+            _check_only_experts_quantized(self)
         self.lm_head = _build_mtp_lm_head(config, mapping, quant_config, prefix)
+        # Set by post_quant_warmup when the draft layer runs the decode
+        # monokernel: the kernel that runs _fuse_inputs in one launch for a
+        # decode step's rows.
+        self.fuse_inputs_kernel: Any | None = None
         self.logits_processor = LogitsProcessor(
             config,
             skip_all_gather=mapping.attn.has_dp,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=mapping.lm_head.tp_rank,
+            tp_size=mapping.lm_head.tp_size,
+            tp_group=mapping.lm_head.tp_group,
             do_argmax=True,
-            dp_lm_head_tp=False,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=mapping.attn.has_dp and mapping.lm_head.has_tp,
         )
 
     def get_hot_token_id(self):
         return None
 
+    def post_quant_warmup(self) -> None:
+        _warmup_qwen4_kernels(self.model)
+        # The draft layer is a monokernel layer unless the draft steps reuse
+        # the first step's top-k (Qwen4ExpDraftModel._decode_monokernel).
+        enable_decode_monokernels(self.model)
+        if self.model.monokernel_state is not None and self._can_fuse_inputs():
+            self.fuse_inputs_kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(
+                MTP_FUSE_INPUTS_MAX_ROWS
+            )
+
+    def _can_fuse_inputs(self) -> bool:
+        """Whether the fused input kernel reads this model's weights as they are:
+        4 streams, an unsharded embedding and BF16 linears without
+        quantization."""
+        linears = (self.fc_embedding, self.fc_hidden)
+        return (
+            self.hc_count == 4
+            and self.model.embed_tokens.tp_size == 1
+            and all(
+                linear.weight.dtype == torch.bfloat16
+                and linear.weight.shape == (self.hidden_size, self.hidden_size)
+                for linear in linears
+            )
+        )
+
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
+
+    def set_embed_and_head_module(
+        self, embed: torch.Tensor, lm_head: nn.Module
+    ) -> None:
+        """Share the target head's weights, quantization method and scales together."""
+        del self.model.embed_tokens.weight
+        self.model.embed_tokens.weight = embed
+        self.lm_head = lm_head
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+    def quantize_lm_head(self, quantization: str) -> None:
+        """Project the draft steps through a quantized copy of the shared head.
+
+        Under ``--speculative-draft-lm-head-quantization fp8_weight_only``,
+        called once after the target shares its head
+        (``set_embed_and_head_module``): the draft's head becomes a
+        weight-only FP8 copy of it (half the bytes each draft step streams),
+        and the target's verify keeps the 16-bit head.
+
+        Args:
+            quantization: The flag's value, ``fp8_weight_only``.
+        """
+        if quantization != "fp8_weight_only":
+            raise ValueError(f"unknown draft LM head quantization {quantization!r}")
+        self.lm_head = Fp8WeightOnlyLMHead(self.lm_head)
 
     def set_embed_and_head(self, embed, head):
         del self.model.embed_tokens.weight
@@ -258,6 +487,33 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         if decode_topk is None or decode_topk.shape[0] == 0:
             return dsa_topk
         return prefill_topk, decode_topk.index_select(0, gather_ids)
+
+    def begin_split_round(
+        self, ctx: ForwardContext, rows: int
+    ) -> tuple[torch.Tensor, ...]:
+        """Start a split round: each row's K/V slot and index-key locations."""
+        layer = self.model.layers[0]
+        slots = ctx.attn_backend.padded_write_locations(
+            layer.attn, ctx.forward_mode, rows
+        )
+        if layer.indexer is None:
+            return (slots,)
+        return (slots, *layer.indexer.split_round_locations(ctx, rows))
+
+    @torch.no_grad()
+    def write_draft_kv(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        captured_hidden_states: torch.Tensor,
+        locations: tuple[torch.Tensor, ...],
+    ) -> None:
+        """Step 0 over every row up to its prologue: write its K/V and index key."""
+        fused = self._fuse_inputs(
+            self.model.embed_tokens(input_ids), captured_hidden_states
+        )
+        self.model.layers[0].write_kv(positions, fused, input_ids, locations, ctx)
 
     def _fuse_inputs(
         self, input_embeds: torch.Tensor, captured_hidden_states: torch.Tensor
@@ -290,57 +546,87 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         else:
             if input_embeds is not None:
                 raise ValueError("Qwen4-Exp MTP does not accept input_embeds")
-            fused = self._fuse_inputs(
-                self.model.embed_tokens(input_ids), captured_hidden_states
-            )
+            rows = input_ids.shape[0]
+            if (
+                self.fuse_inputs_kernel is not None
+                and ctx.forward_mode.is_decode()
+                and rows <= MTP_FUSE_INPUTS_MAX_ROWS
+            ):
+                # A decode step's rows: the norms, linears and stream add in
+                # one launch (the same math as _fuse_inputs).
+                fused = captured_hidden_states.new_empty(
+                    rows, self.hc_count * self.hidden_size
+                )
+                qwen4_exp_mtp_fuse_inputs(
+                    self.fuse_inputs_kernel,
+                    input_ids,
+                    self.model.embed_tokens.weight,
+                    captured_hidden_states.contiguous(),
+                    self.pre_fc_norm_embedding.weight,
+                    self.pre_fc_norm_hidden.weight,
+                    self.fc_embedding.weight,
+                    self.fc_hidden.weight,
+                    self.pre_fc_norm_embedding.variance_epsilon,
+                    fused,
+                )
+            else:
+                fused = self._fuse_inputs(
+                    self.model.embed_tokens(input_ids), captured_hidden_states
+                )
         with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
-            hidden_states, aux_hidden_states = self.model(
+            try:
+                hidden_states, aux_hidden_states = self.model(
+                    input_ids,
+                    positions,
+                    ctx,
+                    input_embeds=fused,
+                )
+            finally:
+                if ctx.draft_narrowing is not None:
+                    # Later draft steps carry physical slots through decode.
+                    ctx.attn_backend.sparse_topk.clear_qsa()
+            # The first draft step narrows verify rows to one per request.
+            # Keep that row table active through the cross-DP head exchange.
+            return self.logits_processor(
                 input_ids,
-                positions,
-                ctx,
-                input_embeds=fused,
+                hidden_states,
+                self.lm_head,
+                LogitsMetadata.from_forward_context(ctx),
+                aux_hidden_states,
             )
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            LogitsMetadata.from_forward_context(ctx),
-            aux_hidden_states,
-        )
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         return "mtp" in name or "shared_head" in name
 
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]], is_mtp: bool = False
-    ):
-        del is_mtp
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        def remap(name):
+            if not self.checkpoint_weight_name_filter(name):
+                return None
+            if name.startswith(
+                (
+                    "mtp.fc_embedding.",
+                    "mtp.fc_hidden.",
+                    "mtp.pre_fc_norm_embedding.",
+                    "mtp.pre_fc_norm_hidden.",
+                )
+            ):
+                return name.replace("mtp.", "", 1)
+            if "shared_head" in name:
+                return "lm_head.weight"
+            return name.replace("mtp.", "model.", 1)
 
-        def remap():
-            for name, weight in weights:
-                if "mtp" not in name and "shared_head" not in name:
-                    continue
-                if name.startswith(
-                    (
-                        "mtp.fc_embedding.",
-                        "mtp.fc_hidden.",
-                        "mtp.pre_fc_norm_embedding.",
-                        "mtp.pre_fc_norm_hidden.",
-                    )
-                ):
-                    name = name.replace("mtp.", "", 1)
-                elif "shared_head" in name:
-                    name = "lm_head.weight"
-                else:
-                    name = name.replace("mtp.", "model.", 1)
-                yield name, weight
-
+        if self.moe_quantization == "mxfp4":
+            weights = quantize_mtp_experts_to_mxfp4(
+                weights, self.model.layers[0].mlp.experts.w13_weight.device
+            )
         return load_qwen4_exp_weights(
             self,
             self.config,
             self.mapping,
-            remap(),
+            weights,
+            quant_config=self.quant_config,
             include_visual=False,
+            remap_name=remap,
         )
 
 

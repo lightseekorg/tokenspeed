@@ -24,7 +24,7 @@
 //! * a request with `max_new_tokens = n` gets `n` one-token outputs, the
 //!   last finished with `"length"`;
 //! * a request without `max_new_tokens` gets one token and then runs until
-//!   it is aborted, which finishes it with `"abort"`.
+//!   it is aborted; `SilentScheduler` retires it without a terminal output.
 //!
 //! Generated token `k` of a request is `1000 * engine_index + k`, so tests
 //! can tell which engine served a request.
@@ -37,7 +37,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use ts_wire::{
     control::{FlushCacheReqOutput, IsSchedulerPausedReqOutput},
     decode_frames, encode_frames,
@@ -67,14 +70,69 @@ pub fn ipc_address(name: &str) -> String {
 pub struct FakeEngine {
     /// Every message the engine received on its input socket, in order.
     pub received: mpsc::UnboundedReceiver<EngineRequest>,
-    kill: mpsc::UnboundedSender<()>,
+    commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
+    pub control_replies: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+enum Command {
+    Shutdown,
+    Output {
+        rid: String,
+        k: i64,
+        finish: Option<String>,
+        sent: oneshot::Sender<()>,
+    },
+    ReportLoad {
+        sent: oneshot::Sender<()>,
+    },
+    DisconnectInput(oneshot::Sender<()>),
+    PauseInput(bool, oneshot::Sender<()>),
 }
 
 impl FakeEngine {
+    /// Send another step, including a delayed output for an aborted request.
+    pub async fn output(&self, rid: &str, k: i64, finish: Option<&str>) {
+        let (sent, wait) = oneshot::channel();
+        self.commands
+            .send(Command::Output {
+                rid: rid.to_owned(),
+                k,
+                finish: finish.map(str::to_owned),
+                sent,
+            })
+            .unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Publish an idle load report: the heartbeat that keeps a live engine
+    /// fresh between requests, as the engine sends it: an empty batch with no
+    /// request rows, carrying only the load snapshot.
+    pub async fn report_load(&self) {
+        let (sent, wait) = oneshot::channel();
+        self.commands.send(Command::ReportLoad { sent }).unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Break only ingress, retaining the output connection for failure tests.
+    pub async fn disconnect_input(&self) {
+        let (done, wait) = oneshot::channel();
+        self.commands.send(Command::DisconnectInput(done)).unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Stop reading input so a large real ZMQ send waits on backpressure.
+    pub async fn pause_input(&self, paused: bool) {
+        let (done, wait) = oneshot::channel();
+        self.commands
+            .send(Command::PauseInput(paused, done))
+            .unwrap();
+        wait.await.unwrap();
+    }
+
     /// Announce shutdown with the sentinel and stop serving.
     pub fn shut_down(&self) {
-        let _ = self.kill.send(());
+        let _ = self.commands.send(Command::Shutdown);
     }
 
     /// The next message the engine received.
@@ -105,35 +163,78 @@ fn single(payload: Vec<Bytes>) -> ZmqMessage {
 /// Start an engine that dials `handshake_address` as engine `index`,
 /// reporting attention-DP rank `dp_rank` of `dp_size`.
 pub fn start(handshake_address: &str, index: u16, dp_rank: i64, dp_size: i64) -> FakeEngine {
+    start_as(handshake_address, index, dp_rank, dp_size, Role::Scheduler)
+}
+
+/// What a fake engine registers as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// A scheduler, which takes add, abort and control requests.
+    Scheduler,
+    /// A scheduler that sends no terminal output for a client abort.
+    SilentScheduler,
+    /// A scheduler whose control replies wait for explicit permits.
+    GatedScheduler,
+    /// An EPD encode server, which takes encode requests only.
+    Encoder,
+}
+
+struct EngineConfig {
+    index: u16,
+    dp_rank: i64,
+    dp_size: i64,
+    role: Role,
+}
+
+/// [`start`] as `role`.
+pub fn start_as(
+    handshake_address: &str,
+    index: u16,
+    dp_rank: i64,
+    dp_size: i64,
+    role: Role,
+) -> FakeEngine {
     let (received_tx, received) = mpsc::unbounded_channel();
-    let (kill, kill_rx) = mpsc::unbounded_channel();
+    let (commands, commands_rx) = mpsc::unbounded_channel();
+    let control_replies = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let reply_gate = control_replies.clone();
     let handshake_address = handshake_address.to_owned();
     let task = tokio::spawn(async move {
         run(
             handshake_address,
-            index,
-            dp_rank,
-            dp_size,
+            EngineConfig {
+                index,
+                dp_rank,
+                dp_size,
+                role,
+            },
             received_tx,
-            kill_rx,
+            commands_rx,
+            reply_gate,
         )
         .await;
     });
     FakeEngine {
         received,
-        kill,
+        commands,
         task,
+        control_replies,
     }
 }
 
 async fn run(
     handshake_address: String,
-    index: u16,
-    dp_rank: i64,
-    dp_size: i64,
+    config: EngineConfig,
     received: mpsc::UnboundedSender<EngineRequest>,
-    mut kill: mpsc::UnboundedReceiver<()>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    control_replies: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
+    let EngineConfig {
+        index,
+        dp_rank,
+        dp_size,
+        role,
+    } = config;
     let mut handshake = DealerSocket::with_options(options(index));
     handshake.connect(&handshake_address).await.unwrap();
     let hello = ReadyMessage {
@@ -141,6 +242,7 @@ async fn run(
         local: Some(true),
         headless: Some(true),
         parallel_config_hash: None,
+        engine_count: None,
     };
     handshake.send(single(encode_frames(&hello))).await.unwrap();
     let init = handshake.recv().await.unwrap().into_vec();
@@ -153,12 +255,18 @@ async fn run(
 
     let mut input = DealerSocket::with_options(options(index));
     input.connect(&init.addresses.inputs[0]).await.unwrap();
-    let registration = EngineCoreReadyResponse {
+    let mut registration = EngineCoreReadyResponse {
         max_model_len: 4096,
         data_parallel_size: dp_size,
         data_parallel_rank: dp_rank,
         ..Default::default()
     };
+    match role {
+        Role::Scheduler | Role::SilentScheduler | Role::GatedScheduler => {
+            registration.declare_scheduler()
+        }
+        Role::Encoder => registration.declare_encoder(),
+    }
     input
         .send(single(encode_frames(&registration)))
         .await
@@ -167,12 +275,46 @@ async fn run(
     output.connect(&init.addresses.outputs[0]).await.unwrap();
 
     let mut running: HashSet<String> = HashSet::new();
+    let mut input = Some(input);
+    let mut input_paused = false;
     loop {
         let frames = tokio::select! {
-            message = input.recv() => message.unwrap().into_vec(),
-            _ = kill.recv() => {
-                output.send(single(EngineOutput::Dead.to_frames())).await.unwrap();
-                return;
+            message = async {
+                match &mut input {
+                    Some(input) if !input_paused => input.recv().await,
+                    _ => std::future::pending().await,
+                }
+            } => message.unwrap().into_vec(),
+            Some(command) = commands.recv() => {
+                match command {
+                    Command::Shutdown => {
+                        output.send(single(EngineOutput::Dead.to_frames())).await.unwrap();
+                        return;
+                    }
+                    Command::Output { rid, k, finish, sent } => {
+                        if finish.is_some() {
+                            running.remove(&rid);
+                        }
+                        output.send(single(step(index, &rid, k, finish.as_deref(), 3, &running, false))).await.unwrap();
+                        let _ = sent.send(());
+                    }
+                    Command::ReportLoad { sent } => {
+                        output
+                            .send(single(load_batch(index, &running)))
+                            .await
+                            .unwrap();
+                        let _ = sent.send(());
+                    }
+                    Command::DisconnectInput(done) => {
+                        input.take();
+                        let _ = done.send(());
+                    }
+                    Command::PauseInput(paused, done) => {
+                        input_paused = paused;
+                        let _ = done.send(());
+                    }
+                }
+                continue;
             }
         };
         let request = EngineRequest::from_frames(&frames).unwrap();
@@ -197,20 +339,24 @@ async fn run(
                         finished.then_some("length"),
                         prompt,
                         &running,
+                        request.return_logprob,
                     );
                     output.send(single(batch)).await.unwrap();
                 }
             }
             EngineRequest::Abort(rids) => {
                 for rid in rids {
-                    if running.remove(&rid) {
-                        let batch = step(index, &rid, 2, Some("abort"), 0, &running);
+                    if running.remove(&rid) && role != Role::SilentScheduler {
+                        let batch = step(index, &rid, 2, Some("abort"), 0, &running, false);
                         output.send(single(batch)).await.unwrap();
                     }
                 }
             }
             // A flush succeeds on engine 0 only; nothing else is paused.
             EngineRequest::Control(request) => {
+                if role == Role::GatedScheduler {
+                    control_replies.acquire().await.unwrap().forget();
+                }
                 let reply = match *request {
                     ControlRequest::FlushCache(_) => {
                         ControlOutput::FlushCache(FlushCacheReqOutput {
@@ -233,6 +379,8 @@ async fn run(
                     .await
                     .unwrap();
             }
+            // Recorded above; nothing answers them.
+            EngineRequest::Call(_) | EngineRequest::Encode(_) => {}
         }
     }
 }
@@ -244,9 +392,11 @@ fn step(
     finish: Option<&str>,
     prompt: i64,
     running: &HashSet<String>,
+    return_logprob: bool,
 ) -> Vec<Bytes> {
     let token = 1000 * i32::from(index) + k as i32;
     EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
+        output_full_vocab_topk: Vec::new(),
         rids: Some(vec![rid.to_owned()]),
         output_ids: vec![if finish == Some("abort") {
             vec![]
@@ -256,16 +406,28 @@ fn step(
         finished_reasons: vec![finish.unwrap_or("").to_owned()],
         prompt_tokens: vec![prompt],
         completion_tokens: vec![k],
-        cached_tokens: vec![0],
-        output_token_logprobs_val: vec![vec![]],
-        output_token_logprobs_idx: vec![vec![]],
+        cached_tokens: vec![prompt / 2],
+        output_token_logprobs_val: vec![if return_logprob {
+            vec![-(k as f64) / 10.0]
+        } else {
+            vec![]
+        }],
+        output_token_logprobs_idx: vec![if return_logprob { vec![token] } else { vec![] }],
+        output_token_cumulative_probs_val: if return_logprob {
+            vec![vec![k as f64 / 10.0]]
+        } else {
+            vec![]
+        },
         engine_index: i64::from(index),
         num_running: running.len() as i64,
         num_waiting: 0,
         kv_active_pages: 0,
         kv_total_pages: 100,
+        kv_used_pages: 7,
+        num_resident_tokens: Some(if running.is_empty() { 0 } else { prompt + k }),
+        num_waiting_uncached_tokens: Some(0),
         finish_reason_details: vec![None],
-        spec_verify_ct: vec![],
+        spec_verify_ct: vec![k - 1],
         accept_draft_tokens: vec![],
         input_token_logprobs_val: vec![],
         input_token_logprobs_idx: vec![],
@@ -273,6 +435,45 @@ fn step(
         input_top_logprobs_idx: vec![],
         output_top_logprobs_val: vec![],
         output_top_logprobs_idx: vec![],
+        reasoning_tokens: vec![k * 10],
+        request_timing: vec![],
+    }))
+    .to_frames()
+}
+
+/// One idle heartbeat: an empty batch carrying only the load snapshot, the
+/// shape `ts-control`'s `output_batch(Vec::new(), ..)` produces.
+fn load_batch(index: u16, running: &HashSet<String>) -> Vec<Bytes> {
+    EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
+        rids: Some(Vec::new()),
+        output_ids: Vec::new(),
+        finished_reasons: Vec::new(),
+        prompt_tokens: Vec::new(),
+        completion_tokens: Vec::new(),
+        cached_tokens: Vec::new(),
+        output_token_logprobs_val: Vec::new(),
+        output_token_logprobs_idx: Vec::new(),
+        engine_index: i64::from(index),
+        num_running: running.len() as i64,
+        num_waiting: 0,
+        kv_active_pages: 0,
+        kv_total_pages: 100,
+        kv_used_pages: 7,
+        num_resident_tokens: Some(0),
+        num_waiting_uncached_tokens: Some(0),
+        finish_reason_details: Vec::new(),
+        spec_verify_ct: Vec::new(),
+        accept_draft_tokens: Vec::new(),
+        input_token_logprobs_val: Vec::new(),
+        input_token_logprobs_idx: Vec::new(),
+        input_top_logprobs_val: Vec::new(),
+        input_top_logprobs_idx: Vec::new(),
+        output_top_logprobs_val: Vec::new(),
+        output_top_logprobs_idx: Vec::new(),
+        output_token_cumulative_probs_val: Vec::new(),
+        reasoning_tokens: Vec::new(),
+        request_timing: Vec::new(),
+        output_full_vocab_topk: Vec::new(),
     }))
     .to_frames()
 }

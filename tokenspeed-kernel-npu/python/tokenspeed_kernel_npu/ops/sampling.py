@@ -22,48 +22,234 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
 try:
-    from flash_ops.npu_sample import (
-        SamplingWorkspace,
-        chain_speculative_sampling_target_only,
-        fused_topk_topp_renorm,
-        sample_from_probs,
-        verify_chain_greedy,
-    )
+    import flash_ops  # noqa: F401
 except ImportError as exc:
     raise ImportError(
         "Ascend full sampling requires flash_ops built with the npu_sample "
         "operators (fused_topk_topp_renorm and sorted_topk_topp_renorm)"
     ) from exc
 
-if not hasattr(torch.ops.custom, "fused_topk_topp_renorm"):
-    raise RuntimeError(
-        "flash_ops.npu_sample was imported, but the "
-        "custom::fused_topk_topp_renorm operator is not registered; rebuild "
-        "flash-npu-kernel with the npu_sample operators and matching OPP"
+for _name in (
+    "fused_topk_topp_renorm",
+    "npu_sampling_workspace",
+    "npu_sample_from_probs",
+    "npu_verify_chain_greedy",
+    "npu_chain_speculative_sampling_target_only",
+    "npu_min_p_renorm",
+):
+    if not hasattr(torch.ops.custom, _name):
+        raise RuntimeError(
+            f"Missing custom::{_name}; rebuild flash_ops with sampling operators"
+        )
+
+
+@dataclass(frozen=True)
+class SamplingWorkspace:
+    """Retain the operator-allocated scratch tensors across graph replay."""
+
+    partial_sums: torch.Tensor
+    selected_blocks: torch.Tensor
+    residuals: torch.Tensor
+    rejected_ids: torch.Tensor
+    sample_positions: torch.Tensor
+
+    @classmethod
+    def create(cls, max_rows: int, vocab_size: int, device: torch.device | str):
+        return cls(
+            *torch.ops.custom.npu_sampling_workspace(
+                max_rows, vocab_size, torch.device(device)
+            )
+        )
+
+
+def fused_topk_topp_renorm(probs, top_ks, top_ps, *, out=None):
+    """Filter each row through the native top-k/top-p operator."""
+    if out is not None and (
+        out.shape != probs.shape
+        or out.dtype != torch.float32
+        or out.device != probs.device
+    ):
+        raise ValueError(
+            "out must match probs in shape and device and have float32 dtype"
+        )
+    result = torch.ops.custom.fused_topk_topp_renorm(probs, top_ks, top_ps)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
+def sample_from_probs(probs, coins, workspace, *, out=None):
+    """Sample using caller-provided coins, outputs and retained scratch."""
+    if out is None:
+        out = torch.empty((probs.shape[0],), dtype=torch.int32, device=probs.device)
+    return torch.ops.custom.npu_sample_from_probs(
+        probs,
+        coins,
+        workspace.partial_sums,
+        workspace.selected_blocks,
+        workspace.residuals,
+        workspace.rejected_ids,
+        workspace.sample_positions,
+        out,
     )
 
 
-def min_p_renorm_prob(
-    probs: torch.Tensor,
-    min_ps: torch.Tensor,
-) -> torch.Tensor:
-    """Apply row-wise min-p filtering and renormalize in FP32.
+def chain_speculative_sampling_target_only(
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    uniform_samples,
+    uniform_samples_for_final_sampling,
+    target_probs,
+    workspace,
+    *,
+    threshold_single=1.0,
+    threshold_acc=1.0,
+):
+    """Verify a chain through the packaged Torch operator with caller-owned outputs."""
+    torch.ops.custom.npu_chain_speculative_sampling_target_only(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        workspace.partial_sums,
+        workspace.selected_blocks,
+        workspace.residuals,
+        workspace.rejected_ids,
+        workspace.sample_positions,
+        threshold_single,
+        threshold_acc,
+    )
 
-    The implementation is intentionally composed from capturable tensor ops.
-    It is a correctness path until the operation is folded into the Ascend
-    filtering kernel.
+
+def verify_chain_greedy(
+    predicts, accept_index, accept_token_num, candidates, target_predict
+):
+    """Verify the greedy prefix into the caller-owned output tensors."""
+    torch.ops.custom.npu_verify_chain_greedy(
+        predicts, accept_index, accept_token_num, candidates, target_predict
+    )
+
+
+min_p_renorm_prob = torch.ops.custom.npu_min_p_renorm
+
+_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_NATIVE_SCORE_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def _native_prepare_sampling_scores():
+    return getattr(torch.ops.custom, "npu_prepare_sampling_scores", None)
+
+
+def _torch_prepare_sampling_scores(
+    logits: torch.Tensor,
+    pool_indices: torch.Tensor,
+    counts: torch.Tensor,
+    logit_bias: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    candidates: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply pooled penalties, logit bias, and temperature scaling in FP32."""
+    scores = logits.float()
+    if scores.shape[0] == 0:
+        return scores
+    slots = pool_indices.long()
+    if candidates is not None and candidates.shape[1] > 1:
+        slots = torch.repeat_interleave(slots, candidates.shape[1], dim=0)
+    row_counts = counts.index_select(0, slots)
+    if candidates is not None and candidates.shape[1] > 1:
+        bs, width = candidates.shape
+        vocab = row_counts.shape[1]
+        positions = torch.arange(width, device=candidates.device)
+        drafts = candidates[:, 1:].long()
+        valid = (drafts >= 0) & (drafts < vocab)
+        weights = (positions[:, None] >= positions[None, 1:]) & valid[:, None, :]
+        indices = drafts.clamp(0, vocab - 1)[:, None, :].expand_as(weights)
+        row_counts.view(bs, width, vocab).scatter_add_(
+            2, indices, weights.to(row_counts.dtype)
+        )
+    active = row_counts > 0
+    rep = repetition_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    freq = frequency_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    pres = presence_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    scales = torch.where(active, rep.expand_as(scores), torch.ones_like(scores))
+    scores = torch.where(scores > 0, scores / scales, scores * scales)
+    scores = (
+        scores
+        - freq * row_counts.to(scores.dtype)
+        - pres * active.to(scores.dtype)
+        + logit_bias.index_select(0, slots)
+    )
+    return scores / temperature.index_select(0, slots).float().unsqueeze(-1)
+
+
+def prepare_sampling_scores(
+    logits: torch.Tensor,
+    pool_indices: torch.Tensor,
+    counts: torch.Tensor,
+    logit_bias: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    candidates: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply pooled penalties, logit bias, and temperature scaling on Ascend.
+
+    Leaves input logits available for selected-token logprobs.
+
+    Uses ``torch.ops.custom.npu_prepare_sampling_scores`` when provided by
+    ``flash_ops`` for BF16/FP32 NPU logits, and falls back to the portable
+    FP32 Torch implementation otherwise.
     """
-    if probs.ndim != 2 or probs.dtype != torch.float32:
-        raise ValueError("probs must be a 2D float32 tensor")
-    if min_ps.shape != (probs.shape[0],) or min_ps.dtype != torch.float32:
-        raise ValueError("min_ps must be float32 with one value per row")
-    thresholds = probs.amax(dim=-1, keepdim=True) * min_ps.unsqueeze(-1)
-    filtered = torch.where(probs >= thresholds, probs, torch.zeros_like(probs))
-    normalizer = filtered.sum(dim=-1, keepdim=True)
-    return filtered / normalizer.clamp_min(torch.finfo(torch.float32).tiny)
+    if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
+        raise ValueError(
+            f"prepare_sampling_scores requires 2D float logits, "
+            f"got shape={tuple(logits.shape)} dtype={logits.dtype}"
+        )
+    if logits.shape[0] == 0:
+        return logits.float()
+    native_op = _native_prepare_sampling_scores()
+    if (
+        native_op is not None
+        and logits.device.type == "npu"
+        and logits.dtype in _NATIVE_SCORE_DTYPES
+    ):
+        return native_op(
+            logits,
+            pool_indices,
+            counts,
+            logit_bias,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            temperature,
+            candidates,
+        )
+    return _torch_prepare_sampling_scores(
+        logits,
+        pool_indices,
+        counts,
+        logit_bias,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        temperature,
+        candidates,
+    )
 
 
 __all__ = [
@@ -71,6 +257,7 @@ __all__ = [
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
     "min_p_renorm_prob",
+    "prepare_sampling_scores",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

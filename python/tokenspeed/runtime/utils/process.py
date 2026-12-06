@@ -22,25 +22,19 @@
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import logging
 import multiprocessing as mp
 import os
 import signal
 import sys
 import threading
-import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from multiprocessing import connection
 from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
 from typing import Any
 
 import psutil
-
-logger = logging.getLogger(__name__)
 
 _process_shutdown_started = False
 
@@ -141,38 +135,6 @@ def run_with_parent_death_signal(parent_pid: int, target: Callable, *args):
     return target(*args)
 
 
-def stop_processes(processes: Sequence[BaseProcess], timeout: float) -> None:
-    """Stop child ``processes`` and everything they started.
-
-    Each live one gets SIGTERM, and together they get ``timeout`` seconds to
-    exit. Then the ones still running, and every process that was below any
-    of them when this was called, get SIGKILL, and the killed ones get
-    ``timeout`` seconds more to be gone. Listing descendants first matters:
-    one whose parent exits in the meantime is no longer found below it.
-    """
-    processes = [process for process in processes if process.is_alive()]
-    descendants = []
-    for process in processes:
-        with contextlib.suppress(psutil.NoSuchProcess):
-            descendants += psutil.Process(process.pid).children(recursive=True)
-        process.terminate()
-
-    def join(waiting):
-        deadline = time.monotonic() + timeout
-        for process in waiting:
-            process.join(max(0.0, deadline - time.monotonic()))
-
-    join(processes)
-    stuck = [process for process in processes if process.exitcode is None]
-    for process in stuck:
-        logger.warning(f"Process {process.pid!s} still running after {timeout!s} s")
-        process.kill()
-    for descendant in descendants:
-        with contextlib.suppress(psutil.NoSuchProcess):
-            descendant.kill()
-    join(stuck)
-
-
 def start_process_with_ready_pipe(
     target: Callable[..., None],
     args: tuple,
@@ -201,8 +163,14 @@ def start_process_with_ready_pipe(
     return proc, reader
 
 
+_READY_WAIT_POLL_S = 0.2
+
+
 def receive_ready_messages(
-    readers: Sequence[Connection], procs: Sequence[mp.Process]
+    readers: Sequence[Connection],
+    procs: Sequence[mp.Process],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> list[Any]:
     """Receive one message per reader, failing when any child exits or closes its pipe.
 
@@ -217,11 +185,15 @@ def receive_ready_messages(
     Args:
         readers: The read ends from ``start_process_with_ready_pipe``.
         procs: The processes, in the same order.
+        stop_requested: Optional predicate checked while waiting. Returning
+            True interrupts readiness detection and leaves cleanup to the
+            caller.
 
     Returns:
         The messages, in the order of ``readers``.
 
     Raises:
+        InterruptedError: ``stop_requested`` returned True during startup.
         RuntimeError: A process exited before every reader got its message,
             including one that had already reported, or closed its pipe
             while cleanup still runs: its peers may be waiting on it.
@@ -230,8 +202,16 @@ def receive_ready_messages(
     reader_indices = {reader: index for index, reader in enumerate(readers)}
     pending = set(readers)
     sentinels = {proc.sentinel: index for index, proc in enumerate(procs)}
-    while pending:
-        ready = connection.wait([*reader_indices, *sentinels])
+    waitables = [*reader_indices, *sentinels]
+    poll_timeout = _READY_WAIT_POLL_S if stop_requested is not None else None
+    while True:
+        if stop_requested is not None and stop_requested():
+            raise InterruptedError("Scheduler startup interrupted by shutdown request")
+        if not pending:
+            return messages
+        ready = connection.wait(waitables, timeout=poll_timeout)
+        if stop_requested is not None and stop_requested():
+            raise InterruptedError("Scheduler startup interrupted by shutdown request")
         for reader in [obj for obj in ready if obj in reader_indices]:
             index = reader_indices[reader]
             try:
@@ -246,7 +226,6 @@ def receive_ready_messages(
             pending.remove(reader)
         for index in [sentinels[obj] for obj in ready if obj in sentinels]:
             _raise_process_died(procs, index)
-    return messages
 
 
 def _raise_process_died(procs: Sequence[mp.Process], index: int) -> None:

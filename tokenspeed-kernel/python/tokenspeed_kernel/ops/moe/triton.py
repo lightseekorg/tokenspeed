@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
+from tokenspeed_kernel.ops.moe import _bf16_routes_moe_apply, _bf16_routes_moe_warmup
 from tokenspeed_kernel.ops.moe._triton.bf16 import (
     _check_route_tensors as _check_bf16_route_tensors,
 )
@@ -182,7 +185,7 @@ def triton_minimax_sigmoid_bias_topk(
 
 
 # ===-----------------------------------------------------------------------===#
-# Routing: Kimi K3 packed sigmoid-bias top-k (NVIDIA, AMD gfx1250)
+# Routing: Kimi K3 packed sigmoid-bias top-k (NVIDIA, AMD gfx950, gfx1250)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -192,9 +195,9 @@ def triton_minimax_sigmoid_bias_topk(
 #: behind by 1024. One row stays with the decode specialist, and the
 #: gfx1250 Gluon remains available on these rows for explicit selection;
 #: the packed registration wins automatic selection by priority.
-#: CDNA4 one-token K3 stays on the decode specialist: on MI355X that kernel
-#: is ahead of packed, and it already covers this shape.
+#: CDNA4 (MI350X, graph replay): beats the gfx950 Gluon row kernel from 2 to 512 rows.
 _PACKED_ROWS_NVIDIA = range(1, 257)
+_PACKED_ROWS_CDNA4 = range(2, 513)
 _PACKED_ROWS_CDNA5 = range(2, 513)
 _PACKED_CONTRACT = {
     "experts": frozenset({896}),
@@ -324,6 +327,45 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
         out=out,
+    )
+
+
+@register_kernel(
+    "moe",
+    "sigmoid_bias_topk",
+    name="triton_kimi3_packed_sigmoid_bias_topk_gfx950",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=_PACKED_SIGNATURES,
+    priority=Priority.SPECIALIZED + 1,
+    traits={**_PACKED_CONTRACT, "tokens": _PACKED_ROWS_CDNA4},
+)
+def triton_kimi3_packed_sigmoid_bias_topk_gfx950(
+    *,
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    routed_scaling_factor: float,
+    normalize_topk_weights: bool,
+    weights_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
+
+    Arguments follow ``kimi3_sigmoid_bias_topk`` with explicit ``topk=16``.
+    Layouts are made contiguous and correction bias is widened to FP32.
+    Returns ``[tokens, 16]`` weights in ``weights_dtype`` and INT32 ids.
+    """
+    return _invoke_packed(
+        router_logits=router_logits,
+        correction_bias=correction_bias,
+        topk=topk,
+        routed_scaling_factor=routed_scaling_factor,
+        normalize_topk_weights=normalize_topk_weights,
+        weights_dtype=weights_dtype,
     )
 
 
@@ -485,6 +527,32 @@ def triton_decode_sigmoid_bias_topk_mapped(
 
 
 # ===-----------------------------------------------------------------------===#
+# Deferred finalize: slot-sum of route rows (portable)
+# ===-----------------------------------------------------------------------===#
+
+
+@register_kernel(
+    "moe",
+    "finalize_add_shared",
+    name="triton_moe_finalize_add_shared",
+    solution="triton",
+    signatures=format_signatures("routes", "dense", {torch.bfloat16}),
+    priority=Priority.PORTABLE,
+)
+def triton_moe_finalize_add_shared(
+    route_outputs: torch.Tensor,
+    row_map: torch.Tensor | None,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Triton kernel of :func:`tokenspeed_kernel.ops.moe.moe_finalize_add_shared`."""
+    return moe_finalize_add_shared(
+        route_outputs, row_map, route_weights, shared_outputs, hidden_size
+    )
+
+
+# ===-----------------------------------------------------------------------===#
 # BF16/FP16 experts (NVIDIA, AMD)
 # ===-----------------------------------------------------------------------===#
 
@@ -594,6 +662,54 @@ def triton_bf16_precomputed_moe_apply(
         plan.get("precision_policy", "default") == "bf16_route_accum_fp32",
         float(plan.get("output_scale", 1.0)),
     )
+
+
+@register_kernel(
+    "moe",
+    "apply",
+    name="triton_bf16_routes_moe_apply",
+    solution="triton",
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "weight_dtype": frozenset({"unquant"}),
+        "activation": frozenset({"silu"}),
+        "routing_mode": frozenset({"precomputed_topk"}),
+        "supports_finalize": frozenset({False}),
+        "supports_deferred_finalize": frozenset({True}),
+        "deferred_output_is_token_order": frozenset({True}),
+        "supports_deferred_out": frozenset({True}),
+        "supports_ep": frozenset({False, True}),
+        "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
+        "internal_activation_dtype": frozenset({"input"}),
+        "supports_bias": frozenset({False}),
+    },
+    priority=Priority.PORTABLE,
+)
+def triton_bf16_routes_moe_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor | None,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    do_finalize: bool = True,
+    enable_pdl: bool = False,
+    deferred_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, None, None]:
+    """Unfinalized BF16 expert routes through ``bf16_moe_routes``.
+
+    Selected only by layers that defer the finalize; see
+    ``_bf16_routes_moe_apply`` for the arguments and the returned routes.
+    """
+    del plan, router_logits, topk_weights, num_tokens_global
+    del max_num_tokens_per_gpu, enable_pdl
+    return _bf16_routes_moe_apply(x, w, topk_ids, do_finalize, deferred_out)
+
+
+triton_bf16_routes_moe_apply._tokenspeed_warmup = _bf16_routes_moe_warmup  # type: ignore[attr-defined]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -940,6 +1056,10 @@ register_kernel(
     "latent_input",
     name="triton_latent_input_packed",
     solution="triton",
+    # AMD only: on NVIDIA the separate vendor GEMM projections are faster than
+    # this generic packed kernel, so no fused kernel is registered there below
+    # the specialized front's row bound and callers keep the separate path.
+    capability=CapabilityRequirement(vendors=frozenset({"amd"})),
     signatures=frozenset(
         {
             format_signature(
@@ -970,3 +1090,19 @@ register_kernel(
     ),
     priority=Priority.PERFORMANT,
 )(triton_sigmoid_bias_topk_routing)
+
+
+register_kernel(
+    "moe",
+    "mxfp8_quantize_routing",
+    name="triton_mxfp8_quantize_routing",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
+    priority=Priority.PERFORMANT,
+)(
+    ImportRef(
+        "tokenspeed_kernel.ops.moe._triton.mxfp8_routing",
+        "triton_mxfp8_quantize_routing",
+    )
+)

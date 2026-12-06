@@ -9,6 +9,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TOKENSPEED_SCHEDULER_BUILD_PYTHON "Build Python bindings" OFF)
 option(TOKENSPEED_SCHEDULER_BUILD_TESTS "Build tests" OFF)
+set(TOKENSPEED_SCHEDULER_SANITIZE "" CACHE STRING
+    "Sanitizers to build the core library and everything linking it with, such as address;undefined (empty: none)")
+if(TOKENSPEED_SCHEDULER_SANITIZE MATCHES "^(ON|TRUE|YES|Y|1)$")
+    message(FATAL_ERROR "TOKENSPEED_SCHEDULER_SANITIZE lists sanitizers, such as address;undefined")
+endif()
 
 include(FetchContent)
 
@@ -42,25 +47,51 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/fsm/forward_events.cpp
     csrc/fsm/pd_events.cpp
 
+    csrc/scheduler/operations/admission.cpp
     csrc/scheduler/operations/forward.cpp
     csrc/scheduler/operations/group_demands.cpp
     csrc/scheduler/operations/prefill_chunk.cpp
 
     csrc/scheduler/capacity_model.cpp
     csrc/scheduler/kv_cache_events.cpp
+    csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/prefill_policy.cpp
+    csrc/scheduler/prefill_scheduling.cpp
     csrc/scheduler/outside_event_handler.cpp
     csrc/scheduler/scheduler.cpp
 
     csrc/cache/core/cache_config.cpp
     csrc/cache/coordinator/cache_admission.cpp
+    csrc/cache/coordinator/session_registry.cpp
+    csrc/cache/coordinator/cache_store.cpp
+    csrc/cache/coordinator/gds_planner.cpp
+    csrc/cache/coordinator/publication_preview.cpp
+    csrc/cache/coordinator/gds_tiered.cpp
+    csrc/cache/coordinator/recovery_index.cpp
+    csrc/cache/coordinator/cache_evictor.cpp
+    csrc/cache/coordinator/admission_history.cpp
+    csrc/cache/coordinator/host_cache.cpp
+    csrc/cache/coordinator/disk_cache.cpp
+    csrc/cache/coordinator/prefix_prober.cpp
+    csrc/cache/coordinator/storage_queries.cpp
+    csrc/cache/coordinator/lone_request_admission.cpp
     csrc/cache/coordinator/cache_coordinator.cpp
+    csrc/cache/coordinator/host_segments.cpp
     csrc/cache/core/cache_block_ref.cpp
     csrc/scheduler/operations/cache.cpp
     csrc/cache/tier/transfer_manager.cpp
     csrc/cache/tier/storage_manager.cpp
+    csrc/cache/tier/shared_l2_pool.cpp
+    csrc/cache/tier/shared_l2_proxy.cpp
+    csrc/cache/tier/disk_manager.cpp
+    csrc/cache/tier/peer_exports.cpp
+    csrc/cache/tier/peer_host_landings.cpp
     csrc/scheduler/operations/storage.cpp
+    csrc/scheduler/operations/shared_l2.cpp
+    csrc/scheduler/operations/disk.cpp
+    csrc/scheduler/operations/peer.cpp
 )
 
 target_include_directories(tokenspeed_scheduler_core
@@ -81,8 +112,26 @@ target_compile_definitions(tokenspeed_scheduler_core
         OPENSSL_SUPPRESS_DEPRECATED
 )
 
+# PUBLIC, so the tests, benchmarks and bindings that link the core are
+# instrumented and linked with the sanitizer runtimes as well.
+if(TOKENSPEED_SCHEDULER_SANITIZE)
+    list(JOIN TOKENSPEED_SCHEDULER_SANITIZE "," tokenspeed_scheduler_sanitizers)
+    target_compile_options(tokenspeed_scheduler_core
+        PUBLIC
+            -fsanitize=${tokenspeed_scheduler_sanitizers}
+            -fno-omit-frame-pointer
+    )
+    target_link_options(tokenspeed_scheduler_core
+        PUBLIC
+            -fsanitize=${tokenspeed_scheduler_sanitizers}
+    )
+endif()
+
 if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
+    find_package(Python COMPONENTS Interpreter Development.Module
+        OPTIONAL_COMPONENTS Development.SABIModule REQUIRED)
     nanobind_add_module(tokenspeed_scheduler_ext
+        STABLE_ABI
         bindings/python_module.cpp
     )
 
@@ -110,30 +159,60 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(tokenspeed_scheduler_tests
+        tests/cpp/test_kv_event_prefix_view.cpp
         tests/cpp/test_prefix_hasher.cpp
+        tests/cpp/test_profile_span.cpp
         tests/cpp/test_prefix_index.cpp
         tests/cpp/test_tail_table.cpp
+        tests/cpp/test_boundary_tree.cpp
         tests/cpp/test_block_pool.cpp
         tests/cpp/test_cache_block_ref.cpp
         tests/cpp/test_full_attn_group.cpp
         tests/cpp/test_swa_group.cpp
+        tests/cpp/test_swa_sink.cpp
         tests/cpp/test_match_host_pages.cpp
         tests/cpp/test_cache_coordinator.cpp
+        tests/cpp/test_checkpoint_retention.cpp
+        tests/cpp/test_gds_eviction.cpp
+        tests/cpp/test_checkpoint_demotion.cpp
+        tests/cpp/test_peer_exports.cpp
+        tests/cpp/test_peer_scheduler.cpp
         tests/cpp/test_storage_query.cpp
+        tests/cpp/test_disk_tier.cpp
         tests/cpp/test_state_checkpoints.cpp
         tests/cpp/test_joint_match_invariants.cpp
         tests/cpp/test_forward_cache_ops.cpp
         tests/cpp/test_prefill_chunk.cpp
+        tests/cpp/test_prefill_order.cpp
+        tests/cpp/test_prefill_gate.cpp
         tests/cpp/test_group_demands.cpp
+        tests/cpp/test_group_geometry.cpp
+        tests/cpp/test_token_position_bounds.cpp
         tests/cpp/test_forward_batch.cpp
+        tests/cpp/test_full_cache_benchmark.cpp
+        tests/cpp/test_parent_fit_eviction.cpp
         tests/cpp/test_kv_cache_lifecycle.cpp
         tests/cpp/test_cache_scenarios.cpp
+        tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
+        tests/cpp/test_delayed_decode_admission.cpp
         tests/cpp/test_token_level_hits.cpp
         tests/cpp/test_outside_event_handler.cpp
+        tests/cpp/test_pd_replayable.cpp
         tests/cpp/test_cache_operations.cpp
+        tests/cpp/test_pending_prefix_store.cpp
         tests/cpp/test_req_pool_allocator.cpp
+        tests/cpp/test_cache_event_ownership.cpp
+        tests/cpp/test_forced_retraction_limit.cpp
         tests/cpp/test_capacity_model.cpp
+        tests/cpp/test_shared_l2_pool.cpp
+        tests/cpp/test_shared_l2_proxy.cpp
+        tests/cpp/test_shadow_occupancy.cpp
+        tests/cpp/test_cache_data_flow.cpp
+        tests/cpp/test_flat_hash_map.cpp
+        tests/cpp/test_closed_loop_random.cpp
+        tests/cpp/test_lone_request_compaction.cpp
+        tests/cpp/test_utils.cpp
     )
 
     target_link_libraries(tokenspeed_scheduler_tests
@@ -154,6 +233,15 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
+    add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
+    target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)
+    target_compile_definitions(tokenspeed_scheduler_gds_benchmark PRIVATE TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK)
+
+    add_executable(tokenspeed_scheduler_hybrid_policy_benchmark tests/cpp/benchmark_hybrid_policy.cpp)
+    target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE csrc tests/cpp)
+
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp
     )
@@ -182,5 +270,59 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         PRIVATE
             csrc
             tests/cpp
+    )
+
+    add_executable(tokenspeed_scheduler_group_allocator_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_group_allocator.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_group_allocator_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+    )
+
+    target_include_directories(tokenspeed_scheduler_group_allocator_benchmark
+        PRIVATE
+            csrc
+            tests/cpp
+    )
+
+    add_executable(tokenspeed_scheduler_forward_batch_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_forward_batch.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_forward_batch_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+    )
+
+    add_executable(tokenspeed_scheduler_full_cache_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_full_cache.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_full_cache_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_aged_cache_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_aged_cache.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_aged_cache_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_decode_rounds_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_decode_rounds.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_decode_rounds_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
     )
 endif()

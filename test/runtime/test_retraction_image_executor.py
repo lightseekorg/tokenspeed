@@ -36,12 +36,13 @@ import os
 import sys
 import time
 from contextlib import nullcontext
-from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
+
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -65,6 +66,7 @@ from tokenspeed.runtime.cache.transfer.ops import (  # noqa: E402
     CacheTransfer,
     HostTier,
     RestoreOp,
+    RestoreTelemetry,
     SnapshotOp,
 )
 from tokenspeed.runtime.cache.transfer.ownership import (  # noqa: E402
@@ -72,6 +74,7 @@ from tokenspeed.runtime.cache.transfer.ownership import (  # noqa: E402
 )
 from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
     cache_event_to_payload,
+    cache_ops_from_plan,
 )
 from tokenspeed.runtime.execution.slot_state import (  # noqa: E402
     pack_slot_rows,
@@ -116,7 +119,12 @@ def _layout(num_lcm_blocks, groups):
 
 def _contract(layout, shard_counts):
     specs = tuple(
-        SimpleNamespace(group_id=group.group_id, shard_count=shard)
+        SimpleNamespace(
+            group_id=group.group_id,
+            attn_kind="full_history",
+            shard_count=shard,
+            replayable=False,
+        )
         for group, shard in zip(layout.groups, shard_counts)
     )
     return SimpleNamespace(
@@ -136,7 +144,11 @@ class _Pool:
         self._layout = layout
         contract = _contract(layout, shard_counts)
         self.arena = SimpleNamespace(
-            cache_group_specs=contract.group_specs, runtime_contract=contract
+            cache_group_specs=contract.group_specs,
+            runtime_contract=contract,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(
+                enable=False, device="cpu"
+            ),
         )
         self.load_tracker = None
 
@@ -158,11 +170,11 @@ class _SlotState:
     def slot_state_bytes(self):
         return self.nbytes
 
-    def export_slot_state(self, slot, out, stream, *, request_id):
-        self.exports.append((slot, out, stream, request_id))
+    def export_slot_state(self, slot, out, stream, *, admission_id):
+        self.exports.append((slot, out, stream, admission_id))
 
-    def import_slot_state(self, slot, src, stream, *, request_id):
-        self.imports.append((slot, src, stream, request_id))
+    def import_slot_state(self, slot, src, stream, *, admission_id):
+        self.imports.append((slot, src, stream, admission_id))
 
 
 class _WriteBackOp:
@@ -204,6 +216,7 @@ def _snapshot_op(op_id, slot, transfers, *, pool_index=1):
         request_pool_index=pool_index,
         snapshot_slot=slot,
         transfers=tuple(transfers),
+        admission_id=op_id,
     )
 
 
@@ -216,6 +229,7 @@ def _restore_op(op_id, slot, rows, *, pool_index=1):
         snapshot_slot=slot,
         transfers=tuple(transfer for _, transfer in rows),
         source_tier=tuple(tier for tier, _ in rows),
+        admission_id=op_id,
     )
 
 
@@ -255,11 +269,28 @@ def _build(
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}
     storages = iter(
         [
-            SimpleNamespace(host_buffer="l2-host"),
-            SimpleNamespace(host_buffer="pool-host"),
+            SimpleNamespace(
+                host_buffer="l2-host",
+                group_packing=tuple(
+                    group.cache_blocks_per_lcm_block for group in layout.groups
+                ),
+            ),
+            SimpleNamespace(
+                host_buffer="pool-host",
+                group_packing=tuple(
+                    group.cache_blocks_per_lcm_block for group in layout.groups
+                ),
+            ),
         ]
         if l2_tier
-        else [SimpleNamespace(host_buffer="pool-host")]
+        else [
+            SimpleNamespace(
+                host_buffer="pool-host",
+                group_packing=tuple(
+                    group.cache_blocks_per_lcm_block for group in layout.groups
+                ),
+            )
+        ]
     )
     geometries = iter(
         ["l2-geometry", "pool-geometry"] if l2_tier else ["pool-geometry"]
@@ -278,7 +309,7 @@ def _build(
         patch.object(
             executor_module,
             "allocate_blob_arena",
-            side_effect=lambda rows, nbytes: torch.zeros(
+            side_effect=lambda rows, nbytes, numa_node: torch.zeros(
                 rows, nbytes, dtype=torch.uint8
             ),
         ),
@@ -303,6 +334,8 @@ def _build(
     ):
         executor = HostCacheExecutor(
             _Pool(layout, shard_counts),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
             draft_pool=None,
             l2_tier=l2_tier,
             host_ratio=1.5,  # 3 L2 LCM blocks over a 2-block device layout
@@ -318,6 +351,7 @@ def _build(
             kvp_rank=rank,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
     return executor, slot_state, lanes
 
@@ -327,26 +361,149 @@ def _build(
 # ----------------------------------------------------------------------
 
 
-def test_op_dataclasses_carry_the_wire_fields():
-    wire = ("op_id", "request_id", "request_pool_index", "snapshot_slot", "transfers")
-    assert tuple(f.name for f in fields(SnapshotOp)) == wire
-    assert tuple(f.name for f in fields(RestoreOp)) == wire + ("source_tier",)
-    assert tuple(f.name for f in fields(CacheTransfer)) == (
-        "group_id",
-        "source_page",
-        "destination_page",
-        "content_hash",
-        "page_offset",
-    )
-    assert (int(HostTier.L2), int(HostTier.SNAPSHOT_POOL)) == (0, 1)
-    assert (
-        int(executor_module.Cache.HostTier.L2),
-        int(executor_module.Cache.HostTier.SnapshotPool),
-    ) == (0, 1)
-    for kind, op_id in (("SnapshotDoneEvent", 3), ("RestoreDoneEvent", 4)):
-        event = getattr(executor_module.Cache, kind)()
-        event.op_id = op_id
-        assert cache_event_to_payload(event) == {"kind": kind, "op_id": op_id}
+@pytest.mark.parametrize("record_observations", [False, True])
+def test_native_image_plan_preserves_transfer_rows_and_restore_identity(
+    record_observations,
+):
+    """Only copy completion is supplied: plans, bindings, and adaptation are real."""
+    from tokenspeed_engine import scheduler as ts
+
+    cfg = ts.SchedulerConfig()
+    cfg.role = ts.SchedulerConfig.Role.Fused
+    cfg.prefix_granularity = 2
+    cfg.num_device_pages = cfg.num_host_pages = cfg.num_snapshot_pages = 65
+    cfg.max_batch_size = cfg.max_resident_requests = cfg.max_retracted_requests = 1
+    cfg.max_scheduled_tokens = 32
+    cfg.decode_input_tokens = 1
+    cfg.overlap_schedule_depth = 0
+    cfg.disable_l2_cache = cfg.disable_prefix_cache = cfg.enable_l3_storage = False
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_group_packing = [1, 1]
+    cfg.debug_force_retraction_interval = 3
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=2,
+            total_pages=65,
+            attn_kind=ts.AttnKind.Full,
+        ),
+        ts.CacheGroupConfig(
+            group_id="private",
+            block_granularity=2,
+            total_pages=65,
+            attn_kind=ts.AttnKind.SlidingWindow,
+            # Keep every restored page live through the first resumed decode.
+            sliding_window_tokens=8,
+            replayable=True,
+        ),
+    ]
+    scheduler = ts.Scheduler(cfg)
+    request = ts.RequestSpec()
+    request.request_id = "image"
+    request.admission_id = 17
+    request.tokens = [1, 2, 3, 4]
+    scheduler.submit_requests([request])
+    admissions = {"image": 17}
+    stored_l2_rows = set()
+
+    def complete_stores(plan):
+        events = ts.ExecutionEvent()
+        for batch in plan.cache:
+            if isinstance(batch, ts.Cache.WriteBackOp):
+                for groups, destinations in zip(batch.group_ids, batch.dst_pages):
+                    stored_l2_rows.update(zip(groups, destinations))
+                done_type = ts.Cache.WriteBackDoneEvent
+            else:
+                assert isinstance(batch, ts.Cache.SnapshotOp)
+                done_type = ts.Cache.SnapshotDoneEvent
+            for op_id in batch.op_ids:
+                done = done_type()
+                done.op_id = op_id
+                assert cache_event_to_payload(done) == {
+                    "kind": done_type.__name__,
+                    "op_id": op_id,
+                }
+                events.add_event(done)
+        scheduler.advance(events)
+
+    # Prefill, then one decode: six accepted tokens, five computed tokens.
+    for token in (42, 43):
+        plan = scheduler.next_execution_plan()
+        (batch,) = plan.forward
+        assert batch.request_ids == ["image"]
+        original_slot = batch.request_pool_indices[0]
+        complete_stores(plan)
+        result = ts.ForwardEvent.ExtendResult()
+        result.request_id, result.tokens = "image", [token]
+        events = ts.ExecutionEvent()
+        events.add_event(result)
+        scheduler.advance(events)
+
+    stored = scheduler.next_execution_plan()
+    snapshot_ops = cache_ops_from_plan(
+        stored,
+        request_admission=admissions.__getitem__,
+    ).device
+    (snapshot,) = [op for op in snapshot_ops if isinstance(op, SnapshotOp)]
+    assert (snapshot.request_id, snapshot.admission_id) == ("image", 17)
+    assert snapshot.request_pool_index == original_slot
+    assert snapshot.transfers and all(t.group_id == 1 for t in snapshot.transfers)
+    assert all((t.content_hash, t.page_offset) == ("", 0) for t in snapshot.transfers)
+    complete_stores(stored)
+
+    plan = scheduler.next_execution_plan()
+    (restored,) = cache_ops_from_plan(
+        plan,
+        request_admission=admissions.__getitem__,
+        record_observations=record_observations,
+    ).device
+    assert isinstance(restored, RestoreOp)
+    assert (restored.request_id, restored.admission_id) == ("image", 17)
+    assert restored.snapshot_slot == snapshot.snapshot_slot
+    rows = tuple(zip(restored.source_tier, restored.transfers, strict=True))
+    assert {tier for tier, _ in rows} == {HostTier.L2, HostTier.SNAPSHOT_POOL}
+    assert {
+        (t.group_id, t.source_page)
+        for tier, t in rows
+        if tier == HostTier.SNAPSHOT_POOL
+    } == {(t.group_id, t.destination_page) for t in snapshot.transfers}
+    assert {
+        (t.group_id, t.source_page) for tier, t in rows if tier == HostTier.L2
+    } <= stored_l2_rows
+    if record_observations:
+        expected_telemetry = RestoreTelemetry(
+            admission_id=17,
+            op_generation=0,
+            previous_slot=original_slot,
+            previous_slot_generation=1,
+            slot_generation=2,
+            slot_previous_admission_id=17,
+            restore_sequence=1,
+            committed_tokens=6,
+            computed_tokens=5,
+            prompt_tokens=4,
+        )
+    else:
+        expected_telemetry = None
+    assert restored.telemetry == expected_telemetry
+    assert all(not batch.request_ids for batch in plan.forward)
+    done = ts.Cache.RestoreDoneEvent()
+    done.op_id = restored.op_id
+    assert cache_event_to_payload(done) == {
+        "kind": "RestoreDoneEvent",
+        "op_id": restored.op_id,
+    }
+    events = ts.ExecutionEvent()
+    events.add_event(done)
+    scheduler.advance(events)
+    (resumed,) = scheduler.next_execution_plan().forward
+    assert resumed.request_ids == ["image"]
+    assert resumed.request_pool_indices == [restored.request_pool_index]
+    assert list(resumed.decode_input_ids) == [43]
+    tables = resumed.block_tables_arrays()
+    for transfer in restored.transfers:
+        group = ("full", "private")[transfer.group_id]
+        assert transfer.destination_page in tables[group][0]
 
 
 def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
@@ -358,6 +515,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
         with pytest.raises(ValueError, match="slot-state exporters"):
             HostCacheExecutor(
                 _Pool(layout, [1]),
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
@@ -368,10 +527,13 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
                 kvp_rank=0,
                 nprocs_per_node=1,
                 world_cpu_group=None,
+                block_alignment=1,
             )
         with pytest.raises(ValueError, match="slot-state rows"):
             HostCacheExecutor(
                 _Pool(layout, [1]),
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
@@ -382,6 +544,7 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
                 kvp_rank=0,
                 nprocs_per_node=1,
                 world_cpu_group=None,
+                block_alignment=1,
             )
     # Too small a size holds no whole block and is refused, not rounded to none.
     with pytest.raises(ValueError, match="no whole LCM block"):
@@ -431,7 +594,13 @@ def test_sharded_group_keeps_each_ranks_rows_on_both_ends():
     contract = _contract(layout, [2])
     owners = {
         rank: BlockOwnerTranslation.for_host_pool(
-            layout, contract, num_host_lcm_blocks=3, rank=rank
+            layout,
+            contract,
+            num_host_lcm_blocks=3,
+            rank=rank,
+            host_group_packing=tuple(
+                group.cache_blocks_per_lcm_block for group in layout.groups
+            ),
         )
         for rank in (0, 1)
     }
@@ -518,8 +687,8 @@ def test_both_store_legs_ride_the_write_stream_under_one_fence():
     # Each victim's slot is exported into its arena row, on the write stream,
     # as the victim's (a request-keyed owner images whether it prepared it).
     assert [(slot, stream, rid) for slot, _, stream, rid in slot_state.exports] == [
-        (3, executor.write_stream, "r7"),
-        (6, executor.write_stream, "r8"),
+        (3, executor.write_stream, 7),
+        (6, executor.write_stream, 8),
     ]
     assert slot_state.exports[0][1].data_ptr() == executor.blob_arena[1].data_ptr()
     assert slot_state.exports[1][1].data_ptr() == executor.blob_arena[2].data_ptr()
@@ -568,7 +737,7 @@ def test_slot_state_only_image_round_trips_through_empty_ops():
     lanes["restore_l2"].start_h2d.assert_not_called()
     lanes["restore_pool"].start_h2d.assert_not_called()
     executor.load_stream.wait_stream.assert_called_once_with("default-stream")
-    assert [(slot, rid) for slot, _, _, rid in slot_state.imports] == [(5, "r2")]
+    assert [(slot, rid) for slot, _, _, rid in slot_state.imports] == [(5, 2)]
     assert slot_state.imports[0][1].data_ptr() == executor.blob_arena[1].data_ptr()
     tracker.begin_load.assert_not_called()
     assert _acks(executor.poll_results()) == _restore_done(2)
@@ -665,7 +834,7 @@ def test_restore_reads_both_tiers_imports_the_slot_and_acks_once():
         backend="dma",
     )
     assert slot_state.imports == [
-        (4, slot_state.imports[0][1], executor.load_stream, "r9")
+        (4, slot_state.imports[0][1], executor.load_stream, 9)
     ]
     assert slot_state.imports[0][1].data_ptr() == executor.blob_arena[3].data_ptr()
     finish.record.assert_called_once_with(executor.load_stream)
@@ -771,6 +940,7 @@ def test_plan_level_checks_refuse_duplicates_bad_slots_and_ragged_tiers():
         snapshot_slot=1,
         transfers=(_transfer(0, 1, 1),),
         source_tier=(),
+        admission_id=1,
     )
     duplicate_restore = _restore_op(
         6, 1, [(HostTier.SNAPSHOT_POOL, _transfer(0, 1, 2))]
@@ -873,7 +1043,9 @@ def test_a_lane_completes_a_zero_row_copy_without_touching_the_transport(backend
         assert num_blocks > 0, "the transport was asked for a zero-row transfer"
 
     with patch.object(lanes_module, "HostTransferWorkspace", Mock):
-        lane = HostTransferLane()
+        lane = HostTransferLane(
+            TorchMemorySaverAdapter.create(enable=False, device="cpu")
+        )
     lane.workspace.load_block_transfers.side_effect = fake_load
     lane.workspace.commit_block_transfers.side_effect = fake_commit
     lane.workspace.prepare_backend.return_value = SimpleNamespace(
@@ -952,10 +1124,10 @@ class _CudaSlotState:
     def slot_state_bytes(self):
         return slot_state_image_bytes(self.slot_state_rows(0))
 
-    def export_slot_state(self, slot, out, stream, *, request_id):
+    def export_slot_state(self, slot, out, stream, *, admission_id):
         pack_slot_rows(self.slot_state_rows(slot), out, stream)
 
-    def import_slot_state(self, slot, src, stream, *, request_id):
+    def import_slot_state(self, slot, src, stream, *, admission_id):
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
 
 
@@ -978,21 +1150,48 @@ def test_two_ranks_round_trip_a_sharded_image_through_both_tiers(io_backend):
 
 
 def _round_trip_two_ranks(io_backend, executors):
+    compile_check = nullcontext()
+    if io_backend == "kernel":
+        import importlib.util
+
+        from tokenspeed_kernel.ops.kvcache.triton import _transfer_cache_blocks_kernel
+
+        # Earlier tests must not hide a missing startup specialization.
+        _transfer_cache_blocks_kernel.device_caches.clear()
+        helper_spec = importlib.util.spec_from_file_location(
+            "retraction_kernel_test_utils",
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "..",
+                "tokenspeed-kernel",
+                "test",
+                "utils.py",
+            ),
+        )
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        compile_check = helper.assert_no_triton_compile(_transfer_cache_blocks_kernel)
     torch.manual_seed(0)
     # Per rank: 2 local LCM blocks x packing 2 = 4 local blocks of 8 B at
     # stride 16 from offset 8. The sharded group has 2 x 2 x 2 = 8 virtual
     # blocks; rank r owns v with (v - 1) % 2 == r at local (v - 1) // 2 + 1.
-    # Both Host pools hold 3 LCM blocks -> 12 virtual blocks each.
+    # Host packing is 1: 3 compact parents hold 6 virtual blocks across 2 owners.
     contract = SimpleNamespace(
-        group_specs=(SimpleNamespace(group_id="full", shard_count=2),),
+        group_specs=(
+            SimpleNamespace(
+                group_id="full",
+                attn_kind="full_history",
+                shard_count=2,
+                replayable=False,
+            ),
+        ),
         virtual_block_counts={"full": 1 + 2 * 2 * 2},
         num_lcm_blocks=2,
         token_capacity=32,
     )
-    buffers = {
-        rank: torch.full((128,), 0xCC, dtype=torch.uint8, device="cuda")
-        for rank in (0, 1)
-    }
+    initial = torch.arange(128, dtype=torch.uint8)
+    buffers = {rank: initial.cuda() for rank in (0, 1)}
     slot_states = {rank: _CudaSlotState(rows=4, width=5) for rank in (0, 1)}
     with patch.object(executor_module, "_HOST_MEM_HEADROOM_BYTES", 0):
         for rank in (0, 1):
@@ -1010,24 +1209,33 @@ def _round_trip_two_ranks(io_backend, executors):
                 cache_transfer_layout=lambda layout=layout: layout,
                 register_layerwise_load_tracker=lambda tracker: None,
                 arena=SimpleNamespace(
-                    cache_group_specs=contract.group_specs, runtime_contract=contract
+                    cache_group_specs=contract.group_specs,
+                    runtime_contract=contract,
+                    memory_saver_adapter=TorchMemorySaverAdapter.create(
+                        enable=False, device="cpu"
+                    ),
                 ),
             )
             executors[rank] = HostCacheExecutor(
                 pool,
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
                 draft_pool=None,
                 l2_tier=True,
                 host_ratio=1.5,  # 3 L2 LCM blocks
                 host_size_gb=0,
-                snapshot_pool=_pool(3 * 16 / 1e9, 2),  # 3 pool LCM blocks of 2 x 8 B
+                snapshot_pool=_pool(3 * 8 / 1e9, 2),  # 3 compact Host parents of 8 B
                 slot_state_exporters=(slot_states[rank],),
                 io_backend=io_backend,
                 attn_tp_rank=0,
                 kvp_rank=rank,
                 nprocs_per_node=1,
                 world_cpu_group=None,
+                block_alignment=1,
             )
     assert (executors[0].num_host_pages, executors[0].num_snapshot_pages) == (4, 4)
+    for buffer in buffers.values():
+        assert torch.equal(buffer.cpu(), initial)
 
     originals = {
         rank: torch.randint(1, 255, (128,), dtype=torch.uint8, device="cuda")
@@ -1040,10 +1248,10 @@ def _round_trip_two_ranks(io_backend, executors):
         # The second victim (slot 2) has nothing in the pool: slot state only.
         slot_states[rank].table[2].fill_(200 + rank)
     torch.cuda.synchronize()
-    # Device blocks 1..4 go to L2 blocks 5..8 (stream-ordered), 5..8 to pool
+    # Device blocks 1..4 go to L2 blocks 3..6 (stream-ordered), 5..8 to pool
     # blocks 1..4; every pair keeps its parity, i.e. its owner.
     l2_store = _WriteBackOp(
-        [21], [[0, 0, 0, 0]], [[1, 2, 3, 4]], [[5, 6, 7, 8]], [False]
+        [21], [[0, 0, 0, 0]], [[1, 2, 3, 4]], [[3, 4, 5, 6]], [False]
     )
     pool_store = _snapshot_op(
         1, 1, [_transfer(0, v, v - 4) for v in range(5, 9)], pool_index=1
@@ -1071,16 +1279,17 @@ def _round_trip_two_ranks(io_backend, executors):
     restore = _restore_op(
         2,
         1,
-        [(HostTier.L2, _transfer(0, v + 4, v, key=f"h{v}")) for v in range(1, 5)]
+        [(HostTier.L2, _transfer(0, v + 2, v, key=f"h{v}")) for v in range(1, 5)]
         + [(HostTier.SNAPSHOT_POOL, _transfer(0, v - 4, v)) for v in range(5, 9)],
         pool_index=3,
     )
     empty_restore = _restore_op(4, 2, [], pool_index=0)
-    for executor in executors.values():
-        executor.submit_load_backs(
-            [restore, empty_restore],
-            prerequisite_stream=stream,
-        )
+    with compile_check:
+        for executor in executors.values():
+            executor.submit_load_backs(
+                [restore, empty_restore],
+                prerequisite_stream=stream,
+            )
     torch.cuda.synchronize()
     assert [_acks(executor.poll_results()) for executor in executors.values()] == [
         _restore_done(2, 4),
@@ -1096,3 +1305,48 @@ def _round_trip_two_ranks(io_backend, executors):
         assert bool(slot_states[rank].flag[3]) and not bool(slot_states[rank].flag[1])
         assert slot_states[rank].table[0].tolist() == [200 + rank] * 5
         assert not bool(slot_states[rank].flag[0])
+
+
+def test_multi_op_l2_writeback_and_loadback_preserve_owned_rows():
+    """Verify multi-op L2 batches keep this rank's rows in op order per lane."""
+    layout = _layout(8, [("full", 4), ("state", 1)])
+    executor, _, lanes = _build(layout=layout, shard_counts=[2, 1], rank=0)
+
+    wb_op = _WriteBackOp(
+        [101, 102, 103],
+        [[0, 1, 0], [0, 0], [1]],
+        [[1, 2, 2], [3, 4], [5]],
+        [[3, 2, 4], [5, 6], [6]],
+        [False, True, False],
+    )
+    finish = Mock()
+    finish.query.return_value = True
+    lanes["ordered"].start_d2h.return_value = finish
+    lanes["pinned"].start_d2h.return_value = finish
+    with (
+        patch.object(executor_module.Cache, "WriteBackOp", _WriteBackOp, create=True),
+        patch.object(executor_module.Cache, "LoadBackOp", _LoadBackOp, create=True),
+        patch.object(executor_module.device_module, "Event", return_value=finish),
+    ):
+        executor.submit_write_backs(
+            [wb_op], prerequisite_stream="s", fence_stream=Mock()
+        )
+        ordered_batch = lanes["ordered"].start_d2h.call_args.args[0]
+        pinned_batch = lanes["pinned"].start_d2h.call_args.args[0]
+        assert ordered_batch == [(0, 1, 2), (1, 2, 2), (1, 5, 6)]
+        assert pinned_batch == [(0, 2, 3)]
+
+        lb_op = _LoadBackOp(
+            [201, 202], [[0, 1], [0, 0]], [[3, 2], [4, 5]], [[1, 2], [2, 3]]
+        )
+        loaded = []
+        with patch.object(
+            executor,
+            "_start_loading",
+            side_effect=lambda op_ids, transfers, **kw: loaded.append(
+                (op_ids, transfers)
+            )
+            or 0,
+        ):
+            executor.submit_load_backs([lb_op], prerequisite_stream="s")
+        assert loaded == [([201, 202], [(0, 1, 2), (0, 2, 3), (1, 2, 2)])]

@@ -21,9 +21,10 @@
 """Fixed hot reservation and the existing scheduler admission gate."""
 
 from dataclasses import replace
+from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
-import tokenspeed_scheduler as ts
+import tokenspeed_engine.scheduler as ts
 
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -32,9 +33,12 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
+    OffloadFieldWorkspace,
     compute_offload_capacity,
     plan_cache_storage,
 )
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 def geometry():
@@ -192,6 +196,7 @@ def test_remote_pd_landing_holds_the_only_hot_request_partition():
     cfg.prefix_granularity = 64
     cfg.num_device_pages = 129
     cfg.max_batch_size = 1  # The configured B is also the fixed hot partition count.
+    cfg.max_resident_requests = 1
     cfg.max_scheduled_tokens = 64
     cfg.decode_input_tokens = 1
     cfg.disable_l2_cache = True
@@ -218,17 +223,28 @@ def test_remote_pd_landing_holds_the_only_hot_request_partition():
     scheduler.advance(
         ts.ExecutionEvent().add_event(ts.PD.RemotePrefillDoneEvent("first", 100))
     )
-    scheduler.next_execution_plan()
+    decode = scheduler.next_execution_plan()
+    assert list(decode.forward[0].request_ids) == ["first"]
     event = ts.ForwardEvent.Abort()
     event.request_id = "first"
     scheduler.advance(ts.ExecutionEvent().add_event(event))
     for _ in range(4):
         plan = scheduler.next_execution_plan()
-        if plan.remote_prefill is not None:
-            assert list(plan.remote_prefill.request_ids) == ["second"]
-            break
-    else:
-        pytest.fail("released hot partition was not readmitted")
+        assert plan.remote_prefill is None
+        assert scheduler.allocated_request_slots() == 1
+        assert scheduler.active_decode_slots() == 1
+
+    # Cancellation does not retire a forward that can still write this row.
+    result = ts.ForwardEvent.ExtendResult()
+    result.request_id, result.tokens = "first", [101]
+    scheduler.advance(ts.ExecutionEvent().add_event(result))
+    assert scheduler.allocated_request_slots() == 0
+    assert scheduler.active_decode_slots() == 0
+    admitted = scheduler.next_execution_plan()
+    assert list(admitted.remote_prefill.request_ids) == ["second"]
+    assert list(admitted.remote_prefill.request_pool_indices) == list(
+        first.remote_prefill.request_pool_indices
+    )
 
 
 def test_decode_capacity_abort_releases_the_request_partition_without_recovery():
@@ -239,6 +255,7 @@ def test_decode_capacity_abort_releases_the_request_partition_without_recovery()
     cfg.num_snapshot_pages = 1
     cfg.max_retracted_requests = 0
     cfg.max_batch_size = 2
+    cfg.max_resident_requests = 2
     cfg.max_scheduled_tokens = 256
     cfg.decode_input_tokens = 1
     cfg.disable_l2_cache = True
@@ -354,8 +371,56 @@ def test_large_query_hash_scratch_is_prepaid():
     assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 32768
     smaller = replace(config, queries=4)
     small_metadata = smaller.metadata_counts()
-    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 0
+    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 8 * 16384
     # The allocator consumes exactly this list, so the global-table mode cannot
     # allocate a separate unbudgeted per-request hash after admission.
     assert metadata == config.metadata_counts()
     assert config.temporary_bytes() == smaller.temporary_bytes()
+
+
+def test_history_rows_can_exceed_int32_without_expanding_hot_reads():
+    layout, groups, config = geometry()
+    config = replace(config, host_budget_bytes=1 << 40)
+    parents = (1 << 31) // 8
+    plan = plan_cache_storage(layout.bind(parents), groups, offload=config)
+    assert plan.host_bytes == (parents + 1) * 8 * 64
+    assert plan.host_bytes > (1 << 31) * 64
+    assert config.hot_rows < 1 << 31
+
+
+def test_attention_read_limit_is_explicit():
+    with pytest.raises(ValueError, match="attention read row IDs"):
+        KVOffloadPolicy(("kv",), 8, 1 << 30, 8, 1, 1 << 40, False, 0, ()).bind(
+            request_slots=3, device_rows=3 * (8 + (1 << 30))
+        )
+
+
+def test_workspace_reserves_complete_row_addresses():
+    # Final attention reads remain int32 along with counts and local LRU/owners;
+    # the other entries retain complete history/hot addresses through writeback.
+    metadata = (
+        ("keys", 24),
+        ("miss_ids", 8),
+        ("miss_dst", 8),
+        ("indices", 8),
+        ("entry_dest", 8),
+        ("hash_keys", 16),
+        ("current_full", 3),
+        ("current_hot", 3),
+        ("accepted_full", 3),
+        ("hash_owners", 16),
+        ("lru_slots", 24),
+        ("slot_order", 24),
+        ("seeded", 3),
+        ("free_counts", 3),
+        ("miss_counts", 3),
+    )
+    workspace = OffloadFieldWorkspace("kv", (1, 16), "uint8", 16, 24, metadata, 0)
+    assert workspace.persistent_bytes == 24 * 16 + 73 * 8 + 81 * 4
+
+
+def test_metadata_count_limit_is_independent_of_physical_rows():
+    with pytest.raises(ValueError, match="metadata counts"):
+        KVOffloadPolicy(("kv",), 1 << 30, 1, 8, 1, 1 << 40, False, 0, ()).bind(
+            request_slots=3, device_rows=3 * ((1 << 30) + 1)
+        )

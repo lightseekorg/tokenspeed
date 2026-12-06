@@ -30,8 +30,12 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 
 def _require_blackwell() -> None:
-    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
-        pytest.skip("grouped QSA requires NVIDIA SM100 or SM103")
+    if current_platform().arch_version not in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+        ArchVersion(10, 7),
+    ):
+        pytest.skip("grouped QSA requires NVIDIA SM100, SM103, or SM107")
 
 
 @pytest.mark.parametrize(
@@ -93,7 +97,9 @@ def _reference_rows(q, k, v, selected, row_ids):
         (24, 2, 6, (576, 582, 594), torch.bfloat16),
         (24, 2, 8, (512, 520, 528), torch.bfloat16),
         (6, 1, 6, (192, 198, 204), torch.bfloat16),
-        (24, 2, 1, (17, 19, 23), torch.float8_e4m3fn),
+        # FP8: three row counts from 41 that share its launch configuration
+        # on this GPU, picked at test time.
+        (24, 2, 1, None, torch.float8_e4m3fn),
     ],
 )
 def test_qsa_dynamic_rows_reuse_compilation(
@@ -103,6 +109,17 @@ def test_qsa_dynamic_rows_reuse_compilation(
     from tokenspeed_kernel.thirdparty.cute_dsl import qsa_sparse
 
     monkeypatch.setattr(qsa_sparse, "_COMPILED_KERNELS", {})
+    if row_counts is None:
+        sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+
+        def configuration(rows):
+            return qsa_sparse._configuration(
+                rows, q_heads, kv_heads, tokens, False, sm_count, 0, prefill=False
+            )
+
+        shared = [r for r in range(41, 72) if configuration(r) == configuration(41)]
+        assert len(shared) >= 3
+        row_counts = (shared[0], shared[len(shared) // 2], shared[-1])
     torch.manual_seed(109)
     keys = (torch.randn(256, kv_heads, 256, device=device) * 0.25).to(cache_dtype)
     values = (torch.randn_like(keys, dtype=torch.float32) * 0.25).to(cache_dtype)
@@ -133,6 +150,7 @@ def test_qsa_dynamic_rows_reuse_compilation(
             k_scale=None,
             v_scale=None,
             enable_pdl=True,
+            prefill=False,
         )
 
     forward(0)
@@ -220,6 +238,7 @@ def test_qsa_startup_warms_launch_configurations(
                 cache_dtype is torch.bfloat16,
                 qsa_sparse._sm_count(keys.device.index),
                 keys.device.index,
+                prefill=False,
             )
             configurations.setdefault(config, (rows, width))
     for rows, width in configurations.values():
@@ -337,7 +356,8 @@ def test_qsa_startup_respects_kernel_override(device, monkeypatch, override_sour
     assert not qsa_sparse._WARMED
 
 
-@pytest.mark.parametrize("override_source", ["context", "environment", "callsite"])
+# Context and environment overrides resolve alike; the test above checks context.
+@pytest.mark.parametrize("override_source", ["environment", "callsite"])
 def test_qsa_startup_warms_override_with_conflicting_solution(
     device, monkeypatch, override_source
 ):
@@ -466,6 +486,7 @@ def test_qsa_query_groups_refresh_prefix_and_private_tail(
             k_scale=None,
             v_scale=None,
             enable_pdl=True,
+            prefill=False,
         )
 
     forward()

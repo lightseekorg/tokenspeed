@@ -34,6 +34,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.base import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.mha import (
     MHATokenToKVPool,
+    MHATokenToKVPoolFP4,
     MHATokenToKVPoolMXFP8,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
@@ -117,4 +118,14 @@ class HybridMHATokenToKVPoolMXFP8(
     layer_plane_bindings: ClassVar[dict[str, str]] = {
         **HybridMHATokenToKVPool.layer_plane_bindings,
         **MHATokenToKVPoolMXFP8.layer_plane_bindings,
+    }
+
+
+class HybridMHATokenToKVPoolFP4(
+    HybridMHATokenToKVPool,
+    MHATokenToKVPoolFP4,
+):
+    layer_plane_bindings: ClassVar[dict[str, str]] = {
+        **HybridMHATokenToKVPool.layer_plane_bindings,
+        **MHATokenToKVPoolFP4.layer_plane_bindings,
     }

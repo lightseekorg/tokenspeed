@@ -24,26 +24,30 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
     _mxfp4_index_rows,
     _ue8m0_word,
+    write_global_slots,
 )
 
 _PAGE_SIZE = 64
-# Match the native paged scorer's transient score budget. Heads are gathered
-# once per API chunk; only score/selection work is split at wider histories.
+# gfx1250 keeps the native paged scorer's transient score budget and 256-query
+# API chunks; gfx950 sizes tiles by TOKENSPEED_PREFILL_INDEX_LOGITS_MB instead.
 _LOGITS_BUDGET_BYTES = 32 << 20
-_FP32_BYTES = 4
+_QUERY_CHUNK_CAP = 256
 
 
-def _score_query_tile(queries: int, width: int) -> int:
-    """Fit as many queries as possible in one bounded FP32 logits tile."""
-    return min(
-        queries,
-        max(1, _LOGITS_BUDGET_BYTES // (width * _FP32_BYTES)),
-    )
+def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:
+    """Fit as many queries as possible in one bounded FP32 logits tile.
+
+    Heads are packed once per call; only score/selection work is split at
+    wider histories. ``budget`` defaults to tiled_index_logit_rows' budget
+    (TOKENSPEED_PREFILL_INDEX_LOGITS_MB).
+    """
+    return min(queries, tiled_index_logit_rows(width, budget))
 
 
 @triton.jit(
@@ -55,38 +59,51 @@ def _pack_index_queries_padded(
     V,
     S,
     F,
+    Z,
     Q0,
     Q1,
     Q2,
     W0,
     W1,
     HEADS: tl.constexpr,
+    ZERO: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    first = tl.program_id(1) * BLOCK_H
+    if ZERO:
+        # Zero a per-token int32 output alongside the pack, saving a launch.
+        if first == 0:
+            tl.store(Z + token, 0)
+    head = (first + tl.arange(0, BLOCK_H)).to(tl.int64)
     d = tl.arange(0, 128)
     live = head < HEADS
     # Inner-strided views can span more than int32 elements within one head.
-    x = tl.load(Q + token * Q0 + head * Q1 + d.to(tl.int64) * Q2, live, 0.0).to(
-        tl.float32
-    )
-    grouped = tl.reshape(x, (4, 32))
+    x = tl.load(
+        Q + token * Q0 + head[:, None] * Q1 + d[None, :].to(tl.int64) * Q2,
+        live[:, None],
+        0.0,
+    ).to(tl.float32)
+    grouped = tl.reshape(x, (BLOCK_H, 4, 32))
     # Match cache_pack(index): multiplication by the rounded reciprocal of six.
-    raw = tl.maximum(tl.max(tl.abs(grouped), 1), 6 * 2.0**-126) * (1.0 / 6.0)
-    packed, exponent = _mxfp4_index_rows(
-        tl.reshape(grouped, (1, 4, 32)), tl.reshape(raw, (1, 4)), 1
-    )
-    packed = tl.reshape(packed, (64,))
-    word = tl.sum(_ue8m0_word(exponent), 0)
+    raw = tl.maximum(tl.max(tl.abs(grouped), 2), 6 * 2.0**-126) * (1.0 / 6.0)
+    packed, exponent = _mxfp4_index_rows(grouped, raw, BLOCK_H)
+    word = _ue8m0_word(exponent)
     row = token * 32 + head
-    tl.store(V + row * 64 + tl.arange(0, 64), tl.where(live, packed, 0))
-    tl.store(S + row, tl.where(live, word.to(tl.int32), 0))
+    tl.store(
+        V + row[:, None] * 64 + tl.arange(0, 64)[None, :],
+        tl.where(live[:, None], packed, 0),
+    )
+    tl.store(S + row, tl.where(live, word, 0))
     weight = tl.load(W + token * W0 + head * W1, live, 0.0).to(tl.float32)
     tl.store(F + row, weight)
 
 
-def _pack_index_q(q: torch.Tensor, weights: torch.Tensor):
-    """Write AMD's dense 32-head FP4 planes and FP32 weights without relayouts."""
+def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
+    """Write AMD's dense 32-head FP4 planes and FP32 weights without relayouts.
+
+    ``zero`` is None or an int32 [tokens] tensor to fill with zeros.
+    """
     tokens, heads, _ = q.shape
     if not 1 <= heads <= 32:
         raise ValueError("AMD CSA2 MXFP4 indexer supports 1..32 heads")
@@ -94,15 +111,18 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor):
     scales = torch.empty((tokens, 32), dtype=torch.int32, device=q.device)
     folded = torch.empty((tokens, 32), dtype=torch.float32, device=q.device)
     if tokens:
-        _pack_index_queries_padded[(tokens, 32)](
+        _pack_index_queries_padded[(tokens, 8)](
             q,
             weights,
             values,
             scales,
             folded,
+            folded if zero is None else zero,
             *q.stride(),
             *weights.stride(),
             heads,
+            zero is not None,
+            4,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -123,8 +143,9 @@ def select_rows_torch(logits, candidates, live_widths, topk, row_out, row_lens):
     """Write each row's top-``topk`` finite logits as position-sorted ids.
 
     Column c maps to logical row c, or ``candidates[q, c // 8] * 8 + c % 8``.
-    ``live_widths`` (None or [Q]) bounds the columns that may be finite; the
-    rest are -inf, so this reference may scan whole rows and ignore it.
+    ``live_widths`` (None or [Q]) bounds the columns a selector may read; the
+    rest may be unwritten. This reference scans whole rows, so its callers
+    fill the rest with -inf.
     Row q of ``row_out`` gets the ids ascending, then -1; ``row_lens`` the
     count. Equal-score boundary ties may pick any equivalent subset.
     """
@@ -163,15 +184,22 @@ def run_dsv41_csa2_index_topk(
     process_group,
     out,
     index_metadata,
+    slots=None,
+    *,
     launch_logits,
     select_rows,
     select_blocks,
+    legacy_tiles,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
-    ``launch_logits`` scores a query tile into -inf-initialized FP32 logits;
+    ``launch_logits`` scores a tile of packed queries into FP32 logits and
+    writes every column the selections read (-inf where nothing is scored);
     ``select_rows`` has the ``select_rows_torch`` contract and
-    ``select_blocks`` the ``index_block_select`` contract.
+    ``select_blocks`` the ``index_block_select`` contract. ``slots`` is a
+    SelectionSlots for every query row, or None; its out receives the
+    global_slots of the selected rows. ``legacy_tiles`` keeps the fixed 32MiB
+    logits tiles and 256-query chunks instead of tiled_index_logit_rows.
     """
     del index_metadata
     out = _index_topk_outputs(
@@ -200,13 +228,15 @@ def run_dsv41_csa2_index_topk(
         else int(page_table.shape[1]) * _PAGE_SIZE
     )
 
-    tokens = index_q.shape[0]
+    tokens = page_table.shape[0]
     row_out, row_lens, block_out, block_lens = out
     if not tokens or not page_table.shape[1] or need < 1:
         row_out.fill_(-1)
         row_lens.zero_()
         block_out.fill_(-1)
         block_lens.zero_()
+        if slots is not None:
+            slots.out.fill_(-1)
         return out
 
     # Arena pages have gaps between them but contiguous bytes within each page.
@@ -218,17 +248,32 @@ def run_dsv41_csa2_index_topk(
         # loads 16-byte row chunks, so normalize only those layouts. Runtime
         # arenas align index pages to 256 bytes and never take this copy.
         cache_2d = cache_2d.contiguous()
-    query_chunk_size = min(int(query_chunk_size), 256)
+    query_chunk_size = int(query_chunk_size)
+    budget = None
+    if legacy_tiles:
+        budget = _LOGITS_BUDGET_BYTES
+        query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
-    if not make_blocks:
-        block_lens.zero_()
+    # Pack every query once; the pack also zeroes unused block lengths.
+    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    # Every tile has the same width, so one logits buffer serves them all; a
+    # short final tile scores into its leading rows.
+    width = need
+    score_query_tile = _score_query_tile(min(query_chunk_size, tokens), width, budget)
+    # The scorers index a tile with int32 row offsets (query row times packed
+    # query stride, and row times page-table width); keep both below 2**31.
+    row_elems = max(values[0].numel(), int(page_table.shape[1]), 1)
+    score_query_tile = max(1, min(score_query_tile, (2**31 - 1) // row_elems))
+    logits_buffer = torch.empty(
+        (score_query_tile, width), dtype=torch.float32, device=values.device
+    )
 
     for start in range(0, tokens, query_chunk_size):
         end = min(start + query_chunk_size, tokens)
-        q, w, _shards = _index_gather_heads(
-            index_q[start:end], weights[start:end], process_group
-        )
-        table = page_table[start:end].contiguous()
+        table = page_table[start:end]
+        if table.stride(0):
+            table = table.contiguous()
         # Consumers bound raw int64 lengths before narrowing. A dense input
         # needs no launch here; preserve the previous strided-input support.
         visible = visible_lens[start:end].contiguous()
@@ -238,8 +283,6 @@ def run_dsv41_csa2_index_topk(
             else candidate_blocks[start:end].contiguous()
         )
         queries = end - start
-        width = need
-        score_query_tile = _score_query_tile(queries, width)
         for query_begin in range(0, queries, score_query_tile):
             query_end = min(query_begin + score_query_tile, queries)
             output_begin = start + query_begin
@@ -248,16 +291,11 @@ def run_dsv41_csa2_index_topk(
                 None if candidates is None else candidates[query_begin:query_end]
             )
             tile_visible = visible[query_begin:query_end]
-            tile_queries = query_end - query_begin
-            logits = torch.full(
-                (tile_queries, width),
-                -float("inf"),
-                dtype=torch.float32,
-                device=q.device,
-            )
+            logits = logits_buffer[: query_end - query_begin]
             launch_logits(
-                q[query_begin:query_end],
-                w[query_begin:query_end],
+                values[output_begin:output_end],
+                scales[output_begin:output_end],
+                folded[output_begin:output_end],
                 cache_2d,
                 table[query_begin:query_end],
                 tile_visible,
@@ -269,7 +307,8 @@ def run_dsv41_csa2_index_topk(
                 logits,
                 tile_candidates,
                 # Full selection scores only each query's visible rows; the
-                # rest of its page-table-capacity row stays -inf.
+                # rest of its page-table-capacity row is unwritten and must
+                # not be read.
                 tile_visible if tile_candidates is None else None,
                 int(topk),
                 row_out[output_begin:output_end],
@@ -284,17 +323,27 @@ def run_dsv41_csa2_index_topk(
                     block_lens[output_begin:output_end],
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                 )
+    if slots is not None:
+        # One pass over every selected row writes the caller's slots directly.
+        write_global_slots(
+            row_out,
+            slots.positions,
+            slots.requests,
+            slots.table,
+            slots.ratio,
+            slots.pages,
+            slots.out,
+        )
     return out
 
 
 def launch_gfx950_logits(
-    q, w, cache_2d, table, visible, candidates, logits, score_chunk_size
+    values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,
     )
 
-    values, scales, w = _pack_index_q(q, w)
     dsv41_index_logits_gfx950(
         values,
         scales,
@@ -309,13 +358,12 @@ def launch_gfx950_logits(
 
 
 def launch_gfx1250_logits(
-    q, w, cache_2d, table, visible, candidates, logits, score_chunk_size
+    values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
 ):
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         dsv41_index_logits_gfx1250,
     )
 
-    values, scales, w = _pack_index_q(q, w)
     dsv41_index_logits_gfx1250(
         values,
         scales,
@@ -336,6 +384,18 @@ def select_rows_gfx950(logits, candidates, live_widths, topk, row_out, row_lens)
 
     launch_gluon_dsv41_index_topk_select_gfx950(
         logits, candidates, live_widths, topk, row_out, row_lens
+    )
+
+
+def select_blocks_gfx950(
+    logits, visible, candidate_topk, block_out, block_lens, *, visible_capacity
+):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_index_block_select_gfx950,
+    )
+
+    launch_gluon_dsv41_index_block_select_gfx950(
+        logits, visible, candidate_topk, block_out, block_lens, visible_capacity
     )
 
 

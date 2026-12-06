@@ -51,7 +51,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
     )
 
     import torch
-    from tokenspeed_scheduler import StorageKind
+    from tokenspeed_engine.scheduler import StorageKind
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
@@ -113,6 +113,8 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
 
     executor = HostCacheExecutor(
         Pool(),
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
         l2_tier=True,
         host_ratio=1,
         host_size_gb=0,
@@ -126,11 +128,16 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         # These owner processes run sequentially without a process group.
         nprocs_per_node=1,
         world_cpu_group=None,
+        block_alignment=1,
     )
     config = json.loads(os.environ["MOONCAKE_GPU_TEST_CONFIG"])
     assert config["global_segment_size"] == 0 and config["protocol"] == "rdma"
     ownership = BlockOwnerTranslation.for_host_pool(
-        layout, contract, num_host_lcm_blocks=4, rank=rank
+        layout,
+        contract,
+        num_host_lcm_blocks=4,
+        rank=rank,
+        host_group_packing=executor.host_storage.group_packing,
     )
     l3 = host_storage_executor(
         executor.host_storage,

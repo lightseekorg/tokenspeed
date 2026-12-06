@@ -107,7 +107,9 @@ def _drop_prefilled_encodings(items: list[MultimodalDataItem]) -> None:
 
     def drop(tensor: torch.Tensor | None) -> None:
         if tensor is not None and tensor.device.type != "cpu":
-            tensor.record_stream(torch.cuda.current_stream(tensor.device))
+            tensor.record_stream(
+                torch.get_device_module(tensor.device).current_stream(tensor.device)
+            )
 
     for item in items:
         drop(item.encoded)
@@ -130,6 +132,12 @@ class EncoderSpec:
     fn: EncoderFn
     deepstack: bool = False
     make_warmup_items: EncoderWarmupItemsFactory | None = None
+    # Optional factory for owner-thread observations in standalone encode mode.
+    # Receives standard metric configuration kwargs and returns a callback
+    # (phase, items). Phases are start, admit (including cache hits), and encoded.
+    # It must be nonblocking and must not alter features or execution.
+    # Plugins may consume metadata they own.
+    make_metrics_observer: Callable[..., Callable[[str, list], None]] | None = None
 
 
 def warmup_multimodal_encoders(

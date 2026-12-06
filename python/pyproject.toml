@@ -34,14 +34,17 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
-    "aiohttp",
+    # Floor at the first release line with cp312 wheels: when PyPI serves a
+    # bad Content-Type for a dependency's index page (observed for multidict),
+    # pip skips it and silently backtracks aiohttp to pre-1.0 releases that no
+    # longer declare it; those cannot even import on Python 3.12. With every
+    # admissible aiohttp requiring multidict, the same flake instead fails the
+    # resolver and the CI install retry loop handles it.
+    "aiohttp>=3.9",
     "compressed-tensors",
     "dill",
     "einops",
     "fastapi",
-    # Keep the gRPC helpers aligned with SMG's generated protobuf code.
-    "grpcio-health-checking==1.81.1",
-    "grpcio-reflection==1.81.1",
     "hf_transfer",
     "huggingface_hub",
     "modelscope",
@@ -50,14 +53,15 @@ dependencies = [
     "numpy",
     "openai>=2.24.1",
     "openai-harmony",
+    "opentelemetry-api<1.46",
     "orjson",
     "packaging",
     "partial-json-parser",
     "peft",
     "pillow",
-    "prometheus-client",
+    # Weighted histogram updates use internals covered by the reporter tests.
+    "prometheus-client>=0.26.0,<0.27",
     "psutil",
-    "pybase64",
     "pybind11",
     "pydantic",
     "py-spy",
@@ -70,23 +74,16 @@ dependencies = [
     "tiktoken",
     "torch",
     "torchvision",
-    "tokenspeed-kernel>=0.1.4.dev0",
-    "tokenspeed-mooncake>=0.3.13.post20261026",
-    "tokenspeed-engine>=0.1.0",
-    "tokenspeed-scheduler>=0.1.42",
-    "tokenspeed-smg==1.13.0.post20261019",
-    "tokenspeed-smg-grpc-proto==0.4.27.post20261019",
-    "tokenspeed-smg-grpc-servicer==0.14.0.1.post20261026",
-    # Tag-capable sleep/wake allocator (region(tag, enable_cpu_backup)/pause/
-    # resume). Bundles cu12/cu13 binaries; import-guarded so it's a no-op unless
-    # --enable-memory-saver is set. See runtime/utils/torch_memory_saver_adapter.py.
-    "torch_memory_saver==0.0.9.post1",
+    "tokenspeed-kernel>=0.1.5.dev0",
+    "tokenspeed-engine>=0.1.1.dev0",
+    "tokenspeed-smg==1.16.0.post20261204",
+    "tokenspeed-smg-grpc-proto==0.5.0.post20261204",
+    "tokenspeed-smg-grpc-servicer==0.16.0.post20261204",
+    "tokenspeed-xgrammar==0.2.9.post20261125",
     "tqdm",
     "transformers==5.12.0",
     "uv",
     "uvicorn",
-    "uvloop",
-    "xgrammar==0.2.8",
     "viztracer",
 ]
 
@@ -98,8 +95,8 @@ ts = "tokenspeed.cli:main"
 "Homepage" = "https://github.com/lightseekorg/tokenspeed"
 
 [project.optional-dependencies]
-# Capped: 0.1.9 clones internally, so a release that stops would alias silently.
-instanttensor = ["instanttensor>=0.1.9,<0.2"]
+ascend-memory-saver = ["torch-npu-memory-saver==0.1.7"]
+runai = ["runai-model-streamer>=0.16.1"]
 
 [tool.setuptools]
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]

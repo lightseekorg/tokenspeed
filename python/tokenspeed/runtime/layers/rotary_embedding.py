@@ -21,10 +21,11 @@
 
 """Rotary Positional Embeddings."""
 
-import itertools
+import dataclasses
 import logging
 import math
-from typing import Any
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -104,6 +105,11 @@ class RotaryEmbedding(torch.nn.Module):
         cache = self._compute_cos_sin_cache()
         self.cos_sin_cache: torch.Tensor
         self.register_buffer("cos_sin_cache", cache, persistent=False)
+
+    @property
+    def position_capacity(self) -> int:
+        """Exclusive upper bound for raw positions passed to the attention prologue."""
+        return self.cos_sin_cache.shape[0]
 
     def _compute_inv_freq(self, base: int | float) -> torch.Tensor:
         """Compute the inverse frequency."""
@@ -301,14 +307,36 @@ def _yarn_find_correction_dim(
     )
 
 
-# Find dim range bounds based on rotations
-def _yarn_find_correction_range(
+def yarn_find_correction_range(
     low_rot: int,
     high_rot: int,
     dim: int,
     base: float = 10000,
     max_position_embeddings: int = 2048,
 ) -> tuple[int, int]:
+    """The YaRN correction range: rotary-dimension bounds for the ramp mask.
+
+    Inverts the RoPE frequency formula to find, for each rotation count, the
+    rotary dimension whose period over ``max_position_embeddings`` positions
+    completes that many rotations. Dimensions below the low bound rotate more
+    than ``low_rot`` times (high frequency, left unscaled by YaRN); dimensions
+    above the high bound rotate fewer than ``high_rot`` times (low frequency,
+    fully interpolated); the ramp from ``yarn_linear_ramp_mask`` blends between
+    the two across ``[low, high]``.
+
+    Args:
+        low_rot: Rotation count marking the end of the unscaled region
+            (YaRN's ``beta_fast``).
+        high_rot: Rotation count marking the start of the fully interpolated
+            region (YaRN's ``beta_slow``).
+        dim: Rotary dimension of the embedding.
+        base: RoPE frequency base.
+        max_position_embeddings: Original (pre-scaling) maximum position.
+
+    Returns:
+        ``(low, high)`` rotary-dimension indices, floor/ceil-rounded and
+        clamped to ``[0, dim - 1]``.
+    """
     low = math.floor(
         _yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings)
     )
@@ -318,7 +346,7 @@ def _yarn_find_correction_range(
     return max(low, 0), min(high, dim - 1)  # Clamp values just in case
 
 
-def _yarn_linear_ramp_mask(
+def yarn_linear_ramp_mask(
     low: float,
     high: float,
     dim: int,
@@ -348,10 +376,26 @@ def _yarn_linear_ramp_mask(
     return ramp_func
 
 
-def _yarn_get_mscale(scale: float = 1) -> float:
+def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
+    """The YaRN attention magnitude correction ``0.1 * mscale * ln(scale) + 1``.
+
+    YaRN scales attention logits up slightly as the context is extended to
+    compensate for the entropy drop of interpolated rotary embeddings; the
+    cos/sin cache is multiplied by this factor.
+
+    Args:
+        scale: Context extension factor (``rope_scaling["factor"]``); no
+            correction is applied at or below 1.
+        mscale: Model-specific multiplier on the log term (DeepSeek's
+            ``mscale`` / ``mscale_all_dim``); 1 gives the original YaRN
+            formula.
+
+    Returns:
+        The magnitude correction factor, 1.0 when ``scale <= 1``.
+    """
     if scale <= 1:
         return 1.0
-    return 0.1 * math.log(scale) + 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
 
 
 class YaRNScalingRotaryEmbedding(RotaryEmbedding):
@@ -381,7 +425,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         self.beta_fast = beta_fast
         self.beta_slow = beta_slow
         # Get n-d magnitude scaling corrected for interpolation
-        self.mscale = float(_yarn_get_mscale(self.scaling_factor) * attn_factor)
+        self.mscale = float(yarn_get_mscale(self.scaling_factor) * attn_factor)
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
         )
@@ -393,7 +437,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
 
-        low, high = _yarn_find_correction_range(
+        low, high = yarn_find_correction_range(
             self.beta_fast,
             self.beta_slow,
             self.rotary_dim,
@@ -403,7 +447,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         # Get n-d rotational scaling corrected for extrapolation
         inv_freq_mask = (
             1
-            - _yarn_linear_ramp_mask(
+            - yarn_linear_ramp_mask(
                 low, high, self.rotary_dim // 2, dtype=torch.float, device=None
             )
         ) * self.extrapolation_factor
@@ -484,6 +528,11 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         )
         self.register_buffer("cos_sin_cache", rope_cache, persistent=False)
 
+    @property
+    def position_capacity(self) -> int:
+        # Long positions index past the short-context prefix of the packed buffer.
+        return self.max_position_embeddings
+
     def _compute_inv_freq(self, rescale_factors: list[float]) -> torch.Tensor:
         rescale_factors = torch.tensor(rescale_factors, dtype=torch.float32)
         inv_freq = 1.0 / (
@@ -520,10 +569,15 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         return Rotary(self.cos_sin_cache, positions + offset, RopeStyle.NEOX, None)
 
 
-def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
-    if scale <= 1:
-        return 1.0
-    return 0.1 * mscale * math.log(scale) + 1.0
+def _effective_yarn_cache_limit(
+    checkpoint_positions: int, factor: float, limit: int | None
+) -> int | None:
+    if limit is None:
+        return None
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("cache_position_limit must be a positive integer")
+    # A limit that leaves every row in place shares the full table's cache key.
+    return limit if limit < checkpoint_positions * factor else None
 
 
 class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
@@ -548,19 +602,31 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         beta_slow: int = 1,
         mscale: float = 1,
         mscale_all_dim: float = 0,
-        device: str | None = "cuda",
+        device: str | None = None,
         ramp_device: str,
+        frequency_device: str,
+        cache_position_limit: int | None = None,
+        cache_position_count: int | None = None,
     ) -> None:
         """
         Args:
             device: Device the cos/sin cache is built on and the inverse
-                frequencies are moved to.
-            ramp_device: Device the whole inverse-frequency table (the
-                position frequencies, both divisions and the YaRN linear ramp
-                mask) is computed on before moving to ``device`` once
-                (``--yarn-ramp-mask-device``); the trainer computes it on the
-                host.
+                frequencies are moved to; None selects the platform default
+                (``"npu"`` on NPU, ``"cuda"`` elsewhere).
+            ramp_device: Device that computes the YaRN linear ramp mask.
+            frequency_device: Device that computes the powers, divisions and
+                interpolation. The ramp is transferred here before combining.
+            cache_position_limit: Maximum number of table rows to materialize.
+                The checkpoint context still determines the YaRN frequencies.
+            cache_position_count: Exact number of rows, resolved by get_rope.
         """
+        self.cache_position_count = (
+            cache_position_count
+            if cache_position_count is not None
+            else _effective_yarn_cache_limit(
+                max_position_embeddings, scaling_factor, cache_position_limit
+            )
+        )
         self.scaling_factor = scaling_factor
         self.extrapolation_factor = extrapolation_factor
         self.attn_factor = attn_factor
@@ -572,27 +638,30 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             / yarn_get_mscale(self.scaling_factor, float(mscale_all_dim))
             * attn_factor
         )
-        self.device = device
+        self.device = (
+            device
+            if device is not None
+            else ("npu" if current_platform().is_npu else "cuda")
+        )
         self.ramp_device = ramp_device
+        self.frequency_device = frequency_device
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
         )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        # Every division of the table runs on ramp_device and the result moves
-        # to the model device once: CPU and CUDA round each of them
-        # differently at ulp level, and the trainer builds the whole table on
-        # the host.
+        # Power/division and ramp construction can have different rounding
+        # contracts. Move the ramp without recomputing its values.
         pos_freqs = self.base ** (
             torch.arange(
-                0, self.rotary_dim, 2, dtype=torch.float, device=self.ramp_device
+                0, self.rotary_dim, 2, dtype=torch.float, device=self.frequency_device
             )
             / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
 
-        low, high = _yarn_find_correction_range(
+        low, high = yarn_find_correction_range(
             self.beta_fast,
             self.beta_slow,
             self.rotary_dim,
@@ -602,26 +671,27 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         # Get n-d rotational scaling corrected for extrapolation
         inv_freq_mask = (
             1
-            - _yarn_linear_ramp_mask(
+            - yarn_linear_ramp_mask(
                 low,
                 high,
                 self.rotary_dim // 2,
                 dtype=torch.float,
                 device=self.ramp_device,
-            )
+            ).to(self.frequency_device)
         ) * self.extrapolation_factor
         inv_freq = (
             inv_freq_interpolation * (1 - inv_freq_mask)
             + inv_freq_extrapolation * inv_freq_mask
         )
-        if self.device is not None:
-            inv_freq = inv_freq.to(self.device)
-        return inv_freq
+        return inv_freq.to(self.device)
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
+        extent = self.max_position_embeddings * self.scaling_factor
+        if self.cache_position_count is not None:
+            extent = self.cache_position_count
         t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor,
+            extent,
             device=self.device,
             dtype=torch.float32,
         )
@@ -931,6 +1001,7 @@ class MRotaryEmbedding(RotaryEmbedding):
                         "qwen3_5",
                         "qwen3_5_moe",
                         "qwen4_exp",
+                        "qwen4_moe",
                     ):
                         t_index = (
                             torch.arange(llm_grid_t)
@@ -989,202 +1060,266 @@ class MRotaryEmbedding(RotaryEmbedding):
             mrope_position_deltas = max_position_ids + 1 - s
             return position_ids, mrope_position_deltas
 
+
+@dataclasses.dataclass(frozen=True)
+class RopeScaling:
+    """A ``rope_scaling`` config dict parsed once into typed fields.
+
+    ``from_dict`` validates the type tag (``rope_type``, legacy ``type``) and
+    the keys the selected scaling type requires, so a malformed checkpoint
+    config fails here with the missing keys named instead of a ``KeyError``
+    deep in ``get_rope``. Keys the selected type does not consume stay
+    ignored, as before.
+    """
+
+    rope_type: str
+    factor: float | None = None
+    original_max_position_embeddings: int | None = None
+    low_freq_factor: float | None = None
+    high_freq_factor: float | None = None
+    alpha: float | None = None
+    extrapolation_factor: float = 1
+    attn_factor: float = 1
+    beta_fast: int = 32
+    beta_slow: int = 1
+    mscale: float = 1
+    mscale_all_dim: float = 0
+    short_factor: list[float] | None = None
+    long_factor: list[float] | None = None
+    short_mscale: float | None = None
+    long_mscale: float | None = None
+    mrope_section: list[int] | None = None
+    mrope_interleaved: bool = False
+
+    # Keys each scaling type must carry, beyond the type tag. "dynamic" needs
+    # "alpha" for the NTK-alpha variant and "factor" otherwise.
+    _REQUIRED_KEYS: ClassVar[dict[str, tuple[str, ...]]] = {
+        "llama3": (
+            "factor",
+            "low_freq_factor",
+            "high_freq_factor",
+            "original_max_position_embeddings",
+        ),
+        "linear": ("factor",),
+        "yarn": ("factor", "original_max_position_embeddings"),
+        "deepseek_yarn": ("factor", "original_max_position_embeddings"),
+        "longrope": (
+            "short_factor",
+            "long_factor",
+            "original_max_position_embeddings",
+        ),
+    }
+
     @staticmethod
-    def get_rope_index_glm4v(
-        input_ids: torch.Tensor,
-        hf_config: Any,
-        image_grid_thw: list[list[int]] | torch.Tensor,
-        video_grid_thw: list[list[int]] | torch.Tensor,
-        attention_mask: torch.Tensor,
-        **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Get mrope input positions and delta value for GLM4V."""
-        image_token_id = hf_config.image_token_id
-        video_start_token_id = hf_config.video_start_token_id
-        video_end_token_id = hf_config.video_end_token_id
-        spatial_merge_size = hf_config.vision_config.spatial_merge_size
+    def type_from_dict(raw: dict[str, Any]) -> str:
+        if "rope_type" in raw:
+            return raw["rope_type"]
+        if "type" in raw:
+            return raw["type"]
+        raise ValueError("Unknown RoPE scaling type")
 
-        mrope_position_deltas = []
-        if input_ids is not None and (
-            image_grid_thw is not None or video_grid_thw is not None
-        ):
-            total_input_ids = input_ids
-            if attention_mask is None:
-                attention_mask = torch.ones_like(total_input_ids)
-            position_ids = torch.ones(
-                3,
-                input_ids.shape[0],
-                input_ids.shape[1],
-                dtype=input_ids.dtype,
-                device=input_ids.device,
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "RopeScaling":
+        """Parse and validate a checkpoint's ``rope_scaling`` dict."""
+        rope_type = cls.type_from_dict(raw)
+        known = {f.name for f in dataclasses.fields(cls)} - {"rope_type"}
+        scaling = cls(
+            rope_type=rope_type, **{k: v for k, v in raw.items() if k in known}
+        )
+
+        required = cls._REQUIRED_KEYS.get(rope_type, ())
+        if rope_type == "dynamic":
+            required = ("alpha",) if "alpha" in raw else ("factor",)
+        missing = [k for k in required if k not in raw]
+        if missing:
+            raise ValueError(
+                f"rope_scaling type {rope_type!r} misses required "
+                f"key(s): {', '.join(missing)}"
             )
-            image_index, video_index = 0, 0
-            video_group_index = 0
-            attention_mask = attention_mask.to(total_input_ids.device)
-            for i, input_ids in enumerate(total_input_ids):
-                input_ids = input_ids[attention_mask[i] == 1]
-                input_tokens = input_ids.tolist()
+        return scaling
 
-                input_token_type = []
-                video_check_flg = False
-                for token in input_tokens:
-                    if token == video_start_token_id:
-                        video_check_flg = True
-                    elif token == video_end_token_id:
-                        video_check_flg = False
 
-                    if token == image_token_id and not video_check_flg:
-                        input_token_type.append("image")
-                    elif token == image_token_id and video_check_flg:
-                        input_token_type.append("video")
-                    else:
-                        input_token_type.append("text")
+def deepseek_yarn_native_positions(rope_scaling: dict[str, Any] | None) -> int | None:
+    """Return the unpadded DeepSeek YaRN table size, if applicable."""
+    if (
+        rope_scaling is None
+        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
+    ):
+        return None
+    scaling = RopeScaling.from_dict(rope_scaling)
+    return math.ceil(scaling.original_max_position_embeddings * scaling.factor)
 
-                input_type_group = []
-                for key, group in itertools.groupby(
-                    enumerate(input_token_type), lambda x: x[1]
-                ):
-                    group = list(group)
-                    start_index = group[0][0]
-                    end_index = group[-1][0] + 1
-                    input_type_group.append((key, start_index, end_index))
 
-                llm_pos_ids_list = []
-                video_frame_num = 1
-                for modality_type, start_idx, end_idx in input_type_group:
-                    st_idx = (
-                        llm_pos_ids_list[-1].max() + 1
-                        if len(llm_pos_ids_list) > 0
-                        else 0
-                    )
+@dataclasses.dataclass(frozen=True)
+class _RopeCommonArgs:
+    """Constructor arguments every rotary embedding shares."""
 
-                    if modality_type == "image":
-                        t, h, w = (
-                            image_grid_thw[image_index][0],
-                            image_grid_thw[image_index][1],
-                            image_grid_thw[image_index][2],
-                        )
-                        llm_grid_t, llm_grid_h, llm_grid_w = (
-                            t.item(),
-                            h.item() // spatial_merge_size,
-                            w.item() // spatial_merge_size,
-                        )
+    head_size: int
+    rotary_dim: int
+    max_position: int
+    base: int
+    is_neox_style: bool
+    dtype: torch.dtype
+    cache_position_count: int | None = None
 
-                        t_index = (
-                            torch.arange(llm_grid_t)
-                            .view(-1, 1)
-                            .expand(-1, llm_grid_h * llm_grid_w)
-                            .flatten()
-                        )
-                        h_index = (
-                            torch.arange(llm_grid_h)
-                            .view(1, -1, 1)
-                            .expand(llm_grid_t, -1, llm_grid_w)
-                            .flatten()
-                        )
-                        w_index = (
-                            torch.arange(llm_grid_w)
-                            .view(1, 1, -1)
-                            .expand(llm_grid_t, llm_grid_h, -1)
-                            .flatten()
-                        )
-                        llm_pos_ids_list.append(
-                            torch.stack([t_index, h_index, w_index]) + st_idx
-                        )
 
-                        image_index += 1
-                        video_frame_num = 1
+@dataclasses.dataclass(frozen=True)
+class _YarnDevices:
+    """Construction devices deepseek_yarn rounding depends on."""
 
-                    elif modality_type == "video":
-                        t, h, w = (
-                            video_frame_num,
-                            video_grid_thw[video_index][1],
-                            video_grid_thw[video_index][2],
-                        )
+    ramp_device: str
+    frequency_device: str
 
-                        llm_grid_t, llm_grid_h, llm_grid_w = (
-                            t,
-                            h.item() // spatial_merge_size,
-                            w.item() // spatial_merge_size,
-                        )
 
-                        for t_idx in range(llm_grid_t):
-                            t_index = (
-                                torch.tensor(t_idx)
-                                .view(-1, 1)
-                                .expand(-1, llm_grid_h * llm_grid_w)
-                                .flatten()
-                            )
+def _build_llama3(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    return Llama3RotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        args.max_position,
+        args.base,
+        args.is_neox_style,
+        args.dtype,
+        scaling.factor,
+        scaling.low_freq_factor,
+        scaling.high_freq_factor,
+        scaling.original_max_position_embeddings,
+    )
 
-                            h_index = (
-                                torch.arange(llm_grid_h)
-                                .view(1, -1, 1)
-                                .expand(1, -1, llm_grid_w)
-                                .flatten()
-                            )
-                            w_index = (
-                                torch.arange(llm_grid_w)
-                                .view(1, 1, -1)
-                                .expand(1, llm_grid_h, -1)
-                                .flatten()
-                            )
-                            llm_pos_ids_list.append(
-                                torch.stack([t_index, h_index, w_index]) + st_idx
-                            )
 
-                        video_group_index += 1
+def _build_default(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    if scaling.mrope_section is not None:
+        return MRotaryEmbedding(
+            args.head_size,
+            args.rotary_dim,
+            args.max_position,
+            args.base,
+            args.is_neox_style,
+            args.dtype,
+            mrope_section=scaling.mrope_section,
+            mrope_interleaved=scaling.mrope_interleaved,
+        )
+    return RotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        args.max_position,
+        args.base,
+        args.is_neox_style,
+        args.dtype,
+    )
 
-                        if video_group_index >= video_grid_thw[video_index][0]:
-                            video_index += 1
-                            video_group_index = 0
 
-                        video_frame_num += 1
+def _build_linear(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    return LinearScalingRotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        args.max_position,
+        args.base,
+        args.is_neox_style,
+        scaling.factor,
+        args.dtype,
+    )
 
-                    else:
-                        text_len = end_idx - start_idx
-                        llm_pos_ids_list.append(
-                            torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx
-                        )
 
-                        video_frame_num = 1
+def _build_dynamic(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    if scaling.alpha is not None:
+        return DynamicNTKAlphaRotaryEmbedding(
+            args.head_size,
+            args.rotary_dim,
+            args.max_position,
+            args.base,
+            args.is_neox_style,
+            scaling.alpha,
+            args.dtype,
+        )
+    return DynamicNTKScalingRotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        args.max_position,
+        args.base,
+        args.is_neox_style,
+        scaling.factor,
+        args.dtype,
+    )
 
-                llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
-                position_ids[..., i, attention_mask[i] == 1] = llm_positions.to(
-                    position_ids.device
-                )
-                mrope_position_deltas.append(
-                    llm_positions.max() + 1 - len(total_input_ids[i])
-                )
-            mrope_position_deltas = torch.tensor(
-                mrope_position_deltas, device=input_ids.device
-            ).unsqueeze(1)
-            return position_ids, mrope_position_deltas
-        else:
-            if attention_mask is not None:
-                position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids.masked_fill_(attention_mask == 0, 1)
-                position_ids = (
-                    position_ids.unsqueeze(0)
-                    .expand(3, -1, -1)
-                    .to(attention_mask.device)
-                )
-                max_position_ids = position_ids.max(0, keepdim=False)[0].max(
-                    -1, keepdim=True
-                )[0]
-                mrope_position_deltas = max_position_ids + 1 - attention_mask.shape[-1]
-            else:
-                position_ids = (
-                    torch.arange(input_ids.shape[1], device=input_ids.device)
-                    .view(1, 1, -1)
-                    .expand(3, input_ids.shape[0], -1)
-                )
-                mrope_position_deltas = torch.zeros(
-                    [input_ids.shape[0], 1],
-                    device=input_ids.device,
-                    dtype=input_ids.dtype,
-                )
 
-            return position_ids, mrope_position_deltas
+def _build_yarn(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    return YaRNScalingRotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        scaling.original_max_position_embeddings,
+        args.base,
+        args.is_neox_style,
+        scaling.factor,
+        args.dtype,
+        extrapolation_factor=scaling.extrapolation_factor,
+        attn_factor=scaling.attn_factor,
+        beta_fast=scaling.beta_fast,
+        beta_slow=scaling.beta_slow,
+    )
+
+
+def _build_deepseek_yarn(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    return DeepseekScalingRotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        scaling.original_max_position_embeddings,
+        args.base,
+        args.is_neox_style,
+        scaling.factor,
+        args.dtype,
+        ramp_device=yarn.ramp_device,
+        frequency_device=yarn.frequency_device,
+        cache_position_count=args.cache_position_count,
+        extrapolation_factor=scaling.extrapolation_factor,
+        attn_factor=scaling.attn_factor,
+        beta_fast=scaling.beta_fast,
+        beta_slow=scaling.beta_slow,
+        mscale=scaling.mscale,
+        mscale_all_dim=scaling.mscale_all_dim,
+    )
+
+
+def _build_longrope(
+    args: _RopeCommonArgs, scaling: RopeScaling, yarn: _YarnDevices
+) -> RotaryEmbedding:
+    return Phi3LongRoPEScaledRotaryEmbedding(
+        args.head_size,
+        args.rotary_dim,
+        args.max_position,
+        scaling.original_max_position_embeddings,
+        args.base,
+        args.is_neox_style,
+        scaling.short_factor,
+        scaling.long_factor,
+        short_mscale=scaling.short_mscale,
+        long_mscale=scaling.long_mscale,
+    )
+
+
+# One builder per rope_scaling type; get_rope only resolves the table.
+_ROPE_BUILDERS: dict[
+    str, Callable[[_RopeCommonArgs, RopeScaling, _YarnDevices], RotaryEmbedding]
+] = {
+    "llama3": _build_llama3,
+    "default": _build_default,
+    "linear": _build_linear,
+    "dynamic": _build_dynamic,
+    "yarn": _build_yarn,
+    "deepseek_yarn": _build_deepseek_yarn,
+    "longrope": _build_longrope,
+}
 
 
 _ROPE_DICT: dict[tuple, RotaryEmbedding] = {}
@@ -1199,7 +1334,30 @@ def get_rope(
     rope_scaling: dict[str, Any] | None = None,
     dtype: torch.dtype | None = None,
     partial_rotary_factor: float = 1.0,
+    *,
+    cache_position_limit: int | None = None,
+    cache_position_count: int | None = None,
 ) -> RotaryEmbedding:
+    """Reuse a RoPE table. DeepSeek YaRN accepts a cap or an exact row count."""
+    scaling = None
+    if cache_position_limit is not None or cache_position_count is not None:
+        scaling = (
+            RopeScaling.from_dict(rope_scaling) if rope_scaling is not None else None
+        )
+        if scaling is None or scaling.rope_type != "deepseek_yarn":
+            raise ValueError(
+                "explicit RoPE cache sizing is only supported for deepseek_yarn"
+            )
+        if cache_position_count is None:
+            cache_position_count = _effective_yarn_cache_limit(
+                scaling.original_max_position_embeddings,
+                scaling.factor,
+                cache_position_limit,
+            )
+        elif cache_position_limit is not None:
+            raise ValueError("pass either cache_position_limit or cache_position_count")
+        elif type(cache_position_count) is not int or cache_position_count <= 0:
+            raise ValueError("cache_position_count must be a positive integer")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if rope_scaling is not None:
@@ -1214,10 +1372,10 @@ def get_rope(
     if partial_rotary_factor < 1.0:
         rotary_dim = int(rotary_dim * partial_rotary_factor)
 
-    # deepseek_yarn builds its inverse frequencies on the launch's chosen
-    # device; the cache must not hand a cuda-built table to a cpu launch or
-    # vice versa.
+    # Both construction devices affect deepseek_yarn rounding, so a cached
+    # table must match the launch's ramp and frequency choices.
     yarn_ramp_mask_device = global_server_args_dict["yarn_ramp_mask_device"]
+    yarn_frequency_device = global_server_args_dict["yarn_frequency_device"]
     key = (
         head_size,
         rotary_dim,
@@ -1227,6 +1385,8 @@ def get_rope(
         rope_scaling_args,
         dtype,
         yarn_ramp_mask_device,
+        yarn_frequency_device,
+        cache_position_count,
     )
     if key in _ROPE_DICT:
         return _ROPE_DICT[key]
@@ -1236,152 +1396,22 @@ def get_rope(
             head_size, rotary_dim, max_position, base, is_neox_style, dtype
         )
     else:
-        if "rope_type" in rope_scaling:
-            scaling_type = rope_scaling["rope_type"]
-        elif "type" in rope_scaling:
-            scaling_type = rope_scaling["type"]
-        else:
-            raise ValueError("Unknown RoPE scaling type")
-
-        if scaling_type == "llama3":
-            scaling_factor = rope_scaling["factor"]
-            low_freq_factor = rope_scaling["low_freq_factor"]
-            high_freq_factor = rope_scaling["high_freq_factor"]
-            original_max_position = rope_scaling["original_max_position_embeddings"]
-            rotary_emb = Llama3RotaryEmbedding(
+        scaling = scaling or RopeScaling.from_dict(rope_scaling)
+        builder = _ROPE_BUILDERS.get(scaling.rope_type)
+        if builder is None:
+            raise ValueError(f"Unknown RoPE scaling type {scaling.rope_type}")
+        rotary_emb = builder(
+            _RopeCommonArgs(
                 head_size,
                 rotary_dim,
                 max_position,
                 base,
                 is_neox_style,
                 dtype,
-                scaling_factor,
-                low_freq_factor,
-                high_freq_factor,
-                original_max_position,
-            )
-        elif scaling_type == "default":
-            if "mrope_section" in rope_scaling:
-                rotary_emb = MRotaryEmbedding(
-                    head_size,
-                    rotary_dim,
-                    max_position,
-                    base,
-                    is_neox_style,
-                    dtype,
-                    mrope_section=rope_scaling["mrope_section"],
-                    mrope_interleaved=rope_scaling.get("mrope_interleaved", False),
-                )
-            else:
-                rotary_emb = RotaryEmbedding(
-                    head_size,
-                    rotary_dim,
-                    max_position,
-                    base,
-                    is_neox_style,
-                    dtype,
-                )
-        elif scaling_type == "linear":
-            scaling_factor = rope_scaling["factor"]
-            rotary_emb = LinearScalingRotaryEmbedding(
-                head_size,
-                rotary_dim,
-                max_position,
-                base,
-                is_neox_style,
-                scaling_factor,
-                dtype,
-            )
-        elif scaling_type == "dynamic":
-            scaling_factor = rope_scaling["factor"]
-            if "alpha" in rope_scaling:
-                rotary_emb = DynamicNTKAlphaRotaryEmbedding(
-                    head_size,
-                    rotary_dim,
-                    max_position,
-                    base,
-                    is_neox_style,
-                    rope_scaling["alpha"],
-                    dtype,
-                )
-            else:
-                rotary_emb = DynamicNTKScalingRotaryEmbedding(
-                    head_size,
-                    rotary_dim,
-                    max_position,
-                    base,
-                    is_neox_style,
-                    scaling_factor,
-                    dtype,
-                )
-        elif scaling_type == "yarn":
-            scaling_factor = rope_scaling["factor"]
-            original_max_position = rope_scaling["original_max_position_embeddings"]
-            extra_kwargs = {
-                k: v
-                for k, v in rope_scaling.items()
-                if k
-                in ("extrapolation_factor", "attn_factor", "beta_fast", "beta_slow")
-            }
-            rotary_emb = YaRNScalingRotaryEmbedding(
-                head_size,
-                rotary_dim,
-                original_max_position,
-                base,
-                is_neox_style,
-                scaling_factor,
-                dtype,
-                **extra_kwargs,
-            )
-        elif scaling_type == "deepseek_yarn":
-            scaling_factor = rope_scaling["factor"]
-            original_max_position = rope_scaling["original_max_position_embeddings"]
-            extra_kwargs = {
-                k: v
-                for k, v in rope_scaling.items()
-                if k
-                in (
-                    "extrapolation_factor",
-                    "attn_factor",
-                    "beta_fast",
-                    "beta_slow",
-                    "mscale",
-                    "mscale_all_dim",
-                )
-            }
-            rotary_emb = DeepseekScalingRotaryEmbedding(
-                head_size,
-                rotary_dim,
-                original_max_position,
-                base,
-                is_neox_style,
-                scaling_factor,
-                dtype,
-                device="npu" if current_platform().is_npu else "cuda",
-                ramp_device=yarn_ramp_mask_device,
-                **extra_kwargs,
-            )
-        elif scaling_type == "longrope":
-            short_factor = rope_scaling["short_factor"]
-            long_factor = rope_scaling["long_factor"]
-            original_max_position = rope_scaling["original_max_position_embeddings"]
-            extra_kwargs = {
-                k: v
-                for k, v in rope_scaling.items()
-                if k in ("short_mscale", "long_mscale")
-            }
-            rotary_emb = Phi3LongRoPEScaledRotaryEmbedding(
-                head_size,
-                rotary_dim,
-                max_position,
-                original_max_position,
-                base,
-                is_neox_style,
-                short_factor,
-                long_factor,
-                **extra_kwargs,
-            )
-        else:
-            raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
+                cache_position_count,
+            ),
+            scaling,
+            _YarnDevices(yarn_ramp_mask_device, yarn_frequency_device),
+        )
     _ROPE_DICT[key] = rotary_emb
     return rotary_emb

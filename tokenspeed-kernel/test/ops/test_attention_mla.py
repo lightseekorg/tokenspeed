@@ -127,6 +127,83 @@ def test_mla_prefill(
     torch.testing.assert_close(lse, lse_ref, rtol=8e-2, atol=8e-2)
 
 
+def _far_strided(shape: tuple[int, ...], dtype: torch.dtype, device: str):
+    """View whose last row starts past 2**31 elements, over one real storage."""
+    rows, row_elems = shape[0], math.prod(shape[1:])
+    stride = (2**31 // (rows - 1) // row_elems + 1) * row_elems
+    assert (rows - 1) * stride > 2**31
+    storage = torch.empty((rows - 1) * stride + row_elems, dtype=dtype, device=device)
+    inner = []
+    acc = 1
+    for d in reversed(shape[1:]):
+        inner.append(acc)
+        acc *= d
+    return storage.as_strided(shape, (stride, *reversed(inner)))
+
+
+def test_mla_prefill_triton_token_offsets_past_int32(device: str, require) -> None:
+    """Tokens past 2**31 elements attend correctly on both loads and stores."""
+    require("attention", "mla_prefill", "triton", torch.bfloat16, "q")
+    num_heads, qk_head_dim, v_head_dim = 128, 192, 128
+    q_lens = kv_lens = (4, 4)
+    total = sum(q_lens)
+    specs = [
+        ((total, num_heads, qk_head_dim), torch.bfloat16),  # q
+        ((total, num_heads, qk_head_dim), torch.bfloat16),  # k
+        ((total, num_heads, v_head_dim), torch.bfloat16),  # v
+        ((total, num_heads, v_head_dim), torch.bfloat16),  # out
+    ]
+    needed = 0
+    for shape, dtype in specs:
+        stride = (2**31 // (total - 1) // math.prod(shape[1:]) + 1) * math.prod(
+            shape[1:]
+        )
+        needed += ((total - 1) * stride + math.prod(shape[1:])) * dtype.itemsize
+    free, _ = torch.cuda.mem_get_info()
+    if free < needed * 1.1:
+        pytest.skip(f"needs {needed >> 30} GiB free GPU memory")
+
+    q, k, v, out = (_far_strided(shape, dtype, device) for shape, dtype in specs)
+    q.normal_()
+    k.normal_()
+    v.normal_()
+    cu_seqlens = torch.tensor(
+        [0, *accumulate(q_lens)], device=device, dtype=torch.int32
+    )
+    softmax_scale = 1.0 / math.sqrt(qk_head_dim)
+
+    out_result, lse = mla_prefill(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        max_seqlen_q=max(q_lens),
+        max_seqlen_kv=max(kv_lens),
+        softmax_scale=softmax_scale,
+        is_causal=True,
+        return_lse=True,
+        solution="triton",
+    )
+
+    refs = []
+    for i, seq_len in enumerate(q_lens):
+        lo = sum(q_lens[:i])
+        ref, _ = torch_dense_attention(
+            q[lo : lo + seq_len].float(),
+            k[lo : lo + seq_len].float(),
+            v[lo : lo + seq_len].float(),
+            scale=softmax_scale,
+            causal_offset=0,
+            window_left=None,
+            sinks=None,
+        )
+        refs.append(ref)
+    out_ref = torch.cat(refs, dim=0)
+    torch.testing.assert_close(out_result.float(), out_ref, rtol=8e-2, atol=8e-2)
+
+
 @pytest.mark.parametrize(
     "solution,q_dtype,kv_dtype,num_heads,kv_lora_rank,qk_rope_head_dim,batch_size,page_size",
     [
@@ -1175,6 +1252,30 @@ def test_mla_project_value_amd_batches(
     torch.testing.assert_close(out, expected, atol=0.125, rtol=0.05)
 
 
+@pytest.mark.parametrize("heads", [8, 16])
+def test_mla_project_value_amd_projects_token_major_rows_in_place(
+    device: str, heads: int
+) -> None:
+    """GLM-5.3's value heads (256 wide, which no registered kernel serves)
+    project a prefill chunk's token-major latents straight into the
+    token-major output through the batched GEMM's strided views."""
+    if not platform.is_amd:
+        pytest.skip("the strided batched-GEMM projection is AMD's")
+    torch.manual_seed(91 + heads)
+    tokens = 777
+    attention = torch.randn(tokens, heads, 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(heads, 512, 256, device=device, dtype=torch.bfloat16) / 16
+    out = torch.empty(tokens, heads * 256, device=device, dtype=torch.bfloat16)
+    expected = torch.einsum("bhl,hlv->bhv", attention.float(), weight.float())
+
+    returned = mla_project_value(attention, weight, out=out)
+
+    assert returned.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(
+        out.float().view(tokens, heads, 256), expected, rtol=2**-7, atol=2**-7
+    )
+
+
 def test_mla_project_value_nvidia_fallback_writes_projection_directly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1357,29 +1458,26 @@ def test_gfx1250_projected_decode_split_policy() -> None:
 
 
 def test_gfx950_k3_decode_split_policy() -> None:
-    """Bound K3's 16K-capacity BF16-Q decode without changing long contexts."""
+    """Bound K3's 16K-capacity BF16-Q decode; fill three waves when a
+    long-context drafter folds rows onto the batch."""
     if not current_platform().is_cdna4:
         pytest.skip("K3 FP8 MLA split policy targets CDNA4")
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (
         _select_num_kv_splits_bh16bn128,
     )
 
-    assert (
-        _select_num_kv_splits_bh16bn128(
-            batch=1,
-            max_seqlen_k=16_384,
-            block_n=128,
+    def select(batch: int, max_seqlen_k: int) -> int:
+        return _select_num_kv_splits_bh16bn128(
+            batch=batch, max_seqlen_k=max_seqlen_k, block_n=128
         )
-        == 16
-    )
-    assert (
-        _select_num_kv_splits_bh16bn128(
-            batch=1,
-            max_seqlen_k=300_000,
-            block_n=128,
-        )
-        == 128
-    )
+
+    assert select(1, 16_384) == 16
+    assert select(1, 300_000) == 128
+    # DSpark at KVP8: 4 block positions x 6 head groups per request.
+    assert select(24, 262_144) == 32
+    assert select(4, 262_144) == 32
+    # A 16K-capacity server keeps the half-wave target.
+    assert select(64, 16_384) == 2
 
 
 # Real MLA widths: the fast windowed kernel is registered for these alone.
@@ -1555,3 +1653,101 @@ def test_fp8_swa_latent_1024_with_strided_pages(solution):
         torch.testing.assert_close(
             lse[row, 0], logits.logsumexp(-1), atol=1e-4, rtol=1e-4
         )
+
+
+@pytest.mark.skipif(
+    not platform.is_cdna4, reason="the split window MLA decode targets CDNA4"
+)
+@pytest.mark.parametrize(
+    "q_dtype,kv_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn),
+    ],
+    ids=["bf16", "fp8"],
+)
+@pytest.mark.parametrize(
+    "block,heads,window,lengths",
+    [
+        # A padded request (no keys), contexts shorter than the window, and
+        # windows cut mid-page or spread over several programs.
+        (6, 12, 1023, [0, 7, 300, 1029, 1030, 40_000]),
+        # All heads of a request on each rank, as KVP8 runs the draft: enough
+        # programs that each row reads its window in one pass.
+        (8, 96, 1023, [8, 9, 64, 65, 100, 1000, 1031, 1500, 2048, 3000, 5000]),
+        (1, 20, 127, [1, 128, 129, 4096]),
+    ],
+    ids=["dflash-block", "kvp8-heads", "decode-window"],
+)
+@pytest.mark.parametrize("return_lse", [False, True], ids=["output", "lse"])
+def test_mla_window_decode_matches_reference_and_captures(
+    device: str,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    block: int,
+    heads: int,
+    window: int,
+    lengths: list[int],
+    return_lse: bool,
+) -> None:
+    torch.manual_seed(7)
+    page_size, requests = 64, len(lengths)
+    pages_per_request = max(math.ceil(max(lengths) / page_size), 1)
+    pages = requests * pages_per_request
+    kv_cache = (torch.randn(pages, page_size, 1, 576, device=device) / 2).to(kv_dtype)
+    table = torch.randperm(pages, device=device, dtype=torch.int32).view(requests, -1)
+    table = table.repeat_interleave(block, 0)
+    lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+    lens = lens.repeat_interleave(block)
+    q = (torch.randn(requests * block, 1, heads, 576, device=device) / 4).to(q_dtype)
+    scale = 192**-0.5
+    out = torch.empty(q.shape[:-1] + (512,), device=device, dtype=torch.bfloat16)
+
+    def run() -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return mla_decode_with_kvcache(
+            q=q,
+            kv_cache=kv_cache,
+            page_table=table,
+            cache_seqlens=lens,
+            max_seqlen_k=max(lengths),
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            softmax_scale=scale,
+            return_lse=return_lse,
+            out=out,
+            window_left=window,
+            noncausal_block_size=block,
+            override="triton_mla_window_decode_with_kvcache",
+        )
+
+    result = run()
+    output, lse = result if return_lse else (result, None)
+    assert output.data_ptr() == out.data_ptr()
+
+    expected = torch.zeros(q.shape[:-1] + (512,), device=device)
+    expected_lse = torch.full(q.shape[:-1], float("-inf"), device=device)
+    for row in range(q.shape[0]):
+        length = int(lens[row])
+        start = max(0, length - block - window + row % block)
+        positions = torch.arange(start, length, device=device)
+        if positions.numel() == 0:
+            continue
+        keys = kv_cache[
+            table[row, positions // page_size].long(), positions % page_size, 0
+        ].float()
+        logits = q[row, 0].float() @ keys.T * scale
+        expected[row, 0] = logits.softmax(-1) @ keys[:, :512]
+        expected_lse[row, 0] = logits.logsumexp(-1)
+    torch.testing.assert_close(output.float(), expected, atol=1e-2, rtol=1e-2)
+    if return_lse:
+        torch.testing.assert_close(lse, expected_lse, atol=1e-4, rtol=1e-4)
+
+    eager = output.clone()
+    out.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, eager, atol=0, rtol=0)

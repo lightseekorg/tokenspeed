@@ -30,10 +30,14 @@ and its first chunk starts right at the hit.
 
 from __future__ import annotations
 
+from test.ci_system.ci_register import register_cuda_ci
+
 import numpy as np
 import pytest
 
-ts = pytest.importorskip("tokenspeed_scheduler")
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+ts = pytest.importorskip("tokenspeed_engine.scheduler")
 
 from test.runtime.scheduler_driver import (  # noqa: E402
     advance_scheduler,
@@ -66,18 +70,30 @@ def _scheduler(*, with_state: bool = False) -> ts.Scheduler:
         )
     return ts.Scheduler(
         make_config(
+            prefix_cache_evict_policy="lru",
+            prefix_cache_gds_prefill_cost=None,
+            prefix_cache_gds_disk_block_costs=(),
             num_device_pages=64 + 1,
             max_scheduled_tokens=256,
             max_batch_size=4,
+            max_resident_requests=4,
             prefix_granularity=PAGE,
             num_host_pages=0,
             disable_l2_cache=True,
             enable_l3_storage=False,
             role="fused",
             num_snapshot_pages=1,
+            host_group_packing=(),
             max_retracted_requests=0,
+            host_write_policy="write_through",
+            prefill_decode_interval=0,
+            prefill_decode_min_interval=0,
+            max_consecutive_prefill_rounds=0,
+            prefill_interval_min_decoding=0,
             storage_config=None,
             cache_groups=groups,
+            num_disk_pages=0,
+            disk_config=None,
         )
     )
 
@@ -216,14 +232,14 @@ def test_a_state_group_hits_where_its_checkpoint_was_published() -> None:
     live slot, and the live block at finish. A prompt sharing the prompt end
     claims the state block into slot 0 (shared, never copied) beside the KV
     page copy; a prompt diverging inside the page finds no state below its
-    boundary and starts from the zero state, a fresh zeroed block in slot 0."""
+    boundary and starts from the zero state with slot 0 null."""
     scheduler = _scheduler(with_state=True)
     _submit(scheduler, "a", PROMPT)
     plan = scheduler.next_execution_plan()
     (prefill,) = _forwards(plan)
     cold_row = _state_row(prefill)
-    assert cold_row[0] > 0 and cold_row[1] > 0 and cold_row[0] != cold_row[1]
-    assert all(block in plan.pages_to_zero["state"] for block in cold_row)
+    assert cold_row[0] == 0 and cold_row[1] > 0
+    assert plan.pages_to_zero["state"] == [cold_row[1]]
     _land(scheduler, prefill, 1000)
     plan = scheduler.next_execution_plan()
     (decode,) = _forwards(plan)
@@ -274,7 +290,7 @@ def test_a_state_group_hits_where_its_checkpoint_was_published() -> None:
     assert list(prefill.extend_prefix_lens) == [0]
     assert list(prefill.input_lengths) == [32]
     row = _state_row(prefill)
-    assert row[0] > 0 and row[0] in plan.pages_to_zero["state"] and row[1] > 0
+    assert row[0] == 0 and row[1] > 0 and plan.pages_to_zero["state"] == [row[1]]
     assert plan.pages_to_copy_arrays()["history"].shape == (0, 2)
     junction_block = row[1]
     advance_scheduler(scheduler, [make_extend_result_event("d", [])])

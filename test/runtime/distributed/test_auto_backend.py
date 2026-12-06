@@ -1,13 +1,20 @@
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
+from functools import partial
+from importlib.util import find_spec
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
+from tokenspeed.runtime.distributed.comm_backend import auto as auto_module
 from tokenspeed.runtime.distributed.comm_backend import iris as iris_module
+from tokenspeed.runtime.distributed.comm_backend import nccl as nccl_module
 from tokenspeed.runtime.distributed.comm_backend.auto import (
     AutoBackend,
     Collective,
@@ -21,7 +28,29 @@ from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
 from tokenspeed.runtime.distributed.comm_backend.trtllm_allreduce import (
     TrtllmAllReduceBackend,
 )
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+# These cases fake AMD, whose Iris reach check imports an AMD-only package.
+needs_iris = pytest.mark.skipif(
+    find_spec("iris") is None, reason="iris is packaged for ROCm only"
+)
+
+
+@pytest.mark.parametrize(("channels", "rows"), [(0, 1), (-8, 1), (8, 178956970)])
+def test_lamport_preparation_bounds(monkeypatch, channels, rows):
+    from tokenspeed.runtime.distributed.comm_backend import auto
+
+    monkeypatch.setattr(
+        auto, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+    )
+    backend = AutoBackend()
+    assert (
+        backend.prepare_shard_exchange((0, 1, 2, 3), channels, rows, torch.bfloat16)
+        is False
+    )
 
 
 def test_runtime_import_without_iris():
@@ -53,7 +82,6 @@ def backend(monkeypatch):
     monkeypatch.setattr(instance, "_trtllm_ar", Mock())
     monkeypatch.setattr(instance, "_iris", Mock())
     instance._iris.producer_direct_max_bytes = 1024 * 1024
-    instance._iris.can_acquire_outputs.return_value = True
     instance._iris.can_reduce_outputs.return_value = False
     return instance
 
@@ -77,6 +105,14 @@ def test_iris_collection_fallback_reduces_each_tensor(monkeypatch):
     )
 
 
+def test_word_max_is_not_prepared_for_a_group_its_kernel_does_not_serve():
+    """The Lamport word MAX serves groups of 4 and 8 ranks: a 2-rank group
+    keeps the all-reduce MAX, and nothing is allocated for it."""
+    backend = IrisBackend(Mock())
+    assert not backend.prepare_word_max((0, 1), 1024)
+    assert not backend.try_word_max(torch.zeros(4, dtype=torch.int64), (0, 1))
+
+
 def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
     group = tuple(range(8))
@@ -96,6 +132,52 @@ def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
     tensor.numel.return_value = 37 * 7168
     assert not backend.can_run(tensor, group)
     assert backend.producer_direct_max_bytes == 1024 * 1024
+
+
+class _OrdinaryReduction:
+    """A prepared reduction that admits payloads up to max_numel elements."""
+
+    def __init__(self, max_numel: int):
+        self.max_numel = max_numel
+        self.reduced = []
+
+    def can_reduce_ordinary(self, tensor, *, rccl_fallback: bool) -> bool:
+        assert rccl_fallback
+        return tensor.numel() <= self.max_numel
+
+    def reduce_ordinary(self, tensor):
+        self.reduced.append(tensor)
+        return tensor
+
+
+def test_installed_reduction_serves_its_group_past_the_staged_limit(monkeypatch):
+    backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
+    monkeypatch.setattr(
+        iris_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
+    )
+    group, other_group = tuple(range(8)), tuple(range(8, 16))
+    reduction = _OrdinaryReduction(max_numel=172 * 8192)
+    backend.install_ordinary_all_reduce(group, reduction)
+
+    def rows(count):
+        return torch.empty((count, 8192), dtype=torch.bfloat16, device="meta")
+
+    draft_rows = rows(172)
+    assert backend.can_run(draft_rows, group)
+    assert backend.all_reduce(draft_rows, group) is draft_rows
+    assert reduction.reduced == [draft_rows]
+
+    # Other groups, unsupported operations, and payloads the reduction
+    # declines reach the fallback.
+    max_op = torch.distributed.ReduceOp.MAX
+    larger = rows(173)
+    assert not backend.can_run(draft_rows, other_group)
+    assert not backend.can_run(draft_rows, group, op=max_op)
+    assert not backend.can_run(larger, group)
+    backend.all_reduce(draft_rows, other_group)
+    backend.all_reduce(draft_rows, group, op=max_op)
+    backend.all_reduce(larger, group)
+    assert reduction.reduced == [draft_rows]
 
 
 def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
@@ -127,6 +209,7 @@ def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
     assert len(created) == 1
 
 
+@needs_iris
 def test_public_preparation_preserves_capacities(backend, monkeypatch):
     from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_buffers
 
@@ -153,7 +236,7 @@ def test_unprepared_group_keeps_default_producer_dispatch_limit(monkeypatch):
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     monkeypatch.setattr(
         backend,
@@ -165,6 +248,7 @@ def test_unprepared_group_keeps_default_producer_dispatch_limit(monkeypatch):
         ((513,),),
         SimpleNamespace(is_cuda=True, dtype=torch.bfloat16),
         (0, 1),
+        spans_nodes=False,
     )
 
 
@@ -180,15 +264,16 @@ def test_prepared_group_uses_its_producer_capacity(monkeypatch):
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     like = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
 
-    assert backend.can_acquire_outputs(shapes, like, group)
+    assert backend.can_acquire_outputs(shapes, like, group, spans_nodes=False)
     assert not backend.can_acquire_outputs(
         ((max_tokens + 1, 3584), (max_tokens + 1, 7168)),
         like,
         group,
+        spans_nodes=False,
     )
 
 
@@ -200,7 +285,7 @@ def test_iris_output_acquisition_does_not_initialize_iris_off_cdna4(monkeypatch)
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=False),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 4)),
     )
 
     outputs = backend.acquire_all_reduce_outputs(((2, 4),), torch.empty(2, 4), (0, 1))
@@ -215,7 +300,7 @@ def test_iris_output_acquisition_propagates_iris_setup_failure(monkeypatch):
     monkeypatch.setattr(
         iris_module,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     monkeypatch.setattr(
         backend,
@@ -240,6 +325,52 @@ def test_nccl_collection_uses_single_tensor_path():
     outputs = backend.all_reduce(tensors, (0,))
 
     assert all(output is tensor for output, tensor in zip(outputs, tensors))
+
+
+def _bytes(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.uint8)
+
+
+@pytest.mark.parametrize(
+    "shape, dtype, dim",
+    [
+        ((5, 3, 576), torch.float8_e4m3fn, 1),  # 8-byte words
+        ((6, 7), torch.uint8, -1),  # runs of 7 bytes
+        ((1, 6), torch.bfloat16, -1),  # one outer index: no relayout
+        ((2, 3), torch.float32, 0),
+    ],
+)
+def test_nccl_all_gather_concatenates_the_ranks_inputs_along_dim(
+    monkeypatch, shape, dtype, dim
+):
+    # AMD relayouts in 8-byte words; test_comm_ops gathers through movedim.
+    monkeypatch.setattr(
+        nccl_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
+    )
+    group = (0, 1, 2, 3)
+    backend = NcclBackend()
+    backend._resources[group] = {
+        "pynccl_comm": None,
+        "device_group": None,
+        "world_size": len(group),
+    }
+    inputs = [
+        (
+            torch.randint(0, 256, shape, dtype=torch.uint8).view(dtype)
+            if dtype.itemsize == 1
+            else torch.randint(-(2**15), 2**15, shape, dtype=torch.int32).to(dtype)
+        )
+        for _ in group
+    ]
+
+    def land_rank_major(output, tensor, _group):
+        _bytes(output).copy_(torch.cat([_bytes(x) for x in inputs]))
+
+    backend.all_gather_single = land_rank_major
+    out = backend.all_gather(inputs[0], group, dim)
+
+    assert out.dtype == dtype
+    assert torch.equal(_bytes(out), torch.cat([_bytes(x) for x in inputs], dim))
 
 
 def test_trtllm_collection_uses_fallback_single_tensor_path():
@@ -267,6 +398,7 @@ def test_force_deterministic_rsag_preserves_two_tensor_nccl_grouping(
     backend._nccl.all_reduce.assert_not_called()
 
 
+@needs_iris
 def test_amd_collection_past_iris_capacity_uses_grouped_rccl(
     backend,
     monkeypatch,
@@ -287,49 +419,67 @@ def test_amd_collection_past_iris_capacity_uses_grouped_rccl(
     backend._nccl.all_reduce_two.assert_called_once_with(*tensors, group, op=None)
 
 
-def test_acquire_all_reduce_outputs_uses_iris(backend, monkeypatch):
-    monkeypatch.setattr(
-        "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
-    )
-    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
-    monkeypatch.setitem(global_server_args_dict, "mapping", None)
-    backend._trtllm_ar.has_trtllm_ar.return_value = False
-    expected = (torch.empty(1, 7168), torch.empty(1, 3584))
-    backend._iris.acquire_all_reduce_outputs.return_value = expected
-    like = torch.empty(1, 3584, dtype=torch.bfloat16)
-    shapes = ((1, 7168), (1, 3584))
-
-    result = backend.acquire_all_reduce_outputs(shapes, like, (0, 1))
-
-    assert result is expected
-    backend._iris.acquire_all_reduce_outputs.assert_called_once_with(
-        shapes, like, (0, 1), op=None
-    )
-    backend._iris.can_acquire_outputs.assert_called_once_with(
-        shapes, like, (0, 1), op=None
-    )
-
-
-def test_acquire_all_reduce_outputs_amd_uses_base_when_iris_is_ineligible(
-    backend,
-    monkeypatch,
+@needs_iris
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a ROCm device")
+@pytest.mark.parametrize(
+    ("nprocs_per_node", "maps_world"), [(8, True), (4, True), (4, False)]
+)
+def test_producer_direct_outputs_follow_topology_and_mailbox(
+    monkeypatch, nprocs_per_node, maps_world
 ):
-    monkeypatch.setattr(
-        "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+    from tokenspeed_kernel.ops.communication._iris import all_reduce as iris_kernels
+    from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+
+    platform = replace(
+        current_platform(), vendor="amd", arch_version=ArchVersion(12, 5)
+    )
+    for module in (auto_module, iris_module, iris_kernels):
+        monkeypatch.setattr(module, "current_platform", lambda: platform)
+
+    backend = AutoBackend()
+    # Simulate the fabric verdict and heap of a TP8 group on one device. The
+    # backend, mailbox capacity, and producer storage views are real.
+    monkeypatch.setattr(backend, "_iris_maps_world", lambda: maps_world)
+    monkeypatch.setitem(
+        global_server_args_dict,
+        "mapping",
+        Mapping(rank=0, world_size=8, nprocs_per_node=nprocs_per_node),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
-    monkeypatch.setitem(global_server_args_dict, "mapping", None)
-    backend._trtllm_ar.has_trtllm_ar.return_value = False
-    backend._iris.can_acquire_outputs.return_value = False
-    like = torch.empty(1, 3584, dtype=torch.bfloat16)
-    shapes = ((1, 7168), (1, 3584))
+    monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", False)
+    group = tuple(range(8))
+    like = torch.empty(1, dtype=torch.bfloat16, device="cuda")
+    peers = SimpleNamespace(
+        ctx=SimpleNamespace(zeros=partial(torch.zeros, device=like.device)),
+        group=None,
+        rank=0,
+        world_size=len(group),
+        device=like.device,
+        addresses=(0,) * len(group),
+    )
+    cap = iris_kernels.ProducerLamport.ALL_REDUCE_MAX_NUMEL
+    tile = iris_kernels.ProducerLamport.BLOCK_ELEMENTS
+    spans_nodes = nprocs_per_node < len(group)
+    if spans_nodes:
+        shapes = ((tile,),)
+        assert not backend.can_acquire_all_reduce_outputs(shapes, like, group)
+        (output,) = backend.acquire_all_reduce_outputs(shapes, like, group)
+        assert output.shape == (tile,)
 
-    result = backend.acquire_all_reduce_outputs(shapes, like, (0, 1))
+    state = IrisAllReduce(peers, 0, cap + tile, like.dtype)
+    backend.iris.install(group, state)
 
-    assert tuple(output.shape for output in result) == shapes
-    backend._iris.acquire_all_reduce_outputs.assert_not_called()
+    for numel, lamport_eligible in (
+        (cap, True),
+        (tile + 4, False),
+        (cap + tile, False),
+    ):
+        shapes = ((tile,), (numel - tile,))
+        expected = maps_world and (not spans_nodes or lamport_eligible)
+        assert backend.can_acquire_all_reduce_outputs(shapes, like, group) is expected
+        outputs = backend.acquire_all_reduce_outputs(shapes, like, group)
+        assert tuple(output.shape for output in outputs) == shapes
+        assert state.owns_outputs(outputs) is expected
 
 
 def test_acquire_all_reduce_outputs_non_amd_keeps_existing_delegation(
@@ -367,6 +517,7 @@ def test_acquire_all_reduce_outputs_preserves_trtllm(backend, monkeypatch):
     backend._iris.acquire_all_reduce_outputs.assert_not_called()
 
 
+@needs_iris
 @pytest.mark.parametrize("num_outputs", [1, 2])
 def test_symmetric_outputs_route_back_to_iris(backend, monkeypatch, num_outputs):
     monkeypatch.setattr(
@@ -383,6 +534,7 @@ def test_symmetric_outputs_route_back_to_iris(backend, monkeypatch, num_outputs)
     backend._nccl.all_reduce.assert_not_called()
 
 
+@needs_iris
 def test_prepared_symmetric_outputs_bypass_default_size_gate(backend, monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setattr(
@@ -495,6 +647,74 @@ def test_all_gather_takes_the_workspace_exchange_where_it_serves(routing, monkey
     routing._trtllm_ar.lamport_all_gather.return_value = None
     assert routing.all_gather(ROWS, GROUP, -1) is routing._rsag.all_gather.return_value
     routing._rsag.all_gather.assert_called_once_with(ROWS, GROUP, -1)
+
+
+def test_nvidia_prepares_the_workspace_exchange_for_column_gathers(
+    backend, monkeypatch
+):
+    _switches(monkeypatch, force=False, invariant=False)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
+        lambda: SimpleNamespace(is_nvidia=True, is_cdna4=False),
+    )
+    prepared = backend._trtllm_ar.prepared_lamport_all_gather
+    assert backend.get_prepared_all_gather(GROUP, torch.bfloat16) is (
+        prepared.return_value
+    )
+    prepared.assert_called_once_with(GROUP, torch.bfloat16)
+    backend._iris.get_prepared_all_gather.assert_not_called()
+    # The NCCL-only knob takes no symmetric-memory path, gathers included.
+    _switches(monkeypatch, force=True, invariant=False)
+    assert backend.get_prepared_all_gather(GROUP, torch.bfloat16) is None
+    prepared.assert_called_once()
+
+
+def test_the_workspace_exchange_is_prepared_for_armed_16_bit_gathers(monkeypatch):
+    trtllm = TrtllmAllReduceBackend(fallback=Mock())
+    assert trtllm.prepared_lamport_all_gather(GROUP, torch.bfloat16) is None
+    device_group = object()
+    trtllm._resources[GROUP] = {"device_group": device_group}
+    assert trtllm.prepared_lamport_all_gather(GROUP, torch.float32) is None
+    gather = trtllm.prepared_lamport_all_gather(GROUP, torch.bfloat16)
+
+    from tokenspeed_kernel.ops.communication import trtllm as kernel_trtllm
+
+    serves = Mock(return_value=True)
+    exchange = Mock(return_value=None)
+    monkeypatch.setattr(kernel_trtllm, "trtllm_workspace_all_gather_serves", serves)
+    monkeypatch.setattr(kernel_trtllm, "trtllm_workspace_all_gather", exchange)
+    assert gather.can_run(ROWS)
+    serves.assert_called_once_with(ROWS, device_group)
+    with pytest.raises(RuntimeError, match="check can_run first"):
+        gather.run(ROWS)
+    exchange.return_value = gathered = torch.empty(4, 32, dtype=torch.bfloat16)
+    assert gather.run(ROWS) is gathered
+    exchange.assert_called_with(ROWS, device_group)
+
+
+@pytest.mark.parametrize(
+    "platform",
+    (
+        SimpleNamespace(is_nvidia=False, is_amd=True, arch_version=ArchVersion(9, 5)),
+        SimpleNamespace(is_nvidia=False, is_amd=True, arch_version=ArchVersion(12, 5)),
+    ),
+    ids=("cdna4", "cdna5"),
+)
+def test_hidden_gathers_take_iris_on_cdna(routing, monkeypatch, platform):
+    _switches(monkeypatch, force=False, invariant=False)
+    monkeypatch.setattr(auto_module, "current_platform", lambda: platform)
+    # The fixture's groups are node-local, but Iris serves them only once the
+    # world verdict says one heap maps every rank, and deciding it needs a real
+    # process group.
+    monkeypatch.setattr(routing, "_iris_maps_world", lambda: True)
+    routing._trtllm_ar.has_trtllm_ar.return_value = False
+    group = tuple(range(8))
+    assert routing.all_gather(ROWS, group, -1) is routing._iris.all_gather.return_value
+    assert (
+        routing.get_prepared_all_gather(group, torch.bfloat16)
+        is routing._iris.get_prepared_all_gather.return_value
+    )
+    routing._trtllm_ar.lamport_all_gather.assert_not_called()
 
 
 def test_route_never_reads_the_row_count(routing, monkeypatch):

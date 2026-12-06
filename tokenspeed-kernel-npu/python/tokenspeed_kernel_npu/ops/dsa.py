@@ -27,24 +27,302 @@ import os
 import torch
 import torch_npu
 from tokenspeed_kernel_npu._triton import tl, triton
+from tokenspeed_kernel_npu.ops.qcp_prefill import AscendQCPPrefillTransport
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("rows", "cap", "page"))
 def _scatter(
     X,
     Y,
     Loc,
+    rows,
+    cap,
+    page,
     WIDTH: tl.constexpr,
-    CAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    IS_WIDTH_128: tl.constexpr,
+    USE_TILE_32: tl.constexpr,
+):
+    # Persistent scatter: decode-sized inputs (<=512 rows) process ~4 rows per AIV
+    # across up to 48 AIVs to amortize dynamic-arg block dispatch; prefill-sized
+    # inputs (>512 rows) tile 32 rows per step to skip null/foreign tiles in O(1)
+    # and coalesce contiguous WIDTH=128 runs.
+    pid = tl.program_id(0).to(tl.int64)
+    n_progs = tl.num_programs(0).to(tl.int64)
+    lane = tl.arange(0, BLOCK)
+    lane_mask = lane < WIDTH
+
+    if not USE_TILE_32:
+        r = pid
+        while r < rows:
+            loc = tl.load(Loc + r).to(tl.int64)
+            if (loc >= page) & (loc < cap):
+                v = tl.load(X + r * WIDTH + lane, mask=lane_mask, other=0)
+                tl.store(Y + loc * WIDTH + lane, v, mask=lane_mask)
+            r += n_progs
+    else:
+        tiles = tl.cdiv(rows, 32)
+        tile_off = tl.arange(0, 32)
+        t = pid
+        while t < tiles:
+            first = t * 32
+            cnt = tl.minimum(rows - first, 32)
+            in_range = tile_off < cnt
+            locs = tl.load(Loc + first + tile_off, mask=in_range, other=-1).to(tl.int64)
+            valid = in_range & (locs >= page) & (locs < cap)
+            if tl.sum(valid.to(tl.int32), 0) > 0:
+                if IS_WIDTH_128:
+                    l4096 = tl.arange(0, 4096)
+                    loc0 = tl.load(Loc + first).to(tl.int64)
+                    disc = in_range & (locs != loc0 + tile_off)
+                    if (
+                        (loc0 >= page)
+                        & (loc0 + cnt <= cap)
+                        & (tl.sum(disc.to(tl.int32), 0) == 0)
+                    ):
+                        rv = l4096 < cnt * 128
+                        v = tl.load(X + first * 128 + l4096, mask=rv, other=0)
+                        tl.store(Y + loc0 * 128 + l4096, v, mask=rv)
+                    else:
+                        for ro in range(32):
+                            r = first + ro
+                            if r < rows:
+                                loc = tl.load(Loc + r).to(tl.int64)
+                                if (loc >= page) & (loc < cap):
+                                    v = tl.load(
+                                        X + r * 128 + lane, mask=lane_mask, other=0
+                                    )
+                                    tl.store(Y + loc * 128 + lane, v, mask=lane_mask)
+                else:
+                    for ro in range(32):
+                        r = first + ro
+                        if r < rows:
+                            loc = tl.load(Loc + r).to(tl.int64)
+                            if (loc >= page) & (loc < cap):
+                                v = tl.load(
+                                    X + r * WIDTH + lane, mask=lane_mask, other=0
+                                )
+                                tl.store(Y + loc * WIDTH + lane, v, mask=lane_mask)
+            t += n_progs
+
+
+@triton.jit
+def _owner_nodiv_i32(page_start, base, extra, DEGREE: tl.constexpr):
+    """Map aligned token offsets to their QCP producer without vector division."""
+    owner = tl.zeros(page_start.shape, dtype=tl.int32)
+    owner_start = tl.zeros(page_start.shape, dtype=tl.int32)
+    owner_end = tl.full(
+        page_start.shape, base + (1 if extra > 0 else 0), dtype=tl.int32
+    )
+    for rank_idx in tl.static_range(1, DEGREE):
+        rank_start = rank_idx * base + tl.minimum(rank_idx, extra)
+        rank_end = rank_start + base + (1 if rank_idx < extra else 0)
+        ge = page_start >= rank_start
+        owner = tl.where(ge, rank_idx, owner)
+        owner_start = tl.where(ge, rank_start, owner_start)
+        owner_end = tl.where(ge, rank_end, owner_end)
+    return owner, owner_start, owner_end
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "columns",
+        "first",
+        "rows",
+        "total",
+        "base",
+        "extra",
+        "current_rank_stride",
+        "history_pages",
+        "active_requests",
+    ]
+)
+def _qcp_prefill_metadata(
+    Cum,
+    Prefix,
+    HistoryTable,
+    OutTable,
+    QCu,
+    KCu,
+    QuerySeq,
+    Scan,
+    Direct,
+    PatchSlots,
+    batch,
+    columns,
+    first,
+    rows,
+    total,
+    base,
+    extra,
+    current_rank_stride,
+    history_pages,
+    active_requests,
+    TOPK: tl.constexpr,
     PAGE: tl.constexpr,
+    LOG2_PAGE: tl.constexpr,
+    DEGREE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    """Persistent packed-history QCP metadata avoiding vector division and 256-lane gathers."""
+    pid = tl.program_id(0)
+    n_progs = tl.num_programs(0)
     off = tl.arange(0, BLOCK)
-    loc = tl.load(Loc + row).to(tl.int64)
-    x = tl.load(X + row * WIDTH + off, off < WIDTH, other=0)
-    # Null page padding must not race on or corrupt live cache data.
-    tl.store(Y + loc * WIDTH + off, x, (off < WIDTH) & (loc >= PAGE) & (loc < CAP))
+    page_mask: tl.constexpr = PAGE - 1
+
+    stride_pages = current_rank_stride >> LOG2_PAGE
+
+    if pid == 0:
+        cu_dest = 1
+        cu_key_total = tl.zeros((), dtype=tl.int64)
+        for cu_req in range(batch):
+            cu_start = tl.load(Cum + cu_req).to(tl.int32)
+            cu_end = tl.load(Cum + cu_req + 1).to(tl.int32)
+            cu_prefix = tl.load(Prefix + cu_req).to(tl.int32)
+            cu_active = (
+                (cu_start < first + rows) & (cu_end > first) & (cu_end > cu_start)
+            )
+            if cu_active:
+                cu_local_end = tl.minimum(
+                    tl.maximum(first + rows - cu_start, 0), cu_end - cu_start
+                )
+                cu_key_total += (cu_prefix + cu_local_end).to(tl.int64)
+                tl.store(
+                    QCu + cu_dest,
+                    tl.minimum(tl.maximum(cu_end - first, 0), rows).to(tl.int64),
+                )
+                tl.store(KCu + cu_dest, cu_key_total)
+                cu_dest += 1
+        tl.store(QCu, tl.zeros((), dtype=tl.int64))
+        tl.store(KCu, tl.zeros((), dtype=tl.int64))
+
+    tiles_per_row = tl.cdiv(columns, BLOCK)
+    total_table_tiles = active_requests * tiles_per_row
+    t_idx = pid
+    while t_idx < total_table_tiles:
+        page_compact = t_idx // tiles_per_row
+        col_base = (t_idx - page_compact * tiles_per_row) * BLOCK
+        page_col = col_base + off
+        col_valid = page_col < columns
+
+        page_req = 0
+        page_seen = 0
+        for cand in range(batch):
+            cs = tl.load(Cum + cand).to(tl.int32)
+            ce = tl.load(Cum + cand + 1).to(tl.int32)
+            act = (cs < first + rows) & (ce > first) & (ce > cs)
+            page_req = tl.where(act & (page_seen == page_compact), cand, page_req)
+            page_seen += act.to(tl.int32)
+
+        row_base_off = page_req * columns + col_base
+        out_base_off = page_compact * columns + col_base
+        mapped = tl.load(HistoryTable + row_base_off + off, mask=col_valid, other=0)
+
+        p_begin = tl.load(Cum + page_req).to(tl.int32)
+        p_end = tl.load(Cum + page_req + 1).to(tl.int32)
+        p_prefix = tl.load(Prefix + page_req).to(tl.int32)
+        ext_first_col = p_prefix >> LOG2_PAGE
+        ext_last_col = (p_prefix + (p_end - p_begin) + PAGE - 1) >> LOG2_PAGE
+
+        if (col_base + BLOCK > ext_first_col) & (col_base < ext_last_col):
+            page_start = p_begin + (page_col << LOG2_PAGE) - p_prefix
+            owner, owner_start, owner_end = _owner_nodiv_i32(
+                page_start, base, extra, DEGREE
+            )
+            tail_row = page_start - owner_start
+            p_direct = (
+                (page_start >= p_begin)
+                & (page_start + PAGE <= p_end)
+                & ((tail_row & page_mask) == 0)
+                & (page_start + PAGE <= owner_end)
+            )
+            tail_page = history_pages + owner * stride_pages + (tail_row >> LOG2_PAGE)
+            mapped = tl.where(p_direct, tail_page, mapped)
+
+        tl.store(OutTable + out_base_off + off, mapped, mask=col_valid)
+        t_idx += n_progs
+
+    query_tiles = tl.cdiv(rows, BLOCK)
+    q_idx = pid
+    while q_idx < query_tiles:
+        q_local = q_idx * BLOCK + off
+        q_valid = q_local < rows
+        q_tok = first + q_local
+        q_req = tl.zeros((BLOCK,), dtype=tl.int32)
+        q_len = tl.zeros((BLOCK,), dtype=tl.int32)
+        q_seen = 0
+        for seq_req in range(batch):
+            ss = tl.load(Cum + seq_req).to(tl.int32)
+            se = tl.load(Cum + seq_req + 1).to(tl.int32)
+            sp = tl.load(Prefix + seq_req).to(tl.int32)
+            match = (q_tok >= ss) & (q_tok < se)
+            q_req = tl.where(match, q_seen, q_req)
+            q_seen += ((ss < first + rows) & (se > first) & (se > ss)).to(tl.int32)
+            q_len = tl.where(match, sp + q_tok - ss + 1, q_len)
+        tl.store(QuerySeq + q_local, q_req, mask=q_valid)
+        tl.store(Scan + q_local, tl.minimum(q_len, TOPK), mask=q_valid)
+        q_idx += n_progs
+
+    cur_tiles = tl.cdiv(total, BLOCK)
+    c_idx = pid
+    while c_idx < cur_tiles:
+        tok_base = c_idx * BLOCK
+        tok = tok_base + off
+        tok_valid = tok < total
+        tok_hi = tl.minimum(tok_base + BLOCK, total)
+
+        can_alias = tl.zeros((BLOCK,), dtype=tl.int1)
+        patch_i32 = tl.full((BLOCK,), -1, dtype=tl.int32)
+
+        for req in range(batch):
+            rs = tl.load(Cum + req).to(tl.int32)
+            re = tl.load(Cum + req + 1).to(tl.int32)
+            if (rs < tok_hi) & (re > tok_base):
+                rp = tl.load(Prefix + req).to(tl.int32)
+                hit = (tok >= rs) & (tok < re) & tok_valid
+                pos = rp + tok - rs
+                pos_mod = pos & page_mask
+                page_start = tok - pos_mod
+                owner, owner_start, owner_end = _owner_nodiv_i32(
+                    page_start, base, extra, DEGREE
+                )
+                tail_row = page_start - owner_start
+                alias_r = (
+                    hit
+                    & (page_start >= rs)
+                    & (page_start + PAGE <= re)
+                    & ((tail_row & page_mask) == 0)
+                    & (page_start + PAGE <= owner_end)
+                )
+                can_alias = can_alias | alias_r
+
+                t_lo = tl.maximum(tok_base, rs)
+                col0 = (rp + t_lo - rs) >> LOG2_PAGE
+                col = pos >> LOG2_PAGE
+                row_tbl_base = req * columns
+                # BLOCK <= 2 * PAGE guarantees at most 3 pages per request in a tile.
+                p0 = tl.load(
+                    HistoryTable + row_tbl_base + col0, mask=col0 < columns, other=0
+                )
+                p1 = tl.load(
+                    HistoryTable + row_tbl_base + col0 + 1,
+                    mask=(col0 + 1) < columns,
+                    other=0,
+                )
+                p2 = tl.load(
+                    HistoryTable + row_tbl_base + col0 + 2,
+                    mask=(col0 + 2) < columns,
+                    other=0,
+                )
+                pg = tl.where(col == col0, p0, tl.where(col == col0 + 1, p1, p2))
+                patch_i32 = tl.where(
+                    hit & (pg > 0), (pg << LOG2_PAGE) + pos_mod, patch_i32
+                )
+
+        tl.store(Direct + tok, can_alias.to(tl.uint8), mask=tok_valid)
+        tl.store(PatchSlots + tok, patch_i32.to(tl.int64), mask=tok_valid)
+        c_idx += n_progs
 
 
 def interleave_rope(tensor, positions, cos_sin_cache, *, rope_dim):
@@ -69,17 +347,20 @@ def interleave_rope(tensor, positions, cos_sin_cache, *, rope_dim):
 
 class AscendDSAKernels:
     def __init__(self):
-        import flash_ops
 
         library = os.environ.get("TOKENSPEED_LONGCAT_DSA_LIBRARY")
         if library:
             torch.ops.load_library(library)
+        else:
+            try:
+                import flash_ops  # noqa: F401 -- registers torch.ops.custom
+            except (ImportError, OSError) as exc:
+                raise RuntimeError(
+                    "DSA requires flash_ops or TOKENSPEED_LONGCAT_DSA_LIBRARY"
+                ) from exc
         self._index = getattr(torch.ops.custom, "npu_lightning_indexer", None)
         self._attention = getattr(
             torch.ops.custom, "npu_sparse_flash_attention_decode", None
-        )
-        self._select_local = getattr(
-            torch.ops.custom, "npu_select_local_topk_indices", None
         )
         if self._index is None or self._attention is None:
             raise RuntimeError(
@@ -87,7 +368,183 @@ class AscendDSAKernels:
                 "SparseFlashAttentionDecode operators"
             )
         self._full_scan_chunks = {}
-        self._identity_rotary = {}
+
+    @staticmethod
+    def prepare_qcp_prefill(
+        kv_cache,
+        index_cache,
+        *,
+        ranks,
+        history_group,
+        layout,
+    ):
+        return AscendQCPPrefillTransport(
+            kv_cache,
+            index_cache,
+            ranks=ranks,
+            history_group=history_group,
+            layout=layout,
+        )
+
+    @staticmethod
+    def qcp_prefill_metadata(
+        table,
+        cumulative,
+        prefixes,
+        *,
+        first,
+        rows,
+        total,
+        per_block,
+        degree,
+        local_pages,
+        current_rank_stride,
+        page_size,
+        topk,
+        active_requests,
+        history_table=None,
+        patch_slots=None,
+        history_pages=None,
+    ):
+        """Plan final history/current addresses from existing device metadata."""
+        del per_block, local_pages
+        batch, columns = table.shape
+        if (
+            history_table is None
+            or history_table.shape != table.shape
+            or history_table.dtype != torch.int32
+            or history_table.device != table.device
+            or not history_table.is_contiguous()
+            or patch_slots is None
+            or patch_slots.shape != (total,)
+            or patch_slots.dtype != torch.int64
+            or patch_slots.device != table.device
+            or not patch_slots.is_contiguous()
+            or history_pages is None
+            or history_pages < 1
+        ):
+            raise ValueError(
+                "Ascend QCP prefill metadata requires contiguous int32 history_table, "
+                "int64 patch_slots, and history_pages >= 1"
+            )
+        if not 1 <= degree <= 16:
+            raise ValueError(
+                f"Ascend QCP prefill metadata supports 1 <= degree <= 16, got {degree}"
+            )
+        if page_size not in (64, 128):
+            raise ValueError(
+                f"Ascend QCP prefill metadata supports page_size in (64, 128), got {page_size}"
+            )
+        if current_rank_stride < 0 or current_rank_stride % page_size != 0:
+            raise ValueError(
+                "Ascend QCP prefill metadata requires nonnegative current_rank_stride "
+                f"divisible by page_size={page_size}, got {current_rank_stride}"
+            )
+        if total < 0 or rows < 0 or active_requests < 0:
+            raise ValueError("Ascend QCP prefill metadata counts must be nonnegative")
+        if total > 0 and (batch == 0 or columns == 0):
+            raise ValueError(
+                "Ascend QCP prefill metadata with tokens requires positive batch and columns"
+            )
+        max_workspace_rows = (
+            history_pages + degree * (current_rank_stride // page_size)
+        ) * page_size
+        if (
+            max(total, columns * page_size + total, batch * columns, max_workspace_rows)
+            >= 1 << 30
+        ):
+            raise ValueError(
+                "Ascend QCP prefill metadata geometry exceeds int32 kernel bounds (< 2^30)"
+            )
+        mapped = torch.empty(
+            (active_requests, columns), dtype=torch.int32, device=table.device
+        )
+        qcu = torch.empty(active_requests + 1, dtype=torch.int64, device=table.device)
+        kcu = torch.empty_like(qcu)
+        sequence = torch.empty(rows, dtype=torch.int32, device=table.device)
+        scan = torch.empty_like(sequence)
+        direct = torch.empty(total, dtype=torch.uint8, device=table.device)
+        if total == 0:
+            qcu.zero_()
+            kcu.zero_()
+            return mapped, qcu, kcu, sequence, scan, direct
+        base, extra = divmod(total, degree)
+        block = 128 if page_size == 64 else 256
+        _qcp_prefill_metadata[(48,)](
+            cumulative.contiguous(),
+            prefixes.contiguous(),
+            history_table,
+            mapped if active_requests > 0 else history_table,
+            qcu,
+            kcu,
+            sequence if rows > 0 else history_table,
+            scan if rows > 0 else history_table,
+            direct,
+            patch_slots,
+            batch,
+            columns,
+            first,
+            rows,
+            total,
+            base,
+            extra,
+            current_rank_stride,
+            history_pages,
+            active_requests,
+            TOPK=topk,
+            PAGE=page_size,
+            LOG2_PAGE=page_size.bit_length() - 1,
+            DEGREE=degree,
+            BLOCK=block,
+        )
+        return mapped, qcu, kcu, sequence, scan, direct
+
+    def prefill_index(
+        self,
+        query,
+        key,
+        weights,
+        query_cu,
+        key_cu,
+        table,
+        topk,
+        initial_tokens,
+        window_tokens,
+    ):
+        """Index one contiguous query span per request against gathered KV pages."""
+        indices, _ = torch.ops.custom.mlp_lightning_indexer(
+            query.contiguous(),
+            key,
+            weights.float().contiguous(),
+            cur_seq_lengths_query=query_cu,
+            cur_seq_lengths_key=key_cu,
+            block_table=table,
+            layout_query="TND",
+            layout_key="PA_BSND",
+            sparse_count=topk,
+            kv_block_len=1,
+            q_block_len=1,
+            init_num=initial_tokens,
+            local_num=window_tokens,
+            sparse_mode=3,
+            return_value=False,
+        )
+        return indices.reshape(query.shape[0], topk)
+
+    def prefill_attention(
+        self, query, pages, indices, scan_count, table, query_seq, scale
+    ):
+        """Consume packed BF16 pages and write contiguous [heads,tokens,512]."""
+        return torch.ops.custom.npu_sparse_mla_attention_prefill(
+            query.contiguous(),
+            pages,
+            indices,
+            scan_count,
+            table,
+            query_seq,
+            scale,
+            True,
+        )
 
     interleave_rope = staticmethod(interleave_rope)
 
@@ -117,38 +574,156 @@ class AscendDSAKernels:
         finally:
             torch.npu.config.allow_internal_format = False
 
-    def fused_prolog(self, *args, rotary=None):
-        """Fused projections/store, optionally GPT-J RoPE (MLA=1, Indexer=2).
+    def require_fused_prolog(self, *, index_heads):
+        """Reject an older native ABI before preparing weights or graph buffers."""
+        if index_heads not in (16, 32, 64):
+            raise ValueError("Fused DSA requires Indexer16/32/64")
+        try:
+            scaled_prolog = torch.ops.custom.npu_dsa_prolog_fused.scaled_scores_out
+        except AttributeError as error:
+            raise RuntimeError(
+                "Upgrade flash_ops: fused DSA requires explicit query/score scales"
+            ) from error
 
-        ``rotary`` carries int64 positions, an FP32 [P,64] cos/sin table,
-        and the explicit bit mask. Omitting it leaves projections unrotated.
-        """
-        if rotary is None:
-            x = args[0]
-            key = (x.device, x.shape[0])
-            if key not in self._identity_rotary:
-                self._identity_rotary[key] = (
-                    torch.zeros(x.shape[0], dtype=torch.int64, device=x.device),
-                    torch.zeros((1, 64), dtype=torch.float32, device=x.device),
-                    0,
-                )
-            rotary = self._identity_rotary[key]
-        return torch.ops.custom.npu_dsa_prolog_fused(*args, *rotary)
+        def meta(shape, dtype=torch.bfloat16):
+            return torch.empty(shape, dtype=dtype, device="meta")
 
-    def initialize_prolog_window(self, rank, rendezvous, *, rank_size):
-        name = "dsa_prolog_fused"
-        torch.ops.custom.initialize_group_first_rdma(
-            name, rank, rank_size, rendezvous, 32 << 20
+        hidden, heads, query_rank = (
+            (2048, 32, 768) if index_heads == 16 else (4096, 64, 1536)
         )
-        return torch.ops.custom.dsa_prolog_window(name)
+        local_heads = heads // 8
+        qb_columns = 393216 if index_heads == 16 else 1966080
+        down, qb = meta((hidden, query_rank + 704)), meta((16, qb_columns))
+        gq, gkv, gik = meta((query_rank,)), meta((512,)), meta((128,))
+        weight, uk = meta((index_heads, hidden), torch.float32), meta((heads, 128, 512))
+        window = meta((2 * 1024 * 1024,), torch.uint8)
+        kv, ik = meta((1024, 576)), meta((1024, 128))
+        for rows in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
+            _, _, score = torch.ops.custom.npu_dsa_prolog_fused(
+                meta((rows, hidden)),
+                down,
+                gq,
+                gkv,
+                gik,
+                weight,
+                qb,
+                uk,
+                window,
+                kv,
+                ik,
+                meta((rows,), torch.int64),
+                1e-5,
+                1e-5,
+                1e-5,
+                None,
+                None,
+                0,
+            )
+            score_dtype = torch.bfloat16 if index_heads == 64 else torch.float32
+            if score.dtype != score_dtype:
+                raise ValueError(
+                    "Upgrade flash_ops: Indexer16/32 fused score must retain FP32"
+                )
+            scaled_prolog(
+                meta((rows, hidden)),
+                down,
+                gq,
+                gkv,
+                gik,
+                weight,
+                qb,
+                uk,
+                window,
+                kv,
+                ik,
+                meta((rows,), torch.int64),
+                1e-5,
+                1e-5,
+                1e-5,
+                1.0,
+                1.0,
+                None,
+                None,
+                0,
+                query=meta((8, rows, local_heads, 576)),
+                index_query=meta((rows, index_heads, 128)),
+                score=meta((rows, index_heads), score_dtype),
+            )
+            torch.ops.custom.npu_dsa_output_projection_partial(
+                meta((local_heads, rows, 512)),
+                meta((local_heads, 512, 128)),
+                meta((hidden, local_heads * 128)),
+            )
+            self.merge_topk_fused(
+                meta((rows, 1, 2048), torch.int32),
+                meta((rows, 1, 2048)),
+                group="tokenspeed-dsa-contract",
+                rank_size=8,
+            )
+            self.merge_lse_direct(
+                meta((heads, rows, 512), torch.float32),
+                meta((1, rows, heads), torch.float32),
+                meta((1, rows, heads), torch.float32),
+                group="tokenspeed-dsa-contract",
+                rank_size=8,
+            )
 
-    def finalize_prolog_window(self):
-        torch.ops.custom.finalize_group_first_rdma("dsa_prolog_fused")
+    def fused_prolog(
+        self,
+        x,
+        down,
+        gamma_q,
+        gamma_kv,
+        gamma_index,
+        score_weight,
+        qb,
+        uk,
+        window,
+        kv_cache,
+        index_cache,
+        slots,
+        *,
+        eps_q,
+        eps_kv,
+        eps_index,
+        query_scale,
+        score_scale,
+        positions,
+        cos_sin,
+        rotary_mode,
+        out,
+    ):
+        """Fused projections and cache writes with operator-owned workspace."""
+        return torch.ops.custom.npu_dsa_prolog_fused.scaled_scores_out(
+            x,
+            down,
+            gamma_q,
+            gamma_kv,
+            gamma_index,
+            score_weight,
+            qb,
+            uk,
+            window,
+            kv_cache,
+            index_cache,
+            slots,
+            eps_q,
+            eps_kv,
+            eps_index,
+            query_scale,
+            score_scale,
+            positions,
+            cos_sin,
+            rotary_mode,
+            query=out[0],
+            index_query=out[1],
+            score=out[2],
+        )
 
     def select_local(self, indices, positions, rank):
-        if self._select_local is None:
-            raise RuntimeError("Ascend DSA CP requires SelectLocalTopkIndices")
-        return self._select_local(indices, positions, rank)
+        from tokenspeed_kernel_npu.ops.dcp_tensors import select_local_topk
+
+        return select_local_topk(indices, positions, rank=rank)
 
     def merge_partials(self, output, lse):
         """Merge normalized O[P,N,D] with natural-log LSE[P,N].
@@ -166,11 +741,9 @@ class AscendDSAKernels:
             indices, values, group=group, rank_size=rank_size, sorted_input=True
         )
 
-    def merge_lse_direct(
-        self, output, maximum, total, peer_inputs, *, group, rank_size, setup_mode
-    ):
+    def merge_lse_direct(self, output, maximum, total, *, group, rank_size):
         return torch.ops.custom.npu_dsa_merge_lse_direct(
-            output, maximum, total, peer_inputs, group, rank_size, setup_mode
+            output, maximum, total, group, rank_size
         )
 
     def output_projection_partial(self, output, w_vc, w_o):
@@ -183,8 +756,6 @@ class AscendDSAKernels:
             for name in (
                 "npu_dcp_merge_topk",
                 "npu_dsa_merge_lse_direct",
-                "npu_select_local_topk_indices",
-                "npu_kvp_attention_merge",
             )
             if getattr(torch.ops.custom, name, None) is None
         ]
@@ -202,17 +773,14 @@ class AscendDSAKernels:
         statistics = torch.empty(
             (1, rows, num_heads), dtype=torch.float32, device="meta"
         )
-        peers = torch.empty(rank_size, dtype=torch.int64, device="meta")
         try:
             self.merge_topk_fused(indices, scores, group=group, rank_size=rank_size)
             self.merge_lse_direct(
                 output,
                 statistics,
                 statistics,
-                peers,
                 group=group,
                 rank_size=rank_size,
-                setup_mode=0,
             )
         except NotImplementedError as exc:
             raise RuntimeError(
@@ -246,22 +814,37 @@ class AscendDSAKernels:
             self._full_scan_chunks[key] = chunks
         return chunks
 
-    def scatter(self, x, cache, locations):
+    @staticmethod
+    def scatter(x, cache, locations):
         width = x.shape[-1]
         if x.dtype != torch.bfloat16 or cache.dtype != x.dtype:
             raise ValueError("LongCatDSA scatter requires BF16")
         if not x.is_contiguous() or not cache.is_contiguous():
             raise ValueError("LongCatDSA cache/input must be contiguous")
+        if not locations.is_contiguous():
+            raise ValueError("LongCatDSA write locations must be contiguous")
         if x.numel() // width != locations.numel():
             raise ValueError("LongCatDSA write locations must cover all tokens")
-        _scatter[(locations.numel(),)](
-            x,
-            cache,
+        rows = x.numel() // width
+        if rows == 0:
+            return
+        use_tile_32 = rows > 512
+        grid = (
+            (min(48, triton.cdiv(rows, 32)),)
+            if use_tile_32
+            else (min(48, triton.cdiv(rows, 4)),)
+        )
+        _scatter[grid](
+            x.view(torch.int16),
+            cache.view(torch.int16),
             locations,
-            width,
+            rows,
             cache.numel() // width,
             cache.shape[1],
-            triton.next_power_of_2(width),
+            WIDTH=width,
+            BLOCK=triton.next_power_of_2(width),
+            IS_WIDTH_128=(width == 128),
+            USE_TILE_32=use_tile_32,
         )
 
     def index(
@@ -274,7 +857,7 @@ class AscendDSAKernels:
         result, _ = self._index(
             query.contiguous(),
             key,
-            weights.to(torch.bfloat16).contiguous(),
+            weights.float().contiguous(),
             actual_seq_lengths_query=q_ends,
             actual_seq_lengths_key=kv_lengths,
             block_table=table,
@@ -311,7 +894,7 @@ class AscendDSAKernels:
         result, values = self._index(
             query.contiguous(),
             key,
-            weights.to(torch.bfloat16).contiguous(),
+            weights.float().contiguous(),
             actual_seq_lengths_query=q_ends,
             actual_seq_lengths_key=kv_lengths,
             block_table=table,
@@ -480,7 +1063,7 @@ def dsa_cp_metadata(
 
     if page_size <= 0 or block_granularity % page_size:
         raise ValueError("DSA ownership blocks must contain whole kernel pages")
-    torch.ops.custom.npu_kvp_metadata.dsa_out(
+    torch.ops.custom.npu_dsa_cp_metadata.out(
         table,
         lengths,
         page_size,

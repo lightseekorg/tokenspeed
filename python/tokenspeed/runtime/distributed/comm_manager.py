@@ -25,6 +25,7 @@ import torch
 from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     all_to_all_transpose,
+    quantized_allreduce_selected,
     token_all_gather,
     token_all_gather_rows,
     token_reduce_scatter,
@@ -32,23 +33,23 @@ from tokenspeed.runtime.distributed.comm_ops import (
 from tokenspeed.runtime.distributed.mapping import Group, Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_count
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
 
 
 def gather_sampled_rows(
     hidden_states: torch.Tensor,
     plan: QueryShardPlan,
-    gather_ids: torch.Tensor,
     *,
     group: tuple[int, ...],
 ) -> torch.Tensor:
     """Gather the sampled rows of a sharded extend forward to every rank.
 
-    The last row of every request (``gather_ids``, the batch's full layout,
-    sorted) lives on exactly one rank; each rank selects the ones inside its
-    shard (``QueryShardPlan.local_sampled_ids``) and one all-gather with the
-    plan's per-rank sampled-row counts concatenates them in rank order, which
-    is request order. The logits processor runs this in place of its
-    ``hidden_states[gather_ids]`` selection on a sharded forward, for the
+    The plan assigns the last row of every request to exactly one rank;
+    each rank selects its rows with ``plan.local_sampled_index``. One
+    all-gather with the plan's per-rank sampled-row counts concatenates them
+    rank by rank, and ``sampled_to_request`` puts them in request order.
+    The logits processor runs this in place of its ``hidden_states[gather_ids]``
+    selection on a sharded forward, for the
     final hidden rows and for a LAST capture's aux hidden rows alike; the
     gather is byte-preserving (:func:`token_all_gather_rows`), so any row
     dtype and width travel, the per-rank sampled-row counts being whatever
@@ -57,8 +58,6 @@ def gather_sampled_rows(
     Args:
         hidden_states: ``[local_rows, hidden]`` this rank's final rows.
         plan: The forward's query shard.
-        gather_ids: ``[bs]`` the batch's full-layout sampled rows
-            (``ctx.gather_ids``).
         group: The query-context-parallel group.
 
     Returns:
@@ -69,8 +68,53 @@ def gather_sampled_rows(
             f"query shard rank {plan.rank} holds {plan.local_rows} rows, got "
             f"{hidden_states.shape[0]}"
         )
-    local = hidden_states.index_select(0, plan.local_sampled_ids(gather_ids))
-    return token_all_gather_rows(local, group, list(plan.sampled_rows_per_rank))
+    local = hidden_states.index_select(0, plan.local_sampled_index)
+    gathered = token_all_gather_rows(local, group, list(plan.sampled_rows_per_rank))
+    return gathered.index_select(0, plan.sampled_to_request)
+
+
+def _dp_group_rows(attn, rank, padded_global_num_tokens, live_global_num_tokens):
+    """``(padded, live, tp_rank)`` of ``rank``'s attention-DP group."""
+    dp_rank, tp_rank = divmod(attn.scatter_index(rank), attn.tp_size)
+    # The count table is indexed by global rank with the DP stride.
+    first = dp_rank * attn.tp_size
+    padded = int(padded_global_num_tokens[first])
+    live = int(live_global_num_tokens[first])
+    if not 0 <= live <= padded:
+        raise ValueError(
+            f"rank {rank}: {live} live rows do not fit {padded} padded rows"
+        )
+    return padded, live, tp_rank
+
+
+def scattered_moe_source_rows(
+    mapping, padded_global_num_tokens, live_global_num_tokens, ranks
+):
+    """Return the padded and live rows of each requested attention scatter shard."""
+    attn = mapping.attn
+    world_size = mapping.world_size
+    if len(padded_global_num_tokens) != world_size:
+        raise ValueError(
+            f"padded_global_num_tokens has {len(padded_global_num_tokens)} "
+            f"entries, world_size={world_size}"
+        )
+    if len(live_global_num_tokens) != world_size:
+        raise ValueError(
+            f"live_global_num_tokens has {len(live_global_num_tokens)} "
+            f"entries, world_size={world_size}"
+        )
+
+    segments = []
+    for rank in ranks:
+        padded, live, tp_rank = _dp_group_rows(
+            attn, rank, padded_global_num_tokens, live_global_num_tokens
+        )
+        lengths = scatter_count(padded, attn.tp_size)
+        offset = sum(lengths[:tp_rank])
+        segments.append(
+            (lengths[tp_rank], min(max(live - offset, 0), lengths[tp_rank]))
+        )
+    return segments
 
 
 def moe_input_row_segments(
@@ -102,44 +146,22 @@ def moe_input_row_segments(
         to the MoE input's row count.
     """
     attn = mapping.attn
-    world_size = mapping.world_size
-    if len(padded_global_num_tokens) != world_size:
-        raise ValueError(
-            f"padded_global_num_tokens has {len(padded_global_num_tokens)} "
-            f"entries, world_size={world_size}"
-        )
-    if len(live_global_num_tokens) != world_size:
-        raise ValueError(
-            f"live_global_num_tokens has {len(live_global_num_tokens)} "
-            f"entries, world_size={world_size}"
-        )
-
-    def dp_group_rows(rank: int) -> tuple[int, int, int]:
-        """``(padded, live, tp_rank)`` of ``rank``'s attention-DP group."""
-        dp_rank, tp_rank = divmod(attn.scatter_index(rank), attn.tp_size)
-        # The count table is indexed by global rank with the DP stride.
-        first = dp_rank * attn.tp_size
-        padded = int(padded_global_num_tokens[first])
-        live = int(live_global_num_tokens[first])
-        if not 0 <= live <= padded:
-            raise ValueError(
-                f"rank {rank}: {live} live rows do not fit {padded} padded rows"
-            )
-        return padded, live, tp_rank
-
-    def shard(rank: int) -> tuple[int, int]:
-        """``rank``'s reduce-scatter shard: a contiguous run of its group's rows."""
-        padded, live, tp_rank = dp_group_rows(rank)
-        lengths = scatter_count(padded, attn.tp_size)
-        offset = sum(lengths[:tp_rank])
-        return lengths[tp_rank], min(max(live - offset, 0), lengths[tp_rank])
-
     moe_all_reduce = attn.tp_size == mapping.moe.tp_ep_size
-    if mapping.moe.has_tp_ep and not moe_all_reduce:
-        return [shard(rank) for rank in mapping.moe.tp_ep_group]
-    if mapping.has_attn_tp and not moe_all_reduce:
-        return [shard(mapping.rank)]
-    padded, live, _ = dp_group_rows(mapping.rank)
+    if not moe_all_reduce and (mapping.moe.has_tp_ep or mapping.has_attn_tp):
+        ranks = mapping.moe.tp_ep_group if mapping.moe.has_tp_ep else (mapping.rank,)
+        return scattered_moe_source_rows(
+            mapping, padded_global_num_tokens, live_global_num_tokens, ranks
+        )
+    if (
+        len(padded_global_num_tokens) != mapping.world_size
+        or len(live_global_num_tokens) != mapping.world_size
+    ):
+        raise ValueError(
+            f"MoE row tables must have world_size={mapping.world_size} entries"
+        )
+    padded, live, _ = _dp_group_rows(
+        attn, mapping.rank, padded_global_num_tokens, live_global_num_tokens
+    )
     return [(padded, live)]
 
 
@@ -385,14 +407,22 @@ class CommManager:
         return scatter_count(num_tokens, self.mapping.attn.tp_size)
 
     def attn_tp_group_scattered_num_tokens(self, ctx: ForwardContext) -> list[int]:
+        counts = self.scattered_num_tokens(ctx)
+        if ctx.collective_global_num_tokens is None and ctx.global_num_tokens is None:
+            return counts
         start = self.mapping.attn.tp_size * self.mapping.attn.dp_rank
-        end = start + self.mapping.attn.tp_size
-        return self.scattered_num_tokens(ctx)[start:end]
+        return counts[start : start + self.mapping.attn.tp_size]
 
     def dense_tp_group_scattered_num_tokens(self, ctx: ForwardContext) -> list[int]:
+        counts = self.scattered_num_tokens(ctx)
+        if ctx.collective_global_num_tokens is None and ctx.global_num_tokens is None:
+            if self.mapping.dense.tp_group != self.mapping.attn.tp_group:
+                raise ValueError(
+                    "Different dense/attention groups require global token counts"
+                )
+            return counts
         start = self.mapping.dense.tp_size * self.mapping.dense.dp_rank
-        end = start + self.mapping.dense.tp_size
-        return self.scattered_num_tokens(ctx)[start:end]
+        return counts[start : start + self.mapping.dense.tp_size]
 
     def moe_tp_ep_group_scattered_num_tokens(self, ctx: ForwardContext) -> list[int]:
         tp_ep_size = self.mapping.moe.tp_ep_size
@@ -687,35 +717,57 @@ class CommManager:
 
     # ---- Fused allreduce+norm ----
 
-    def use_all_reduce_norm_fusion(self) -> bool:
+    def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
+        """Whether the ``is_moe`` layout's all-reduce may fuse with the next norm."""
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         # A query-sharded model's rows are never replicated at the
         # all-reduce boundary, so the fused all-reduce + norm has no place.
         return (
             not self.query_sharded
-            and self.use_all_reduce(self.is_moe)
+            and self.use_all_reduce(is_moe)
             and self.mapping.has_attn_tp
             and global_server_args_dict.get("enable_allreduce_fusion", False)
         )
 
     def should_fuse(self, num_tokens: int) -> bool:
-        """Whether this launch's fused all-reduce+norm kernel runs here.
+        """Whether this layer's all-reduces fuse with the following norm.
+
+        They fuse after attention, after the MLP (``post_mlp_fused`` then leaves
+        the reduction to the next layer's input norm) and at the final norm.
 
         The trainer-order switches veto it at the point that relies on the
         veto, not only in ``resolve_numerics``: the unfused boundary norm needs
         the bf16 ``hidden + residual`` materialized first, and the slot-order
         MoE combine returns complete rows a fused all-reduce would sum
-        ``tp_size`` times.
+        ``tp_size`` times. Rows past ``--comm-fusion-max-num-tokens`` fuse
+        only with ``--allreduce-quantization`` (``quantized_allreduce_selected``).
         """
+        return self._should_fuse(num_tokens, is_moe=self.is_moe)
+
+    def should_fuse_input(self, num_tokens: int) -> bool:
+        """Whether the input norm completes the producer's pending all-reduce.
+
+        The producer decided by its own layout: the previous layer in
+        ``post_mlp_fused``, so a layer whose MLP layout differs (a MoE layer
+        after a dense one) follows the previous layer's, not its own. The
+        first layer's producer is the embedding, which asks this predicate.
+        """
+        producer_is_moe = self.prev_is_moe if self.layer_id > 0 else self.is_moe
+        return self._should_fuse(num_tokens, is_moe=producer_is_moe)
+
+    def _should_fuse(self, num_tokens: int, *, is_moe: bool) -> bool:
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         if self.layer_boundary_norm == "unfused" or self.moe_combine_order == "slot":
             return False
         return (
-            self.use_all_reduce_norm_fusion()
+            self.use_all_reduce_norm_fusion(is_moe)
             and num_tokens > 0
-            and num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
+            and (
+                num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
+                or quantized_allreduce_selected(num_tokens)
+            )
         )
 
     def _fused_add_norm(
@@ -723,10 +775,12 @@ class CommManager:
         norm: torch.nn.Module,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
+        *,
+        fuse_all_reduce: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Add the residual and normalize in one kernel (the fp32 sum feeds
-        the norm), fused with the all-reduce when the launch allows it."""
-        if self.should_fuse(hidden_states.shape[0]):
+        the norm), fused with the pending all-reduce when ``fuse_all_reduce``."""
+        if fuse_all_reduce:
             hidden_states, residual, *_ = norm.forward_with_allreduce_fusion(
                 self.mapping.attn.tp_rank,
                 self.mapping.attn.tp_group,
@@ -750,11 +804,48 @@ class CommManager:
         hidden_states = norm(hidden_states)
         return hidden_states, residual
 
+    def _deferred_combine_reduce_norm(
+        self,
+        norm: torch.nn.Module,
+        deferred: DeferredMoECombine,
+        residual: torch.Tensor,
+        *,
+        fuse_all_reduce: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused all-reduce + residual add + norm of a MoE output whose
+        finalize was deferred to it (``DeepseekV3DecoderLayer.defers_moe_combine``,
+        which defers only where this fusion runs). One kernel finalizes,
+        reduces and normalizes where it serves the group; otherwise the
+        finalize runs first and the add + norm follow as for a combined
+        output at this boundary (``fuse_all_reduce``, the caller's predicate)."""
+        fused = norm.forward_with_moe_combine_allreduce_fusion(
+            self.mapping.attn.tp_rank,
+            self.mapping.attn.tp_group,
+            deferred.route_outputs,
+            deferred.route_weights,
+            deferred.shared_outputs,
+            residual,
+        )
+        if fused is not None:
+            return fused
+        return self._fused_add_norm(
+            norm, deferred.finalize(), residual, fuse_all_reduce=fuse_all_reduce
+        )
+
     def input_reduce_norm(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor | DeferredMoECombine,
+        residual: torch.Tensor | None,
     ):
         """The norm that opens a physical layer, consuming the previous
         layer's output (``--layer-boundary-norm``)."""
+        if isinstance(hidden_states, DeferredMoECombine):
+            return self._deferred_combine_reduce_norm(
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=self.should_fuse_input(hidden_states.num_tokens),
+            )
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -764,20 +855,72 @@ class CommManager:
             )
         else:
             hidden_states, residual = self._fused_add_norm(
-                self.input_layernorm, hidden_states, residual
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=self.should_fuse_input(hidden_states.shape[0]),
             )
         return hidden_states, residual
+
+    def input_reduce_norm_group_fp8(
+        self,
+        hidden_states: torch.Tensor | DeferredMoECombine,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """``input_reduce_norm`` for a layer whose first projection takes rows
+        its producer quantized (``takes_group_fp8_rows``): a fused all-reduce
+        + norm also returns the normalized rows as E4M3 codes and FP32
+        per-128-column scales.
+
+        Returns ``(hidden_states, residual, (codes, scales))``, with None in
+        place of the pair where no fused kernel ran (the first layer, an
+        unfused boundary, a launch past the fusion's token limit, a
+        one-rank group); the projection then quantizes the BF16 rows.
+        """
+        norm = self.input_layernorm
+        if isinstance(hidden_states, DeferredMoECombine):
+            fused = norm.forward_with_moe_combine_allreduce_fusion_group_fp8(
+                self.mapping.attn.tp_rank,
+                self.mapping.attn.tp_group,
+                hidden_states.route_outputs,
+                hidden_states.route_weights,
+                hidden_states.shared_outputs,
+                residual,
+            )
+            if fused is not None:
+                return fused
+            hidden_states = hidden_states.finalize()
+        elif residual is None or self.layer_boundary_norm == "unfused":
+            return (*self.input_reduce_norm(hidden_states, residual), None)
+        # Like input_reduce_norm: the producer's layout decided whether its
+        # all-reduce is still pending here.
+        if self.should_fuse_input(hidden_states.shape[0]):
+            return norm.forward_with_allreduce_fusion_group_fp8(
+                self.mapping.attn.tp_rank,
+                self.mapping.attn.tp_group,
+                hidden_states,
+                residual,
+            )
+        hidden_states, residual = norm(hidden_states, residual)
+        return hidden_states, residual, None
 
     def intra_layer_add_norm(self, hidden_states: torch.Tensor, residual: torch.Tensor):
         """An add+norm inside a physical layer on ``input_layernorm`` (LongCat's
         second attention branch). Not a layer boundary, so it keeps the fused
         form under every ``--layer-boundary-norm``, as the trainer does."""
-        return self._fused_add_norm(self.input_layernorm, hidden_states, residual)
+        return self._fused_add_norm(
+            self.input_layernorm,
+            hidden_states,
+            residual,
+            fuse_all_reduce=self.should_fuse(hidden_states.shape[0]),
+        )
 
     def post_attn_reduce_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
     ):
         if self.should_fuse(hidden_states.shape[0]):
+            # An RSAG -> AR switch: post_attn_comm would gather the residual too.
+            residual = self.gather_residual(residual, ctx)
             hidden_states, residual, *_ = (
                 self.post_attn_layernorm.forward_with_allreduce_fusion(
                     self.mapping.attn.tp_rank,
@@ -800,7 +943,7 @@ class CommManager:
 
     def final_norm(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | DeferredMoECombine,
         residual: torch.Tensor,
         ctx: ForwardContext,
         norm: torch.nn.Module,
@@ -808,6 +951,13 @@ class CommManager:
 
         if ctx.forward_mode.is_idle():
             return hidden_states, None
+        if isinstance(hidden_states, DeferredMoECombine):
+            return self._deferred_combine_reduce_norm(
+                norm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=self.should_fuse(hidden_states.num_tokens),
+            )
 
         if self.layer_boundary_norm == "unfused":
             hidden_states, residual_out = self._unfused_add_norm(

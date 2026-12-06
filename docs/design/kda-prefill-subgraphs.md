@@ -11,8 +11,12 @@ handle different input lengths: the graph keeps the same addresses and launch
 shapes, while metadata supplies the live request boundaries and state pages.
 
 The feature is on by default for supported prefill batches on the
-`cutedsl_kda` backend when prefill graphs are on. It uses the existing
+`cutedsl_kda` and `cudnn` backends when prefill graphs are on. It uses the existing
 prefill computation and the scheduler-owned two-slot state table.
+Both backends use FlashInfer and consume strided Q/K/V views from convolution
+output. The CuTe scan plans once per forward from the live device boundaries, and
+every layer reads that plan; its scratch is owned by the forward's metadata,
+the invocation, or the captured graph pool.
 
 ## How it works
 
@@ -42,7 +46,7 @@ existing capture. Encountering another batch size or token length does not
 create a new graph during serving.
 
 With the feature enabled, supported pure-prefill forwards use the same
-capacity-shaped metadata for eager execution, capture and replay. Before the
+capacity-shaped metadata for eager execution, capture, and replay. Before the
 forward, the backend prepares request boundaries, convolution maps, and
 state-block indices once for all KDA layers. Captured shapes refresh retained
 buffers at their original addresses. Uncaptured shapes use temporary storage.
@@ -58,8 +62,9 @@ Two values select a merged capture:
   requests. For pure prefill, this counts newly computed tokens and excludes
   cached prefixes. The runtime selects the smallest configured bucket that fits.
 - **Request capacity:** the smallest captured batch size that fits the live
-  requests. With `[1, 2, 4]`, BS 1 and 2 use their own captures. BS 3 and 4 use
-  BS 4. Padding adds execution slots, not scheduler requests.
+  requests. With `[1, 2, 4]`, batch sizes 1 and 2 use their own captures. Batch
+  sizes 3 and 4 use the batch-size-4 capture. Padding adds execution slots, not
+  scheduler requests.
 
 Each unused request slot scans one padding row past the live tokens: the
 native scan needs a positive length per sequence. Selection reserves room for
@@ -69,11 +74,13 @@ token/request-capacity pair fits, execution takes the ordinary fallback. A
 larger token bucket also pads outer projections and MoE work, so crossing that
 boundary can cost more than padding only the request dimension.
 
-For example, two requests that add 868 and 869 tokens use the
-`(2048 tokens, BS 2)` capture; so does a batch of one request adding 1737
+For example, two requests that add 868 and 869 tokens use the capture for 2048
+tokens and a batch size of 2; so does a batch of one request adding 1737
 tokens, whose unused slot scans one padding row. The live tokens keep the
-packing of an unpadded forward, so the captured replay and the eager forward
-agree bit for bit.
+packing of an unpadded forward. Captured replay and eager execution at the same
+capacity agree bit for bit. cuDNN may select different scan partitions for
+different token or request capacities, so padded and unpadded execution can
+differ by floating-point rounding.
 
 An unused request slot has zero convolution length, negative input/output
 state-block indices, and one zero-input padding row in the scan. No padding
@@ -86,12 +93,13 @@ partially and fully occupied batches.
 
 ## Configure the feature
 
-For a supported KDA model, add these settings to your serving command. Keep the
-model's other options, such as tensor parallelism and quantization, as usual:
+For a supported KDA model, add these settings to your serving command. Replace
+`/path/to/model` with your model's local path. Keep the model's other options,
+such as tensor parallelism and quantization, as usual:
 
 ```bash
 tokenspeed serve /path/to/model \
-  --kda-backend cutedsl_kda \
+  --kda-backend cudnn \
   --chunked-prefill-size 4096 \
   --prefill-graph-max-tokens 4096 \
   --prefill-graph-capture-token-sizes 128 256 512 1024 2048 4096 \
@@ -106,11 +114,13 @@ The shared server configuration supplies this setting to every TP worker.
 
 ### Choose token buckets and batch sizes
 
+The following settings control token and request capacities:
+
 | Setting | Meaning |
 |---|---|
 | `--prefill-graph-max-tokens` | Largest captured token capacity. Defaults to `min(8192, chunked-prefill size)`; `0` disables prefill graphs. |
 | `--prefill-graph-capture-token-sizes` | Shared token buckets for outer and KDA captures. There is no separate KDA bucket list. |
-| `--prefill-graph-capture-batch-sizes` | Request capacities captured with inline KDA; replay rounds up to a fitting capacity. Independent of the decode graph's batch-size list. |
+| `--prefill-graph-capture-batch-sizes` | Request capacities captured with inline KDA; replay rounds up to a fitting capacity. Unset: `4`, capped by `--max-num-seqs` per data-parallel rank. Independent of the decode graph's batch-size list. |
 
 The chunked-prefill size caps the token limit. The runtime sorts and
 deduplicates an explicit bucket list, excludes entries outside the positive
@@ -118,8 +128,9 @@ range up to that limit, and always includes the effective limit. Without an
 explicit list, the runtime builds a relative-spacing ladder with a 16-token
 minimum step and a 512-token maximum step.
 
-If you omit capture batch sizes, each token bucket uses the minimum request
-count needed to fit within the model context, usually one. Explicit counts must
+If you omit capture batch sizes, each token bucket captures 4 requests, capped
+by the scheduler's per-rank request limit and the bucket, and at least the count
+needed to fit within the model context. Explicit counts must
 fit the scheduler's per-rank request limit. For each bucket, the runtime skips
 a count that cannot fill the bucket with positive-length requests within the
 model context. This option does not change `--max-num-seqs` or force the
@@ -129,7 +140,7 @@ The old spelling `--prefill-graph-capture-sizes` remains an alias for
 `--prefill-graph-capture-token-sizes`. Use only one spelling in a command.
 Specifying both is an error.
 
-The example above creates **12 merged capture configurations**: six token
+The preceding example creates **12 merged capture configurations**: six token
 buckets times two request counts, assuming each combination fits the model
 context and request limit. It also retains six ordinary outer configurations
 for fallback. A configuration may contain multiple graph segments, so these

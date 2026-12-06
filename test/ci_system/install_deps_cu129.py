@@ -28,7 +28,6 @@ import runpy
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 PYPI = "https://pypi.org/simple"
@@ -40,13 +39,12 @@ NATIVE_PACKAGES = {
     "tokenspeed-flashmla",
     "tokenspeed-fast-hadamard-transform",
     "tokenspeed-fa3",
-    "tokenspeed-trtllm-kernel",
     "tokenspeed-flashkda",
+    "tokenspeed-mooncake",
 }
 
 
 CUDA13_UNSUFFIXED_PACKAGES = {
-    "tokenspeed-cutedsl-kda",  # Current AOT distribution is CUDA-13-only.
     "nvidia-cublas",
     "nvidia-cuda-runtime",
     "nvidia-cuda-nvrtc",
@@ -77,7 +75,6 @@ def validate_environment(workspace: Path, cuda_home: Path) -> None:
             "Activate a Python venv before running the Hopper/cu129 installer"
         )
     for relative in (
-        "requirements/nvidia-cu129-constraints.txt",
         "tokenspeed-kernel/python/setup.py",
         "tokenspeed-scheduler/pyproject.toml",
         "python/pyproject.toml",
@@ -138,6 +135,19 @@ def kernel_requirements(workspace: Path) -> list[str]:
     return captured["install_requires"]
 
 
+def native_requirements(requirements: list[str]) -> list[str]:
+    """Select the kernel requirements installed from the LightSeek cu129 index.
+
+    Args:
+        requirements: The kernel's cu129 install requirements.
+
+    Returns:
+        The exact pins of NATIVE_PACKAGES, in requirement order. PyPI has
+        the same versions of these packages built for CUDA 13.
+    """
+    return [req for req in requirements if req.split("==")[0] in NATIVE_PACKAGES]
+
+
 def pip_install(arguments: list[str], index: str) -> None:
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--index-url", index, *arguments],
@@ -150,6 +160,34 @@ def main() -> None:
     workspace = workspace.resolve()
     cuda_home = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")).resolve()
     validate_environment(workspace, cuda_home)
+    with tempfile.TemporaryDirectory(prefix="tokenspeed-cu129-constraints-") as tmp:
+        constraints = Path(tmp) / "constraints.txt"
+        # Kernel versions come from the existing CUDA requirements. Torch 2.14
+        # uses the cu126 runtime with host nvcc 12.9. A "<0" bound blocks a
+        # CUDA 13 package, since no version satisfies it.
+        constraints.write_text(
+            "\n".join(
+                [
+                    "torch==2.14.0+cu126",
+                    "torchvision==0.29.0+cu126",
+                    "cuda-toolkit==12.6.3",
+                    "cuda-python==12.9.7",
+                    "cuda-bindings==12.9.7",
+                    "nvidia-cutlass-dsl-libs-cu13<0",
+                    "nvidia-cublas<0",
+                    "nvidia-cuda-runtime<0",
+                    "nvidia-cuda-nvrtc<0",
+                    "nvidia-cudnn-cu13<0",
+                    "nvidia-nccl-cu13<0",
+                    "nvidia-nvshmem-cu13<0",
+                ]
+            )
+            + "\n"
+        )
+        install(workspace, cuda_home, constraints)
+
+
+def install(workspace: Path, cuda_home: Path, constraints: Path) -> None:
     os.environ.update(
         CUDA_HOME=str(cuda_home),
         FLASHINFER_NVCC=str(cuda_home / "bin" / "nvcc"),
@@ -157,7 +195,7 @@ def main() -> None:
         TOKENSPEED_KERNEL_CUDA_VARIANT="cu129",
         FLASHINFER_CUDA_ARCH_LIST="9.0a",
         MAX_JOBS=os.environ.get("BUILD_AND_DOWNLOAD_PARALLEL", "16"),
-        PIP_CONSTRAINT=str(workspace / "requirements" / "nvidia-cu129-constraints.txt"),
+        PIP_CONSTRAINT=str(constraints),
         PIP_CONFIG_FILE=os.devnull,
         PIP_INDEX_URL=PYPI,
     )
@@ -187,14 +225,10 @@ def main() -> None:
     requirements = kernel_requirements(workspace)
     pip_install(["torch", "torchvision"], PYTORCH)
 
-    native = [req for req in requirements if req.split("==")[0] in NATIVE_PACKAGES]
-    runtime = tomllib.loads((workspace / "python" / "pyproject.toml").read_text())
-    mooncake = [
-        req
-        for req in runtime["project"]["dependencies"]
-        if req.startswith("tokenspeed-mooncake>=")
-    ]
-    pip_install(["--force-reinstall", "--no-deps", *native, *mooncake], WHEELS)
+    pip_install(
+        ["--force-reinstall", "--no-deps", *native_requirements(requirements)],
+        WHEELS,
+    )
 
     flashinfer = next(
         req.split("==")[1]
@@ -207,7 +241,7 @@ def main() -> None:
     )
     # Resolve native wheels' transitive dependencies after the right binaries
     # are installed. Matching public versions (including local suffixes) stay.
-    pip_install([*requirements, *mooncake, cubin], PYPI)
+    pip_install([*requirements, cubin], PYPI)
     pip_install(
         [
             "--no-build-isolation",
@@ -217,19 +251,6 @@ def main() -> None:
         ],
         PYPI,
     )
-    with tempfile.TemporaryDirectory(prefix="tokenspeed-cu129-scheduler-") as build_dir:
-        # Scheduler changes intentionally accumulate without a version bump.
-        # Rebuild and reinstall the checkout instead of accepting a native
-        # extension left by an earlier run of a persistent worker.
-        pip_install(
-            [
-                "--force-reinstall",
-                "--no-deps",
-                str(workspace / "tokenspeed-scheduler"),
-                f"--config-settings=build-dir={build_dir}",
-            ],
-            PYPI,
-        )
     subprocess.run(
         ["bash", str(Path(__file__).resolve().parent / "install_tokenspeed_engine.sh")],
         env={

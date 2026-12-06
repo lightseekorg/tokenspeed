@@ -23,28 +23,38 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.types import DpForwardMetadata
+from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (
     CacheGroupGeometry,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
 FULL = "full_attention"
 
 
-class _Leaf:
+class _Leaf(CachePoolBinding):
     """Metadata-only leaf stub (the scrub lives in the router's stack)."""
 
     kernel_page_size = 128
     max_num_pages = 4
     verify_floor = 1
 
+    def __init__(self):
+        self._init_pool_binding()
+
     def init_cuda_graph_state(self, max_bs):
         pass
 
     def refresh_decode_metadata(self, *args, **kwargs):
+        pass
+
+    def validate_cache_group_read_range(self, cache_pool, group_id):
         pass
 
     def decode_buffer_targets(self, bs):
@@ -57,9 +67,9 @@ class _Leaf:
         pass
 
 
-def _draft_router(rows: int = 8) -> CacheGroupRouter:
+def _draft_router(rows: int = 8, *, device: str) -> CacheGroupRouter:
     router = CacheGroupRouter(
-        None, is_draft=True, spec_num_tokens=4, device="cpu", consumed_group_ids=None
+        None, is_draft=True, spec_num_tokens=4, device=device, consumed_group_ids=None
     )
     router.bind(
         CacheGroupGeometry(
@@ -71,6 +81,12 @@ def _draft_router(rows: int = 8) -> CacheGroupRouter:
         ),
         {FULL: _Leaf()},
     )
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (CacheGroupSpec(FULL, "full_history", 128, 1, replayable=False),),
+            device=device,
+        )
+    )
     router.init_cuda_graph_state(rows)
     return router
 
@@ -79,8 +95,8 @@ def _refresh(router, bs, actual_bs, table):
     router.refresh_decode_metadata(
         bs,
         actual_bs,
-        torch.arange(bs, dtype=torch.int32),
-        torch.ones(bs, dtype=torch.int32),
+        torch.arange(bs, dtype=torch.int32, device=router.device),
+        torch.ones(bs, dtype=torch.int32, device=router.device),
         forward_mode=ForwardMode.DECODE,
         block_tables={FULL: table} if table is not None else {},
     )
@@ -88,7 +104,7 @@ def _refresh(router, bs, actual_bs, table):
 
 class TestDraftHistoryScrubTest:
     def test_smaller_batch_clears_prior_rows(self):
-        router = _draft_router()
+        router = _draft_router(device="cpu")
         _refresh(router, 8, 6, torch.full((6, 4), 7, dtype=torch.int32))
         _refresh(router, 8, 2, torch.full((2, 4), 3, dtype=torch.int32))
         view = router.draft_history_view()
@@ -98,10 +114,10 @@ class TestDraftHistoryScrubTest:
         assert (view.table[:2] == 3).all()
 
     def test_padded_replay_rows_resolve_to_the_dummy_slot(self):
-        router = _draft_router()
+        router = _draft_router(device="cpu")
         _refresh(router, 8, 6, torch.full((6, 4), 7, dtype=torch.int32))
         _refresh(router, 4, 1, torch.full((1, 4), 3, dtype=torch.int32))
-        out = torch.zeros(8, dtype=torch.int32)
+        out = torch.zeros(8, dtype=torch.int64)
         router.draft_write_locations_uniform(
             out, cache_start=torch.zeros(4, dtype=torch.int32), num_tokens=2
         )
@@ -109,10 +125,44 @@ class TestDraftHistoryScrubTest:
         assert (out[2:].tolist()) == ([0] * 6)
 
     def test_idle_refresh_zeroes_every_row(self):
-        router = _draft_router()
+        router = _draft_router(device="cpu")
         _refresh(router, 8, 8, torch.full((8, 4), 9, dtype=torch.int32))
         _refresh(router, 8, 0, None)
         assert (router.draft_history_view().table == 0).all()
+
+
+class TestInt64DraftSlots:
+    @pytest.mark.parametrize("device", ["cpu", "npu", "cuda"])
+    def test_uniform_draft_keeps_int64_scratch_and_published_slots(self, device):
+        if device == "npu":
+            pytest.importorskip("torch_npu")
+            if not torch.npu.is_available():
+                pytest.skip("NPU unavailable")
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA unavailable")
+        router = _draft_router(device=device)
+        page = (1 << 31) // 128 + 1
+        table = torch.tensor(
+            [[page, 0, page, 0], [0] * 4, [page] * 4, [page] * 4],
+            dtype=torch.int32,
+            device=device,
+        )
+        _refresh(router, 4, 4, table)
+        published = router.stacks.decode_locations(FULL, 4, 1)
+        original = published.clone()
+        pointer = published.data_ptr()
+        starts = torch.tensor([126, 0, 512, 126], dtype=torch.int32, device=device)
+        out = torch.full((18,), -7, dtype=torch.int64, device=device)
+        result = router.draft_write_locations_uniform(out, starts, 4)
+        assert result.data_ptr() == out.data_ptr() and result.dtype == torch.int64
+        assert out.tolist() == (
+            [page * 128 + 126, page * 128 + 127]
+            + [0] * 10
+            + [page * 128 + 126, page * 128 + 127, page * 128, page * 128 + 1]
+            + [-7] * 2
+        )
+        assert published.data_ptr() == pointer
+        torch.testing.assert_close(published, original)
 
 
 class TestIdleReplayScrubTest:
@@ -123,7 +173,7 @@ class TestIdleReplayScrubTest:
     def test_idle_replay_sees_zeroed_rows(self):
         padded_bs = 4
         captured = {}
-        router = _draft_router()
+        router = _draft_router(device="cpu")
         _refresh(router, 8, 6, torch.full((6, 4), 7, dtype=torch.int32))
 
         class _Step:
@@ -157,6 +207,7 @@ class TestIdleReplayScrubTest:
             ),
             runtime_states=SimpleNamespace(
                 valid_cache_lengths=torch.zeros(8, dtype=torch.int32),
+                input_vocab_size=32,
                 vocab_size=32,
             ),
             device="cpu",

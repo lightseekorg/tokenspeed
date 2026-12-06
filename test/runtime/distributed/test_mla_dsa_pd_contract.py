@@ -81,6 +81,7 @@ def _attn_config(family: str, pd_enabled: bool):
             index_n_heads=1,
             index_k_format="fp8_scaled",
             **common,
+            indexer_logits_dtype=torch.float32,
         )
     else:
         spec = MLAConfig(**common)
@@ -90,7 +91,7 @@ def _attn_config(family: str, pd_enabled: bool):
         kv_cache_dtype=torch.bfloat16,
         context_len=1024,
         max_bs=1,
-        prefix_granularity=_P,
+        max_resident_requests=1,
         kernel_page_size=_P,
         kv_cache_quant_method="",
         pd_disaggregation_enabled=pd_enabled,

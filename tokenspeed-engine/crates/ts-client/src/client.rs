@@ -22,25 +22,27 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
 use tracing::{debug, warn};
 use ts_wire::{
+    frames::{REQUEST_ADD, REQUEST_CONTROL, REQUEST_ENCODE},
     output::{FinishDetails, PromptTopLogprobs, TopLogprobs},
-    BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineOutput, EngineRequest, RequestOutput,
-    StrOrList, TokenizedGenerateReqInput,
+    BatchTokenIDOutSlim, ControlOutput, ControlRequest, EncodeRequest, EngineOutput, EngineRequest,
+    RequestOutput, StrOrList, TokenizedGenerateReqInput,
 };
 use zeromq::{PullSocket, RouterRecvHalf, RouterSendHalf, SocketRecv, SocketSend, ZmqMessage};
 
@@ -63,8 +65,13 @@ pub struct OutputChunk {
     pub completion_tokens: i64,
     /// Prompt tokens served from the prefix cache.
     pub cached_tokens: i64,
+    /// Reasoning tokens generated so far, excluding structural markers.
+    pub reasoning_tokens: i64,
     /// Logprobs of this step's tokens; empty when not requested.
     pub output_token_logprobs: Vec<f64>,
+    /// Selected tokens' cumulative probability diagnostics, parallel to
+    /// logprobs; empty when diagnostics or logprobs were not requested.
+    pub output_token_cumulative_probs: Vec<f64>,
     /// The finish reason in full on the last chunk (the matched token, an
     /// abort's message and codes), from an engine that sends it.
     pub finish_details: Option<FinishDetails>,
@@ -81,6 +88,79 @@ pub struct OutputChunk {
     pub input_top_logprobs: Option<PromptTopLogprobs>,
     /// This step's tokens' top-k alternatives, when requested.
     pub output_top_logprobs: Option<TopLogprobs>,
+    /// Request boundaries returned once on the terminal chunk.
+    pub request_timing: Option<ts_wire::RequestTiming>,
+    /// Packed full-vocabulary rows aligned with output_ids.
+    /// A tokenless synthetic abort chunk has no rows.
+    pub output_full_vocab_topk: Vec<u8>,
+}
+
+impl OutputChunk {
+    /// Consume a wire batch into `(request_id, chunk)` rows, after validating
+    /// its columns. Each yielded chunk takes its request's buffers without
+    /// copying them; dropping the iterator releases all unconsumed rows.
+    pub fn from_batch(
+        mut batch: BatchTokenIDOutSlim,
+    ) -> std::result::Result<impl Iterator<Item = (String, Self)>, ts_wire::Error> {
+        // Keep the borrowed view's validation and compatibility rules as
+        // the single definition of a well-formed output batch.
+        drop(batch.requests()?);
+        // New columns must also update From<&RequestOutput> and extend
+        // consuming_output_rows_preserves_columns_and_transfers_prompt_buffers.
+        let rids = batch.rids.take().expect("validated request ids");
+        fn take<T: Default>(column: &mut [T], i: usize) -> T {
+            column.get_mut(i).map(std::mem::take).unwrap_or_default()
+        }
+        fn pair<A, B>(
+            values: &mut [Vec<A>],
+            ids: &mut [Vec<B>],
+            i: usize,
+        ) -> Option<(Vec<A>, Vec<B>)> {
+            let (values, ids) = (values.get_mut(i)?, ids.get_mut(i)?);
+            if values.is_empty() {
+                None
+            } else {
+                Some((std::mem::take(values), std::mem::take(ids)))
+            }
+        }
+        Ok(rids.into_iter().enumerate().map(move |(i, rid)| {
+            let reason = take(&mut batch.finished_reasons, i);
+            let chunk = Self {
+                request_timing: take(&mut batch.request_timing, i),
+                output_full_vocab_topk: take(&mut batch.output_full_vocab_topk, i).to_vec(),
+                output_ids: take(&mut batch.output_ids, i),
+                finish_reason: (!reason.is_empty()).then_some(reason),
+                prompt_tokens: batch.prompt_tokens[i],
+                completion_tokens: batch.completion_tokens[i],
+                cached_tokens: batch.cached_tokens[i],
+                reasoning_tokens: batch.reasoning_tokens.get(i).copied().unwrap_or(0),
+                output_token_logprobs: take(&mut batch.output_token_logprobs_val, i),
+                output_token_cumulative_probs: take(
+                    &mut batch.output_token_cumulative_probs_val,
+                    i,
+                ),
+                finish_details: take(&mut batch.finish_reason_details, i),
+                spec_verify_ct: batch.spec_verify_ct.get(i).copied(),
+                accept_draft_tokens: batch.accept_draft_tokens.get(i).copied().flatten(),
+                input_token_logprobs: pair(
+                    &mut batch.input_token_logprobs_val,
+                    &mut batch.input_token_logprobs_idx,
+                    i,
+                ),
+                input_top_logprobs: pair(
+                    &mut batch.input_top_logprobs_val,
+                    &mut batch.input_top_logprobs_idx,
+                    i,
+                ),
+                output_top_logprobs: pair(
+                    &mut batch.output_top_logprobs_val,
+                    &mut batch.output_top_logprobs_idx,
+                    i,
+                ),
+            };
+            (rid, chunk)
+        }))
+    }
 }
 
 impl From<&RequestOutput<'_>> for OutputChunk {
@@ -89,18 +169,22 @@ impl From<&RequestOutput<'_>> for OutputChunk {
             pair.map(|(a, b)| (a.to_vec(), b.to_vec()))
         }
         Self {
+            request_timing: row.request_timing.cloned(),
             output_ids: row.output_ids.to_vec(),
             finish_reason: row.finish_reason.map(str::to_owned),
             prompt_tokens: row.prompt_tokens,
             completion_tokens: row.completion_tokens,
             cached_tokens: row.cached_tokens,
+            reasoning_tokens: row.reasoning_tokens,
             output_token_logprobs: row.output_token_logprobs.to_vec(),
+            output_token_cumulative_probs: row.output_token_cumulative_probs.to_vec(),
             finish_details: row.finish_details.cloned(),
             spec_verify_ct: row.spec_verify_ct,
             accept_draft_tokens: row.accept_draft_tokens,
             input_token_logprobs: owned(row.input_token_logprobs),
             input_top_logprobs: owned(row.input_top_logprobs),
             output_top_logprobs: owned(row.output_top_logprobs),
+            output_full_vocab_topk: row.output_full_vocab_topk.to_vec(),
         }
     }
 }
@@ -116,6 +200,20 @@ pub struct EngineLoad {
     pub kv_active_pages: i64,
     /// KV pages in total.
     pub kv_total_pages: i64,
+    /// Resident LCM blocks, including reclaimable prefix-cache entries.
+    pub kv_used_pages: i64,
+    /// Prompt plus committed output tokens; absent on older engines.
+    pub num_resident_tokens: Option<i64>,
+    /// Pending uncached prompt work; absent on older engines.
+    pub num_waiting_uncached_tokens: Option<i64>,
+    received_at: Option<Instant>,
+}
+
+impl EngineLoad {
+    /// Reported within `max_age`.
+    fn received_within(&self, max_age: Duration) -> bool {
+        self.received_at.is_some_and(|at| at.elapsed() < max_age)
+    }
 }
 
 type StreamItem = std::result::Result<OutputChunk, StreamError>;
@@ -123,14 +221,58 @@ type StreamItem = std::result::Result<OutputChunk, StreamError>;
 struct Engine {
     info: EngineInfo,
     identity: Bytes,
-    /// This client's requests on the engine that have not finished.
+    /// This client's attached request streams on the engine.
     in_flight: AtomicUsize,
     load: Mutex<EngineLoad>,
+    /// When the client finished the group handshake: the baseline an engine
+    /// that has not reported load yet is judged from, so a just-started group
+    /// is not stale before `max_age` has passed. The client reads
+    /// registrations only after every engine is ready, so this is the group's
+    /// completion, not each engine's own registration; a straggler delays
+    /// only everyone's baseline, never resets an earlier one.
+    connected_at: Instant,
+}
+
+impl Engine {
+    /// When this engine last showed it was alive: its latest load report, or
+    /// the completed group handshake when it has not reported yet.
+    fn last_activity(&self) -> Instant {
+        lock(&self.load).received_at.unwrap_or(self.connected_at)
+    }
 }
 
 struct Pending {
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
+    // Counts from the latest output, used when the client ends the stream.
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cached_tokens: i64,
+    reasoning_tokens: i64,
+    spec_verify_ct: Option<i64>,
+}
+
+impl Pending {
+    fn abort_chunk(&self) -> OutputChunk {
+        OutputChunk {
+            output_ids: Vec::new(),
+            finish_reason: Some("abort".to_owned()),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cached_tokens: self.cached_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            output_token_logprobs: Vec::new(),
+            output_token_cumulative_probs: Vec::new(),
+            finish_details: None,
+            spec_verify_ct: self.spec_verify_ct,
+            accept_draft_tokens: None,
+            input_token_logprobs: None,
+            input_top_logprobs: None,
+            output_top_logprobs: None,
+            request_timing: None,
+            output_full_vocab_topk: Vec::new(),
+        }
+    }
 }
 
 /// A control operation awaiting every engine's reply.
@@ -151,8 +293,10 @@ struct Shared {
     controls: Mutex<HashMap<&'static str, ControlWaiter>>,
     /// Serializes the control operations of each kind.
     control_turns: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>,
-    /// Set once the engines are gone; no request is accepted after.
-    closed: Mutex<Option<StreamError>>,
+    /// The first reason the client closed, also the flag that refuses new
+    /// requests once set. A watch channel publishes it to supervisors that
+    /// would otherwise learn of the close only from a failed request.
+    closed_tx: watch::Sender<Option<StreamError>>,
     round_robin: AtomicUsize,
     runtime: Handle,
 }
@@ -164,13 +308,63 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether the engine publishes load on its output wire: every engine that
+/// serves generate requests is its replica's frontend owner, and every
+/// frontend owner reports load (an encode server reports none).
+fn publishes_load(info: &EngineInfo) -> bool {
+    info.ready.takes(REQUEST_ADD)
+}
+
+/// Record `reason` as the client's close reason unless one is already set,
+/// and return the reason the client closed with.
+fn publish_close(closed: &watch::Sender<Option<StreamError>>, reason: StreamError) -> StreamError {
+    // The first close wins; later closes arrived after every stream had
+    // already ended. `send_if_modified` stores it atomically and even when
+    // nobody is subscribed yet: `send` would drop the reason a supervisor
+    // subscribing later must still see.
+    closed.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(reason.clone());
+        true
+    });
+    // This call stored a reason, or an earlier close had already stored one.
+    closed.borrow().clone().expect("a close was just published")
+}
+
 impl Shared {
     fn closed(&self) -> Option<StreamError> {
-        lock(&self.closed).clone()
+        self.closed_tx.borrow().clone()
+    }
+
+    /// Every engine takes requests of type `kind`.
+    fn require(&self, kind: &str) -> Result<()> {
+        match self
+            .engines
+            .iter()
+            .find(|engine| !engine.info.ready.takes(kind))
+        {
+            Some(engine) => Err(Error::InvalidRequest(format!(
+                "engine {} takes {:?} requests, not {kind:?}",
+                engine.info.index, engine.info.ready.request_types
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn route(&self, request: &TokenizedGenerateReqInput) -> Result<usize> {
         let count = self.engines.len();
+        let pinned = |rank: i64| {
+            usize::try_from(rank)
+                .ok()
+                .filter(|rank| *rank < count)
+                .ok_or_else(|| {
+                    Error::InvalidRequest(format!(
+                        "data_parallel_rank {rank} is outside 0..{count}"
+                    ))
+                })
+        };
         match self.routing {
             Routing::BootstrapRoom => {
                 let room = request.bootstrap_room.ok_or_else(|| {
@@ -178,18 +372,14 @@ impl Shared {
                         "disaggregated serving needs a bootstrap_room on every request".to_owned(),
                     )
                 })?;
-                Ok((room % count as u64) as usize)
+                match request.data_parallel_rank {
+                    Some(rank) => pinned(rank),
+                    None => Ok((room % count as u64) as usize),
+                }
             }
             Routing::Aggregated(policy) => {
                 if let Some(rank) = request.data_parallel_rank {
-                    return usize::try_from(rank)
-                        .ok()
-                        .filter(|rank| *rank < count)
-                        .ok_or_else(|| {
-                            Error::InvalidRequest(format!(
-                                "data_parallel_rank {rank} is outside 0..{count}"
-                            ))
-                        });
+                    return pinned(rank);
                 }
                 let start = self.round_robin.fetch_add(1, Ordering::Relaxed) % count;
                 Ok(match policy {
@@ -231,16 +421,32 @@ impl Shared {
         }
     }
 
-    /// Stop tracking a request; returns its engine if it was in flight.
-    fn forget(&self, rid: &str) -> Option<usize> {
-        let pending = lock(&self.requests).remove(rid)?;
+    /// Remove only this admission. A finished stream can outlive its map
+    /// entry, and must never remove a later request using the same id.
+    fn forget(&self, rid: &str, tx: &mpsc::UnboundedSender<StreamItem>) -> Option<Pending> {
+        let mut requests = lock(&self.requests);
+        if !requests.get(rid)?.tx.same_channel(tx) {
+            return None;
+        }
+        let pending = requests.remove(rid).expect("matched above");
         self.engines[pending.engine]
             .in_flight
             .fetch_sub(1, Ordering::Relaxed);
-        Some(pending.engine)
+        Some(pending)
     }
 
-    fn dispatch(&self, batch: &BatchTokenIDOutSlim) {
+    /// Send the abort and return the original sender for matching the request.
+    async fn send_abort(&self, rid: &str) -> Result<Option<mpsc::UnboundedSender<StreamItem>>> {
+        let (engine, tx) = match lock(&self.requests).get(rid) {
+            Some(pending) => (pending.engine, pending.tx.clone()),
+            None => return Ok(None),
+        };
+        let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
+        self.send(engine, frames).await?;
+        Ok(Some(tx))
+    }
+
+    fn dispatch(&self, batch: BatchTokenIDOutSlim) {
         let slot = batch
             .engine_index
             .checked_sub(i64::from(self.first_engine_index))
@@ -253,6 +459,10 @@ impl Shared {
                     num_waiting: batch.num_waiting,
                     kv_active_pages: batch.kv_active_pages,
                     kv_total_pages: batch.kv_total_pages,
+                    kv_used_pages: batch.kv_used_pages,
+                    num_resident_tokens: batch.num_resident_tokens,
+                    num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
+                    received_at: Some(Instant::now()),
                 };
             }
             None => debug!(
@@ -261,30 +471,43 @@ impl Shared {
             ),
         }
 
-        let rows = match batch.requests() {
+        let mut rows = match OutputChunk::from_batch(batch) {
             Ok(rows) => rows,
             Err(error) => {
                 warn!(%error, "dropping a malformed output batch");
                 return;
             }
         };
+        // Keep discarded and unconsumed rows outside the map guard's
+        // lifetime, including on unwind. Cancelled rows can own large arrays.
+        let mut discarded = Vec::new();
         let mut requests = lock(&self.requests);
-        for row in rows {
-            let Some(pending) = requests.get(row.rid) else {
+        for (rid, chunk) in rows.by_ref() {
+            let Some(pending) = requests.get_mut(&rid) else {
                 // Cancelled while its output was in flight.
-                debug!(rid = row.rid, "output for a request that is not in flight");
+                debug!(rid, "output for a request that is not in flight");
+                discarded.push(Ok(chunk));
                 continue;
             };
             // A closed receiver means the stream is being dropped; its drop
             // forgets the request.
-            let _ = pending.tx.send(Ok(OutputChunk::from(&row)));
-            if row.finish_reason.is_some() {
-                let pending = requests.remove(row.rid).expect("present above");
+            let finished = chunk.finish_reason.is_some();
+            pending.prompt_tokens = chunk.prompt_tokens;
+            pending.completion_tokens = chunk.completion_tokens;
+            pending.cached_tokens = chunk.cached_tokens;
+            pending.reasoning_tokens = chunk.reasoning_tokens;
+            pending.spec_verify_ct = chunk.spec_verify_ct;
+            if let Err(error) = pending.tx.send(Ok(chunk)) {
+                discarded.push(error.0);
+            }
+            if finished {
+                let pending = requests.remove(&rid).expect("present above");
                 self.engines[pending.engine]
                     .in_flight
                     .fetch_sub(1, Ordering::Relaxed);
             }
         }
+        drop(requests);
     }
 
     fn dispatch_control(&self, output: ControlOutput) {
@@ -303,7 +526,9 @@ impl Shared {
 
     /// End every stream and refuse new requests.
     fn close(&self, reason: StreamError) {
-        lock(&self.closed).get_or_insert_with(|| reason.clone());
+        // Every stream ends with the first close reason, even when a second
+        // close reaches this point before the drain.
+        let reason = publish_close(&self.closed_tx, reason);
         // Dropping a waiter ends its operation with the reason.
         lock(&self.controls).clear();
         let drained: Vec<Pending> = lock(&self.requests).drain().map(|(_, p)| p).collect();
@@ -318,8 +543,8 @@ impl Shared {
 
 /// A connection to one engine group: every attention-DP rank's engine.
 ///
-/// Dropping the client ends every open stream with
-/// [`StreamError::ClientClosed`].
+/// Dropping the client closes it with [`StreamError::ClientClosed`], unless
+/// it closed earlier.
 pub struct EngineClient {
     shared: Arc<Shared>,
     tasks: Vec<JoinHandle<()>>,
@@ -356,6 +581,9 @@ impl ClientListener {
         let config = self.config;
         let connected = handshake::accept(self.bound, &config).await?;
         let (input, input_recv) = connected.input.split();
+        // One instant for the whole group: the no-report baseline is the
+        // handshake's completion, not each map entry's own sampling.
+        let connected_at = Instant::now();
         let engines = connected
             .engines
             .into_iter()
@@ -364,8 +592,10 @@ impl ClientListener {
                 info,
                 in_flight: AtomicUsize::new(0),
                 load: Mutex::new(EngineLoad::default()),
+                connected_at,
             })
             .collect();
+        let (closed_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
             engines,
             first_engine_index: config.first_engine_index,
@@ -375,7 +605,7 @@ impl ClientListener {
             requests: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             control_turns: Mutex::new(HashMap::new()),
-            closed: Mutex::new(None),
+            closed_tx,
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
         });
@@ -404,7 +634,70 @@ impl EngineClient {
         self.shared.engines.iter().map(|e| *lock(&e.load)).collect()
     }
 
-    /// This client's unfinished requests per engine, in index order.
+    /// A complete set of reported loads, keyed by attention-DP rank.
+    /// Missing capacity or an expired report makes the whole set unavailable.
+    pub fn fresh_loads(&self, max_age: Duration) -> Vec<(i64, EngineLoad)> {
+        self.shared
+            .engines
+            .iter()
+            .map(|engine| {
+                let load = *lock(&engine.load);
+                (load.kv_total_pages > 0 && load.received_within(max_age))
+                    .then_some((engine.info.ready.data_parallel_rank, load))
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+
+    /// The generate-serving engines that have shown no sign of life within
+    /// `max_age`, by engine index: the ones a supervisor may treat as gone.
+    /// An engine that has not reported yet is judged from the completed group
+    /// handshake, so a worker that just started is not named until `max_age`
+    /// has passed; a rank that dies before its first report is still named
+    /// then, and is absent from both this set and `fresh_loads` during the
+    /// grace. This is not [`Self::fresh_loads`] inverted:
+    /// that set also requires capacity and is complete or empty as a whole,
+    /// and it is keyed by attention-DP rank (an engine index is
+    /// `first_engine_index` plus that rank).
+    ///
+    /// An ordinary peer EOF leaves no event: the output socket drops that
+    /// peer from its queue silently, so a rank whose process disappears may
+    /// close nothing in [`Self::wait_closed`], and its silence is the only
+    /// evidence. An abnormal peer read error or reset can still fail the
+    /// output socket and close the client.
+    ///
+    /// Only ages are judged: a report's for an engine that has reported, the
+    /// completed handshake's for one that has not. An idle engine reports
+    /// about once a second, so a bound below that names healthy idle engines;
+    /// a round publishes its report at the end and blocks for a weight load,
+    /// a memory release or resume, or a forward longer than `max_age`. The
+    /// client cannot see such an operation, so a caller that may run one must
+    /// keep `max_age` above its worst case instead of withdrawing on the
+    /// first sample; a rank blocked that way cannot be told from a dead one.
+    /// A quiet subset while other engines keep reporting points at those
+    /// engines, and is the case this method exists for. The whole group quiet
+    /// at once is ambiguous: it is more likely a blocked group than every
+    /// rank dying together, so withdraw on an all-stale set only when the
+    /// caller knows it asked for no blocking operation.
+    /// The result is advisory and recoverable: a later report clears an
+    /// engine, and after the client closes no reports arrive, so every engine
+    /// eventually becomes stale. Routing keeps selecting a stale engine
+    /// until the caller acts. An encode server publishes no load and is left
+    /// out, so a killed one is reported by neither this nor
+    /// [`Self::wait_closed`].
+    pub fn stale_engines(&self, max_age: Duration) -> Vec<u16> {
+        self.shared
+            .engines
+            .iter()
+            .filter(|engine| publishes_load(&engine.info))
+            .filter(|engine| engine.last_activity().elapsed() >= max_age)
+            .map(|engine| engine.info.index)
+            .collect()
+    }
+
+    /// This client's attached request streams per engine, in index order.
+    /// `abort` and `cancel` decrease this count when they detach a stream.
+    /// Engine load reports track the engine's own requests and resources.
     pub fn in_flight(&self) -> Vec<usize> {
         self.shared
             .engines
@@ -413,11 +706,58 @@ impl EngineClient {
             .collect()
     }
 
+    /// A future that resolves when this client closes, with the reason.
+    ///
+    /// A client closes permanently the first time the engine group cannot
+    /// serve: an engine announced its shutdown, the output socket failed, or
+    /// the client was dropped. Every request submitted after that fails with
+    /// [`Error::Unavailable`]. A supervisor uses this to withdraw the worker
+    /// as soon as the engines are gone, instead of waiting for the engine
+    /// process to exit or for a request to discover the closure.
+    ///
+    /// The reason is the one from the first close; later closes do not change
+    /// it. A close before this call is remembered, and every waiter sees the
+    /// same reason.
+    ///
+    /// The future owns its subscription, so it does not borrow the client: a
+    /// supervisor may drop its last handle and still observe the
+    /// [`StreamError::ClientClosed`] that the drop publishes.
+    ///
+    /// This misses a rank that disappears without announcing it; see
+    /// [`Self::stale_engines`] for that case.
+    pub fn wait_closed(&self) -> impl Future<Output = StreamError> + Send + 'static {
+        let mut closed = self.shared.closed_tx.subscribe();
+        async move {
+            loop {
+                // Clone out of the watch guard before awaiting: the guard is
+                // not `Send`, and `changed` may yield.
+                let current = closed.borrow().clone();
+                if let Some(reason) = current {
+                    return reason;
+                }
+                closed
+                    .changed()
+                    .await
+                    .expect("the client's close sender vanished without publishing a reason");
+            }
+        }
+    }
+
+    /// Why this client is closed, if it is.
+    ///
+    /// This is the non-blocking form of [`Self::wait_closed`]: a supervisor
+    /// checks it when it already has to make a shutdown decision, such as
+    /// choosing how long to let the engine process exit before killing it.
+    pub fn closed(&self) -> Option<StreamError> {
+        self.shared.closed()
+    }
+
     /// Submit a request and return its output stream.
     ///
-    /// The request's `rid` must be a single string, unique among requests
-    /// in flight. Dropping the stream before its last chunk aborts the
-    /// request on the engine.
+    /// The request's `rid` must be a single string. Use a fresh id for every
+    /// submission: the wire cannot distinguish late outputs or aborts for
+    /// a reused id. Dropping the stream before its last chunk sends a
+    /// best-effort abort to the engine.
     pub async fn generate(&self, request: TokenizedGenerateReqInput) -> Result<RequestStream> {
         let rid = match &request.rid {
             Some(StrOrList::One(rid)) => rid.clone(),
@@ -430,76 +770,168 @@ impl EngineClient {
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
+        self.shared.require(REQUEST_ADD)?;
         let engine = self.shared.route(&request)?;
+        debug!(rid, engine, routing = ?self.shared.routing, bootstrap_room = request.bootstrap_room, "generate request routed");
         let (tx, rx) = mpsc::unbounded_channel();
+        let stream = RequestStream {
+            shared: self.shared.clone(),
+            rid: rid.clone(),
+            tx: tx.downgrade(),
+            rx,
+            done: false,
+        };
+        let pending = Pending {
+            engine,
+            tx,
+            prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            spec_verify_ct: None,
+        };
         {
             // Register before sending: outputs can arrive before `send`
             // returns.
             let mut requests = lock(&self.shared.requests);
+            if let Some(reason) = self.shared.closed() {
+                return Err(Error::Unavailable(reason));
+            }
             if requests.contains_key(&rid) {
                 return Err(Error::DuplicateRequestId(rid));
             }
-            requests.insert(rid.clone(), Pending { engine, tx });
+            requests.insert(rid.clone(), pending);
+            self.shared.engines[engine]
+                .in_flight
+                .fetch_add(1, Ordering::Relaxed);
         }
-        self.shared.engines[engine]
-            .in_flight
-            .fetch_add(1, Ordering::Relaxed);
         let frames = EngineRequest::Add(Box::new(request)).to_frames();
-        if let Err(error) = self.shared.send(engine, frames).await {
-            self.shared.forget(&rid);
-            return Err(error);
-        }
-        Ok(RequestStream {
-            shared: self.shared.clone(),
-            rid,
-            rx,
-            done: false,
-        })
+        // The stream owns the registration across this await, including a
+        // failed send or a caller dropping the submission future.
+        self.shared.send(engine, frames).await?;
+        Ok(stream)
     }
 
     /// Run a control operation on every engine and return their replies,
     /// one per engine, in arrival order. Operations of one kind run one at
     /// a time; some (a `wait` pause, a weight load) answer only when done,
-    /// so callers bound the wait themselves.
+    /// so callers bound the wait themselves. An engine that takes no control
+    /// operations (an EPD encode server) refuses the call before it is sent:
+    /// it would answer none. Once dispatched, cancellation stops only the caller
+    /// waiting; the operation retains its turn until all replies arrive or the
+    /// connection closes. A send failure closes the connection because a partial
+    /// broadcast cannot be safely correlated with subsequent operations.
     pub async fn control(&self, request: ControlRequest) -> Result<Vec<ControlOutput>> {
+        self.shared.require(REQUEST_CONTROL)?;
         let tag = request.reply_tag();
         let turn = lock(&self.shared.control_turns)
             .entry(tag)
             .or_default()
             .clone();
-        let _turn = turn.lock().await;
+        let turn = turn.lock_owned().await;
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
-        let (done, replies) = oneshot::channel();
-        lock(&self.shared.controls).insert(
-            tag,
-            ControlWaiter {
-                replies: Vec::new(),
-                done,
-            },
-        );
-        let frames = EngineRequest::Control(Box::new(request)).to_frames();
-        for engine in 0..self.shared.engines.len() {
-            if let Err(error) = self.shared.send(engine, frames.clone()).await {
-                lock(&self.shared.controls).remove(tag);
-                return Err(error);
+        let shared = self.shared.clone();
+        // Replies have no operation id. The dispatched operation owns the turn
+        // until every reply arrives, even when the caller drops its future.
+        // Keep it on the client's runtime even if a caller uses another one.
+        let operation = self.shared.runtime.spawn(async move {
+            let _turn = turn;
+            let (done, replies) = oneshot::channel();
+            {
+                let mut controls = lock(&shared.controls);
+                // The client can close after the caller yields to this task.
+                // Serialize registration with close() clearing the waiters.
+                if let Some(reason) = shared.closed() {
+                    return Err(Error::Unavailable(reason));
+                }
+                controls.insert(
+                    tag,
+                    ControlWaiter {
+                        replies: Vec::new(),
+                        done,
+                    },
+                );
             }
-        }
-        replies.await.map_err(|_| {
-            Error::Unavailable(self.shared.closed().unwrap_or(StreamError::ClientClosed))
+            let frames = EngineRequest::Control(Box::new(request)).to_frames();
+            for engine in 0..shared.engines.len() {
+                if let Err(error) = shared.send(engine, frames.clone()).await {
+                    // Close on every send failure, including the first engine:
+                    // a timed-out send may still deliver frames, so we cannot
+                    // safely attribute late replies to another operation.
+                    shared.close(StreamError::Transport(error.to_string()));
+                    return Err(error);
+                }
+            }
+            replies.await.map_err(|_| {
+                Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
+            })
+        });
+        operation.await.unwrap_or_else(|error| {
+            let reason = StreamError::Transport(format!("control operation failed: {error}"));
+            self.shared.close(reason.clone());
+            Err(Error::Unavailable(reason))
         })
     }
 
-    /// Ask the engine to abort a request. Its stream then ends with an
-    /// `"abort"` chunk. Returns `false` if the request is not in flight.
+    /// Send an EPD encode server an item to embed. Nothing answers: the
+    /// embedding reaches the prefill ranks waiting under the request's room
+    /// over the transfer engine. Requests go to the engines in turn.
+    pub async fn encode(&self, request: EncodeRequest) -> Result<()> {
+        if let Some(reason) = self.shared.closed() {
+            return Err(Error::Unavailable(reason));
+        }
+        self.shared.require(REQUEST_ENCODE)?;
+        let engine =
+            self.shared.round_robin.fetch_add(1, Ordering::Relaxed) % self.shared.engines.len();
+        let frames = EngineRequest::Encode(Box::new(request)).to_frames();
+        self.shared.send(engine, frames).await
+    }
+
+    /// Send the wire abort and end the local stream with an `"abort"` chunk
+    /// after any queued outputs. The chunk carries the latest reported token
+    /// counts and verify rounds. Before the first output, it uses the submitted
+    /// prompt length.
+    ///
+    /// Returns `true` if the abort was sent and `false` if no request was in
+    /// flight. A concurrent terminal result takes precedence if it arrives
+    /// before local detachment. A failed or interrupted send leaves any still
+    /// active stream attached for retry. Use a fresh id for each submission.
     pub async fn abort(&self, rid: &str) -> Result<bool> {
-        let engine = match lock(&self.shared.requests).get(rid) {
-            Some(pending) => pending.engine,
-            None => return Ok(false),
+        let Some(tx) = self.shared.send_abort(rid).await? else {
+            return Ok(false);
         };
-        let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
-        self.shared.send(engine, frames).await?;
+        if let Some(pending) = self.shared.forget(rid, &tx) {
+            let _ = pending.tx.send(Ok(pending.abort_chunk()));
+        }
+        Ok(true)
+    }
+
+    /// Send an ordinary abort and end this client's stream with
+    /// [`StreamError::Cancelled`], after any outputs already queued.
+    /// Returns `true` only if this call closed the stream; `false` if no
+    /// request was in flight or a finish, error or another cancel won.
+    ///
+    /// A failed send or a dropped cancel future leaves the stream attached
+    /// (unless it ended independently), so cancellation can be retried.
+    /// The engine may already have received the abort in either case.
+    /// Success is local closure, not an engine/cache/transfer retirement
+    /// fence. Use a fresh request id for any subsequent submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Zmq`] for an abort-send socket failure or
+    /// [`Error::SendTimeout`] when sending exceeds the configured deadline.
+    /// The stream remains attached for retry unless it ended independently.
+    pub async fn cancel(&self, rid: &str) -> Result<bool> {
+        let Some(tx) = self.shared.send_abort(rid).await? else {
+            return Ok(false);
+        };
+        let Some(pending) = self.shared.forget(rid, &tx) else {
+            return Ok(false);
+        };
+        let _ = pending.tx.send(Err(StreamError::Cancelled));
         Ok(true)
     }
 }
@@ -517,6 +949,8 @@ impl Drop for EngineClient {
 pub struct RequestStream {
     shared: Arc<Shared>,
     rid: String,
+    /// Admission identity without keeping the output channel open.
+    tx: mpsc::WeakUnboundedSender<StreamItem>,
     rx: mpsc::UnboundedReceiver<StreamItem>,
     done: bool,
 }
@@ -547,14 +981,17 @@ impl Drop for RequestStream {
         if self.done {
             return;
         }
-        let Some(engine) = self.shared.forget(&self.rid) else {
+        let Some(tx) = self.tx.upgrade() else {
+            return;
+        };
+        let Some(pending) = self.shared.forget(&self.rid, &tx) else {
             return;
         };
         let shared = self.shared.clone();
         let frames = EngineRequest::Abort(vec![self.rid.clone()]).to_frames();
         let rid = self.rid.clone();
         self.shared.runtime.spawn(async move {
-            if let Err(error) = shared.send(engine, frames).await {
+            if let Err(error) = shared.send(pending.engine, frames).await {
                 warn!(rid, %error, "failed to abort a dropped request");
             }
         });
@@ -566,16 +1003,26 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
         let message = match output.recv().await {
             Ok(message) => message,
             Err(error) => {
-                // A peer error here is an engine's output connection
-                // breaking, as when the process is killed.
+                // An ordinary peer EOF is not reported: a PULL socket drops
+                // that peer from its queue silently, so a rank that
+                // disappeared may show only as silence (see
+                // `EngineClient::stale_engines`). A peer read error does
+                // surface here and closes the client.
                 warn!(%error, "output socket failed");
                 shared.close(StreamError::Transport(error.to_string()));
                 return;
             }
         };
         match EngineOutput::from_frames(&message.into_vec()) {
-            Ok(EngineOutput::Batch(batch)) => shared.dispatch(&batch),
+            Ok(EngineOutput::Batch(batch)) => shared.dispatch(*batch),
             Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
+            // This client sends no control calls.
+            Ok(EngineOutput::ControlReply(reply)) => {
+                warn!(
+                    call_id = reply.call_id,
+                    "dropping a reply to a call this client never made"
+                )
+            }
             Ok(EngineOutput::Dead) => {
                 warn!("an engine shut down");
                 shared.close(StreamError::EngineDead);
@@ -600,5 +1047,90 @@ async fn drain_input(mut input: RouterRecvHalf) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reason a client publishes is its first, whatever closes later.
+    #[test]
+    fn the_first_close_reason_is_the_one_kept() {
+        let (closed, _) = watch::channel(None);
+        assert_eq!(
+            publish_close(&closed, StreamError::EngineDead),
+            StreamError::EngineDead
+        );
+        assert_eq!(
+            publish_close(&closed, StreamError::ClientClosed),
+            StreamError::EngineDead
+        );
+        assert_eq!(*closed.borrow(), Some(StreamError::EngineDead));
+    }
+
+    /// A close that drains a stream after another close already published
+    /// ends it with the first close's reason, not its own: a submission that
+    /// raced the earlier drain still learns the reason the client closed for.
+    #[tokio::test]
+    async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+        use ts_wire::EngineCoreReadyResponse;
+        use zeromq::{RouterSocket, Socket};
+
+        let socket = RouterSocket::new();
+        let (input, _input_recv) = socket.split();
+        let (closed_tx, _) = watch::channel(None);
+        let shared = Shared {
+            engines: vec![Engine {
+                info: EngineInfo {
+                    index: 7,
+                    ready: EngineCoreReadyResponse::default(),
+                },
+                identity: Bytes::new(),
+                in_flight: AtomicUsize::new(0),
+                load: Mutex::new(EngineLoad::default()),
+                connected_at: Instant::now(),
+            }],
+            first_engine_index: 7,
+            routing: Routing::Aggregated(LoadBalance::RoundRobin),
+            send_timeout: Duration::from_secs(5),
+            input,
+            requests: Mutex::new(HashMap::new()),
+            controls: Mutex::new(HashMap::new()),
+            control_turns: Mutex::new(HashMap::new()),
+            closed_tx,
+            round_robin: AtomicUsize::new(0),
+            runtime: Handle::current(),
+        };
+        shared.close(StreamError::EngineDead);
+
+        // A submission that passed its closed check before the first close
+        // can land in `requests` after that close drained them.
+        let (tx, mut stream) = mpsc::unbounded_channel();
+        shared.engines[0].in_flight.fetch_add(1, Ordering::Relaxed);
+        lock(&shared.requests).insert(
+            "racing".to_owned(),
+            Pending {
+                engine: 0,
+                tx,
+                prompt_tokens: 3,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
+                spec_verify_ct: None,
+            },
+        );
+
+        shared.close(StreamError::ClientClosed);
+
+        let ended = stream
+            .recv()
+            .await
+            .expect("the later close ends the stream");
+        let Err(reason) = ended else {
+            panic!("the stream ended with output, not a close reason");
+        };
+        assert_eq!(reason, StreamError::EngineDead);
+        assert_eq!(shared.engines[0].in_flight.load(Ordering::Relaxed), 0);
     }
 }

@@ -28,8 +28,10 @@
 use bytes::Bytes;
 use ts_wire::{
     control::{
-        FlushCacheReqOutput, GetInternalStateReqOutput, PauseSchedulerReqInput, ProfileReq,
-        UpdateWeightsFromDistributedReqInput, PROFILE_START,
+        FlushCacheReqOutput, GetAdmissionReqOutput, GetInternalStateReqOutput,
+        GetSharedPrefixPublicationReqInput, GetSharedPrefixPublicationReqOutput,
+        PauseSchedulerReqInput, ProfileReq, UpdateWeightsFromDistributedReqInput,
+        UpdateWeightsFromMooncakeReqInput, PROFILE_START,
     },
     decode_frames, encode_frames,
     handshake::STATUS_HELLO,
@@ -158,6 +160,7 @@ fn generate_text() {
     check_add(
         "generate_text",
         TokenizedGenerateReqInput {
+            return_full_vocab_topk: false,
             rid: Some(StrOrList::One(s("r-text"))),
             http_worker_ipc: Some(s("ipc:///tmp/worker")),
             input_text: Some(s("héllo wörld")),
@@ -193,6 +196,11 @@ fn generate_text() {
             multimodal_inputs: None,
             validation_error: Some(s("rejected")),
             data_parallel_rank: Some(1),
+            cache_session_id: Some(s("cache-session")),
+            cache_group_id: Some(s("cache-group")),
+            shared_prefix_tokens: vec![1, 3],
+            peer_holder: Some(s("10.0.0.2:7100")),
+            peer_expected_tokens: Some(128),
         },
     );
 }
@@ -354,6 +362,24 @@ fn check_control_output(name: &str, expected: ControlOutput) {
 #[test]
 fn control_requests() {
     check_control(
+        "control_update_mooncake",
+        ControlRequest::UpdateWeightsFromMooncake(UpdateWeightsFromMooncakeReqInput {
+            rid: None,
+            http_worker_ipc: None,
+            version: 7,
+            flush_cache: true,
+            weight_version: Some(s("7")),
+            snapshot: Some(Value::Map(vec![
+                ("format_version".into(), int(1)),
+                ("version".into(), int(7)),
+                (
+                    "publishers".into(),
+                    Value::Array(vec![Value::Map(vec![("key".into(), "weights/7".into())])]),
+                ),
+            ])),
+        }),
+    );
+    check_control(
         "control_pause",
         ControlRequest::PauseScheduler(PauseSchedulerReqInput {
             rid: None,
@@ -437,6 +463,9 @@ fn output_slim() {
         num_waiting: 2,
         kv_active_pages: 1000,
         kv_total_pages: 4096,
+        kv_used_pages: 1500,
+        num_resident_tokens: Some(5_000_000_000),
+        num_waiting_uncached_tokens: Some(3_000_000_000),
         ..no_tail()
     };
     let frames = fixture("output_slim");
@@ -456,6 +485,8 @@ fn output_slim() {
         ("a", &[1, 2][..], None)
     );
     assert_eq!(rows[0].output_token_logprobs, [-0.5, -1.25]);
+    assert!(rows[0].output_token_cumulative_probs.is_empty());
+    assert_eq!(rows[0].reasoning_tokens, 0);
     assert_eq!(
         (rows[1].finish_reason, rows[1].completion_tokens),
         (Some("stop"), 9)
@@ -493,6 +524,7 @@ fn output_from_an_older_producer_defaults_the_load_tail() {
 /// A batch whose required columns are empty and whose tail is the default.
 fn no_tail() -> BatchTokenIDOutSlim {
     BatchTokenIDOutSlim {
+        output_full_vocab_topk: Vec::new(),
         rids: None,
         output_ids: vec![],
         finished_reasons: vec![],
@@ -501,12 +533,18 @@ fn no_tail() -> BatchTokenIDOutSlim {
         cached_tokens: vec![],
         output_token_logprobs_val: vec![],
         output_token_logprobs_idx: vec![],
+        output_token_cumulative_probs_val: vec![],
+        reasoning_tokens: vec![],
+        num_resident_tokens: None,
+        num_waiting_uncached_tokens: None,
+        request_timing: vec![],
         engine_index: 0,
         num_running: 0,
         num_waiting: 0,
         kv_active_pages: 0,
         kv_total_pages: 0,
         finish_reason_details: vec![],
+        kv_used_pages: 0,
         spec_verify_ct: vec![],
         accept_draft_tokens: vec![],
         input_token_logprobs_val: vec![],
@@ -560,6 +598,8 @@ fn output_slim_tail() {
         input_top_logprobs_idx: vec![vec![None, Some(vec![9, 2]), Some(vec![4, 3])], vec![]],
         output_top_logprobs_val: vec![vec![vec![-0.25, -3.0]], vec![]],
         output_top_logprobs_idx: vec![vec![vec![7, 1]], vec![]],
+        output_token_cumulative_probs_val: vec![vec![0.75], vec![]],
+        reasoning_tokens: vec![1, 0],
         ..no_tail()
     };
     let frames = fixture("output_slim_tail");
@@ -574,6 +614,14 @@ fn output_slim_tail() {
     let rows: Vec<_> = expected.requests().unwrap().collect();
     assert_eq!(rows[0].spec_verify_ct, Some(2));
     assert_eq!(rows[0].accept_draft_tokens, Some(1.5));
+    assert_eq!(rows[0].output_token_cumulative_probs, [0.75]);
+    assert!(rows[1].output_token_cumulative_probs.is_empty());
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.reasoning_tokens)
+            .collect::<Vec<_>>(),
+        [1, 0]
+    );
     assert_eq!(
         rows[0].input_token_logprobs,
         Some((&[None, Some(-1.0), Some(-2.5)][..], &[1, 2, 3][..]))
@@ -591,6 +639,16 @@ fn ragged_output_columns_are_rejected() {
     batch.cached_tokens.pop();
     let error = batch.requests().err().unwrap();
     assert!(error.to_string().contains("cached_tokens"), "{error}");
+}
+
+#[test]
+fn cumulative_probabilities_reject_ragged_request_and_token_rows() {
+    let mut batch: BatchTokenIDOutSlim = decode_frames(&fixture("output_slim_tail")).unwrap();
+    batch.output_token_cumulative_probs_val.pop();
+    assert!(batch.requests().is_err());
+    batch.output_token_cumulative_probs_val.push(vec![]);
+    batch.output_token_cumulative_probs_val[0].push(1.0);
+    assert!(batch.requests().is_err());
 }
 
 #[test]
@@ -612,6 +670,7 @@ fn handshake_hello() {
             local: Some(true),
             headless: Some(false),
             parallel_config_hash: Some(s("abc")),
+            engine_count: Some(2),
         },
     );
 }
@@ -666,6 +725,215 @@ fn handshake_ready_response() {
                 ("publisher".into(), "zmq".into()),
                 ("topic".into(), "".into()),
             ])),
+            request_types: vec![s("add"), s("abort"), s("control")],
+            positional_layouts: Dict(vec![(
+                s("ControlReplySlim"),
+                vec![s("call_id"), s("success")],
+            )]),
+            disaggregation_mode: Some(s("prefill")),
+            bootstrap_host: Some(s("10.0.0.7")),
+            bootstrap_port: Some(8998),
+            model_type: Some(s("qwen3_5")),
+            architectures: vec![s("Qwen3_5ForConditionalGeneration")],
+            mrope_positions: Some(true),
+            spatial_merge_size: Some(2),
+            image_token_id: Some(248056),
+            video_token_id: Some(248057),
+            output_vocab_size: Some(248000),
         },
     );
+}
+
+#[test]
+fn admission_cache_group_contract_defaults_for_an_older_engine() {
+    let frames = fixture("control_output_admission");
+    let expected = GetAdmissionReqOutput {
+        rid: None,
+        http_worker_ipc: None,
+        success: true,
+        dp_rank: 2,
+        contract_version: 1,
+        free_slots: 7,
+        total_slots: 8,
+        available_blocks: 29,
+        total_blocks: 32,
+        host_free_blocks: 40,
+        host_total_blocks: 64,
+        retracted: 3,
+        waiting: 4,
+        max_tokens: 8192,
+        capacity_token_step: 1024,
+        capacity_blocks: vec![1, 2, 3, 4],
+        cache_group_contract: 1,
+        shared_prefix_publication_contract: 1,
+        shared_prefix_storage_enabled: true,
+    };
+    check("control_output_admission", expected.clone());
+    let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
+        panic!("control messages must be arrays");
+    };
+    assert_eq!(fields.pop(), Some(Value::from(true)));
+    assert_eq!(fields.pop(), Some(Value::from(1_i64)));
+    assert_eq!(fields.pop(), Some(Value::from(1_i64)));
+    let legacy_frames = encode_frames(&Value::Array(fields));
+    let legacy = decode_frames::<GetAdmissionReqOutput>(&legacy_frames).unwrap();
+    assert_eq!(
+        legacy,
+        GetAdmissionReqOutput {
+            cache_group_contract: 0,
+            shared_prefix_publication_contract: 0,
+            shared_prefix_storage_enabled: false,
+            ..expected
+        }
+    );
+}
+
+#[test]
+fn generate_from_an_older_client_preserves_session_and_tokens() {
+    let frames = fixture("generate_text");
+    let original = EngineRequest::from_frames(&frames).unwrap();
+    let EngineRequest::Add(mut expected) = original else {
+        panic!("expected an ADD request");
+    };
+    let Value::Array(mut fields) = decode_frames::<Value>(&frames[1..]).unwrap() else {
+        panic!("generate messages must be arrays");
+    };
+    assert_eq!(fields.pop(), Some(Value::from(false)));
+    assert_eq!(fields.pop(), Some(Value::from(128)));
+    expected.peer_expected_tokens = None;
+    assert_eq!(fields.pop(), Some(Value::from("10.0.0.2:7100")));
+    expected.peer_holder = None;
+    assert_eq!(
+        fields.pop(),
+        Some(Value::Array(vec![Value::from(1), Value::from(3)]))
+    );
+    expected.shared_prefix_tokens.clear();
+    assert_eq!(fields.pop(), Some(Value::from("cache-group")));
+    expected.cache_group_id = None;
+    let mut legacy_frames = vec![frames[0].clone()];
+    legacy_frames.extend(encode_frames(&Value::Array(fields)));
+    assert_eq!(
+        EngineRequest::from_frames(&legacy_frames).unwrap(),
+        EngineRequest::Add(expected)
+    );
+}
+
+#[test]
+fn shared_prefix_publication_nonce_rank_and_namespace_cross_python_wire() {
+    check_control(
+        "control_shared_prefix_publication",
+        ControlRequest::GetSharedPrefixPublication(GetSharedPrefixPublicationReqInput {
+            rid: None,
+            http_worker_ipc: None,
+            query_id: s("nonce-7"),
+            input_ids: vec![1, 2, 3],
+            max_prefix_tokens: 2,
+        }),
+    );
+    check_control_output(
+        "control_output_shared_prefix_publication",
+        ControlOutput::GetSharedPrefixPublication(GetSharedPrefixPublicationReqOutput {
+            rid: None,
+            http_worker_ipc: None,
+            success: true,
+            message: String::new(),
+            query_id: s("nonce-7"),
+            dp_rank: 2,
+            status: s("published"),
+            confirmed_prefix_tokens: 2,
+            storage_namespace: s("deployment-v1"),
+            cache_epoch: 7,
+        }),
+    );
+}
+
+#[test]
+fn output_without_request_timing_preserves_the_existing_load_tail() {
+    let frames = fixture("output_slim");
+    let expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
+    let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
+        panic!("output messages must be arrays");
+    };
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
+    assert_eq!(fields.last(), Some(&Value::from(3_000_000_000_i64)));
+    let legacy_frames = encode_frames(&Value::Array(fields));
+    let decoded: BatchTokenIDOutSlim = decode_frames(&legacy_frames).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.num_resident_tokens, Some(5_000_000_000));
+    assert_eq!(decoded.num_waiting_uncached_tokens, Some(3_000_000_000));
+    assert!(decoded.request_timing.is_empty());
+    assert!(decoded.output_full_vocab_topk.is_empty());
+}
+
+#[test]
+fn request_timing_tail_roundtrips_and_rejects_ragged_columns() {
+    use ts_wire::{RequestClock, RequestTimestamp, RequestTiming, RequestTimingEvents};
+    let frames = fixture("output_slim_timing");
+    let mut batch: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
+    let timing = RequestTiming {
+        role: s("decode"),
+        dp_rank: Some(2),
+        tp_rank: Some(3),
+        clock: RequestClock {
+            host_id: s("worker-a"),
+            process_instance_id: s("process-a"),
+            clock_sync: s("unknown"),
+            clock_uncertainty_ns: Some(s("17")),
+        },
+        events: RequestTimingEvents {
+            accepted: Some(RequestTimestamp {
+                ts_unix_ns: s("1700000000000000001"),
+                ts_mono_ns: Some(s("9007199254740993")),
+            }),
+            kv_ready: Some(RequestTimestamp {
+                ts_unix_ns: s("1700000000200000002"),
+                ts_mono_ns: Some(s("9007199454740994")),
+            }),
+            finished: RequestTimestamp {
+                ts_unix_ns: s("1700000000500000003"),
+                ts_mono_ns: Some(s("9007199754740995")),
+            },
+        },
+        kv_output_tokens: Some(1),
+        e2e_latency_s: Some(0.75),
+    };
+    assert_eq!(batch.request_timing, [Some(timing.clone()), None]);
+    assert_eq!(encode_frames(&batch), frames);
+    let rows: Vec<_> = batch.requests().unwrap().collect();
+    assert_eq!(rows[0].request_timing, Some(&timing));
+    assert_eq!(rows[1].request_timing, None);
+    let mut missing = timing;
+    missing.events.accepted = None;
+    missing.events.kv_ready = None;
+    missing.events.finished.ts_mono_ns = None;
+    missing.kv_output_tokens = None;
+    missing.e2e_latency_s = None;
+    let decoded: RequestTiming = decode_frames(&encode_frames(&missing)).unwrap();
+    assert_eq!(decoded, missing);
+    batch.request_timing.pop();
+    assert!(batch
+        .requests()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("request_timing"));
+}
+
+#[test]
+fn request_timing_rejects_malformed_timestamps() {
+    let batch: BatchTokenIDOutSlim = decode_frames(&fixture("output_slim_timing")).unwrap();
+    let timing = batch.request_timing[0].as_ref().unwrap();
+    let Value::Map(mut fields) = decode_frames::<Value>(&encode_frames(timing)).unwrap() else {
+        unreachable!()
+    };
+    let (_, events) = fields
+        .iter_mut()
+        .find(|(name, _)| *name == Value::from("events"))
+        .unwrap();
+    *events = Value::Map(vec![(
+        Value::from("finished"),
+        Value::from("not a timestamp"),
+    )]);
+    assert!(decode_frames::<ts_wire::RequestTiming>(&encode_frames(&Value::Map(fields))).is_err());
 }

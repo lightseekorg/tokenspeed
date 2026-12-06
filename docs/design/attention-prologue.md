@@ -1,13 +1,22 @@
 # Attention prologue
 
 Everything between a layer's projections and its core attention is one
-operation: optional per-head QK RMSNorm, RoPE (full, partial, or multimodal),
-quantization, and the KV cache write. Models describe which steps apply to a
+operation: optional per-head QK RMSNorm or relative attention's head steps
+(with an optional short convolution of the K/V rows), RoPE (full, partial, or
+multimodal), quantization, and the KV cache write. Models describe which steps apply to a
 `PagedAttention` layer. They never apply its per-head norm, rotate, quantize, or
 write its new K/V rows themselves. An MLA model still normalizes its latent
-and projects its absorbed query before the prologue. DeepSeek-V4 and V4.1
+and projects its absorbed query before the prologue; a GLM DSA decode round
+may fold that absorption into the Triton solution's launch
+(`mla_absorb_rope_set_kv_buffer`; see the [prologue solutions](#solutions)
+section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
+
+For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
+can write the query prefix directly from FP32 accumulation to FP8. The same
+MLA prologue entry completes its activation-dtype tail and writes latent KV
+directly in one row-parallel launch, without an intermediate key tensor.
 
 ## One entry per attention shape
 
@@ -15,7 +24,7 @@ its own cache groups.
 through `select_kernel` like any other kernel family, and a helper built on the
 first:
 
-* `gqa_prologue(q, k, v, *, norm, rotary, cache, return_kv,
+* `gqa_prologue(q, k, v, *, norm, rotary, cache, query_dtype, return_kv,
   solution, override)` for multi-head and grouped-query attention;
 * `mla_prologue(query, q_pe, latent_cache, *, expanded, rotary,
   cache, solution, override)` for multi-head latent attention; `cache=None`
@@ -28,17 +37,43 @@ first:
 
 Head geometry comes from the cache descriptor and the input shapes, and the
 storage format from the cache's rows and planes. No argument restates either.
-Typed holders carry each optional step: `HeadNorm`, `Rotary` (with `MRope`),
+Typed holders carry each optional step: `HeadNorm` or `RelativeHeadNorm`
+(with `KVShortConv`, its `ConvStream`s and `ConvBatch`),
+`Rotary` (with `MRope`),
 `HeadKVCache` (with `MXFP8Scales`), `LatentKVCache` (with
-`PerTokenHeadPlanes`), and `MLAExpandedKV`.
+`PerTokenHeadPlanes` or `PackedMXFP8Rows`), and `MLAExpandedKV`.
 
 In the runtime, a layer states its steps once: `PagedAttention(...,
 rotary_emb=..., qk_norm=...)`, with `None` for a step the layer skips.
 `PagedAttention.forward` runs a GQA layer's prologue before core attention.
+After core attention, `PagedAttention.attend(..., rmsnorm_output_gate=
+RMSNormOutputGate(gate, eps))` returns `weightless_rmsnorm_gated_sigmoid` of the
+output; the holder is frozen so a prefill graph's eager break does not pin the
+gate. A decode whose
+backend `gates_decode_output` applies it in the kernel store that writes the
+output; every other forward runs the separate op after. Both give the same
+bits, so the choice is a parameter of the one path.
 When a projection or collective has already applied the same head-step numerics,
 `PagedAttention.store_prepared` uses `gqa_prologue` with no norm or rotary step.
+Relative attention (Inkling 2) takes per-call head steps, so its layer states
+no norm or RoPE and calls `PagedAttention.relative_prologue(q, k, v, ctx,
+RelativeHeadNorm(...))`: the query and key heads L2-clipped (the query and
+relative heads times an optional per-row scale), the value heads
+RMS-normalized, and the clipped relative heads projected to the per-distance
+logits `attend` takes as `rel_logits`, which the prologue returns in
+`GQAPrologueOutput.rel_logits` along with the query. With
+`RelativeHeadNorm.kv_conv` the layer passes its K and V projections
+instead, and the prologue first applies Inkling's short causal convolution to
+them: each stream's taps over the request's recent rows, read from the conv
+ring (decode) or the input checkpoint (extend). Like the KV write, the
+convolution's state writes belong to the prologue: the raw rows go to the
+ring and a chunk-end window to the live checkpoint block, as
+`inkling_ring_sconv` writes them. The model only registers the streams with
+the backend and passes their ring and checkpoint views; the cache subsystem
+owns those buffers.
 The prologue still owns slot selection and KV conversion/writes; the returned
-query/key rows need no additional copy in the Triton solution.
+query/key rows need no additional copy in the Triton solution unless the
+backend asks for an FP8 query.
 Flows that dispatch core attention themselves call `PagedAttention.prologue`
 (GQA) or `PagedAttention.latent_prologue` (MLA). Passing `k = v = None` means
 that `prologue`/`latent_prologue` call has prepared the inputs and written
@@ -48,13 +83,38 @@ native cache is bf16 (`--kv-cache-dtype auto`). An fp16 model's rows round to
 it at the store, as the pool converted them on write, and its activations stay
 fp16.
 
+## QSA index overlap
+
+The Qwen QSA target can prepare its sparse selection alongside the main
+attention projections and prologue. The layer projects index Q/K on the main
+stream, then forks the indexer's existing cache-write/selection tail onto its
+auxiliary stream. Main computes Q/K/V and calls `PagedAttention.prologue` once.
+It joins the selection before core attention consumes either result, passing
+`k = v = None` to preserve the prepared-query contract. Output gating and
+projection use the same path as serial attention.
+
+The current latency policy covers up to 128 target requests on TP1 and one
+request on other TP sizes, with four verify rows per request. Prefill and mixed
+rounds, draft narrowing, layerwise load-backs, FP8 attention projections and
+prefill graph breaks retain serial ordering. A layer without an auxiliary
+stream is serial too. Index geometry is derived from the
+indexer, not a fixed model width or TP topology. Eager forwards record the
+cross-stream temporary lifetimes; graph capture records fork/join dependencies
+and keeps graph-pool storage. There is no new persistent request or cache state.
+
+The model owns the batch/shape performance policy and disables the fork at
+construction for FP8 projections. `QSAIndexer.can_overlap` owns the execution
+constraints: a complete target verify batch, no live-row graph break, and no
+layerwise load-back. The model does not inspect indexer backend internals.
+
 ## Accepted inputs
 
 The entries validate each request once, from metadata only, and raise
 `ValueError` when it breaks one of these rules:
 
 * the inputs are fp16 or bf16 and share one dtype and one row count (q, k, and
-  v; or query, `q_pe`, and the latent), and a native cache holds rows of that
+  v; or query, `q_pe`, and the latent), except a prepared FP8 NoPE query keeps
+  `q_pe` and the latent in the activation dtype. A native cache holds rows of that
   dtype, or bf16 rows for fp16 inputs (the fused solutions round them once from
   fp32; the composite casts its fp16 result, as the pool did);
 * GQA query heads are dense and `head_dim` wide in 2-D or 3-D rows, keys and
@@ -74,7 +134,7 @@ The entries validate each request once, from metadata only, and raise
   carry any stride), since a solution may write any of them; activations start
   their rows and heads on 16-byte boundaries, which the CUDA kernels read in
   vectors;
-* write slots are a dense 1-D int32 or int64 vector with at most one slot per
+* the runtime supplies write slots as a dense 1-D int64 vector with at most one slot per
   token, and an MLA write mask, when given, is a dense bool vector over those
   slots (per-token-head planes take none);
 * positions are `num_tokens` dense int32 or int64 entries, or, for GQA, T/H/W
@@ -84,21 +144,45 @@ The entries validate each request once, from metadata only, and raise
   `head_dim` for GQA and equal to the RoPE channels for MLA;
 * MLA RoPE is 64, 128, 256, or 512 channels wide, or absent;
 * norm weights are dense `[head_dim]` vectors;
+* relative heads are `[num_tokens, num_q_heads, rel_dim]` rows of packed heads
+  in the query dtype, the relative projection a contiguous `[rel_dim, extent]`
+  weight in that dtype, and a query output scale a dense fp32 `[num_tokens]`
+  vector;
+* a K/V convolution's streams take `[kv_channels, W >= 2]` taps in the query
+  dtype, `[slots, R >= W, kv_channels]` ring views and `[pages, W - 1,
+  kv_channels]` checkpoint fields, both channel-dense, and optional floating
+  `[num_tokens, heads, W]` coefficients; the K and V streams share one
+  layout; its batch holds a sequence index of at least `num_tokens` rows and
+  an input and a live block per request, and a decode batch uniform chunks
+  of at most `R - (W - 1)` rows;
 * MXFP8 caches hold 128-wide FP8 heads, their scale pages span a positive
   multiple of 128 tokens, and their scale planes are dense e8m0 starting and
   ending on a 4-byte boundary, with one scale per 32 channels of every row.
+* FP4 caches hold uint8 rows of a 16-divisible head dim. Each head uses
+  `head_dim // 2` payload bytes and `head_dim // 16` E4M3 scale bytes. A
+  FlatKV head stores the scale bytes after the payload. A plane-based cache
+  supplies dense uint8 scale tensors over the same slots.
 
 A solution's own limits raise from the solution once it is selected. The one
 in-tree case is the composite MLA store's `kv_lora_rank` rule in the
-solutions table below. Every kernel a solution launches forms its row and
+[solution coverage tables](#solutions) on this page. Every kernel a solution
+launches forms its row and
 head offsets in 64 bits. The general `fp8_quantize` the composite quantizes
 expanded values with keeps the baseline's 32-bit row offsets (2^31 elements
 per activation).
 
 ## Numerics
 
-In the fused solutions the steps compute in fp32. Every output (query, key,
-value, and cache row) rounds once. A norm's weight arrives raw with an fp32
+In the fused solutions the steps compute in fp32. Outputs normally round once.
+For FP4 caches the Triton prologue preserves activation rounding after Q/K
+normalization and RoPE before packing the cache or casting the query.
+Relative head steps are `rel_mha_head_norms`'
+numerics: each clipped or normalized head rounds once, the relative logits are
+the matmul of the stored clipped heads, and the cache rows are the rounded
+key and value heads. A K/V convolution is `inkling_ring_sconv`'s: taps
+accumulate in fp32 in its tap order, the residual row adds before the output
+scale, and each convolved row rounds once to the row dtype before its head
+step. A norm's weight arrives raw with an fp32
 offset, so Gemma's `1 + w` never rounds to the activation dtype, except under
 Ascend's norm, which forms it in the weight dtype as before. M-RoPE selects
 each rotation pair's position row and then applies the ordinary rotation, so
@@ -113,6 +197,15 @@ table to the activation dtype first. A backend that attends the returned rows
 instead of the cache (a prefill with no cached prefix) and casts them to an FP8
 cache's dtype itself rounds them twice, as it did before, while the cache holds
 them rounded once.
+
+A model whose normalized Q/K must round to the activation dtype before rotation
+passes `HeadNorm(round_before_rope=True)` as `PagedAttention.qk_norm`. Only a
+solution with the `materialized_qk_norm` feature serves it: the composite one,
+through its separate normalization step, and the Triton one, which sums each
+head's statistic in the per-head norm kernel's order and rounds the normalized
+heads before rotating, so the two produce the same bytes. An override naming
+another fails rather than drop that rounding point. Norm-module pairs keep their current
+selection, and models still never normalize heads themselves.
 
 Solutions that round once produce the same bytes wherever two serve a request.
 Tests compare them byte for byte. The CUDA and Triton `embedding.rope`
@@ -133,9 +226,11 @@ Where a fused solution covers only part of a shape's range (a token-head
 bound or absorbed attention only), a row's bytes can depend on its batch.
 Crossing to the CUDA RoPE kernel changes the flushed subnormals and NaN
 payloads: MLA layers between `triton` and the composite, on NVIDIA. Crossing to a
-composite that rounds between steps (the MLA composite on an FP8 cache on AMD,
-or any composite writing fp16 rows into a bf16 cache) adds that rounding. Both
-sides are at least as precise as the step-by-step path.
+composite that rounds between steps (any composite writing fp16 rows into a
+bf16 cache) adds that rounding. Both sides are at least as precise as the
+step-by-step path. On AMD the one-launch MLA write has no token-head bound (it
+measured faster than the composite at every size, prefill chunks included), so
+an absorbed MLA layer's rows never cross there.
 
 ## Who writes the KV cache
 
@@ -158,7 +253,10 @@ the round's extend span, then the decode window. A forward asks for one slot
 per row it carries through `padded_write_locations(layer, mode, rows)`: the
 extend span, then a MIXED round's decode rows, then the dummy slot 0 for the
 padding. Per-mode callers, such as MLA models that split a MIXED round, keep
-using `write_locations`.
+using `write_locations`. A split draft's K/V writer
+(`PagedAttention.write_kv_at`) runs the prologue's head steps over an extend's
+rows and writes to slots its caller stages: the extend's padded write
+locations, tile by tile, and slot 0 for a padded row.
 
 Sparse KV offloading keeps `write_locations` as the authoritative-history
 accessor. Before the latent write, the caller supplies selection and positions
@@ -183,8 +281,9 @@ rows but may own pages of rows another rank computed, so the write gathers
 before it stores: `latent_prologue(..., key_rows=QueryShardGather(plan,
 group))` runs `mla_prologue(cache=None)` over the local rows — the composite's
 rotation with no store, returning the rotated latent — all-gathers that
-latent over the query group with the plan's per-rank row counts into the
-whole span (every rank holds the span's slots), and stores it through the
+latent over the query group with the plan's per-rank row counts, puts the
+gathered rows in span order (`plan.to_span_order`; every rank holds the
+span's slots), and stores it through the
 same `resolve_cache_slots` target with `latent_store`, the composite's store
 step on its own. Rotation and store round once each way, so the stored rows
 and the query are byte-equal to the fused one-launch write of both the
@@ -192,7 +291,7 @@ composite and the production Triton kernel, masked rows included
 (`test_the_storeless_prologue_and_latent_store_write_the_fused_bytes` in
 `tokenspeed-kernel/test/ops/attention/test_attention_prologue.py`).
 The gather sits inside the prologue wrapper, so it adds no writer to the
-list above. The model gathers a sparse indexer's keys the same way before
+preceding list. The model gathers a sparse indexer's keys the same way before
 their quantization and masked write. A rank whose shard is empty skips the
 rotation but still joins the gather and stores its owned rows.
 Page ownership stays a property of the cache placement, independent of
@@ -237,9 +336,14 @@ given, which the decode half relies on. The gluon backend's absorbed cached
 extend rebuilds its query in the break from those untouched inputs and skips
 the store. Its captured expanded pass is spent. The backends' own breaks nest
 inside these and pass through, and remain for callers that reach a backend
-directly. Prefill graphs capture the target model only and replay a round
-with draft narrowing eagerly, so draft layers need no break. A narrowed draft
-step writes every row itself and skips the pre-break prologue.
+directly. Prefill graphs capture the target model and replay a round with
+draft narrowing eagerly, so draft layers need no break. A narrowed draft
+step writes every row itself and skips the pre-break prologue. A split draft
+(a `SplitExtendDraft`: the MTP heads of Qwen3.5 and Qwen4-Exp, see
+[unified_path.md](unified_path.md#drafter-prefill-graphs)) stores every row's
+K/V of an extend round through `write_kv_at` from the drafter's K/V writer
+graph, with no break, and step 0 then runs from each request's last row as a
+decode step.
 
 ## Formats and scales
 
@@ -263,9 +367,42 @@ scales. MLA caches run at unit scale.
 An MLA layer reads its query in the activation dtype, except that an FP8
 latent cache gets an FP8 query, and FP8 expanded keys and values, whichever MLA
 backend serves the layer. A per-token-head cache keeps the activation dtype.
+A GQA layer's query dtype is the reader's choice, since readers of one FP8
+cache differ: the backend's `query_dtype` names it per layer and forward
+mode, and the prologue returns the query in it (the Triton solution rounds
+once from fp32, the composite converts its result), so no separate cast runs
+before attention. The MHA backend asks for unscaled FP8 in decode over an FP8
+cache; a fresh prefill attends the activation-dtype key and value rows the
+prologue returns, so extend keeps the activation dtype.
 
 MXFP8 is a GQA format for 128-wide key and value heads. FP8 per-token-head is
 an MLA format.
+
+FP4 is a GQA format for Qwen4-Exp QSA attention (`--kv-cache-dtype nvfp4`):
+uint8 payloads pack two E2M1 channels per byte (even channel in the low
+nibble), with one E4M3 scale byte per 16 channels and no global scale. In
+FlatKV, both K and V scales are token-major. In the plane-based layout,
+K scales are token-major and V scales interleave four consecutive tokens
+per head. Per block the scale is `clamp(amax / 6, 2^-9, 448)`
+rounded to E4M3; a block whose amax is not finite stores scale byte 127 (E4M3
+NaN) while its payload quantizes against 448. Channels divide by the stored
+scale with IEEE division and round to E2M1 with ties to even. QSA shares the
+Triton E2M1 codec with DeepSeek V4.1. The pool's `kv_write_target` supplies
+the K/V rows and includes `FP4BlockScales` when scales use separate planes.
+The Triton prologue looks up RoPE positions, transforms Q/K, and packs and
+writes FP4 K/V in one launch. The composite uses the same quantization in its
+cache store. PrimTS and portable Triton decode the stored bytes during prefill, decode and verify,
+so quantization error is part of the attention numerics. FP4 writes to padding
+slot 0 are masked to keep the null page finite for grouped reads. The prologue
+derives the logical head width from the format so norm and RoPE keep their
+full-width contract. The QSA indexer's compressed keys and raw-key tail stay
+BF16. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
+
+For aligned 256-channel Q/K with RMSNorm on Blackwell, batches above 256
+rows use a warp per token-head row. The warp reproduces the reference RMSNorm
+reduction across four 64-channel groups in registers, then applies RoPE and
+packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
+same byte contract and padding rules.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 
@@ -289,12 +426,16 @@ and values in the returned query's dtype.
 
 `("attention", "gqa_prologue")`: per-head QK RMSNorm, RoPE (NEOX or GPT-J,
 full or partial, or multimodal M-RoPE sections), then the K/V store into a
-native, FP8, or MXFP8 cache; every step but the write is optional.
+native, FP8, MXFP8, or FP4 cache; every step but the write is optional.
+The following table compares the GQA prologue solutions by kernel and coverage:
+
+**Table 1. GQA prologue solutions**
 
 | Solution | Kernel | Covers |
 | --- | --- | --- |
-| `triton` | one launch; each program takes a tile of tokens of one head (4 at decode sizes, up to 2048 elements past 256 tokens) | AMD and NVIDIA, native or FP8 caches |
-| `composite` | `qk_rmsnorm`, `embedding.rope`, then the cache store | everything; rounds between steps; the path for MXFP8 caches and Ascend |
+| `triton` | one launch over tiles of one head, with RoPE lookup and KV packing in the kernel | AMD and NVIDIA, native, FP8 or FP4 caches. FP4 supports inline and separate scales. |
+| `triton` (`triton_relative_gqa_prologue`) | relative head steps and the K/V store in `rel_mha_head_norms`' launch, whose K and V programs first convolve their rows over a decode batch; past 128 tokens the clipped relative heads go through one GEMM | relative head steps, no RoPE, native caches of the activation dtype, K/V convolutions of decode batches |
+| `composite` | `qk_rmsnorm`, `embedding.rope`, then the cache store; or `inkling_ring_sconv` per K/V stream, `rel_mha_head_norms`, then the cache store | everything. Rounds between steps. Serves Ascend, MXFP8 GQA, and K/V convolutions of extend batches. |
 
 The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
@@ -304,53 +445,262 @@ on a native cache, since both round once.
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a
 native, FP8, or per-token-head FP8 cache; expanded (non-absorbed) prefill also
-returns per-head keys and values.
+returns per-head keys and values. The following table compares the MLA prologue
+solutions by kernel and coverage:
+
+**Table 2. MLA prologue solutions**
 
 | Solution | Kernel | Covers |
 | --- | --- | --- |
-| `triton` | one launch that also assembles the query | absorbed, dense cache, full write, up to 32768 token-heads |
+| `triton` | one launch that also assembles the query | absorbed, dense cache, full write; on NVIDIA up to 32768 token-heads (past that the composite is faster), on AMD any size (faster at every size measured) |
 | `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native cache |
 
-## Adding a fused kernel
+A GLM DSA decode round (`GlmDsaSparseAttentionMixin._absorbing_decode_prologue`)
+runs the `triton` MLA solution's write with the query absorption in the same
+launch, `mla_absorb_rope_set_kv_buffer`: absorption tiles first, then the
+solution's per-token programs, compiled with its options, so the RoPE part
+and the latent rows are its bytes. The absorbed part sums each output as one
+MFMA chain over K, which a GEMM library need not do, so a row may differ from
+the standalone `bmm`'s by one BF16 step before the FP8 store; bitwise
+numerics (an `absorption_kernel_plan`) keep the two launches. It serves the
+rows `mla_absorb_prologue_folds` admits (BF16 decode rounds of up to 1024
+rows on gfx950, MTP verify rounds included) wherever the `triton` solution
+is selected, and otherwise hands the rows to the ordinary absorption and
+prologue.
+
+<a id="adding-a-fused-kernel"></a>
+## Add a fused kernel
 
 Register it under `("attention", "gqa_prologue")` or
 `("attention", "mla_prologue")` with traits that cover exactly the cases where
 it rounds like the solutions it competes with. Add a test that compares it
 with them byte for byte over those cases, and one that shows it declines the
 rest. A trait the kernel does not declare admits every value, so declare each
-behavioral trait (`has_norm`, `mrope`, `return_kv`, `expanded`, and the rest)
+behavioral trait (`has_norm`, `relative_norm`, `kv_conv`, `mrope`, `return_kv`,
+`expanded`, and the rest)
 the kernel does not implement for every value. An `override` naming a kernel
 this platform cannot run, or whose traits exclude the request, raises.
 
-## Ascend native DSA model components
+## Ascend integration
 
-`tokenspeed.runtime.layers.attention.dsa.ascend` owns `AscendDSAAttention`,
-`AscendDSAIndexer`, prepared `FusedDSADecode` and bit-preserving projection
-weight layouts. Models supply their configuration, projection dimensions and
-explicit independent-selection/separate-projection choices. The shared module
-has no dependency on model extensions.
+Numerical variants can reuse Prefill storage and communication independently
+of the native numerical backend.
+`AscendDSAAttention._prepare_lora_scales` isolates native norm-weight folding
+from checkpoint projection preparation. A variant that scales after the BF16
+norm output overrides that step and supplies its own numerical forward.
+`AscendQCPPrefill` prepares batch metadata once, then supplies each layer's
+cache to the shared history/current exchange and cache-write runtime.
+Additional fixed scratch belongs to the backend, is shared across its layers,
+and must be reserved by the cache recipe before allocation.
+Prefill transport and Index-K scatter are data-only entry points; they do not
+load the native fused Indexer/SFA library when a variant selects different
+arithmetic.
 
-The native decode ABI currently supports DCP8, draft8, hidden width 4096,
-64 global index heads and eight local attention heads. Its supported gathered
-row counts are 64/128/256/512. The prepared prologue owns normalization,
-optional independent MLA/indexer RoPE and BF16 cache writes;
-the existing paged backend owns sparse selection and attention. Unsupported
-execution shapes fail instead of selecting another projection path.
+Shared Ascend DSA and MLA components own attention execution. Models supply
+configuration and checkpoint weights; kernel selection and weight preparation
+belong to the `attention` family in `tokenspeed-kernel`. Weight preparation
+preserves coefficients and dtype.
 
-The paged backend also accepts the ordinary MLA/indexer projections. A model
-adapter can use them for prefill or capture buckets outside the native shape
-contract while retaining fused decode for supported rows. Both use the same
-causal metadata and cache placement; only the projection and collective provider
-differs.
+DSA's indexer uses the normalized Q latent before the main attention's Q-LoRA
+scale. Prefill and fused Decode with 16/32 Indexer heads scale the BF16 main
+Q projection result. Indexer64 is unsupported.
+The shared Q norm and indexer query projection remain unscaled. Indexer score
+projections retain FP32 and include `index_head_dim**-0.5 * index_n_heads**-0.5`;
+the 16-head fused path applies this factor after projection, while 32-head
+paths fold it into FP32 weights. These rounding boundaries do not establish
+cross-provider bitwise equality.
 
-When a model already owns a SHMEM runtime, attach a separate DSA window to that
-owner before capture instead of initializing another runtime. The model keeps
-the attached window and registered attention outputs alive until its graphs are
-released, closes imported IPC mappings before freeing their exports, then releases
-the DSA window before the owning communication runtime.
-The model adapter supplies these prepared resources through the installed
-provider; the common runtime does not create a second resource manager.
+Native prologues follow the preceding normalization, rotation, and cache-write
+contracts. Owner-sharded transport may commit prepared KV rows on the prologue's
+behalf; router-provided slots, ownership masks and cache sanitization remain
+authoritative. Distributed execution preserves each request's causal visibility.
 
-Device projection format conversion stays behind the kernel-package adapter.
-Preparing a weight allocates fresh NZ29 storage without changing coefficients
-or dtype; graph execution consumes the prepared buffers and communication state.
+DSA Prefill uses token-local queries with all heads, gathers KV and Indexer-K,
+and returns complete output rows without Q/TopK/output/LSE exchanges. MLA
+Prefill keeps its head partition: it gathers normalized Q latents, projects
+local heads, consumes gathered KV history and current rows, and retains the
+existing output reduction. Historical KV and Indexer-K gather directly into
+their respective attention planes. Current rows share a BF16 packet; one
+kernel unpacks both planes, fills partial history pages and writes owner caches.
+Gathering and cache commit preserve all bits, including BF16 NaN payloads.
+
+At each attention layer the backend gathers history, then gathers and commits
+current rows before index selection. The cache recipe reserves one persistent
+Torch workspace with attention planes, send space and current-row receive space.
+Layers reuse this storage in execution-stream order. The executor synchronizes
+before handing off the workspace or releasing its owner.
+The Decode model runtime shares the fused prologue
+producer buffers across sequential layers and selects projection computations
+through the attention registry. The DSA module constructs its checkpoint
+projections and absorbed attention directly; it does not construct then discard
+a dense MLA projection or retain unused fused-norm children.
+These byte-preserving gathers do not establish cross-provider bitwise equality
+for attention arithmetic or reductions.
+
+Prefill KV transport borrows an isolated accelerator process group from the
+runtime process-group manager. All world ranks create the cache-owner groups
+in the same order when publishing the cache pool, before any forward or
+decode graph capture. A forward never creates a process group; an idle DP
+rank still participates in startup. The backend retains its shared workspace
+across layers, while the process-group manager retains the communicator.
+
+### Ascend DSA execution ownership
+
+DSA Prefill prepares its batch metadata and reusable transport in
+`attention/ascend_qcp_prefill.py`. The DSA backend's `forward_extend` performs
+history/current KV preparation, Indexer selection and SFA in order. Each layer
+gathers its history at the attention entry and commits current KV/Index-K before
+selection. The next layer reuses the same buffers.
+
+`attention/backends/paged/ascend_dsa_local_decode.py` owns TP1/KVP1 Decode,
+including single-token and multi-token causal metadata. It has no DCP metadata
+or communicator. The
+TP/KVP attention, fused projections and communication registration live together
+in `attention/backends/paged/ascend_dsa_tp_kvp_decode.py`. Native resource
+release remains explicit after graph teardown; PyTorch buffers follow owner
+lifetime and are reused across layers.
+
+Token-local Prefill uses complete projections for each rank's query rows.
+A Prefill-only replica loads these weights directly. A unified replica serving
+TP/KVP Decode keeps the local Decode weights and gathers the Prefill views
+after each weight load. It gathers QB, KC and VC along the head dimension
+and O along its input dimension. Later loads refresh the same buffers for graph
+replay. A Decode-only replica needs only the local weights. Local KVP1 Decode
+requires TP1 projections. With KVP1, a TP4 Prefill group replicates KV on
+each rank.
+
+NoPE native DSA Decode writes the prepared latent directly with `latent_store`;
+its Q is already complete. Prefill defers the owner-local KV write to the shared
+transport after gathering current rows. Ranks with no query rows participate in
+that transport before skipping Indexer/SFA. The model derives the contiguous
+query span from the batch token count and KVP rank, using the same `scatter_count`
+as the backend; it does not search the backend tree during forward.
+
+An Ascend model plugin opts into QCP Prefill by reserving memory in its cache recipe using `AscendQCPPrefillWorkspaceLayout`,
+the same layout used for allocation. The recipe's optional `pool_options` passes
+directly to the backend's Prefill preallocation hook. Cache pools expose cache
+planes without carrying platform-specific workspace configuration.
+History capacity also limits scheduler KV admission, and the shared workspace
+is allocated once per backend rather than once per layer.
+
+`AscendQCPPrefill.prepare_batch_metadata` partitions current queries, plans the
+history gather, and builds the attention page table, Q/K boundaries and per-query
+causal metadata. `prepare_qcp_prefill_gather_metadata` only prepares addresses
+and counts; it does not read KV or issue collectives. Native and bitwise NPU
+paths use the same device metadata builder; the CPU branch is its reference.
+`prepare_layer_kv` then supplies the current layer's KV/Index-K cache and
+projections to `AscendQCPPrefillTransport` in `tokenspeed_kernel_npu.ops.qcp_prefill`.
+
+The workspace has three storage groups: `_attention_kv`/`_attention_index`
+(`attention_plane_rows`) hold final attention inputs and receive history
+directly; `_gather_send` (`gather_send_rows`) is reused for history and current
+sends; `_current_receive` (`current_receive_rows`) holds gathered current rows
+before they are unpacked. `current_rank_stride` is the aligned distance between
+producers' current regions in the attention planes, distinct from send capacity.
+
+## Packed MXFP8 latent rows
+
+A pool with group-32 compressed MLA rows returns `LatentKVCache` containing
+`PackedMXFP8Rows`. Each uint8 record stores all latent and rotated RoPE
+channels as e4m3fn payload, followed by one UE8M0 scale per 32 channels and
+zero padding to a 16-byte boundary. The channel count must be divisible by
+32. The scale is the power-of-two ceiling of `max(amax(abs(group)), 1e-4) / 448`.
+The query remains in the activation dtype; rotation rounds to that dtype
+before cache quantization. The composite prologue owns the masked scatter,
+including padding, with no intermediate packed tensor or persistent allocation.
+`latent_store` accepts the same descriptor after a caller gathers rotated rows.
+Every slot must be a valid cache address, including masked rows, as for other
+`LatentKVCache` layouts. Only the write mask skips a row; invalid slots are not
+silently dropped.
+Native, plain FP8 and per-token-head cache paths are unchanged.
+
+### Packed MXFP8 rows under query context parallelism
+
+DSA prefill QCP can shard either native BF16 latent rows or packed MXFP8
+rows (`uint8` storage with `kv_cache_mxfp8` enabled and no additional cache
+quantization). The prologue writes only rows owned by the local KV shard;
+QCP history exchange transports the full physical row, including group-32
+scale bytes and 16-byte alignment padding. Workspace sizing and receive
+views use that stored width, not the logical latent channel count. For 576
+channels this is 608 bytes. Query/attention geometry continues to use logical
+channels, and the existing QCP/KVP and prefill-role constraints still apply.
+
+`packed_mxfp8_row_bytes` in the kernel prologue package owns this record
+layout. Store validation, MLA/DSA cell budgeting, ordinary cache fields and
+QCP history workspaces share it. Runtime backends call the physical width
+`kv_row_elements`; logical attention geometry keeps `kv_cache_dim`.
+
+The generic MLA/DSA CLI builder does not select packed MXFP8. An enabling
+model integration must explicitly supply `uint8` storage with
+`kv_cache_mxfp8=True` and packed-row read/write operations. The shared recipe
+and capacity planner now handle that configuration; this is not a new
+implicit dtype conversion or a generic packed attention implementation.
+
+Packed MLA/DSA rows carry scale bytes inline, so their cache block span needs
+only the kernel page alignment. The 128-token MXFP8 scale tile applies only
+to MHA-shaped caches with interleaved scale planes, including a draft's planes.
+Built-in latent pool factories reject packed uint8 rows at construction:
+those pools read native channels. An integration must register a packed-aware
+pool factory with the corresponding read/write operations.
+
+## DeepSeek V4.1 attention
+
+### V4.1 fused attention
+
+On supported Blackwell configurations, V4.1 decode keeps a separate prepared
+copy of the query and grouped output projection weights. The query projection
+returns the fused attention layout without applying RoPE. Selected attention
+then applies Q RoPE, the existing softmax and sink, inverse output RoPE, and
+per-32 FP8 quantization; the matching output projection consumes those codes
+and packed scales directly. The latent query norm remains before its projection.
+DSpark decode uses the same contract over its BF16 window workspace.
+
+The native epilogue requires eight query heads per output group. Unsupported
+head or projection geometry and distributed partial attention retain the regular
+path. Prefill uses one fused call per workspace batch. Mixed prefill and
+decode copy FlashMLA's results into disjoint rows of one buffer. Its allocator
+sets the FP8 layout and each caller supplies one destination row per query.
+The output projection reads the entire batch or graph bucket.
+Skipped prefill rows stay zero. Slices retain the parent stride of the packed
+scales. Operator QCP exchanges BF16 heads, and model query shards rotate Q
+at their source positions. Both use the regular path. Prepared copies are
+nonpersistent buffers, refreshed in place from the canonical checkpoint after
+weight updates so captured graphs retain their addresses.
+
+In a breakable prefill graph, eager attention fills a bucket-sized FP8 buffer
+and clears its padding, or the entire buffer on an idle rank. The next segment
+replays `wo_a` and `wo_b`. For the candidate source's row layout, see
+[Prefill graphs around a row narrowing](unified_path.md#prefill-graphs-around-a-row-narrowing).
+
+Attention-front FP8 projection warmup visits every layer and deduplicates by
+device and weight shape. The initial window-only layers have no indexer, and
+canonical Q weights remain active when fused attention is unavailable, so
+neither the first layer nor the fused Q copy alone covers every projection.
+
+A head cache may retain explicit ``[pages, rows, heads, dim]`` axes when its
+K and V fields share a plane. Prologue and context scatters resolve a token
+slot as ``page * page_stride + row * row_stride``; flattening these pages
+would discard the gap occupied by the other field. Dense row caches keep
+their existing three-dimensional views.
+
+### Staged prefill
+
+On the replicated-head FP8 path, both stages refresh live positions and SWA
+write slots at fixed addresses. The encoder also refreshes global write slots
+and compressor coordinates. Padding has no cache slots, but projecting a padded
+bucket can change the rounding of the compressor's FP32 reduction. The old SWA
+prefix can outgrow the token bucket, so a device descriptor supplies the current
+slot and workspace addresses. During capture the eager break uploads it
+synchronously from pageable memory to avoid a pinned-allocator event query in
+the next graph segment. Replay uploads it asynchronously from pinned memory.
+
+Encoder layers snapshot the old SWA prefix before current writes can reuse
+its slots. CED decoder prefill starts its SWA window at the first retained
+row and uses only current rows. Decode rows, including the decode suffix of
+a mixed batch, read the updated cache. Decoder graphs share a BF16 workspace
+for current rows. On weight resume, the memory saver restores the persistent
+`attention_state` buffers at their captured addresses.
+
+When a pure eager prefill selects its whole history, index sources skip the
+index Q and head-weight projections. Graph warmup and capture include both
+projections so the same bucket can score a longer history on replay.

@@ -71,8 +71,15 @@ def _make_cache(x, fmt):
     return cache
 
 
-@pytest.mark.parametrize("heads", [1, 7, 16])
-@pytest.mark.parametrize("with_global", [False, True])
+# Each head count once, with and without the global reader.
+@pytest.mark.parametrize(
+    ("heads", "with_global"),
+    [
+        pytest.param(7, False, id="False-7"),
+        pytest.param(1, True, id="True-1"),
+        pytest.param(16, True, id="True-16"),
+    ],
+)
 def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA/ROCm")
@@ -206,19 +213,31 @@ def _padded_query(tokens, real_heads, heads, device, seed):
     return q.to(device), sink.to(device)
 
 
+def _decode_shape(with_rope, tokens, real_heads, heads):
+    return pytest.param(
+        tokens,
+        real_heads,
+        heads,
+        with_rope,
+        id=f"{with_rope}-{tokens}-{real_heads}-{heads}",
+    )
+
+
+# The rope case runs the plain launch too and checks its output through the
+# rope launch's, so every shape runs with rope and one shape also without.
 @pytest.mark.parametrize(
-    ("tokens", "real_heads", "heads"),
+    ("tokens", "real_heads", "heads", "with_rope"),
     [
-        (6, 16, 64),
-        (6, 64, 64),
-        (24, 16, 64),
-        (48, 16, 64),
-        (192, 16, 64),
-        (192, 64, 64),
-        (6, 16, 128),
+        _decode_shape(False, 6, 16, 64),
+        _decode_shape(True, 6, 16, 64),
+        _decode_shape(True, 6, 64, 64),
+        _decode_shape(True, 24, 16, 64),
+        _decode_shape(True, 48, 16, 64),
+        _decode_shape(True, 192, 16, 64),
+        _decode_shape(True, 192, 64, 64),
+        _decode_shape(True, 6, 16, 128),
     ],
 )
-@pytest.mark.parametrize("with_rope", [False, True])
 def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_rope):
     """Split (6, 24, 48 rows) and single-workgroup (192 rows) decode paths.
 
@@ -312,11 +331,11 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
         pytest.skip("AMD fused selected attention")
 
     device = torch.device("cuda:0")
-    segments = _decode_inputs(192, device, 3)
+    segments = _decode_inputs(320, device, 3)
     (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
-    q, sink = _padded_query(192, 16, 64, device, 5)
-    positions = torch.arange(192, dtype=torch.int64, device=device)
-    angles = torch.randn((192, 32), dtype=torch.float32, device=device)
+    q, sink = _padded_query(320, 16, 64, device, 5)
+    positions = torch.arange(320, dtype=torch.int64, device=device)
+    angles = torch.randn((320, 32), dtype=torch.float32, device=device)
     cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
 
     def run(tokens):
@@ -345,7 +364,12 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
 
     for tokens in (1, 24, 96, 192):
         run(tokens)
+    rows = (2, 5, 16, 17, 32, 33, 64, 150, 191)
+    if platform.is_cdna5:
+        # From 257 rows a row runs one split, which must reuse the kernel
+        # compiled for split launches.
+        rows += (257, 320)
     with assert_no_triton_compile(*kernels):
-        for tokens in (2, 5, 16, 17, 32, 33, 64, 150, 191):
+        for tokens in rows:
             run(tokens)
     torch.cuda.synchronize()

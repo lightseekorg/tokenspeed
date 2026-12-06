@@ -46,6 +46,7 @@ import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnCheckpointLayout,
     GdnChunkPrefillResult,
+    GdnPrefillStatePages,
     GdnStateCheckpoints,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.l2norm import l2norm_fwd
@@ -82,8 +83,11 @@ if platform.is_hopper_plus:
 def is_available() -> bool:
     """Whether the flashinfer GDN chunk-prefill kernel can run on this platform."""
     cuda_major = int(torch.version.cuda.split(".")[0]) if torch.version.cuda else 0
-    # FlashInfer provides separate SM90 and Blackwell prefill kernels.
-    return (platform.is_hopper or platform.is_blackwell) and cuda_major >= 13
+    # Older FlashInfer wheels lack the separate Rubin implementation.
+    supported_arch = platform.is_hopper or platform.is_blackwell
+    if platform.arch_version == ArchVersion(10, 7):
+        supported_arch = _flashinfer_gdn.is_rubin_prefill_available()
+    return supported_arch and cuda_major >= 13
 
 
 def is_supported(
@@ -117,9 +121,14 @@ if is_available():
         "gdn_chunk_prefill",
         name="flashinfer_gdn_chunk_prefill",
         solution="flashinfer",
+        features=(
+            frozenset({"state_pages"})
+            if _flashinfer_gdn.prefill_supports_state_pages()
+            else frozenset()
+        ),
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
@@ -131,6 +140,7 @@ if is_available():
             "output_h": frozenset({False, True}),
             "qk_l2norm": frozenset({False, True}),
             "state_checkpoints": frozenset({False, True}),
+            "state_dtype": frozenset({torch.bfloat16, torch.float32}),
         },
     )
     def flashinfer_gdn_chunk_prefill(
@@ -141,22 +151,21 @@ if is_available():
         beta: torch.Tensor,
         *,
         scale: float | None,
-        initial_state: torch.Tensor,
+        initial_state: torch.Tensor | GdnPrefillStatePages,
         cu_seqlens: torch.Tensor,
         qk_l2norm: bool = False,
         output_final_state: bool = True,
         output_h: bool = False,
         state_checkpoints: GdnStateCheckpoints | None = None,
     ):
-        """Run one chunked GDN prefill on Hopper or Blackwell.
+        """Run one chunked GDN prefill on Hopper, Blackwell or Rubin.
 
         q, k, v are [B, T, H, D] (B==1) or [T, H, D]; q/k already L2-normalized.
-        g, beta are [B, T, H] or [T, H]; g in log space. initial_state is the
-        K-last [N, H, V, K] recurrent state (flashinfer-native; matches the
-        runtime's SSM state pool layout, so no transpose is needed here).
+        g, beta are [B, T, H] or [T, H]; g in log space. initial_state contains
+        K-last [N, H, V, K] states, optionally indexed by read and write pages.
 
         Default returns ``(out, final_state)``: out [B, T, Hv, D] in q.dtype,
-        final_state [N, H, V, K] (K-last, same layout as initial_state).
+        final_state [N, H, V, K] (K-last), or the updated indexed state pool.
 
         When ``output_h=True`` returns
         ``(out, final_state, fi_checkpoints, checkpoint_cu_starts)`` where:
@@ -171,9 +180,9 @@ if is_available():
         The caller indexes directly with flashinfer-native offsets rather than
         rebuilding the FLA h tensor.
 
-        ``state_checkpoints`` hands the kernel a caller-owned float32 buffer
-        and its cumulative counts instead (``GdnStateCheckpoints``): no host
-        synchronization, any interval that is a multiple of 64.
+        ``state_checkpoints`` supplies a caller-owned buffer in the scan's
+        state dtype and its cumulative counts, at any interval that is a
+        multiple of 64.
         """
         batched = q.dim() == 4
         q3 = q.squeeze(0) if batched else q
@@ -190,9 +199,16 @@ if is_available():
         if scale is None:
             scale = head_dim**-0.5
 
-        # initial_state is already K-last [N, H, V, K] (flashinfer-native);
-        # only a dtype cast + contiguity are needed, no transpose.
-        fi_initial_state = initial_state.float().contiguous()
+        state_page_args = {}
+        if isinstance(initial_state, GdnPrefillStatePages):
+            fi_initial_state = initial_state.pool
+            state_page_args = {
+                "state_indices": initial_state.read_indices,
+                "output_state": initial_state.pool,
+                "output_state_indices": initial_state.write_indices,
+            }
+        else:
+            fi_initial_state = initial_state.float().contiguous()
 
         checkpoint_every_n_tokens = CHUNK_SIZE if output_h else 0
         checkpoint_states = None
@@ -208,8 +224,10 @@ if is_available():
                     "state checkpoint interval must be a positive multiple of "
                     f"{CHUNK_SIZE}, got {state_checkpoints.every_n_tokens}"
                 )
-            if state_checkpoints.states.dtype != torch.float32:
-                raise ValueError("state checkpoints are stored as float32")
+            if state_checkpoints.states.dtype != fi_initial_state.dtype:
+                raise ValueError(
+                    f"state checkpoints must use the scan state dtype {fi_initial_state.dtype}"
+                )
             checkpoint_every_n_tokens = state_checkpoints.every_n_tokens
             checkpoint_states = state_checkpoints.states
             checkpoint_cu_starts = state_checkpoints.cu_starts
@@ -259,6 +277,7 @@ if is_available():
             # default auto backend may otherwise bypass it through Cake GDN.
             backend="flashinfer",
             enable_pdl=pdl_enabled(),
+            **state_page_args,
         )
 
         out = out.to(q.dtype)
@@ -304,7 +323,12 @@ if is_decode_available():
         priority=Priority.SPECIALIZED,
         traits={
             "head_dim": frozenset({SUPPORTED_HEAD_DIM}),
+            # Automatic selection must preserve the arena's null state. The
+            # legacy BF16 implementation redirects negative indices to row 0.
+            "state_dtype": frozenset({torch.float32}),
+            "padding_safe": frozenset({False}),
             "strided_qkv": frozenset({False}),
+            "strided_state": frozenset({False, True}),
         },
     )
     def flashinfer_gdn_decode_step(
@@ -331,7 +355,8 @@ if is_decode_available():
         read row. ``-1`` marks CUDA-graph padding rows and is handled
         internally by flashinfer (skipped on the float32 path, redirected to a
         sacrificial pool row 0 on the bf16 fast path) -- no caller-side clamp
-        needed. The post-step state is written to output_state_indices
+        needed. Page-strided pools use the upstream 4D pool-indexing path.
+        The post-step state is written to output_state_indices
         (defaults to initial_state_indices when None; pass distinct output-page
         ids when the grouped cache writes the next state to another page).
 
@@ -374,8 +399,13 @@ if is_decode_available():
         priority=Priority.SPECIALIZED,
         traits={
             "head_dim": frozenset({SUPPORTED_HEAD_DIM}),
+            "padding_safe": frozenset({False}),
+            "value_head_dim": frozenset({SUPPORTED_HEAD_DIM}),
+            "tree": frozenset({False}),
+            "state_dtype": frozenset({torch.float32}),
             "separate_output_state": frozenset({False}),
             "strided_qkv": frozenset({False}),
+            "strided_state": frozenset({False, True}),
         },
     )
     def flashinfer_gdn_decode_mtp(
@@ -426,31 +456,30 @@ if is_decode_available():
         exclusive with ``intermediate_states_buffer`` and requires
         ``disable_state_update=False``.
 
-        Dispatches to the bf16-state MTP kernel when ``initial_state`` is
-        bfloat16 with K == V == 128 (mirrors gdn_decode_step's own bf16/fp32
-        dispatch via gated_delta_rule_decode_pretranspose); otherwise uses the
-        float32-only standalone MTP entry point.
+        The registered geometry is K == V == 128 for both state dtypes.
+        BF16 state uses the BF16 MTP kernel; FP32 state uses the standalone
+        entry point. Direct BF16 calls outside this geometry are rejected.
 
         Returns the [B, T, HV, V] decode output (q.dtype).
         """
         if tree_ancestors is not None or replay_payload is not None:
             raise NotImplementedError(
-                "FlashInfer GDN MTP kernels follow a chain; draft trees run the Triton kernel"
+                "FlashInfer GDN MTP kernels do not support trees or replay payloads"
             )
         if output_state is not None:
             raise NotImplementedError(
                 "FlashInfer GDN MTP kernels write states into initial_state only"
             )
+        K_dim = q.shape[-1]
+        V_dim = v.shape[-1]
+        use_bf16_state = initial_state.dtype == torch.bfloat16
+        if use_bf16_state and (
+            K_dim != SUPPORTED_HEAD_DIM or V_dim != SUPPORTED_HEAD_DIM
+        ):
+            raise NotImplementedError("FlashInfer BF16 GDN MTP requires K=V=128")
         # Normalize decay inputs for FlashInfer's FP32 CuteDSL/DLPack boundary.
         A_log = A_log.detach().float()
         dt_bias = dt_bias.detach().float()
-        K_dim = q.shape[-1]
-        V_dim = v.shape[-1]
-        use_bf16_state = (
-            initial_state.dtype == torch.bfloat16
-            and K_dim == SUPPORTED_HEAD_DIM
-            and V_dim == SUPPORTED_HEAD_DIM
-        )
         if use_bf16_state:
             out = _gated_delta_rule_bf16_mtp(
                 enable_pdl=pdl_enabled(),
@@ -497,3 +526,97 @@ if is_decode_available():
             use_qk_l2norm=use_qk_l2norm,
         )
         return out.to(q.dtype)
+
+
+_rubin = None
+if current_platform().arch_version == ArchVersion(10, 7):
+    from tokenspeed_kernel.thirdparty.flashinfer import gdn_rubin as _rubin
+
+
+def is_rubin_decode_available() -> bool:
+    """Whether PR6604 is installed on an SM107 GPU."""
+    return _rubin is not None and _rubin.is_available()
+
+
+flashinfer_rubin_gdn_decode_step = error_fn
+
+if is_rubin_decode_available():
+
+    @register_kernel(
+        "attention",
+        "gdn_decode_step",
+        name="flashinfer_rubin_gdn_decode_step",
+        solution="flashinfer_rubin",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 7),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({128}),
+            "value_head_dim": frozenset({128}),
+            "state_dtype": frozenset({torch.bfloat16}),
+            "strided_qkv": frozenset({False, True}),
+            "strided_state": frozenset({False, True}),
+        },
+    )
+    def flashinfer_rubin_gdn_decode_step(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        b: torch.Tensor,
+        initial_state: torch.Tensor,
+        initial_state_indices: torch.Tensor,
+        scale: float | None,
+        output_state_indices: torch.Tensor | None,
+        use_qk_l2norm: bool,
+    ) -> torch.Tensor:
+        """Update a K-last BF16 state pool and return ``[B, 1, HV, 128]``.
+
+        Q/K are ``[B, 1, H, 128]``; V is ``[B, 1, HV, 128]``. Gates a/b are
+        ``[B, 1, HV]`` and A_log/dt_bias are ``[HV]``. Strided projection rows
+        and page-strided pools are supported. Negative read or write indices
+        skip the row entirely, preserving the cache arena's null page.
+        ``output_state_indices=None`` writes to the read rows. ``scale=None``
+        means ``128**-0.5``; ``use_qk_l2norm`` selects normalization in kernel.
+        """
+        if q.shape[1] != 1 or q.shape[-1] != 128 or v.shape[-1] != 128:
+            raise ValueError("FlashInfer Rubin GDN requires T=1 and K=V=128")
+        if initial_state.dtype != torch.bfloat16 or q.dtype != torch.bfloat16:
+            raise ValueError("FlashInfer Rubin GDN requires BF16 inputs and state")
+        if v.shape[2] < q.shape[2] or v.shape[2] % q.shape[2]:
+            raise ValueError("FlashInfer Rubin GDN requires HV to be a multiple of H")
+        A_log, dt_bias = A_log.detach().float(), dt_bias.detach().float()
+        # Upstream's DLPack boundary requires 32-byte base alignment, including
+        # scalar gates. TP shards with 12 value heads can start a/b at +24 bytes.
+        # Keep aligned strided views; contiguous() alone cannot fix an unaligned
+        # view that PyTorch already considers contiguous (notably B=1).
+        q, k, v, a, b, A_log, dt_bias = (
+            (
+                tensor
+                if tensor.data_ptr() % 32 == 0
+                else tensor.clone(memory_format=torch.contiguous_format)
+            )
+            for tensor in (q, k, v, a, b, A_log, dt_bias)
+        )
+        return _rubin.gated_delta_rule_t1_rubin(
+            enable_pdl=pdl_enabled(),
+            q=q,
+            k=k,
+            v=v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state_source=initial_state,
+            initial_state_indices=initial_state_indices,
+            output_state_indices=output_state_indices,
+            use_qk_l2norm_in_kernel=use_qk_l2norm,
+            scale=scale,
+        )

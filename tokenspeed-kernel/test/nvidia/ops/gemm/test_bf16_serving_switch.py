@@ -33,7 +33,9 @@ from tokenspeed_kernel.ops.gemm._triton.gemv import _rowcta_gemv_kernel
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not fi.has_flashinfer_cute_dsl_bf16(),
+    not torch.cuda.is_available()
+    or fi.platform.arch_version not in (fi.ArchVersion(10, 0), fi.ArchVersion(10, 3))
+    or not fi.has_flashinfer_cute_dsl_bf16(),
     reason="the joint BF16 GEMM needs FlashInfer's cute-dsl backend on SM100/SM103",
 )
 
@@ -77,7 +79,7 @@ def test_serving_routes_new_row_counts_away_from_per_m_compiles(warp_splitk):
     with assert_no_triton_compile(_rowcta_gemv_kernel):
         for m in (1, 5, 17, 23):
             rows = x[:m]
-            assert not _use_mv(rows, weight)
+            assert not _use_mv(rows, weight, None)
             expected = (rows.float() @ weight.float().T).to(torch.bfloat16)
             for got in (mv(rows, weight), kernel_mm(rows, weight)):
                 torch.testing.assert_close(got, expected, rtol=2e-2, atol=2e-2)

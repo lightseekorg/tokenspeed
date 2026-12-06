@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -42,7 +43,10 @@ from tokenspeed.runtime.execution import input_buffer, model_executor, weight_lo
 from tokenspeed.runtime.execution.device import DeviceHandle
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
-from tokenspeed.runtime.execution.model_executor import ModelExecutor
+from tokenspeed.runtime.execution.model_executor import (
+    ModelExecutor,
+    ModelExecutorConfig,
+)
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
@@ -61,6 +65,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalForwardContext,
     MultimodalInputs,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -85,15 +90,22 @@ def _op(states, rids, slots, lengths, prefixes, replays, overrides):
         ids.extend(
             (state.prompt_input_ids + state.output_ids)[prefix : prefix + length]
         )
+    input_ids = np.array(ids, dtype=np.int32)
+    shifted_ids = np.array(ids[1:] + [-1] if ids else [], dtype=np.int32)
+    input_ids.flags.writeable = False
+    shifted_ids.flags.writeable = False
     return SimpleNamespace(
         request_ids=rids,
         request_pool_indices=slots,
+        # A fused node's execution slot is the request row.
+        execution_slots=slots,
+        execution_slot_fresh=[i < len(prefixes) for i in range(len(rids))],
         input_lengths=lengths,
         prefill_lengths=[
             len(states[r].prompt_input_ids) + len(states[r].output_ids) for r in rids
         ],
-        input_ids=ids,
-        shifted_input_ids=ids[1:] + [-1] if ids else [],
+        input_ids=input_ids,
+        shifted_input_ids=shifted_ids,
         extend_prefix_lens=prefixes,
         extend_replay_lens=replays,
         decode_input_ids=overrides,
@@ -147,7 +159,11 @@ def buffers(request, monkeypatch):
     )
     ib.init_ngram_buffers(3, _hash_params(ib.device), VOCAB_SIZE)
     runtime = RuntimeStates(
-        req_pool_size=5, vocab_size=VOCAB_SIZE, output_length=1, device=device
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=VOCAB_SIZE,
+        output_length=1,
+        device=device,
     )
     runtime.init_ngram_state(3)
     return ib, runtime
@@ -398,12 +414,12 @@ def test_snapshot_restore_reseeds_engram_before_commit(buffers, destination):
     runtime.valid_cache_lengths[source] = 5
     runtime.future_input_map[source, 0] = 15
     image = torch.empty(runtime.slot_state_bytes(), dtype=torch.uint8, device=ib.device)
-    runtime.export_slot_state(source, image, None, request_id="a")
+    runtime.export_slot_state(source, image, None, admission_id=1)
     runtime.ngram_request_ids[destination] = "a"
     runtime.ngram_accepted_tokens[destination].fill_(99)
     runtime.ngram_needs_seed[destination] = False
     runtime.valid_cache_lengths[destination] = 0
-    runtime.import_slot_state(destination, image, None, request_id="a")
+    runtime.import_slot_state(destination, image, None, admission_id=1)
 
     # The restored request receives an explicit decode token even when its
     # pool slot did not change. This must override any stale accepted tail.
@@ -508,7 +524,11 @@ def test_the_buffers_validate_the_windows_and_the_config_their_width(buffers):
 
 def _spec_runtime(ib, width):
     runtime = RuntimeStates(
-        req_pool_size=5, vocab_size=VOCAB_SIZE, output_length=width, device=ib.device
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=VOCAB_SIZE,
+        output_length=width,
+        device=ib.device,
     )
     runtime.init_ngram_state(3)
     return runtime
@@ -795,21 +815,45 @@ def test_executor_input_capacity_covers_decode_capture(
     )
     monkeypatch.setattr(model_executor.NanGuard, "create", stop_before_model_setup)
     executor = ModelExecutor.__new__(ModelExecutor)
-    config = SimpleNamespace(
+    config = ModelExecutorConfig(
         device="cpu",
         max_num_seqs=4,
         data_parallel_size=1,
+        enable_memory_saver=False,
         spec_algo="DSPARK" if width > 1 else None,
         spec_num_tokens=width,
         chunked_prefill_size=chunk_size,
         max_req_pool_size=5,
         pp_size=pp_size,
         overlap_schedule_depth=depth,
+        input_vocab_size=VOCAB_SIZE,
         vocab_size=VOCAB_SIZE,
         output_length=width,
         enable_nan_detection=False,
         enable_speculative_sampling=False,
         state_checkpoint_in_forward=False,
+        enforce_eager=False,
+        acl_graph_memory_policy="discard",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=1,
+        context_len=32,
+        physical_context_len=64,
+        gpu_id=0,
+        global_rank=0,
+        cudagraph_capture_sizes=[1, 4],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=4,
+        model_is_mrope=False,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
+        input_logprob_chunk_tokens=16,
+        query_shard_size=1,
+        query_shard_rank=0,
     )
     runner = SimpleNamespace(
         mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
@@ -867,7 +911,7 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None
     executor._active_multimodal_context = None
-    executor.prefill_graph = SimpleNamespace(can_run=lambda ctx, mm: False)
+    executor.prefill_graph = SimpleNamespace(select_buckets=lambda ctx, mm: None)
     ctx = SimpleNamespace(
         input_num_tokens=num_tokens, forward_mode=mode, bs=1, query_shard=None
     )
@@ -951,6 +995,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     runner.is_generation = True
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = ib.device
+    # autotune() runs its dummy forwards on the serving stream.
+    executor.device_module = torch.get_device_module(ib.device)
+    executor.execution_stream = executor.device_module.Stream()
     executor.config = SimpleNamespace(
         max_num_seqs=2,
         data_parallel_size=1,
@@ -968,16 +1015,22 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         disable_autotune=False,
         model_is_mrope=False,
         device=ib.device,
+        disable_prefill_graph=False,
+        prefill_graph_max_tokens=7,
+        prefill_graph_capture_sizes=None,
     )
     executor.input_buffers = ib
     executor.runtime_states = runtime
     executor.model_runner = runner
     executor.drafter = None
+    executor._samples_from_vocab_shard = False
     pg = PrefillGraph.__new__(PrefillGraph)
+    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.config = executor.config
     pg.input_buffers = ib
     pg.attn_backend = SimpleNamespace(init_forward_metadata=init_metadata)
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
+    pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.dp_size = 1
     pg.drafter = None
     executor.prefill_graph = pg
@@ -1003,7 +1056,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         lambda path, group, rank: events.append(("save", path, group, rank)),
     )
 
-    executor.autotune()
+    executor.autotune(keep_loaded_tactics=False)
 
     assert (ib.ngram_previous_tokens_buf == -1).all()
     assert not ib.ngram_token_mask_buf.any()
@@ -1078,7 +1131,8 @@ def test_autotune_covers_the_draft_experts_once_per_geometry(monkeypatch):
         assert all(len(set(row.tolist())) == 3 for row in ids)
 
 
-def test_execute_idle_forward_passes_empty_engram_views(buffers):
+@pytest.mark.parametrize("staged", [False, True])
+def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeypatch):
     ib, runtime = buffers
     seen = []
 
@@ -1106,13 +1160,31 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers):
     executor.model_runner = SimpleNamespace(forward=forward)
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = None
+    if staged:
+        monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
+        with torch.inference_mode():
+            handoff = torch.empty(1, device=ib.device)
+
+        def replay(ctx, ids, *, buckets, model_kwargs):
+            # Capture allocates the handoff; an eager break writes it on replay.
+            handoff.fill_(1)
+            forward(ctx, ids, ib.positions_buf[:0], **model_kwargs)
+
+        executor.prefill_graph = SimpleNamespace(
+            select_buckets=lambda ctx: (None, 16), replay=replay
+        )
+        executor.attn_backend.refresh_decode_metadata = Mock()
+        executor.forward_step.placeholder_block_tables = lambda bs: {}
     executor.execute_idle_forward(
         DpForwardMetadata(
-            global_num_tokens=[0],
-            global_batch_size=[0],
-            global_num_decodes=[0],
-            global_forward_mode=[ForwardMode.IDLE],
-            all_decode_or_idle=True,
+            global_num_tokens=[0, 4],
+            global_batch_size=[0, 1],
+            global_num_decodes=[0, int(not staged)],
+            global_forward_mode=[
+                ForwardMode.IDLE,
+                ForwardMode.EXTEND if staged else ForwardMode.DECODE,
+            ],
+            all_decode_or_idle=not staged,
             all_extend=False,
             need_idle_forward=True,
         )
@@ -1169,6 +1241,7 @@ def test_the_forward_reads_a_snapshot_that_does_not_alias_request_state():
         SimpleNamespace(device="cpu", execute_forward_op=execute),
         host_cache_executor=None,
         kv_transfer=None,
+        fence_l2_transfers_before_forward=False,
     )
     planned = PlannedForward(
         forward_op=op,
@@ -1181,6 +1254,7 @@ def test_the_forward_reads_a_snapshot_that_does_not_alias_request_state():
         input_logprob_plan=None,
         sampled_top_k=0,
         stop_criteria=(),
+        admission_ids=(1,),
     )
     handle._launch_forward(planned, capture_next_input_ids=False)
     # Later edits to the request's state cannot reach what the forward read.
@@ -1220,11 +1294,21 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
             trust_remote_code=False,
             revision="revision",
             architectures=["DeepseekV41ForCausalLM"],
+            download_dir=None,
         )
         events.append("tokenizer")
         return tokenizer
 
-    monkeypatch.setattr(weight_loader, "get_model", load)
+    class FixtureLoader:
+        def __init__(self):
+            self.checkpoint_shapes = {}
+
+        def load_model(self, **kwargs):
+            return load(**kwargs)
+
+    monkeypatch.setattr(
+        weight_loader, "get_model_loader", lambda config: FixtureLoader()
+    )
     monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
@@ -1233,6 +1317,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     args = SimpleNamespace(
         load_format="dummy",
         download_dir=None,
+        model_loader_extra_config={},
         ext_yaml=None,
         weight_loader_prefetch_checkpoints=False,
         weight_loader_prefetch_num_threads=1,
@@ -1241,6 +1326,8 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         tokenizer_mode="auto",
         trust_remote_code=False,
         revision="revision",
+        weight_memory_policy=None,
+        model_update_draft_weights=None,
     )
     config = SimpleNamespace(
         dtype=torch.bfloat16,
@@ -1254,6 +1341,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         gpu_id=0,
         memory_saver_adapter=SimpleNamespace(region=region),
         checkpoint_load_group=None,
+        is_draft_worker=False,
     )
     assert result is model
     assert events == (
@@ -1360,3 +1448,61 @@ def test_engram_token_map_must_cover_the_vocabulary():
     )
     with pytest.raises(ValueError, match="fewer than the vocabulary"):
         ib.init_ngram_buffers(3, _hash_params("cpu"), VOCAB_SIZE + 1)
+
+
+def test_input_only_tokens_survive_prefill_decode_and_ngram_preparation(buffers):
+    ib, _ = buffers
+    runtime = RuntimeStates(
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=64,
+        output_length=1,
+        device=ib.device,
+    )
+    runtime.init_ngram_state(3)
+    states = {"a": _state([10, 100, 127, 20], [])}
+    op = _op(states, ["a"], [2], [4], [0], [0], [])
+    _fill(ib, runtime, op, _ngram_inputs(op, states, 3))
+    assert ib.input_ids_buf[:4].tolist() == [10, 100, 127, 20]
+    assert ib.ngram_previous_tokens_buf[3, :3].tolist() == [127, 100, 10]
+    runtime.valid_cache_lengths[2] = 4
+    runtime.future_input_map[2] = 100
+    op = _op(states, ["a"], [2], [1], [], [], [-1])
+    _fill(ib, runtime, op, _ngram_inputs(op, states, 3))
+    assert ib.input_ids_buf[0].item() == 100
+    runtime.init_draft_probs(spec_num_tokens=2, reject_threshold=2.0)
+    assert runtime.draft_probs.shape == (6, 2, 64)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("draft_ids", [[5, 63], [64, 127], [-1, 999]])
+def test_spec_candidates_use_output_bounds_without_narrowing_inputs(
+    buffers, mixed, draft_ids
+):
+    ib, _ = buffers
+    runtime = RuntimeStates(
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=64,
+        output_length=3,
+        device=ib.device,
+    )
+    runtime.init_ngram_state(3)
+    runtime.future_input_map[2] = torch.tensor([100, *draft_ids], device=ib.device)
+    runtime.valid_cache_lengths[2] = 4
+    states = {"p": _state([100, 127], []), "d": _state([1, 2, 3, 4], [])}
+    op = (
+        _op(states, ["p", "d"], [1, 2], [2, 3], [0], [0], [-1])
+        if mixed
+        else _op(states, ["d"], [2], [3], [], [], [-1])
+    )
+    _fill(ib, runtime, op, _ngram_inputs(op, states, 3))
+    start = 2 if mixed else 0
+    assert ib.input_ids_buf[start : start + 3].tolist() == [
+        100,
+        *[min(63, max(0, x)) for x in draft_ids],
+    ]
+    if mixed:
+        assert ib.input_ids_buf[:2].tolist() == [100, 127]
+    # The drafter-owned source is never rewritten by input preparation.
+    assert runtime.future_input_map[2].tolist() == [100, *draft_ids]

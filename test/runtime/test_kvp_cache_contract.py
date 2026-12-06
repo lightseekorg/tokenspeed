@@ -36,6 +36,12 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci
 
+from tokenspeed.runtime.cache.transfer.layout import (
+    CacheField,
+    CacheGroupLayout,
+    CacheTransferLayout,
+)
+from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
 from tokenspeed.runtime.distributed.mapping import AttentionLayerMapping
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -88,6 +94,121 @@ def _contract(*, parents: int, packing: int, shard_count: int) -> CacheRuntimeCo
         group_page_counts={spec.group_id: 1 + parents * packing for spec in specs},
         group_packing={spec.group_id: packing for spec in specs},
     )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_host_ownership_uses_each_tiers_packing_and_bounds(rank):
+    layout = CacheTransferLayout(
+        num_lcm_blocks=2,
+        groups=(
+            CacheGroupLayout("sharded", 4, (CacheField("kv", 0, 0, 32, 32),)),
+            CacheGroupLayout("replicated", 4, (CacheField("state", 0, 0, 80, 80),)),
+        ),
+        buffers=(object(),),
+        consumers=(("kv", "state"),),
+    )
+    contract = _contract(parents=2, packing=4, shard_count=2)
+    owners = BlockOwnerTranslation.for_host_pool(
+        layout,
+        contract,
+        num_host_lcm_blocks=2,
+        host_group_packing=(2, 1),
+        rank=rank,
+    )
+    rows = [(0, 16, 8), (1, 8, 2)]
+    expected = [(1, (1, 8, 2))]
+    if rank == 1:
+        expected.insert(0, (0, (0, 8, 4)))
+    assert owners.owned_positions(rows) == expected
+    for row in [(0, 17, 7), (0, 15, 9), (1, 8, 3)]:
+        with pytest.raises(IndexError):
+            owners.owned_positions([row])
+    for packing in [(2,), (2, 0), (2, -1)]:
+        with pytest.raises(ValueError):
+            BlockOwnerTranslation.for_host_pool(
+                layout,
+                contract,
+                num_host_lcm_blocks=2,
+                host_group_packing=packing,
+                rank=rank,
+            )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_owned_group_pairs_matches_owned_positions_and_validates(rank):
+    """Verify columnar ownership matches row translation and validates rows."""
+    layout = CacheTransferLayout(
+        num_lcm_blocks=4,
+        groups=(
+            CacheGroupLayout("sharded", 4, (CacheField("kv", 0, 0, 32, 32),)),
+            CacheGroupLayout("replicated", 4, (CacheField("state", 0, 0, 80, 80),)),
+        ),
+        buffers=(object(),),
+        consumers=(("kv", "state"),),
+    )
+    contract = _contract(parents=4, packing=4, shard_count=2)
+    owners = BlockOwnerTranslation.for_host_pool(
+        layout,
+        contract,
+        num_host_lcm_blocks=4,
+        host_group_packing=(2, 1),
+        rank=rank,
+    )
+    # Mix both groups and single-group batches to cover both fast paths.
+    for rows in (
+        [],
+        [(0, 1, 1), (0, 2, 2), (0, 3, 3), (0, 4, 4)],
+        [(1, 4, 2), (0, 8, 12), (0, 1, 5), (1, 12, 4), (0, 22, 14)],
+    ):
+        g_col = [r[0] for r in rows]
+        d_col = [r[1] for r in rows]
+        h_col = [r[2] for r in rows]
+        d_groups, h_groups = owners.owned_group_pairs(g_col, d_col, h_col)
+        flattened = []
+        for g, (da, ha) in enumerate(zip(d_groups, h_groups, strict=True)):
+            for d, h in zip(da.tolist(), ha.tolist(), strict=True):
+                flattened.append((g, int(d), int(h)))
+        assert flattened == [row for _, row in owners.owned_positions(rows)]
+
+    with pytest.raises(ValueError, match="null block"):
+        owners.owned_group_pairs([0], [0], [1])
+    with pytest.raises(IndexError, match="unknown group"):
+        owners.owned_group_pairs([2], [1], [1])
+    with pytest.raises(IndexError):
+        owners.owned_group_pairs([0], [33], [1])
+    with pytest.raises(ValueError, match="residue class"):
+        owners.owned_group_pairs([0], [1], [2])
+
+
+def test_owned_group_pairs_handles_12k_blocks():
+    """Verify owned_group_pairs translates a 12,000-block NumPy batch."""
+    layout = CacheTransferLayout(
+        num_lcm_blocks=4096,
+        groups=(
+            CacheGroupLayout("sharded", 4, (CacheField("kv", 0, 0, 32, 32),)),
+            CacheGroupLayout("replicated", 1, (CacheField("swa", 0, 0, 16, 16),)),
+        ),
+        buffers=(object(),),
+        consumers=(("kv", "swa"),),
+    )
+    contract = _contract(parents=4096, packing=4, shard_count=2)
+    owners = BlockOwnerTranslation.for_host_pool(
+        layout,
+        contract,
+        num_host_lcm_blocks=4096,
+        host_group_packing=(4, 4),
+        rank=0,
+    )
+    n = 12_000
+    g_arr = np.tile(np.array([0, 0, 1], dtype=np.int64), n // 3)
+    d_arr = np.arange(1, n + 1, dtype=np.int64)
+    h_arr = np.arange(1, n + 1, dtype=np.int64)
+    d_groups, h_groups = owners.owned_group_pairs(g_arr, d_arr, h_arr)
+    assert d_groups[0].size == n // 3
+    assert d_groups[1].size == n // 3
+    assert np.array_equal(h_groups[0], d_groups[0])
+    assert np.array_equal(d_groups[1], np.arange(3, n + 1, 3, dtype=np.int64))
+    assert np.array_equal(h_groups[1], d_groups[1])
 
 
 class TestRuntimeContractTest:
@@ -232,10 +353,10 @@ class TestConfigurationTest:
             dtype=torch.bfloat16,
             kv_cache_dtype=torch.bfloat16,
             kv_cache_quant_method="none",
-            prefix_granularity=256,
             kernel_page_size=64,
             context_len=4096,
             max_bs=4,
+            max_resident_requests=4,
             kvp_size=2,
             kvp_rank=0,
             kvp_group=(0, 1),

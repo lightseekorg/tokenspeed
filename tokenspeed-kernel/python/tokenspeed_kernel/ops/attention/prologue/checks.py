@@ -23,19 +23,27 @@ kernel."""
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue.types import (
     CUDA_ROPE_HEAD_DIMS,
+    ConvStream,
+    FP4BlockScales,
     HeadKVCache,
     HeadNorm,
     KVCacheFormat,
+    KVShortConv,
     LatentKVCache,
     MLAExpandedKV,
     MXFP8Scales,
+    PackedMXFP8Rows,
+    RelativeHeadNorm,
     Rotary,
+    packed_mxfp8_row_bytes,
 )
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 
 
 def _strides(x: torch.Tensor) -> list[int]:
@@ -93,11 +101,12 @@ def _rotary_key(rotary: Rotary | None) -> tuple | None:
 def _cache_key(cache: HeadKVCache | LatentKVCache) -> tuple:
     if isinstance(cache, HeadKVCache):
         scales = cache.scales
-        planes = (
-            (_layout(scales.k), _layout(scales.v), scales.page_tokens)
-            if isinstance(scales, MXFP8Scales)
-            else type(scales)
-        )
+        if isinstance(scales, MXFP8Scales):
+            planes = (_layout(scales.k), _layout(scales.v), scales.page_tokens)
+        elif isinstance(scales, FP4BlockScales):
+            planes = (_layout(scales.k), _layout(scales.v))
+        else:
+            planes = type(scales)
         return (
             _layout(cache.k_cache),
             _layout(cache.v_cache),
@@ -105,11 +114,12 @@ def _cache_key(cache: HeadKVCache | LatentKVCache) -> tuple:
             _layout(cache.slots),
         )
     kv = cache.kv_cache
-    kv_key = (
-        _layout(kv)
-        if isinstance(kv, torch.Tensor)
-        else (_layout(kv.latent), _layout(kv.scale), _layout(kv.rope))
-    )
+    if isinstance(kv, torch.Tensor):
+        kv_key = _layout(kv)
+    elif isinstance(kv, PackedMXFP8Rows):
+        kv_key = (PackedMXFP8Rows, _layout(kv.rows))
+    else:
+        kv_key = (_layout(kv.latent), _layout(kv.scale), _layout(kv.rope))
     mask = None if cache.write_mask is None else _layout(cache.write_mask)
     return (kv_key, cache.sanitize, _layout(cache.slots), mask)
 
@@ -131,14 +141,31 @@ def check_gqa_request(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    norm: HeadNorm | None,
+    norm: HeadNorm | RelativeHeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
 ) -> None:
     """Reject a GQA request any solution would misread; metadata only."""
-    norm_key = (
-        None if norm is None else (_layout(norm.q_weight), _layout(norm.k_weight))
-    )
+    if isinstance(norm, RelativeHeadNorm):
+        norm_key = (
+            "relative",
+            *(
+                None if x is None else _layout(x)
+                for x in (
+                    norm.relative,
+                    norm.projection,
+                    norm.q_scale,
+                    norm.k_scale,
+                    norm.rel_scale,
+                    norm.q_output_scale,
+                )
+            ),
+            _kv_conv_key(norm.kv_conv),
+        )
+    else:
+        norm_key = (
+            None if norm is None else (_layout(norm.q_weight), _layout(norm.k_weight))
+        )
     key = (
         "gqa",
         _layout(q),
@@ -149,6 +176,152 @@ def check_gqa_request(
         _cache_key(cache),
     )
     _once(key, _check_gqa_request, q, k, v, norm, rotary, cache)
+
+
+def _kv_conv_key(conv: KVShortConv | None) -> tuple | None:
+    if conv is None:
+        return None
+    batch = conv.batch
+    return (
+        *(
+            None if x is None else _layout(x)
+            for stream in (conv.k, conv.v)
+            for x in (
+                stream.weight,
+                stream.dynamic_weights,
+                stream.ring,
+                stream.checkpoint,
+            )
+        ),
+        *(
+            _layout(x)
+            for x in (
+                batch.cu_seqlens,
+                batch.seq_idx,
+                batch.cache_indices,
+                batch.has_initial_state,
+                batch.seq_lens,
+                batch.block_table,
+            )
+        ),
+        batch.num_extends > 0,
+        conv.output_scale,
+    )
+
+
+def _check_kv_conv(
+    conv: KVShortConv, num_tokens: int, channels: int, dtype: torch.dtype
+) -> None:
+    taps = conv.k.weight.shape[-1]
+
+    def bad_stream(stream: ConvStream) -> bool:
+        dynamic = stream.dynamic_weights
+        return (
+            stream.weight.shape != (channels, taps)
+            or stream.weight.dtype != dtype
+            or stream.ring.dim() != 3
+            or stream.ring.shape[2] != channels
+            or stream.ring.shape[1] < taps
+            or stream.ring.stride(-1) != 1
+            or stream.checkpoint.dim() != 3
+            or stream.checkpoint.shape[1:] != (taps - 1, channels)
+            or stream.checkpoint.stride(-1) != 1
+            or (
+                dynamic is not None
+                and (
+                    dynamic.dim() != 3
+                    or dynamic.shape[0] != num_tokens
+                    or dynamic.shape[2] != taps
+                    or channels % dynamic.shape[1]
+                    or not dynamic.is_floating_point()
+                )
+            )
+        )
+
+    if taps < 2 or any(bad_stream(s) for s in (conv.k, conv.v)):
+        raise ValueError(
+            "K/V convolution streams need [kv_channels, W >= 2] taps of the row "
+            "dtype, [slots, R >= W, kv_channels] rings, [pages, W - 1, "
+            "kv_channels] checkpoints, and [tokens, heads, W] coefficients"
+        )
+    k, v = conv.k, conv.v
+    if (
+        k.weight.stride() != v.weight.stride()
+        or k.ring.shape[:2] != v.ring.shape[:2]
+        or k.ring.stride() != v.ring.stride()
+        or k.checkpoint.stride() != v.checkpoint.stride()
+        or (k.dynamic_weights is None) != (v.dynamic_weights is None)
+        or (
+            k.dynamic_weights is not None
+            and (
+                k.dynamic_weights.shape != v.dynamic_weights.shape
+                or k.dynamic_weights.stride() != v.dynamic_weights.stride()
+            )
+        )
+    ):
+        raise ValueError("K and V convolution streams must share one layout")
+    batch = conv.batch
+    num_requests = batch.cache_indices.shape[0]
+    # Graph buckets may pass longer index buffers; the kernels read the first rows.
+    if (
+        batch.block_table.dim() != 2
+        or batch.block_table.shape[1] < 2
+        or batch.seq_idx.dim() != 1
+        or batch.seq_idx.shape[0] < num_tokens
+    ):
+        raise ValueError(
+            "the convolution batch needs a sequence index per token and an "
+            "input and a live block per request"
+        )
+    if (
+        batch.num_extends == 0
+        and num_tokens
+        and (
+            num_requests == 0
+            or num_tokens % num_requests
+            or num_tokens // num_requests > k.ring.shape[1] - (taps - 1)
+        )
+    ):
+        raise ValueError(
+            "a decode convolution needs uniform chunks of at most R - (W - 1) rows"
+        )
+    if not math.isfinite(conv.output_scale):
+        raise ValueError("the convolution needs a finite output scale")
+
+
+def _check_relative_norm(
+    norm: RelativeHeadNorm, num_tokens: int, num_q_heads: int, dtype: torch.dtype
+) -> None:
+    rel = norm.relative
+    if (
+        rel.dim() != 3
+        or rel.shape[:2] != (num_tokens, num_q_heads)
+        or rel.stride(2) != 1
+        or rel.stride(1) != rel.shape[2]
+        or rel.dtype != dtype
+    ):
+        raise ValueError(
+            f"relative heads {tuple(rel.shape)} are not [tokens, q_heads, rel_dim] "
+            "packed heads of the query dtype"
+        )
+    projection = norm.projection
+    if (
+        projection.dim() != 2
+        or projection.shape[0] != rel.shape[2]
+        or not projection.is_contiguous()
+        or projection.dtype != dtype
+    ):
+        raise ValueError(
+            "the relative projection must be a contiguous [rel_dim, extent] "
+            "weight of the query dtype"
+        )
+    scale = norm.q_output_scale
+    if scale is not None and (
+        scale.shape != (num_tokens,)
+        or scale.dtype != torch.float32
+        or not scale.is_contiguous()
+    ):
+        raise ValueError("the query output scale must be a dense fp32 [tokens] vector")
 
 
 def check_mla_request(
@@ -266,11 +439,25 @@ def _check_mxfp8_scales(cache: HeadKVCache, num_kv_heads: int, head_dim: int) ->
         )
 
 
+def _check_fp4_scales(cache: HeadKVCache, head_dim: int) -> None:
+    scales = cache.scales
+    if not valid_fp4_kv_layout(
+        cache.k_cache,
+        cache.v_cache,
+        None if scales is None else scales.k,
+        None if scales is None else scales.v,
+        head_dim=head_dim,
+    ):
+        raise ValueError(
+            "FP4 KV requires matching uint8 payload rows and inline or separate scales"
+        )
+
+
 def _check_gqa_request(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    norm: HeadNorm | None,
+    norm: HeadNorm | RelativeHeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
 ) -> None:
@@ -282,16 +469,19 @@ def _check_gqa_request(
             f"q {tuple(q.shape)} is not [tokens, heads * head_dim] or [tokens, heads, head_dim]"
         )
     num_tokens = q.shape[0]
-    if cache.k_cache.dim() != 3:
+    if cache.k_cache.dim() not in (3, 4):
         raise ValueError(
-            f"key cache {tuple(cache.k_cache.shape)} is not [slots, heads, head_dim] rows"
+            f"key cache {tuple(cache.k_cache.shape)} is not [slots, heads, head_dim] "
+            "rows or [pages, rows, heads, head_dim] pages"
         )
-    num_kv_heads, head_dim = cache.k_cache.shape[1:]
+    num_kv_heads, cache_width = cache.k_cache.shape[-2:]
+    head_dim = cache.head_dim
+    cache_format = cache.format
     if (
         cache.v_cache.shape != cache.k_cache.shape
         or cache.v_cache.dtype != cache.k_cache.dtype
         or any(
-            x.stride(-1) != 1 or (num_kv_heads > 1 and x.stride(1) != head_dim)
+            x.stride(-1) != 1 or (num_kv_heads > 1 and x.stride(-2) != cache_width)
             for x in (cache.k_cache, cache.v_cache)
         )
     ):
@@ -317,13 +507,23 @@ def _check_gqa_request(
         raise ValueError("q, k and v must share a dtype")
     if any(_overlapping(x) for x in (q, k, v, cache.k_cache, cache.v_cache)):
         raise ValueError("q, k, v and the caches must not share addresses")
-    if any(_misaligned(x) for x in (q, k, v, cache.k_cache, cache.v_cache)):
+    # FP4 stores accept byte-aligned cache rows.
+    aligned_rows = (
+        (q, k, v)
+        if cache_format is KVCacheFormat.FP4
+        else (q, k, v, cache.k_cache, cache.v_cache)
+    )
+    if any(_misaligned(x) for x in aligned_rows):
         raise ValueError("q, k, v and the caches must start rows on 16-byte boundaries")
-    if norm is not None and any(
+    if isinstance(norm, HeadNorm) and any(
         w.shape != (head_dim,) or w.stride(-1) != 1
         for w in (norm.q_weight, norm.k_weight)
     ):
         raise ValueError(f"norm weights are not dense [{head_dim}]")
+    if isinstance(norm, RelativeHeadNorm):
+        _check_relative_norm(norm, num_tokens, q.shape[1:].numel() // head_dim, q.dtype)
+        if norm.kv_conv is not None:
+            _check_kv_conv(norm.kv_conv, num_tokens, num_kv_heads * head_dim, q.dtype)
     if rotary is not None:
         _check_rotary(rotary, num_tokens)
         if rotary.rotary_dim > head_dim:
@@ -331,12 +531,14 @@ def _check_gqa_request(
     _check_slots(cache, num_tokens)
     if isinstance(cache.scales, MXFP8Scales):
         _check_mxfp8_scales(cache, num_kv_heads, head_dim)
+    if cache_format is KVCacheFormat.FP4:
+        _check_fp4_scales(cache, head_dim)
     if (
-        cache.format is KVCacheFormat.FP8_PER_TENSOR
+        cache_format is KVCacheFormat.FP8_PER_TENSOR
         and cache.k_cache.dtype != torch.float8_e4m3fn
     ):
         raise ValueError("per-tensor KV scales apply to an FP8 cache only")
-    if cache.format is KVCacheFormat.NATIVE and cache.k_cache.dtype not in (
+    if cache_format is KVCacheFormat.NATIVE and cache.k_cache.dtype not in (
         q.dtype,
         torch.bfloat16,
     ):
@@ -356,8 +558,20 @@ def _check_mla_request(
     """Reject an MLA request any solution would misread; metadata only."""
     if query.dim() != 3:
         raise ValueError(f"query {tuple(query.shape)} is not [tokens, heads, channels]")
-    if query.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(f"query is {query.dtype}; the prologue takes fp16 or bf16")
+    prepared_fp8 = query.dtype is torch.float8_e4m3fn
+    if query.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
+        raise ValueError(
+            f"query is {query.dtype}; the prologue takes fp16, bf16 or a prepared FP8 prefix"
+        )
+    if prepared_fp8 and (
+        expanded is not None
+        or rotary is not None
+        or cache is None
+        or cache.format is not KVCacheFormat.FP8
+    ):
+        raise ValueError(
+            "a prepared FP8 query requires absorbed NoPE attention with an FP8 cache"
+        )
     if q_pe.dim() != 3 or latent_cache.dim() != 2:
         raise ValueError(
             f"q_pe {tuple(q_pe.shape)} and latent_cache {tuple(latent_cache.shape)} are "
@@ -374,7 +588,15 @@ def _check_mla_request(
         raise ValueError(
             f"q_pe {tuple(q_pe.shape)} does not match query {tuple(query.shape)}"
         )
-    if not q_pe.dtype == latent_cache.dtype == query.dtype:
+    if prepared_fp8:
+        if q_pe.dtype != latent_cache.dtype or q_pe.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            raise ValueError(
+                "a prepared FP8 query takes fp16/bf16 tail and latent rows"
+            )
+    elif not q_pe.dtype == latent_cache.dtype == query.dtype:
         raise ValueError("query, q_pe and latent_cache must share a dtype")
     if any(x.stride(-1) != 1 for x in (query, q_pe, latent_cache)):
         raise ValueError("query, q_pe and latent_cache must be dense channels")
@@ -433,7 +655,7 @@ def check_latent_store(latent: torch.Tensor, cache: LatentKVCache) -> None:
         latent: Rotated latent rows ``[num_tokens, kv_lora_rank + rope_dim]``
             in the activation dtype, as :func:`mla_prologue` returns them
             without a cache.
-        cache: Latent cache destination, native rows only.
+        cache: Latent cache destination, native or packed MXFP8 rows.
     """
     if latent.dim() != 2 or latent.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(
@@ -442,12 +664,9 @@ def check_latent_store(latent: torch.Tensor, cache: LatentKVCache) -> None:
         )
     if latent.stride(-1) != 1 or _overlapping(latent) or _misaligned(latent):
         raise ValueError("latent rows must be dense, 16-byte aligned and non-aliasing")
-    if cache.format is not KVCacheFormat.NATIVE:
-        raise ValueError("latent_store writes native latent caches only")
-    if cache.kv_cache.shape[-1] != latent.shape[-1]:
+    if cache.format not in (KVCacheFormat.NATIVE, KVCacheFormat.MXFP8_PACKED):
         raise ValueError(
-            f"latent rows are {latent.shape[-1]} wide but the cache holds "
-            f"{cache.kv_cache.shape[-1]}"
+            "latent_store writes native or packed MXFP8 latent caches only"
         )
     _check_latent_cache(cache, latent, latent.shape[0], 0, latent.shape[-1])
 
@@ -461,6 +680,21 @@ def _check_latent_cache(
 ) -> None:
     _check_slots(cache, num_tokens)
     _check_write_mask(cache)
+    if cache.format is KVCacheFormat.MXFP8_PACKED:
+        width = kv_lora_rank + rope_dim
+        rows = cache.kv_cache.rows
+        record_bytes = packed_mxfp8_row_bytes(width)
+        if (
+            rows.dtype != torch.uint8
+            or rows.dim() != 3
+            or rows.shape[1:] != (1, record_bytes)
+            or rows.stride(-1) != 1
+            or _overlapping(rows)
+        ):
+            raise ValueError(
+                f"packed MXFP8 needs uint8 [slots, 1, {record_bytes}] cache rows"
+            )
+        return
     if cache.format is KVCacheFormat.FP8_PER_TOKEN_HEAD:
         planes = cache.kv_cache
         rows = (

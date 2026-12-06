@@ -26,6 +26,7 @@ import torch
 from tokenspeed_kernel.ops.attention.kpool._triton.expand import (
     expand_kpool_to_flat_kv,
 )
+from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -51,13 +52,10 @@ def _kpool_cache_views(
         (page_stride, groups * 4, 1),
         cache.storage_offset() + page_size * head_dim,
     )
-    return values.view(torch.float8_e4m3fn), scales.view(torch.float32)
+    return values.view(torch.float8_e4m3fn), scales.view(index_k_scale_dtype())
 
 
 if current_platform().is_hopper_plus:
-    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
-        deep_gemm_dsa_prefill_topk,
-    )
 
     @register_kernel(
         "attention",
@@ -169,6 +167,11 @@ if current_platform().is_hopper_plus:
                 lens_out=lens_out,
             )
 
+        # The all-pools path above does not need the native scoring backend.
+        from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
+            deep_gemm_dsa_prefill_topk,
+        )
+
         values, scales = _kpool_cache_views(
             pooled_k_cache,
             int(page_size),
@@ -191,6 +194,7 @@ if current_platform().is_hopper_plus:
             index_k_scale=index_k_scale,
             max_logits_bytes=max_logits_bytes,
             max_seqlen_k=max(max_num_pools, 1),
+            logits_dtype=torch.float32,
         )
         valid = workspace_indices >= 0
         pool_indices = torch.where(

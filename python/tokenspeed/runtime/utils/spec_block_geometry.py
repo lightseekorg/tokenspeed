@@ -20,9 +20,10 @@
 
 """Block geometry shared by the DSpark and DFlash speculative families.
 
-A block drafter's width is fixed by the checkpoint it was trained at. DSpark
+A block drafter's width defaults to the one its checkpoint was trained at. DSpark
 stores the drafted-token count; DFlash/DFlash2 store the verify width, which is
-the drafts plus the anchor row.
+the drafts plus the anchor row. A launch may draft fewer tokens, and a DFlash
+launch also more.
 """
 
 from __future__ import annotations
@@ -42,7 +43,9 @@ __all__ = [
     "BLOCK_SPEC_RULES",
     "count_dspark_stages",
     "read_checkpoint_block_size",
+    "resolve_block_sample_from_anchor",
     "resolve_block_widths",
+    "resolve_draft_query_width",
     "validate_block_widths",
 ]
 
@@ -60,17 +63,65 @@ _BLOCK_SIZE_KEYS = ("dspark_block_size", "block_size")
 _NESTED_CONFIG_KEYS = ("dflash_config", "dspark_config")
 #: Rows the checkpoint's block_size counts beyond the drafted tokens.
 _STEP_OFFSET = {"DSPARK": 0, "DFLASH": 1}
+_SAMPLE_FROM_ANCHOR = {"DSPARK": True, "DFLASH": False}
+#: Whether a launch may draft past the checkpoint's block. A DFlash forward
+#: drafts every row of its block at once, so the block can run wider than it
+#: was trained at.
+_DRAFTS_PAST_BLOCK = {"DSPARK": False, "DFLASH": True}
+
+
+def resolve_block_sample_from_anchor(algorithm: str, *configs: Any) -> bool:
+    """Resolve the draft's query-to-proposal layout from checkpoint metadata.
+
+    Args:
+        algorithm: Block drafting algorithm, used for older checkpoints.
+        *configs: Draft configs, most specific first.
+
+    Returns:
+        Whether the anchor query predicts the first proposed token.
+    """
+    for config in configs:
+        value = getattr(config, "sample_from_anchor", None)
+        if value is not None:
+            if not isinstance(value, bool):
+                raise ValueError("sample_from_anchor must be a boolean")
+            return value
+    return _SAMPLE_FROM_ANCHOR[algorithm]
+
+
+def resolve_draft_query_width(verify_width: int, sample_from_anchor: bool) -> int:
+    """Return query rows per request for a block draft.
+
+    Args:
+        verify_width: Anchor plus proposed tokens, at least two.
+        sample_from_anchor: Whether row zero predicts the first proposal.
+
+    Returns:
+        Query rows, including the anchor when it has no proposal output.
+    """
+    if verify_width < 2:
+        raise ValueError("Block drafting requires a verify width of at least two")
+    return verify_width - 1 if sample_from_anchor else verify_width
 
 
 def count_dspark_stages(
     model_path: str,
     revision: str | None = None,
+    download_dir: str | None = None,
 ) -> int | None:
     """Count contiguous ``mtp.<stage>`` namespaces in a safetensors index."""
+    from tokenspeed.runtime.model_loader.object_store import (
+        resolve_checkpoint_metadata_dir,
+    )
 
     index_filename = "model.safetensors.index.json"
-    if os.path.isdir(model_path):
-        index_path = os.path.join(model_path, index_filename)
+    local_dir = resolve_checkpoint_metadata_dir(
+        model_path,
+        download_dir=download_dir,
+        sync=True,
+    )
+    if local_dir is not None:
+        index_path = os.path.join(local_dir, index_filename)
     else:
         try:
             index_path = hf_hub_download(
@@ -163,6 +214,8 @@ def validate_block_widths(
     block_size: int,
     num_steps: int,
     num_draft_tokens: int,
+    *,
+    allow_shorter: bool = False,
 ) -> None:
     """Reject launch widths that disagree with the checkpoint block size.
 
@@ -171,10 +224,14 @@ def validate_block_widths(
         block_size: The checkpoint's block size.
         num_steps: The requested ``speculative_num_steps``.
         num_draft_tokens: The requested ``speculative_num_draft_tokens``.
+        allow_shorter: Also accept fewer steps than the checkpoint drafts, for
+            drafters that size their block from the launch width. Families
+            that ``_DRAFTS_PAST_BLOCK`` marks True then accept more steps too.
 
     Raises:
         ValueError: The requested widths are not the ones the checkpoint was
-            trained at.
+            trained at, or with ``allow_shorter`` draft more than it does in a
+            family that cannot.
     """
     expected_steps, expected_draft_tokens = resolve_block_widths(algorithm, block_size)
     if (
@@ -182,6 +239,31 @@ def validate_block_widths(
         and int(num_draft_tokens) == expected_draft_tokens
     ):
         return
+    past_block = _DRAFTS_PAST_BLOCK[algorithm]
+    if (
+        allow_shorter
+        and 1 <= int(num_steps)
+        and (past_block or int(num_steps) < expected_steps)
+        and int(num_draft_tokens) == int(num_steps) + 1
+    ):
+        return
+    if allow_shorter and past_block:
+        raise ValueError(
+            f"{algorithm} drafts at least one token, with "
+            "--speculative-num-draft-tokens one more than the steps; got "
+            f"--speculative-num-steps {int(num_steps)} and "
+            f"--speculative-num-draft-tokens {int(num_draft_tokens)}. "
+            f"{BLOCK_SPEC_RULES}"
+        )
+    if allow_shorter:
+        raise ValueError(
+            f"{algorithm} checkpoint block_size={int(block_size)} drafts at most "
+            f"--speculative-num-steps {expected_steps}, with "
+            "--speculative-num-draft-tokens one more than the steps; got "
+            f"--speculative-num-steps {int(num_steps)} and "
+            f"--speculative-num-draft-tokens {int(num_draft_tokens)}. "
+            f"{BLOCK_SPEC_RULES}"
+        )
     raise ValueError(
         f"{algorithm} checkpoint block_size={int(block_size)} requires "
         f"--speculative-num-steps {expected_steps} and "

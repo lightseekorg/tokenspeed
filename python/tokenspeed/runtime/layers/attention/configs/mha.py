@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import enum
 from dataclasses import dataclass
 
 import torch
@@ -28,12 +29,48 @@ from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
+    block_draft_is_causal,
     is_block_drafter,
     model_wide_kwargs,
     resolve_cache_layer_types,
     resolve_dtype,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+class MHACacheFormat(enum.Enum):
+    """Physical layouts for MHA key and value rows."""
+
+    DENSE = enum.auto()
+    MXFP8 = enum.auto()
+    FP4 = enum.auto()
+
+    @classmethod
+    def from_config(cls, config: AttnConfig) -> MHACacheFormat:
+        """Resolve the layout selected by an attention config."""
+        if config.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            if config.kv_cache_mxfp8:
+                raise ValueError("FP4 KV cache cannot use MXFP8 scales")
+            return cls.FP4
+        if config.kv_cache_mxfp8:
+            return cls.MXFP8
+        return cls.DENSE
+
+
+def mha_kv_cache_dtype(
+    kv_cache_dtype: str,
+    speculative_algorithm: str | None,
+    drafter_attention_backend: str | None,
+    is_draft: bool,
+) -> str:
+    """The ``--kv-cache-dtype`` an MHA cache gets: a block drafter's cache
+    stays BF16 unless the drafter attends with trtllm."""
+    if (
+        is_block_drafter(speculative_algorithm, is_draft)
+        and drafter_attention_backend != "trtllm"
+    ):
+        return "bfloat16"
+    return kv_cache_dtype
 
 
 @dataclass(kw_only=True)
@@ -50,12 +87,15 @@ class MHAConfig(SoftmaxAttnConfig):
     def generate(
         cls, server_args: ServerArgs, model_config: ModelConfig, is_draft: bool = False
     ) -> AttnConfig:
-        kv_cache_dtype = server_args.kv_cache_dtype
         draft_block_decode = is_block_drafter(
             server_args.speculative_algorithm, is_draft
         )
-        if draft_block_decode and server_args.drafter_attention_backend != "trtllm":
-            kv_cache_dtype = "bfloat16"
+        kv_cache_dtype = mha_kv_cache_dtype(
+            server_args.kv_cache_dtype,
+            server_args.speculative_algorithm,
+            server_args.drafter_attention_backend,
+            is_draft,
+        )
 
         hf_config = model_config.hf_config
         cache_layer_types = resolve_cache_layer_types(
@@ -92,17 +132,27 @@ class MHAConfig(SoftmaxAttnConfig):
                 kv_cache_dtype=resolve_dtype(kv_cache_dtype),
                 kv_cache_mxfp8=kv_cache_dtype == "mxfp8",
                 draft_block_decode=draft_block_decode,
+                draft_block_causal=(
+                    draft_block_decode and block_draft_is_causal(hf_config)
+                ),
+                shards_kv_history=False,
             ),
         )
 
     def cache_cell_size(self, config: AttnConfig) -> int:
+        kv_heads = max(self.num_kv_heads // self.attn_tp_size, 1)
+        cache_format = MHACacheFormat.from_config(config)
+        if cache_format is MHACacheFormat.FP4:
+            # Packed E2M1: half a byte per channel, plus one E4M3 scale byte
+            # per 16 channels, K and V each.
+            return kv_heads * self.head_dim + kv_heads * self.head_dim // 8
         cell = (
-            max(self.num_kv_heads // self.attn_tp_size, 1)
+            kv_heads
             * self.head_dim
             * 2
             * torch._utils._element_size(config.kv_cache_dtype)
         )
-        if config.kv_cache_mxfp8:
+        if cache_format is MHACacheFormat.MXFP8:
             # One UE8M0 byte per 32 fp8 data bytes.
             cell += cell // 32
         return cell

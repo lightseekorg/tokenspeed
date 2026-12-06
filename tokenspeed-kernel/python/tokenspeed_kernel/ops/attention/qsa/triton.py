@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -29,16 +30,29 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     triton_topk_from_logits,
 )
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
+from tokenspeed_kernel.ops.kvcache.triton import _fp4_value_scale_offset
+from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _e2m1_decode
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,
     current_platform,
     max_active_ctas,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    NVFP4_BLOCK_SCALE,
+    dense_tensor_format,
+    format_signature,
+    tensor_format,
+)
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 _is_nvidia = current_platform().is_nvidia
 _SCORE_MAX_WAVES = 3
+# Token write locations can exceed int32 while their physical page IDs still fit.
+QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE = torch.int64
+QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE = torch.int64
 LOG2E = math.log2(math.e)
 
 
@@ -103,14 +117,11 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
         safe_logical = tl.maximum(logical, 0)
 
         tl.store(positions + rows, logical, mask=mask)
-        tl.store(
-            requests + rows,
-            tl.full((BLOCK,), request, tl.int64),
-            mask=mask,
-        )
+        tl.store(requests + rows, request, mask=mask)
         tl.store(
             complete_blocks + rows,
-            ((logical + 1) // COMPRESS_RATIO).to(tl.int32),
+            # Padded MTP rows can precede position zero and have no blocks.
+            (tl.maximum(logical + 1, 0) // COMPRESS_RATIO).to(tl.int32),
             mask=mask,
         )
 
@@ -122,11 +133,7 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
         ).to(tl.int64)
         qsa_values = qsa_pages * qsa_page_size + safe_logical % qsa_page_size
         qsa_valid = valid & (qsa_pages > 0)
-        tl.store(
-            qsa_locs + rows,
-            tl.where(qsa_valid, qsa_values, 0).to(tl.int32),
-            mask=mask,
-        )
+        tl.store(qsa_locs + rows, tl.where(qsa_valid, qsa_values, 0), mask=mask)
 
         recent_columns = safe_logical // recent_page_size
         recent_pages = tl.load(
@@ -140,7 +147,7 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
         recent_valid = valid & (recent_pages > 0)
         tl.store(
             recent_locs + rows,
-            tl.where(recent_valid, recent_values, 0).to(tl.int32),
+            tl.where(recent_valid, recent_values, 0),
             mask=mask,
         )
 
@@ -184,18 +191,25 @@ def qwen4_exp_qsa_prepare_metadata(
         draft_logical_positions: Optional request-local draft tags to reset.
 
     Returns:
-        Logical positions, request ids, compressed-cache locations,
-        recent-cache locations and complete-block counts, all with one entry
-        per flattened query row.
+        Int64 logical positions, int32 request ids, int64 compressed-cache
+        and recent-cache write locations, and int32 complete-block counts, all with one entry
+        per flattened query row. Complete-block counts are nonnegative,
+        including padded MTP rows whose logical positions precede zero.
     """
 
     batch = seq_lens.shape[0]
     device = seq_lens.device
     outputs = (
         torch.empty((total_tokens,), dtype=torch.int64, device=device),
-        torch.empty((total_tokens,), dtype=torch.int64, device=device),
         torch.empty((total_tokens,), dtype=torch.int32, device=device),
-        torch.empty((total_tokens,), dtype=torch.int32, device=device),
+        torch.empty(
+            (total_tokens,),
+            dtype=QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE,
+            device=device,
+        ),
+        torch.empty(
+            (total_tokens,), dtype=QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE, device=device
+        ),
         torch.empty((total_tokens,), dtype=torch.int32, device=device),
     )
     if not total_tokens or not batch:
@@ -223,7 +237,7 @@ def qwen4_exp_qsa_prepare_metadata(
         draft_arg = draft_logical_positions
         stride_dlp_r = draft_logical_positions.stride(0)
         stride_dlp_s = draft_logical_positions.stride(1)
-    _qwen4_exp_qsa_prepare_metadata_kernel[(batch,)](
+    kernel_launcher(_qwen4_exp_qsa_prepare_metadata_kernel, (batch,))(
         seq_lens,
         lengths_arg,
         qsa_page_table,
@@ -331,6 +345,8 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
         # Successors may prepare now; their waits still protect these outputs.
         tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
+    # A second program per row handles the query so its loads do not delay the key's dependent loads.
+    query_program = tl.program_id(1) == 1
     half = rotary_dim // 2
     half_offsets = tl.arange(0, BLOCK_HALF)
     half_mask = half_offsets < half
@@ -342,7 +358,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     recent_loc = tl.load(recent_locs + row).to(tl.int64)
     page = tl.maximum(recent_loc, 0) // recent_page_size
 
-    if HAS_QUERY:
+    if HAS_QUERY and query_program:
         query_axes = tl.arange(0, 4)
         query_axis_mask = query_axes < 3
         query_positions = tl.load(
@@ -454,6 +470,9 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
                 mask=pass_mask,
             )
 
+    if query_program:
+        return
+
     # Gather the compression group and average its raw keys. Members still
     # present in the current batch come from the input keys; older members
     # fall back to the raw cache page. The fused path must finish these
@@ -465,12 +484,17 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
         offset = COMPRESS_RATIO - 1 - member
         source = row - offset
         expected = position - offset
-        from_current = source >= 0
+        # Masked loads let every member's tag loads issue at once.
         safe_source = tl.maximum(source, 0)
-        if from_current:
-            from_current = (
-                tl.load(request_indices + source).to(tl.int64) == request
-            ) & (tl.load(logical_positions + source).to(tl.int64) == expected)
+        source_request = tl.load(
+            request_indices + safe_source, mask=source >= 0, other=-1
+        ).to(tl.int64)
+        source_position = tl.load(
+            logical_positions + safe_source, mask=source >= 0, other=-1
+        ).to(tl.int64)
+        from_current = (
+            (source >= 0) & (source_request == request) & (source_position == expected)
+        )
         slot = (expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
         from_draft = False
         if HAS_DRAFT:
@@ -549,15 +573,26 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     norm_second = pooled_second * scale * weight_second
     norm_pass = pooled_pass * scale * weight_pass
 
+    qsa_loc = tl.load(qsa_locs + row).to(tl.int64)
+    boundary = ((position + 1) % compress_ratio == 0) & (qsa_loc > 0) & (recent_loc > 0)
+    if HAS_WRITE_MASK:
+        boundary &= tl.load(write_mask + row) != 0
+
     # Group-start RoPE positions: current batch row or cached page header.
     head_source = row - (COMPRESS_RATIO - 1)
     head_expected = position - (COMPRESS_RATIO - 1)
-    from_current_head = head_source >= 0
     safe_head_source = tl.maximum(head_source, 0)
-    if from_current_head:
-        from_current_head = (
-            tl.load(request_indices + head_source).to(tl.int64) == request
-        ) & (tl.load(logical_positions + head_source).to(tl.int64) == head_expected)
+    head_request = tl.load(
+        request_indices + safe_head_source, mask=head_source >= 0, other=-1
+    ).to(tl.int64)
+    head_position = tl.load(
+        logical_positions + safe_head_source, mask=head_source >= 0, other=-1
+    ).to(tl.int64)
+    from_current_head = (
+        (head_source >= 0)
+        & (head_request == request)
+        & (head_position == head_expected)
+    )
     head_slot = (head_expected % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
     from_draft_head = False
     if HAS_DRAFT:
@@ -614,22 +649,20 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
         selected_positions = tl.where(half_mask, p0, 0)
     cos = tl.load(
         cos_sin_cache + selected_positions * stride_cs_n + half_offsets,
-        mask=half_mask,
+        # A non-boundary draft row can have valid tags before its group-start
+        # header has been staged. Only emitted compressed keys need this RoPE.
+        mask=half_mask & boundary,
         other=0.0,
     ).to(tl.float32)
     sin = tl.load(
         cos_sin_cache + selected_positions * stride_cs_n + half + half_offsets,
-        mask=half_mask,
+        mask=half_mask & boundary,
         other=0.0,
     ).to(tl.float32)
     rotated_first = norm_first * cos - norm_second * sin
     rotated_second = norm_second * cos + norm_first * sin
 
     # Scatter at compression-group boundaries only.
-    qsa_loc = tl.load(qsa_locs + row).to(tl.int64)
-    boundary = ((position + 1) % compress_ratio == 0) & (qsa_loc > 0) & (recent_loc > 0)
-    if HAS_WRITE_MASK:
-        boundary &= tl.load(write_mask + row) != 0
     if boundary:
         compressed_page = qsa_loc // compressed_token_page_size
         within = qsa_loc % compressed_token_page_size
@@ -682,7 +715,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
                     mask=axis_mask,
                 )
                 tl.store(staged_logical + staged_row, position)
-                tl.store(staged_recent + staged_row, recent_loc.to(tl.int32))
+                tl.store(staged_recent + staged_row, recent_loc)
         if STAGE_DRAFT and recent_loc > 0:
             staged_slot = (position % COMPRESS_RATIO + COMPRESS_RATIO) % COMPRESS_RATIO
             tl.store(
@@ -898,7 +931,9 @@ def qwen4_exp_qsa_compress_and_store(
     # kernel reads it through its strides directly, and index tensors are
     # cast in-kernel, so no host-side copy/cast kernel is launched.
     use_pdl = _is_nvidia and enable_pdl
-    _qwen4_exp_qsa_compress_and_store_kernel[(rows,)](
+    kernel_launcher(
+        _qwen4_exp_qsa_compress_and_store_kernel, (rows, 2 if has_query else 1)
+    )(
         token_k,
         query,
         query_norm_weight,
@@ -1017,10 +1052,14 @@ def _qwen4_exp_qsa_recent_write_kernel(
         # other shapes no later row can shadow the current one.
         future = row + COMPRESS_RATIO
         if future < rows:
+            future_loc = tl.load(recent_locs + future).to(tl.int64)
             if HAS_EXTRA_MASK:
                 has_future = tl.load(write_mask + future) != 0
             else:
-                has_future = tl.load(recent_locs + future).to(tl.int64) > 0
+                has_future = future_loc > 0
+            # Each physical page has its own ring. Crossing into the next
+            # page must preserve the rows an earlier checkpoint resumes from.
+            has_future &= future_loc // recent_page_size == loc // recent_page_size
             if has_future:
                 has_future &= tl.load(request_indices + future).to(tl.int64) == tl.load(
                     request_indices + row
@@ -1091,7 +1130,7 @@ def qwen4_exp_qsa_recent_write(
     """Write the latest raw keys and group-start RoPE positions.
 
     Without ``write_mask`` the kernel keeps only the last writer of every
-    ring slot and can additionally skip rows whose request id is not smaller
+    physical page's ring slot and can additionally skip rows whose request id is not smaller
     than ``request_limit``. With ``write_mask`` the boolean mask selects the
     candidate rows; later masked writers of the same ring slot still shadow
     earlier ones so every physical slot receives exactly one deterministic
@@ -1127,7 +1166,7 @@ def qwen4_exp_qsa_recent_write(
     if write_mask is None:
         write_mask = recent_locs
     use_pdl = _is_nvidia and enable_pdl
-    _qwen4_exp_qsa_recent_write_kernel[(rows,)](
+    kernel_launcher(_qwen4_exp_qsa_recent_write_kernel, (rows,))(
         token_k,
         logical_positions,
         request_indices,
@@ -1782,8 +1821,11 @@ def triton_qsa_block_scores(
     # four-row dot to mma.sync's 16-row instruction. Small/ragged batches keep
     # their latency-oriented grouping; every group stays within one request.
     max_query_group = max(1, min(4, 16 // block_h))
-    if _is_nvidia and rows >= 1024 and block_h == 4 and query.shape[2] == 128:
-        max_query_group = 32
+    warm_query_group = (
+        32 if _is_nvidia and block_h == 4 and query.shape[2] == 128 else max_query_group
+    )
+    if rows >= 1024:
+        max_query_group = warm_query_group
     query_group_size = math.gcd(queries_per_request or 1, max_query_group)
     # The old 512-block tile used 129 KiB shared memory for 4x128 BF16 heads,
     # limiting a B300 SM to one CTA. 128 blocks leave room for concurrent CTAs.
@@ -1820,6 +1862,33 @@ def triton_qsa_block_scores(
         "LOOP_QUERY_GROUPS": query_groups > _SCORE_MAX_WAVES * sm_count,
         "ENABLE_PDL": use_pdl,
     }
+    if is_warming_up():
+        # Grouping sets arange/reshape tile dimensions and stays constexpr.
+        # Runtime integers also key on 1, divisible-by-16, or other values.
+        # Keep those alignment hints and compile every reachable class before
+        # live table widths and request-run lengths select another variant.
+        warm_args = list(args)
+        # Whole pages already align both block counts and logits row strides.
+        column_classes = (1,) if page_size % 16 == 0 else (1, 16, 17)
+        for columns in column_classes:
+            warm_args[8] = warm_args[-1] = columns * page_size
+            for table_stride in (1, 16, 17):
+                warm_args[-2] = table_stride
+                for power in range(warm_query_group.bit_length()):
+                    for loop_groups in (False, True):
+                        variant = _qwen4_exp_qsa_score_blocks_kernel.warmup(
+                            *warm_args,
+                            **{
+                                **constants,
+                                "QUERY_GROUP_SIZE": 1 << power,
+                                "LOOP_QUERY_GROUPS": loop_groups,
+                            },
+                            grid=(1,),
+                            num_warps=4,
+                            num_stages=2,
+                            **pdl_kwargs,
+                        )
+                        max_active_ctas(variant)
     # Warmup performs the usual JIT cache lookup without launching. Launch the
     # same compiled kernel after sizing the grid; no device lengths are read.
     kernel = _qwen4_exp_qsa_score_blocks_kernel.warmup(
@@ -1905,6 +1974,44 @@ register_kernel(
 )(triton_qsa_block_topk_select)
 
 
+# Columns and warps of each column program.
+_SELECTED_SLOT_COLUMN_BLOCK = 256
+_SELECTED_SLOT_COLUMN_WARPS = 4
+# Row programs take over once the column grid needs this many resident waves.
+_SELECTED_SLOT_ROW_PROGRAM_MIN_COLUMN_WAVES = 4
+# Widest row tile measured (2048 tokens at ratio 4); wider tiles keep column programs.
+_SELECTED_SLOT_ROW_PROGRAM_MAX_TILE = 2048
+
+
+@functools.cache
+def _resident_column_programs(device_index: int) -> int:
+    props = torch.cuda.get_device_properties(device_index)
+    threads = _SELECTED_SLOT_COLUMN_WARPS * props.warp_size
+    platform = current_platform()
+    return platform.sm_count * (platform.max_threads_per_sm // threads)
+
+
+def _selected_slot_row_tile(token_topk: int, compress_ratio: int) -> tuple[int, int]:
+    """A row program's ``(blocks, ratio)`` tile extents, each a power of two."""
+    return (
+        triton.next_power_of_2(triton.cdiv(token_topk, compress_ratio)),
+        triton.next_power_of_2(compress_ratio),
+    )
+
+
+def _selected_slot_rows_win(
+    rows: int, token_topk: int, compress_ratio: int, device: torch.device
+) -> bool:
+    """Whether to expand with one program per row instead of column programs."""
+    blocks, ratio_p2 = _selected_slot_row_tile(token_topk, compress_ratio)
+    if blocks * ratio_p2 > _SELECTED_SLOT_ROW_PROGRAM_MAX_TILE:
+        return False
+    width = token_topk + compress_ratio - 1
+    columns = rows * triton.cdiv(width, _SELECTED_SLOT_COLUMN_BLOCK)
+    waves = _SELECTED_SLOT_ROW_PROGRAM_MIN_COLUMN_WAVES
+    return columns >= waves * _resident_column_programs(device.index)
+
+
 @triton.jit
 def _qwen4_exp_qsa_selected_slots_kernel(
     selected_blocks,
@@ -1966,6 +2073,77 @@ def _qwen4_exp_qsa_selected_slots_kernel(
     )
 
 
+@triton.jit
+def _qwen4_exp_qsa_selected_slot_rows_kernel(
+    selected_blocks,
+    complete_blocks,
+    logical_positions,
+    request_indices,
+    page_table,
+    selected_slots,
+    stride_b_n,
+    stride_pt_b,
+    stride_o_n,
+    TOKEN_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    RATIO_P2: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0).to(tl.int64)
+    complete = tl.load(complete_blocks + row).to(tl.int64)
+    position = tl.load(logical_positions + row).to(tl.int64)
+    request = tl.load(request_indices + row).to(tl.int64)
+    # A [block, member] tile loads each block id once and stores whole groups.
+    blocks = tl.arange(0, BLOCKS)
+    members = tl.arange(0, RATIO_P2)
+    columns = blocks[:, None] * COMPRESS_RATIO + members[None, :]
+    in_range = (columns < TOKEN_TOPK) & (members[None, :] < COMPRESS_RATIO)
+    block_ids = tl.load(
+        selected_blocks + row * stride_b_n + blocks,
+        mask=blocks * COMPRESS_RATIO < TOKEN_TOPK,
+        other=-1,
+    ).to(tl.int64)
+    token_ok = (block_ids >= 0) & (block_ids < complete)
+    logical_tokens = tl.where(
+        token_ok[:, None], block_ids[:, None] * COMPRESS_RATIO + members[None, :], -1
+    )
+    valid = (logical_tokens >= 0) & (logical_tokens <= position)
+    safe_tokens = tl.maximum(logical_tokens, 0)
+    pages = tl.load(
+        page_table + request * stride_pt_b + safe_tokens // PAGE_SIZE,
+        mask=in_range & valid,
+        other=0,
+    ).to(tl.int64)
+    slots = pages * PAGE_SIZE + safe_tokens % PAGE_SIZE
+    tl.store(
+        selected_slots + row * stride_o_n + columns,
+        tl.where(valid & (pages > 0), slots, -1).to(tl.int32),
+        mask=in_range,
+    )
+
+    # The in-progress compression group follows the block-derived columns.
+    suffix = tl.arange(0, RATIO_P2)
+    suffix_mask = suffix < COMPRESS_RATIO - 1
+    suffix_tokens = complete * COMPRESS_RATIO + suffix
+    suffix_valid = (suffix_tokens >= 0) & (suffix_tokens <= position)
+    suffix_pages = tl.load(
+        page_table + request * stride_pt_b + suffix_tokens // PAGE_SIZE,
+        mask=suffix_mask & suffix_valid,
+        other=0,
+    ).to(tl.int64)
+    suffix_slots = suffix_pages * PAGE_SIZE + suffix_tokens % PAGE_SIZE
+    tl.store(
+        selected_slots + row * stride_o_n + TOKEN_TOPK + suffix,
+        tl.where(suffix_valid & (suffix_pages > 0), suffix_slots, -1).to(tl.int32),
+        mask=suffix_mask,
+    )
+
+
 def qwen4_exp_qsa_selected_slots(
     selected_blocks: torch.Tensor,
     complete_blocks: torch.Tensor,
@@ -2013,31 +2191,187 @@ def qwen4_exp_qsa_selected_slots(
         raise ValueError("Qwen4-Exp QSA full page table must be rank two")
     if page_size <= 0:
         raise ValueError("Qwen4-Exp QSA full page size must be positive")
+    if token_topk <= 0 or compress_ratio <= 0:
+        raise ValueError(
+            "Qwen4-Exp QSA token top-k and compress ratio must be positive"
+        )
     width = token_topk + compress_ratio - 1
     # The kernel stores every column including the -1 invalid entries, so
     # the buffer starts uninitialized.
     output = torch.empty(
         (rows, width), dtype=torch.int32, device=selected_blocks.device
     )
+    blocks, ratio_p2 = _selected_slot_row_tile(token_topk, compress_ratio)
+    arguments = (
+        selected_blocks,
+        complete_blocks,
+        logical_positions,
+        request_indices,
+        page_table,
+        output,
+        selected_blocks.stride(0),
+        page_table.stride(0),
+        output.stride(0),
+    )
+    use_pdl = _is_nvidia and enable_pdl
+    pdl = {"launch_pdl": True} if use_pdl else {}
+    row_layout = (
+        _qwen4_exp_qsa_selected_slot_rows_kernel,
+        (rows,),
+        {
+            "TOKEN_TOPK": token_topk,
+            "COMPRESS_RATIO": compress_ratio,
+            "RATIO_P2": ratio_p2,
+            "PAGE_SIZE": page_size,
+            "BLOCKS": blocks,
+            "ENABLE_PDL": use_pdl,
+            # One warp per 1024 tile entries, between two and eight.
+            "num_warps": min(max(blocks * ratio_p2 // 1024, 2), 8),
+            **pdl,
+        },
+    )
+    column_layout = (
+        _qwen4_exp_qsa_selected_slots_kernel,
+        (rows, triton.cdiv(width, _SELECTED_SLOT_COLUMN_BLOCK)),
+        {
+            "TOKEN_TOPK": token_topk,
+            "COMPRESS_RATIO": compress_ratio,
+            "PAGE_SIZE": page_size,
+            "WIDTH": width,
+            "BLOCK": _SELECTED_SLOT_COLUMN_BLOCK,
+            "ENABLE_PDL": use_pdl,
+            "num_warps": _SELECTED_SLOT_COLUMN_WARPS,
+            **pdl,
+        },
+    )
     if rows:
-        _qwen4_exp_qsa_selected_slots_kernel[(rows, triton.cdiv(width, 256))](
-            selected_blocks,
-            complete_blocks,
-            logical_positions,
-            request_indices,
-            page_table,
-            output,
-            selected_blocks.stride(0),
-            page_table.stride(0),
-            output.stride(0),
-            TOKEN_TOPK=token_topk,
-            COMPRESS_RATIO=compress_ratio,
-            PAGE_SIZE=page_size,
-            WIDTH=width,
-            BLOCK=256,
-            ENABLE_PDL=enable_pdl,
-            **({"launch_pdl": True} if enable_pdl else {}),
+        use_rows = _selected_slot_rows_win(
+            rows, token_topk, compress_ratio, selected_blocks.device
         )
+        layout, sibling = (
+            (row_layout, column_layout) if use_rows else (column_layout, row_layout)
+        )
+        row_tile_fits = blocks * ratio_p2 <= _SELECTED_SLOT_ROW_PROGRAM_MAX_TILE
+        if is_warming_up() and row_tile_fits:
+            # Startup compiles the other layout too, without launching it.
+            kernel, _, options = sibling
+            kernel.warmup(*arguments, **options, grid=(1,))._init_handles()
+        kernel, grid, options = layout
+        kernel[grid](*arguments, **options)
+    return output
+
+
+@triton.jit(
+    do_not_specialize=["stride_b_n"],
+    do_not_specialize_on_alignment=["selected_blocks", "query_positions"],
+)
+def _qwen4_exp_qsa_logical_indices_kernel(
+    selected_blocks,
+    query_positions,
+    output,
+    stride_b_n,
+    stride_o_n,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    OUTPUT_WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = columns <= OUTPUT_WIDTH
+    position = tl.load(query_positions + row).to(tl.int64)
+    seq_len = tl.maximum(position + 1, 0)
+    complete = seq_len // COMPRESS_RATIO
+    expanded_count = tl.minimum(complete, BLOCK_TOPK) * COMPRESS_RATIO
+    tail_start = complete * COMPRESS_RATIO
+    tail_count = seq_len - tail_start
+    valid_count = expanded_count + tail_count
+
+    is_expanded = columns < expanded_count
+    block_col = tl.minimum(columns // COMPRESS_RATIO, BLOCK_TOPK - 1)
+    block_id = tl.load(
+        selected_blocks + row * stride_b_n + block_col,
+        mask=is_expanded,
+        other=-1,
+    ).to(tl.int64)
+    block_ok = (block_id >= 0) & (block_id < complete)
+    expanded_token = tl.where(
+        block_ok, block_id * COMPRESS_RATIO + columns % COMPRESS_RATIO, -1
+    )
+    is_tail = (columns >= expanded_count) & (columns < valid_count)
+    tail_token = tail_start + (columns - expanded_count)
+    token = tl.where(is_expanded, expanded_token, tl.where(is_tail, tail_token, -1))
+    value = tl.where(columns == OUTPUT_WIDTH, valid_count, token).to(tl.int32)
+    tl.store(output + row * stride_o_n + columns, value, mask=mask)
+
+
+def qwen4_exp_qsa_logical_indices(
+    selected_blocks: torch.Tensor,
+    query_positions: torch.Tensor,
+    compress_ratio: int,
+    *,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Expand selected block IDs into packed logical token indices with trailing count.
+
+    Valid block tokens occupy ``[0, min(complete, block_topk) * compress_ratio)``
+    followed immediately by the open compression group's causal tail; remaining
+    entries before the last column are ``-1``, and the final column stores each
+    row's valid-entry count as required by FlashInfer's ``qsa_sparse_paged_attention``.
+
+    Args:
+        selected_blocks: Top-k block IDs shaped ``[rows, block_topk]`` with a
+            contiguous last dimension; negative entries are invalid.
+        query_positions: Contiguous zero-based logical position per row.
+        compress_ratio: Tokens grouped into one compressed block.
+        enable_pdl: Enable NVIDIA programmatic dependent launch.
+
+    Returns:
+        Contiguous int32 tensor shaped
+        ``[rows, block_topk * compress_ratio + compress_ratio]``.
+    """
+
+    if selected_blocks.ndim != 2 or selected_blocks.stride(1) != 1:
+        raise ValueError(
+            "Qwen4-Exp QSA selected blocks must be rank two with contiguous columns"
+        )
+    rows, block_topk = selected_blocks.shape
+    if block_topk <= 0 or compress_ratio <= 0:
+        raise ValueError(
+            "Qwen4-Exp QSA block top-k and compress ratio must be positive"
+        )
+    if query_positions.shape != (rows,) or not query_positions.is_contiguous():
+        raise ValueError(
+            "query_positions must be contiguous with one entry per selected row"
+        )
+    output_width = block_topk * compress_ratio + compress_ratio - 1
+    output = torch.empty(
+        (rows, output_width + 1), dtype=torch.int32, device=selected_blocks.device
+    )
+    if rows == 0:
+        return output
+    use_pdl = _is_nvidia and enable_pdl
+    pdl = {"launch_pdl": True} if use_pdl else {}
+    _qwen4_exp_qsa_logical_indices_kernel[
+        (rows, triton.cdiv(output_width + 1, _SELECTED_SLOT_COLUMN_BLOCK))
+    ](
+        selected_blocks,
+        query_positions,
+        output,
+        selected_blocks.stride(0),
+        output.stride(0),
+        BLOCK_TOPK=block_topk,
+        COMPRESS_RATIO=compress_ratio,
+        OUTPUT_WIDTH=output_width,
+        BLOCK=_SELECTED_SLOT_COLUMN_BLOCK,
+        ENABLE_PDL=use_pdl,
+        num_warps=_SELECTED_SLOT_COLUMN_WARPS,
+        **pdl,
+    )
     return output
 
 
@@ -2054,10 +2388,31 @@ _SPARSE_MAX_SPLITS = 16
 
 
 @triton.jit
+def _load_fp4_kv_rows(packed, scale_bytes, N: tl.constexpr, HALF: tl.constexpr):
+    """Decode FP4 KV rows to BF16: ``[N, HALF]`` E2M1 payloads plus
+    ``[N, HALF // 8]`` E4M3 scale bytes become ``[N, HALF * 2]``.
+
+    Even channels sit in the low nibble. The fp32 product of the exact E2M1
+    value and the exact E4M3 scale rounds to bf16 once, the same bytes a
+    bf16 multiply produces.
+    """
+    lo = _e2m1_decode(packed & 15)
+    hi = _e2m1_decode(packed >> 4)
+    values = tl.reshape(tl.join(lo, hi), (N, HALF * 2))
+    sf = scale_bytes.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    scale = tl.reshape(
+        tl.broadcast_to(sf[:, :, None], (N, HALF // 8, 16)), (N, HALF * 2)
+    )
+    return (values * scale).to(tl.bfloat16)
+
+
+@triton.jit
 def _triton_qsa_sparse_attention_kernel(
     q,
     k_cache,
     v_cache,
+    k_scales,
+    v_scales,
     selected_slots,
     output,
     partial_out,
@@ -2074,6 +2429,10 @@ def _triton_qsa_sparse_attention_kernel(
     stride_k_h,
     stride_v_n,
     stride_v_h,
+    stride_ks_n,
+    stride_ks_h,
+    stride_vs_n,
+    stride_vs_h,
     stride_s_n,
     stride_o_n,
     stride_o_h,
@@ -2083,6 +2442,8 @@ def _triton_qsa_sparse_attention_kernel(
     VALUE_DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SPLIT: tl.constexpr,
+    KV_FP4: tl.constexpr,
+    INLINE_FP4_SCALES: tl.constexpr,
 ):
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -2094,7 +2455,7 @@ def _triton_qsa_sparse_attention_kernel(
     d = tl.arange(0, HEAD_DIM)
     dv = tl.arange(0, VALUE_DIM)
     q_tile = tl.load(
-        q + row * stride_q_n + q_heads[:, None] * stride_q_h + d[None, :],
+        q + row.to(tl.int64) * stride_q_n + q_heads[:, None] * stride_q_h + d[None, :],
         mask=head_mask[:, None],
         other=0.0,
     )
@@ -2107,14 +2468,36 @@ def _triton_qsa_sparse_attention_kernel(
     for block_start in range(start, end, BLOCK_N):
         cols = block_start + tl.arange(0, BLOCK_N)
         slots = tl.load(
-            selected_slots + row * stride_s_n + cols, mask=cols < end, other=-1
+            selected_slots + row.to(tl.int64) * stride_s_n + cols,
+            mask=cols < end,
+            other=-1,
         ).to(tl.int64)
         valid = slots > 0
         # Slot 0 may hold NaN padding; slot 1 is the finite masked-read target.
         slots = tl.where(valid, slots, 1)
-        keys = tl.load(
-            k_cache + slots[:, None] * stride_k_n + kv_head * stride_k_h + d[None, :]
-        ).to(q_tile.dtype)
+        if KV_FP4:
+            k_head = k_cache + slots[:, None] * stride_k_n + kv_head * stride_k_h
+            scale_columns = tl.arange(0, HEAD_DIM // 16)[None, :]
+            packed_k = tl.load(k_head + tl.arange(0, HEAD_DIM // 2)[None, :])
+            if INLINE_FP4_SCALES:
+                sf_k = tl.load(k_head + HEAD_DIM // 2 + scale_columns)
+            else:
+                sf_k = tl.load(
+                    k_scales
+                    + slots[:, None] * stride_ks_n
+                    + kv_head * stride_ks_h
+                    + scale_columns
+                )
+            keys = _load_fp4_kv_rows(packed_k, sf_k, BLOCK_N, HEAD_DIM // 2).to(
+                q_tile.dtype
+            )
+        else:
+            keys = tl.load(
+                k_cache
+                + slots[:, None] * stride_k_n
+                + kv_head * stride_k_h
+                + d[None, :]
+            ).to(q_tile.dtype)
         scores = tl.dot(q_tile, tl.trans(keys)) * (scale_log2 * k_scale)
         scores = tl.where(valid[None, :], scores, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
@@ -2123,16 +2506,38 @@ def _triton_qsa_sparse_attention_kernel(
         alpha = tl.exp2(m_i - m_safe)
         p = tl.exp2(scores - m_safe[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        values = tl.load(
-            v_cache + slots[:, None] * stride_v_n + kv_head * stride_v_h + dv[None, :]
-        ).to(q_tile.dtype)
+        if KV_FP4:
+            v_head = v_cache + slots[:, None] * stride_v_n + kv_head * stride_v_h
+            packed_v = tl.load(v_head + tl.arange(0, VALUE_DIM // 2)[None, :])
+            if INLINE_FP4_SCALES:
+                sf_v = tl.load(v_head + VALUE_DIM // 2 + scale_columns)
+            else:
+                sf_v = tl.load(
+                    v_scales
+                    + kv_head * stride_vs_h
+                    + _fp4_value_scale_offset(
+                        slots[:, None], scale_columns, stride_vs_n, VALUE_DIM // 16
+                    )
+                )
+            values = _load_fp4_kv_rows(packed_v, sf_v, BLOCK_N, VALUE_DIM // 2).to(
+                q_tile.dtype
+            )
+        else:
+            values = tl.load(
+                v_cache
+                + slots[:, None] * stride_v_n
+                + kv_head * stride_v_h
+                + dv[None, :]
+            ).to(q_tile.dtype)
         acc = acc * alpha[:, None] + tl.dot(p.to(q_tile.dtype), values)
         m_i = m_new
 
     # Rows without any valid slot produce zeros.
     out = acc * (v_scale / tl.where(l_i > 0, l_i, 1.0))[:, None]
     if SPLIT:
-        part = (row * GROUP * tl.num_programs(1) + q_heads) * num_splits + split
+        part = (
+            row.to(tl.int64) * GROUP * tl.num_programs(1) + q_heads
+        ) * num_splits + split
         tl.store(
             partial_out + part[:, None] * VALUE_DIM + dv[None, :],
             out,
@@ -2143,7 +2548,10 @@ def _triton_qsa_sparse_attention_kernel(
         tl.store(partial_lse + part, lse, mask=head_mask)
     else:
         tl.store(
-            output + row * stride_o_n + q_heads[:, None] * stride_o_h + dv[None, :],
+            output
+            + row.to(tl.int64) * stride_o_n
+            + q_heads[:, None] * stride_o_h
+            + dv[None, :],
             out.to(output.dtype.element_ty),
             mask=head_mask[:, None],
         )
@@ -2207,12 +2615,32 @@ def triton_qsa_sparse_attention(
     Every query row attends independently to its own selected slots, so
     ``max_seqlen_q`` does not change the computation, and this kernel keeps no
     metadata workspace sized by ``metadata_capacity_rows``.
+
+    FP4 rows carry E4M3 scales after the payload or in two separate scale
+    planes. In the separate layout, K scales are token-major and V scales
+    interleave four tokens per head. Both layouts decode to BF16 during attention.
     """
 
     del max_seqlen_q, metadata_capacity_rows
     rows, num_heads, head_dim = q.shape
-    num_kv_heads = k_cache.shape[1]
-    value_dim = v_cache.shape[-1]
+    fp4 = k_cache.dtype == torch.uint8
+    if fp4:
+        if not valid_fp4_kv_layout(
+            k_cache, v_cache, k_scale, v_scale, head_dim=head_dim
+        ):
+            raise ValueError(
+                "FP4 QSA needs matching uint8 rows with inline or separate scales"
+            )
+        num_kv_heads = k_cache.shape[1]
+        value_dim = head_dim
+        k_scales, v_scales = k_scale, v_scale
+        k_descale = v_descale = 1.0
+    else:
+        num_kv_heads = k_cache.shape[1]
+        value_dim = v_cache.shape[-1]
+        k_scales = v_scales = None
+        k_descale = _scalar_descale(k_scale, "k_scale")
+        v_descale = _scalar_descale(v_scale, "v_scale")
     width = selected_slots.shape[1]
     if num_heads % num_kv_heads:
         raise ValueError("QSA query heads must be a multiple of KV heads")
@@ -2245,13 +2673,15 @@ def triton_qsa_sparse_attention(
         q,
         k_cache,
         v_cache,
+        k_scales,
+        v_scales,
         selected_slots,
         output,
         partial_out,
         partial_lse,
         scale * LOG2E,
-        _scalar_descale(k_scale, "k_scale"),
-        _scalar_descale(v_scale, "v_scale"),
+        k_descale,
+        v_descale,
         width,
         split_len,
         num_splits,
@@ -2261,6 +2691,10 @@ def triton_qsa_sparse_attention(
         k_cache.stride(1),
         v_cache.stride(0),
         v_cache.stride(1),
+        k_scales.stride(0) if k_scales is not None else 0,
+        k_scales.stride(1) if k_scales is not None else 0,
+        v_scales.stride(0) if v_scales is not None else 0,
+        v_scales.stride(1) if v_scales is not None else 0,
         selected_slots.stride(0),
         output.stride(0),
         output.stride(1),
@@ -2270,6 +2704,8 @@ def triton_qsa_sparse_attention(
         VALUE_DIM=value_dim,
         BLOCK_N=_SPARSE_BLOCK_N,
         SPLIT=use_split,
+        KV_FP4=fp4,
+        INLINE_FP4_SCALES=fp4 and k_scales is None,
         num_warps=4,
         num_stages=1,
     )
@@ -2303,6 +2739,13 @@ register_kernel(
             )
             for cache_dtype in (torch.bfloat16, torch.float8_e4m3fn)
         }
+        | {
+            format_signature(
+                q=dense_tensor_format(torch.bfloat16),
+                k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+                v_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+            )
+        }
     ),
     traits={
         "head_dim": frozenset({64, 128, 256}),
@@ -2312,13 +2755,320 @@ register_kernel(
 )(triton_qsa_sparse_attention)
 
 
+# ===-----------------------------------------------------------------------===#
+# BF16 KV scratch: copy one call's FP8 pages and remap its slots
+# ===-----------------------------------------------------------------------===#
+
+# A copy program moves _BF16_SCRATCH_CHUNK_SLOTS slots of one page, a tile of
+# at most _BF16_SCRATCH_TILE_ELEMS elements (16 per thread at 8 warps) at a time.
+_BF16_SCRATCH_CHUNK_SLOTS = 32
+_BF16_SCRATCH_TILE_ELEMS = 4096
+_BF16_SCRATCH_COPY_WARPS = 8
+_BF16_SCRATCH_REMAP_BLOCK = 1024
+_BF16_SCRATCH_REMAP_WARPS = 4
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_requests",
+        "num_slots",
+        "num_pool_pages",
+        "stride_table_row",
+    ]
+)
+def _qsa_bf16_kv_scratch_copy_kernel(
+    k_cache,
+    v_cache,
+    k_scratch,
+    v_scratch,
+    page_table,
+    seq_lens,
+    page_map,
+    num_requests,
+    num_slots,
+    num_pool_pages,
+    stride_cache_slot,
+    stride_table_row,
+    PAGE_SIZE: tl.constexpr,
+    SLOT_ELEMS: tl.constexpr,
+    SLOT_PAD: tl.constexpr,
+    CHUNK_SLOTS: tl.constexpr,
+    BLOCK_SLOTS: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    scratch_page = tl.program_id(0).to(tl.int64) + 1
+    chunk = tl.program_id(1)
+    # Requests own consecutive scratch pages from page 1, in row order. The
+    # scan is branch-free; a page past every request copies nothing.
+    request = tl.full((), -1, tl.int64)
+    column = tl.full((), 0, tl.int64)
+    first = tl.full((), 1, tl.int64)
+    for r in range(0, num_requests):
+        length = tl.load(seq_lens + r).to(tl.int64)
+        count = (tl.maximum(length, 0) + PAGE_SIZE - 1) // PAGE_SIZE
+        inside = (scratch_page >= first) & (scratch_page < first + count)
+        request = tl.where(inside, r, request)
+        column = tl.where(inside, scratch_page - first, column)
+        first += count
+    owned = request >= 0
+    physical = tl.load(
+        page_table + tl.maximum(request, 0) * stride_table_row + column,
+        mask=owned,
+        other=0,
+    ).to(tl.int64)
+    owned = owned & (physical >= 0) & (physical < num_pool_pages)
+    physical = tl.where(owned, physical, 0)
+    # Requests sharing a physical page write identical copies; either id is right.
+    tl.store(page_map + physical, scratch_page.to(tl.int32), mask=owned & (chunk == 0))
+
+    slot_offsets = tl.arange(0, BLOCK_SLOTS)
+    inner = tl.arange(0, SLOT_PAD)
+    inner_mask = inner < SLOT_ELEMS
+    chunk_first = chunk * CHUNK_SLOTS
+    for start in tl.static_range(0, CHUNK_SLOTS, BLOCK_SLOTS):
+        in_page = chunk_first + start + slot_offsets
+        source_slot = physical * PAGE_SIZE + in_page
+        target_slot = scratch_page * PAGE_SIZE + in_page
+        rows_ok = owned & (in_page < PAGE_SIZE) & (source_slot < num_slots)
+        mask = rows_ok[:, None] & inner_mask[None, :]
+        source = source_slot[:, None] * stride_cache_slot + inner[None, :]
+        target = target_slot[:, None] * SLOT_ELEMS + inner[None, :]
+        keys = tl.load(k_cache + source, mask=mask, other=0.0)
+        values = tl.load(v_cache + source, mask=mask, other=0.0)
+        # E4M3 -> FP32 -> BF16 is exact, as in the in-register FP8 conversion.
+        tl.store(k_scratch + target, keys.to(tl.float32).to(tl.bfloat16), mask=mask)
+        tl.store(v_scratch + target, values.to(tl.float32).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_pool_pages",
+        "scratch_pages",
+        "stride_in_row",
+        "stride_out_row",
+    ]
+)
+def _qsa_bf16_kv_scratch_remap_kernel(
+    selected_slots,
+    page_map,
+    out_slots,
+    num_pool_pages,
+    scratch_pages,
+    stride_in_row,
+    stride_out_row,
+    WIDTH: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = columns < WIDTH
+    slots = tl.load(
+        selected_slots + row * stride_in_row + columns, mask=mask, other=0
+    ).to(tl.int64)
+    valid = slots > 0
+    physical = tl.where(valid, slots, 0)
+    page = physical // PAGE_SIZE
+    scratch_page = tl.load(
+        page_map + page, mask=mask & valid & (page < num_pool_pages), other=0
+    ).to(tl.int64)
+    # Valid slots read only entries this call's copy wrote. A slot outside
+    # its request's pages (a caller error) reads a stale entry: it becomes
+    # padding or another page of this call, never an address past the copy.
+    mapped = (scratch_page > 0) & (scratch_page < scratch_pages)
+    remapped = tl.where(mapped, scratch_page * PAGE_SIZE + physical % PAGE_SIZE, -1)
+    # Padding keeps its value: kernels mask every non-positive slot.
+    tl.store(
+        out_slots + row * stride_out_row + columns,
+        tl.where(valid, remapped, slots).to(tl.int32),
+        mask=mask,
+    )
+
+
+def _bf16_scratch_copy_tiling(page_size: int, slot_elems: int) -> tuple[int, int, int]:
+    slot_pad = triton.next_power_of_2(slot_elems)
+    chunk_slots = min(_BF16_SCRATCH_CHUNK_SLOTS, triton.next_power_of_2(page_size))
+    block_slots = max(1, min(chunk_slots, _BF16_SCRATCH_TILE_ELEMS // slot_pad))
+    return slot_pad, chunk_slots, block_slots
+
+
+def triton_qsa_bf16_kv_scratch(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    page_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    num_requests: int,
+    page_size: int,
+    scratch_pages: int,
+    k_scratch: torch.Tensor,
+    v_scratch: torch.Tensor,
+    page_map: torch.Tensor,
+    out_slots: torch.Tensor,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Portable Triton copy and slot remap; see ``qsa_bf16_kv_scratch``."""
+    if k_cache.ndim != 3 or v_cache.shape != k_cache.shape:
+        raise ValueError("QSA BF16 scratch needs matching [slots, kv_heads, dim] K/V")
+    if k_cache.dtype is not torch.float8_e4m3fn or v_cache.dtype is not k_cache.dtype:
+        raise TypeError("QSA BF16 scratch reads an FP8 E4M3FN K/V cache")
+    slot_elems = k_cache.shape[1] * k_cache.shape[2]
+    for cache in (k_cache, v_cache):
+        if cache.stride(2) != 1 or cache.stride(1) != k_cache.shape[2]:
+            raise ValueError("QSA BF16 scratch needs contiguous heads within a slot")
+    if v_cache.stride(0) != k_cache.stride(0):
+        raise ValueError("QSA BF16 scratch needs one slot stride for K and V")
+    if (
+        k_scratch.dtype is not torch.bfloat16
+        or v_scratch.dtype is not torch.bfloat16
+        or k_scratch.shape[1:] != k_cache.shape[1:]
+        or v_scratch.shape != k_scratch.shape
+        or not k_scratch.is_contiguous()
+        or not v_scratch.is_contiguous()
+    ):
+        raise ValueError(
+            "QSA BF16 scratch must be contiguous BF16 [slots, kv_heads, dim]"
+        )
+    if page_size <= 0 or k_scratch.shape[0] % page_size:
+        raise ValueError("QSA BF16 scratch must hold whole pages")
+    if not 1 <= scratch_pages <= k_scratch.shape[0] // page_size:
+        raise ValueError(
+            f"QSA BF16 scratch holds {k_scratch.shape[0] // page_size} pages, "
+            f"call needs {scratch_pages}"
+        )
+    if selected_slots.ndim != 2 or selected_slots.dtype is not torch.int32:
+        raise ValueError("QSA selected slots must be int32 [rows, width]")
+    if out_slots.shape != selected_slots.shape or out_slots.dtype is not torch.int32:
+        raise ValueError("QSA remapped slots must match the selected slots")
+    if selected_slots.stride(1) != 1 or out_slots.stride(1) != 1:
+        raise ValueError("QSA slot rows must be contiguous")
+    if page_map.dtype is not torch.int32 or not page_map.is_contiguous():
+        raise ValueError("QSA scratch page map must be contiguous int32")
+    num_pool_pages = -(-k_cache.shape[0] // page_size)
+    if page_map.numel() < num_pool_pages:
+        raise ValueError("QSA scratch page map must cover every cache page")
+    if page_table.ndim != 2 or page_table.stride(1) != 1:
+        raise ValueError("QSA page table must have contiguous columns")
+    if page_table.shape[0] < num_requests or seq_lens.shape[0] < num_requests:
+        raise ValueError("QSA scratch metadata must cover every request")
+    pdl = bool(enable_pdl) and _is_nvidia
+    launch = {"launch_pdl": True} if pdl else {}
+    if scratch_pages > 1 and num_requests > 0:
+        slot_pad, chunk_slots, block_slots = _bf16_scratch_copy_tiling(
+            page_size, slot_elems
+        )
+        grid = (scratch_pages - 1, triton.cdiv(page_size, chunk_slots))
+        _qsa_bf16_kv_scratch_copy_kernel[grid](
+            k_cache,
+            v_cache,
+            k_scratch,
+            v_scratch,
+            page_table,
+            seq_lens,
+            page_map,
+            num_requests,
+            k_cache.shape[0],
+            num_pool_pages,
+            k_cache.stride(0),
+            page_table.stride(0),
+            PAGE_SIZE=page_size,
+            SLOT_ELEMS=slot_elems,
+            SLOT_PAD=slot_pad,
+            CHUNK_SLOTS=chunk_slots,
+            BLOCK_SLOTS=block_slots,
+            ENABLE_PDL=pdl,
+            num_warps=_BF16_SCRATCH_COPY_WARPS,
+            **launch,
+        )
+    rows, width = selected_slots.shape
+    if rows:
+        _qsa_bf16_kv_scratch_remap_kernel[
+            (rows, triton.cdiv(width, _BF16_SCRATCH_REMAP_BLOCK))
+        ](
+            selected_slots,
+            page_map,
+            out_slots,
+            num_pool_pages,
+            scratch_pages,
+            selected_slots.stride(0),
+            out_slots.stride(0),
+            WIDTH=width,
+            PAGE_SIZE=page_size,
+            BLOCK=_BF16_SCRATCH_REMAP_BLOCK,
+            ENABLE_PDL=pdl,
+            num_warps=_BF16_SCRATCH_REMAP_WARPS,
+            **launch,
+        )
+    return out_slots
+
+
+register_kernel(
+    "attention",
+    "qsa_bf16_kv_scratch",
+    name="triton_qsa_bf16_kv_scratch",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                k_cache=dense_tensor_format(torch.float8_e4m3fn),
+                k_scratch=dense_tensor_format(torch.bfloat16),
+            )
+        }
+    ),
+    priority=Priority.PORTABLE,
+)(triton_qsa_bf16_kv_scratch)
+
+
 __all__ = [
+    "QWEN4_EXP_QSA_COMPRESSED_LOCATION_DTYPE",
+    "QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE",
     "qwen4_exp_qsa_compress_and_store",
+    "qwen4_exp_qsa_logical_indices",
     "qwen4_exp_qsa_prepare_metadata",
     "qwen4_exp_qsa_recent_write",
     "qwen4_exp_qsa_selected_slots",
+    "triton_qsa_bf16_kv_scratch",
     "triton_qsa_block_scores",
     "triton_qsa_block_topk_select",
     "triton_qsa_block_topk_stream",
     "triton_qsa_sparse_attention",
 ]
+
+
+register_triton_warmup(
+    _qwen4_exp_qsa_prepare_metadata_kernel,
+    variants=(
+        {
+            "RESET_DRAFT_TAGS": (False, True),
+            "stride_qsa_pt_b": (1, 16, 17),
+            "stride_dlp_r": (1, 16, 17),
+            "stride_dlp_s": (1, 16, 17),
+        },
+    ),
+)
+register_triton_warmup(
+    _qwen4_exp_qsa_compress_and_store_kernel,
+    variants=({"stage_verify_start": (1, 16, 17)},),
+)
+register_triton_warmup(
+    _qwen4_exp_qsa_recent_write_kernel,
+    variants=(
+        {"rows": (1, 16, 17)},
+        # Startup prefill is unlimited; pure target verify skips this writer.
+        # Prepare limited mixed-batch variants from that ordinary prefill call.
+        {
+            "rows": (1, 16, 17),
+            "HAS_LIMIT": (True,),
+            "request_limit": (1, 16, 17),
+        },
+    ),
+)

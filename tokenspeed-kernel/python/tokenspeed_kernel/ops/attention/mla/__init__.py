@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
 from tokenspeed_kernel.ops.gemm.flashinfer import autotune_bf16_gemm
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -30,6 +31,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
+    SelectedKernel,
     select_kernel,
     spec_matches_traits,
 )
@@ -41,6 +43,41 @@ from tokenspeed_kernel.signature import (
 )
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
+
+
+def prepare_mla_resources(*, group, rank, heads, rank_size):
+    """Prepare selected fused MLA communication storage before capture."""
+    from tokenspeed_kernel.selection import select_kernel
+
+    return select_kernel("attention", "mla_prepare_resources", format_signature())(
+        group=group, rank=rank, heads=heads, rank_size=rank_size
+    )
+
+
+def prepare_mla_prolog(layer, *, group):
+    """Resolve MLA prolog and apply its registered weight preparation once."""
+    from tokenspeed_kernel.registry import KernelRegistry
+    from tokenspeed_kernel.selection import select_kernel
+
+    kernel = select_kernel(
+        "attention",
+        "mla_fused_prolog",
+        format_signature(x=dense_tensor_format(layer.q_b_proj.weight.dtype)),
+    )
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if spec is None or spec.weight_preprocessor is None:
+        raise RuntimeError("MLA prolog has no registered weight preprocessor")
+    merge = select_kernel(
+        "attention",
+        "mla_fused_merge",
+        format_signature(output=dense_tensor_format(torch.float32)),
+    )
+    attention = select_kernel(
+        "attention",
+        "mla_fused_attention",
+        format_signature(query=dense_tensor_format(torch.bfloat16)),
+    )
+    return kernel, spec.weight_preprocessor(layer, group=group), attention, merge
 
 
 def mla_prolog_available() -> bool:
@@ -115,6 +152,47 @@ LSE_LN = math.log2(math.e)
 # ===-----------------------------------------------------------------------===#
 
 
+def select_mla_query_fp8_kernel(
+    query: torch.Tensor, weight: torch.Tensor, rope_dim: int
+) -> SelectedKernel | None:
+    """Select direct FP8 query absorption from packed activation-dtype heads.
+
+    ``query`` is [tokens, heads * (input_dim + rope_dim)] and ``weight`` is
+    [heads, latent_dim, input_dim]. The selected kernel returns a prepared
+    FP8 query prefix and a view of the original tail for the NoPE prologue.
+    None means this dtype, layout or hardware has no direct FP8 producer.
+    """
+    heads, latent_dim, input_dim = weight.shape
+    if query.ndim != 2 or query.shape[1] != heads * (input_dim + rope_dim):
+        raise ValueError("packed query width does not match its absorption weight")
+    aligned = (
+        query.stride(1) == 1
+        and query.stride(0) % 8 == 0
+        and (input_dim + rope_dim) % 8 == 0
+        and (latent_dim + rope_dim) % 16 == 0
+        and weight.stride(-1) == 1
+        and weight.stride(0) % 8 == 0
+        and weight.stride(1) % 8 == 0
+        and query.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+    )
+    try:
+        return select_kernel(
+            "attention",
+            "mla_project_query_fp8",
+            format_signature(
+                query=dense_tensor_format(query.dtype),
+                weight=dense_tensor_format(weight.dtype),
+            ),
+            traits={
+                "input_dim": input_dim,
+                "kv_lora_rank": latent_dim,
+                "inputs_aligned": aligned,
+            },
+        )
+    except NoKernelFoundError:
+        return None
+
+
 def mla_project_value_prefers_contiguous_weight(
     *,
     dtype: torch.dtype,
@@ -137,6 +215,7 @@ def mla_project_value_prefers_contiguous_weight(
         "kv_lora_rank": latent_dim,
         "gate_kind": "sigmoid" if gated else "none",
         "inputs_contiguous": True,
+        "weight_k_major": False,
     }
     try:
         select_kernel("attention", "mla_project_value", signature, traits=traits)
@@ -250,6 +329,8 @@ def mla_project_value(
             and (gate is None or gate.stride(-1) == 1)
             and out.is_contiguous()
         ),
+        # [heads, value_dim, latent_dim] contiguous: the reduction dim is inner.
+        "weight_k_major": weight.transpose(1, 2).is_contiguous(),
     }
     if plan is not None:
         plan.validate(
@@ -322,6 +403,15 @@ def mla_project_value(
         torch.bmm(
             attention.transpose(0, 1),
             weight,
+            out=output_view.transpose(0, 1),
+        )
+    elif current_platform().is_amd:
+        # The registered batched GEMM reads the token-major latents and
+        # writes the token-major output through strided views; Torch's bmm
+        # would copy both.
+        gemm_bmm(
+            attention.transpose(0, 1),
+            weight.transpose(1, 2),
             out=output_view.transpose(0, 1),
         )
     else:
@@ -1209,10 +1299,7 @@ def mla_decode_with_kvcache(
     if plan is not None and projected_value:
         raise ValueError("A latent MLA plan cannot execute fused value projection")
 
-    # The fused projected-value kernel serves only unwindowed single-query
-    # decode. Otherwise compose latent decode with the standalone projection;
-    # kernel choice stays with the sliding_window and q_len traits.
-    if projected_value and (window_left >= 0 or q.shape[1] > 1):
+    def compose_projected_value() -> torch.Tensor:
         attention = mla_decode_with_kvcache(
             q=q,
             kv_cache=kv_cache,
@@ -1235,6 +1322,16 @@ def mla_decode_with_kvcache(
             gate=gate,
             out=out,
         )
+
+    # Fused projected-value kernels serve unwindowed decode, and query blocks
+    # only where one is registered for them. Otherwise compose latent decode
+    # with the standalone projection; kernel choice stays with the
+    # sliding_window and q_len traits.
+    if projected_value and (
+        window_left >= 0
+        or (q.shape[1] > 1 and (override is not None or solution is not None))
+    ):
+        return compose_projected_value()
 
     traits = {
         "batch_size": q.shape[0],
@@ -1298,6 +1395,8 @@ def mla_decode_with_kvcache(
                 override=override,
             )
         except NoKernelFoundError:
+            if projected_value and q.shape[1] > 1:
+                return compose_projected_value()
             if projected_value:
                 if override is not None or solution is not None:
                     raise
@@ -1404,9 +1503,144 @@ def mla_decode_with_kvcache(
         return kernel(**kernel_kwargs)
 
 
+def _mla_decode_query_rows_traits(
+    *,
+    q_len: int,
+    page_size: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    return_lse: bool,
+) -> dict:
+    return {
+        "q_len": q_len,
+        "page_size": page_size,
+        "kv_lora_rank": kv_lora_rank,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "return_lse": return_lse,
+    }
+
+
+def supports_mla_decode_query_rows(
+    *,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    page_size: int,
+    q_len: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    return_lse: bool,
+    solution: str | None = None,
+) -> bool:
+    """Whether a kernel runs :func:`mla_decode_query_rows` for this shape."""
+    try:
+        select_kernel(
+            "attention",
+            "mla_decode_query_rows",
+            format_signature(
+                q=dense_tensor_format(q_dtype),
+                kv_cache=dense_tensor_format(kv_dtype),
+            ),
+            traits=_mla_decode_query_rows_traits(
+                q_len=q_len,
+                page_size=page_size,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                return_lse=return_lse,
+            ),
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def mla_decode_query_rows(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    row_lengths: torch.Tensor,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    *,
+    kv_lora_rank: int,
+    return_lse: bool = False,
+    solution: str | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """MLA decode of every query row of a request against its one page-table row.
+
+    Unlike :func:`mla_decode_with_kvcache` on the query axis, the visible
+    length is given per query row rather than derived from a causal offset,
+    so rows whose lengths follow no fixed pattern (a KVP rank's local causal
+    lengths) still share the request's KV reads.
+
+    Args:
+        q: Queries ``[requests, queries, heads, kv_lora_rank + rope_dim]``.
+        kv_cache: Paged latent cache ``[pages, page_size, 1, head_dim]``.
+        page_table: Int32 ``[requests, pages]``.
+        row_lengths: Int32 ``[requests, queries]``: query ``j`` of request
+            ``i`` attends the first ``row_lengths[i, j]`` tokens.
+        max_seqlen_k: Host-side upper bound on ``row_lengths``.
+        softmax_scale: Scale applied to QK logits.
+        kv_lora_rank: MLA latent width; the rest of the query is RoPE.
+        return_lse: Also return the natural-log LSE ``[requests, queries, heads]``.
+        solution: Optional solution to pin.
+        out: Optional output ``[requests, queries, heads, kv_lora_rank]``.
+
+    Returns:
+        The latent output, or ``(output, lse)`` when ``return_lse``. Rows with
+        no visible tokens have zero output and negative-infinity LSE.
+    """
+    traits = _mla_decode_query_rows_traits(
+        q_len=q.shape[1],
+        page_size=kv_cache.shape[1],
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=q.shape[-1] - kv_lora_rank,
+        return_lse=return_lse,
+    )
+    signature = _attention_format_signature(q=q, kv_cache=kv_cache)
+    kernel = select_kernel(
+        "attention",
+        "mla_decode_query_rows",
+        signature,
+        traits=traits,
+        solution=solution,
+    )
+    shape_params = {
+        "batch_size": q.shape[0],
+        "q_len": q.shape[1],
+        "num_q_heads": q.shape[2],
+        "num_pages": kv_cache.shape[0],
+        "page_size": kv_cache.shape[1],
+        "max_pages_per_seq": page_table.shape[1],
+        "max_seqlen_k": max_seqlen_k,
+    }
+    ShapeCapture.get().record(
+        "attention", "mla_decode_query_rows", kernel.name, q.dtype, shape_params
+    )
+    with kernel_scope(
+        "attention",
+        "mla_decode_query_rows",
+        q.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            q,
+            kv_cache,
+            page_table,
+            row_lengths,
+            max_seqlen_k,
+            softmax_scale,
+            return_lse=return_lse,
+            out=out,
+        )
+
+
 # Backend registration (side-effect imports)
 # isort: off
 import tokenspeed_kernel.ops.attention.mla.cuda  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.mla.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.mla.tokenspeed_mla  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.mla.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.mla.gluon  # noqa: E402,F401
@@ -1418,8 +1652,11 @@ if current_platform().is_npu:
 
 
 __all__ = [
+    "prepare_mla_prolog",
+    "prepare_mla_resources",
     "mla_project_value_prefers_contiguous_weight",
     "mla_project_value",
+    "select_mla_query_fp8_kernel",
     "mla_normalize_project_query",
     "validate_mla_query_projection",
     "mla_prefill",
@@ -1427,5 +1664,7 @@ __all__ = [
     "mla_use_absorbed_extend",
     "mla_extend_with_kvcache",
     "supports_mla_decode_query_blocks",
+    "supports_mla_decode_query_rows",
     "mla_decode_with_kvcache",
+    "mla_decode_query_rows",
 ]

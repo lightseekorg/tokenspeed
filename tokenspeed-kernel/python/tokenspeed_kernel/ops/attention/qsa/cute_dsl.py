@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL registration for Blackwell QSA selection and sparse attention."""
+"""CuTe DSL registration for QSA selection and sparse attention."""
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
+from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -56,6 +59,314 @@ _HEAD_DIM = 256
 _SELECTED_WIDTH = 2051
 
 
+def can_use_cute_dsl_tma_gather_qsa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    metadata: QSASparseMetadata,
+) -> bool:
+    """Check the TMA operand layout without reading device metadata values.
+
+    Args:
+        q: Rank-three queries accepted by the QSA facade.
+        k: Rank-three key cache.
+        v: Rank-three value cache.
+        metadata: Logical metadata whose row geometry has been validated.
+
+    Returns:
+        Whether these tensors satisfy the SM107 TMA layout contract. Dtypes,
+        head/block geometry, prefill versus decode and descales are separate
+        registry constraints.
+    """
+    if not _PLATFORM.is_nvidia or _PLATFORM.arch_version != ArchVersion(10, 7):
+        return False
+    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_tma_gather import (
+        tma_gather_layout_error,
+    )
+
+    return (
+        tma_gather_layout_error(
+            q,
+            k,
+            v,
+            metadata.selected_blocks,
+            metadata.seq_lens,
+            metadata.block_table,
+            metadata.page_size,
+        )
+        is None
+    )
+
+
+@lru_cache(maxsize=None)
+def _tma_gather_plan(device: torch.device, page_size: int, enable_pdl: bool):
+    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_tma_gather import (
+        TmaGatherSparseAttention,
+    )
+
+    # These plans hold only compiled code and static geometry, no request buffers.
+    return TmaGatherSparseAttention(
+        page_size=page_size,
+        split_kv=1,
+        query_group_size=1,
+        enable_pdl=enable_pdl,
+        device=device,
+    )
+
+
+def cute_dsl_tma_gather_qsa_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    *,
+    scale: float,
+    max_seqlen_q: int | None,
+    metadata_capacity_rows: int | None,
+    k_scale: float | torch.Tensor | None,
+    v_scale: float | torch.Tensor | None,
+    sparse_metadata: QSASparseMetadata | None,
+) -> torch.Tensor:
+    """Run SM107 TMA gather attention over request-local prefill spans.
+
+    Args:
+        q: BF16 queries [tokens, query_heads, 256], twelve heads per KV head.
+        k_cache: Contiguous BF16 keys [slots, kv_heads, 256].
+        v_cache: Contiguous BF16 values with the same shape as the keys.
+        selected_slots: Equivalent physical candidates for fallback kernels.
+        scale: QK softmax scale.
+        max_seqlen_q: Must be None; uniform decode retains its existing kernel.
+        metadata_capacity_rows: Fallback reservation, unused without scratch.
+        k_scale: Must be None for this unscaled BF16 implementation.
+        v_scale: Must be None for this unscaled BF16 implementation.
+        sparse_metadata: Logical four-token blocks, page table and consecutive
+            positions and live KV lengths for each request's prefill span.
+            Empty spans are legal.
+
+    Returns:
+        BF16 output with q's shape. A warm call prepares static code before
+        CUDA graph capture; captured calls read live metadata on every replay.
+    """
+    if max_seqlen_q is not None or sparse_metadata is None:
+        raise ValueError("TMA gather QSA requires prefill with logical metadata")
+    if k_scale is not None or v_scale is not None:
+        raise ValueError("TMA gather QSA does not support K/V descales")
+    del selected_slots, metadata_capacity_rows
+    metadata = sparse_metadata
+    plan = _tma_gather_plan(q.device, metadata.page_size, pdl_enabled())
+    output = torch.empty_like(q)
+    # Each launch has uniform S. Ragged batches retain their CPU request spans;
+    # lengths and selected lists stay on device, including in graphs.
+    for request, (start, end) in enumerate(
+        zip(metadata.query_start_loc, metadata.query_start_loc[1:])
+    ):
+        if start == end:
+            continue
+        plan.execute(
+            q[start:end].unsqueeze(0),
+            k_cache,
+            v_cache,
+            metadata.selected_blocks[start:end].unsqueeze(0),
+            metadata.seq_lens[request : request + 1],
+            metadata.block_table[request : request + 1],
+            scale=scale,
+            output=output[start:end].unsqueeze(0),
+            workspace=None,
+        )
+    return output
+
+
+if _PLATFORM.is_nvidia and _PLATFORM.arch_version == ArchVersion(10, 7):
+    register_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        name="cute_dsl_tma_gather_qsa_prefill",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 7),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    k_cache=dense_tensor_format(torch.bfloat16),
+                    v_cache=dense_tensor_format(torch.bfloat16),
+                ),
+            }
+        ),
+        traits={
+            "is_decode": frozenset({False}),
+            "head_dim": frozenset({_HEAD_DIM}),
+            "value_head_dim": frozenset({_HEAD_DIM}),
+            "equal_head_dims": frozenset({True}),
+            "q_heads_per_kv": frozenset({12}),
+            "block_size": frozenset({4}),
+            "block_topk": frozenset({512}),
+            "supported_tma_gather_layout": frozenset({True}),
+            "unscaled_kv": frozenset({True}),
+        },
+        # Solution overrides skip traits: keep the existing decode kernel first.
+        priority=Priority.SPECIALIZED + 1,
+        features=frozenset({"qsa_sparse_metadata"}),
+    )(cute_dsl_tma_gather_qsa_prefill)
+
+
+def can_use_cute_dsl_fp8_prefill_layout(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    metadata: QSASparseMetadata | None,
+) -> bool:
+    """Check the layout of rank-three Q/K/V and rank-two selected slots.
+
+    Args:
+        q: Queries whose rank and row geometry the facade validated.
+        k_cache: Physical key pool.
+        v_cache: Physical value pool.
+        selected_slots: Physical slot rows, with contiguous int32 columns.
+        metadata: Existing logical metadata, or None when unavailable.
+
+    Returns:
+        Whether dense alignment, metadata dtypes and TMA row bounds are valid,
+        without reading GPU values. Dtype/head geometry are separate traits.
+    """
+    if metadata is None or metadata.query_positions.dtype != torch.int64:
+        return False
+    operands = (q, k_cache, v_cache)
+    return (
+        all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in operands)
+        and all(
+            t.device == q.device
+            for t in (*operands, selected_slots, metadata.query_positions)
+        )
+        and selected_slots.dtype == torch.int32
+        and selected_slots.stride(1) == 1
+        and k_cache.shape[0] < (1 << 31)
+        and q.shape[0] < (1 << 31)
+    )
+
+
+def cute_dsl_fp8_qsa_sparse_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    *,
+    scale: float,
+    max_seqlen_q: int | None,
+    metadata_capacity_rows: int | None,
+    k_scale: float | torch.Tensor | None,
+    v_scale: float | torch.Tensor | None,
+    sparse_metadata: QSASparseMetadata | None,
+) -> torch.Tensor:
+    """Attend to FP8 physical slots using temporary FP8 Q/P operands on SM107.
+
+    Args:
+        q: Dense, 16-byte-aligned BF16 [rows, 12 * kv_heads, 256] queries.
+        k_cache: Dense aligned E4M3FN [slots, kv_heads, 256] keys; 1 or 2 heads.
+        v_cache: Values with the same shape and dtype as keys.
+        selected_slots: Int32 [rows, 2051] slots, with contiguous columns.
+            Nonpositive slots contribute no mass; row strides may vary.
+        scale: Attention scale applied to FP32 query-key scores.
+        max_seqlen_q: None for prefill, including one-row or ragged prefill.
+        metadata_capacity_rows: Fallback plan capacity, unused without scratch.
+        k_scale: Scalar key descale, or None for one; tensors are unsupported.
+        v_scale: Scalar value descale, or None for one; tensors are unsupported.
+        sparse_metadata: Existing four-token/512-block metadata with live int64
+            query positions. Its complete prefix and fixed tail bound each row.
+
+    Returns:
+        Dense BF16 output shaped like q; empty rows are zero. Q and cache are
+        unmodified. Q quantizes per head with maxabs/448; online probabilities
+        quantize per 128-token tile with scale 1/448. These extra roundings can
+        change model outputs. Accumulators and normalization remain FP32.
+    """
+    if max_seqlen_q is not None or sparse_metadata is None:
+        raise ValueError("CuTe FP8 QSA prefill requires prefill with logical metadata")
+    sparse_metadata.validate(q.shape[0], selected_slots.shape[1], query_width=None)
+    if (
+        q.dtype != torch.bfloat16
+        or k_cache.dtype != torch.float8_e4m3fn
+        or v_cache.dtype != k_cache.dtype
+        or k_cache.shape != v_cache.shape
+        or q.shape[1:] != (12 * k_cache.shape[1], 256)
+        or k_cache.shape[1] not in (1, 2)
+        or k_cache.shape[2] != 256
+        or selected_slots.shape != (q.shape[0], 2051)
+        or sparse_metadata.block_size != 4
+    ):
+        raise ValueError("Unsupported CuTe FP8 QSA prefill geometry or dtype")
+    if not can_use_cute_dsl_fp8_prefill_layout(
+        q, k_cache, v_cache, selected_slots, sparse_metadata
+    ):
+        raise ValueError(
+            "CuTe FP8 QSA prefill requires aligned dense Q/K/V, int32 slots and int64 positions"
+        )
+    if isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
+        raise TypeError("CuTe FP8 QSA prefill requires scalar K/V descales")
+    from tokenspeed_kernel.ops.attention.qsa._cute_dsl.fp8_prefill import (
+        launch_fp8_sparse_prefill,
+    )
+
+    del metadata_capacity_rows  # No fallback plan or global scratch allocation.
+    output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    return launch_fp8_sparse_prefill(
+        q,
+        k_cache,
+        v_cache,
+        selected_slots,
+        sparse_metadata.query_positions,
+        output,
+        scale=scale,
+        k_scale=1.0 if k_scale is None else float(k_scale),
+        v_scale=1.0 if v_scale is None else float(v_scale),
+        enable_pdl=pdl_enabled(),
+    )
+
+
+if _PLATFORM.is_nvidia and _PLATFORM.arch_version == ArchVersion(10, 7):
+    register_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        name="cute_dsl_fp8_qsa_sparse_prefill",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"nvidia"}),
+            min_arch_version=ArchVersion(10, 7),
+            max_arch_version=ArchVersion(10, 7),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    k_cache=dense_tensor_format(torch.float8_e4m3fn),
+                    v_cache=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        traits={
+            "is_decode": frozenset({False}),
+            "has_sparse_metadata": frozenset({True}),
+            "head_dim": frozenset({256}),
+            "value_head_dim": frozenset({256}),
+            "equal_head_dims": frozenset({True}),
+            "q_heads_per_kv": frozenset({12}),
+            "num_kv_heads": frozenset({1, 2}),
+            "selected_width": frozenset({2051}),
+            "block_size": frozenset({4}),
+            "block_topk": frozenset({512}),
+            "scalar_scales": frozenset({True}),
+            "supported_fp8_prefill_layout": frozenset({True}),
+        },
+        # Keep the established decode entry first for a forced solution override.
+        priority=Priority.SPECIALIZED + 1,
+        features=frozenset({"qsa_sparse_metadata"}),
+    )(cute_dsl_fp8_qsa_sparse_prefill)
+
+
 def _supported_stream_topk_tensors(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -78,6 +389,8 @@ def _supported_stream_topk_tensors(
         query.shape[1:] != (4, 128)
         or key_cache.shape[0] < 64
         or key_cache.shape[0] % 64
+        # Slot ids must fit int32 for the kernels and the int32 page table.
+        or key_cache.shape[0] >= 2**31
         or key_cache.shape[1:] != (1, 128)
     ):
         return False
@@ -232,6 +545,7 @@ def can_use_cute_dsl_qwen4_exp_qsa_block_topk(
             page_table.shape[1] * page_size,
             queries_per_request,
             max_partial_bytes,
+            _PLATFORM.sm_count,
         )
         is not None
     )
@@ -328,6 +642,7 @@ def cute_dsl_blackwell_qsa_sparse_attention(
     metadata_capacity_rows: int | None,
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run Blackwell QSA with exact query-prefix and KV operand reuse.
 
@@ -346,22 +661,27 @@ def cute_dsl_blackwell_qsa_sparse_attention(
             by this implementation's call-owned prefix flags.
         k_scale: Scalar key-cache descale, folded into scale.
         v_scale: Scalar value-cache descale, applied to the output.
+        out: Optional contiguous output shaped and typed like q; None
+            allocates one.
 
     Returns:
-        BF16 attention output with q's shape.
+        BF16 attention output with q's shape (``out`` when given).
 
-    Twelve BF16 query heads share one sixteen-head tile. Larger batches group
-    consecutive queries only when their complete ordered 2048-entry prefixes
-    match; each query keeps separate softmax state and three private tail slots.
-    A distinct prefix retains one query per CTA. The measured head geometry
-    selects query-group size, operand stages and warp/register allocation.
+    Twelve query heads share one sixteen-head tile for BF16 and FP8 caches.
+    Larger BF16 batches group consecutive queries only when their complete
+    ordered 2048-entry prefixes match; each query keeps separate softmax state
+    and three private tail slots. A distinct prefix retains one query per CTA.
+    The measured head geometry selects query-group size, operand stages and
+    warp/register allocation.
 
     Two-query groups and six-head geometries detect equality inside attention.
     Larger twelve-head groups refresh prefix flags in one preparation kernel
     before attention. Both launches are included in full-call benchmarks. KV
     data is gathered directly from the cache with 64-bit offsets; preparation
     neither copies KV nor caches decisions across calls or graph replays.
-    FP8 retains its gather/conversion and split-cluster path.
+    FP8 retains its synchronous gather/conversion; on large grids its rows per
+    CTA and KV splits follow the wave count of the launch grid. BF16 gathers
+    zero-fill padded entries instead of reading slot 1.
     """
 
     del metadata_capacity_rows  # This backend does not use fallback plan storage.
@@ -375,6 +695,239 @@ def cute_dsl_blackwell_qsa_sparse_attention(
         k_scale=k_scale,
         v_scale=v_scale,
         enable_pdl=pdl_enabled(),
+        out=out,
+        prefill=False,
+    )
+
+
+def can_use_cute_dsl_qsa_byte_union(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    metadata: QSASparseMetadata,
+    pages: int,
+) -> bool:
+    """Check SM107 byte-union prefill eligibility without reading device values.
+
+    Args:
+        q: BF16 queries shaped [rows, Hq, 256] with 16 or 24 query heads.
+        k: Physical E4M3FN keys shaped [slots, 2, 256] with unit descale.
+        v: Values with the same shape and dtype as k.
+        metadata: Logical block selections, page table and device query offsets.
+        pages: Length of the longest visible KV sequence in the batch,
+            including its cached prefix, rounded up to whole logical pages.
+
+    Returns:
+        True for contiguous, 16-byte-aligned Q/K/V on SM107 when device query
+        offsets are present, the page size is divisible by four, and the
+        selection has at most 512 four-token block columns. The page-rounded
+        token count must fit in int32 and the builder must fit in the device's
+        per-block opt-in shared memory.
+
+    Raises:
+        ValueError: The layout is eligible but the page table has fewer than
+            ``pages`` columns.
+    """
+    if (
+        not _PLATFORM.is_nvidia
+        or not q.is_cuda
+        or torch.cuda.get_device_capability(q.device) != (10, 7)
+        or q.dtype != torch.bfloat16
+        or q.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM))
+        or k.dtype != torch.float8_e4m3fn
+        or k.shape[1:] != (2, _HEAD_DIM)
+        or v.shape != k.shape
+        or v.dtype != k.dtype
+        or any(not t.is_contiguous() or t.data_ptr() % 16 != 0 for t in (q, k, v))
+        or metadata.cu_query_lens is None
+        or metadata.block_size != 4
+        or metadata.page_size % 4 != 0
+        or metadata.selected_blocks.shape[1] > 512
+    ):
+        return False
+    from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.union_builder import (
+        byte_union_shared_bytes,
+    )
+
+    if pages > metadata.block_table.shape[1]:
+        raise ValueError("QSA page table does not cover the visible context")
+    context_tokens = pages * metadata.page_size
+    return (
+        context_tokens < 2**31
+        and byte_union_shared_bytes(context_tokens, metadata.selected_blocks.shape[1])
+        <= torch.cuda.get_device_properties(q.device).shared_memory_per_block_optin
+    )
+
+
+def cute_dsl_qsa_byte_union_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    selected_blocks: torch.Tensor,
+    positions: torch.Tensor,
+    page_table: torch.Tensor,
+    cu_q: torch.Tensor,
+    *,
+    extend_lens: tuple[int, ...],
+    page_size: int,
+    scale: float,
+    enable_pdl: bool,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute FP8 sparse prefill over request-local six-query unions on SM107.
+
+    Args:
+        q: Contiguous BF16 queries [rows,Hq,256] with 16 or 24 query heads.
+        k: Contiguous physical E4M3FN keys [slots,2,256] with unit descale.
+        v: Values with the same geometry, device and dtype as k.
+        selected_blocks: Int32 [rows,topk] logical four-token blocks per query.
+            Negative IDs are padding. Up to 512 blocks are supported.
+        positions: Int32 or int64 absolute inclusive query positions [rows].
+        page_table: Int32 [requests,pages] mapping to physical pages in k/v.
+            Nonpositive IDs denote holes. Positive pages are distinct per request.
+        cu_q: Int32 cumulative query row offsets, beginning with zero.
+        extend_lens: Host query counts matching the differences of cu_q.
+        page_size: Number of physical tokens per page, a multiple of four.
+        scale: Finite positive softmax scale.
+        enable_pdl: Enable programmatic dependent launch for attention.
+        out: Optional 16-byte-aligned contiguous BF16 destination matching q.
+            May reuse q after packing. It must be disjoint from k and v.
+
+    Returns:
+        BF16 [rows,Hq,256] attention in original query order. The builder
+        includes each query's private causal tail in its selection.
+    """
+    if (
+        not _PLATFORM.is_nvidia
+        or not q.is_cuda
+        or torch.cuda.get_device_capability(q.device) != (10, 7)
+    ):
+        raise ValueError("byte-union QSA requires q on NVIDIA SM107")
+    if k.device != q.device or v.device != q.device:
+        raise ValueError("K and V must be on the same CUDA device as q")
+    from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.union_builder import (
+        build_qsa_byte_union_and_pack_q,
+    )
+    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import (
+        _tensor_byte_ranges_overlap,
+        byte_union_fp8_direct_output_kernel,
+    )
+
+    if out is not None:
+        if (
+            out.shape != q.shape
+            or out.dtype != q.dtype
+            or out.device != q.device
+            or not out.is_contiguous()
+            or out.data_ptr() % 16 != 0
+        ):
+            raise ValueError("out must be 16-byte aligned, contiguous and match q")
+        if _tensor_byte_ranges_overlap(out, k) or _tensor_byte_ranges_overlap(out, v):
+            raise ValueError("out must be disjoint from K and V")
+    with torch.cuda.device(q.device):
+        slots, byte_words, meta, packed_q = build_qsa_byte_union_and_pack_q(
+            selected_blocks,
+            positions,
+            page_table,
+            cu_q,
+            q,
+            extend_lens=extend_lens,
+            page_size=page_size,
+        )
+    if out is None:
+        out = torch.empty_like(q)
+    return byte_union_fp8_direct_output_kernel(
+        packed_q,
+        k,
+        v,
+        slots,
+        byte_words,
+        meta,
+        scale,
+        out,
+        enable_pdl=enable_pdl,
+    )
+
+
+if _PLATFORM.is_nvidia:
+    register_kernel(
+        "attention",
+        "qsa_block_prefill",
+        name="cute_dsl_qsa_byte_union_prefill",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 7),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    k_cache=dense_tensor_format(torch.float8_e4m3fn),
+                    v_cache=dense_tensor_format(torch.float8_e4m3fn),
+                ),
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+    )(cute_dsl_qsa_byte_union_prefill)
+
+
+def cute_dsl_blackwell_qsa_sparse_attention_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    *,
+    scale: float,
+    max_seqlen_q: int,
+    metadata_capacity_rows: int | None,
+    k_scale: float | torch.Tensor | None,
+    v_scale: float | torch.Tensor | None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``cute_dsl_blackwell_qsa_sparse_attention`` with the FP8 prefill tactic.
+
+    Unregistered: the runtime's QSA prefill route over an FP8 cache calls it
+    directly for one large call of single-row requests. The QSA README
+    describes the tactic.
+
+    Args:
+        q: BF16 queries [rows, 24, 256].
+        k_cache: FP8 E4M3 key cache [slots, 2, 256].
+        v_cache: Value cache with the same shape and dtype as k_cache.
+        selected_slots: Int32 physical slots shaped [rows, 2051];
+            non-positive entries are masked.
+        scale: Softmax scale applied to query-key scores.
+        max_seqlen_q: Uniform query-token count per request.
+        metadata_capacity_rows: Capacity for stateful fallback plans, unused
+            by this implementation.
+        k_scale: Scalar key-cache descale, folded into scale.
+        v_scale: Scalar value-cache descale, applied to the output.
+        out: Optional contiguous output shaped and typed like q; None
+            allocates one.
+
+    Returns:
+        BF16 attention output with q's shape (``out`` when given).
+
+    Raises:
+        ValueError: The launch has no prefill tactic, which needs these head
+            counts and one query row and one KV split per CTA (large calls).
+    """
+
+    del metadata_capacity_rows  # This backend does not use fallback plan storage.
+    return _cute_dsl_qsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        selected_slots,
+        scale=scale,
+        max_seqlen_q=max_seqlen_q,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        enable_pdl=pdl_enabled(),
+        out=out,
+        prefill=True,
     )
 
 
@@ -414,9 +967,15 @@ if _IS_NVIDIA_BLACKWELL:
         priority=Priority.SPECIALIZED + 2,
     )(cute_dsl_blackwell_qsa_sparse_attention)
     __all__ = [
+        "can_use_cute_dsl_fp8_prefill_layout",
+        "cute_dsl_fp8_qsa_sparse_prefill",
+        "cute_dsl_qsa_byte_union_prefill",
+        "can_use_cute_dsl_tma_gather_qsa",
+        "cute_dsl_tma_gather_qsa_prefill",
         "can_use_cute_dsl_qwen4_exp_qsa_block_topk",
         "cute_dsl_qwen4_exp_qsa_block_topk",
         "cute_dsl_blackwell_qsa_sparse_attention",
+        "cute_dsl_blackwell_qsa_sparse_attention_prefill",
     ]
 else:
     __all__ = []

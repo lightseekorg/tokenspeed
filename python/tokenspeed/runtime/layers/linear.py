@@ -54,6 +54,7 @@ from tokenspeed.runtime.layers.dense import (
     UnquantizedLinearMethod,
     W8A8Fp8LinearMethod,
 )
+from tokenspeed.runtime.layers.dense.w8a16_fp8_block import W8A16Fp8BlockLinearMethod
 from tokenspeed.runtime.layers.parameter import (
     BaseWeightParameter,
     BlockQuantScaleParameter,
@@ -64,6 +65,7 @@ from tokenspeed.runtime.layers.parameter import (
 )
 from tokenspeed.runtime.layers.quantization import (
     Fp8Config,
+    Fp8WeightOnlyConfig,
     ModelOptMixedConfig,
     Mxfp4Config,
     Nvfp4Config,
@@ -90,7 +92,11 @@ if TYPE_CHECKING:
 
 # These methods create parameters implementing the V2 sharded-loading protocol.
 # Subclasses must preserve that contract; other methods retain the legacy loader.
-WEIGHT_LOADER_V2_METHODS = (Fp8LinearMethod, CompressedTensorsLinearMethod)
+WEIGHT_LOADER_V2_METHODS = (
+    Fp8LinearMethod,
+    CompressedTensorsLinearMethod,
+    W8A16Fp8BlockLinearMethod,
+)
 
 
 def adjust_marlin_shard(param, shard_size, shard_offset):
@@ -197,6 +203,10 @@ class LinearBase(torch.nn.Module):
             fp8_route = quant_config.fp8_override_route(prefix)
             if fp8_route == "w8a8":
                 self.quant_method = W8A8Fp8LinearMethod(quant_config.fp8_config)
+            elif fp8_route == "block":
+                # Block-FP8 module of an MXFP4 checkpoint: the block-FP8
+                # linear path, unchanged.
+                self.quant_method = Fp8LinearMethod(quant_config.fp8_block_config)
             elif fp8_route == "dequant":
                 # Raw-consumed weight, dequantized to BF16 during load.
                 self.quant_method = UnquantizedLinearMethod()
@@ -212,6 +222,8 @@ class LinearBase(torch.nn.Module):
             # combinations such as a quantized MLA kv_b_proj.
             self.quant_method = quant_config.get_quant_method(self, prefix)
         elif isinstance(quant_config, ModelOptMixedConfig):
+            self.quant_method = quant_config.get_quant_method(self, prefix)
+        elif isinstance(quant_config, Fp8WeightOnlyConfig):
             self.quant_method = quant_config.get_quant_method(self, prefix)
         else:
             if isinstance(quant_config, Fp8Config):
@@ -1481,12 +1493,34 @@ class DPColumnParallelLinear(ColumnParallelLinear):
         *,
         ctx: "ForwardContext",
     ) -> tuple[torch.Tensor, None]:
-        rows, owner_rows = _projection_rows(
-            inputs, ctx, self.parallel, self.projection_workspace, None
-        )
+        output = self._forward_projection(inputs, ctx=ctx, borrow_output=False)
+        return output, None
+
+    def forward_intermediate(
+        self, inputs: torch.Tensor, *, ctx: "ForwardContext"
+    ) -> torch.Tensor:
+        """Project local rows for consumption before the next same-stream call."""
+        return self._forward_projection(inputs, ctx=ctx, borrow_output=True)
+
+    def _forward_projection(
+        self,
+        inputs: torch.Tensor,
+        *,
+        ctx: "ForwardContext",
+        borrow_output: bool,
+    ) -> torch.Tensor:
+        workspace = self.projection_workspace
+        rows, owner_rows = _projection_rows(inputs, ctx, self.parallel, workspace, None)
         if rows == 0:
-            return inputs.new_empty((0, self.logical_output_size)), None
-        output = inputs.new_empty((rows, self.output_size))
+            return inputs.new_empty((0, self.logical_output_size))
+        borrowed = None
+        if borrow_output and workspace.fused_column is not None:
+            borrowed = workspace.fused_column.borrow_column_output(owner_rows)
+        output = (
+            borrowed
+            if borrowed is not None
+            else inputs.new_empty((rows, self.output_size))
+        )
         weight_scales = (
             self.weight_scale_inv
             if isinstance(self.quant_method, Fp8LinearMethod)
@@ -1500,12 +1534,14 @@ class DPColumnParallelLinear(ColumnParallelLinear):
             weight_scales,
             owner_rows,
             output,
-            self.projection_workspace,
+            workspace,
             self.comm_backend,
         ):
-            return output[: inputs.shape[0], : self.logical_output_size], None
+            return output[: inputs.shape[0], : self.logical_output_size]
+        if borrowed is not None:
+            output = inputs.new_empty((rows, self.output_size))
         values, _ = projection_all_gather(
-            inputs, rows, False, self.projection_workspace, self.comm_backend
+            inputs, rows, False, workspace, self.comm_backend
         )
         local, _ = super().forward(values, block_scale=None, output_dtype=None)
         output, _ = projection_all_to_all(
@@ -1514,10 +1550,10 @@ class DPColumnParallelLinear(ColumnParallelLinear):
             True,
             False,
             output,
-            self.projection_workspace,
+            workspace,
             self.comm_backend,
         )
-        return output[: inputs.shape[0], : self.logical_output_size], None
+        return output[: inputs.shape[0], : self.logical_output_size]
 
 
 class DPRowParallelLinear(RowParallelLinear):
@@ -1685,6 +1721,7 @@ def prepare_dp_linear_communication(
             output_size=module.output_size,
             max_tokens=max_tokens,
             dtype=model_activation_dtype,
+            weight_dtype=module.weight.dtype,
             device=module.weight.device,
         )
         for module in linears

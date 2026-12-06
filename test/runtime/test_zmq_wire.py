@@ -28,8 +28,11 @@ against these structs by its conformance fixtures.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import msgspec
 import pytest
+from transformers import PretrainedConfig
 
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
@@ -37,7 +40,9 @@ from tokenspeed.runtime.engine.io_struct import (
     MsgpackEncoder,
     TokenizedGenerateReqInput,
 )
+from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 _ENCODER = MsgpackEncoder()
 
@@ -121,6 +126,15 @@ def test_generate_request_is_tagged_positional_tuple():
     assert isinstance(raw[5], list) and len(raw[5]) == 29  # SamplingParams
     assert raw[6] is False  # return_logprob
     assert raw[10] is True  # stream
+
+
+def test_the_dp_pin_rides_last():
+    # The wire is append-only: the attention-DP pin, the newest field, stays
+    # the request's last element.
+    req = _make_request(rid="x", input_ids=[9])
+    req.data_parallel_rank = 3
+    raw = msgspec.msgpack.decode(_encode_payload(req))
+    assert raw[-1] == 3
 
 
 def test_sampling_params_wire_order():
@@ -213,3 +227,81 @@ def test_ready_response_is_map_encoded():
     raw_engine_ready = msgspec.msgpack.decode(zmq_wire.encode(engine_ready))
     assert raw_engine_ready["dtype"] == "float16"
     assert raw_engine_ready["multimodal_encoder_dtype"] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    "mode, dp_size, extra_slots, window",
+    [
+        ("null", 1, None, 2),
+        ("prefill", 1, None, 2),
+        ("decode", 1, None, 4),
+        ("decode", 1, 6, 8),
+        ("decode", 2, 6, 14),
+    ],
+)
+def test_a_decode_engines_window_counts_its_extra_slots(
+    mode, dp_size, extra_slots, window
+):
+    """A decode engine's window counts its extra slots.
+
+    A frontend keeps at most max_num_seqs requests on an engine; a decode
+    engine's extra slots per attention-DP rank (one rank-local batch by
+    default) also take requests whose KV is still landing.
+    """
+    server_args = ServerArgs(
+        model="m",
+        disaggregation_mode=mode,
+        max_num_seqs=2,
+        data_parallel_size=dp_size,
+        disaggregation_decode_extra_slots=extra_slots,
+    )
+    mapping = server_args.mapping
+    ready = zmq_wire.engine_ready_response(
+        server_args=server_args,
+        # A real ModelConfig needs the model's files.
+        model_config=SimpleNamespace(
+            context_len=256,
+            vocab_size=128,
+            dtype="bfloat16",
+            hf_config=PretrainedConfig(),
+        ),
+        geometry=SchedulerCacheGeometry(
+            prefix_granularity=64,
+            num_device_pages=16,
+            num_usable_pages=16,
+            token_capacity=1024,
+        ),
+        multimodal_encoder_dtype=None,
+        world_size=mapping.world_size,
+        dp_size=mapping.attn.dp_size,
+        attn_tp_size=mapping.attn.tp_size,
+        dp_rank=0,
+        kv_cache_size_tokens=1024,
+        bootstrap=None,
+    )
+    assert msgspec.msgpack.decode(zmq_wire.encode(ready))["max_num_seqs"] == window
+
+
+def test_an_encode_server_registers_its_role_bootstrap_and_model_facts():
+    server_args = ServerArgs(model="m", disaggregation_mode="encode")
+    hf_config = PretrainedConfig(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        rope_scaling={"mrope_section": [11, 11, 10]},
+        vision_config={"spatial_merge_size": 2},
+        image_token_id=248056,
+        video_token_id=248057,
+    )
+    ready = zmq_wire.encode_ready_response(
+        server_args=server_args,
+        hf_config=hf_config,
+        dtype="bfloat16",
+        bootstrap=("10.0.0.9", 8998),
+    )
+    raw = msgspec.msgpack.decode(zmq_wire.encode(ready))
+    assert raw["disaggregation_mode"] == "encode"
+    assert (raw["bootstrap_host"], raw["bootstrap_port"]) == ("10.0.0.9", 8998)
+    assert raw["architectures"] == ["Qwen3_5ForConditionalGeneration"]
+    assert raw["mrope_positions"] is True
+    assert (raw["spatial_merge_size"], raw["image_token_id"]) == (2, 248056)
+    # The host declares the request types and layouts on top.
+    assert raw["request_types"] == [] and raw["positional_layouts"] == {}

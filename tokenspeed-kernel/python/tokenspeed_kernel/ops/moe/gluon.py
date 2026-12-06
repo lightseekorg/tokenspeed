@@ -27,8 +27,14 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.ops.moe import packed_projection_weight_view
+from tokenspeed_kernel.ops.communication.mailbox import MailboxTarget
+from tokenspeed_kernel.ops.moe import (
+    _bf16_routes_moe_apply,
+    _bf16_routes_moe_warmup,
+    packed_projection_weight_view,
+)
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_scale
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -40,6 +46,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.workspace import add_state_region_setter, zeroed_state
 
 platform = current_platform()
 
@@ -168,6 +175,138 @@ def gluon_fp8_channel_bf16_precomputed_moe_apply(
     return output
 
 
+if platform.is_amd:
+    from tokenspeed_kernel.ops.moe._triton.block_scaled import _block_scaled_moe_routes
+    from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
+        gluon_block_scaled_moe_routes_mm_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "block_scaled_routes",
+        name="gluon_block_scaled_moe_routes_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        traits={
+            "w13_weight_dtype": frozenset({"nvfp4", "mxfp8"}),
+            "w2_weight_dtype": frozenset({"nvfp4", "mxfp8"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_block_scaled_moe_routes_gfx950(
+        x: torch.Tensor,
+        w13: torch.Tensor,
+        s13: torch.Tensor,
+        a13: torch.Tensor | None,
+        d13: torch.Tensor | None,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        a2: torch.Tensor | None,
+        d2: torch.Tensor | None,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        *,
+        formats: tuple[str, str],
+        experts: int,
+        expert_start: int,
+        gate_cap: float,
+        up_cap: float,
+        zero_remote_routes: bool,
+        fold_slots: bool,
+        fold_into: MailboxTarget | None,
+    ) -> torch.Tensor | None:
+        """Apply NVFP4 or MXFP8 experts with shared routing and BF16 rounding
+        boundaries. On gfx950 this kernel is faster than the portable
+        Triton GEMM for both formats at decode sizes, and its LDS ring
+        shortens the w13 stage further."""
+        del experts  # per-expert tiles need no global count
+        # Keep small batches narrow. Prefill reuses each weight tile across more
+        # rows. At decode, 64-wide output tiles give more tiles than the 2-per-CU
+        # persistent programs. Prefill upcasts each weight tile once per 64
+        # rows, which halves the w13 time of a 2048-token chunk.
+        tiles = (16, 64, 256) if x.shape[0] < 1024 else (64, 128, 128)
+        return _block_scaled_moe_routes(
+            x,
+            w13,
+            s13,
+            a13,
+            d13,
+            w2,
+            s2,
+            a2,
+            d2,
+            weights,
+            ids,
+            formats=formats,
+            expert_start=expert_start,
+            gate_cap=gate_cap,
+            up_cap=up_cap,
+            zero_remote_routes=zero_remote_routes,
+            fold_slots=fold_slots,
+            fold_into=fold_into,
+            matmul=gluon_block_scaled_moe_routes_mm_gfx950,
+            tiles=tiles,
+            # The kernel reads BF16 activations instead of decoding the codes
+            # for every output tile, and streams
+            # whole tiles of either format through its LDS ring.
+            bf16_activations=True,
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# Deferred finalize: slot-sum of token-order routes (AMD gfx950)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_moe_finalize_add_shared_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "finalize_add_shared",
+        name="gluon_moe_finalize_add_shared_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("routes", "dense", {torch.bfloat16}),
+        traits={
+            # gluon_moe_finalize_add_shared_supported_gfx950: whole 16-byte
+            # lane pieces, a row's loads all in flight.
+            "hidden": frozenset(range(8, 8193, 8)),
+            "topk": frozenset(range(1, 9)),
+            "token_order": frozenset({True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_moe_finalize_add_shared_gfx950(
+        route_outputs: torch.Tensor,
+        row_map: torch.Tensor | None,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        hidden_size: int,
+    ) -> torch.Tensor:
+        """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_finalize_add_shared`
+        for token-order routes."""
+        if row_map is not None:
+            raise ValueError("the gfx950 finalize takes token-order routes only")
+        return launch_gluon_moe_finalize_add_shared_gfx950(
+            route_outputs,
+            route_weights.to(torch.float32).contiguous(),
+            shared_outputs,
+            hidden_size,
+        )
+
+
 # ===-----------------------------------------------------------------------===#
 # Routing: softmax top-k (AMD gfx950)
 # ===-----------------------------------------------------------------------===#
@@ -286,6 +425,7 @@ if platform.is_amd:
             "hidden_alignment": frozenset({512}),
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
+            "score_function": frozenset({"sqrt_softplus"}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -317,14 +457,142 @@ if platform.is_amd:
 
 
 # ===-----------------------------------------------------------------------===#
+# Routing: sqrt-softplus top-k (AMD gfx1250)
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.router_gemv import (
+        launch_gluon_router_sqrt_softplus_topk_gemv_gfx1250,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.sqrt_softplus_topk import (
+        launch_gluon_sqrt_softplus_topk_gfx1250 as _topk_gfx1250_impl,
+    )
+
+    @register_kernel(
+        "moe",
+        "topk",
+        name="gluon_sqrt_softplus_topk_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            format_signature(router_logits=dense_tensor_format(dtype))
+            for dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ),
+        # Measured to beat the Triton top-k at every batch from 1 to 16384 rows,
+        # so unlike gfx950 it is not limited to decode batches.
+        traits={
+            "experts": frozenset({256, 384}),
+            "top_k": frozenset({6}),
+            "renormalize": frozenset({False, True}),
+            "routing_kind": frozenset({"plain", "bias", "hash"}),
+            "score_function": frozenset({"sqrt_softplus"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_sqrt_softplus_topk_gfx1250(
+        router_logits: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        correction_bias: torch.Tensor | None,
+        hash_indices_table: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        need_scores: bool,
+        routed_scaling_factor: float,
+        weights_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        weights, ids, scores = _topk_gfx1250_impl(
+            router_logits,
+            top_k,
+            renormalize,
+            correction_bias,
+            hash_indices_table,
+            input_ids,
+            need_scores,
+            routed_scaling_factor,
+        )
+        return weights.to(weights_dtype), ids, scores
+
+    @register_kernel(
+        "moe",
+        "router_topk",
+        name="gluon_router_sqrt_softplus_topk_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    gate_weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            # Measured to beat the FP32 router GEMM plus top-k up to 256 rows;
+            # the GEMV's serial row tiles lose badly beyond that.
+            "tokens": frozenset(range(1, 257)),
+            "experts": frozenset({256, 384}),
+            "hidden_alignment": frozenset({512}),
+            "top_k": frozenset({6}),
+            "routing_kind": frozenset({"plain", "bias", "hash"}),
+            "score_function": frozenset({"sqrt_softplus"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_router_sqrt_softplus_topk_gfx1250(
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        correction_bias: torch.Tensor | None,
+        hash_indices_table: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Split-K GEMV partials; the top-k kernel sums them in order.
+        partials = launch_gluon_router_sqrt_softplus_topk_gemv_gfx1250(
+            hidden_states, gate_weight
+        )
+        weights, ids, _ = _topk_gfx1250_impl(
+            partials,
+            top_k,
+            renormalize,
+            correction_bias,
+            hash_indices_table,
+            input_ids,
+            False,
+            routed_scaling_factor,
+        )
+        return weights, ids
+
+
+# ===-----------------------------------------------------------------------===#
 # Routing: sigmoid-bias top-k (AMD gfx950, gfx1250)
 # ===-----------------------------------------------------------------------===#
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
+        A4W4PreparedRouting,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_gluon,
         invoke_sigmoid_bias_topk_route_prefill_gluon,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        ROUTER_TOPK_MAX_TOKENS as _GFX950_SIGMOID_ROUTER_MAX_TOKENS,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        gluon_router_sigmoid_bias_topk_num_counters_gfx950,
+        launch_gluon_router_sigmoid_bias_topk_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_prefill_gluon as invoke_sigmoid_bias_topk_route_prefill_gfx1250,
@@ -377,6 +645,80 @@ if platform.is_amd:
         )
         # The gluon route has no output-dtype argument to store through.
         return topk_weights.to(weights_dtype), topk_ids
+
+    @register_kernel(
+        "moe",
+        "router_topk",
+        name="gluon_router_sigmoid_bias_topk_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    gate_weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            # Beats the router GEMM (two hipBLASLt kernels) plus the top-k
+            # kernel up to 32 rows; its token tiles re-read the weight too
+            # often beyond that. Each lane owns E / 64 experts (at most 8)
+            # and a program 16 experts per wave.
+            "tokens": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_TOKENS + 1)),
+            "experts": frozenset({128, 256, 512}),
+            "hidden_alignment": frozenset({512}),
+            "top_k": frozenset(range(1, 17)),
+            "routing_kind": frozenset({"bias"}),
+            "score_function": frozenset({"sigmoid"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_router_sigmoid_bias_topk_gfx950(
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        correction_bias: torch.Tensor | None,
+        hash_indices_table: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        routed_scaling_factor: float,
+        *,
+        prepared_routing: object | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 router GEMV and noaux_tc sigmoid-bias top-k in one launch.
+
+        ``prepared_routing``, the gfx950 A4W4 experts' prepared routing
+        (``plan["prepare_routing"]``), is filled by the same launch: MXFP4
+        tokens and the expert sort, so the experts skip their prep launch.
+        """
+        if correction_bias is None or hash_indices_table is not None:
+            raise ValueError("gfx950 sigmoid router top-k routes by biased score")
+        if input_ids is not None:
+            raise ValueError("gfx950 sigmoid router top-k takes no token ids")
+        counters = zeroed_state(
+            gluon_router_sigmoid_bias_topk_num_counters_gfx950(hidden_states.shape[0]),
+            dtype=torch.int32,
+            device=hidden_states.device,
+        )
+        if prepared_routing is not None and not isinstance(
+            prepared_routing, A4W4PreparedRouting
+        ):
+            raise TypeError("gfx950 router top-k fills only A4W4 prepared routing")
+        return launch_gluon_router_sigmoid_bias_topk_gfx950(
+            hidden_states,
+            gate_weight,
+            correction_bias,
+            top_k,
+            routed_scaling_factor=routed_scaling_factor,
+            normalize_topk_weights=renormalize,
+            counters=counters,
+            prepared=prepared_routing,
+        )
 
     @register_kernel(
         "moe",
@@ -614,6 +956,57 @@ if platform.is_amd:
                 output.view(num_tokens * top_k, x.shape[1]),
             )
         return output.view(num_tokens, top_k, x.shape[1])
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="gluon_bf16_routes_moe_apply",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}),
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"unquant"}),
+            "activation": frozenset({"silu"}),
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "supports_finalize": frozenset({False}),
+            "supports_deferred_finalize": frozenset({True}),
+            "deferred_output_is_token_order": frozenset({True}),
+            "supports_deferred_out": frozenset({True}),
+            "supports_ep": frozenset({False, True}),
+            "supports_all_to_all_ep": frozenset({False}),
+            "internal_activation_dtype": frozenset({"input"}),
+            "supports_bias": frozenset({False}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_bf16_routes_moe_apply(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor | None,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+        deferred_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, None, None]:
+        """Unfinalized BF16 expert routes through ``bf16_moe_routes``.
+
+        The facade selects the Gluon route kernels where their geometry fits
+        and Triton otherwise. Selected only by layers that defer the finalize;
+        see ``_bf16_routes_moe_apply`` for the arguments and the routes.
+        """
+        del plan, router_logits, topk_weights, num_tokens_global
+        del max_num_tokens_per_gpu, enable_pdl
+        return _bf16_routes_moe_apply(x, w, topk_ids, do_finalize, deferred_out)
+
+    gluon_bf16_routes_moe_apply._tokenspeed_warmup = _bf16_routes_moe_warmup  # type: ignore[attr-defined]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1225,18 +1618,37 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
+        preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
+        A8W4_SORT_BLOCK_SIZE,
+        A8W4_SORTED_DECODE_ROWS,
         gluon_mxfp4_fp8_precomputed_situ,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
+        gluon_mxfp4_sorted_down_gfx950 as _sorted_down_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
+        gluon_mxfp4_sorted_gate_up_gfx950 as _sorted_gate_up_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
         gluon_mxfp_dynamic_mxfp4_fused_moe,
         gluon_mxfp_fused_moe,
         gluon_mxfp_precomputed_mxfp4_fused_moe,
+        set_sorted_ready_region,
+        sorted_route_capacity,
+        warm_gluon_mxfp4_situ_prefill_rows,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
+        A4W4PreparedRouting,
         launch_gluon_mxfp4_a4w4_moe_apply_gfx950,
+        prepare_gluon_mxfp4_a4w4_moe_routing_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
         n16_mxfp4_shape,
         preprocess_n16_mxfp4_weights,
+        shuffle_shared_expert_scales,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_mxfp8 import (
         mxfp8_situ_prefill,
@@ -1251,14 +1663,22 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (
         preprocess_gluon_mxfp4_gfx950_moe_weights,
+        preprocess_sorted_down_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import fused as fused_mxfp_gfx1250
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (
         preprocess_gluon_mxfp4_gfx1250_moe_weights,
+        preprocess_gluon_mxfp4_gfx1250_situ_moe_weights,
     )
+
+    add_state_region_setter(set_sorted_ready_region)
 
     def gluon_mxfp4_gfx950_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx950_moe_weights(plan, w, preshuffle=True)
+
+    def gluon_mxfp4_gfx950_n16_moe_weights(plan: dict, w: torch.nn.Module) -> None:
+        del plan
+        preprocess_n16_mxfp4_weights(w)
 
     def gluon_mxfp4_gfx950_a8w4_situ_ep_weights(plan: dict, w: torch.nn.Module) -> None:
         if hasattr(w, "w13_weight") and w.w13_weight.ndim == 6:
@@ -1275,6 +1695,9 @@ if platform.is_amd:
 
     def gluon_mxfp4_gfx1250_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx1250_moe_weights(plan, w)
+
+    def gluon_mxfp4_gfx1250_situ_moe_weights(plan: dict, w: torch.nn.Module):
+        return preprocess_gluon_mxfp4_gfx1250_situ_moe_weights(plan, w)
 
     def validate_linear_mxfp4_moe_weights(plan: dict, w: torch.nn.Module) -> None:
         del plan
@@ -1313,6 +1736,7 @@ if platform.is_amd:
         *,
         activation: str,
         do_finalize: bool,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
         if not do_finalize:
             raise ValueError("gfx950 A16W4 Gluon MoE cannot defer finalization")
@@ -1347,7 +1771,6 @@ if platform.is_amd:
 
         num_local_experts = int(getattr(w, "num_local_experts", w.w13_weight.shape[0]))
         expert_start = int(getattr(w, "ep_rank", 0)) * num_local_experts
-        output = getattr(w, "_situ_output_buffer", None)
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.situ_decode import (
             gluon_a16w4_situ_warp_decode_ep_gfx950 as route_direct_decode,
         )
@@ -1377,7 +1800,7 @@ if platform.is_amd:
                 w13_interleaved=(
                     getattr(w, "w13_input_layout", "concatenated") == "interleaved"
                 ),
-                routed_out=output,
+                routed_out=out,
                 **activation_kwargs,
             )
         global_num_experts = int(
@@ -1411,7 +1834,7 @@ if platform.is_amd:
             topk_ids,
             block_m=block_m,
             expert_start=expert_start,
-            out=output,
+            out=out,
             **activation_kwargs,
         )
 
@@ -1431,6 +1854,12 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu"}),
             "routing_mode": frozenset({"precomputed_topk"}),
+            # Selected only by callers that defer the finalize (Muse Spark,
+            # which normalizes each route through its route map): callers
+            # that finalize take gluon_mxfp4_a4w4_moe_apply_gfx950 where both
+            # serve (EP1 at 512 intermediate values a rank, GLM-5.3 at TP4),
+            # which beats this kernel there.
+            "supports_finalize": frozenset({False}),
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
             "supports_deferred_out": frozenset({True}),
@@ -1441,6 +1870,7 @@ if platform.is_amd:
             "ispp": frozenset({512, 4096}),
             "internal_activation_dtype": frozenset({"mxfp4"}),
             "supports_bias": frozenset({False}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED + 1,
     )
@@ -1457,6 +1887,7 @@ if platform.is_amd:
         enable_pdl: bool = False,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         deferred_out: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
         """Run gfx950 dynamic-A4W4 experts with optional finalization.
 
@@ -1512,7 +1943,7 @@ if platform.is_amd:
             swiglu_alpha=swiglu_alpha,
             swiglu_limit=swiglu_limit,
             swiglu_beta=swiglu_beta,
-            out=getattr(w, "_situ_output_buffer", None) if do_finalize else None,
+            out=out,
             deferred_out=deferred_out,
         )
 
@@ -1521,6 +1952,9 @@ if platform.is_amd:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
             _extract_gluon_raw_s,
             _extract_gluon_raw_w,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+            _ROUTE_TILE_CONFIGS,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
             empty_swizzled_cdna4_mxfp4_scale,
@@ -1573,32 +2007,49 @@ if platform.is_amd:
             w.w2_precision_config.out_dtype,
         )
         # Runtime M has two integer-alignment classes. Sort widths grow only
-        # at these bounds; the direct/compact decode kernels have two row tiles.
-        representatives = (
-            1,
-            2,
-            4,
-            16,
-            17,
-            32,
-            49,
-            64,
-            65,
-            80,
-            129,
-            144,
-            192,
-            193,
-            257,
-            272,
-            513,
-            528,
-            1025,
-            1040,
-            2049,
-            2064,
-            4097,
-            4112,
+        # at these bounds; the direct decode kernels have two row tiles. The
+        # first and last row count of every _ROUTE_TILE_CONFIGS entry warm up
+        # that entry's schedule and route capacity.
+        route_tile_shape = (
+            4096,
+            tensors[0].shape[-1] // 2,
+            w.num_local_experts,
+            256,
+            8,
+        )
+        route_tile_rows = {
+            rows
+            for min_rows, max_rows, _ in _ROUTE_TILE_CONFIGS.get(route_tile_shape, ())
+            for rows in (min_rows, max_rows)
+        }
+        representatives = sorted(
+            route_tile_rows
+            | {
+                1,
+                2,
+                4,
+                16,
+                17,
+                32,
+                49,
+                64,
+                65,
+                80,
+                129,
+                144,
+                192,
+                193,
+                257,
+                272,
+                513,
+                528,
+                1025,
+                1040,
+                2049,
+                2064,
+                4097,
+                4112,
+            }
         )
         max_tokens = min(int(plan["warmup_max_num_tokens"]), 8192)
         pending = [
@@ -1637,6 +2088,204 @@ if platform.is_amd:
         _warmup_a4w4_ep_deferred
     )
 
+    _GFX950 = CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    )
+
+    @register_kernel(
+        "moe",
+        "sorted_gate_up",
+        name="gluon_mxfp4_sorted_gate_up_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures("x", "dense", {torch.uint8}),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mxfp4_sorted_gate_up_gfx950(
+        x_quantized: tuple[torch.Tensor, torch.Tensor],
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        w: torch.nn.Module,
+        intermediate: torch.Tensor,
+        intermediate_scale: torch.Tensor,
+    ) -> Any:
+        """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_sorted_gate_up`."""
+        if w.num_local_experts != w.num_experts:
+            raise ValueError("sorted gate/up requires every expert to be local")
+        swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
+        return _sorted_gate_up_gfx950(
+            x_quantized,
+            topk_weights,
+            topk_ids,
+            w.w13_weight_triton_tensor,
+            intermediate=intermediate,
+            intermediate_scale=intermediate_scale,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            swiglu_beta=swiglu_beta,
+        )
+
+    @register_kernel(
+        "moe",
+        "sorted_down",
+        name="gluon_mxfp4_sorted_down_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures("x", "dense", {torch.uint8}),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mxfp4_sorted_down_gfx950(
+        intermediate: torch.Tensor,
+        intermediate_scale: torch.Tensor,
+        routes: Any,
+        weight: torch.Tensor,
+        deferred_out: torch.Tensor,
+    ) -> torch.Tensor:
+        """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_sorted_down`."""
+        return _sorted_down_gfx950(
+            intermediate,
+            intermediate_scale,
+            routes,
+            weight,
+            deferred_out=deferred_out,
+        )
+
+    def _warmup_sorted_prefill_gfx950(
+        w: torch.nn.Module, weight: torch.Tensor, min_rows: int, max_rows: int
+    ) -> None:
+        """Run both sorted halves once per compilation family in the row range."""
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+            package_prefill_row_families,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+            empty_swizzled_cdna4_mxfp4_scale,
+        )
+
+        w13 = w.w13_weight_triton_tensor.gluon_package_prefill_weight
+        hidden = int(w13.shape[2]) * 2
+        inter = int(w13.shape[1]) // 2
+        width = int(weight.gluon_package_prefill_weight.shape[1])
+        k = int(weight.gluon_package_prefill_weight.shape[2]) * 2
+        device = w13.device
+        for rows in package_prefill_row_families(
+            min_rows,
+            max_rows,
+            hidden_dim=hidden,
+            inter_dim=inter,
+            num_experts=w.num_experts,
+            top_k=w.top_k,
+            swiglu_args=_swiglu_args(w),
+        ):
+            capacity = sorted_route_capacity(rows, w.num_experts, w.top_k)
+            panels = (capacity + 31) // 32 * 32
+            packed = torch.zeros((rows, hidden // 2), device=device, dtype=torch.uint8)
+            scales = empty_swizzled_cdna4_mxfp4_scale(rows, hidden // 32, device=device)
+            scales.fill_(127)
+            ids = torch.arange(rows * w.top_k, device=device, dtype=torch.int32)
+            ids = ids.remainder(w.num_experts).view(rows, w.top_k)
+            weights = torch.full(
+                (rows, w.top_k), 1.0 / w.top_k, device=device, dtype=torch.float32
+            )
+            routes = gluon_mxfp4_sorted_gate_up_gfx950(
+                (packed, scales),
+                weights,
+                ids,
+                w,
+                torch.empty((capacity, inter // 2), device=device, dtype=torch.uint8),
+                torch.empty((panels, inter // 32), device=device, dtype=torch.uint8),
+            )
+            gluon_mxfp4_sorted_down_gfx950(
+                torch.zeros((capacity, k // 2), device=device, dtype=torch.uint8),
+                torch.full((panels, k // 32), 127, device=device, dtype=torch.uint8),
+                routes,
+                weight,
+                torch.empty(
+                    (rows * w.top_k, width), device=device, dtype=torch.bfloat16
+                ),
+            )
+        torch.cuda.synchronize(device)
+
+    # Down weights and warmup belong to the selected down kernel's layout.
+    gluon_mxfp4_sorted_down_gfx950._tokenspeed_weight_preprocessor = (  # type: ignore[attr-defined]
+        preprocess_sorted_down_weight
+    )
+    gluon_mxfp4_sorted_down_gfx950._tokenspeed_warmup = (  # type: ignore[attr-defined]
+        _warmup_sorted_prefill_gfx950
+    )
+
+    def _a8w4_situ_precomputed_apply(
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        w: torch.nn.Module,
+        topk_weights: torch.Tensor | None,
+        topk_ids: torch.Tensor | None,
+        do_finalize: bool,
+        shared_input: torch.Tensor | None,
+        shared_weight: torch.Tensor | None,
+        shared_out: torch.Tensor | None,
+        *,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_mx_scale: torch.Tensor,
+        w2_mx_scale: torch.Tensor,
+        out: torch.Tensor | None,
+        defer_topk_reduce: bool,
+    ) -> torch.Tensor:
+        """The A8W4 SiTU apply on the routed-expert banks the caller passes,
+        in the layout its registration declares."""
+        if not do_finalize:
+            raise ValueError("gfx950 A8W4 SiTU MoE cannot defer finalization")
+        if topk_weights is None or topk_ids is None:
+            raise ValueError("gfx950 A8W4 SiTU MoE requires precomputed top-k")
+
+        situ_beta = float(getattr(w, "activation_situ_beta", 1.0))
+        situ_linear_beta = getattr(w, "activation_situ_linear_beta", None)
+        # A producer that already quantized ``x`` leaves it for this call only.
+        x_quantized = getattr(w, "_situ_input_fp8", None)
+        w._situ_input_fp8 = None
+        # A router that also sorted these routes by expert leaves the sort too.
+        sorted_routes = getattr(w, "_situ_sorted_routes", None)
+        w._situ_sorted_routes = None
+        rows = int(x[0].shape[0] if isinstance(x, tuple) else x.shape[0])
+        if situ_linear_beta is not None and is_warming_up():
+            # Serving chunks pick tiles by row count, up to this warmup prefill's rows.
+            warm_gluon_mxfp4_situ_prefill_rows(
+                w13,
+                w2,
+                w13_mx_scale=w13_mx_scale,
+                w2_mx_scale=w2_mx_scale,
+                top_k=int(topk_ids.shape[1]),
+                situ_beta=situ_beta,
+                situ_linear_beta=float(situ_linear_beta),
+                max_rows=rows,
+            )
+        if situ_linear_beta is not None:
+            result = gluon_mxfp4_fp8_precomputed_situ(
+                x,
+                topk_weights,
+                topk_ids,
+                w13,
+                w2,
+                w13_mx_scale=w13_mx_scale,
+                w2_mx_scale=w2_mx_scale,
+                situ_beta=situ_beta,
+                situ_linear_beta=float(situ_linear_beta),
+                out=out,
+                shared_input=shared_input,
+                shared_weight=shared_weight,
+                shared_out=shared_out,
+                # The caller reduces [M * top_k, N] slot rows itself.
+                defer_topk_reduce=defer_topk_reduce,
+                x_quantized=x_quantized,
+                sorted_routes=sorted_routes,
+            )
+            if result is not None:
+                return result
+        raise ValueError(
+            "gfx950 A8W4 SiTU MoE does not support this activation or weight shape"
+        )
+
     @register_kernel(
         "moe",
         "apply",
@@ -1660,12 +2309,24 @@ if platform.is_amd:
             "ispp": frozenset({384}),
             "ispp_alignment": frozenset({128}),
             "internal_activation_dtype": frozenset({"input"}),
+            # Prefill rows may arrive as packed E2M1 data with CDNA4 scales.
+            "supports_prequantized_input": frozenset({True}),
+            # Decode rows may arrive as an FP8 E4M3 copy with one per-tensor
+            # scale, as _dynamic_fp8_quantize returns them, in _situ_input_fp8.
+            "supports_fp8_per_tensor_input": frozenset({True}),
+            # Decode rows that sort their routes take a sort made upstream
+            # in gluon_moe_sorting's layout at this block size instead.
+            "sorted_route_rows": frozenset(A8W4_SORTED_DECODE_ROWS),
+            "sorted_route_block_size": frozenset({A8W4_SORT_BLOCK_SIZE}),
+            "expert_layout": frozenset({"gdot128"}),
+            "supports_out": frozenset({True}),
+            "supports_defer_topk_reduce": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
     def gluon_mxfp4_a8w4_situ_precomputed_moe_apply(
         plan: dict,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         w: torch.nn.Module,
         router_logits: torch.Tensor,
         topk_weights: torch.Tensor | None = None,
@@ -1677,36 +2338,103 @@ if platform.is_amd:
         shared_input: torch.Tensor | None = None,
         shared_weight: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        defer_topk_reduce: bool = False,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
-        if not do_finalize:
-            raise ValueError("gfx950 A8W4 SiTU MoE cannot defer finalization")
-        if topk_weights is None or topk_ids is None:
-            raise ValueError("gfx950 A8W4 SiTU MoE requires precomputed top-k")
+        return _a8w4_situ_precomputed_apply(
+            x,
+            w,
+            topk_weights,
+            topk_ids,
+            do_finalize,
+            shared_input,
+            shared_weight,
+            shared_out,
+            w13=w.w13_weight_triton_tensor,
+            w2=w.w2_weight_triton_tensor,
+            w13_mx_scale=w.w13_precision_config.b_mx_scale,
+            w2_mx_scale=w.w2_precision_config.b_mx_scale,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
+        )
 
-        situ_beta = float(getattr(w, "activation_situ_beta", 1.0))
-        situ_linear_beta = getattr(w, "activation_situ_linear_beta", None)
-        if situ_linear_beta is not None:
-            out = gluon_mxfp4_fp8_precomputed_situ(
-                x,
-                topk_weights,
-                topk_ids,
-                w.w13_weight_triton_tensor,
-                w.w2_weight_triton_tensor,
-                w13_mx_scale=w.w13_precision_config.b_mx_scale,
-                w2_mx_scale=w.w2_precision_config.b_mx_scale,
-                situ_beta=situ_beta,
-                situ_linear_beta=float(situ_linear_beta),
-                out=getattr(w, "_situ_output_buffer", None),
-                shared_input=shared_input,
-                shared_weight=shared_weight,
-                shared_out=shared_out,
-            )
-            if out is not None:
-                return out
-        raise ValueError(
-            "gfx950 A8W4 SiTU MoE does not support this activation or weight shape"
+    @register_kernel(
+        "moe",
+        "apply",
+        name="gluon_mxfp4_a8w4_situ_precomputed_n16_moe_apply",
+        solution="gluon",
+        weight_preprocessor=gluon_mxfp4_gfx950_n16_moe_weights,
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}),
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            "activation": frozenset({"situ"}),
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "supports_deferred_finalize": frozenset({False}),
+            "supports_ep": frozenset({False}),
+            "supports_all_to_all_ep": frozenset({False}),
+            "ispp": frozenset({384}),
+            "ispp_alignment": frozenset({128}),
+            "internal_activation_dtype": frozenset({"input"}),
+            # Prefill rows may arrive as packed E2M1 data with CDNA4 scales.
+            "supports_prequantized_input": frozenset({True}),
+            # Decode rows may arrive as an FP8 E4M3 copy with one per-tensor
+            # scale, as _dynamic_fp8_quantize returns them, in _situ_input_fp8.
+            "supports_fp8_per_tensor_input": frozenset({True}),
+            # Both bank layouts read the same expert-sorted routes.
+            "sorted_route_rows": frozenset(A8W4_SORTED_DECODE_ROWS),
+            "sorted_route_block_size": frozenset({A8W4_SORT_BLOCK_SIZE}),
+            "expert_layout": frozenset({"n16"}),
+            "supports_out": frozenset({True}),
+            "supports_defer_topk_reduce": frozenset({True}),
+        },
+        # Selected only when a plan asks for N16 banks, since the gdot128 apply
+        # declares the other layout; below it, so plans that leave the layout
+        # open keep gdot128.
+        priority=Priority.PERFORMANT + 3,
+    )
+    def gluon_mxfp4_a8w4_situ_precomputed_n16_moe_apply(
+        plan: dict,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        w: torch.nn.Module,
+        router_logits: torch.Tensor,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+        shared_input: torch.Tensor | None = None,
+        shared_weight: torch.Tensor | None = None,
+        shared_out: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        defer_topk_reduce: bool = False,
+    ):
+        del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
+        del enable_pdl
+        # The N16 bank and its scale cells, as preprocess_n16_mxfp4_weights
+        # left them on the module.
+        return _a8w4_situ_precomputed_apply(
+            x,
+            w,
+            topk_weights,
+            topk_ids,
+            do_finalize,
+            shared_input,
+            shared_weight,
+            shared_out,
+            w13=w.w13_weight,
+            w2=w.w2_weight,
+            w13_mx_scale=w.w13_weight_scale,
+            w2_mx_scale=w.w2_weight_scale,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
         )
 
     @register_kernel(
@@ -1732,6 +2460,7 @@ if platform.is_amd:
             "ispp": frozenset({3072}),
             "internal_activation_dtype": frozenset({"input", "fp8"}),
             "supports_bias": frozenset({False}),
+            "supports_out": frozenset({True}),
         },
         # One N16 bank serves MXFP8 prefill and the existing A16 joint decoder.
         priority=Priority.SPECIALIZED + 1,
@@ -1747,6 +2476,7 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ):
         require_fp8 = plan.get("internal_activation_dtype") == "fp8"
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
@@ -1760,16 +2490,11 @@ if platform.is_amd:
                 raise ValueError("gfx950 A8W4 SiTU EP MoE requires matching top-k")
             if topk_ids.shape[0] != 0:
                 raise ValueError("empty EP input requires empty top-k tensors")
-            output = getattr(w, "_situ_output_buffer", None)
-            if output is None:
+            if out is None:
                 return torch.empty_like(x)
-            if (
-                output.shape != x.shape
-                or output.dtype != x.dtype
-                or output.device != x.device
-            ):
+            if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
                 raise ValueError("empty EP output must match the input tensor")
-            return output
+            return out
 
         situ_linear_beta = getattr(w, "activation_situ_linear_beta", None)
         if situ_linear_beta is None:
@@ -1784,13 +2509,14 @@ if platform.is_amd:
                 topk_ids,
                 activation="situ",
                 do_finalize=do_finalize,
+                out=out,
             )
         num_local_experts = int(getattr(w, "num_local_experts"))
         global_num_experts = int(getattr(w, "num_experts"))
         if hasattr(w, "w13_weight_triton_tensor"):
             # Widths outside full K256/N128 cells retain the existing bank and
             # A8 implementation; they do not materialize a second layout.
-            out = gluon_mxfp4_fp8_precomputed_situ(
+            result = gluon_mxfp4_fp8_precomputed_situ(
                 x,
                 topk_weights,
                 topk_ids,
@@ -1800,14 +2526,14 @@ if platform.is_amd:
                 w2_mx_scale=w.w2_precision_config.b_mx_scale,
                 situ_beta=float(getattr(w, "activation_situ_beta", 1.0)),
                 situ_linear_beta=float(situ_linear_beta),
-                out=getattr(w, "_situ_output_buffer", None),
+                out=out,
                 expert_start=int(getattr(w, "ep_rank", 0)) * num_local_experts,
                 global_num_experts=global_num_experts,
                 prefill_activation_format="e4m3",
             )
-            if out is None:
+            if result is None:
                 raise ValueError("gfx950 A8W4 SiTU EP MoE does not support this shape")
-            return out
+            return result
         n16_mxfp4_shape(
             w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
         )
@@ -1837,7 +2563,7 @@ if platform.is_amd:
                 linear_weights=True,
                 w13_interleaved=getattr(w, "w13_input_layout", "concatenated")
                 == "interleaved",
-                routed_out=getattr(w, "_situ_output_buffer", None),
+                routed_out=out,
             )
         return mxfp8_situ_prefill(
             x,
@@ -1849,7 +2575,7 @@ if platform.is_amd:
             topk_weights,
             situ_beta=float(getattr(w, "activation_situ_beta", 1.0)),
             situ_linear_beta=float(situ_linear_beta),
-            out=getattr(w, "_situ_output_buffer", None),
+            out=out,
             expert_start=int(getattr(w, "ep_rank", 0)) * num_local_experts,
             global_experts=global_num_experts,
         )
@@ -1883,6 +2609,7 @@ if platform.is_amd:
             "ep_size": frozenset({8}),
             "ispp_alignment": frozenset({1}),
             "internal_activation_dtype": frozenset({"input"}),
+            "supports_out": frozenset({True}),
         },
         # Capability and ep_size traits restrict this measured K3 fast path to
         # gfx950 EP8, so it needs no intra-band priority offset.
@@ -1899,6 +2626,7 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
@@ -1909,6 +2637,7 @@ if platform.is_amd:
             topk_ids,
             activation="situ",
             do_finalize=do_finalize,
+            out=out,
         )
 
     @register_kernel(
@@ -1938,6 +2667,7 @@ if platform.is_amd:
             "ispp_alignment": frozenset({128}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -1952,6 +2682,7 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ):
         return _gluon_mxfp4_a16w4_ep_precomputed_moe_apply(
             x,
@@ -1960,6 +2691,7 @@ if platform.is_amd:
             topk_ids,
             activation="swiglu",
             do_finalize=do_finalize,
+            out=out,
         )
 
     @register_kernel(
@@ -1967,7 +2699,7 @@ if platform.is_amd:
         "apply",
         name="gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply",
         solution="gluon",
-        weight_preprocessor=gluon_mxfp4_gfx1250_moe_weights,
+        weight_preprocessor=gluon_mxfp4_gfx1250_situ_moe_weights,
         capability=CapabilityRequirement(
             vendors=frozenset({"amd"}),
             min_arch_version=ArchVersion(12, 5),
@@ -1985,6 +2717,7 @@ if platform.is_amd:
             "ispp": frozenset({384}),
             "ispp_alignment": frozenset({128}),
             "internal_activation_dtype": frozenset({"input"}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -2002,6 +2735,7 @@ if platform.is_amd:
         shared_input: torch.Tensor | None = None,
         shared_weight: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
@@ -2022,6 +2756,13 @@ if platform.is_amd:
         situ_linear_beta = getattr(w, "activation_situ_linear_beta", None)
         if situ_linear_beta is None:
             raise ValueError("gfx1250 A8W4 SiTU MoE requires linear_beta")
+        if getattr(w, "_gluon_w2_is_kplane", False) and not getattr(
+            w.w2_weight_triton_tensor, "kplane_rows", 0
+        ):
+            raise ValueError(
+                "gfx1250 A8W4 SiTU MoE down weight lost its K-plane layout "
+                "attributes after preprocessing"
+            )
         w13_pc = w.w13_precision_config
         w2_pc = w.w2_precision_config
         decode = _use_gfx1250_moe_decode(
@@ -2052,7 +2793,7 @@ if platform.is_amd:
             situ_beta=situ_beta,
             situ_linear_beta=float(situ_linear_beta),
             decode=decode,
-            out=getattr(w, "_situ_output_buffer", None),
+            out=out,
         )
 
     @register_kernel(
@@ -2260,6 +3001,7 @@ if platform.is_amd:
             "ispp_alignment": frozenset({1}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({True}),
+            "supports_out": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -2274,6 +3016,7 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        out: torch.Tensor | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del do_finalize, enable_pdl
@@ -2311,12 +3054,84 @@ if platform.is_amd:
             swiglu_alpha=swiglu_alpha,
             swiglu_limit=swiglu_limit,
             swiglu_beta=swiglu_beta,
-            out=getattr(w, "_situ_output_buffer", None),
+            out=out,
         )
 
     def gluon_mxfp4_a4w4_moe_weights_gfx950(plan: dict, w: torch.nn.Module) -> None:
         del plan
         preprocess_n16_mxfp4_weights(w)
+
+    @dataclass(frozen=True)
+    class _A4W4SharedExpert:
+        """A shared expert the gfx950 A4W4 launch runs as one more expert.
+
+        Weights are in the dense MXFP4 GEMMs' MFMA-tile order (gate rows over
+        up rows), scales single-expert N16 banks; see
+        ``launch_gluon_mxfp4_a4w4_moe_apply_gfx950``.
+        """
+
+        w13: torch.Tensor
+        w13_scale: torch.Tensor
+        w2: torch.Tensor
+        w2_scale: torch.Tensor
+
+    def fuse_gluon_mxfp4_a4w4_moe_shared_expert_gfx950(
+        plan: dict,
+        w: torch.nn.Module,
+        gate_up_weight: torch.Tensor,
+        gate_up_scale: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_scale: torch.Tensor,
+    ) -> bool:
+        """Run one dynamic-MXFP4 SwiGLU shared expert inside each A4W4 launch.
+
+        Every token routes to it once more, and its BF16 output is added to
+        the BF16 routed sum as ``routed + shared`` does, so the caller stops
+        running it. It runs the routed experts' SwiGLU, their clamp
+        included. Both weights are re-laid out in place into the dense MXFP4
+        GEMMs' MFMA-tile order; the scales get new N16 banks.
+
+        Args:
+            plan: The layer's A4W4 plan.
+            w: The MoE layer, with its routed weights already processed.
+            gate_up_weight: Packed E2M1 ``[2 * intermediate, hidden // 2]``
+                in checkpoint order, gate rows first.
+            gate_up_scale: UE8M0 bytes ``[2 * intermediate, hidden // 32]``.
+            down_weight: Packed E2M1 ``[hidden, intermediate // 2]``.
+            down_scale: UE8M0 bytes ``[hidden, intermediate // 32]``.
+
+        Returns:
+            True once fused; False, leaving every tensor untouched, when the
+            shapes or dtypes do not fit one routed expert, or the
+            intermediate size is not a multiple of 128.
+        """
+        del plan
+        if w._moe_backend_state is not None:
+            raise RuntimeError("the A4W4 MoE already runs a shared expert")
+        _, hidden, inter = n16_mxfp4_shape(
+            w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
+        )
+        expected = (
+            (gate_up_weight, (2 * inter, hidden // 2)),
+            (gate_up_scale, (2 * inter, hidden // 32)),
+            (down_weight, (hidden, inter // 2)),
+            (down_scale, (hidden, inter // 32)),
+        )
+        if inter % 128 or any(
+            tuple(tensor.shape) != shape
+            or tensor.dtype != torch.uint8
+            or tensor.device != w.w13_weight.device
+            or not tensor.is_contiguous()
+            for tensor, shape in expected
+        ):
+            return False
+        gate_up_weight.copy_(_preshuffle_dense_mxfp4_weight(gate_up_weight))
+        down_weight.copy_(_preshuffle_dense_mxfp4_weight(down_weight))
+        w13_scale, w2_scale = shuffle_shared_expert_scales(gate_up_scale, down_scale)
+        w._moe_backend_state = _A4W4SharedExpert(
+            gate_up_weight, w13_scale, down_weight, w2_scale
+        )
+        return True
 
     @register_kernel(
         "moe",
@@ -2334,9 +3149,12 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu", "swiglu"}),
             "swiglu_form": frozenset({"standard"}),
-            "activation_clamped": frozenset({False}),
+            # The gate/up stages apply the SwiGLU clamp of clamped layers.
+            "activation_clamped": frozenset({False, True}),
             "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
+            "supports_deferred_finalize": frozenset({True}),
+            "deferred_output_is_token_order": frozenset({True}),
+            "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({False}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({64}),
@@ -2359,12 +3177,15 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
+        *,
+        routing_prepared: object | None = None,
     ) -> torch.Tensor:
         """Apply SiLU experts with dynamic MXFP4 activations and MXFP4 weights.
 
         Both GEMMs are E2M1 x E2M1 scaled MFMAs; activations and the SiLU
         intermediate are quantized per 32 values like the portable Triton
-        path, so results match it up to FP32 accumulation order.
+        path, so results match it up to FP32 accumulation order. A layer
+        with a SwiGLU limit (``w.swiglu_arg.limit``) runs the clamped SwiGLU.
 
         Args:
             plan: MoE plan from ``moe_plan``.
@@ -2376,21 +3197,32 @@ if platform.is_amd:
             topk_ids: Expert ids ``[tokens, top_k]``; out-of-range ids add 0.
             num_tokens_global: Unused; expert parallelism is unsupported.
             max_num_tokens_per_gpu: Unused token-capacity hint.
-            do_finalize: Must be true.
+            do_finalize: Combine the routes; otherwise return them in token
+                order, every row defined, for the caller's finalize.
             enable_pdl: Unused launch hint.
+            routing_prepared: The ``plan["prepare_routing"]`` buffers of
+                these routes, already filled (MXFP4 tokens and the expert
+                grouping, by the fused gfx950 router); the prep launch is
+                then skipped. None runs it.
 
         Returns:
-            BF16 output ``[tokens, hidden]``.
+            BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
+            ``(route_outputs [tokens * top_k, hidden], FP32 route weights,
+            None)``; a shared expert fused by ``fuse_shared_expert`` adds its
+            ``[tokens, hidden]`` rows after the routed ones.
         """
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
-        if not do_finalize:
-            raise ValueError("gfx950 A4W4 Gluon MoE cannot defer finalization")
         if topk_weights is None or topk_ids is None:
             raise ValueError("gfx950 A4W4 Gluon MoE requires precomputed top-k")
-        # The kernels compute SiLU(gate) * up: alpha 1, no clamp (limit 0), beta 0.
-        if _swiglu_args(w) != (1.0, 0.0, 0.0):
-            raise ValueError("gfx950 A4W4 Gluon MoE supports only standard SiLU")
+        # The kernels compute SiLU(gate) * up, clamped when the limit is
+        # positive: alpha 1, beta 0, limit 0 for no clamp.
+        swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
+        if swiglu_alpha != 1.0 or swiglu_beta != 0.0:
+            raise ValueError(
+                "gfx950 A4W4 Gluon MoE supports only standard SiLU with an "
+                "optional clamp"
+            )
         return launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             # Quantization reads rows by stride; only the inner stride must be 1.
             x if x.stride(1) == 1 else x.contiguous(),
@@ -2400,7 +3232,55 @@ if platform.is_amd:
             w.w2_weight_scale,
             topk_weights,
             topk_ids,
+            do_finalize,
+            swiglu_limit=swiglu_limit,
+            shared=_a4w4_shared_expert(w),
+            prepared=_a4w4_prepared(routing_prepared),
         )
+
+    def _a4w4_prepared(routing_prepared: object | None) -> A4W4PreparedRouting | None:
+        if routing_prepared is not None and not isinstance(
+            routing_prepared, A4W4PreparedRouting
+        ):
+            raise TypeError("gfx950 A4W4 MoE takes only its own prepared routing")
+        return routing_prepared
+
+    def prepare_gluon_mxfp4_a4w4_moe_routing(
+        plan: dict, w: torch.nn.Module, num_tokens: int, top_k: int
+    ) -> A4W4PreparedRouting | None:
+        """Buffers a fused router fills in place of the A4W4 prep launch.
+
+        None when the fused router (the only launch that fills them) does not
+        serve this many tokens, or the route set is too large to group in one
+        program.
+        """
+        del plan
+        if num_tokens > _GFX950_SIGMOID_ROUTER_MAX_TOKENS:
+            return None
+        num_experts, hidden, inter = n16_mxfp4_shape(
+            w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
+        )
+        return prepare_gluon_mxfp4_a4w4_moe_routing_gfx950(
+            num_tokens, hidden, inter, top_k, num_experts, w.w13_weight.device
+        )
+
+    gluon_mxfp4_a4w4_moe_apply_gfx950._tokenspeed_prepare_routing = (  # type: ignore[attr-defined]
+        prepare_gluon_mxfp4_a4w4_moe_routing
+    )
+
+    def _a4w4_shared_expert(
+        w: torch.nn.Module,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        state = w._moe_backend_state
+        if state is None:
+            return None
+        if not isinstance(state, _A4W4SharedExpert):
+            raise TypeError("invalid gfx950 A4W4 MoE state")
+        return state.w13, state.w13_scale, state.w2, state.w2_scale
+
+    gluon_mxfp4_a4w4_moe_apply_gfx950._tokenspeed_fuse_shared_expert = (  # type: ignore[attr-defined]
+        fuse_gluon_mxfp4_a4w4_moe_shared_expert_gfx950
+    )
 
     @register_kernel(
         "moe",
@@ -2485,7 +3365,6 @@ if platform.is_amd:
 
 # TokenSpeed adapter for the vendored Gluon Petit MegaMoE kernels.
 
-_WORLD_SIZE = 8
 _MAX_TOKENS_PER_RANK = 1024
 _GPT_OSS_SWIGLU_ALPHA = 1.702
 _GPT_OSS_SWIGLU_LIMIT = 7.0
@@ -2509,6 +3388,7 @@ class _Profile:
     inter_dim: int
     has_bias: bool
     activation: str
+    world_sizes: frozenset[int] = frozenset({8})
 
 
 _GPT_OSS_120B_PROFILE = _Profile(
@@ -2550,6 +3430,7 @@ _DSV41_FLASH_PROFILE = _Profile(
     inter_dim=2560,
     has_bias=False,
     activation="silu_clamped",
+    world_sizes=frozenset({4, 8}),
 )
 _DSV41_FLASH_DSPARK_PROFILE = _Profile(
     name="dsv41_flash_dspark",
@@ -2560,6 +3441,17 @@ _DSV41_FLASH_DSPARK_PROFILE = _Profile(
     inter_dim=2560,
     has_bias=False,
     activation="silu_clamped",
+    world_sizes=frozenset({4, 8}),
+)
+_MUSE_SPARK_PROFILE = _Profile(
+    name="muse_spark",
+    num_experts=256,
+    top_k=8,
+    model_dim=4096,
+    logical_intermediate=4096,
+    inter_dim=4096,
+    has_bias=False,
+    activation="silu",
 )
 _PROFILES = (
     _GPT_OSS_120B_PROFILE,
@@ -2567,7 +3459,15 @@ _PROFILES = (
     _KIMI_K3_PROFILE,
     _DSV41_FLASH_PROFILE,
     _DSV41_FLASH_DSPARK_PROFILE,
+    _MUSE_SPARK_PROFILE,
 )
+# Union over profiles, for checks made before the model is known: kernel
+# selection and the runtime's MoELayer.
+GLUON_PETIT_WORLD_SIZES = frozenset().union(*(p.world_sizes for p in _PROFILES))
+
+
+def _join_sizes(sizes: frozenset[int]) -> str:
+    return "/".join(str(size) for size in sorted(sizes))
 
 
 @dataclass
@@ -2659,13 +3559,15 @@ def _validate_layer(w: torch.nn.Module) -> _Profile:
             f"num_experts={w.num_experts}, top_k={w.top_k}, "
             f"hidden_size={w.hidden_size}, intermediate_size={w.intermediate_size}"
         )
-    if (
-        w.ep_size != _WORLD_SIZE
-        or w.tp_size != 1
-        or w.num_local_experts != profile.num_experts // _WORLD_SIZE
-    ):
+    if w.ep_size not in profile.world_sizes:
         raise ValueError(
-            "Gluon Petit MegaMoE requires EP8, TP1 and contiguous expert shards"
+            f"Gluon Petit MegaMoE supports EP{_join_sizes(profile.world_sizes)} "
+            f"for {profile.name}; got EP{w.ep_size}"
+        )
+    if w.tp_size != 1 or w.num_local_experts != profile.num_experts // w.ep_size:
+        raise ValueError(
+            "Gluon Petit MegaMoE requires TP1 and contiguous expert shards; got "
+            f"tp_size={w.tp_size}, num_local_experts={w.num_local_experts}"
         )
 
     if profile is _GPT_OSS_120B_PROFILE:
@@ -2708,19 +3610,19 @@ def _validate_layer(w: torch.nn.Module) -> _Profile:
         return profile
 
     if w.activation not in {"silu", "swiglu"} or w.swiglu_beta is not None:
-        raise ValueError("Gluon Petit DeepSeek MegaMoE requires standard SiLU")
+        raise ValueError("Gluon Petit SiLU MegaMoE requires standard SiLU")
     if w.w13_input_layout != "concatenated":
-        raise ValueError("Gluon Petit DeepSeek MegaMoE requires concatenated W13 input")
+        raise ValueError("Gluon Petit SiLU MegaMoE requires concatenated W13 input")
     swiglu_arg = getattr(w, "swiglu_arg", None)
     if swiglu_arg is not None and swiglu_arg.alpha is not None:
         raise ValueError(
-            "Gluon Petit DeepSeek MegaMoE does not support nonstandard SiLU alpha"
+            "Gluon Petit SiLU MegaMoE does not support nonstandard SiLU alpha"
         )
     if (
         getattr(w, "w13_weight_bias", None) is not None
         or getattr(w, "w2_weight_bias", None) is not None
     ):
-        raise ValueError("Gluon Petit DeepSeek MegaMoE requires bias-free experts")
+        raise ValueError("Gluon Petit SiLU MegaMoE requires bias-free experts")
 
     if profile.activation == "silu_clamped":
         if swiglu_arg is None or swiglu_arg.limit != 10.0:
@@ -2730,7 +3632,7 @@ def _validate_layer(w: torch.nn.Module) -> _Profile:
         return profile
     if swiglu_arg is not None and swiglu_arg.limit is not None:
         raise ValueError(
-            "Gluon Petit DSV4 MegaMoE does not support an activation clamp; "
+            "Gluon Petit unclamped SiLU MegaMoE does not support an activation clamp; "
             "select a backend that preserves the checkpoint activation"
         )
     return profile
@@ -2760,14 +3662,16 @@ def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
         raise RuntimeError(
             "Gluon Petit MegaMoE requires torch.distributed initialization"
         )
-    if dist.get_world_size() != _WORLD_SIZE:
+    world_size = dist.get_world_size()
+    if world_size not in profile.world_sizes:
         raise RuntimeError(
-            "Gluon Petit MegaMoE requires the default distributed world size 8"
+            "Gluon Petit MegaMoE supports a default distributed world size of "
+            f"{_join_sizes(profile.world_sizes)} for {profile.name}; got {world_size}"
         )
 
     petit_kernel = _import_petit_kernel()
     config = petit_kernel.MegaMoeConfig(
-        world_size=_WORLD_SIZE,
+        world_size=world_size,
         num_experts=profile.num_experts,
         topk=profile.top_k,
         model_dim=profile.model_dim,
@@ -2782,7 +3686,7 @@ def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
         inter_dim=profile.inter_dim,
         has_bias=profile.has_bias,
     )
-    heap = petit_kernel.create_vmm_symmetric_heap(_WORLD_SIZE)
+    heap = petit_kernel.create_vmm_symmetric_heap(world_size)
     inputs = config.input_views(heap, _MAX_TOKENS_PER_RANK)
     workspace = _Workspace(config=config, heap=heap, inputs=inputs)
     _workspace_cache[key] = workspace
@@ -2900,11 +3804,12 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
         "weight_dtype": frozenset({"mxfp4"}),
         "activation": frozenset({"swiglu", "silu", "situ"}),
         "routing_mode": frozenset({"precomputed_topk"}),
-        "supports_deferred_finalize": frozenset({False}),
+        "topk_weights_dtype": frozenset({torch.float32}),
+        "supports_deferred_finalize": frozenset({False, True}),
         "supports_ep": frozenset({True}),
         "supports_all_to_all_ep": frozenset({True}),
         "a2a_backend": frozenset({"gluon_petit"}),
-        "ep_size": frozenset({_WORLD_SIZE}),
+        "ep_size": GLUON_PETIT_WORLD_SIZES,
         "ispp_alignment": frozenset({1}),
         "internal_activation_dtype": frozenset({"mxfp4"}),
         "supports_bias": frozenset({True}),
@@ -2924,7 +3829,7 @@ def gluon_petit_mxfp4_megamoe_apply(
     enable_pdl: bool,
     low_latency: bool | None,
     overlap_fn: Callable[[], None] | None,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Run the fused Gluon Petit dispatch, experts, return, and combine path.
 
     Args:
@@ -2936,17 +3841,21 @@ def gluon_petit_mxfp4_megamoe_apply(
         topk_ids: Precomputed global expert ids for every local token.
         num_tokens_global: Unused global token-count hint.
         max_num_tokens_per_gpu: Largest local token count in this collective.
-        do_finalize: Whether to produce the combined output.
+        do_finalize: Whether to produce the combined output. If ``False``,
+            every local token's routes return to this rank unweighted and
+            unsummed.
         enable_pdl: Unused programmatic dependent launch setting.
         low_latency: Unused all-to-all mode hint.
         overlap_fn: Optional work to enqueue before the Petit collective.
 
     Returns:
-        Final local BF16 output with shape ``[local_tokens, model_dim]``.
+        Final local BF16 output with shape ``[local_tokens, model_dim]``. With
+        ``do_finalize=False``, ``(routes, topk_weights, None)``: ``routes``
+        holds each selected expert's unweighted BF16 output,
+        ``[local_tokens, top_k, model_dim]`` in ``topk_ids`` order, so no
+        permute map is returned.
     """
     del plan, router_logits, num_tokens_global, enable_pdl, low_latency
-    if not do_finalize:
-        raise ValueError("Gluon Petit MegaMoE does not support deferred finalize")
     if topk_weights is None or topk_ids is None:
         raise ValueError(
             "Gluon Petit MegaMoE requires precomputed top-k ids and weights"
@@ -2971,9 +3880,27 @@ def gluon_petit_mxfp4_megamoe_apply(
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)
         inputs.expert_ids.copy_(topk_ids.to(torch.int32))
-        inputs.expert_weights.copy_(topk_weights.to(torch.float32))
+        if do_finalize:
+            inputs.expert_weights.copy_(topk_weights.to(torch.float32))
+        else:
+            # Unit weights keep each route unscaled; the caller applies
+            # topk_weights after its per-route norm.
+            inputs.expert_weights.fill_(1.0)
     if overlap_fn is not None:
         overlap_fn()
+    if not do_finalize:
+        routes = workspace.config.run_routes(
+            workspace.heap,
+            state.w13_weight,
+            state.w2_weight,
+            state.w13_scale,
+            state.w2_scale,
+            num_tokens,
+            w13_bias=state.w13_bias,
+            w2_bias=state.w2_bias,
+            inputs=inputs,
+        )
+        return routes, topk_weights, None
     output = x.new_empty((num_tokens, profile.model_dim))
     return workspace.config.run(
         workspace.heap,
@@ -3014,6 +3941,7 @@ if platform.is_amd:
         launch_gluon_latent_input_largem_gfx1250 as _largem_gfx1250_impl,
     )
 
+    _SMALL_BATCH_MAX_TOKENS = 320
     _SIGNATURES = frozenset(
         {
             format_signature(
@@ -3023,11 +3951,6 @@ if platform.is_amd:
                 shared_gate_up_weight=dense_tensor_format(torch.bfloat16),
             )
         }
-    )
-    _GFX950 = CapabilityRequirement(
-        min_arch_version=ArchVersion(9, 5),
-        max_arch_version=ArchVersion(9, 5),
-        vendors=frozenset({"amd"}),
     )
     _GFX1250 = CapabilityRequirement(
         min_arch_version=ArchVersion(12, 5),
@@ -3079,7 +4002,7 @@ if platform.is_amd:
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
         traits={
-            "tokens_min": frozenset({1025}),
+            "tokens_min": frozenset({129}),
             "hidden_size": frozenset({7168}),
             "num_experts": frozenset({896}),
             "latent_size": frozenset({3584}),
@@ -3146,7 +4069,7 @@ if platform.is_amd:
             "weights_packed": frozenset({True}),
             "hidden_size_multiple_64": frozenset({True}),
             "inputs_contiguous": frozenset({True}),
-            "tokens": frozenset(range(1, 321)),
+            "tokens": frozenset(range(1, _SMALL_BATCH_MAX_TOKENS + 1)),
         },
     )
     def gluon_latent_input_small_batch_gfx950(**kwargs):
@@ -3161,6 +4084,7 @@ if platform.is_amd:
             packed_projection_weight_view(*weights),
             beta=kwargs["gate_clamp"],
             linear_beta=kwargs["up_clamp"],
+            warm_max_tokens=_SMALL_BATCH_MAX_TOKENS if is_warming_up() else 0,
         )
 
     @register_kernel(
@@ -3196,6 +4120,7 @@ if platform.is_amd:
             packed_weight,
             beta=kwargs["gate_clamp"],
             linear_beta=kwargs["up_clamp"],
+            warm_variants=is_warming_up(),
         )
 
     @register_kernel(
@@ -3232,6 +4157,7 @@ if platform.is_amd:
             packed_weight,
             beta=kwargs["gate_clamp"],
             linear_beta=kwargs["up_clamp"],
+            warm_variants=is_warming_up(),
         )
 
 

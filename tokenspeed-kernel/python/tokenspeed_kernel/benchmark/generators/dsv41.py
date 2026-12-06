@@ -50,7 +50,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "prepare_dsv41_index_topk",
     "prepare_dsv41_selected_attention",
-    "prepare_dsv4_prefill",
+    "prepare_dsv41_dense_prefill",
 ]
 
 
@@ -366,7 +366,7 @@ def prefill_swa_indices(
     )
 
 
-def prepare_dsv4_prefill(
+def prepare_dsv41_dense_prefill(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
@@ -390,7 +390,7 @@ def prepare_dsv4_prefill(
     spec, _ = _select(
         request,
         platform,
-        "dsv4_prefill",
+        "dsv41_dense_prefill",
         {"q": torch.bfloat16, "kv": torch.bfloat16},
         {
             "num_q_heads": config.local_heads,
@@ -423,10 +423,10 @@ def prepare_dsv4_prefill(
     lens = torch.full((tokens,), width, dtype=torch.int32, device="cuda")
     out = torch.empty_like(q)
 
-    from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     def invoke() -> object:
-        return dsv4_prefill(
+        return dense_prefill(
             q=q,
             kv=kv,
             indices=indices,
@@ -434,6 +434,7 @@ def prepare_dsv4_prefill(
             attn_sink=attn_sink,
             softmax_scale=config.softmax_scale,
             out=out,
+            lse=None,
             override=spec.name,
             solution=None,
         )
@@ -518,7 +519,14 @@ def prepare_dsv41_index_topk(
         + column[None, :],
         -1,
     )
-    page_table = request_tables[requests].contiguous()
+    if parameters.get("shared_table", False):
+        # Canonical prefill windows score one request: the runtime broadcasts
+        # that request's page table row over the window's queries.
+        if batch != 1:
+            raise _invalid("DSV4.1 shared_table requires a single request")
+        page_table = request_tables[:1].expand(tokens, -1)
+    else:
+        page_table = request_tables[requests].contiguous()
     visible = ((positions + 1) // ratio).to(torch.int32)
 
     candidate_blocks = None
@@ -540,7 +548,18 @@ def prepare_dsv41_index_topk(
         torch.empty((tokens,), dtype=torch.int32, device="cuda"),
     )
 
+    # Kernels that resolve slots themselves take a trailing slots argument.
+    slots = (None,) if True in spec.traits.get("supports_selection_slots", ()) else ()
+
     def invoke() -> object:
+        from tokenspeed_kernel.ops.attention.dsv41 import new_index_metadata
+
+        # Shared tables are one prefill request (dense); others score paged.
+        metadata = (
+            new_index_metadata(page_table, visible, None, history_rows=(tokens,))
+            if parameters.get("shared_table", False)
+            else None
+        )
         return kernel(
             index_q,
             weights,
@@ -555,7 +574,8 @@ def prepare_dsv41_index_topk(
             _SCORE_CHUNK_SIZE,
             None,
             out,
-            index_metadata=None,
+            metadata,
+            *slots,
         )
 
     return PreparedBenchmark(

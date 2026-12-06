@@ -27,37 +27,54 @@ from unittest import mock
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
-from tokenspeed.runtime.execution.drafter.dflash2 import (
-    DFlash2,
-    _greedy_path_torch,
-    _walk_greedy_path,
+from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+from tokenspeed.runtime.execution.drafter.dspark import DSpark
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metadata
+from tokenspeed.runtime.layers.attention.backends.paged.base import (
+    PagedAttentionBackend,
 )
-
-# Imported for its register_backend() side effects on _BACKEND_REGISTRY.
-from tokenspeed.runtime.layers.attention import backends  # noqa: F401
-from tokenspeed.runtime.layers.attention.registry import _BACKEND_REGISTRY
+from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (
+    CacheGroupGeometry,
+)
+from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+from tokenspeed.runtime.layers.attention.configs.base import (
+    resolve_speculative_num_tokens,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+from tokenspeed.runtime.layers.attention.registry import (
+    _BACKEND_REGISTRY,
+    _get_backend_cls,
+)
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.models import dflash as dflash_model
 from tokenspeed.runtime.models.dflash import DFlashDraftModel
 from tokenspeed.runtime.models.dflash2 import (
     CandidateSelector,
+    DFlash2DecoderLayer,
     DFlash2DraftModel,
+    DFlash2MonokernelDecoderLayer,
     DFlashGroupedConv,
     _dflash2_mla_rope,
     _dflash2_uses_mla,
     _grouped_conv,
     _score_edges,
 )
+from tokenspeed.runtime.models.monokernel import MonokernelState
 
 _CUDA_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"
@@ -149,6 +166,126 @@ def test_dflash2_mla_model_mode_and_yarn_config() -> None:
     }
 
 
+def _mla_dflash2_config(*, num_attention_heads: int):
+    from transformers import PretrainedConfig
+
+    return PretrainedConfig(
+        vocab_size=64,
+        hidden_size=256,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=num_attention_heads,
+        q_lora_rank=64,
+        kv_lora_rank=64,
+        qk_nope_head_dim=32,
+        qk_rope_head_dim=16,
+        v_head_dim=32,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=4096,
+        rope_theta=10000.0,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=1024,
+        decode_monokernel=False,
+        dflash_config={
+            "attention_mode": "mla",
+            "block_size": 16,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": [0],
+        },
+    )
+
+
+@_CUDA_ONLY
+def test_mla_draft_layers_build_windowed_mla_attention() -> None:
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkAttention
+
+    config = _mla_dflash2_config(num_attention_heads=2)
+    with torch.device("cuda"):
+        model = DFlash2DraftModel(config, Mapping(rank=0, world_size=1))
+
+    for layer, window in zip(model.layers, (1023, -1), strict=True):
+        assert isinstance(layer.self_attn, K3DSparkAttention)
+        assert layer.self_attn.attn_mqa.sliding_window_size == window
+        assert layer.self_attn.attn_mha.sliding_window_size == window
+        assert layer.comm_manager is not None
+
+
+@_CUDA_ONLY
+def test_an_mla_draft_load_returns_every_parameter_it_loaded() -> None:
+    """The MLA draft's load_weights returns the names it loaded, as the GQA
+    draft's does, so the base loader records them."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    config = _mla_dflash2_config(num_attention_heads=2)
+    with torch.device("cuda"):
+        model = DFlash2DraftModel(config, Mapping(rank=0, world_size=1))
+    params = dict(model.named_parameters())
+    # The checkpoint's names: gate_up_proj and the fused q_a / kv_a
+    # projection come as their halves.
+    weights: list[tuple[str, torch.Tensor]] = []
+    for name, param in params.items():
+        value = torch.randn_like(param)
+        if ".gate_up_proj." in name:
+            gate, up = value.chunk(2)
+            weights.append((name.replace("gate_up_proj", "gate_proj"), gate))
+            weights.append((name.replace("gate_up_proj", "up_proj"), up))
+        elif ".fused_qkv_a_proj_with_mqa." in name:
+            q_rows = int(config.q_lora_rank)
+            weights.append(
+                (name.replace("fused_qkv_a_proj_with_mqa", "q_a_proj"), value[:q_rows])
+            )
+            weights.append(
+                (
+                    name.replace("fused_qkv_a_proj_with_mqa", "kv_a_proj_with_mqa"),
+                    value[q_rows:],
+                )
+            )
+        else:
+            weights.append((name, value))
+
+    assert model.load_weights(weights) == set(params)
+
+
+def test_mla_draft_layers_skip_pre_attn_all_gather_under_dep() -> None:
+    """DFlash2 layers reduce attention over ``attn`` and run replicated MLPs,
+    so every rank holds full rows at every layer boundary even when
+    ``mapping.replicated_for_draft()`` sets ``dense.tp_size == 1``."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.context import ForwardContext
+
+    dep_mapping = Mapping(
+        rank=0,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        moe_ep_size=16,
+        attn_kvp_size=8,
+    )
+    model = DFlash2DraftModel(_mla_dflash2_config(num_attention_heads=8), dep_mapping)
+    assert model.mapping.attn.tp_size == 8
+    assert model.mapping.dense.tp_size == 1
+
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=4,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        global_num_tokens=[4] * 16,
+    )
+    rows = torch.randn(4, 256)
+    for layer in model.layers:
+        assert layer.comm_manager is not None
+        assert not layer.comm_manager.needs_pre_attn_all_gather()
+        assert layer.comm_manager.pre_attn_comm(rows, ctx) is rows
+
+
 @pytest.mark.parametrize(
     ("attention_config", "expected_sliding_window"),
     (
@@ -202,7 +339,9 @@ def test_block_drafter_declares_only_its_sliding_mask(
 
 def test_candidate_logits_processor_is_created_after_target_wiring() -> None:
     drafter = DFlash2.__new__(DFlash2)
-    drafter.model = SimpleNamespace(config=SimpleNamespace(vocab_size=32))
+    drafter.model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=32), fp8_head=None, monokernel_state=None
+    )
     drafter.output_multiplier = 1.25
     drafter.final_logit_softcapping = 8.0
     drafter.candidate_logits_processor = None
@@ -215,6 +354,7 @@ def test_candidate_logits_processor_is_created_after_target_wiring() -> None:
         tp_size=1,
         tp_group=None,
         skip_all_gather=False,
+        attn_tp_size=1,
         dp_lm_head_tp=False,
     )
 
@@ -269,14 +409,30 @@ _WINDOW_AWARE_BACKENDS = frozenset(
 )
 
 
+def _draft_attention(
+    window: int, sink: int = 0, *, layer_id: int = 0
+) -> PagedAttention:
+    """A real draft attention layer carrying the given window and sink."""
+    return PagedAttention(
+        num_heads=1,
+        head_dim=8,
+        scaling=1.0,
+        num_kv_heads=1,
+        layer_id=layer_id,
+        sliding_window_size=window,
+        sliding_window_sink=sink,
+        rotary_emb=None,
+        qk_norm=None,
+    )
+
+
 def _window_validator(*windows: int, supported: bool, backend: str) -> DFlash:
     """A DFlash stub whose draft layers carry the given window_lefts."""
     model = torch.nn.Module()
-    model.layers = torch.nn.ModuleList()
-    for window in windows:
-        attention = torch.nn.Module()
-        attention.sliding_window_size = window
-        model.layers.append(attention)
+    model.layers = torch.nn.ModuleList(
+        _draft_attention(window, layer_id=layer_id)
+        for layer_id, window in enumerate(windows)
+    )
     drafter = DFlash.__new__(DFlash)
     drafter.model = model
     drafter.attn_backend = SimpleNamespace(supports_layer_sliding_window=supported)
@@ -286,11 +442,31 @@ def _window_validator(*windows: int, supported: bool, backend: str) -> DFlash:
     return drafter
 
 
+def _sink_validator(*sinks: int, supported: bool, backend: str) -> DFlash:
+    """A DFlash stub whose draft layers carry the given window sinks.
+
+    A sink needs a window, so every layer gets one.
+    """
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList(
+        _draft_attention(4095, sink, layer_id=layer_id)
+        for layer_id, sink in enumerate(sinks)
+    )
+    drafter = DFlash.__new__(DFlash)
+    drafter.model = model
+    drafter.attn_backend = SimpleNamespace(supports_layer_window_sink=supported)
+    drafter.draft_model_runner = SimpleNamespace(
+        server_args=SimpleNamespace(drafter_attention_backend=backend)
+    )
+    return drafter
+
+
 def test_only_the_documented_backends_apply_per_layer_sliding_windows() -> None:
     claiming = {
         name
-        for name, (_, backend_cls) in _BACKEND_REGISTRY.items()
-        if backend_cls.supports_layer_sliding_window
+        for name, (archs, _) in _BACKEND_REGISTRY.items()
+        for arch in archs
+        if _get_backend_cls(name, arch).supports_layer_sliding_window
     }
 
     assert claiming == _WINDOW_AWARE_BACKENDS & set(_BACKEND_REGISTRY)
@@ -309,6 +485,40 @@ def test_draft_attention_window_validation_accepts_the_served_combinations() -> 
 
     honoured._validate_draft_attention_window()
     unwindowed._validate_draft_attention_window()
+
+
+def test_a_window_sink_draft_rejects_a_backend_that_drops_the_sink() -> None:
+    drafter = _sink_validator(128, 0, supported=False, backend="fa3")
+
+    with pytest.raises(ValueError, match="fa3.*cannot keep those leading tokens"):
+        drafter._validate_draft_window_sink()
+
+
+def test_draft_window_sink_validation_accepts_the_served_combinations() -> None:
+    honoured = _sink_validator(128, 0, supported=True, backend="triton")
+    sinkless = _sink_validator(0, 0, supported=False, backend="fa3")
+
+    honoured._validate_draft_window_sink()
+    sinkless._validate_draft_window_sink()
+
+
+def test_draft_validation_ignores_a_non_attention_module_of_the_same_name() -> None:
+    """Only a PagedAttention declares the draft's visibility.
+
+    A sibling module carrying an attribute of the same name is not an
+    attention layer, so its value must not reach the backend check.
+    """
+    drafter = _window_validator(-1, supported=False, backend="trtllm_mla")
+    impostor = torch.nn.Module()
+    impostor.sliding_window_size = 4095
+    impostor.sliding_window_sink = 128
+    drafter.model.add_module("impostor", impostor)
+    drafter.attn_backend = SimpleNamespace(
+        supports_layer_sliding_window=False, supports_layer_window_sink=False
+    )
+
+    drafter._validate_draft_attention_window()
+    drafter._validate_draft_window_sink()
 
 
 @pytest.mark.parametrize("block_size", (6, 8))
@@ -335,6 +545,58 @@ def test_grouped_conv_matches_a_block_local_reference(
                     row - tap, sl
                 ]
     torch.testing.assert_close(actual, expected)
+
+
+def _draft_with_convs(block_size: int):
+    model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    model.block_size = block_size
+    model.layers = [
+        SimpleNamespace(
+            attention_conv=DFlashGroupedConv(
+                16, taps=2, group_size=4, block_size=block_size
+            ),
+            mlp_conv=DFlashGroupedConv(16, taps=2, group_size=4, block_size=block_size),
+        )
+        for _ in range(2)
+    ]
+    return model
+
+
+def _conv_block_sizes(model) -> list[int]:
+    return [
+        conv.block_size
+        for layer in model.layers
+        for conv in (layer.attention_conv, layer.mlp_conv)
+    ]
+
+
+def test_every_conv_takes_the_launch_verify_width() -> None:
+    """Each conv mixes the rows of one request's block, so a launch wider
+    than the checkpoint's block (a block-5 checkpoint drafting 7 tokens)
+    lays them out at its own verify width."""
+    model = _draft_with_convs(5)
+    model.set_block_size(8)
+    assert model.block_size == 8
+    assert _conv_block_sizes(model) == [8] * 4
+
+    with pytest.raises(ValueError, match=r"conv_kernel_size=2"):
+        model.set_block_size(1)
+    assert _conv_block_sizes(model) == [8] * 4
+
+
+def test_the_drafter_hands_its_verify_width_to_the_draft() -> None:
+    model = mock.Mock()
+    model.config = SimpleNamespace(dflash_config={"selector_top_k": 4}, vocab_size=32)
+
+    def base_init(self, *args, **kwargs) -> None:
+        self.model = model
+        self.spec_num_tokens = self.verify_width = self.draft_query_width = 8
+        self.device = torch.device("cpu")
+        self.input_buffers = SimpleNamespace(max_bs=2)
+
+    with mock.patch.object(DFlash, "__init__", base_init):
+        DFlash2()
+    model.set_block_size.assert_called_once_with(8)
 
 
 def test_candidate_selector_edges_match_the_official_equation() -> None:
@@ -368,31 +630,58 @@ def test_candidate_selector_edges_match_the_official_equation() -> None:
     torch.testing.assert_close(actual, expected)
 
 
-def test_greedy_path_follows_the_selected_predecessor() -> None:
-    candidate_ids = torch.tensor([[[10, 11], [20, 21], [30, 31]]])
-    scores = torch.zeros(1, 3, 2, 2)
-    scores[0, 0, 0, 1] = 3
-    scores[0, 1, 1, 0] = 4
-    scores[0, 2, 0, 1] = 5
-    out = torch.empty(1, 4, dtype=torch.int32)
-    _walk_greedy_path(candidate_ids, scores, torch.tensor([7]), out)
-    assert out.tolist() == [[7, 11, 20, 31]]
+class _GreedyWalk:
+    """The walk as DFlash2 runs it with --enable-speculative-sampling off:
+    every row reads row 0 of one greedy (top_k 1) pool and writes its chain
+    to a scratch row of its own."""
 
+    def __init__(self, batch_size: int, num_steps: int, top_k: int) -> None:
+        device = torch.device("cuda")
+        self.pool_indices = torch.zeros(batch_size, dtype=torch.int64, device=device)
+        self.temperature = torch.ones(1, dtype=torch.float32, device=device)
+        self.top_k = torch.ones(1, dtype=torch.int32, device=device)
+        self.top_p = torch.ones(1, dtype=torch.float32, device=device)
+        self.seed = torch.zeros(1, dtype=torch.int64, device=device)
+        self.valid_cache_lengths = torch.zeros(1, dtype=torch.int32, device=device)
+        self.table_rows = torch.arange(batch_size, dtype=torch.int64, device=device)
+        self.q = torch.empty(batch_size, num_steps, top_k, device=device)
+        self.q_ids = torch.empty(
+            batch_size, num_steps, top_k, dtype=torch.int32, device=device
+        )
+        self.pos = torch.empty(
+            batch_size, num_steps + 1, dtype=torch.int32, device=device
+        )
+        self.slot = torch.empty(
+            batch_size, num_steps + 1, dtype=torch.int32, device=device
+        )
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_the_path_kernel_reproduces_the_torch_walk() -> None:
-    torch.manual_seed(5)
-    candidate_ids = torch.rand(4, 7, 128).topk(16).indices.cuda()
-    scores = torch.randn(4, 7, 16, 16, device="cuda")
-    scores[:, 0] = scores[:, 0, :1].expand(-1, 16, -1)
-    anchors = torch.randint(128, (4,), device="cuda")
-    kernel_out = torch.empty(4, 8, dtype=torch.int32, device="cuda")
-    torch_out = torch.empty(4, 8, dtype=torch.int32, device="cuda")
-
-    _walk_greedy_path(candidate_ids, scores, anchors, kernel_out)
-    _greedy_path_torch(candidate_ids, scores, anchors, torch_out)
-
-    torch.testing.assert_close(kernel_out, torch_out)
+    def __call__(
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        dflash2_sample_path(
+            candidate_ids,
+            scores,
+            anchor_token_ids,
+            self.pool_indices,
+            self.temperature,
+            self.top_k,
+            self.top_p,
+            self.seed,
+            self.valid_cache_lengths,
+            scores.shape[1] + 1,
+            1 << 20,
+            out,
+            self.table_rows,
+            self.q,
+            self.q_ids,
+            self.pos,
+            self.slot,
+        )
+        return out
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -409,6 +698,7 @@ def test_official_nodes_capture_and_replay_in_one_cuda_graph() -> None:
     static_unary = torch.randn(1, 7, 4, device=device)
     static_anchor = torch.tensor([3], device=device)
     static_out = torch.empty(1, 8, dtype=torch.int32, device=device)
+    walk = _GreedyWalk(1, 7, 4)
 
     for _ in range(3):
         prepared, coefficients = conv.prepare(static_hidden)
@@ -416,7 +706,7 @@ def test_official_nodes_capture_and_replay_in_one_cuda_graph() -> None:
         scores = selector(
             static_candidates, static_unary, finished[1:].unsqueeze(0), static_anchor
         )
-        _walk_greedy_path(static_candidates, scores, static_anchor, static_out)
+        walk(static_candidates, scores, static_anchor, static_out)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
@@ -426,7 +716,7 @@ def test_official_nodes_capture_and_replay_in_one_cuda_graph() -> None:
         scores = selector(
             static_candidates, static_unary, finished[1:].unsqueeze(0), static_anchor
         )
-        _walk_greedy_path(static_candidates, scores, static_anchor, static_out)
+        walk(static_candidates, scores, static_anchor, static_out)
 
     new_hidden = torch.randn_like(static_hidden)
     static_hidden.copy_(new_hidden)
@@ -441,14 +731,17 @@ def test_official_nodes_capture_and_replay_in_one_cuda_graph() -> None:
     )
     assert torch.isfinite(eager_scores).all()
     expected = torch.empty_like(static_out)
-    _walk_greedy_path(static_candidates, eager_scores, static_anchor, expected)
+    walk(static_candidates, eager_scores, static_anchor, expected)
     torch.testing.assert_close(replayed, expected)
 
 
 @_CUDA_ONLY
 def test_the_fused_mla_context_write_reproduces_the_per_layer_chain() -> None:
     """One GEMM + one launch must land what norm -> RoPE -> scatter lands."""
-    from tokenspeed_kernel.ops.kvcache.triton import mla_latent_norm_rope_scatter
+    from tokenspeed_kernel.ops.kvcache.triton import (
+        LatentPlanes,
+        mla_latent_norm_rope_scatter,
+    )
 
     from tokenspeed.runtime.layers.layernorm import RMSNorm
     from tokenspeed.runtime.layers.rotary_embedding import get_rope
@@ -492,7 +785,7 @@ def test_the_fused_mla_context_write_reproduces_the_per_layer_chain() -> None:
         hidden_states,
         torch.cat([w[q_lora:] for w in weights], dim=0).t().contiguous(),
     ).view(tokens, layers, width)
-    actual = [torch.zeros_like(expected) for _ in range(layers)]
+    actual = [torch.zeros_like(expected).unsqueeze(1) for _ in range(layers)]
     mla_latent_norm_rope_scatter(
         stacked,
         torch.stack([norm.weight.data for norm in norms]),
@@ -500,16 +793,18 @@ def test_the_fused_mla_context_write_reproduces_the_per_layer_chain() -> None:
         rotary.cos_sin_cache,
         positions,
         loc,
-        torch.tensor([p.data_ptr() for p in actual], dtype=torch.int64, device=device),
-        actual[0].stride(0),
-        dtype,
+        LatentPlanes.from_buffers(actual),
+        write_mask=None,
         is_neox=rotary.is_neox_style,
         sanitize=False,
     )
 
     for index in range(layers):
         torch.testing.assert_close(
-            actual[index].float(), planes[index].float(), atol=2e-2, rtol=2e-2
+            actual[index].squeeze(1).float(),
+            planes[index].float(),
+            atol=2e-2,
+            rtol=2e-2,
         )
 
 
@@ -529,21 +824,34 @@ def test_a_mixed_batch_derives_draft_lengths_without_reading_the_device() -> Non
         valid_cache_lengths=torch.tensor([100, 200, 300], dtype=torch.int32)
     )
     drafter.draft_seq_lens_buf = torch.zeros(3, dtype=torch.int32)
+    drafter.context_starts_buf = torch.zeros(3, dtype=torch.int64)
+    drafter.context_locs_buf = torch.zeros(12, dtype=torch.int64)
     written = []
-    drafter._write_native_cache = lambda *args, **kwargs: written.append(kwargs)
+    drafter._write_native_cache = lambda *args, **kwargs: written.append(
+        (args[2].tolist(), kwargs)
+    )
+
+    def resolve(out, starts, width):
+        # Pages offset by 1000: each slot names its position.
+        rows = 1000 + starts[:, None] + torch.arange(width)
+        out[: rows.numel()] = rows.reshape(-1)
+        return out
 
     ctx = SimpleNamespace(
         dspark_context_producer=None,
         bs=3,
         num_extends=1,
         input_num_tokens=positions.numel(),
-        # The round's write vector comes from the TARGET router: the prefill
-        # row's extend span first, then the decode rows' verify windows, in
-        # the token order the hidden states arrive in.
         attn_backend=SimpleNamespace(
+            group_ids=("full_attention",),
             extend_span_locations=lambda: torch.arange(5, dtype=torch.int32),
             decode_window_locations=lambda: torch.arange(5, 13, dtype=torch.int32),
         ),
+    )
+    drafter.attn_backend = SimpleNamespace(
+        group_ids=("draft_swa",),
+        extend_span_locations=lambda: torch.arange(105, 110, dtype=torch.int32),
+        draft_write_locations_uniform=resolve,
     )
     drafter._update_native_cache_from_target(
         ctx,
@@ -553,7 +861,188 @@ def test_a_mixed_batch_derives_draft_lengths_without_reading_the_device() -> Non
     )
 
     assert drafter.draft_seq_lens_buf.tolist() == [15, 22, 300]
-    assert written == [{"decode_only": False}]
+    assert written == [
+        (
+            list(range(105, 110)) + list(range(1020, 1024)) + list(range(1030, 1034)),
+            {"decode_only": False},
+        )
+    ]
+
+
+class _DraftLeaf(PagedAttentionBackend):
+    """A paged leaf without kernels; the router resolves every slot."""
+
+    def __init__(self, query_width: int) -> None:
+        config = SimpleNamespace(
+            device="cpu",
+            dtype=torch.bfloat16,
+            is_draft=True,
+            speculative_num_draft_tokens=query_width,
+            context_len=64,
+        )
+        component = SimpleNamespace(
+            num_attention_heads=1, num_kv_heads=1, attn_tp_size=1, head_dim=8
+        )
+        super().__init__(config, component, kernel_page_size=4)
+
+    def init_forward_metadata(self, *args, **kwargs) -> None:
+        del args, kwargs
+
+    def refresh_decode_metadata(self, *args, **kwargs) -> None:
+        del args, kwargs
+
+    def forward_decode(self, *args, **kwargs):
+        raise AssertionError("a context write runs no attention")
+
+    def forward_extend(self, *args, **kwargs):
+        raise AssertionError("a context write runs no attention")
+
+
+# Raw blocks of 4 tokens per request, one kernel page each.
+_CONTEXT_TABLES = {
+    "full_attention": torch.tensor([[3, 5, 7], [9, 2, 6]], dtype=torch.int32)
+}
+
+
+def _dspark_context_drafter(
+    positions: torch.Tensor, input_lengths: list[int]
+) -> tuple[DSpark, list[list[int]]]:
+    """A DSpark drafter verifying 4 rows over the router a DSpark draft gets."""
+    server_args = SimpleNamespace(
+        speculative_num_draft_tokens=4, speculative_algorithm="DSPARK"
+    )
+    query_width = resolve_speculative_num_tokens(
+        server_args, is_draft=True, sample_from_anchor=True
+    )
+    router = CacheGroupRouter(
+        None,
+        is_draft=True,
+        spec_num_tokens=query_width,
+        device="cpu",
+        consumed_group_ids=None,
+    )
+    router.bind(
+        CacheGroupGeometry(
+            granularities={"full_attention": 4},
+            attn_kinds={"full_attention": "full_history"},
+            full_history_group_id="full_attention",
+            row_geometry={"full_attention": (4, 1)},
+            windows={"full_attention": None},
+        ),
+        {"full_attention": _DraftLeaf(query_width)},
+    )
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (CacheGroupSpec("full_attention", "full_history", 4, 1, replayable=False),),
+            device="cpu",
+        )
+    )
+    router.init_cuda_graph_state(2)
+
+    drafter = DSpark.__new__(DSpark)
+    drafter.spec_num_tokens = 4
+    drafter.attn_backend = router
+    drafter.input_buffers = SimpleNamespace(
+        positions_buf=positions,
+        input_lengths_buf=torch.tensor(input_lengths, dtype=torch.int32),
+        req_pool_indices_buf=torch.arange(2),
+    )
+    drafter.runtime_states = SimpleNamespace(
+        valid_cache_lengths=torch.zeros(2, dtype=torch.int32)
+    )
+    drafter.draft_seq_lens_buf = torch.zeros(2, dtype=torch.int32)
+    drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
+    drafter.context_locs_buf = torch.zeros(8, dtype=torch.int64)
+    drafter._tap_rows = torch.empty(positions.numel(), 1)
+    # A target whose decode kernels leave the taps to the drafter's sink.
+    drafter.target_model = SimpleNamespace(stores_capture_taps=lambda ctx: False)
+    written = []
+    drafter._write_native_cache = lambda hidden, rows, slots, **kwargs: written.append(
+        slots.tolist()
+    )
+    return drafter, written
+
+
+def test_dspark_context_writes_cover_every_target_verify_row() -> None:
+    """The target verifies one row more than a DSpark draft attends.
+
+    The draft router's decode window has the draft's query width, so a context
+    write naming its slots through that window would come one row short per
+    request and shifted by one position.
+    """
+    positions = torch.tensor([6, 7, 8, 9, 3, 4, 5, 6, 0, 0])
+    drafter, written = _dspark_context_drafter(positions, [1, 1])
+    # The runner's refresh of the draft router before the target forward.
+    drafter.attn_backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.arange(2, dtype=torch.int32),
+        torch.tensor([10, 7], dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=_CONTEXT_TABLES,
+    )
+    ctx = SimpleNamespace(
+        dspark_context_producer=None,
+        target_capture_sink=None,
+        bs=2,
+        num_extends=0,
+        input_num_tokens=8,
+        forward_mode=ForwardMode.DECODE,
+    )
+    # Request 0 verifies positions 6..9, request 1 positions 3..6.
+    expected = [22, 23, 28, 29, 39, 8, 9, 10]
+
+    drafter.prepare_target_forward(ctx)
+    assert ctx.target_capture_sink is drafter
+    assert drafter._sink_cache_locs.tolist() == expected
+    assert drafter._sink_cache_locs.numel() == drafter._sink_positions.numel()
+
+    # A draft without the capture sink writes the same rows after verify.
+    drafter._update_native_cache_from_target(
+        ctx,
+        SimpleNamespace(hidden_states=torch.zeros(8, 1)),
+        accept_lengths=torch.tensor([2, 4], dtype=torch.int32),
+    )
+    assert written == [expected]
+
+
+def test_a_mixed_dspark_round_writes_the_extend_span_then_whole_verify_rows() -> None:
+    positions = torch.tensor([4, 5, 6, 3, 4, 5, 6, 0])
+    drafter, written = _dspark_context_drafter(positions, [3, 1])
+    extend, prefix = (torch.tensor([n], dtype=torch.int32) for n in (3, 4))
+    prepare_draft_extend_metadata(
+        drafter.attn_backend,
+        drafter,
+        padded_bs=2,
+        num_extends=1,
+        req_pool_indices=torch.arange(2, dtype=torch.int32),
+        seq_lens=torch.tensor([7, 7], dtype=torch.int32),
+        forward_mode=ForwardMode.MIXED,
+        block_tables=_CONTEXT_TABLES,
+        extend_seq_lens=extend,
+        extend_seq_lens_cpu=extend.clone(),
+        extend_prefix_lens=prefix,
+        extend_prefix_lens_cpu=prefix.clone(),
+        extend_replay_lens_cpu=torch.zeros_like(prefix),
+        extend_prompt_lens_cpu=prefix + extend,
+        extend_with_prefix=True,
+        block_tables_cpu={},
+    )
+    ctx = SimpleNamespace(
+        dspark_context_producer=None,
+        bs=2,
+        num_extends=1,
+        input_num_tokens=7,
+        forward_mode=ForwardMode.MIXED,
+    )
+
+    drafter._update_native_cache_from_target(
+        ctx,
+        SimpleNamespace(hidden_states=torch.zeros(7, 1)),
+        accept_lengths=torch.tensor([0, 2], dtype=torch.int32),
+    )
+    # Request 0 extends positions 4..6; request 1 verifies positions 3..6.
+    assert written == [[20, 21, 22, 39, 8, 9, 10]]
 
 
 def test_the_draft_residual_buffer_is_reused_and_recleared() -> None:
@@ -568,3 +1057,269 @@ def test_the_draft_residual_buffer_is_reused_and_recleared() -> None:
     assert second.data_ptr() == first.data_ptr()
     assert second.shape == (2, 8)
     assert not second.any()
+
+
+@pytest.mark.parametrize(
+    "rows, tp_size, served",
+    [(1024, 8, True), (8192, 1, False), (8192, 8, False)],
+)
+def test_the_context_write_monokernel_takes_the_column_parallel_fc(
+    rows: int, tp_size: int, served: bool
+) -> None:
+    """The context write's monokernel reads each rank's own fc rows, the shard
+    the column-parallel ``fc`` holds; a replicated ``fc`` is not its layout."""
+    from tokenspeed.runtime.models import muse_spark_dflash2_monokernel as seam
+
+    model = SimpleNamespace(
+        fc=SimpleNamespace(
+            quant_method=UnquantizedLinearMethod(),
+            tp_size=tp_size,
+            weight=torch.empty(rows, 5 * 8192, dtype=torch.bfloat16, device="meta"),
+        ),
+        hidden_norm=SimpleNamespace(
+            weight=torch.empty(8192, dtype=torch.bfloat16, device="meta"),
+            variance_epsilon=seam.RMS_NORM_EPS,
+        ),
+    )
+    assert (seam.context_reasons(model) == []) is served
+
+
+class _Layer(torch.nn.Module):
+    """A draft layer that adds one, and as a monokernel launch would, marks
+    the state launched; the last one may also run the final norm (it writes
+    ``lm_head_input`` and moves the step counter itself)."""
+
+    def __init__(
+        self, state: MonokernelState, launches: bool, normed: torch.Tensor | None
+    ) -> None:
+        super().__init__()
+        self.state = state
+        self.launches = launches
+        self.normed = normed
+
+    def forward(self, *, positions, hidden_states, ctx, residual):
+        if self.launches:
+            self.state.launched = True
+        if self.normed is not None:
+            self.state.lm_head_input = self.normed
+            self.state.step[:1].add_(1)
+        return hidden_states + 1, residual
+
+
+@pytest.mark.parametrize("launches", ["none", "layers", "final norm"])
+def test_a_draft_block_takes_the_last_launchs_final_norm(launches: str) -> None:
+    """The draft's run_decoder resets the state before its layers and ends the
+    step after them: when the last launch ran the final norm, its output is
+    the block's, else the model's own final norm runs; the step counter moves
+    once for a block with launches, and not for one without."""
+    model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    torch.nn.Module.__init__(model)
+    state = MonokernelState(torch.zeros(1, dtype=torch.int64))
+    # A previous block's leftovers, which the reset must clear.
+    state.launched = True
+    state.lm_head_input = torch.full((2, 3), -7.0)
+    normed = torch.full((2, 3), 9.0)
+    model.monokernel_state = state
+    model.layers = torch.nn.ModuleList(
+        [
+            _Layer(state, launches != "none", None),
+            _Layer(
+                state, launches != "none", normed if launches == "final norm" else None
+            ),
+        ]
+    )
+    model.final_norm = lambda hidden_states, residual, ctx: -hidden_states
+    hidden = torch.zeros(2, 3)
+
+    out = model.run_decoder(torch.zeros(2), hidden, torch.zeros(2, 3), None)
+
+    want = normed if launches == "final norm" else -(hidden + 2)
+    torch.testing.assert_close(out, want)
+    assert state.lm_head_input is None
+    assert int(state.step[0]) == (0 if launches == "none" else 1)
+
+
+@pytest.mark.parametrize("muse_draft", [False, True])
+@pytest.mark.parametrize("switch", [False, True])
+def test_the_drafts_config_switch_picks_the_monokernel_layer_class(
+    switch: bool, muse_draft: bool
+) -> None:
+    """With ``decode_monokernel`` on the draft's config (load_model_config
+    declares it on every draft's, True for the draft of a Muse Spark target
+    under --decode-monokernel) the draft builds its layers
+    from the monokernel class whatever its shape: a draft the kernels don't
+    serve then fails at packing and names why, never falls back silently."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.models import muse_spark_dflash2_monokernel as seam
+
+    shape = dict(seam.KERNEL_SHAPE)
+    if not muse_draft:
+        shape["num_hidden_layers"] = 3
+    config = PretrainedConfig(
+        **shape, dflash_config=dict(seam.KERNEL_DFLASH), decode_monokernel=switch
+    )
+    model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    torch.nn.Module.__init__(model)
+    model.config = config
+    expected = DFlash2MonokernelDecoderLayer if switch else DFlash2DecoderLayer
+    assert model.decoder_layer_cls is expected
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_a_draft_takes_the_decode_monokernels_only_for_a_target_they_serve(
+    switch: bool,
+) -> None:
+    """Under --decode-monokernel a DFlash2 draft of a Muse Spark target and the
+    MTP draft of a Qwen3.8 target get the switch; a Qwen3.8 target's DFlash2
+    draft and a Muse Spark target's other drafts keep their regular layers."""
+    from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
+
+    muse, dflash2 = ["MuseSparkForConditionalGeneration"], ["DFlash2DraftModel"]
+    mtp = ["Qwen4ExpForCausalLMNextN"]
+    for qwen in (["Qwen4ExpForCausalLM"], ["Qwen4ExpForConditionalGeneration"]):
+        assert draft_takes_decode_monokernel(switch, qwen, mtp) is switch
+        assert not draft_takes_decode_monokernel(switch, qwen, dflash2)
+    assert draft_takes_decode_monokernel(switch, muse, dflash2) is switch
+    assert not draft_takes_decode_monokernel(switch, muse, mtp)
+    assert not draft_takes_decode_monokernel(switch, [], dflash2)
+    assert not draft_takes_decode_monokernel(switch, muse, ["DFlashDraftModel"])
+    assert not draft_takes_decode_monokernel(switch, muse, ["LlamaForCausalLMEagle3"])
+    assert not draft_takes_decode_monokernel(switch, muse, [])
+
+
+@pytest.mark.parametrize("initial_rows", [0, 2])
+def test_draft_capture_does_not_replace_persistent_residual(monkeypatch, initial_rows):
+    model = DFlashDraftModel.__new__(DFlashDraftModel)
+    buffer = torch.full((initial_rows, 8), 3.0) if initial_rows else None
+    model._residual_buffer = buffer
+    # CPU tensors stand in for unavailable device graph capture.
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.dflash.is_current_stream_capturing",
+        lambda device: True,
+    )
+    residual = model._zeroed_residual(torch.ones(4, 8))
+    assert model._residual_buffer is buffer
+    assert residual.shape == (4, 8)
+    assert not residual.any()
+    if buffer is not None:
+        assert torch.all(buffer == 3)
+
+
+def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
+    """A live target update re-copies the head into the FP8 tensors the
+    candidate top-k and captured graphs hold."""
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        quantize_fp8_weight_rows,
+    )
+    from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
+        Fp8WeightOnlyConfig,
+    )
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(
+        320, 64, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    )
+    torch.manual_seed(16)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight) * 0.05)
+    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    torch.nn.Module.__init__(draft)
+    draft.quant_config = Fp8WeightOnlyConfig()
+    draft.fp8_head = None
+    target = torch.nn.Module()
+    target.lm_head = head
+    draft.copy_target_head_fp8(target)
+    q, scale = draft.fp8_head
+    with torch.no_grad():
+        head.weight.mul_(-2.0)
+
+    draft.copy_target_head_fp8(target)
+
+    expected_q, expected_scale = quantize_fp8_weight_rows(
+        head.weight[: int(head.shard_indices.num_org_elements)]
+    )
+    assert draft.fp8_head[0] is q and draft.fp8_head[1] is scale
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)
+
+
+class _GqaAttention(torch.nn.Module):
+    """A GQA draft attention's weights the stacked context write reads."""
+
+    def __init__(self, hidden: int, q_size: int, kv_size: int, seed: int) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.q_size, self.kv_size = q_size, kv_size
+        self.qkv_proj = torch.nn.Linear(hidden, q_size + 2 * kv_size, bias=False)
+        self.k_norm = torch.nn.RMSNorm(kv_size)
+        self.k_norm.weight.data.uniform_(0.5, 1.5)
+
+
+class _MlaAttention(torch.nn.Module):
+    """An MLA draft attention's weights the stacked context write reads."""
+
+    def __init__(self, hidden: int, q_lora: int, kv_width: int, seed: int) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.q_lora_rank = q_lora
+        self.fused_qkv_a_proj_with_mqa = torch.nn.Linear(
+            hidden, q_lora + kv_width, bias=False
+        )
+        self.kv_a_layernorm = torch.nn.RMSNorm(kv_width)
+        self.kv_a_layernorm.weight.data.uniform_(0.5, 1.5)
+
+
+@pytest.mark.parametrize("mla", [False, True])
+def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> None:
+    """A draft weight refresh rewrites the per-layer K|V weights; the update
+    hook copies them into the stacked tensors the fused write and its
+    captured graphs read."""
+    from tokenspeed.runtime.execution.drafter.dflash import (
+        _gqa_fused_kv_rows,
+        _mla_fused_kv_rows,
+    )
+
+    width = 12
+    layers = torch.nn.ModuleList()
+    for seed in range(3):
+        layer = torch.nn.Module()
+        layer.self_attn = (
+            _MlaAttention(16, 8, width, seed) if mla else _GqaAttention(16, 8, 6, seed)
+        )
+        layers.append(layer)
+
+    class _Runner:
+        model = torch.nn.Module()
+
+    _Runner.model.layers = layers
+    drafter = DFlash.__new__(DFlash)
+    drafter.draft_model_runner = _Runner()
+    drafter._fused_kv_enabled = True
+    drafter._fused_kv_is_mla = mla
+    drafter._fused_kv_layer_out_dim = width
+
+    def stacked_rows():
+        if mla:
+            weights, norms = _mla_fused_kv_rows(layers, width)
+            return torch.cat(weights).t().contiguous(), torch.stack(norms)
+        weights, norms = _gqa_fused_kv_rows(layers)
+        return torch.cat(weights).contiguous(), torch.stack(norms)
+
+    weight, norm = stacked_rows()
+    if mla:
+        drafter._fused_kv_flat_weight_t = weight
+    else:
+        drafter._fused_kv_flat_weight = weight
+    drafter._fused_kv_k_norm_weight = norm
+    with torch.no_grad():
+        for param in layers.parameters():
+            param.mul_(-2.0)
+
+    drafter.on_target_weights_updated()
+
+    expected_weight, expected_norm = stacked_rows()
+    kept = drafter._fused_kv_flat_weight_t if mla else drafter._fused_kv_flat_weight
+    assert kept is weight and drafter._fused_kv_k_norm_weight is norm
+    assert torch.equal(weight, expected_weight)
+    assert torch.equal(norm, expected_norm)

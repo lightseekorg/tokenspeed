@@ -27,65 +27,84 @@
 //! connected by a real collective mesh.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::CString,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Once,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Once, PoisonError,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pyo3::{prelude::*, types::PyDict};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, RequestStream, Routing,
 };
-use ts_collective::{Group, Listener, Mesh};
+use ts_collective::{Group, Listener, Mesh, Reduce};
 use ts_control::{
     batch_log::BatchLogConfig,
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, Subsystems,
+        LoopError, PrefillDelay, Ranks, Subsystems,
     },
-    grammar::{GrammarConfig, GrammarKey, Grammars},
+    grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
+    shared_l2::{PoolClient, PoolError},
+    startup,
     transport::EngineTransport,
 };
 use ts_l3::{
     monotonic_clock, Executor, ExecutorConfig, GroupLayout, HostBuffer, HostLayout, IoResult,
-    Namespace, Range, Store, StoreError,
+    MemoryStore, Namespace, Operation, Range, StorageCompletion, StorageKey, Store, StoreError,
 };
+use ts_metrics::{EngineLabels, EngineMetrics, Exporter, MetricsConfig};
 use ts_pd::{
-    BootstrapInfo, EmbeddingItem, EmbeddingReceiver, LandedItem, LandedRequest, PdError, PdEvent,
-    RemotePrefill, TransferPeer,
+    BootstrapInfo, EmbeddingItem, EmbeddingReceiver, LandedItem, LandedItems, PdError, PdEvent,
+    Received, RemotePrefill, TransferPeer, TransferPoll,
 };
 use ts_scheduler::{
-    CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, Scheduler,
+    profile, CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, Scheduler,
+    SharedL2AnswerView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2ProxyBlockView,
+    StorageKeyView,
 };
 use ts_wire::{
-    codec::Dict,
+    codec::{Dict, StrOrList},
     control::{
-        FlushCacheReqInput, IsSchedulerPausedReqInput, IsSleepingReqInput, PauseSchedulerReqInput,
-        ProfileReq, ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput,
-        ResumeSchedulerReqInput, UpdateWeightFromDiskReqInput, PROFILE_START,
+        FlushCacheReqInput, GetAdmissionReqInput, GetAdmissionReqOutput,
+        GetSharedPrefixPublicationReqInput, GetSharedPrefixPublicationReqOutput,
+        IsSchedulerPausedReqInput, IsSleepingReqInput, PauseSchedulerReqInput, ProfileReq,
+        ReleaseMemoryOccupationReqInput, ReloadForwardReqInput, ResumeMemoryOccupationReqInput,
+        ResumeSchedulerReqInput, UpdateWeightFromDiskReqInput,
+        UpdateWeightsFromDistributedReqInput, PROFILE_START,
     },
     multimodal::{Modality, MultimodalDataItem, MultimodalInputs},
     ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineRequest, SamplingParams,
     TokenizedGenerateReqInput, Value,
 };
 
+// The EPD tests' CPU stand-in for the transfer engine, shared so the serving
+// binary compiles it once.
+#[path = "../../ts-pd/src/tests_support.rs"]
+mod native;
+
 fn interpreter() {
     static START: Once = Once::new();
     START.call_once(|| {
         std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
-        ts_scheduler::register_builtin_module();
         Python::initialize();
         Python::attach(|py| {
-            ts_scheduler::alias_builtin_module(py).unwrap();
+            let module = ts_scheduler::python_module(py).unwrap();
+            py.import("sys")
+                .unwrap()
+                .getattr("modules")
+                .unwrap()
+                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", module)
+                .unwrap();
             let package = concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../../tokenspeed-scheduler/python"
@@ -111,13 +130,35 @@ enum Tiers {
     ForcedRetraction,
     /// A Host L2 tier that published prefixes are written back to.
     HostL2,
+    /// A Host L2 tier that what the Device evicts is written back to.
+    HostL2WriteBack,
+    /// `HostL2WriteBack` beside `ForcedRetraction`'s snapshot pool and
+    /// retractions, on 64 usable Full blocks, few enough that restores evict
+    /// cache.
+    HostL2WriteBackForcedRetraction,
     /// A Host L2 tier backed by an L3 store, which holds every prefix page
     /// a query asks for.
     L3,
+    /// A Host tier that is the proxy of a shared L2 pool.
+    SharedL2,
 }
 
-fn new_scheduler(tiers: Tiers, role: Role) -> Scheduler {
+/// The scheduler over `tiers` for `role`, its KV cache split over
+/// `kv_shard_count` shards: an LCM block then packs one Full block per
+/// shard, so the Device keeps 512 usable Full blocks (64 on
+/// `HostL2WriteBackForcedRetraction`) and a tier with Host pages 1024, the
+/// counts the tests' numbers rely on.
+fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
     interpreter();
+    let device_pages = setup.device_pages.unwrap_or(513);
+    let resident_requests = setup.resident_requests.unwrap_or(8);
+    let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
+    let forced_interval = setup.debug_force_retraction_interval.unwrap_or(3);
+    let policy = if setup.deferred_allocation {
+        "Deferred"
+    } else {
+        "Early"
+    };
     let role = match role {
         Role::Plain => "Fused",
         Role::Prefill => "P",
@@ -128,18 +169,47 @@ fn new_scheduler(tiers: Tiers, role: Role) -> Scheduler {
         Tiers::ForcedRetraction => {
             "cfg.num_snapshot_pages = 65\n\
              cfg.max_retracted_requests = 8\n\
-             cfg.debug_force_retraction_interval = 3"
+             cfg.debug_force_retraction_interval = forced_interval"
         }
-        Tiers::HostL2 => "cfg.disable_l2_cache = False\ncfg.num_host_pages = 1025",
+        Tiers::HostL2 => {
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough"
+        }
+        Tiers::HostL2WriteBack => {
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
+        }
+        Tiers::HostL2WriteBackForcedRetraction => {
+            "cfg.num_device_pages = 64 // cfg.cache_groups[0].shard_count + 1\n\
+             cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
+             cfg.num_snapshot_pages = 65\n\
+             cfg.max_retracted_requests = 8\n\
+             cfg.debug_force_retraction_interval = forced_interval"
+        }
         Tiers::L3 => {
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
              cfg.enable_l3_storage = True\n\
              cfg.storage_config = ts.StorageConfig(\n\
-                 8, 8, 64, 64, 1024, 1, 10**9, 10**9,\n\
-                 ts.StoragePressure(64, 2**40, 10**9),\n\
-                 ts.StoragePressure(32, 2**39, 5 * 10**8))"
+                 8, 8, storage_host_credits, 64, 1024, 1, 10**9, 10**9,\n\
+                 storage_pressure_high, storage_pressure_low)"
         }
+        Tiers::SharedL2 => {
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=2, max_keys_per_write=64)"
+        }
+    };
+    let l3_default_pressure = if setup.l3_default_pressure {
+        "True"
+    } else {
+        "False"
     };
     let code = format!(
         r#"
@@ -148,14 +218,31 @@ cfg = ts.SchedulerConfig()
 cfg.prefix_granularity = 16
 cfg.max_scheduled_tokens = {MAX_SCHEDULED_TOKENS}
 cfg.max_batch_size = 8
-cfg.num_device_pages = 513
+cfg.max_resident_requests = {resident_requests}
+cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
 cfg.num_snapshot_pages = 1
+forced_interval = {forced_interval}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
-                                        total_pages=513, attn_kind=ts.AttnKind.Full)]
+                                        total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
+                                        cache_blocks_per_lcm_block={kv_shard_count},
+                                        shard_count={kv_shard_count})]
 cfg.role = ts.SchedulerConfig.Role.{role}
+if cfg.role == ts.SchedulerConfig.Role.P:
+    cfg.decode_allocation_policy = ts.SchedulerConfig.DecodeAllocationPolicy.{policy}
 if cfg.role != ts.SchedulerConfig.Role.Fused:
     cfg.cache_groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix
+storage_host_credits = min(64, {host_blocks} // {kv_shard_count})
+if {l3_default_pressure}:
+    storage_pressure_high = ts.StoragePressure(8, 256 * 1024 * 1024, 500_000)
+    storage_pressure_low = ts.StoragePressure(4, 128 * 1024 * 1024, 250_000)
+else:
+    storage_pressure_high = ts.StoragePressure(64, 2**40, 10**9)
+    storage_pressure_low = ts.StoragePressure(32, 2**39, 5 * 10**8)
 {tiers}
+if cfg.num_host_pages > 1:
+    cfg.num_host_pages = {host_blocks} // {kv_shard_count} + 1
+if cfg.num_host_pages > 1 or cfg.num_snapshot_pages > 1:
+    cfg.host_group_packing = [{kv_shard_count}]
 result = ts.Scheduler(cfg)
 "#
     );
@@ -229,18 +316,52 @@ type NgramRow = (i64, Vec<i32>);
 /// budget is still running when the test acts on it.
 const FORWARD_TIME: Duration = Duration::from_millis(1);
 
+/// One plan as a rank ran it: the cache-event polls before it, its
+/// forward's request ids and its cache ops.
+type ExecutedPlan = (usize, Vec<String>, Vec<CacheOpView>);
+
+/// One prefill row as a rank ran it: its plan's index, its request and the
+/// prefix it started behind.
+type PrefillRow = (usize, String, i32);
+
 /// Stands in for the device: results are ready when the forward returns,
-/// and a cache op is acknowledged on the first poll after it ran.
+/// and a cache op is acknowledged once, on the first poll after it ran or
+/// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    /// Metadata replies must precede the next device dispatch.
+    required_demote_ack: Option<Arc<Mutex<Vec<ControlOutput>>>>,
+    /// Exported gauges checked against the actual dispatch.
+    metrics_dir: Option<PathBuf>,
+    /// Every data-plane admission must already have a fresh identity.
+    last_admission: u64,
+    /// This rank; PD names it as a sender of a request's KV.
+    rank: usize,
     /// Tokens generated per request so far.
     generated: HashMap<String, i32>,
     /// Each released request with the tokens it was given.
     released: Arc<Mutex<Vec<(String, i32)>>>,
-    /// Every cache op run, in order.
-    cache_ops: Arc<Mutex<Vec<CacheOpKind>>>,
-    /// Cache ops run and not acknowledged yet.
-    unacknowledged: Vec<CacheOpView>,
+    /// Every plan run, in order.
+    plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    /// Every prefill row's request ID and matching prefix length.
+    prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
+    /// Cache ops run and not acknowledged yet, in the order they ran, each
+    /// with the polls it still waits.
+    unacknowledged: Vec<(usize, CacheOpView)>,
+    /// The polls a cache op waits after the first one before it is
+    /// acknowledged.
+    ack_polls: usize,
+    /// The replay polls a retirement waits after the first, or disabled.
+    replay_ack_polls: Option<usize>,
+    replay_pending: VecDeque<(u64, usize)>,
+    replay_completed: u64,
+    /// Cache-event polls so far.
+    polls: usize,
+    /// While closed, a poll acknowledges nothing.
+    ack_gate: Arc<Gate>,
+    /// Every acknowledgment sent, in order: the poll that sent it, its kind
+    /// and op id.
+    acknowledged: Arc<Mutex<Vec<(usize, CacheEventKind, u32)>>>,
     /// Idle forwards run for attention-DP peers.
     idle_forwards: Arc<Mutex<usize>>,
     /// A pipeline stage before the last: it samples nothing meaningful.
@@ -257,24 +378,73 @@ struct FakeDevice {
     landed: Arc<Mutex<Vec<Landing>>>,
     /// Control operations the device ran, in order.
     device_ops: Arc<Mutex<Vec<String>>>,
+    /// Version identities seen by the fake weight loader, in execution order.
+    weight_load_versions: Arc<Mutex<Vec<Option<String>>>>,
+    /// Results published after the control plane's all-rank agreement.
+    weight_commits: Arc<Mutex<Vec<bool>>>,
+    /// Inject a local loading failure while other ranks succeed.
+    fail_weight_update: bool,
+    /// A test-only device callback after the stand-in loader executes.
+    weight_update_hook: Option<fn(&ControlRequest)>,
+    /// The rank's load prerequisites refuse (weights released, KV still
+    /// resident); a test clears it before retrying.
+    weight_load_refused: Arc<AtomicBool>,
+    /// Model a discard-policy prerequisite on one rank.
+    discard_memory: bool,
+    /// Inject a device error after release was admitted.
+    fail_memory_release: bool,
+    /// Inject a device error after wake was admitted.
+    fail_memory_resume: bool,
+    /// Count prerequisite checks while a queued load yields to cache I/O.
+    weight_load_checks: Arc<AtomicUsize>,
     /// EPLB: this rank's EP rank, which skews the load it counts.
     ep_rank: usize,
     /// EPLB: the placement the experts sit in, as the routing tables say.
     placement: Arc<Mutex<Vec<Vec<i32>>>>,
+    /// The forwards committed so far.
+    commits: Arc<Mutex<usize>>,
+    /// Each prefill row run: its plan's index, its request and the prefix
+    /// it started behind.
+    prefixes: Arc<Mutex<Vec<PrefillRow>>>,
     /// EPLB: every chunk applied, with its layers' rows.
     applied: Applied,
-    /// EPD: requests whose landed embeddings were published, in order.
+    /// EPD: requests admitted once their embeddings were received, in order.
     epd_admitted: Arc<Mutex<Vec<String>>>,
+    /// Available device capacity for an embedding reservation, in rows.
+    epd_available_rows: Option<i64>,
+    /// EPD: the data-plane calls in the order they ran.
+    epd_log: Arc<Mutex<Vec<EpdCall>>>,
     /// EPD: receive slots published and not yet reported copied out.
     epd_copying: Vec<usize>,
     /// EPD: slots reported copied out.
     epd_released: Arc<Mutex<Vec<usize>>>,
     /// Grammar: each constrained request's matcher handle.
     grammars: HashMap<String, u64>,
+    /// The requests among them whose matcher is a thinking budget.
+    thinking: HashSet<String>,
 }
 
 /// EPLB chunks applied: their layers and those layers' new rows.
 type Applied = Arc<Mutex<Vec<(Vec<usize>, Vec<Vec<i32>>)>>>;
+
+/// EPD: one data-plane call, in the order the fake device ran it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EpdCall {
+    Publish {
+        rid: String,
+        indices: Vec<usize>,
+    },
+    /// A round with nothing landed still publishes, to settle the pending
+    /// draft round at the same point on every rank.
+    PublishNothing,
+    Rebuild {
+        rid: String,
+        indices: Vec<usize>,
+    },
+    Release {
+        slots: Vec<usize>,
+    },
+}
 
 /// The toy vocabulary's grammar settings (`ts-grammar`'s fixture: a, b, {, },
 /// ", x, :, ",", and the stop token 8).
@@ -288,6 +458,7 @@ fn toy_grammars() -> Grammars {
         any_whitespace: true,
         compile_timeout: Duration::from_secs(30),
         max_retries: 2,
+        json_framing: None,
     })
     .unwrap()
 }
@@ -317,38 +488,128 @@ fn lowest_allowed(handle: u64) -> i32 {
         .expect("some token is allowed")
 }
 
+/// The toy vocabulary's thinking markers: ids inside its nine tokens.
+const THINK_OPEN: i32 = 7;
+const THINK_CLOSE: i32 = 8;
+
+/// A reasoning parser with markers [`THINK_OPEN`] and [`THINK_CLOSE`].
+fn thinking_markers() -> ReasoningGrammar {
+    ReasoningGrammar {
+        continues: String::new(),
+        may_open: String::new(),
+        schema_slot: String::new(),
+        bounded: None,
+        budget_slot: String::new(),
+        markers: Some((THINK_OPEN, THINK_CLOSE)),
+        implicit_closer: vec![],
+        boundary: None,
+    }
+}
+
+/// The lowest token the matcher behind `handle` allows other than `avoid`,
+/// or `avoid` when it is the only one.
+#[allow(unsafe_code)]
+fn lowest_allowed_but_not(handle: u64, avoid: i32) -> i32 {
+    let entries: HashMap<&str, usize> = ts_grammar::table::entries().into_iter().collect();
+    // SAFETY: the entries' own addresses, with their signatures.
+    let fill = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(u64, usize, i64, i64, i32) -> i32>(
+            entries["fill_bitmask"],
+        )
+    };
+    let mut bitmask = [0i32; 1];
+    assert_eq!(fill(handle, bitmask.as_mut_ptr() as usize, 1, 1, 0), 0);
+    (0..9)
+        .find(|&token| token != avoid && bitmask[0] >> token & 1 == 1)
+        .or_else(|| (0..9).find(|&token| bitmask[0] >> token & 1 == 1))
+        .expect("some token is allowed")
+}
+
 /// A D-role landing: the drafter candidates and the slot made ready.
 type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
 
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
 struct Wire {
+    /// Decode registrations that carried an embedding readiness proof, by rank.
+    ready_routes: Vec<(usize, u64, String)>,
     rooms: HashMap<u64, WireRoom>,
+    /// How many attention-TP ranks the prefill engine has; each sends its
+    /// part of a request's KV.
+    prefill_ranks: usize,
 }
 
 #[derive(Default)]
 struct WireRoom {
+    /// One-shot observation made while the transport is polling this room.
+    on_poll: Option<Box<dyn FnOnce() + Send>>,
     /// The decode engine connected to the room.
     decode_registered: bool,
     /// The decode engine admitted the pages, in this slot.
     preallocated: Option<i32>,
     /// The prefill engine sent the KV and this first token.
     sent: Option<i32>,
+    /// The prefill ranks that sent their part of the KV.
+    sent_by: Vec<usize>,
     /// The transfer breaks.
     fails: bool,
+    /// The transfer breaks on this prefill rank alone.
+    fails_on_prefill_rank: Option<usize>,
+    /// Cancellation was requested; the peer must still acknowledge retirement.
+    cancel_pending: bool,
+    /// Keep the cancellation acknowledgment pending, as an in-flight write does.
+    hold_cancel: bool,
+    /// The decode engine admits the pages once the prefill engine dispatched
+    /// a forward of this room's prompt.
+    preallocated_once_dispatched: bool,
 }
 
 /// A stand-in transfer peer over a [`Wire`]: a transfer advances as soon as
-/// both engines' devices did their part.
+/// both engines' devices did their part, as every rank of the replica sees
+/// it.
 struct FakePeer {
     role: Role,
+    rank: usize,
     wire: Arc<Mutex<Wire>>,
-    /// Tracked requests: rid, room, bootstrapped.
-    tracked: Vec<(String, u64, bool)>,
+    /// Deferred prefill waits only for its destination, not for bootstrap.
+    deferred: bool,
+    /// Tracked requests: rid, room, bootstrapped, failure reported.
+    tracked: Vec<(String, u64, bool, bool)>,
 }
 
 impl TransferPeer for FakePeer {
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
+        if let Some(version) = version {
+            self.wire
+                .lock()
+                .unwrap()
+                .ready_routes
+                .push((self.rank, bootstrap.room, version));
+        }
+        self.register(rid, bootstrap)
+    }
+
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        if self.tracked.iter().any(|(id, ..)| id == rid) {
+            return Err(PdError::Peer(format!(
+                "request {rid} is already registered with the transfer peer"
+            )));
+        }
+        if let Some((existing, ..)) = self
+            .tracked
+            .iter()
+            .find(|(_, room, ..)| *room == bootstrap.room)
+        {
+            return Err(PdError::Peer(format!(
+                "bootstrap room {} for request {rid} is already active for request {existing}",
+                bootstrap.room
+            )));
+        }
         if self.role == Role::Decode {
             self.wire
                 .lock()
@@ -358,127 +619,299 @@ impl TransferPeer for FakePeer {
                 .or_default()
                 .decode_registered = true;
         }
-        self.tracked.push((rid.to_owned(), bootstrap.room, false));
+        self.tracked
+            .push((rid.to_owned(), bootstrap.room, false, false));
         Ok(())
     }
 
-    fn poll(&mut self, _mesh: &mut Mesh, _replica: &Group) -> Result<Vec<PdEvent>, PdError> {
+    /// As `ts-pd`'s peers poll: each rank reads its view of every tracked
+    /// transfer, the replica agrees on the least advanced one, and the
+    /// agreed state is acted on. The wire is unlocked while the replica
+    /// agrees: the other ranks lock it to read their own views first.
+    fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
+        if self.tracked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (role, rank) = (self.role, self.rank);
+        let polls: Vec<i64> = {
+            let mut wire = self.wire.lock().unwrap();
+            let prefill_ranks = wire.prefill_ranks;
+            self.tracked
+                .iter()
+                .flat_map(|(_, room, bootstrapped, _)| {
+                    let room = wire.rooms.entry(*room).or_default();
+                    if let Some(observe) = room.on_poll.take() {
+                        observe();
+                    }
+                    let poll = if room.fails
+                        || room.cancel_pending
+                        || (role == Role::Prefill && room.fails_on_prefill_rank == Some(rank))
+                    {
+                        TransferPoll::Failed
+                    } else if !*bootstrapped {
+                        let connected = match role {
+                            Role::Prefill => room.preallocated.is_some(),
+                            _ => room.decode_registered,
+                        };
+                        if connected {
+                            TransferPoll::Bootstrapped
+                        } else {
+                            TransferPoll::Bootstrapping
+                        }
+                    } else {
+                        // The KV left this prefill rank, or arrived from
+                        // every one.
+                        let sent = room.preallocated.is_some()
+                            && match role {
+                                Role::Prefill => room.sent_by.contains(&rank),
+                                _ => room.sent_by.len() == prefill_ranks,
+                            };
+                        if sent {
+                            TransferPoll::Success
+                        } else {
+                            TransferPoll::Bootstrapped
+                        }
+                    };
+                    // Retirement must agree too: hold_cancel can change
+                    // between ranks polling the shared wire.
+                    [poll as i64, i64::from(!room.hold_cancel)]
+                })
+                .collect()
+        };
+        let agreed = if replica.size() > 1 {
+            mesh.all_reduce(replica, &polls, Reduce::Min)?
+        } else {
+            polls
+        };
+
         let mut wire = self.wire.lock().unwrap();
         let mut events = Vec::new();
-        let role = self.role;
-        self.tracked.retain_mut(|(rid, room, bootstrapped)| {
-            let room = wire.rooms.entry(*room).or_default();
-            if room.fails {
-                events.push(PdEvent::Failed(rid.clone()));
-                return false;
-            }
-            let connected = match role {
-                Role::Prefill => room.preallocated.is_some(),
-                _ => room.decode_registered,
-            };
-            if !*bootstrapped {
-                if connected {
-                    *bootstrapped = true;
-                    events.push(PdEvent::Bootstrapped(rid.clone()));
+        let mut agreed = agreed.chunks_exact(2);
+        let deferred = self.deferred && role == Role::Prefill;
+        self.tracked
+            .retain_mut(|(rid, room, bootstrapped, failed)| {
+                let state = agreed.next().expect("one state per tracked request");
+                let (poll, retired) = (state[0], state[1]);
+                let room = wire.rooms.entry(*room).or_default();
+                match TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed) {
+                    TransferPoll::Failed => {
+                        // Failure ends the output before held writes retire.
+                        room.fails = true;
+                        if !*failed {
+                            events.push(PdEvent::Failed(rid.clone()));
+                            *failed = true;
+                        }
+                        if retired == 0 {
+                            true
+                        } else {
+                            events.push(PdEvent::Stopped(rid.clone()));
+                            false
+                        }
+                    }
+                    TransferPoll::Bootstrapped if !*bootstrapped => {
+                        *bootstrapped = true;
+                        events.push(if deferred {
+                            PdEvent::DestinationReady(rid.clone())
+                        } else {
+                            PdEvent::Bootstrapped(rid.clone())
+                        });
+                        true
+                    }
+                    TransferPoll::Success => {
+                        events.push(match role {
+                            Role::Prefill => PdEvent::Succeeded(rid.clone()),
+                            _ => PdEvent::RemotePrefillDone(RemotePrefill {
+                                bootstrap_topk_row: None,
+                                rid: rid.clone(),
+                                bootstrap_token: room.sent.expect("sent with the KV"),
+                                kv_ready_at: (
+                                    std::time::SystemTime::now(),
+                                    std::time::Instant::now(),
+                                ),
+                                cached_tokens: 0,
+                                bootstrap_logprob: None,
+                                spec_candidate_ids: None,
+                                request_pool_index: room
+                                    .preallocated
+                                    .expect("admitted before the KV moved"),
+                            }),
+                        });
+                        false
+                    }
+                    _ => true,
                 }
-                return true;
-            }
-            let Some(token) = room.sent else {
-                return true;
-            };
-            events.push(match role {
-                Role::Prefill => PdEvent::Succeeded(rid.clone()),
-                _ => PdEvent::RemotePrefillDone(RemotePrefill {
-                    rid: rid.clone(),
-                    bootstrap_token: token,
-                    cached_tokens: 0,
-                    bootstrap_logprob: None,
-                    spec_candidate_ids: None,
-                    request_pool_index: room.preallocated.expect("admitted before the KV moved"),
-                }),
             });
-            false
-        });
         Ok(events)
     }
 
-    fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
+    fn record_usage(
+        &mut self,
+        _rid: &str,
+        _cached_tokens: i64,
+        _bootstrap_logprob: Option<f64>,
+        _bootstrap_topk_row: Option<&[u8]>,
+    ) {
+    }
 
     fn has_in_flight(&self) -> bool {
         !self.tracked.is_empty()
     }
 
+    fn has_room(&self, room: u64) -> bool {
+        self.tracked.iter().any(|(_, tracked, ..)| *tracked == room)
+    }
+
     fn abort_room(&mut self, _: &str, _: u64) {}
+
+    fn cancel(&mut self, rid: &str) {
+        if let Some((_, room, ..)) = self.tracked.iter().find(|(id, ..)| id == rid) {
+            self.wire
+                .lock()
+                .unwrap()
+                .rooms
+                .entry(*room)
+                .or_default()
+                .cancel_pending = true;
+        }
+    }
 }
 
-/// EPD: a `lost-*` request's receive fails at its second poll, a `slow-*`
-/// one's lands after a hundred; the others' land after three polls, one more
-/// on each later rank. Each landed item takes one slot of eight.
+/// EPD: one staged request as the fake receiver tracks it.
+struct FakeStaged {
+    rid: String,
+    items: Vec<EmbeddingItem>,
+    polls: usize,
+    /// Whether each item's rows were already handed to the data plane.
+    handed: Vec<bool>,
+}
+
+impl FakeStaged {
+    fn landed(&self) -> bool {
+        self.handed.iter().all(|&handed| handed)
+    }
+}
+
+/// EPD: a `lost-*` request's receive fails at its second poll; a `flip-*`
+/// request's items land in opposite orders on the two ranks, and the request
+/// completes earlier on the later rank; every other request's items land
+/// after three polls, one more on each later rank. An item is handed over as
+/// it lands, one per free slot, so a request with more items than the pool
+/// has slots recycles them across rounds.
 struct FakeReceiver {
     rank: usize,
-    staged: Vec<(String, Vec<EmbeddingItem>, usize)>,
+    staged: Vec<FakeStaged>,
     free: Vec<usize>,
     awaiting: Vec<usize>,
+    /// No request's polls advance until this many are staged.
+    hold_until_staged: usize,
+    /// Set once enough requests were staged: later polls keep advancing
+    /// after the first of them settles out.
+    started: bool,
+    /// Whether this rank receives only its share of an item's rows.
+    shards: bool,
 }
 
 impl EmbeddingReceiver for FakeReceiver {
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]) {
         assert!(!items.is_empty());
-        self.staged.push((rid.to_owned(), items.to_vec(), 0));
+        self.staged.push(FakeStaged {
+            rid: rid.to_owned(),
+            items: items.to_vec(),
+            polls: 0,
+            handed: vec![false; items.len()],
+        });
     }
 
-    fn poll(&mut self) -> Vec<i64> {
-        let rank = self.rank;
-        self.staged
-            .iter_mut()
-            .map(|(rid, _, polls)| {
-                *polls += 1;
-                let landed_at = if rid.starts_with("lost") {
-                    return i64::from(*polls < 2);
-                } else if rid.starts_with("slow") {
-                    100
-                } else {
-                    3 + rank
-                };
-                if *polls >= landed_at {
+    fn poll(&mut self) -> Received {
+        let Self {
+            rank,
+            staged,
+            free,
+            awaiting,
+            hold_until_staged,
+            started,
+            ..
+        } = self;
+        let mut codes = Vec::with_capacity(staged.len());
+        let mut landed = Vec::new();
+        let mut failures = Vec::with_capacity(staged.len());
+        // Sticky: once the batch is staged, requests that settle out must
+        // not freeze the ones still receiving.
+        *started |= staged.len() >= *hold_until_staged;
+        let running = *started;
+        for entry in staged.iter_mut() {
+            if !running {
+                codes.push(1);
+                failures.push(None);
+                continue;
+            }
+            entry.polls += 1;
+            if entry.rid.starts_with("lost") {
+                let lost = entry.polls < 2;
+                codes.push(i64::from(lost));
+                failures.push((!lost).then(|| "the fake receive failed".to_owned()));
+                continue;
+            }
+            // A `flip-*` request's items land on separate polls, in opposite
+            // order on the two ranks, and the request completes earlier on
+            // rank 1: a rank's own completion order differs from its peer's
+            // without depending on when the request was staged.
+            let flipped = entry.rid.starts_with("flip");
+            let item_landed_at = |index: usize| {
+                if !flipped {
+                    3 + *rank
+                } else if *rank == 0 {
+                    if index == 0 {
+                        6
+                    } else {
+                        2
+                    }
+                } else if index == 0 {
                     2
                 } else {
-                    1
+                    3
                 }
-            })
-            .collect()
+            };
+            let mut newly = Vec::new();
+            for (index, item) in entry.items.iter().enumerate() {
+                if entry.handed[index] || free.is_empty() || entry.polls < item_landed_at(index) {
+                    continue;
+                }
+                let slot = free.pop().expect("a free slot");
+                awaiting.push(slot);
+                entry.handed[index] = true;
+                newly.push(LandedItem {
+                    index: item.index,
+                    slot: Some(slot),
+                    row_start: 0,
+                    row_count: item.rows,
+                    rows: item.rows,
+                });
+            }
+            if !newly.is_empty() {
+                landed.push(LandedItems {
+                    rid: entry.rid.clone(),
+                    items: newly,
+                });
+            }
+            codes.push(if entry.landed() { 2 } else { 1 });
+            failures.push(None);
+        }
+        Received {
+            codes,
+            landed,
+            failures,
+        }
     }
 
-    fn settle(&mut self, codes: &[i64]) -> Vec<LandedRequest> {
+    fn settle(&mut self, codes: &[i64]) {
         assert_eq!(codes.len(), self.staged.len());
-        let mut landed = Vec::new();
-        let mut kept = Vec::new();
-        for ((rid, items, polls), &code) in self.staged.drain(..).zip(codes) {
-            match code {
-                2 => landed.push(LandedRequest {
-                    rid,
-                    items: items
-                        .into_iter()
-                        .map(|item| {
-                            let slot = self.free.pop().expect("a free slot");
-                            self.awaiting.push(slot);
-                            LandedItem {
-                                index: item.index,
-                                slot: Some(slot),
-                                row_start: 0,
-                                row_count: item.rows,
-                                rows: item.rows,
-                                sharded: false,
-                            }
-                        })
-                        .collect(),
-                }),
-                1 => kept.push((rid, items, polls)),
-                _ => {}
-            }
-        }
-        self.staged = kept;
-        landed
+        self.staged = std::mem::take(&mut self.staged)
+            .into_iter()
+            .zip(codes)
+            .filter(|(_, &code)| code == 1)
+            .map(|(staged, _)| staged)
+            .collect();
     }
 
     fn release(&mut self, slots: &[usize]) {
@@ -491,6 +924,14 @@ impl EmbeddingReceiver for FakeReceiver {
     fn awaiting_release(&self) -> bool {
         !self.awaiting.is_empty()
     }
+
+    fn shards(&self) -> bool {
+        self.shards
+    }
+
+    fn copies_pending(&self) -> bool {
+        !self.awaiting.is_empty()
+    }
 }
 
 impl DataPlane for FakeDevice {
@@ -498,6 +939,9 @@ impl DataPlane for FakeDevice {
 
     fn admit(&mut self, requests: &[Admission]) -> Result<(), DataPlaneError> {
         for request in requests {
+            assert!(request.state.admission > self.last_admission);
+            assert_eq!(request.spec.admission_id, request.state.admission);
+            self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
             if let Some(bootstrap) = &request.bootstrap {
                 self.rooms.insert(request.rid.clone(), bootstrap.room);
@@ -511,7 +955,32 @@ impl DataPlane for FakeDevice {
         plan: ExecutionPlan,
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<ForwardResult>, DataPlaneError> {
+        if let Some(replies) = self.required_demote_ack.take() {
+            let replies = replies.lock().unwrap();
+            assert!(
+                matches!(replies.as_slice(),
+                [ControlOutput::DemoteSessions(session), ControlOutput::DemoteCacheGroups(group)]
+                if session.success && group.success),
+                "metadata ACKs must arrive before dispatching the next forward"
+            );
+        }
+        if let Some(id) = dispatch.retirement_id {
+            self.replay_pending
+                .push_back((id, self.replay_ack_polls.unwrap()));
+        }
         let forward = dispatch.forward;
+        if let Some(directory) = &self.metrics_dir {
+            let gauges = exported_gauges(directory);
+            assert_eq!(
+                gauges["tokenspeed:num_requests_running"],
+                forward.map_or(0, |batch| batch.request_ids.len()) as f64,
+                "RunningBS must count only the dispatched requests"
+            );
+            assert!(
+                gauges["tokenspeed:num_requests_waiting"]
+                    >= gauges["tokenspeed:num_decode_ready_waiting_reqs"]
+            );
+        }
         if let Some(windows) = dispatch.ngram {
             let mut seen = self.ngram.lock().unwrap();
             seen.extend(
@@ -536,13 +1005,23 @@ impl DataPlane for FakeDevice {
             *self.idle_forwards.lock().unwrap() += 1;
         }
         let ops = plan.cache_ops();
-        self.cache_ops
-            .lock()
-            .unwrap()
-            .extend(ops.iter().map(|op| op.kind));
-        self.unacknowledged.extend(ops);
+        self.plans.lock().unwrap().push((
+            self.polls,
+            forward.map_or_else(Vec::new, |batch| batch.request_ids.clone()),
+            ops.clone(),
+        ));
+        self.unacknowledged
+            .extend(ops.into_iter().map(|op| (self.ack_polls, op)));
         if let Some(wire) = &self.wire {
             let mut wire = wire.lock().unwrap();
+            for rid in forward.iter().flat_map(|batch| &batch.request_ids) {
+                if let Some(room) = self.rooms.get(rid) {
+                    let room = wire.rooms.entry(*room).or_default();
+                    if room.preallocated_once_dispatched {
+                        room.preallocated.get_or_insert(1);
+                    }
+                }
+            }
             if let Some(admitted) = plan.remote_prefill() {
                 for (rid, &slot) in admitted
                     .request_ids
@@ -557,14 +1036,29 @@ impl DataPlane for FakeDevice {
             if let Some(prompts) = plan.remote_decode() {
                 for rid in &prompts.request_ids {
                     let first = 1000 + self.generated[rid] - 1;
-                    wire.rooms.entry(self.rooms[rid]).or_default().sent = Some(first);
+                    let room = wire.rooms.entry(self.rooms[rid]).or_default();
+                    room.sent = Some(first);
+                    room.sent_by.push(self.rank);
                 }
             }
         }
         let Some(batch) = forward else {
             return Ok(None);
         };
+        self.prefill_prefixes.lock().unwrap().extend(
+            batch.request_ids[..batch.num_extends]
+                .iter()
+                .cloned()
+                .zip(batch.extend_prefix_lens.iter().copied()),
+        );
         thread::sleep(FORWARD_TIME);
+        let plan_index = self.plans.lock().unwrap().len() - 1;
+        self.prefixes.lock().unwrap().extend(
+            batch.request_ids[..batch.num_extends]
+                .iter()
+                .zip(&batch.extend_prefix_lens)
+                .map(|(rid, &prefix)| (plan_index, rid.clone(), prefix)),
+        );
         let mut result = ForwardResult::default();
         for (i, rid) in batch.request_ids.iter().enumerate() {
             let mid_chunk = i < batch.num_extends
@@ -576,8 +1070,13 @@ impl DataPlane for FakeDevice {
                 0
             } else if let Some(&handle) = self.grammars.get(rid) {
                 // A constrained request samples the lowest token its grammar
-                // allows, read through the entries the data plane uses.
-                lowest_allowed(handle)
+                // allows, read through the entries the data plane uses; a
+                // thinking budget avoids its closer until the mask forces it.
+                if self.thinking.contains(rid) {
+                    lowest_allowed_but_not(handle, THINK_CLOSE)
+                } else {
+                    lowest_allowed(handle)
+                }
             } else {
                 let generated = self.generated.entry(rid.clone()).or_default();
                 *generated += 1;
@@ -602,19 +1101,33 @@ impl DataPlane for FakeDevice {
     }
 
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        *self.commits.lock().unwrap() += 1;
         Ok(pending)
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
+        self.polls += 1;
         let mut events = Vec::new();
-        for op in self.unacknowledged.drain(..) {
+        if !*self.ack_gate.open.lock().unwrap() {
+            return Ok(events);
+        }
+        for (polls_left, op) in std::mem::take(&mut self.unacknowledged) {
+            if polls_left > 0 {
+                self.unacknowledged.push((polls_left - 1, op));
+                continue;
+            }
             let kind = match op.kind {
                 CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
                 CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
                 CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
                 CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                CacheOpKind::StateCommit => CacheEventKind::StateCommitDone,
                 kind => return Err(DataPlaneError(format!("no fake for {kind:?}"))),
             };
+            self.acknowledged
+                .lock()
+                .unwrap()
+                .push((self.polls, kind, op.op_id));
             events.push(CacheEvent {
                 kind,
                 op_id: op.op_id,
@@ -623,7 +1136,33 @@ impl DataPlane for FakeDevice {
         Ok(events)
     }
 
-    fn release(&mut self, rids: &[String]) -> Result<(), DataPlaneError> {
+    fn replay_retirement_enabled(&self) -> bool {
+        self.replay_ack_polls.is_some()
+    }
+
+    fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        for (_, polls_left) in &mut self.replay_pending {
+            *polls_left = polls_left.saturating_sub(1);
+        }
+        while self
+            .replay_pending
+            .front()
+            .is_some_and(|(_, polls)| *polls == 0)
+        {
+            self.replay_completed = self.replay_pending.pop_front().unwrap().0;
+        }
+        Ok(self.replay_completed)
+    }
+
+    fn release(
+        &mut self,
+        rids: &[String],
+        retirement_id: Option<u64>,
+    ) -> Result<(), DataPlaneError> {
+        if let Some(id) = retirement_id {
+            self.replay_pending
+                .push_back((id, self.replay_ack_polls.unwrap()));
+        }
         let mut released = self.released.lock().unwrap();
         for rid in rids {
             let generated = self
@@ -652,9 +1191,32 @@ impl DataPlane for FakeDevice {
         Ok(())
     }
 
+    fn check_weight_update(
+        &mut self,
+        _op: &ControlRequest,
+    ) -> Result<(bool, String), DataPlaneError> {
+        self.weight_load_checks.fetch_add(1, Ordering::SeqCst);
+        let refused = self.weight_load_refused.load(Ordering::SeqCst);
+        Ok((!refused, "local load prerequisite".to_owned()))
+    }
+
     fn update_weights(&mut self, op: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
         self.device_ops.lock().unwrap().push(op.tag().to_owned());
-        Ok((true, "applied".to_owned()))
+        let version = match op {
+            ControlRequest::UpdateWeightFromDisk(request) => request.weight_version.clone(),
+            ControlRequest::UpdateWeightsFromDistributed(request) => request.weight_version.clone(),
+            _ => None,
+        };
+        self.weight_load_versions.lock().unwrap().push(version);
+        if let Some(hook) = self.weight_update_hook {
+            hook(op);
+        }
+        Ok((!self.fail_weight_update, "applied".to_owned()))
+    }
+
+    fn commit_weight_update(&mut self, success: bool) -> Result<(), DataPlaneError> {
+        self.weight_commits.lock().unwrap().push(success);
+        Ok(())
     }
 
     fn profile(&mut self, request: &ProfileReq) -> Result<(bool, String), DataPlaneError> {
@@ -665,12 +1227,40 @@ impl DataPlane for FakeDevice {
         Ok((true, "Succeeded".to_owned()))
     }
 
+    fn check_memory_transition(
+        &mut self,
+        tags: &[String],
+        release: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        if self.discard_memory {
+            if release && tags == ["weights"] {
+                return Ok((false, "release KV before discarding weights".to_owned()));
+            }
+            if !release
+                && tags.iter().any(|tag| tag == "kv_cache")
+                && self.weight_commits.lock().unwrap().last() != Some(&true)
+            {
+                return Ok((false, "weights have not been committed".to_owned()));
+            }
+        }
+        Ok((true, String::new()))
+    }
+
     fn release_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         self.device_ops
             .lock()
             .unwrap()
             .push(format!("release {}", tags.join(",")));
-        Ok(())
+        if self.fail_memory_release {
+            Err(DataPlaneError("injected memory release failure".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reload_forward(&mut self, op: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
+        self.device_ops.lock().unwrap().push(op.tag().to_owned());
+        Ok((!self.fail_weight_update, "reloaded".to_owned()))
     }
 
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
@@ -678,6 +1268,18 @@ impl DataPlane for FakeDevice {
             .lock()
             .unwrap()
             .push(format!("resume {}", tags.join(",")));
+        if self.fail_memory_resume {
+            Err(DataPlaneError("injected memory resume failure".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
+        self.device_ops
+            .lock()
+            .unwrap()
+            .push("finish memory resume".to_owned());
         Ok(())
     }
 
@@ -685,17 +1287,45 @@ impl DataPlane for FakeDevice {
         &mut self,
         grammars: &[(String, u64, Vec<i32>)],
     ) -> Result<(), DataPlaneError> {
-        for (rid, handle, _) in grammars {
+        for (rid, handle, stops) in grammars {
             self.grammars.insert(rid.clone(), *handle);
+            // This fake tells a budget by its empty stop list; the real data
+            // plane does not need to.
+            if stops.is_empty() {
+                self.thinking.insert(rid.clone());
+            }
         }
         Ok(())
     }
 
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_reserve(&mut self, _admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        Ok(self
+            .epd_available_rows
+            .is_none_or(|available| rows.iter().sum::<i64>() <= available))
+    }
+
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
+        if landed.is_empty() {
+            self.epd_log.lock().unwrap().push(EpdCall::PublishNothing);
+        }
         for request in landed {
-            self.epd_admitted.lock().unwrap().push(request.rid.clone());
+            self.epd_log.lock().unwrap().push(EpdCall::Publish {
+                rid: request.rid.clone(),
+                indices: request.items.iter().map(|item| item.index).collect(),
+            });
             self.epd_copying
                 .extend(request.items.iter().filter_map(|item| item.slot));
+        }
+        Ok(())
+    }
+
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        for (rid, indices) in requests {
+            self.epd_log.lock().unwrap().push(EpdCall::Rebuild {
+                rid: rid.clone(),
+                indices: indices.clone(),
+            });
+            self.epd_admitted.lock().unwrap().push(rid.clone());
         }
         Ok(())
     }
@@ -703,15 +1333,19 @@ impl DataPlane for FakeDevice {
     /// The published rows are copied out by the next query.
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
         let slots = std::mem::take(&mut self.epd_copying);
+        if !slots.is_empty() {
+            self.epd_log.lock().unwrap().push(EpdCall::Release {
+                slots: slots.clone(),
+            });
+        }
         self.epd_released.lock().unwrap().extend(&slots);
         Ok(slots)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn snapshot_expert_load(&mut self) -> Result<(Vec<Vec<i64>>, Vec<Vec<i32>>), DataPlaneError> {
+    fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
         let placement = self.placement.lock().unwrap().clone();
         // Expert 0 is hot, more so on rank 0's tokens.
-        let counts = placement
+        let counts: Vec<Vec<i64>> = placement
             .iter()
             .map(|row| {
                 row.iter()
@@ -725,7 +1359,26 @@ impl DataPlane for FakeDevice {
                     .collect()
             })
             .collect();
-        Ok((counts, placement))
+        let logical = counts
+            .iter()
+            .zip(&placement)
+            .map(|(counts, map)| {
+                let mut row = vec![0; 4];
+                for (&n, &e) in counts.iter().zip(map) {
+                    row[e as usize] += n;
+                }
+                row
+            })
+            .collect();
+        Ok((counts, placement, logical))
+    }
+
+    fn set_expert_recording(&mut self, enabled: bool) -> Result<(), DataPlaneError> {
+        self.device_ops
+            .lock()
+            .unwrap()
+            .push(format!("record {enabled}"));
+        Ok(())
     }
 
     fn apply_expert_placement(
@@ -734,6 +1387,10 @@ impl DataPlane for FakeDevice {
         rows: &[Vec<i32>],
         _: &[SlotMoves],
     ) -> Result<(), DataPlaneError> {
+        self.device_ops
+            .lock()
+            .unwrap()
+            .push("apply expert chunk".into());
         let mut placement = self.placement.lock().unwrap();
         for (&layer, row) in layer_ids.iter().zip(rows) {
             placement[layer] = row.clone();
@@ -758,7 +1415,7 @@ fn ipc(name: &str) -> String {
     )
 }
 
-/// A latch a store's queries wait on.
+/// A latch a store's queries wait on, or a device's cache acknowledgments.
 #[derive(Default)]
 struct Gate {
     open: Mutex<bool>,
@@ -787,6 +1444,23 @@ impl Gate {
     }
 }
 
+/// A remote store shared by the ranks, with observable namespace contents.
+#[derive(Default)]
+struct StorageProbe {
+    memory: Arc<MemoryStore>,
+    queries: Mutex<Vec<(Vec<String>, Vec<bool>)>>,
+    puts: Mutex<Vec<Vec<String>>>,
+    put_results: Mutex<Vec<bool>>,
+    get_keys: Mutex<Vec<Vec<String>>>,
+    removed: Mutex<Vec<String>>,
+    remove_fails: AtomicBool,
+    closed: AtomicBool,
+    /// A failed PUT's source retirement, or normal memory-store writes.
+    failed_put_retirement: Mutex<Option<bool>>,
+    /// Keep a native PUT active until the test permits its return.
+    put_gate: Option<Arc<Gate>>,
+}
+
 /// The L3 store behind one rank's executor (`Tiers::L3`): it holds every key
 /// a query asks for, once `gate` lets the query through; a get lands its
 /// leading `landed` keys (every key when `None`) and a put stores
@@ -796,6 +1470,7 @@ struct ScriptedStore {
     gate: Arc<Gate>,
     queries: Arc<Mutex<usize>>,
     gets: Arc<Mutex<usize>>,
+    probe: Option<Arc<StorageProbe>>,
 }
 
 impl Store for ScriptedStore {
@@ -806,16 +1481,29 @@ impl Store for ScriptedStore {
     fn batch_exists(&self, keys: &[String]) -> Result<Vec<bool>, StoreError> {
         *self.queries.lock().unwrap() += 1;
         self.gate.pass();
+        if let Some(probe) = &self.probe {
+            let exists = probe.memory.batch_exists(keys)?;
+            probe
+                .queries
+                .lock()
+                .unwrap()
+                .push((keys.to_vec(), exists.clone()));
+            return Ok(exists);
+        }
         Ok(vec![true; keys.len()])
     }
 
     fn batch_get_into(
         &self,
         keys: &[String],
-        _: HostBuffer,
-        _: &[Range],
+        host: HostBuffer,
+        ranges: &[Range],
     ) -> Result<IoResult, StoreError> {
         *self.gets.lock().unwrap() += 1;
+        if let Some(probe) = &self.probe {
+            probe.get_keys.lock().unwrap().push(keys.to_vec());
+            return probe.memory.batch_get_into(keys, host, ranges);
+        }
         let landed = self.landed.unwrap_or(keys.len());
         Ok(IoResult {
             success: (0..keys.len()).map(|key| key < landed).collect(),
@@ -827,9 +1515,26 @@ impl Store for ScriptedStore {
     fn batch_put_from(
         &self,
         keys: &[String],
-        _: HostBuffer,
-        _: &[Range],
+        host: HostBuffer,
+        ranges: &[Range],
     ) -> Result<IoResult, StoreError> {
+        if let Some(probe) = &self.probe {
+            probe.puts.lock().unwrap().push(keys.to_vec());
+            if let Some(gate) = &probe.put_gate {
+                gate.pass();
+            }
+            if let Some(retired) = *probe.failed_put_retirement.lock().unwrap() {
+                probe.put_results.lock().unwrap().push(retired);
+                return Ok(IoResult {
+                    success: vec![false; keys.len()],
+                    retired,
+                    object_failures: vec![false; keys.len()],
+                });
+            }
+            let result = probe.memory.batch_put_from(keys, host, ranges)?;
+            probe.put_results.lock().unwrap().push(result.retired);
+            return Ok(result);
+        }
         Ok(IoResult {
             success: vec![true; keys.len()],
             retired: true,
@@ -837,33 +1542,48 @@ impl Store for ScriptedStore {
         })
     }
 
-    fn remove_by_prefix(&self, _: &str) -> bool {
+    fn remove_by_prefix(&self, prefix: &str) -> bool {
+        if let Some(probe) = &self.probe {
+            probe.removed.lock().unwrap().push(prefix.to_owned());
+            return !probe.remove_fails.load(Ordering::SeqCst)
+                && probe.memory.remove_by_prefix(prefix);
+        }
         true
     }
 
-    fn close(&self) {}
+    fn close(&self) {
+        if let Some(probe) = &self.probe {
+            probe.closed.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// `Tiers::L3`'s Host pool: the scheduler's 1024 Host pages, one 8-byte
-/// block each, owned by every rank.
-fn l3_layout(rank: usize) -> HostLayout {
+/// block each, dealt among `shards` owners as the scheduler addresses them.
+fn l3_layout(rank: usize, shards: usize, host_blocks: usize) -> HostLayout {
     HostLayout {
         groups: vec![GroupLayout {
             packing: 1,
             block_bytes: 8,
-            shard_count: 1,
+            shard_count: shards,
         }],
         lcm_block_bytes: 8,
-        num_lcm_blocks: 1024,
-        owner_rank: 0,
+        num_lcm_blocks: host_blocks / shards,
+        owner_rank: rank % shards,
         tp_rank: rank,
     }
 }
 
 /// One rank's L3 executor over `store` and a pool of its own, which lives
 /// for the process.
-fn l3_executor(store: ScriptedStore, rank: usize) -> Executor {
-    let layout = l3_layout(rank);
+fn l3_executor(
+    store: ScriptedStore,
+    rank: usize,
+    shards: usize,
+    host_blocks: usize,
+    clear_cache_drain_timeout: Duration,
+) -> Executor {
+    let layout = l3_layout(rank, shards, host_blocks);
     let pool: &'static mut [u8] = vec![0_u8; layout.bytes()].leak();
     Executor::start(
         Box::new(store),
@@ -885,16 +1605,157 @@ fn l3_executor(store: ScriptedStore, rank: usize) -> Executor {
             write_workers: 1,
             failure_threshold: 1,
             recovery_interval: Duration::from_secs(30),
+            clear_cache_drain_timeout,
         },
         monotonic_clock(),
     )
 }
 
+fn storage_put(op_id: u64, hash: &str, host_block: i32) -> Operation {
+    Operation::Put {
+        op_id,
+        keys: vec![StorageKey {
+            group: 0,
+            content_hash: hash.to_owned(),
+            page_offset: 0,
+        }],
+        host_blocks: vec![host_block],
+    }
+}
+
+fn wait_for_storage(executor: &Executor, count: usize) -> Vec<StorageCompletion> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut completions = Vec::new();
+    while completions.len() < count {
+        assert!(std::time::Instant::now() < deadline, "{completions:?}");
+        completions.extend(executor.poll().completions);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(completions.len(), count, "{completions:?}");
+    completions
+}
+
+#[test]
+fn put_cancellation_retires_queued_work_but_waits_for_running_native_io() {
+    let gate = Gate::closed();
+    // A failed assertion still releases the stand-in native call before
+    // the executor closes; cancellation itself must never release it.
+    struct Release(Arc<Gate>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let probe = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let mut executor = l3_executor(
+        ScriptedStore {
+            landed: None,
+            gate: Gate::opened(),
+            queries: Arc::default(),
+            gets: Arc::default(),
+            probe: Some(probe.clone()),
+        },
+        0,
+        1,
+        1024,
+        Duration::from_millis(500),
+    );
+    let _release = Release(gate.clone());
+    executor.submit(&[storage_put(1, "running", 1)]).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while probe.puts.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    executor
+        .submit(&[
+            storage_put(2, "queued", 2),
+            Operation::Cancel { op_id: 2 },
+            Operation::Cancel { op_id: 1 },
+        ])
+        .unwrap();
+    let queued = wait_for_storage(&executor, 1).remove(0);
+    assert_eq!(queued.op_id, 2);
+    assert_eq!(queued.success, [false]);
+    assert!(queued.retired);
+    assert_eq!(queued.object_failures, [false]);
+    assert_eq!(probe.puts.lock().unwrap().len(), 1);
+    assert!(executor.poll().completions.is_empty());
+    assert!(!executor.is_idle());
+    assert!(!executor.delete_namespace());
+    assert!(executor.set_weight_version("v2").is_err());
+    assert!(probe.memory.keys().is_empty());
+
+    gate.open();
+    let running = wait_for_storage(&executor, 1).remove(0);
+    assert_eq!(running.op_id, 1);
+    // Cancel cannot retract a native PUT's successful remote publication.
+    // The scheduler must discard its own receipt when abandoning that PUT.
+    assert_eq!(running.success, [true]);
+    assert!(running.retired);
+    assert_eq!(probe.memory.keys().len(), 1);
+    assert_eq!(probe.puts.lock().unwrap().len(), 1);
+    assert!(executor.is_idle());
+    executor.set_weight_version("v2").unwrap();
+    executor.close(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn cancelling_a_running_put_does_not_turn_unknown_source_retirement_into_safety() {
+    let gate = Gate::closed();
+    let probe = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        failed_put_retirement: Mutex::new(Some(false)),
+        ..StorageProbe::default()
+    });
+    let mut executor = l3_executor(
+        ScriptedStore {
+            landed: None,
+            gate: Gate::opened(),
+            queries: Arc::default(),
+            gets: Arc::default(),
+            probe: Some(probe.clone()),
+        },
+        0,
+        1,
+        1024,
+        Duration::from_millis(500),
+    );
+    executor.submit(&[storage_put(1, "unknown", 1)]).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while probe.puts.lock().unwrap().is_empty() {
+        if std::time::Instant::now() >= deadline {
+            gate.open();
+            panic!("the PUT never reached native I/O");
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    executor.submit(&[Operation::Cancel { op_id: 1 }]).unwrap();
+    assert!(executor.poll().completions.is_empty());
+    gate.open();
+    let completion = wait_for_storage(&executor, 1).remove(0);
+    assert_eq!(completion.success, [false]);
+    assert!(!completion.retired);
+    assert!(executor.snapshot().unsafe_io);
+    assert!(!executor.is_idle());
+    assert!(!executor.delete_namespace());
+    assert!(executor.set_weight_version("v2").is_err());
+    assert!(executor.close(Duration::from_secs(2)).is_err());
+}
+
 /// What a test reads back from one rank.
 struct Rank {
     thread: Option<thread::JoinHandle<()>>,
+    scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
-    cache_ops: Arc<Mutex<Vec<CacheOpKind>>>,
+    plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    /// What the rank's cache acknowledgments wait on.
+    ack_gate: Arc<Gate>,
+    /// The rank's cache acknowledgments: poll, kind, op id.
+    acknowledged: Arc<Mutex<Vec<(usize, CacheEventKind, u32)>>>,
     idle_forwards: Arc<Mutex<usize>>,
     ngram: Arc<Mutex<Vec<NgramRow>>>,
     history: Arc<Mutex<Vec<HistorySeed>>>,
@@ -905,8 +1766,17 @@ struct Rank {
     storage_gate: Arc<Gate>,
     landed: Arc<Mutex<Vec<Landing>>>,
     device_ops: Arc<Mutex<Vec<String>>>,
+    weight_load_versions: Arc<Mutex<Vec<Option<String>>>>,
+    weight_commits: Arc<Mutex<Vec<bool>>>,
+    weight_load_refused: Arc<AtomicBool>,
+    weight_load_checks: Arc<AtomicUsize>,
+    /// Every rank's own control results, including non-frontend mirrors.
+    control_replies: Arc<Mutex<Vec<ControlOutput>>>,
+    /// Recent receive wait arguments on this rank's frontend.
+    frontend_waits: Arc<Mutex<VecDeque<Option<Duration>>>>,
     applied: Applied,
     epd_admitted: Arc<Mutex<Vec<String>>>,
+    epd_log: Arc<Mutex<Vec<EpdCall>>>,
     epd_released: Arc<Mutex<Vec<usize>>>,
 }
 
@@ -917,8 +1787,14 @@ enum Layout {
     Single,
     /// One scheduler mirrored on this many attention-TP ranks.
     Tp(usize),
+    /// One scheduler mirrored on this many attention-TP ranks (the first
+    /// count), its KV cache split over this many shards (the second).
+    TpKvp(usize, usize),
     /// This many attention-DP ranks, one scheduler and frontend each.
     Dp(usize),
+    /// One scheduler and frontend per attention-DP replica, with its plan
+    /// mirrored on each of the replica's attention-TP ranks.
+    TpDp { tp: usize, dp: usize },
     /// One scheduler mirrored on this many pipeline stages; the last samples.
     Pp(usize),
 }
@@ -927,6 +1803,41 @@ struct Engine {
     client: EngineClient,
     stop: Arc<AtomicBool>,
     ranks: Vec<Rank>,
+    replica_size: usize,
+}
+
+/// Observe each mirror's control result before its normal frontend decides
+/// whether to send it to the client. The non-owner ranks have no transport.
+struct ObservedFrontend<F> {
+    inner: F,
+    replies: Arc<Mutex<Vec<ControlOutput>>>,
+    waits: Arc<Mutex<VecDeque<Option<Duration>>>>,
+}
+
+impl<F: Frontend> Frontend for ObservedFrontend<F> {
+    fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        {
+            let mut waits = self.waits.lock().unwrap();
+            if waits.len() == 16 {
+                waits.pop_front();
+            }
+            waits.push_back(wait);
+        }
+        self.inner.receive(wait)
+    }
+
+    fn closed(&self) -> bool {
+        self.inner.closed()
+    }
+
+    fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
+        self.inner.send(outputs, load);
+    }
+
+    fn reply(&mut self, output: ControlOutput) {
+        self.replies.lock().unwrap().push(output.clone());
+        self.inner.reply(output);
+    }
 }
 
 impl Engine {
@@ -942,11 +1853,12 @@ impl Engine {
 
     fn cache_ops(&self, kind: CacheOpKind) -> usize {
         self.ranks[0]
-            .cache_ops
+            .plans
             .lock()
             .unwrap()
             .iter()
-            .filter(|seen| **seen == kind)
+            .flat_map(|(_, _, ops)| ops)
+            .filter(|op| op.kind == kind)
             .count()
     }
 
@@ -975,12 +1887,18 @@ impl Engine {
                 .collect()
         };
         for _ in 0..500 {
-            let first = rids(0);
-            if (1..self.ranks.len()).all(|rank| rids(rank) == first) {
+            if (0..self.ranks.len())
+                .step_by(self.replica_size)
+                .all(|first| {
+                    let expected = rids(first);
+                    (first + 1..first + self.replica_size).all(|rank| rids(rank) == expected)
+                })
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        panic!("mirrored ranks did not release the same requests");
     }
 }
 
@@ -1026,7 +1944,9 @@ fn eplb_config(ep_size: usize, ep_rank: usize) -> EplbConfig {
             num_groups: None,
             num_nodes: 1,
         },
+        draft_specs: None,
         rebalance_num_iterations: 4,
+        window_size: 4,
         layers_per_chunk: 1,
         algorithm: Algorithm::Deepseek,
         commit_delay_forwards: 3,
@@ -1043,6 +1963,22 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    /// A separate metrics directory for each rank.
+    metrics_dir: Option<PathBuf>,
+    /// Resident slots; decode can hold more requests than it forwards.
+    resident_requests: Option<usize>,
+    /// The fake device exposes the collective NCCL sleep region.
+    nccl_suspendable: bool,
+    /// Override the ingress context limit to exercise native capacity errors.
+    context_limit: Option<i64>,
+    /// Override the Device pool size for capacity-pressure scenarios.
+    device_pages: Option<usize>,
+    /// Batch prefill in windows, with pressure checks for fresh admissions.
+    prefill_delay: Option<PrefillDelay>,
+    /// PD, prefill: admit without waiting for the decode allocation.
+    deferred_allocation: bool,
+    /// Override periodic debug retraction when a test requires a snapshot.
+    debug_force_retraction_interval: Option<i32>,
     /// Predecessors Engram reads per token.
     ngram_context_len: usize,
     /// PD: the engine's role and its peer's wire.
@@ -1050,9 +1986,27 @@ struct Setup {
     /// The expert rebalance's settings per (ranks, rank).
     eplb: Option<fn(usize, usize) -> EplbConfig>,
     /// An EPD prefill node.
-    epd_prefill: bool,
+    epd_receive_enabled: bool,
+    epd_admission: Option<(usize, Duration)>,
+    epd_available_rows: Option<i64>,
+    /// Real embedding receivers for native transfer lifecycle tests.
+    epd_receivers: Option<Arc<Mutex<Vec<Option<ts_pd::epd::receiver::Receiver>>>>>,
+    /// EPD (`epd_receive_enabled`): the fake receive pool's slots; eight
+    /// when unset.
+    epd_slots: Option<usize>,
+    /// EPD (`epd_receive_enabled`): hold every request's polls until this
+    /// many are staged, so a test's requests start together however the
+    /// frontend batched them; one when unset.
+    epd_hold_until_staged: Option<usize>,
+    /// EPD (`epd_receive_enabled`): whether the fake prefill rank receives
+    /// only its share of an item's rows, so a rebuild is needed; true when
+    /// unset.
+    epd_shards: Option<bool>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
+    /// A thinking budget enforced with the toy vocabulary's markers
+    /// ([`THINK_OPEN`], [`THINK_CLOSE`]).
+    thinking_budget: bool,
     /// Grammar (`Setup::grammar`): the compile timeouts each rank recorded
     /// for [`TIMED_OUT_GRAMMAR`] before serving.
     grammar_timeouts: Option<fn(usize) -> u32>,
@@ -1060,20 +2014,74 @@ struct Setup {
     logprobs: bool,
     /// The model reads request token history.
     request_token_history: bool,
+    request_token_history_lookback: Option<usize>,
     /// L3 (`Tiers::L3`): the leading keys of a get that land on each rank;
     /// all of them when unset.
     l3_landed_keys: Option<fn(usize) -> usize>,
     /// L3: the stores' queries wait until the test opens their gates.
     l3_held_queries: bool,
+    /// L3: real in-memory objects and controllable remote cache failures.
+    l3_store: Option<Arc<StorageProbe>>,
+    /// L3: distinct backend outcomes on individual owners of a replica.
+    l3_stores: Vec<Arc<StorageProbe>>,
+    /// L3: bound the Host cache for eviction-driven cold reads.
+    l3_host_blocks: Option<usize>,
+    /// L3: exercise production queue/age watermarks instead of broad test limits.
+    l3_default_pressure: bool,
+    /// L3: budget for healthy native work before clear isolates its buffers.
+    l3_clear_cache_drain_timeout: Option<Duration>,
+    /// L3: optional owner-specific budgets for agreement coverage.
+    l3_clear_cache_drain_timeouts: Vec<Duration>,
+    /// The polls each rank's cache ops wait after the first before they are
+    /// acknowledged; none when unset.
+    cache_ack_polls: Option<fn(usize) -> usize>,
+    /// The devices acknowledge no cache op until the test opens their gates.
+    held_cache_acks: bool,
+    /// Give only this rank a write-through Host cache to exercise a
+    /// rank-local finish store with a real scheduler.
+    host_l2_rank: Option<usize>,
+    /// Polls each rank waits to complete recurrent State retirement.
+    replay_ack_polls: Option<fn(usize) -> usize>,
+    /// A rank whose device refuses a weight load.
+    weight_update_failure_rank: Option<usize>,
+    /// A test-only callback for real host failures after the device load.
+    weight_update_hook: Option<fn(&ControlRequest)>,
+    /// The ranks whose load prerequisites refuse until the test clears them.
+    weight_load_refused: Option<fn(usize) -> bool>,
+    /// A rank with discard-policy preflight requirements.
+    discard_memory_rank: Option<usize>,
+    /// Agree memory transitions across ranks that share device work.
+    replica_memory_transitions: bool,
+    /// Advertise the Ascend graph region beside the shared KV arena.
+    ascend_graph: bool,
+    backup_device_kv: bool,
+    /// A rank that fails after memory release begins.
+    memory_release_failure_rank: Option<usize>,
+    /// A rank that fails after memory resume begins.
+    memory_resume_failure_rank: Option<usize>,
+    /// The requests each engine serves itself before its frontend attaches,
+    /// [`STARTUP_OUTPUT_TOKENS`] each.
+    startup: Vec<startup::Phase>,
+    /// A shared L2 pool (`Tiers::SharedL2`): what the rank's client talks
+    /// to.
+    pool: Option<Arc<Mutex<FakePool>>>,
+    /// Receives the scheduler the loop runs over, as a peer servicer holds
+    /// it.
+    scheduler: Option<Arc<Mutex<Option<SharedScheduler>>>>,
 }
+
+type SharedScheduler = Arc<parking_lot::Mutex<Scheduler>>;
+
+const STARTUP_OUTPUT_TOKENS: usize = 3;
 
 impl Layout {
     /// Ranks, attention-TP ranks per replica, and engines.
     fn sizes(self) -> (usize, usize, usize) {
         match self {
             Layout::Single => (1, 1, 1),
-            Layout::Tp(size) | Layout::Pp(size) => (size, size, 1),
+            Layout::Tp(size) | Layout::TpKvp(size, _) | Layout::Pp(size) => (size, size, 1),
             Layout::Dp(size) => (size, 1, size),
+            Layout::TpDp { tp, dp } => (tp * dp, tp, dp),
         }
     }
 }
@@ -1081,38 +2089,57 @@ impl Layout {
 /// The loop's settings for `setup`.
 fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopConfig {
     let pd = setup.pd.as_ref();
+    let kv_total_pages = setup.device_pages.map_or(512, |pages| pages as i64 - 1);
+    let mut memory_regions = vec!["kv_cache".to_owned(), "weights".to_owned()];
+    if setup.nccl_suspendable {
+        memory_regions.push("nccl".to_owned());
+    }
+    if setup.ascend_graph {
+        memory_regions.push("acl_graph".to_owned());
+    }
     LoopConfig {
         in_flight_depth,
         limits: IngressLimits {
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
-            max_model_len: 4096,
+            top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
+            max_model_len: setup.context_limit.unwrap_or(4096),
             max_req_input_len: 4000,
             enable_output_logprobs: setup.logprobs,
             requires_bootstrap: pd.is_some(),
-            multimodal: setup.epd_prefill,
+            multimodal: setup.epd_receive_enabled || setup.epd_admission.is_some(),
             grammar: setup.grammar,
+            reasoning: None,
+            reasoning_usage: setup.thinking_budget.then(thinking_markers),
             logprobs: LogprobServability {
+                full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
+                blockwise_logprob_order: false,
                 pipeline_parallel: pipeline,
                 disaggregated: pd.is_some(),
                 lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: pd.is_none_or(|pd| pd.role != Role::Decode),
             },
         },
-        kv_total_pages: 512,
+        kv_total_pages,
+        kv_token_capacity: kv_total_pages * 16,
         ngram_context_len: setup.ngram_context_len,
         request_token_history: setup.request_token_history,
+        request_token_history_lookback: setup.request_token_history_lookback,
         controls: ControlConfig {
+            backup_device_kv: setup.backup_device_kv,
             memory_saver: true,
-            memory_regions: vec!["kv_cache".to_owned(), "weights".to_owned()],
-            l3_weight_version: None,
+            replica_memory_transitions: setup.replica_memory_transitions,
+            memory_regions,
+            shared_weight_version: (setup.l3_store.is_some() || !setup.l3_stores.is_empty())
+                .then(|| "v1".to_owned()),
+            allow_reload_forward: true,
         },
         batch_log: BatchLogConfig {
             enabled: true,
             decode_log_interval: 40,
-            num_total_pages: 512,
+            num_total_pages: kv_total_pages,
             spec_num_steps: 0,
             dp_rank: 0,
             disaggregated: pd.is_some(),
@@ -1120,10 +2147,12 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             log_spec_accept_lengths: false,
         },
         kv_events: false,
-        epd_prefill: setup.epd_prefill,
+        epd_receive_enabled: setup.epd_receive_enabled,
+        epd_admission: setup.epd_admission,
         // The fake device fills bitmasks from the committed matcher state,
         // as the eager path does.
         eager_grammar: setup.grammar,
+        prefill_delay: setup.prefill_delay,
     }
 }
 
@@ -1137,6 +2166,7 @@ struct RankSpec {
     setup: Setup,
     mesh_listener: Listener,
     addresses: Vec<String>,
+    scheduler_observer: Option<Arc<Mutex<Option<SharedScheduler>>>>,
 }
 
 /// Connect `spec`'s rank to the others, build its loop over `device`,
@@ -1157,36 +2187,72 @@ fn run_rank<F: Frontend>(
         setup,
         mesh_listener,
         addresses,
+        scheduler_observer,
     } = spec;
     let (world, tp_size, num_engines) = layout.sizes();
     let mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
     let tp_first = rank / tp_size * tp_size;
     let replica = Group::new(1, (tp_first..tp_first + tp_size).collect(), rank).unwrap();
     let dp = (num_engines > 1).then(|| Group::new(0, (0..world).collect(), rank).unwrap());
-    let frontend = frontend();
+    let role = setup.pd.as_ref().map_or(Role::Plain, |pd| pd.role);
+    let kv_shard_count = match layout {
+        Layout::TpKvp(_, shards) => shards,
+        _ => 1,
+    };
+    let tiers = if setup.host_l2_rank == Some(rank) {
+        Tiers::HostL2
+    } else {
+        tiers
+    };
+    let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
+        tiers,
+        role,
+        kv_shard_count,
+        &setup,
+    )));
     let Setup {
+        metrics_dir,
         pd,
         eplb,
         grammar,
         grammar_timeouts,
-        epd_prefill,
+        epd_receive_enabled,
+        epd_receivers,
+        epd_slots,
+        epd_hold_until_staged,
+        epd_shards,
+        startup,
+        pool,
+        scheduler: scheduler_handle,
+        deferred_allocation,
         ..
     } = setup;
-    let role = pd.as_ref().map_or(Role::Plain, |pd| pd.role);
+    let pool = pool.map(|pool| {
+        Box::new(FakePoolClient {
+            pool,
+            plans: device.plans.clone(),
+            commits: device.commits.clone(),
+        }) as Box<dyn PoolClient + Send>
+    });
     let outputs = OutputProcessor::new(
         None,
         1,
         None,
         role,
+        false,
         FinishLog {
             enabled: true,
             request_stats: true,
         },
+        metrics_dir.is_some(),
+        None,
     );
     let transfer = pd.map(|pd| {
         Box::new(FakePeer {
             role: pd.role,
+            rank,
             wire: pd.wire,
+            deferred: deferred_allocation,
             tracked: Vec::new(),
         }) as Box<dyn TransferPeer + Send>
     });
@@ -1203,24 +2269,59 @@ fn run_rank<F: Frontend>(
         dp,
         ep,
     };
+    // Attached once the startup requests ran, as the host does.
+    if let Some(handle) = scheduler_handle {
+        *handle.lock().unwrap() = Some(scheduler.clone());
+    }
+    if let Some(handle) = scheduler_observer {
+        *handle.lock().unwrap() = Some(scheduler.clone());
+    }
     let mut event_loop = EventLoop::new(
-        new_scheduler(tiers, role),
+        scheduler,
         device,
-        frontend,
+        None,
         outputs,
         config,
         ranks,
         Subsystems {
             transfer,
-            embeddings: epd_prefill.then(|| {
-                Box::new(FakeReceiver {
-                    rank,
-                    staged: Vec::new(),
-                    free: (0..8).collect(),
-                    awaiting: Vec::new(),
-                }) as Box<dyn EmbeddingReceiver + Send>
+            // Only an EPD prefill node's first pipeline stage receives; a
+            // later stage holds the same requests but agrees with the first's
+            // decision and owns no publisher. A lifecycle test may hand in
+            // real receivers instead of the fake.
+            embeddings: (epd_receive_enabled && (!matches!(layout, Layout::Pp(_)) || rank == 0))
+                .then(|| {
+                    if let Some(receivers) = &epd_receivers {
+                        return Box::new(receivers.lock().unwrap()[rank].take().unwrap())
+                            as Box<dyn EmbeddingReceiver + Send>;
+                    }
+                    Box::new(FakeReceiver {
+                        rank,
+                        staged: Vec::new(),
+                        free: (0..epd_slots.unwrap_or(8)).collect(),
+                        awaiting: Vec::new(),
+                        hold_until_staged: epd_hold_until_staged.unwrap_or(1),
+                        started: false,
+                        shards: epd_shards.unwrap_or(true),
+                    }) as Box<dyn EmbeddingReceiver + Send>
+                }),
+            metrics: metrics_dir.map(|directory| {
+                let directory = directory.join(rank.to_string());
+                std::fs::create_dir_all(&directory).unwrap();
+                let exporter = Exporter::new(&MetricsConfig {
+                    prometheus_dir: Some(directory),
+                    relay_endpoint: None,
+                })
+                .unwrap();
+                EngineMetrics::new(
+                    &exporter,
+                    &EngineLabels {
+                        model_name: "metrics-test".into(),
+                        app_key: String::new(),
+                        dp_rank: rank as i64,
+                    },
+                )
             }),
-            metrics: None,
             kv_events: None,
             eplb: eplb.map(|config| Controller::new(config(world, rank)).unwrap()),
             grammars: grammar.then(|| {
@@ -1235,9 +2336,30 @@ fn run_rank<F: Frontend>(
                 grammars
             }),
             l3_metrics: None,
-            l3: store.map(|store| l3_executor(store, rank)),
+            l3: store.map(|store| {
+                l3_executor(
+                    store,
+                    rank % tp_size,
+                    kv_shard_count,
+                    setup.l3_host_blocks.unwrap_or(1024),
+                    setup
+                        .l3_clear_cache_drain_timeouts
+                        .get(rank)
+                        .copied()
+                        .or(setup.l3_clear_cache_drain_timeout)
+                        .unwrap_or(Duration::from_millis(500)),
+                )
+            }),
+            disk: None,
+            disk_metrics: None,
+            shared_l2: pool,
+            peer: None,
         },
     );
+    if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
+        return Ok(());
+    }
+    *event_loop.frontend_mut() = Some(frontend());
     event_loop.run(stop)
 }
 
@@ -1245,9 +2367,33 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        epd_available_rows: setup.epd_available_rows,
+        metrics_dir: setup
+            .metrics_dir
+            .as_ref()
+            .map(|dir| dir.join(rank.to_string())),
+        last_admission: 0,
+        rank,
+        ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
+        replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
+        ack_gate: if setup.held_cache_acks {
+            Gate::closed()
+        } else {
+            Gate::opened()
+        },
         placeholder_stage: matches!(layout, Layout::Pp(_)) && rank + 1 < world,
         wire: setup.pd.as_ref().map(|pd| pd.wire.clone()),
         ep_rank: rank,
+        fail_weight_update: setup.weight_update_failure_rank == Some(rank),
+        weight_update_hook: setup.weight_update_hook,
+        weight_load_refused: Arc::new(AtomicBool::new(
+            setup
+                .weight_load_refused
+                .is_some_and(|refused| refused(rank)),
+        )),
+        discard_memory: setup.discard_memory_rank == Some(rank),
+        fail_memory_release: setup.memory_release_failure_rank == Some(rank),
+        fail_memory_resume: setup.memory_resume_failure_rank == Some(rank),
         // The trivial initial placement: slot p holds expert p % 4.
         placement: Arc::new(Mutex::new(vec![vec![0, 1, 2, 3, 0, 1]; 2])),
         ..Default::default()
@@ -1305,11 +2451,19 @@ async fn start_ranks_with(
                 gate: storage_gate.clone(),
                 queries: Arc::new(Mutex::new(0)),
                 gets: Arc::new(Mutex::new(0)),
+                probe: setup
+                    .l3_stores
+                    .get(rank)
+                    .cloned()
+                    .or_else(|| setup.l3_store.clone()),
             });
             let handle = Rank {
                 thread: None,
+                scheduler: Arc::default(),
                 released: device.released.clone(),
-                cache_ops: device.cache_ops.clone(),
+                plans: device.plans.clone(),
+                ack_gate: device.ack_gate.clone(),
+                acknowledged: device.acknowledged.clone(),
                 idle_forwards: device.idle_forwards.clone(),
                 ngram: device.ngram.clone(),
                 history: device.history.clone(),
@@ -1322,10 +2476,19 @@ async fn start_ranks_with(
                 storage_gate,
                 landed: device.landed.clone(),
                 device_ops: device.device_ops.clone(),
+                weight_load_versions: device.weight_load_versions.clone(),
+                weight_commits: device.weight_commits.clone(),
+                weight_load_refused: device.weight_load_refused.clone(),
+                weight_load_checks: device.weight_load_checks.clone(),
+                control_replies: Arc::default(),
+                frontend_waits: Arc::default(),
                 applied: device.applied.clone(),
                 epd_admitted: device.epd_admitted.clone(),
+                epd_log: device.epd_log.clone(),
                 epd_released: device.epd_released.clone(),
             };
+            let control_replies = handle.control_replies.clone();
+            let frontend_waits = handle.frontend_waits.clone();
             let spec = RankSpec {
                 rank,
                 layout,
@@ -1334,20 +2497,25 @@ async fn start_ranks_with(
                 setup: setup.clone(),
                 mesh_listener,
                 addresses: addresses.clone(),
+                scheduler_observer: Some(handle.scheduler.clone()),
             };
             let (handshake, stop) = (handshake.clone(), stop.clone());
             let thread = thread::spawn(move || {
                 // The TP group's first member owns the frontend; each
                 // attention-DP rank is its own engine.
-                let frontend = || {
-                    (rank % tp_size == 0).then(|| {
+                let frontend = || ObservedFrontend {
+                    replies: control_replies,
+                    waits: frontend_waits,
+                    inner: (rank % tp_size == 0).then(|| {
                         let engine_index = (rank / tp_size) as u16;
-                        let ready = EngineCoreReadyResponse {
+                        let mut ready = EngineCoreReadyResponse {
                             max_model_len: 4096,
                             data_parallel_size: num_engines as i64,
                             data_parallel_rank: i64::from(engine_index),
                             ..Default::default()
                         };
+                        // As `ts-host` registers a scheduler.
+                        ready.declare_scheduler();
                         EngineTransport::connect(
                             &handshake,
                             engine_index,
@@ -1355,7 +2523,7 @@ async fn start_ranks_with(
                             Duration::from_secs(20),
                         )
                         .unwrap()
-                    })
+                    }),
                 };
                 run_rank(spec, device, store, frontend, &stop).unwrap();
             });
@@ -1369,6 +2537,7 @@ async fn start_ranks_with(
         client: listener.accept().await.unwrap(),
         stop,
         ranks,
+        replica_size: tp_size,
     }
 }
 
@@ -1376,32 +2545,47 @@ async fn start_ranks_with(
 /// round.
 type Script = Vec<Vec<EngineRequest>>;
 
+type LiveInput = std::sync::mpsc::Receiver<(Vec<EngineRequest>, std::sync::mpsc::Sender<()>)>;
+
 /// One engine's frontend in a scripted run: each round it hands the engine
 /// the next batch of its script, after the messages `react` made of the
 /// previous round's outputs. Once its script ran out it is gone, so the
 /// engine stops.
 struct ScriptedFrontend {
+    /// Live ingress keeps the same rank harness open while a test drives it.
+    input: Option<LiveInput>,
     script: VecDeque<Vec<EngineRequest>>,
     react: fn(&[StreamedOutput]) -> Vec<EngineRequest>,
     reacted: Vec<EngineRequest>,
     replies: Arc<Mutex<Vec<ControlOutput>>>,
     /// The requests that finished, with their reasons.
     finished: Arc<Mutex<Vec<(String, String)>>>,
+    outputs: Arc<Mutex<Vec<StreamedOutput>>>,
 }
 
 impl Frontend for ScriptedFrontend {
-    fn receive(&mut self, _wait: Option<Duration>) -> Vec<EngineRequest> {
+    fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        if let Some(input) = &self.input {
+            return match input.recv_timeout(wait.unwrap_or(Duration::ZERO)) {
+                Ok((messages, delivered)) => {
+                    delivered.send(()).unwrap();
+                    messages
+                }
+                Err(_) => Vec::new(),
+            };
+        }
         let mut messages = std::mem::take(&mut self.reacted);
         messages.extend(self.script.pop_front().unwrap_or_default());
         messages
     }
 
     fn closed(&self) -> bool {
-        self.script.is_empty() && self.reacted.is_empty()
+        self.input.is_none() && self.script.is_empty() && self.reacted.is_empty()
     }
 
     fn send(&mut self, outputs: Vec<StreamedOutput>, _load: Load) {
         self.reacted.extend((self.react)(&outputs));
+        self.outputs.lock().unwrap().extend(outputs.iter().cloned());
         self.finished
             .lock()
             .unwrap()
@@ -1423,8 +2607,18 @@ struct ScriptedRank {
     /// Its engine's control replies, on the engine's first rank.
     replies: Vec<ControlOutput>,
     finished: Vec<(String, String)>,
+    outputs: Vec<StreamedOutput>,
+    released: Vec<(String, i32)>,
     cache_ops: Vec<CacheOpKind>,
+    prefill_prefixes: Vec<(String, i32)>,
     idle_forwards: usize,
+    forwards: usize,
+    /// Each prefill row the rank ran.
+    prefixes: Vec<PrefillRow>,
+    /// The device operations the rank ran (weight updates, reloads, ...).
+    device_ops: Vec<String>,
+    weight_load_versions: Vec<Option<String>>,
+    weight_commits: Vec<bool>,
 }
 
 /// Run `layout`'s ranks, one script per engine (its first rank's frontend
@@ -1432,15 +2626,60 @@ struct ScriptedRank {
 /// the ranks stop by themselves.
 fn run_scripted(
     layout: Layout,
+    in_flight_depth: usize,
     tiers: Tiers,
     setup: Setup,
     scripts: Vec<Script>,
     react: fn(&[StreamedOutput]) -> Vec<EngineRequest>,
 ) -> Vec<ScriptedRank> {
+    run_scripted_live(
+        layout,
+        in_flight_depth,
+        tiers,
+        setup,
+        scripts,
+        react,
+        LiveRun {
+            inputs: Vec::new(),
+            drive: |_: &[LiveObservation], _: &AtomicBool| {},
+        },
+    )
+}
+
+struct LiveObservation {
+    replies: Arc<Mutex<Vec<ControlOutput>>>,
+    outputs: Arc<Mutex<Vec<StreamedOutput>>>,
+    device_ops: Arc<Mutex<Vec<String>>>,
+}
+
+struct LiveRun<F> {
+    inputs: Vec<LiveInput>,
+    drive: F,
+}
+
+fn run_scripted_live(
+    layout: Layout,
+    in_flight_depth: usize,
+    tiers: Tiers,
+    setup: Setup,
+    scripts: Vec<Script>,
+    react: fn(&[StreamedOutput]) -> Vec<EngineRequest>,
+    live: LiveRun<impl FnOnce(&[LiveObservation], &AtomicBool)>,
+) -> Vec<ScriptedRank> {
+    let LiveRun { inputs, drive } = live;
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let (world, tp_size, num_engines) = layout.sizes();
     assert_eq!(scripts.len(), num_engines);
-    let config = loop_config(0, matches!(layout, Layout::Pp(_)), &setup);
+    let config = loop_config(in_flight_depth, matches!(layout, Layout::Pp(_)), &setup);
     let stop = Arc::new(AtomicBool::new(false));
+    let _stop_on_drop = StopOnDrop(stop.clone());
+    let mut inputs = inputs.into_iter();
+    let mut observed = Vec::new();
     let (mesh_listeners, addresses) = mesh_listeners(world);
     let mut scripts = scripts.into_iter();
     let (done, outcomes) = std::sync::mpsc::channel();
@@ -1449,16 +2688,39 @@ fn run_scripted(
         .enumerate()
         .map(|(rank, mesh_listener)| {
             let device = fake_device(layout, rank, &setup);
-            let (cache_ops, idle_forwards) =
-                (device.cache_ops.clone(), device.idle_forwards.clone());
+            let (plans, idle_forwards) = (device.plans.clone(), device.idle_forwards.clone());
+            let prefill_prefixes = device.prefill_prefixes.clone();
+            let (device_ops, prefixes) = (device.device_ops.clone(), device.prefixes.clone());
+            let weight_load_versions = device.weight_load_versions.clone();
+            let weight_commits = device.weight_commits.clone();
             let replies = Arc::new(Mutex::new(Vec::new()));
             let finished = Arc::new(Mutex::new(Vec::new()));
+            let outputs = Arc::new(Mutex::new(Vec::new()));
+            let released = device.released.clone();
+            observed.push(LiveObservation {
+                replies: replies.clone(),
+                outputs: outputs.clone(),
+                device_ops: device_ops.clone(),
+            });
+            let store = matches!(tiers, Tiers::L3).then(|| ScriptedStore {
+                landed: setup.l3_landed_keys.map(|landed| landed(rank)),
+                gate: Gate::opened(),
+                queries: Arc::default(),
+                gets: Arc::default(),
+                probe: setup
+                    .l3_stores
+                    .get(rank)
+                    .cloned()
+                    .or_else(|| setup.l3_store.clone()),
+            });
             let frontend = (rank % tp_size == 0).then(|| ScriptedFrontend {
+                input: inputs.next(),
                 script: scripts.next().unwrap().into(),
                 react,
                 reacted: Vec::new(),
                 replies: replies.clone(),
                 finished: finished.clone(),
+                outputs: outputs.clone(),
             });
             let spec = RankSpec {
                 rank,
@@ -1468,17 +2730,32 @@ fn run_scripted(
                 setup: setup.clone(),
                 mesh_listener,
                 addresses: addresses.clone(),
+                scheduler_observer: None,
             };
             let (stop, done) = (stop.clone(), done.clone());
             let thread = thread::spawn(move || {
-                let outcome = run_rank(spec, device, None, || frontend, &stop)
+                let outcome = run_rank(spec, device, store, || frontend, &stop)
                     .map_err(|error| error.to_string());
                 done.send(rank).unwrap();
                 outcome
             });
-            (thread, replies, finished, cache_ops, idle_forwards)
+            (
+                thread,
+                replies,
+                finished,
+                outputs,
+                released,
+                plans,
+                prefill_prefixes,
+                idle_forwards,
+                device_ops,
+                prefixes,
+                weight_load_versions,
+                weight_commits,
+            )
         })
         .collect();
+    drive(&observed, &stop);
     for _ in 0..world {
         if outcomes.recv_timeout(Duration::from_secs(60)).is_err() {
             stop.store(true, Ordering::Relaxed);
@@ -1488,12 +2765,40 @@ fn run_scripted(
     ranks
         .into_iter()
         .map(
-            |(thread, replies, finished, cache_ops, idle_forwards)| ScriptedRank {
-                outcome: thread.join().unwrap(),
-                replies: replies.lock().unwrap().clone(),
-                finished: finished.lock().unwrap().clone(),
-                cache_ops: cache_ops.lock().unwrap().clone(),
-                idle_forwards: *idle_forwards.lock().unwrap(),
+            |(
+                thread,
+                replies,
+                finished,
+                outputs,
+                released,
+                plans,
+                prefill_prefixes,
+                idle_forwards,
+                device_ops,
+                prefixes,
+                weight_load_versions,
+                weight_commits,
+            )| {
+                let outcome = thread.join().unwrap();
+                let plans = plans.lock().unwrap();
+                ScriptedRank {
+                    outcome,
+                    replies: replies.lock().unwrap().clone(),
+                    finished: finished.lock().unwrap().clone(),
+                    outputs: outputs.lock().unwrap().clone(),
+                    released: released.lock().unwrap().clone(),
+                    cache_ops: plans
+                        .iter()
+                        .flat_map(|(_, _, ops)| ops.iter().map(|op| op.kind))
+                        .collect(),
+                    prefill_prefixes: prefill_prefixes.lock().unwrap().clone(),
+                    idle_forwards: *idle_forwards.lock().unwrap(),
+                    forwards: plans.iter().filter(|(_, rids, _)| !rids.is_empty()).count(),
+                    prefixes: prefixes.lock().unwrap().clone(),
+                    device_ops: device_ops.lock().unwrap().clone(),
+                    weight_load_versions: weight_load_versions.lock().unwrap().clone(),
+                    weight_commits: weight_commits.lock().unwrap().clone(),
+                }
             },
         )
         .collect()
@@ -1519,6 +2824,366 @@ fn budget(max_new_tokens: i64) -> SamplingParams {
     }
 }
 
+fn assert_scripted_tokens(rank: &ScriptedRank, rid: &str, count: i32) {
+    assert_eq!(rank.outcome, Ok(()));
+    let outputs: Vec<_> = rank
+        .outputs
+        .iter()
+        .filter(|output| output.rid == rid)
+        .collect();
+    let tokens: Vec<_> = outputs
+        .iter()
+        .flat_map(|output| output.output_ids.iter().copied())
+        .collect();
+    assert_eq!(tokens, (1000..1000 + count).collect::<Vec<_>>());
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|output| output.finish_reason.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(outputs.last().unwrap().finish_reason, Some("length"));
+    assert_eq!(outputs.last().unwrap().completion_tokens, i64::from(count));
+}
+
+#[test]
+fn startup_requests_run_on_every_rank_and_leave_nothing_behind() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2)] {
+        let (_, _, num_engines) = layout.sizes();
+        // The client's prompt is the first startup prompt of each phase.
+        let prompt = |rid| {
+            EngineRequest::Add(Box::new(TokenizedGenerateReqInput {
+                input_ids: Some(vec![1; 48]),
+                ..request(rid, 0, budget(3))
+            }))
+        };
+        let mut script: Script = vec![Vec::new(); 30];
+        script[0].push(prompt("client"));
+        script[15].push(prompt("again"));
+        let setup = Setup {
+            startup: vec![
+                startup::Phase {
+                    batch: 1,
+                    prompt_len: 48,
+                },
+                startup::Phase {
+                    batch: 2,
+                    prompt_len: 48,
+                },
+            ],
+            ..Setup::default()
+        };
+        let ranks = run_scripted(
+            layout,
+            1,
+            Tiers::DeviceOnly,
+            setup,
+            vec![script; num_engines],
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert_eq!(rank.outcome, Ok(()), "{layout:?}");
+            let started: Vec<_> = rank
+                .released
+                .iter()
+                .filter(|(rid, _)| rid.starts_with(startup::RID_PREFIX))
+                .collect();
+            assert_eq!(started.len(), 3, "{layout:?}");
+            assert!(rank
+                .outputs
+                .iter()
+                .all(|output| !output.rid.starts_with(startup::RID_PREFIX)));
+        }
+        for engine in ranks.iter().filter(|rank| !rank.outputs.is_empty()) {
+            let cached = |rid: &str| {
+                engine
+                    .outputs
+                    .iter()
+                    .rfind(|output| output.rid == rid)
+                    .unwrap()
+                    .cached_tokens
+            };
+            // Startup dropped its prefixes; serving still caches.
+            assert_eq!(cached("client"), 0, "{layout:?}");
+            assert!(cached("again") > 0, "{layout:?}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_submissions_preserve_the_original_stream_on_every_rank() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        for depth in 0..=2 {
+            let mut script: Script = vec![Vec::new(); 30];
+            script[0] = vec![
+                EngineRequest::Add(Box::new(request("original", 16, budget(8)))),
+                EngineRequest::Add(Box::new(request("original", 20, budget(2)))),
+                EngineRequest::Add(Box::new(request("healthy", 16, budget(3)))),
+            ];
+            // Ingress would normally send this malformed request a final error.
+            script[1].push(EngineRequest::Add(Box::new(request(
+                "original",
+                0,
+                budget(2),
+            ))));
+            script[2].push(EngineRequest::Add(Box::new(request(
+                "original",
+                20,
+                budget(2),
+            ))));
+            let ranks = run_scripted(
+                layout,
+                depth,
+                Tiers::DeviceOnly,
+                Setup::default(),
+                vec![script],
+                no_reaction,
+            );
+            assert_scripted_tokens(&ranks[0], "original", 8);
+            assert_scripted_tokens(&ranks[0], "healthy", 3);
+            assert!(ranks[0]
+                .outputs
+                .iter()
+                .filter(|output| output.rid == "original")
+                .all(|output| output.prompt_tokens == 16));
+            for rank in ranks {
+                assert_eq!(rank.outcome, Ok(()));
+                assert_eq!(
+                    rank.released
+                        .iter()
+                        .filter(|(rid, _)| rid == "original")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicate_submissions_cannot_replace_a_request_being_aborted() {
+    for depth in 0..=2 {
+        let mut script: Script = vec![Vec::new(); 30];
+        script[0].push(EngineRequest::Add(Box::new(request(
+            "aborted",
+            16,
+            budget(20),
+        ))));
+        script[1] = vec![
+            EngineRequest::Abort(vec!["aborted".to_owned()]),
+            EngineRequest::Add(Box::new(request("aborted", 20, budget(2)))),
+            EngineRequest::Add(Box::new(request("healthy", 16, budget(3)))),
+        ];
+        let ranks = run_scripted(
+            Layout::Single,
+            depth,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script],
+            no_reaction,
+        );
+        assert_scripted_tokens(&ranks[0], "healthy", 3);
+        assert_eq!(
+            ranks[0]
+                .released
+                .iter()
+                .filter(|(rid, _)| rid == "aborted")
+                .count(),
+            1
+        );
+        assert!(!ranks[0].finished.iter().any(|(rid, _)| rid == "aborted"));
+    }
+}
+
+#[test]
+fn duplicate_submissions_after_final_output_refuse_a_retiring_id() {
+    fn retry(outputs: &[StreamedOutput]) -> Vec<EngineRequest> {
+        if outputs
+            .iter()
+            .any(|output| output.rid == "retiring" && output.finish_reason == Some("length"))
+        {
+            vec![
+                EngineRequest::Add(Box::new(request("retiring", 20, budget(3)))),
+                EngineRequest::Add(Box::new(request("healthy", 16, budget(3)))),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    for depth in 0..=2 {
+        let mut script: Script = vec![Vec::new(); 30];
+        script[0].push(EngineRequest::Add(Box::new(request(
+            "retiring",
+            16,
+            budget(2),
+        ))));
+        let ranks = run_scripted(
+            Layout::Single,
+            depth,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script],
+            retry,
+        );
+        assert_scripted_tokens(&ranks[0], "healthy", 3);
+        let finals: Vec<_> = ranks[0]
+            .outputs
+            .iter()
+            .filter(|output| output.rid == "retiring" && output.finish_reason.is_some())
+            .collect();
+        assert_eq!(finals.len(), 2);
+        assert_eq!(finals[0].finish_reason, Some("length"));
+        assert_eq!(finals[1].finish_reason, Some("abort"));
+        assert_eq!(finals[1].completion_tokens, 0);
+        assert_eq!(
+            finals[1]
+                .finish_details
+                .as_ref()
+                .unwrap()
+                .get(&"status_code".to_owned()),
+            Some(&Value::from(409i64)),
+        );
+        // The refused request was never admitted or released on the data plane.
+        assert_eq!(
+            ranks[0]
+                .released
+                .iter()
+                .filter(|(rid, _)| rid == "retiring")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn duplicate_submissions_while_paused_keep_the_first_admission() {
+    let mut script: Script = vec![Vec::new(); 30];
+    script[0] = vec![
+        EngineRequest::Control(Box::new(pause("freeze"))),
+        EngineRequest::Add(Box::new(request("withheld", 16, budget(5)))),
+        EngineRequest::Control(Box::new(pause("freeze"))),
+        EngineRequest::Add(Box::new(request("withheld", 20, budget(2)))),
+    ];
+    script[1].push(EngineRequest::Add(Box::new(request(
+        "withheld",
+        20,
+        budget(2),
+    ))));
+    script[3].push(EngineRequest::Control(Box::new(resume())));
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup::default(),
+        vec![script],
+        no_reaction,
+    );
+    assert_scripted_tokens(&ranks[0], "withheld", 5);
+    for rank in ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.released.len(), 1);
+    }
+}
+
+#[test]
+fn duplicate_submissions_can_reuse_an_id_after_scheduler_retirement() {
+    for depth in 0..=2 {
+        let mut script: Script = vec![Vec::new(); 40];
+        script[0].push(EngineRequest::Add(Box::new(request(
+            "reused",
+            16,
+            budget(2),
+        ))));
+        script[20].push(EngineRequest::Add(Box::new(request(
+            "reused",
+            20,
+            budget(3),
+        ))));
+        let ranks = run_scripted(
+            Layout::Single,
+            depth,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script],
+            no_reaction,
+        );
+        assert_eq!(ranks[0].outcome, Ok(()));
+        let finals: Vec<_> = ranks[0]
+            .outputs
+            .iter()
+            .filter(|output| output.finish_reason.is_some())
+            .collect();
+        assert_eq!(finals.len(), 2);
+        assert_eq!(
+            (finals[0].prompt_tokens, finals[0].completion_tokens),
+            (16, 2)
+        );
+        assert_eq!(
+            (finals[1].prompt_tokens, finals[1].completion_tokens),
+            (20, 3)
+        );
+        assert!(finals
+            .iter()
+            .all(|output| output.finish_reason == Some("length")));
+    }
+}
+
+#[test]
+fn scheduler_submission_errors_release_the_rejected_batch_and_keep_serving() {
+    for depth in 0..=2 {
+        let mut script: Script = vec![Vec::new(); 30];
+        script[0] = vec![
+            EngineRequest::Add(Box::new(request("batch-peer", 16, budget(2)))),
+            EngineRequest::Add(Box::new(request("oversized", 16, budget(10000)))),
+        ];
+        script[1].push(EngineRequest::Add(Box::new(request(
+            "healthy",
+            16,
+            budget(3),
+        ))));
+        let ranks = run_scripted(
+            Layout::Tp(2),
+            depth,
+            Tiers::DeviceOnly,
+            Setup {
+                context_limit: Some(16384),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert_scripted_tokens(&ranks[0], "healthy", 3);
+        for rid in ["batch-peer", "oversized"] {
+            let refused: Vec<_> = ranks[0]
+                .outputs
+                .iter()
+                .filter(|output| output.rid == rid)
+                .collect();
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].finish_reason, Some("abort"));
+            assert!(refused[0].output_ids.is_empty());
+            let message = refused[0]
+                .finish_details
+                .as_ref()
+                .unwrap()
+                .get(&"message".to_owned());
+            assert!(
+                matches!(message, Some(Value::Str(message)) if message.contains("exceeds cache capacity"))
+            );
+        }
+        for rank in ranks {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(rank.released.len(), 3);
+            assert!(rank
+                .released
+                .iter()
+                .filter(|(rid, _)| rid != "healthy")
+                .all(|(_, generated)| *generated == 0));
+        }
+    }
+}
+
 async fn collect(mut stream: RequestStream) -> Vec<OutputChunk> {
     let mut chunks = Vec::new();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.next())
@@ -1536,6 +3201,38 @@ async fn run(client: &EngineClient, request: TokenizedGenerateReqInput) -> Vec<O
 
 fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
     chunks.iter().flat_map(|c| c.output_ids.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_load_reports_preserve_resident_cache_capacity() {
+    let engine = start_engine(0).await;
+    let snapshots = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshots = engine.client.fresh_loads(Duration::from_secs(3));
+            if !snapshots.is_empty() {
+                break snapshots;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].0, 0);
+    assert_eq!(snapshots[0].1.kv_total_pages, 512);
+    assert_eq!(snapshots[0].1.kv_used_pages, 0);
+
+    run(&engine.client, request("cached", 32, budget(1))).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let snapshots = engine.client.fresh_loads(Duration::from_millis(500));
+    assert_eq!(snapshots.len(), 1, "idle reports keep capacity fresh");
+    let load = snapshots[0].1;
+    assert_eq!((load.num_running, load.num_waiting), (0, 0));
+    assert_eq!(load.kv_active_pages, 0);
+    assert_eq!(load.num_resident_tokens, Some(0));
+    assert_eq!(load.num_waiting_uncached_tokens, Some(0));
+    assert!(load.kv_used_pages > 0, "reclaimable prefixes stay resident");
+    assert_eq!(load.kv_total_pages, 512);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1582,6 +3279,42 @@ async fn a_long_prompt_is_prefilled_in_chunks() {
     .await;
     // The garbage tokens of the incomplete chunks never reach the client.
     assert_eq!(tokens(&chunks), [1000, 1001]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_long_prefill_completes_above_the_watermark() {
+    for (layout, single_round) in [
+        (Layout::Single, false),
+        (Layout::Dp(2), false),
+        (Layout::Dp(2), true),
+    ] {
+        for depth in [0, 1] {
+            let engine = start_ranks_with(
+                layout,
+                depth,
+                Tiers::DeviceOnly,
+                Setup {
+                    device_pages: Some(49),
+                    prefill_delay: Some(PrefillDelay {
+                        attempt_interval: 2,
+                        any_interval: 4,
+                        single_round,
+                    }),
+                    ..Setup::default()
+                },
+            )
+            .await;
+            // 720 prompt tokens + four output slots reserve 46 of 48 usable
+            // pages on the first 256-token chunk. Later chunks must drain
+            // through the actual local vote and (for DP) group collectives.
+            let chunks = run(&engine.client, request("long", 720, budget(4))).await;
+            assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003], "{chunks:?}");
+            assert_eq!(
+                chunks.last().unwrap().finish_reason.as_deref(),
+                Some("length")
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1636,11 +3369,20 @@ async fn dropping_a_stream_aborts_the_request() {
                 *generated < 100,
                 "generated {generated} tokens after the abort"
             );
-            return;
+            // Cancellation produces no final output for the dropped stream,
+            // but the frontend must still learn that the engine is idle.
+            if engine.client.loads().iter().all(|load| {
+                load.num_running == 0
+                    && load.num_waiting == 0
+                    && load.num_resident_tokens == Some(0)
+                    && load.num_waiting_uncached_tokens == Some(0)
+            }) {
+                return;
+            }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the aborted request was never released");
+    panic!("the aborted request was not released and reported idle");
 }
 
 /// Submit every request, then read each stream to its end.
@@ -1795,63 +3537,472 @@ async fn prompt_logprobs_reach_the_frontend_from_the_last_stage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn token_histories_are_seeded_where_the_row_lost_them() {
-    for depth in [0, 1] {
-        let engine = start_ranks_with(
-            Layout::Single,
-            depth,
-            Tiers::DeviceOnly,
-            Setup {
-                request_token_history: true,
-                ..Setup::default()
-            },
-        )
-        .await;
-        // A fresh request starts its row at position 0, and its decodes
-        // keep extending it: nothing to seed.
-        run(&engine.client, request("first", 40, budget(3))).await;
-        assert!(engine.ranks[0].history.lock().unwrap().is_empty());
-        // The same prompt again hits the prefix cache: its prefill starts
-        // past position 0, so it seeds the cached prefix.
-        run(&engine.client, request("second", 40, budget(3))).await;
-        let seeds = engine.ranks[0].history.lock().unwrap().clone();
-        assert_eq!(seeds.len(), 1, "depth {depth}: {seeds:?}");
-        assert_eq!(seeds[0].1, (1..=32).collect::<Vec<i32>>());
-        drop(engine);
+    for lookback in [None, Some(0), Some(3)] {
+        for depth in [0, 1] {
+            let engine = start_ranks_with(
+                Layout::Single,
+                depth,
+                Tiers::DeviceOnly,
+                Setup {
+                    request_token_history: true,
+                    request_token_history_lookback: lookback,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            // A fresh request starts its row at position 0, and its decodes
+            // keep extending it: nothing to seed.
+            run(&engine.client, request("first", 40, budget(3))).await;
+            assert!(engine.ranks[0].history.lock().unwrap().is_empty());
+            // The same prompt again hits the prefix cache: its prefill starts
+            // past position 0, so it seeds the cached prefix.
+            run(&engine.client, request("second", 40, budget(3))).await;
+            let seeds = engine.ranks[0].history.lock().unwrap().clone();
+            assert_eq!(seeds.len(), 1, "depth {depth}: {seeds:?}");
+            let start = lookback.map_or(0, |n| 32_usize.saturating_sub(n));
+            assert_eq!(seeds[0].1, (start as i32 + 1..33).collect::<Vec<i32>>());
+            drop(engine);
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retracted_requests_resume_where_they_stopped() {
-    for depth in [0, 1] {
-        let engine = start_engine_with(depth, Tiers::ForcedRetraction).await;
-        let requests = (0..4)
-            .map(|i| request(&format!("r{i}"), 20 + i, budget(12 + i as i64)))
-            .collect();
-        let results = run_all(&engine.client, requests).await;
-        for (i, chunks) in results.iter().enumerate() {
-            let expected: Vec<i32> = (1000..1012 + i as i32).collect();
-            assert_eq!(tokens(chunks), expected, "r{i} at depth {depth}");
+    // Also on mirrored ranks, the second of which acknowledges every cache
+    // op three polls after the first, and with a Host tier written back to.
+    for tiers in [
+        Tiers::ForcedRetraction,
+        Tiers::HostL2WriteBackForcedRetraction,
+    ] {
+        let write_back = matches!(tiers, Tiers::HostL2WriteBackForcedRetraction);
+        for layout in [Layout::Single, Layout::Tp(2), Layout::TpKvp(2, 2)] {
+            for depth in [0, 1] {
+                let engine = start_ranks_with(
+                    layout,
+                    depth,
+                    tiers,
+                    Setup {
+                        cache_ack_polls: Some(|rank| 3 * rank),
+                        ..Setup::default()
+                    },
+                )
+                .await;
+                let case = format!("{layout:?} at depth {depth}, write-back {write_back}");
+                // Under write-back, finished prompts of 2 full pages and a
+                // tail each first fill the Device's 64 blocks with cache (the
+                // last one evicts the first), so the restores below evict
+                // some of it.
+                let warm_prompts = if write_back { 22 } else { 0 };
+                let warm: Vec<_> = (1..=warm_prompts)
+                    .map(|k| TokenizedGenerateReqInput {
+                        input_ids: Some((1000 * k + 1..=1000 * k + 40).collect()),
+                        ..request(&format!("w{k}"), 1, budget(1))
+                    })
+                    .collect();
+                for prompt in &warm {
+                    let chunks = run(&engine.client, prompt.clone()).await;
+                    assert_eq!(tokens(&chunks), [1000], "{case}");
+                }
+                let requests = (0..4)
+                    .map(|i| request(&format!("r{i}"), 20 + i, budget(12 + i as i64)))
+                    .collect();
+                let results = run_all(&engine.client, requests).await;
+                for (i, chunks) in results.iter().enumerate() {
+                    let expected: Vec<i32> = (1000..1012 + i as i32).collect();
+                    assert_eq!(tokens(chunks), expected, "r{i} on {case}");
+                }
+                let stores = engine.cache_ops(CacheOpKind::SnapshotStore);
+                assert!(stores > 0, "nothing was retracted on {case}");
+                assert_eq!(
+                    engine.cache_ops(CacheOpKind::SnapshotRestore),
+                    stores,
+                    "{case}"
+                );
+                if !write_back {
+                    continue;
+                }
+                engine.settle().await;
+                // Under write-back a plan's WriteBack ops are one per image it
+                // stores to the Host and at most one for the cache it evicts:
+                // more of them than SnapshotStore ops write back evicted
+                // cache. Some plan restores and writes back what it evicted,
+                // on every rank.
+                for (rank, member) in engine.ranks.iter().enumerate() {
+                    let plans = member.plans.lock().unwrap();
+                    assert!(
+                        plans.iter().any(|(_, _, ops)| {
+                            let count = |kind| ops.iter().filter(|op| op.kind == kind).count();
+                            count(CacheOpKind::SnapshotRestore) > 0
+                                && count(CacheOpKind::WriteBack) > count(CacheOpKind::SnapshotStore)
+                        }),
+                        "rank {rank}, {case}: no restore wrote back what it evicted"
+                    );
+                }
+                // What the restores evicted is on the Host: every warm prompt
+                // sent again hits its 2 full pages, on the Device or loaded
+                // back. Each one waits for the acknowledgments of the cache
+                // ops before it, so nothing it hits is still in flight.
+                let mut cached = Vec::new();
+                for prompt in warm {
+                    let dispatched = engine.ranks[0]
+                        .plans
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(_, _, ops)| ops.len())
+                        .sum::<usize>();
+                    for _ in 0..500 {
+                        if engine
+                            .ranks
+                            .iter()
+                            .all(|rank| rank.acknowledged.lock().unwrap().len() == dispatched)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let chunks = run(&engine.client, prompt).await;
+                    assert_eq!(tokens(&chunks), [1000], "{case}");
+                    cached.push(chunks.last().unwrap().cached_tokens);
+                }
+                assert!(cached.iter().all(|&hit| hit == 32), "{case}: {cached:?}");
+                assert!(engine.cache_ops(CacheOpKind::LoadBack) >= 1, "{case}");
+            }
         }
-        let stores = engine.cache_ops(CacheOpKind::SnapshotStore);
-        assert!(stores > 0, "nothing was retracted at depth {depth}");
-        assert_eq!(engine.cache_ops(CacheOpKind::SnapshotRestore), stores);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn written_back_prefixes_are_acknowledged() {
-    let engine = start_engine_with(1, Tiers::HostL2).await;
-    let shared: Vec<i32> = (1..=64).collect();
-    let requests = (0..3)
-        .map(|i| TokenizedGenerateReqInput {
-            input_ids: Some(shared.iter().copied().chain([100 + i]).collect()),
-            ..request(&format!("r{i}"), 1, budget(4))
-        })
-        .collect();
-    for chunks in run_all(&engine.client, requests).await {
-        assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003]);
+    // Also on KV-sharded attention-TP ranks, the second of which
+    // acknowledges three polls after the first.
+    for layout in [Layout::Single, Layout::TpKvp(2, 2)] {
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::HostL2,
+            Setup {
+                cache_ack_polls: Some(|rank| 3 * rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let shared: Vec<i32> = (1..=64).collect();
+        let requests = (0..3)
+            .map(|i| TokenizedGenerateReqInput {
+                input_ids: Some(shared.iter().copied().chain([100 + i]).collect()),
+                ..request(&format!("r{i}"), 1, budget(4))
+            })
+            .collect();
+        for chunks in run_all(&engine.client, requests).await {
+            assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003], "{layout:?}");
+        }
+        assert!(engine.cache_ops(CacheOpKind::WriteBack) > 0, "{layout:?}");
     }
-    assert!(engine.cache_ops(CacheOpKind::WriteBack) > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fused_engine_writes_back_what_it_evicts_and_loads_it_back() {
+    // The prefill engine's case on a fused engine, which decodes its prompts:
+    // publishing a prompt's end at its first decode, a decode page once full
+    // and the rest at the finish stores nothing to the Host; what an
+    // admission evicts is written back in the round that evicts it. Also on
+    // mirrored ranks, acknowledging at the next poll or the odd ones three
+    // polls late.
+    let odd_ranks_three_polls_late: fn(usize) -> usize = |rank| 3 * (rank % 2);
+    for (layout, cache_ack_polls) in [
+        (Layout::Single, None),
+        (Layout::Tp(2), None),
+        (Layout::Tp(2), Some(odd_ranks_three_polls_late)),
+        (Layout::TpKvp(2, 2), None),
+        (Layout::TpKvp(2, 2), Some(odd_ranks_three_polls_late)),
+    ] {
+        for depth in [0, 1] {
+            let engine = start_ranks_with(
+                layout,
+                depth,
+                Tiers::HostL2WriteBack,
+                Setup {
+                    cache_ack_polls,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let case = format!(
+                "{layout:?} at depth {depth}, delayed {}",
+                cache_ack_polls.is_some()
+            );
+            // Three 3000-token prompts, 187 full pages and an 8-token tail
+            // each, on 512 Device pages; each decodes 24 tokens, filling
+            // its tail's page. The third one's admission evicts the first
+            // one's last pages. Then the first one is sent again.
+            let mut cached = Vec::new();
+            for (rid, first) in [("a", 0), ("b", 10_000), ("c", 20_000), ("a-again", 0)] {
+                if rid == "c" {
+                    // Caching the first two stored nothing to the Host.
+                    assert_eq!(engine.cache_ops(CacheOpKind::WriteBack), 0, "{case}");
+                }
+                let chunks = run(
+                    &engine.client,
+                    TokenizedGenerateReqInput {
+                        input_ids: Some((first + 1..=first + 3000).collect()),
+                        ..request(rid, 1, budget(24))
+                    },
+                )
+                .await;
+                assert_eq!(
+                    tokens(&chunks),
+                    (1000..1024).collect::<Vec<i32>>(),
+                    "{rid} on {case}"
+                );
+                cached.push(chunks.last().unwrap().cached_tokens);
+            }
+            engine.settle().await;
+            // Every rank ran the same plans and acknowledged each of their
+            // cache ops once.
+            let plans = engine.ranks[0].plans.lock().unwrap().clone();
+            let mut dispatched: Vec<u32> = plans
+                .iter()
+                .flat_map(|(_, _, ops)| ops)
+                .map(|op| op.op_id)
+                .collect();
+            dispatched.sort_unstable();
+            for _ in 0..500 {
+                if engine
+                    .ranks
+                    .iter()
+                    .all(|rank| rank.acknowledged.lock().unwrap().len() == dispatched.len())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for (rank, member) in engine.ranks.iter().enumerate() {
+                assert_eq!(*member.plans.lock().unwrap(), plans, "rank {rank}, {case}");
+                let mut op_ids: Vec<u32> = member
+                    .acknowledged
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&(_, _, op_id)| op_id)
+                    .collect();
+                op_ids.sort_unstable();
+                assert_eq!(op_ids, dispatched, "rank {rank}, {case}");
+            }
+            // The eviction's write-backs were acknowledged: the first
+            // prompt hits all its full pages again, loading the
+            // written-back ones from the Host.
+            assert!(engine.cache_ops(CacheOpKind::WriteBack) > 0, "{case}");
+            assert_eq!(engine.cache_ops(CacheOpKind::LoadBack), 1, "{case}");
+            assert_eq!(cached, [0, 0, 0, 187 * 16], "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_while_a_write_back_or_restore_is_in_flight_ends_cleanly() {
+    // The devices acknowledge nothing until the test opens their gates; then
+    // the odd ranks of a mirrored replica acknowledge three polls late.
+    let held = Setup {
+        cache_ack_polls: Some(|rank| 3 * (rank % 2)),
+        held_cache_acks: true,
+        ..Setup::default()
+    };
+    for layout in [Layout::Single, Layout::Tp(2), Layout::TpKvp(2, 2)] {
+        // A prompt aborted while the write-back of what its admission evicted
+        // is in flight: the write-back still lands, and the evicted prompt
+        // sent again loads it back.
+        let engine = start_ranks_with(layout, 1, Tiers::HostL2WriteBack, held.clone()).await;
+        let prompt = |rid: &str, first: i32, max_new_tokens: i64| TokenizedGenerateReqInput {
+            input_ids: Some((first + 1..=first + 3000).collect()),
+            ..request(rid, 1, budget(max_new_tokens))
+        };
+        for (rid, first) in [("a", 0), ("b", 10_000)] {
+            let chunks = run(&engine.client, prompt(rid, first, 8)).await;
+            assert_eq!(
+                tokens(&chunks),
+                (1000..1008).collect::<Vec<i32>>(),
+                "{rid} on {layout:?}"
+            );
+        }
+        // The third prompt's admission evicts the first one's last pages; it
+        // decodes long enough to be aborted while it runs.
+        let doomed = engine
+            .client
+            .generate(prompt("c", 20_000, 1000))
+            .await
+            .unwrap();
+        for _ in 0..5000 {
+            if engine.cache_ops(CacheOpKind::WriteBack) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(engine.cache_ops(CacheOpKind::WriteBack) > 0, "{layout:?}");
+        // The engine streams nothing more for a client's own abort. Every
+        // rank releases the prompt before its budget runs out, with its
+        // write-back still unacknowledged.
+        assert!(engine.client.abort("c").await.unwrap());
+        drop(doomed);
+        for _ in 0..500 {
+            if (0..engine.ranks.len()).all(|rank| engine.released_on(rank).len() == 3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            let released = engine.released_on(rank);
+            assert_eq!(released.len(), 3, "rank {rank} on {layout:?}");
+            let (rid, generated) = &released[2];
+            assert_eq!(rid, "c", "rank {rank} on {layout:?}");
+            assert!(
+                *generated < 1000,
+                "rank {rank} on {layout:?}: generated {generated} tokens after the abort"
+            );
+            assert!(member.acknowledged.lock().unwrap().is_empty(), "{layout:?}");
+            member.ack_gate.open();
+        }
+        let written_back = engine.cache_ops(CacheOpKind::WriteBack);
+        for _ in 0..500 {
+            if engine
+                .ranks
+                .iter()
+                .all(|rank| rank.acknowledged.lock().unwrap().len() == written_back)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let chunks = run(&engine.client, prompt("a-again", 0, 8)).await;
+        assert_eq!(
+            tokens(&chunks),
+            (1000..1008).collect::<Vec<i32>>(),
+            "{layout:?}"
+        );
+        assert!(engine.cache_ops(CacheOpKind::LoadBack) >= 1, "{layout:?}");
+        assert_eq!(chunks.last().unwrap().cached_tokens, 187 * 16, "{layout:?}");
+        engine.settle().await;
+        assert_eq!(engine.released_on(0).len(), 4, "{layout:?}");
+        for rank in 1..engine.ranks.len() {
+            assert_eq!(
+                engine.released_on(rank),
+                engine.released_on(0),
+                "{layout:?}"
+            );
+        }
+        drop(engine);
+
+        // A request retracted while its image is in flight, so its restore
+        // cannot have run, is aborted. The engine ends a client's abort at the
+        // request's next forward: once its image lands it is restored, ends
+        // short of its budget and is released once, on every rank, and the
+        // requests after it run to the end.
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::HostL2WriteBackForcedRetraction,
+            Setup {
+                // Leave decode rounds between forced images so the requests
+                // after the abort can make forward progress too.
+                debug_force_retraction_interval: Some(5),
+                ..held.clone()
+            },
+        )
+        .await;
+        let doomed = engine
+            .client
+            .generate(request("r0", 20, budget(40)))
+            .await
+            .unwrap();
+        for _ in 0..5000 {
+            if engine.cache_ops(CacheOpKind::SnapshotStore) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            engine.cache_ops(CacheOpKind::SnapshotStore) > 0,
+            "{layout:?}"
+        );
+        assert!(engine.client.abort("r0").await.unwrap());
+        drop(doomed);
+        // A control request acts after the messages that arrived before it:
+        // its reply means the engine took the abort.
+        let paused = ControlRequest::IsSchedulerPaused(IsSchedulerPausedReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        });
+        assert_eq!(
+            control(&engine, paused).await,
+            [("IsSchedulerPausedReqOutput", false)],
+            "{layout:?}"
+        );
+        for rank in &engine.ranks {
+            assert!(rank.acknowledged.lock().unwrap().is_empty(), "{layout:?}");
+            rank.ack_gate.open();
+        }
+        let requests = (1..3)
+            .map(|i| request(&format!("r{i}"), 20 + i, budget(12)))
+            .collect();
+        for (i, chunks) in run_all(&engine.client, requests).await.iter().enumerate() {
+            assert_eq!(
+                tokens(chunks),
+                (1000..1012).collect::<Vec<i32>>(),
+                "r{} on {layout:?}",
+                i + 1
+            );
+        }
+        engine.settle().await;
+        // Every rank ran the same plans and acknowledged each of their cache
+        // ops once, the aborted request's image included.
+        let plans = engine.ranks[0].plans.lock().unwrap().clone();
+        let mut dispatched: Vec<u32> = plans
+            .iter()
+            .flat_map(|(_, _, ops)| ops)
+            .map(|op| op.op_id)
+            .collect();
+        dispatched.sort_unstable();
+        for _ in 0..500 {
+            if engine
+                .ranks
+                .iter()
+                .all(|rank| rank.acknowledged.lock().unwrap().len() == dispatched.len())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            assert_eq!(
+                *member.plans.lock().unwrap(),
+                plans,
+                "rank {rank} on {layout:?}"
+            );
+            let mut op_ids: Vec<u32> = member
+                .acknowledged
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, _, op_id)| op_id)
+                .collect();
+            op_ids.sort_unstable();
+            assert_eq!(op_ids, dispatched, "rank {rank} on {layout:?}");
+            let released = engine.released_on(rank);
+            assert_eq!(
+                released
+                    .iter()
+                    .map(|(rid, _)| rid.as_str())
+                    .collect::<Vec<_>>(),
+                ["r0", "r1", "r2"],
+                "rank {rank} on {layout:?}"
+            );
+            let (_, generated) = &released[0];
+            assert!(
+                *generated < 40,
+                "rank {rank} on {layout:?}: generated {generated} tokens after the abort"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1931,45 +4082,166 @@ async fn an_abort_while_storage_prepares_finishes_the_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tensor_parallel_ranks_mirror_one_scheduler() {
-    for depth in [0, 1] {
-        let engine = start_ranks(Layout::Tp(2), depth, Tiers::ForcedRetraction).await;
-        let requests = (0..4)
-            .map(|i| request(&format!("r{i}"), 20 + i, budget(8 + i as i64)))
-            .collect();
-        let results = run_all(&engine.client, requests).await;
-        for (i, chunks) in results.iter().enumerate() {
-            let expected: Vec<i32> = (1000..1008 + i as i32).collect();
-            assert_eq!(tokens(chunks), expected, "r{i} at depth {depth}");
+    // The follower acknowledges each cache op three polls after the first
+    // member, so for a while the members hold different acknowledgments.
+    // Also with the KV cache sharded over the members, and with a Host tier
+    // the images are also written back to.
+    for layout in [Layout::Tp(2), Layout::TpKvp(2, 2)] {
+        for tiers in [
+            Tiers::ForcedRetraction,
+            Tiers::HostL2WriteBackForcedRetraction,
+        ] {
+            for depth in [0, 1] {
+                let engine = start_ranks_with(
+                    layout,
+                    depth,
+                    tiers,
+                    Setup {
+                        cache_ack_polls: Some(|rank| 3 * rank),
+                        ..Setup::default()
+                    },
+                )
+                .await;
+                let case = format!(
+                    "{layout:?} at depth {depth}, write-back {}",
+                    matches!(tiers, Tiers::HostL2WriteBackForcedRetraction)
+                );
+                let requests = (0..4)
+                    .map(|i| request(&format!("r{i}"), 20 + i, budget(8 + i as i64)))
+                    .collect();
+                let results = run_all(&engine.client, requests).await;
+                for (i, chunks) in results.iter().enumerate() {
+                    let expected: Vec<i32> = (1000..1008 + i as i32).collect();
+                    assert_eq!(tokens(chunks), expected, "r{i} on {case}");
+                }
+                // The follower admitted, scheduled and released the same
+                // requests, and agreed on every cache acknowledgment with the
+                // first member.
+                engine.settle().await;
+                assert_eq!(engine.released_on(1), engine.released_on(0), "{case}");
+                assert_eq!(engine.released_on(0).len(), 4, "{case}");
+                let stores = engine.cache_ops(CacheOpKind::SnapshotStore);
+                assert!(stores > 0, "{case}");
+                assert_eq!(
+                    engine.cache_ops(CacheOpKind::SnapshotRestore),
+                    stores,
+                    "{case}"
+                );
+                let plans = engine.ranks[0].plans.lock().unwrap().clone();
+                assert_eq!(*engine.ranks[1].plans.lock().unwrap(), plans, "{case}");
+                // Each member acknowledged every op once, the follower at
+                // least three polls after the first member.
+                let mut dispatched: Vec<u32> = plans
+                    .iter()
+                    .flat_map(|(_, _, ops)| ops)
+                    .map(|op| op.op_id)
+                    .collect();
+                dispatched.sort_unstable();
+                let [first, follower] = [0, 1].map(|rank| {
+                    let mut acknowledged = engine.ranks[rank].acknowledged.lock().unwrap().clone();
+                    acknowledged.sort_by_key(|&(_, _, op_id)| op_id);
+                    acknowledged
+                });
+                let op_ids: Vec<u32> = first.iter().map(|&(_, _, op_id)| op_id).collect();
+                assert_eq!(op_ids, dispatched, "{case}");
+                assert_eq!(follower.len(), first.len(), "{case}");
+                for (&(early, kind, op_id), &(late, follower_kind, follower_op_id)) in
+                    first.iter().zip(&follower)
+                {
+                    assert_eq!((follower_kind, follower_op_id), (kind, op_id), "{case}");
+                    assert!(
+                        late >= early + 3,
+                        "op {op_id} on {case}: polls {early} and {late}"
+                    );
+                }
+                // A restored request forwards again only from the poll that
+                // brought the follower a restore's acknowledgment: in order,
+                // the k-th request to resume does so no earlier than the k-th
+                // such poll. A forced retraction can take a restored request
+                // back before it forwards, so fewer requests may resume than
+                // were restored; at depth 1 that happens often, and the check
+                // is looser there. A prefill runs alone outside mixed mode, so
+                // a decoding request also sits out the plan that prefills a
+                // later prompt: it resumes only where a plan decoded others
+                // since its last forward. Every prompt here prefills in one
+                // forward, so a plan that forwards a request again decodes.
+                let mut restored: Vec<usize> = follower
+                    .iter()
+                    .filter(|(_, kind, _)| *kind == CacheEventKind::RestoreDone)
+                    .map(|&(poll, _, _)| poll)
+                    .collect();
+                restored.sort_unstable();
+                let mut last_forward: HashMap<&str, usize> = HashMap::new();
+                let mut decoded = Vec::with_capacity(plans.len());
+                let mut resumed = Vec::new();
+                for (index, (polls, rids, _)) in plans.iter().enumerate() {
+                    decoded.push(
+                        rids.iter()
+                            .any(|rid| last_forward.contains_key(rid.as_str())),
+                    );
+                    for rid in rids {
+                        // A plan decoded others since the request's last
+                        // forward.
+                        let returned = last_forward
+                            .insert(rid, index)
+                            .is_some_and(|last| decoded[last + 1..index].contains(&true));
+                        if returned {
+                            resumed.push(*polls);
+                        }
+                    }
+                }
+                assert!(!resumed.is_empty(), "{case}");
+                assert!(resumed.len() <= restored.len(), "{case}");
+                for (resumed, restored) in resumed.iter().zip(&restored) {
+                    assert!(
+                        resumed >= restored,
+                        "{case}: resumed at poll {resumed}, restored at poll {restored}"
+                    );
+                }
+            }
         }
-        // The follower admitted, scheduled and released the same requests,
-        // and agreed on every cache acknowledgment with the first member.
-        engine.settle().await;
-        assert_eq!(engine.released_on(1), engine.released_on(0));
-        assert_eq!(engine.released_on(0).len(), 4);
-        assert!(engine.cache_ops(CacheOpKind::SnapshotStore) > 0);
     }
 }
 
 /// A request whose image an encode worker embeds (EPD).
 fn epd_request(rid: &str) -> TokenizedGenerateReqInput {
+    epd_request_with_items(rid, 1)
+}
+
+/// An EPD request with `items` images, each with its own encode room and two
+/// tokens of the prompt.
+fn epd_request_with_items(rid: &str, items: usize) -> TokenizedGenerateReqInput {
+    epd_request_with_rows(rid, items, 2)
+}
+
+fn epd_request_with_rows(
+    rid: &str,
+    items: usize,
+    rows_per_item: usize,
+) -> TokenizedGenerateReqInput {
     TokenizedGenerateReqInput {
         multimodal_inputs: Some(MultimodalInputs {
-            mm_items: vec![MultimodalDataItem {
-                modality: Modality::Image,
-                hash: None,
-                pad_value: None,
-                offsets: Some(vec![(0, 2)]),
-                feature: None,
-                feature_shm: None,
-                model_specific_data: Dict::default(),
-                encoded: None,
-                encoded_deepstack: None,
-                encode_handshake: Some(Dict(vec![
-                    (Value::from("bootstrap_room"), Value::from(7)),
-                    (Value::from("bootstrap_host"), Value::from("127.0.0.1")),
-                    (Value::from("bootstrap_port"), Value::from(8998)),
-                ])),
-            }],
+            mm_items: (0..items)
+                .map(|index| MultimodalDataItem {
+                    modality: Modality::Image,
+                    hash: None,
+                    pad_value: None,
+                    offsets: Some(vec![(
+                        (rows_per_item * index) as i64,
+                        (rows_per_item * (index + 1) - 1) as i64,
+                    )]),
+                    feature: None,
+                    feature_shm: None,
+                    model_specific_data: Dict::default(),
+                    encoded: None,
+                    encoded_deepstack: None,
+                    encode_handshake: Some(Dict(vec![
+                        (Value::from("bootstrap_room"), Value::from(7 + index as i64)),
+                        (Value::from("bootstrap_host"), Value::from("127.0.0.1")),
+                        (Value::from("bootstrap_port"), Value::from(8998)),
+                    ])),
+                })
+                .collect(),
             im_token_id: None,
             video_token_id: None,
             mrope_positions: None,
@@ -1977,7 +4249,7 @@ fn epd_request(rid: &str) -> TokenizedGenerateReqInput {
             mrope_position_delta_scalar: None,
             mrope_position_delta_repeated_cache: None,
         }),
-        ..request(rid, 8, budget(3))
+        ..request(rid, (items * rows_per_item).max(8), budget(3))
     }
 }
 
@@ -2033,6 +4305,77 @@ async fn constrained_requests_follow_their_grammars_on_every_rank() {
     }
 }
 
+/// A request whose prompt ends inside an open thinking block.
+fn thinking_request(
+    rid: &str,
+    thinking_budget: Option<i64>,
+    max_new_tokens: i64,
+) -> TokenizedGenerateReqInput {
+    let mut request = request(rid, 4, budget(max_new_tokens));
+    request.input_ids = Some(vec![1, 2, 3, THINK_OPEN]);
+    request.sampling_params.thinking_budget = thinking_budget;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thinking_budget_closes_the_block_through_the_mask_on_every_rank() {
+    for depth in [0, 1] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            depth,
+            Tiers::DeviceOnly,
+            Setup {
+                grammar: true,
+                thinking_budget: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let closed = {
+            let mut request = thinking_request("closed", Some(2), 6);
+            // The template closed the block: nothing to bound.
+            request.input_ids = Some(vec![1, 2, THINK_OPEN, THINK_CLOSE]);
+            request
+        };
+        let outputs = run_all(
+            &engine.client,
+            vec![
+                thinking_request("zero", Some(0), 4),
+                thinking_request("three", Some(3), 8),
+                thinking_request("free", None, 3),
+                closed,
+            ],
+        )
+        .await;
+        assert_eq!(tokens(&outputs[0]), [THINK_CLOSE, 0, 0, 0], "depth {depth}");
+        assert_eq!(
+            tokens(&outputs[1]),
+            [0, 0, 0, THINK_CLOSE, 0, 0, 0, 0],
+            "depth {depth}"
+        );
+        // No matcher: the unconstrained device sequence.
+        assert_eq!(tokens(&outputs[2]), [1000, 1001, 1002], "depth {depth}");
+        assert_eq!(tokens(&outputs[3]), [1000, 1001, 1002, 1003, 1004, 1005]);
+        engine.settle().await;
+        assert_eq!(engine.released_on(1), engine.released_on(0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thinking_budget_the_engine_does_not_enforce_changes_nothing() {
+    let engine = start_engine(0).await;
+    let outputs = run_all(
+        &engine.client,
+        vec![
+            thinking_request("a", Some(1), 3),
+            thinking_request("b", None, 3),
+        ],
+    )
+    .await;
+    assert_eq!(tokens(&outputs[0]), tokens(&outputs[1]));
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grammar_unusable_on_one_rank_fails_alike_on_every_rank() {
     // The compiled grammar on one rank, a timeout marker on the other: an
@@ -2082,13 +4425,49 @@ async fn a_grammar_unusable_on_one_rank_fails_alike_on_every_rank() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_an_encoder_does_not_spin_the_control_loop() {
+    // One request, held in receive forever: the only outstanding work is its
+    // embeddings, so rounds must wait like idle ones instead of queueing an
+    // empty publish as fast as the CPU allows.
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            epd_hold_until_staged: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut output = Box::pin(run(&engine.client, epd_request("waiting")));
+    let _ = tokio::time::timeout(Duration::from_millis(300), &mut output).await;
+    let publishes = engine.ranks[0]
+        .epd_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| matches!(call, EpdCall::PublishNothing))
+        .count();
+    // No rank landed anything, so no rank publishes: the empty-publish vote
+    // is replica-consistent.
+    assert_eq!(
+        publishes, 0,
+        "an empty publish was queued while nothing landed"
+    );
+    // The round still waits like an idle one instead of spinning through
+    // empty rounds (and their collectives).
+    assert_frontend_can_wait(&engine).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
     let engine = start_ranks_with(
         Layout::Tp(2),
         0,
         Tiers::DeviceOnly,
         Setup {
-            epd_prefill: true,
+            epd_receive_enabled: true,
             ..Setup::default()
         },
     )
@@ -2105,9 +4484,17 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
     // The text request runs at once; the embedded one only once both ranks
     // received its image (rank 1 a poll later); the lost one fails.
     assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
-    assert_eq!(
-        outputs[1].last().unwrap().finish_reason.as_deref(),
-        Some("abort")
+    let lost = outputs[1].last().unwrap();
+    assert_eq!(lost.finish_reason.as_deref(), Some("abort"));
+    // The receive's own reason reaches the client, not a generic message.
+    let details = &lost.finish_details.as_ref().unwrap().0;
+    let message = details
+        .iter()
+        .find(|(key, _)| key == "message")
+        .map(|(_, value)| value);
+    assert!(
+        matches!(message, Some(Value::Str(text)) if text.contains("the fake receive failed")),
+        "the receive reason is surfaced: {details:?}"
     );
     assert_eq!(tokens(&outputs[2]), [1000, 1001, 1002]);
     engine.settle().await;
@@ -2123,6 +4510,345 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
         // The failed one too: the data plane forgets every admitted request.
         assert_eq!(released, ["img-0", "lost-0", "text-0"]);
     }
+}
+
+#[test]
+fn epd_prefill_distinguishes_invalid_item_counts_from_capacity_pressure() {
+    let wire = Wire {
+        prefill_ranks: 2,
+        rooms: HashMap::from([(
+            3,
+            WireRoom {
+                preallocated: Some(0),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let image = |rid: &str, room, items, rows_per_item| {
+        let mut req = epd_request_with_rows(rid, items, rows_per_item);
+        req.bootstrap_host = Some("127.0.0.1".into());
+        req.bootstrap_port = Some(8998);
+        req.bootstrap_room = Some(room);
+        EngineRequest::Add(Box::new(req))
+    };
+    let mut script: Script = vec![Vec::new(); 80];
+    script[0] = vec![
+        image("too-many", 1, 257, 1),
+        image("byte-budget", 2, 1, 257),
+        image("at-limit", 3, 256, 1),
+        image("too-many-while-full", 4, 257, 1),
+        image("staging-full", 5, 1, 1),
+    ];
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: Arc::new(Mutex::new(wire)),
+            }),
+            epd_receive_enabled: true,
+            epd_admission: Some((1, Duration::from_secs(3))),
+            epd_available_rows: Some(256),
+            ..Default::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    assert_scripted_tokens(&ranks[0], "at-limit", 1);
+    let invalid = "EPD prefill request has 257 external items, maximum is 256";
+    let full = "EPD prefill embedding or staging capacity exhausted";
+    for (rid, status, message) in [
+        ("too-many", 400i64, invalid),
+        ("byte-budget", 429, full),
+        ("too-many-while-full", 400, invalid),
+        ("staging-full", 429, full),
+    ] {
+        let output = ranks[0].outputs.iter().find(|out| out.rid == rid).unwrap();
+        assert_eq!(output.finish_reason, Some("abort"), "{rid}");
+        let details = output.finish_details.as_ref().unwrap();
+        assert_eq!(
+            details.get("status_code"),
+            Some(&Value::from(status)),
+            "{rid}"
+        );
+        assert_eq!(details.get("message"), Some(&Value::from(message)), "{rid}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_rebuilds_follow_the_replica_agreed_admission_order() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            // Both requests start counting once they are both staged, however
+            // the frontend batched them.
+            epd_hold_until_staged: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    // `flip-0` completes first on rank 1 and last on rank 0 while `img-1`
+    // lands the other way round, and `flip-0`'s items land in opposite order
+    // on the two ranks: the rebuild must follow the replica-agreed admission
+    // order, not either rank's own landing order.
+    let outputs = run_all(
+        &engine.client,
+        vec![
+            epd_request_with_items("flip-0", 2),
+            epd_request_with_items("img-1", 2),
+            epd_request("lost-2"),
+        ],
+    )
+    .await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    assert_eq!(tokens(&outputs[1]), [1000, 1001, 1002]);
+    assert_eq!(
+        outputs[2].last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    engine.settle().await;
+
+    let admitted = |rank: usize| engine.ranks[rank].epd_admitted.lock().unwrap().clone();
+    // Whichever request reaches the replica's agreement first, both ranks
+    // rebuild in the same order: a rebuild never follows a rank's own landing
+    // order.
+    assert_eq!(admitted(0), admitted(1), "both ranks rebuild in one order");
+    let mut agreed = admitted(0);
+    agreed.sort();
+    assert_eq!(agreed, ["flip-0", "img-1"]);
+    // Each rank publishes `flip-0`'s items in its own order (the fake lands
+    // them in opposite orders), and the two ranks complete the requests in
+    // opposite orders, while the agreed rebuild sequence stays the same.
+    let item_order = |rank: usize, rid: &str| -> Vec<usize> {
+        engine.ranks[rank]
+            .epd_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|call| match call {
+                EpdCall::Publish {
+                    rid: published,
+                    indices,
+                } if published == rid => Some(indices.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    assert_eq!(item_order(0, "flip-0"), [1, 0]);
+    assert_eq!(item_order(1, "flip-0"), [0, 1]);
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        let log = state.epd_log.lock().unwrap().clone();
+        for rid in ["flip-0", "img-1"] {
+            let rebuild = log
+                .iter()
+                .position(|call| {
+                    matches!(call, EpdCall::Rebuild { rid: rebuilt, indices }
+                        if rebuilt == rid && indices == &[0, 1])
+                })
+                .unwrap_or_else(|| panic!("rank {rank}: no rebuild of {rid}: {log:?}"));
+            // Every item's rows were copied out of the pool before the
+            // request's rebuild, whichever round it landed in.
+            let mut published: Vec<usize> = Vec::new();
+            for (position, call) in log.iter().enumerate() {
+                if let EpdCall::Publish {
+                    rid: landed,
+                    indices,
+                } = call
+                {
+                    if landed == rid {
+                        assert!(
+                            position < rebuild,
+                            "rank {rank}: {rid} was rebuilt before its rows were copied"
+                        );
+                        published.extend(indices.iter().copied());
+                    }
+                }
+            }
+            published.sort_unstable();
+            assert_eq!(published, [0, 1], "rank {rank}: {rid}'s items");
+        }
+        assert!(
+            !log.iter()
+                .any(|call| matches!(call, EpdCall::Rebuild { rid, .. } if rid == "lost-2")),
+            "rank {rank}: a failed receive was rebuilt"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_items_recycle_the_receive_pool_across_rounds() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            // One slot for a request of two items.
+            epd_slots: Some(1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(&engine.client, vec![epd_request_with_items("img-0", 2)]).await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    engine.settle().await;
+
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        let log = state.epd_log.lock().unwrap().clone();
+        let position = |wanted: EpdCall| log.iter().position(|call| *call == wanted);
+        let first = position(EpdCall::Publish {
+            rid: "img-0".to_owned(),
+            indices: vec![0],
+        })
+        .unwrap_or_else(|| panic!("rank {rank}: the first item never published: {log:?}"));
+        let release = position(EpdCall::Release { slots: vec![0] })
+            .unwrap_or_else(|| panic!("rank {rank}: the first slot never returned: {log:?}"));
+        let second = position(EpdCall::Publish {
+            rid: "img-0".to_owned(),
+            indices: vec![1],
+        })
+        .unwrap_or_else(|| panic!("rank {rank}: the second item never published: {log:?}"));
+        let rebuild = position(EpdCall::Rebuild {
+            rid: "img-0".to_owned(),
+            indices: vec![0, 1],
+        })
+        .unwrap_or_else(|| panic!("rank {rank}: the request never rebuilt: {log:?}"));
+        // The one slot is copied out and released before the second item is
+        // published; the rebuild waits for both items.
+        assert!(first < release, "rank {rank}: {log:?}");
+        assert!(release < second, "rank {rank}: {log:?}");
+        assert!(second < rebuild, "rank {rank}: {log:?}");
+        assert!(
+            state.epd_released.lock().unwrap().contains(&0),
+            "rank {rank}: the slot never returned"
+        );
+    }
+    assert_eq!(*engine.ranks[0].epd_admitted.lock().unwrap(), ["img-0"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epd_request_that_lands_while_paused_rebuilds_on_resume() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        control(&engine, pause("keep")).await,
+        [("PauseSchedulerReqOutput", true)]
+    );
+    let running = engine.client.generate(epd_request("img-0")).await.unwrap();
+    // The receive settles while paused: the rows are copied out on every
+    // rank (so the replica agrees the request landed), but the request stays
+    // withheld until the resume.
+    let published = |rank: usize| {
+        engine.ranks[rank]
+            .epd_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| matches!(call, EpdCall::Publish { rid, .. } if rid == "img-0"))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(published(0) && published(1)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request never landed on every rank while paused"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        assert!(
+            state.epd_admitted.lock().unwrap().is_empty(),
+            "rank {rank}: a paused request was admitted"
+        );
+        // Every round with a staged request publishes, even with nothing
+        // landed, so the draft settlement stays aligned across the ranks.
+        assert!(
+            state
+                .epd_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| matches!(call, EpdCall::PublishNothing)),
+            "rank {rank}: no empty publish while the request waited"
+        );
+    }
+    assert_eq!(
+        control(&engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    let chunks = collect(running).await;
+    assert_eq!(tokens(&chunks), [1000, 1001, 1002]);
+    engine.settle().await;
+    for state in engine.ranks.iter().take(2) {
+        assert_eq!(*state.epd_admitted.lock().unwrap(), ["img-0"]);
+    }
+}
+
+/// A rank that receives an item whole has nothing to rebuild: its admission
+/// queues no rebuild op, which the data plane would only return from.
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_skips_the_rebuild_when_the_rank_receives_no_shards() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            epd_shards: Some(false),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(&engine.client, vec![epd_request("img-0")]).await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    engine.settle().await;
+    for (rank, state) in engine.ranks.iter().enumerate().take(2) {
+        assert!(
+            state.epd_admitted.lock().unwrap().is_empty(),
+            "rank {rank} queued a rebuild for an unsharded receive"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn epd_rebuild_runs_only_on_the_pipeline_stage_that_receives() {
+    let engine = start_ranks_with(
+        Layout::Pp(2),
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(&engine.client, vec![epd_request("img-0")]).await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    engine.settle().await;
+    // Only the first stage owns a publisher, so only it rebuilds; a later
+    // stage holding the same request must not queue a rebuild against one.
+    assert_eq!(*engine.ranks[0].epd_admitted.lock().unwrap(), ["img-0"]);
+    assert!(
+        engine.ranks[1].epd_admitted.lock().unwrap().is_empty(),
+        "a later pipeline stage rebuilt without a publisher"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2186,6 +4912,74 @@ async fn expert_parallel_ranks_rebalance_to_the_same_placement() {
         assert_eq!(row, expected[layers[0]]);
     }
     assert!(rows_hold_expert_zero_thrice(rank0));
+}
+
+#[test]
+fn manual_rebalance_refuses_unmapped_weights_and_can_retry() {
+    fn short(size: usize, rank: usize) -> EplbConfig {
+        EplbConfig {
+            window_size: 2,
+            rebalance_num_iterations: 100,
+            ..eplb_config(size, rank)
+        }
+    }
+    for (config, windowed) in [
+        (eplb_config as fn(usize, usize) -> EplbConfig, false),
+        (short, true),
+    ] {
+        let mut scripts = vec![vec![vec![]; 48]; 2];
+        // Both ranks sleep, but only the first rank unmaps the route counters.
+        for (script, tag) in scripts.iter_mut().zip(["weights", "kv_cache"]) {
+            script[0].push(memory_transition(true, Some(&[tag])));
+            script[12].push(memory_transition(false, Some(&[tag])));
+            for round in [6, 18] {
+                script[round].push(EngineRequest::Control(Box::new(
+                    ControlRequest::RebalanceExperts(ts_wire::control::RebalanceExpertsReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                    }),
+                )));
+            }
+        }
+        scripts[0][20].push(EngineRequest::Add(Box::new(request("m", 20, budget(10)))));
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                eplb: Some(config),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for (rank, tag) in ranks.into_iter().zip(["weights", "kv_cache"]) {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(
+                outcome(rank.replies),
+                [
+                    ("ReleaseMemoryOccupationReqOutput", true),
+                    ("RebalanceExpertsReqOutput", false),
+                    ("ResumeMemoryOccupationReqOutput", true),
+                    ("RebalanceExpertsReqOutput", true),
+                ]
+            );
+            if windowed {
+                let edges: Vec<_> = rank
+                    .device_ops
+                    .iter()
+                    .filter(|op| op.starts_with("record "))
+                    .collect();
+                // The retry uses the first window, already open at startup.
+                assert_eq!(edges, ["record false"]);
+            }
+            assert!(rank.device_ops.iter().any(|op| op == "apply expert chunk"));
+            assert_eq!(
+                rank.device_ops[..2],
+                [format!("release {tag}"), format!("resume {tag}")]
+            );
+        }
+    }
 }
 
 fn rows_hold_expert_zero_thrice(applied: &[(Vec<usize>, Vec<Vec<i32>>)]) -> bool {
@@ -2294,9 +5088,19 @@ async fn engram_windows_follow_each_requests_tokens() {
     }
 }
 
-/// A prefill engine and a decode engine joined by one wire.
-async fn start_pd_pair(in_flight_depth: usize) -> (Engine, Engine, Arc<Mutex<Wire>>) {
-    let wire = Arc::new(Mutex::new(Wire::default()));
+/// A prefill engine over `prefill_layout` and `prefill_tiers`, with
+/// `prefill_setup` besides its PD half, and a single-rank decode engine,
+/// joined by one wire.
+async fn start_pd_pair(
+    in_flight_depth: usize,
+    prefill_layout: Layout,
+    prefill_tiers: Tiers,
+    prefill_setup: Setup,
+) -> (Engine, Engine, Arc<Mutex<Wire>>) {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: prefill_layout.sizes().1,
+        ..Wire::default()
+    }));
     let half = |role| {
         Some(Pd {
             role,
@@ -2304,12 +5108,12 @@ async fn start_pd_pair(in_flight_depth: usize) -> (Engine, Engine, Arc<Mutex<Wir
         })
     };
     let prefill = start_ranks_with(
-        Layout::Single,
+        prefill_layout,
         in_flight_depth,
-        Tiers::DeviceOnly,
+        prefill_tiers,
         Setup {
             pd: half(Role::Prefill),
-            ..Setup::default()
+            ..prefill_setup
         },
     )
     .await;
@@ -2341,9 +5145,899 @@ fn disaggregated(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_prompt_prefills_on_one_engine_and_decodes_on_the_other() {
+async fn pending_decode_embeddings_leave_text_capacity_and_do_not_register_a_receiver() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Default::default()
+    }));
+    let pd = |role| {
+        Some(Pd {
+            role,
+            wire: wire.clone(),
+        })
+    };
+    let prefill = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: pd(Role::Prefill),
+            ..Default::default()
+        },
+    )
+    .await;
+    let decode = start_ranks_with(
+        Layout::Tp(8),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: pd(Role::Decode),
+            epd_admission: Some((1, Duration::from_secs(3))),
+            ..Default::default()
+        },
+    )
+    .await;
+    let missing = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let image = |rid: &str, room| {
+        let mut input = disaggregated(rid, room, 8, 3);
+        input.bootstrap_port = Some(missing.local_addr().unwrap().port().into());
+        let mut mm = epd_request(rid).multimodal_inputs.unwrap();
+        for item in &mut mm.mm_items {
+            item.encode_handshake = None;
+        }
+        input.multimodal_inputs = Some(mm);
+        input
+    };
+    // A one-rank P has a ready room. The D owner discovers it over HTTP
+    // and all eight real D loops must proceed through ordinary KV admission.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let status = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = if request.starts_with("GET /epd-route ") {
+                serde_json::json!(["current-P", [[[address.to_string(), "rank-0"]]]])
+            } else {
+                assert!(request.starts_with("GET /ready?instance=rank-0&rooms=86 "));
+                serde_json::json!([1])
+            }
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let mut ready = image("ready", 86);
+    ready.bootstrap_port = Some(address.port().into());
+    let p = prefill
+        .client
+        .generate(disaggregated("ready", 86, 8, 3))
+        .await
+        .unwrap();
+    let d = tokio::time::timeout(Duration::from_secs(8), run(&decode.client, ready))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out with ready registrations {:?}",
+                wire.lock().unwrap().ready_routes
+            )
+        });
+    status.abort();
+    assert_eq!(tokens(&d), [1000, 1001, 1002], "{d:?}");
+    assert_eq!(tokens(&collect(p).await), [1000]);
+    let mut routes = wire.lock().unwrap().ready_routes.clone();
+    routes.sort();
+    assert_eq!(
+        routes,
+        (0..8)
+            .map(|rank| (rank, 86, "current-P".to_owned()))
+            .collect::<Vec<_>>()
+    );
+
+    let first = decode.client.generate(image("waiting", 82)).await.unwrap();
+    let snapshot = admission_on_every_rank(&decode).await;
+    assert_eq!(snapshot.len(), 8);
+    assert!(snapshot.iter().all(|r| r.free_slots == r.total_slots));
+    let full = run(&decode.client, image("over-limit", 83)).await;
+    assert_eq!(full.last().unwrap().finish_reason.as_deref(), Some("abort"));
+    let text = disaggregated("text", 84, 16, 3);
+    let (_p, d) = tokio::join!(
+        run(&prefill.client, text.clone()),
+        run(&decode.client, text)
+    );
+    assert_eq!(tokens(&d), [1000, 1001, 1002]);
+    assert!(!wire.lock().unwrap().rooms.contains_key(&82));
+    let expired = tokio::time::timeout(Duration::from_secs(6), collect(first))
+        .await
+        .unwrap();
+    assert_eq!(
+        expired.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    assert!(!wire.lock().unwrap().rooms.contains_key(&82));
+    let cancelled = decode.client.generate(image("cancel", 85)).await.unwrap();
+    let _ = admission_on_every_rank(&decode).await;
+    drop(cancelled);
+    let _ = admission_on_every_rank(&decode).await;
+    assert!(!wire.lock().unwrap().rooms.contains_key(&85));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefill_under_deferred_allocation_computes_before_its_destination_and_sends_once_granted(
+) {
     for depth in [0, 1] {
-        let (prefill, decode, _wire) = start_pd_pair(depth).await;
+        let (prefill, decode, _wire) = start_pd_pair(
+            depth,
+            Layout::Single,
+            Tiers::DeviceOnly,
+            Setup {
+                deferred_allocation: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let request = disaggregated("r", 9, 40, 4);
+        let (prefilled, decoded) = tokio::join!(run(&prefill.client, request.clone()), async {
+            // The prefill engine computes the prompt before the decode
+            // engine even knows the request.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !prefill.ranks[0]
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, rids, _)| rids.iter().any(|rid| rid == "r"))
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("depth {depth}: the prompt was not computed"));
+            run(&decode.client, request).await
+        });
+        assert_eq!(tokens(&prefilled), [1000], "depth {depth}");
+        assert_eq!(
+            prefilled.last().unwrap().finish_reason.as_deref(),
+            Some("length")
+        );
+        assert_eq!(tokens(&decoded), [1000, 1001, 1002, 1003], "depth {depth}");
+        assert_eq!(prefill.released().len(), 1, "depth {depth}");
+    }
+}
+
+/// A prefill engine under deferred allocation, alone, one script batch per
+/// round; no decode engine allocates any destination. Returns its rank and
+/// the wire.
+fn run_prefill_under_deferred_allocation(
+    depth: usize,
+    script: Script,
+) -> (ScriptedRank, Arc<Mutex<Wire>>) {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    let mut ranks = run_scripted(
+        Layout::Single,
+        depth,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: wire.clone(),
+            }),
+            deferred_allocation: true,
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    (ranks.remove(0), wire)
+}
+
+#[test]
+fn a_prefill_under_deferred_allocation_keeps_its_kv_until_the_destination_is_allocated() {
+    for depth in [0, 1] {
+        let mut script = vec![Vec::new(); 20];
+        script[0].push(EngineRequest::Add(Box::new(disaggregated("r", 9, 40, 4))));
+        let (rank, wire) = run_prefill_under_deferred_allocation(depth, script);
+        // One forward computed the prompt; for the rounds after it landed
+        // the prompt kept its pages and sent nothing.
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.forwards, 1, "depth {depth}");
+        assert!(rank.released.is_empty(), "depth {depth}");
+        let wire = wire.lock().unwrap();
+        assert!(
+            wire.rooms[&9].preallocated.is_none() && wire.rooms[&9].sent.is_none(),
+            "depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn a_cancelled_prefill_under_deferred_allocation_is_released_without_its_destination() {
+    // The abort comes with the submission, so the transfer fails while the
+    // prompt's forward is still out at depth 1, or four rounds later, once
+    // the computed prompt waits for its destination. Either way the retired
+    // transfer's failure releases the request, and nothing is sent, to the
+    // decode engine or to the client, which tore down its stream.
+    for depth in [0, 1] {
+        for abort_round in [0, 4] {
+            let mut script = vec![Vec::new(); 12];
+            script[0].push(EngineRequest::Add(Box::new(disaggregated(
+                "doomed", 11, 40, 4,
+            ))));
+            script[abort_round].push(EngineRequest::Abort(vec!["doomed".to_owned()]));
+            let (rank, wire) = run_prefill_under_deferred_allocation(depth, script);
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(
+                rank.released
+                    .iter()
+                    .map(|(rid, _)| rid.as_str())
+                    .collect::<Vec<_>>(),
+                ["doomed"],
+                "depth {depth}, abort round {abort_round}"
+            );
+            assert!(
+                rank.outputs.iter().all(|output| output.rid != "doomed"),
+                "depth {depth}, abort round {abort_round}"
+            );
+            let wire = wire.lock().unwrap();
+            assert!(
+                wire.rooms[&11].fails && wire.rooms[&11].sent.is_none(),
+                "depth {depth}, abort round {abort_round}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_prefill_under_deferred_allocation_whose_transfer_fails_ends_with_an_abort() {
+    // The prompt is computed and waits for its destination, then its
+    // transfer fails: a bootstrap timeout, a decode node gone. Its output
+    // waited for the transfer, even when its one token ended it, and its
+    // client gets the abort a prompt failing before it is computed gets.
+    for depth in [0, 1] {
+        for max_new_tokens in [1, 4] {
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                ..Wire::default()
+            }));
+            let prefill = start_ranks_with(
+                Layout::Single,
+                depth,
+                Tiers::DeviceOnly,
+                Setup {
+                    pd: Some(Pd {
+                        role: Role::Prefill,
+                        wire: wire.clone(),
+                    }),
+                    deferred_allocation: true,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let mut stream = prefill
+                .client
+                .generate(disaggregated("r", 9, 40, max_new_tokens))
+                .await
+                .unwrap();
+            let case = format!("depth {depth}, max_new_tokens {max_new_tokens}");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), stream.next())
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert!(
+                prefill.ranks[0]
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, rids, _)| rids.iter().any(|rid| rid == "r")),
+                "{case}"
+            );
+            wire.lock().unwrap().rooms.entry(9).or_default().fails = true;
+            let chunks = collect(stream).await;
+            let last = chunks.last().unwrap();
+            assert_eq!(last.finish_reason.as_deref(), Some("abort"), "{case}");
+            let details = &last.finish_details.as_ref().unwrap().0;
+            assert!(
+                details.iter().any(|(k, v)| k == "message"
+                    && *v == Value::from("PD/EPD remote transfer failed or timed out")),
+                "{case}: {details:?}"
+            );
+            prefill.settle().await;
+            assert_eq!(prefill.released().len(), 1, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_grant_during_the_final_forward_sends_once_its_result_lands() {
+    // The decode engine allocates the destination once the prompt's only
+    // forward is dispatched. At depth 1 the round polls the grant while that
+    // forward is out, so the prompt never waits for it; at depth 0 the result
+    // lands first. Either way the KV goes out once its result landed.
+    for depth in [0, 1] {
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 1,
+            ..Wire::default()
+        }));
+        wire.lock()
+            .unwrap()
+            .rooms
+            .entry(9)
+            .or_default()
+            .preallocated_once_dispatched = true;
+        let mut script = vec![Vec::new(); 20];
+        script[0].push(EngineRequest::Add(Box::new(disaggregated("r", 9, 40, 4))));
+        let rank = run_scripted(
+            Layout::Single,
+            depth,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: Some(Pd {
+                    role: Role::Prefill,
+                    wire: wire.clone(),
+                }),
+                deferred_allocation: true,
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        )
+        .remove(0);
+        assert_eq!(rank.outcome, Ok(()), "depth {depth}");
+        assert_eq!(rank.forwards, 1, "depth {depth}");
+        assert_eq!(
+            wire.lock().unwrap().rooms[&9].sent,
+            Some(1000),
+            "depth {depth}"
+        );
+        let outputs: Vec<_> = rank
+            .outputs
+            .iter()
+            .filter(|output| output.rid == "r")
+            .collect();
+        assert_eq!(
+            outputs
+                .iter()
+                .flat_map(|output| output.output_ids.clone())
+                .collect::<Vec<_>>(),
+            [1000],
+            "depth {depth}"
+        );
+        assert_eq!(outputs.last().unwrap().finish_reason, Some("length"));
+        assert_eq!(rank.released.len(), 1, "depth {depth}");
+    }
+}
+
+#[test]
+fn a_deferred_prefill_computes_in_its_submission_round_without_a_decode_peer() {
+    for depth in [0, 1] {
+        let script = vec![vec![EngineRequest::Add(Box::new(disaggregated(
+            "r", 9, 40, 4,
+        )))]];
+        let (rank, wire) = run_prefill_under_deferred_allocation(depth, script);
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.forwards, 1, "depth {depth}");
+        assert!(rank.released.is_empty());
+        let wire = wire.lock().unwrap();
+        assert!(!wire.rooms[&9].decode_registered);
+        assert!(wire.rooms[&9].preallocated.is_none());
+        assert!(wire.rooms[&9].sent.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keep_pause_freezes_a_prefill_under_deferred_allocation_on_either_side_of_its_grant() {
+    // Frozen, the engine computes nothing and polls no transfer. A prompt
+    // whose destination is allocated before it arrives is not computed until
+    // the resume; a computed prompt whose destination is allocated during
+    // the freeze sends nothing until then. Both complete afterwards.
+    for depth in [0, 1] {
+        for granted_first in [true, false] {
+            let case = format!("depth {depth}, granted first {granted_first}");
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                ..Wire::default()
+            }));
+            let prefill = start_ranks_with(
+                Layout::Single,
+                depth,
+                Tiers::DeviceOnly,
+                Setup {
+                    pd: Some(Pd {
+                        role: Role::Prefill,
+                        wire: wire.clone(),
+                    }),
+                    deferred_allocation: true,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let forwards = || {
+                prefill.ranks[0]
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, rids, _)| rids.iter().any(|rid| rid == "r"))
+                    .count()
+            };
+            let request = disaggregated("r", 9, 40, 4);
+            let mut stream = if granted_first {
+                wire.lock()
+                    .unwrap()
+                    .rooms
+                    .entry(9)
+                    .or_default()
+                    .preallocated = Some(1);
+                assert_eq!(
+                    control(&prefill, pause("keep")).await,
+                    [("PauseSchedulerReqOutput", true)],
+                    "{case}"
+                );
+                prefill.client.generate(request).await.unwrap()
+            } else {
+                let mut stream = prefill.client.generate(request).await.unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), stream.next())
+                        .await
+                        .is_err(),
+                    "{case}"
+                );
+                assert_eq!(forwards(), 1, "{case}");
+                assert_eq!(
+                    control(&prefill, pause("keep")).await,
+                    [("PauseSchedulerReqOutput", true)],
+                    "{case}"
+                );
+                wire.lock()
+                    .unwrap()
+                    .rooms
+                    .entry(9)
+                    .or_default()
+                    .preallocated = Some(1);
+                stream
+            };
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), stream.next())
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(forwards(), usize::from(!granted_first), "{case}");
+            assert_eq!(wire.lock().unwrap().rooms[&9].sent, None, "{case}");
+            assert_eq!(
+                control(&prefill, resume()).await,
+                [("ResumeSchedulerReqOutput", true)],
+                "{case}"
+            );
+            let chunks = collect(stream).await;
+            assert_eq!(tokens(&chunks), [1000], "{case}");
+            assert_eq!(
+                chunks.last().unwrap().finish_reason.as_deref(),
+                Some("length"),
+                "{case}"
+            );
+            assert_eq!(forwards(), 1, "{case}");
+            assert_eq!(wire.lock().unwrap().rooms[&9].sent, Some(1000), "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_pause_drains_a_computed_prefill_under_deferred_allocation_once_its_destination_comes(
+) {
+    // The scheduler holds a computed prompt until its transfer starts, so a
+    // wait pause answers only after the decode engine allocated its
+    // destination and its KV went out.
+    for depth in [0, 1] {
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 1,
+            ..Wire::default()
+        }));
+        let prefill = start_ranks_with(
+            Layout::Single,
+            depth,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: Some(Pd {
+                    role: Role::Prefill,
+                    wire: wire.clone(),
+                }),
+                deferred_allocation: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let mut stream = prefill
+            .client
+            .generate(disaggregated("r", 9, 40, 4))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stream.next())
+                .await
+                .is_err(),
+            "depth {depth}"
+        );
+        let mut pausing = std::pin::pin!(prefill.client.control(pause("wait")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut pausing)
+                .await
+                .is_err(),
+            "depth {depth}: the pause answered with the prompt waiting"
+        );
+        assert_eq!(wire.lock().unwrap().rooms[&9].sent, None, "depth {depth}");
+        wire.lock()
+            .unwrap()
+            .rooms
+            .entry(9)
+            .or_default()
+            .preallocated = Some(1);
+        let replies = tokio::time::timeout(Duration::from_secs(10), pausing)
+            .await
+            .unwrap_or_else(|_| panic!("depth {depth}: the pause never answered"))
+            .unwrap();
+        assert_eq!(
+            outcome(replies),
+            [("PauseSchedulerReqOutput", true)],
+            "depth {depth}"
+        );
+        assert_eq!(
+            wire.lock().unwrap().rooms[&9].sent,
+            Some(1000),
+            "depth {depth}"
+        );
+        let chunks = collect(stream).await;
+        assert_eq!(tokens(&chunks), [1000], "depth {depth}");
+        assert_eq!(
+            control(&prefill, resume()).await,
+            [("ResumeSchedulerReqOutput", true)],
+            "depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn a_pd_abort_in_the_submission_round_retires_the_transfer() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        for abort_first in [false, true] {
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                ..Wire::default()
+            }));
+            let add = EngineRequest::Add(Box::new(disaggregated("cancelled", 70, 20, 4)));
+            let abort = EngineRequest::Abort(vec!["cancelled".to_owned()]);
+            let mut script = vec![Vec::new(); 10];
+            script[0] = if abort_first {
+                vec![abort, add]
+            } else {
+                vec![add, abort]
+            };
+            script[1].push(EngineRequest::Control(Box::new(pause("wait"))));
+            let ranks = run_scripted(
+                layout,
+                1,
+                Tiers::DeviceOnly,
+                Setup {
+                    pd: Some(Pd {
+                        role: Role::Decode,
+                        wire: wire.clone(),
+                    }),
+                    ..Setup::default()
+                },
+                vec![script],
+                no_reaction,
+            );
+            assert!(wire.lock().unwrap().rooms[&70].cancel_pending);
+            assert_eq!(
+                outcome(ranks[0].replies.clone()),
+                [("PauseSchedulerReqOutput", true)]
+            );
+            for rank in ranks {
+                assert_eq!(rank.outcome, Ok(()));
+                assert_eq!(rank.released, [("cancelled".to_owned(), 0)]);
+                assert_eq!(rank.forwards, 0);
+            }
+        }
+    }
+}
+
+/// While Decode waits for Prefill's KV, the transfer poll must leave the
+/// scheduler available to a holder serving Prefill's prefix lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decode_waiting_for_kv_leaves_the_scheduler_available_during_poll() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    let handle = Arc::new(Mutex::new(None));
+    let decode = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: wire.clone(),
+            }),
+            scheduler: Some(handle.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _stream = decode
+        .client
+        .generate(disaggregated("waiting-kv", 70, 20, 4))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while wire
+            .lock()
+            .unwrap()
+            .rooms
+            .get(&70)
+            .is_none_or(|room| room.preallocated.is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("decode allocated its KV landing pages and waits for them");
+
+    let scheduler = handle.lock().unwrap().clone().unwrap();
+    let (observed, available) = tokio::sync::oneshot::channel();
+    wire.lock().unwrap().rooms.get_mut(&70).unwrap().on_poll = Some(Box::new(move || {
+        let _ = observed.send(scheduler.try_lock().is_some());
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), available)
+            .await
+            .expect("decode continued polling for KV")
+            .unwrap(),
+        "PD polling held the scheduler needed by the holder"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_pause_waits_for_pd_retirement_before_releasing_memory() {
+    assert_pause_waits_for_pd_retirement("abort").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_pause_waits_for_failed_pd_retirement_before_releasing_memory() {
+    assert_pause_waits_for_pd_retirement("wait").await;
+}
+
+async fn assert_pause_waits_for_pd_retirement(mode: &str) {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 2,
+        ..Wire::default()
+    }));
+    wire.lock()
+        .unwrap()
+        .rooms
+        .entry(70)
+        .or_default()
+        .hold_cancel = true;
+    let decode = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: wire.clone(),
+            }),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let stream = decode
+        .client
+        .generate(disaggregated("waiting-kv", 70, 20, 4))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if wire
+                .lock()
+                .unwrap()
+                .rooms
+                .get(&70)
+                .is_some_and(|room| room.preallocated.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("decode allocated its KV landing pages");
+
+    let paused = control(&decode, pause(mode));
+    tokio::pin!(paused);
+    if mode == "wait" {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut paused)
+                .await
+                .is_err()
+        );
+        wire.lock().unwrap().rooms.get_mut(&70).unwrap().fails = true;
+    }
+    let chunks = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            response = &mut paused => panic!("pause completed before PD retirement: {response:?}"),
+            chunks = collect(stream) => chunks,
+        }
+    })
+    .await
+    .expect("Failed ends the output while Stopped is withheld");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut paused)
+            .await
+            .is_err()
+    );
+    if mode == "abort" {
+        assert!(wire.lock().unwrap().rooms[&70].cancel_pending);
+    }
+    // Failed may already forget the request's output state; the scheduler's
+    // transfer pin must still prevent its pages from being flushed.
+    assert_eq!(
+        control(
+            &decode,
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            })
+        )
+        .await,
+        [("FlushCacheReqOutput", false)]
+    );
+    wire.lock().unwrap().rooms.get_mut(&70).unwrap().hold_cancel = false;
+    assert_eq!(paused.await, [("PauseSchedulerReqOutput", true)]);
+    assert!(tokens(&chunks).is_empty());
+    assert_eq!(
+        chunks.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    decode.settle().await;
+    for rank in 0..decode.ranks.len() {
+        // The fake device reserves the bootstrap token when it allocates
+        // landing pages; no decode forward may actually have run.
+        assert_eq!(decode.released_on(rank), [("waiting-kv".to_owned(), 1)]);
+        assert!(decode.ranks[rank]
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, rids, _)| rids.is_empty()));
+    }
+    assert_eq!(
+        control(
+            &decode,
+            ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+                transition_id: None,
+                rid: None,
+                http_worker_ipc: None,
+                tags: Some(vec!["kv_cache".to_owned()]),
+            })
+        )
+        .await,
+        [("ReleaseMemoryOccupationReqOutput", true)]
+    );
+    assert_eq!(
+        control(
+            &decode,
+            ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
+                transition_id: None,
+                rid: None,
+                http_worker_ipc: None,
+                tags: Some(vec!["kv_cache".to_owned()]),
+            })
+        )
+        .await,
+        [("ResumeMemoryOccupationReqOutput", true)]
+    );
+    assert_eq!(
+        control(&decode, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    // A fresh request can use the released pages after a new KV transfer.
+    {
+        let mut wire = wire.lock().unwrap();
+        let room = wire.rooms.entry(71).or_default();
+        room.sent = Some(1000);
+        room.sent_by = vec![0, 1];
+    }
+    assert_eq!(
+        tokens(&run(&decode.client, disaggregated("resumed", 71, 20, 3)).await),
+        [1000, 1001, 1002]
+    );
+}
+
+#[test]
+fn a_prefill_abort_waits_for_its_outstanding_forward_results() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 2,
+        ..Wire::default()
+    }));
+    wire.lock().unwrap().rooms.insert(
+        70,
+        WireRoom {
+            decode_registered: true,
+            preallocated: Some(0),
+            ..WireRoom::default()
+        },
+    );
+    let mut script = vec![Vec::new(); 20];
+    script[0].push(EngineRequest::Add(Box::new(disaggregated(
+        "prefilling",
+        70,
+        3000,
+        4,
+    ))));
+    script[3].push(EngineRequest::Control(Box::new(pause("abort"))));
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: wire.clone(),
+            }),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    assert!(wire.lock().unwrap().rooms[&70].cancel_pending);
+    assert_eq!(
+        outcome(ranks[0].replies.clone()),
+        [("PauseSchedulerReqOutput", true)]
+    );
+    assert_eq!(
+        ranks[0].finished,
+        [("prefilling".to_owned(), "abort".to_owned())]
+    );
+    for rank in ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert!(rank.forwards > 0 && rank.forwards < 12);
+        assert_eq!(rank.released.len(), 1);
+        assert_eq!(rank.released[0].0, "prefilling");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_prefills_on_one_engine_and_decodes_on_the_other() {
+    for (prefill_layout, depth) in [
+        (Layout::Single, 0),
+        (Layout::Single, 1),
+        (Layout::Tp(2), 0),
+        (Layout::Tp(2), 1),
+    ] {
+        let (prefill, decode, _wire) =
+            start_pd_pair(depth, prefill_layout, Tiers::DeviceOnly, Setup::default()).await;
         // As a gateway does: the same request to both nodes at once.
         let requests: Vec<_> = (0..3)
             .map(|i| disaggregated(&format!("r{i}"), 70 + i, 20 + 300 * i as usize, 4))
@@ -2355,7 +6049,11 @@ async fn a_prompt_prefills_on_one_engine_and_decodes_on_the_other() {
         for (i, chunks) in prefilled.iter().enumerate() {
             // The prefill node streams only its first token, once the KV
             // reached the decode node.
-            assert_eq!(tokens(chunks), [1000], "r{i} at depth {depth}");
+            assert_eq!(
+                tokens(chunks),
+                [1000],
+                "r{i} at depth {depth} on {prefill_layout:?}"
+            );
             assert_eq!(
                 chunks.last().unwrap().finish_reason.as_deref(),
                 Some("length")
@@ -2366,10 +6064,15 @@ async fn a_prompt_prefills_on_one_engine_and_decodes_on_the_other() {
             assert_eq!(
                 tokens(chunks),
                 [1000, 1001, 1002, 1003],
-                "r{i} at depth {depth}"
+                "r{i} at depth {depth} on {prefill_layout:?}"
             );
         }
         assert_eq!(prefill.released().len(), 3);
+        prefill.settle().await;
+        assert_eq!(
+            prefill.released_on(prefill.ranks.len() - 1),
+            prefill.released()
+        );
         assert_eq!(decode.released().len(), 3);
         // Each request's slot was made ready for its first decode.
         let landed = decode.ranks[0].landed.lock().unwrap().clone();
@@ -2381,8 +6084,225 @@ async fn a_prompt_prefills_on_one_engine_and_decodes_on_the_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_prefill_engine_writes_back_what_it_evicts_and_loads_it_back() {
+    // Under Host write-back the prefill engine stores nothing to the Host as
+    // it caches a prompt; what an admission evicts is written back in the
+    // round that evicts it and published on the Host at its acknowledgment.
+    // Each prompt takes a dozen rounds or more, so acknowledgments three
+    // polls late land before the next admission: the numbers stay the same.
+    let three_polls_late: fn(usize) -> usize = |_| 3;
+    for (depth, cache_ack_polls) in [
+        (0, None),
+        (1, None),
+        (0, Some(three_polls_late)),
+        (1, Some(three_polls_late)),
+    ] {
+        let (prefill, decode, _wire) = start_pd_pair(
+            depth,
+            Layout::Single,
+            Tiers::HostL2WriteBack,
+            Setup {
+                cache_ack_polls,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let case = format!("depth {depth}, delayed {}", cache_ack_polls.is_some());
+        // Three 3000-token prompts, 187 full pages and a tail each, on 512
+        // Device pages: the third one's admission evicts the first one's
+        // last pages. Then the first one is sent again.
+        let mut cached = Vec::new();
+        let prompts = [("a", 0), ("b", 10_000), ("c", 20_000), ("a-again", 0)];
+        for (room, (rid, first)) in (70_u64..).zip(prompts) {
+            if rid == "c" {
+                // Caching the first two stored nothing to the Host.
+                assert_eq!(prefill.cache_ops(CacheOpKind::WriteBack), 0, "{case}");
+            }
+            let request = TokenizedGenerateReqInput {
+                input_ids: Some((first + 1..=first + 3000).collect()),
+                ..disaggregated(rid, room, 1, 2)
+            };
+            let (prefilled, decoded) = tokio::join!(
+                run(&prefill.client, request.clone()),
+                run(&decode.client, request)
+            );
+            assert_eq!(tokens(&prefilled), [1000], "{rid} at {case}");
+            assert_eq!(tokens(&decoded), [1000, 1001], "{rid} at {case}");
+            cached.push(prefilled.last().unwrap().cached_tokens);
+        }
+        // The eviction's write-backs were acknowledged: the first prompt hits
+        // all its full pages again, loading the written-back ones from the
+        // Host. Unacknowledged, the Host would hold none of them.
+        assert!(prefill.cache_ops(CacheOpKind::WriteBack) > 0, "{case}");
+        assert_eq!(prefill.cache_ops(CacheOpKind::LoadBack), 1, "{case}");
+        assert_eq!(cached, [0, 0, 0, 187 * 16], "{case}");
+    }
+
+    // The device acknowledges nothing until the test opens its gate. While
+    // the third prompt's write-backs are unacknowledged, none of the pages
+    // they carry is reused from the Host. The first prompt sent again waits
+    // for those copies instead of recomputing a shorter prefix. Opening the
+    // gate lets it load them back, evicting the second prompt's last pages;
+    // the second prompt sent again loads those back too.
+    let (prefill, decode, _wire) = start_pd_pair(
+        1,
+        Layout::Single,
+        Tiers::HostL2WriteBack,
+        Setup {
+            held_cache_acks: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut cached = Vec::new();
+    let prompts = [
+        ("a", 0),
+        ("b", 10_000),
+        ("c", 20_000),
+        ("a-again", 0),
+        ("b-again", 10_000),
+    ];
+    for (room, (rid, first)) in (70_u64..).zip(prompts) {
+        let request = TokenizedGenerateReqInput {
+            input_ids: Some((first + 1..=first + 3000).collect()),
+            ..disaggregated(rid, room, 1, 2)
+        };
+        let prefilled = prefill.client.generate(request.clone()).await.unwrap();
+        let decoded = decode.client.generate(request).await.unwrap();
+        if rid == "a-again" {
+            assert_eq!(prefill.cache_ops(CacheOpKind::LoadBack), 0);
+            assert!(prefill.ranks[0].acknowledged.lock().unwrap().is_empty());
+            prefill.ranks[0].ack_gate.open();
+        }
+        let (prefilled, decoded) = tokio::join!(collect(prefilled), collect(decoded));
+        assert_eq!(tokens(&prefilled), [1000], "{rid} held");
+        assert_eq!(tokens(&decoded), [1000, 1001], "{rid} held");
+        cached.push(prefilled.last().unwrap().cached_tokens);
+    }
+    // Both repeated prompts reuse all their full pages after the stores land.
+    assert_eq!(prefill.cache_ops(CacheOpKind::LoadBack), 2);
+    assert_eq!(cached, [0, 0, 0, 187 * 16, 187 * 16]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefill_replica_writes_back_what_it_evicts_on_every_rank() {
+    // The test above on mirrored prefill ranks, the odd ones acknowledging
+    // every cache op three polls after the even ones. Every rank copies its
+    // part of what the replica evicts, and a written-back segment publishes
+    // only once every rank holds its acknowledgment.
+    for (layout, depth) in [
+        (Layout::Tp(2), 0),
+        (Layout::TpKvp(2, 2), 0),
+        (Layout::TpKvp(2, 2), 1),
+        (Layout::TpKvp(4, 2), 0),
+    ] {
+        let (prefill, decode, _wire) = start_pd_pair(
+            depth,
+            layout,
+            Tiers::HostL2WriteBack,
+            Setup {
+                cache_ack_polls: Some(|rank| 3 * (rank % 2)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let case = format!("{layout:?} at depth {depth}");
+        let mut cached = Vec::new();
+        let prompts = [("a", 0), ("b", 10_000), ("c", 20_000), ("a-again", 0)];
+        for (room, (rid, first)) in (70_u64..).zip(prompts) {
+            let request = TokenizedGenerateReqInput {
+                input_ids: Some((first + 1..=first + 3000).collect()),
+                ..disaggregated(rid, room, 1, 2)
+            };
+            let (prefilled, decoded) = tokio::join!(
+                run(&prefill.client, request.clone()),
+                run(&decode.client, request)
+            );
+            assert_eq!(tokens(&prefilled), [1000], "{rid} on {case}");
+            assert_eq!(tokens(&decoded), [1000, 1001], "{rid} on {case}");
+            cached.push(prefilled.last().unwrap().cached_tokens);
+        }
+        prefill.settle().await;
+        // A request's release does not wait for its last plan's
+        // acknowledgments, which the odd ranks send three polls late.
+        let dispatched_ops: usize = [CacheOpKind::WriteBack, CacheOpKind::LoadBack]
+            .into_iter()
+            .map(|kind| prefill.cache_ops(kind))
+            .sum();
+        for _ in 0..500 {
+            if prefill
+                .ranks
+                .iter()
+                .all(|rank| rank.acknowledged.lock().unwrap().len() == dispatched_ops)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let plans: Vec<Vec<ExecutedPlan>> = prefill
+            .ranks
+            .iter()
+            .map(|rank| rank.plans.lock().unwrap().clone())
+            .collect();
+        let acknowledged: Vec<Vec<(usize, CacheEventKind, u32)>> = prefill
+            .ranks
+            .iter()
+            .map(|rank| rank.acknowledged.lock().unwrap().clone())
+            .collect();
+        // The ranks poll in the same rounds, so their poll counts are one
+        // timeline: on every rank, the first prompt's load-back comes no
+        // earlier than the poll at which the slowest rank acknowledged the
+        // write-backs dispatched before it.
+        for (rank, rank_plans) in plans.iter().enumerate() {
+            let load = rank_plans
+                .iter()
+                .position(|(_, _, ops)| ops.iter().any(|op| op.kind == CacheOpKind::LoadBack))
+                .unwrap_or_else(|| panic!("no load-back on rank {rank}, {case}"));
+            let written_back: Vec<u32> = rank_plans[..load]
+                .iter()
+                .flat_map(|(_, _, ops)| ops)
+                .filter(|op| op.kind == CacheOpKind::WriteBack)
+                .map(|op| op.op_id)
+                .collect();
+            let landed = acknowledged
+                .iter()
+                .flatten()
+                .filter(|&&(_, kind, op_id)| {
+                    kind == CacheEventKind::WriteBackDone && written_back.contains(&op_id)
+                })
+                .map(|&(poll, _, _)| poll)
+                .max()
+                .unwrap_or_else(|| panic!("no write-back before the load on rank {rank}, {case}"));
+            assert!(
+                rank_plans[load].0 >= landed,
+                "rank {rank}, {case}: loaded back at poll {}, written back at poll {landed}",
+                rank_plans[load].0
+            );
+        }
+        // Every rank ran the same plans and acknowledged each of their cache
+        // ops once.
+        let mut dispatched: Vec<u32> = plans[0]
+            .iter()
+            .flat_map(|(_, _, ops)| ops)
+            .map(|op| op.op_id)
+            .collect();
+        dispatched.sort_unstable();
+        for (rank, (rank_plans, rank_acks)) in plans.iter().zip(&acknowledged).enumerate() {
+            assert_eq!(rank_plans, &plans[0], "rank {rank}, {case}");
+            let mut op_ids: Vec<u32> = rank_acks.iter().map(|&(_, _, op_id)| op_id).collect();
+            op_ids.sort_unstable();
+            assert_eq!(op_ids, dispatched, "rank {rank}, {case}");
+        }
+        assert!(prefill.cache_ops(CacheOpKind::WriteBack) > 0, "{case}");
+        assert_eq!(prefill.cache_ops(CacheOpKind::LoadBack), 1, "{case}");
+        assert_eq!(cached, [0, 0, 0, 187 * 16], "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_transfer_aborts_the_request_on_both_engines() {
-    let (prefill, decode, wire) = start_pd_pair(1).await;
+    let (prefill, decode, wire) =
+        start_pd_pair(1, Layout::Single, Tiers::DeviceOnly, Setup::default()).await;
     wire.lock().unwrap().rooms.entry(5).or_default().fails = true;
     let doomed = disaggregated("doomed", 5, 30, 4);
     let (prefilled, decoded) = tokio::join!(
@@ -2402,6 +6322,164 @@ async fn a_failed_transfer_aborts_the_request_on_both_engines() {
         chunks.last().unwrap().finish_reason.as_deref(),
         Some("abort")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_failing_on_one_prefill_rank_fails_on_every_rank() {
+    // Only the second prefill rank sees the transfer break. The decode
+    // engine connects first, so on its own the first rank would go on to
+    // prefill; the replica agrees on the failure instead, and the decode
+    // engine learns of it from the wire.
+    let (prefill, decode, wire) =
+        start_pd_pair(1, Layout::Tp(2), Tiers::DeviceOnly, Setup::default()).await;
+    wire.lock()
+        .unwrap()
+        .rooms
+        .entry(5)
+        .or_default()
+        .fails_on_prefill_rank = Some(1);
+    let doomed = disaggregated("doomed", 5, 30, 4);
+    let decoding = decode.client.generate(doomed.clone()).await.unwrap();
+    for _ in 0..500 {
+        if wire.lock().unwrap().rooms[&5].preallocated.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(wire.lock().unwrap().rooms[&5].preallocated.is_some());
+    let (prefilled, decoded) = tokio::join!(run(&prefill.client, doomed), collect(decoding));
+    for chunks in [prefilled, decoded] {
+        assert!(tokens(&chunks).is_empty());
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some("abort")
+        );
+    }
+    // Both prefill ranks released it without a forward.
+    prefill.settle().await;
+    assert_eq!(prefill.released_on(0), [("doomed".to_owned(), 0)]);
+    assert_eq!(prefill.released_on(1), prefill.released_on(0));
+
+    // Under Host write-back, with the second rank holding back every cache
+    // acknowledgment, the transfer breaks on that rank once the doomed
+    // prompt's admission has written back what it evicted. Both ranks
+    // release the prompt alike, and once the acknowledgments land nothing is
+    // pinned or in flight: the cache flushes and serving goes on.
+    for layout in [Layout::Tp(2), Layout::TpKvp(2, 2)] {
+        let (prefill, decode, wire) = start_pd_pair(
+            1,
+            layout,
+            Tiers::HostL2WriteBack,
+            Setup {
+                held_cache_acks: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        prefill.ranks[0].ack_gate.open();
+        // Three 3000-token prompts fill the Device; the third evicts the
+        // first one's last pages.
+        let prompts = [("a", 0), ("b", 10_000), ("c", 20_000)];
+        for (room, (rid, first)) in (70_u64..).zip(prompts) {
+            let request = TokenizedGenerateReqInput {
+                input_ids: Some((first + 1..=first + 3000).collect()),
+                ..disaggregated(rid, room, 1, 2)
+            };
+            let (prefilled, decoded) = tokio::join!(
+                run(&prefill.client, request.clone()),
+                run(&decode.client, request)
+            );
+            assert_eq!(tokens(&prefilled), [1000], "{rid} on {layout:?}");
+            assert_eq!(tokens(&decoded), [1000, 1001], "{rid} on {layout:?}");
+        }
+        let written_back = prefill.cache_ops(CacheOpKind::WriteBack);
+        assert!(written_back > 0, "{layout:?}");
+        // The doomed prompt's first chunk evicts more. Polling once per
+        // forward (FORWARD_TIME) sees that with a dozen chunks to go, and the
+        // transfer breaks then.
+        let doomed = TokenizedGenerateReqInput {
+            input_ids: Some((30_001..=33_500).collect()),
+            ..disaggregated("doomed", 90, 1, 2)
+        };
+        let decoding = decode.client.generate(doomed.clone()).await.unwrap();
+        let prefilling = prefill.client.generate(doomed).await.unwrap();
+        for _ in 0..5000 {
+            if prefill.cache_ops(CacheOpKind::WriteBack) > written_back {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            prefill.cache_ops(CacheOpKind::WriteBack) > written_back,
+            "{layout:?}"
+        );
+        wire.lock()
+            .unwrap()
+            .rooms
+            .entry(90)
+            .or_default()
+            .fails_on_prefill_rank = Some(1);
+        let (prefilled, decoded) = tokio::join!(collect(prefilling), collect(decoding));
+        for chunks in [prefilled, decoded] {
+            assert!(tokens(&chunks).is_empty(), "{layout:?}");
+            assert_eq!(
+                chunks.last().unwrap().finish_reason.as_deref(),
+                Some("abort"),
+                "{layout:?}"
+            );
+        }
+        prefill.settle().await;
+        assert!(
+            prefill.released_on(0).contains(&("doomed".to_owned(), 0)),
+            "{layout:?}"
+        );
+        assert_eq!(prefill.released_on(1), prefill.released_on(0), "{layout:?}");
+        assert!(
+            prefill.ranks[1].acknowledged.lock().unwrap().is_empty(),
+            "{layout:?}"
+        );
+        prefill.ranks[1].ack_gate.open();
+        let dispatched: usize = [CacheOpKind::WriteBack, CacheOpKind::LoadBack]
+            .into_iter()
+            .map(|kind| prefill.cache_ops(kind))
+            .sum();
+        for _ in 0..500 {
+            if prefill.ranks[1].acknowledged.lock().unwrap().len() == dispatched {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Both ranks ran the same plans.
+        let plans = prefill.ranks[0].plans.lock().unwrap().clone();
+        for (rank, member) in prefill.ranks.iter().enumerate() {
+            assert_eq!(
+                *member.plans.lock().unwrap(),
+                plans,
+                "rank {rank} on {layout:?}"
+            );
+            assert_eq!(
+                member.acknowledged.lock().unwrap().len(),
+                dispatched,
+                "rank {rank} on {layout:?}"
+            );
+        }
+        let flush = ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        });
+        assert_eq!(
+            control(&prefill, flush).await,
+            [("FlushCacheReqOutput", true)],
+            "{layout:?}"
+        );
+        let after = disaggregated("after", 91, 30, 2);
+        let (prefilled, decoded) = tokio::join!(
+            run(&prefill.client, after.clone()),
+            run(&decode.client, after)
+        );
+        assert_eq!(tokens(&prefilled), [1000], "{layout:?}");
+        assert_eq!(tokens(&decoded), [1000, 1001], "{layout:?}");
+    }
 }
 
 fn pause(mode: &str) -> ControlRequest {
@@ -2431,10 +6509,13 @@ fn outcome(replies: Vec<ControlOutput>) -> Vec<(&'static str, bool)> {
                 ControlOutput::IsSchedulerPaused(r) => r.is_paused,
                 ControlOutput::FlushCache(r) => r.success,
                 ControlOutput::UpdateWeightFromDisk(r) => r.success,
+                ControlOutput::UpdateWeightsFromDistributed(r) => r.success,
                 ControlOutput::ReleaseMemoryOccupation(r) => r.success,
                 ControlOutput::ResumeMemoryOccupation(r) => r.success,
+                ControlOutput::RebalanceExperts(r) => r.success,
                 ControlOutput::IsSleeping(r) => r.is_sleeping,
                 ControlOutput::Profile(r) => r.success,
+                ControlOutput::ReloadForward(r) => r.success,
                 other => panic!("unexpected {}", other.tag()),
             };
             (reply.tag(), flag)
@@ -2500,6 +6581,208 @@ async fn a_wait_pause_answers_once_drained_and_withholds_new_requests() {
     assert_eq!(tokens(&chunks), [1000, 1001, 1002]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forward_reload_drains_runs_once_on_every_rank_and_resumes() {
+    let engine = start_ranks(Layout::Tp(2), 1, Tiers::DeviceOnly).await;
+    let running = engine
+        .client
+        .generate(request("r1", 3, budget(40)))
+        .await
+        .unwrap();
+    let reload = ControlRequest::ReloadForward(ReloadForwardReqInput {
+        rid: None,
+        http_worker_ipc: None,
+        mode: "wait".to_owned(),
+        modules: None,
+        id: Some("tp".to_owned()),
+        timeout_s: None,
+    });
+    // The reload answers only after r1 finished, on the old code.
+    let (reloaded, chunks) = tokio::join!(control(&engine, reload), collect(running));
+    assert_eq!(reloaded, [("ReloadForwardReqOutput", true)]);
+    assert_eq!(tokens(&chunks).len(), 40);
+    for rank in &engine.ranks {
+        assert_eq!(*rank.device_ops.lock().unwrap(), ["ReloadForwardReqInput"]);
+    }
+    // It resumed on its own: a new request is served.
+    let served = collect(
+        engine
+            .client
+            .generate(request("r2", 3, budget(3)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(tokens(&served), [1000, 1001, 1002]);
+}
+
+#[test]
+fn a_reload_runs_once_every_dp_engine_holds_the_same_one() {
+    let reload = |id: &str| {
+        EngineRequest::Control(Box::new(ControlRequest::ReloadForward(
+            ReloadForwardReqInput {
+                rid: None,
+                http_worker_ipc: None,
+                mode: "wait".to_owned(),
+                modules: None,
+                id: Some(id.to_owned()),
+                timeout_s: None,
+            },
+        )))
+    };
+    let mut first: Script = vec![Vec::new(); 14];
+    let mut second: Script = vec![Vec::new(); 14];
+    // Sent to one engine only, it waits there until a resume cancels it.
+    first[0].push(reload("lost"));
+    first[3].push(EngineRequest::Control(Box::new(resume())));
+    // Different reloads at the two heads wait, never fail the loop.
+    first[5].push(reload("a"));
+    second[5].push(reload("b"));
+    first[7].push(EngineRequest::Control(Box::new(resume())));
+    second[7].push(EngineRequest::Control(Box::new(resume())));
+    // The same one on both runs once on each, in the round both drained.
+    first[8].push(reload("both"));
+    second[9].push(reload("both"));
+    let ranks = run_scripted(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup::default(),
+        vec![first, second],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.device_ops, ["ReloadForwardReqInput"]);
+    }
+    assert_eq!(
+        outcome(ranks[0].replies.clone()),
+        [
+            ("ReloadForwardReqOutput", false),
+            ("ResumeSchedulerReqOutput", true),
+            ("ReloadForwardReqOutput", false),
+            ("ResumeSchedulerReqOutput", true),
+            ("ReloadForwardReqOutput", true)
+        ]
+    );
+    assert_eq!(
+        outcome(ranks[1].replies.clone()),
+        [
+            ("ReloadForwardReqOutput", false),
+            ("ResumeSchedulerReqOutput", true),
+            ("ReloadForwardReqOutput", true)
+        ]
+    );
+}
+
+#[test]
+fn a_further_nccl_release_waits_for_every_already_sleeping_dp_engine() {
+    let release = |tags: &[&str]| {
+        EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
+            ReleaseMemoryOccupationReqInput {
+                transition_id: None,
+                rid: None,
+                http_worker_ipc: None,
+                tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+            },
+        )))
+    };
+    let wake = || {
+        EngineRequest::Control(Box::new(ControlRequest::ResumeMemoryOccupation(
+            ResumeMemoryOccupationReqInput {
+                transition_id: None,
+                rid: None,
+                http_worker_ipc: None,
+                tags: None,
+            },
+        )))
+    };
+    let mut first: Script = vec![Vec::new(); 14];
+    let mut second: Script = vec![Vec::new(); 14];
+    first[0].push(release(&["kv_cache"]));
+    second[0].push(release(&["kv_cache"]));
+    // The next release has reached only one engine. A previously completed
+    // KV release on the peer does not consent to this new device operation.
+    first[3].push(release(&["weights", "nccl"]));
+    first[7].push(wake());
+    second[7].push(wake());
+    first[8].push(EngineRequest::Control(Box::new(resume())));
+    second[8].push(EngineRequest::Control(Box::new(resume())));
+    let ranks = run_scripted(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            nccl_suspendable: true,
+            ..Setup::default()
+        },
+        vec![first, second],
+        no_reaction,
+    );
+    for rank in ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.device_ops, ["release kv_cache", "resume kv_cache"]);
+    }
+}
+
+#[test]
+fn nccl_resume_waits_for_every_dp_engine() {
+    for send_peer in [false, true] {
+        let release = || {
+            EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
+                ReleaseMemoryOccupationReqInput {
+                    transition_id: None,
+                    rid: None,
+                    http_worker_ipc: None,
+                    tags: None,
+                },
+            )))
+        };
+        let wake = || {
+            EngineRequest::Control(Box::new(ControlRequest::ResumeMemoryOccupation(
+                ResumeMemoryOccupationReqInput {
+                    transition_id: None,
+                    rid: None,
+                    http_worker_ipc: None,
+                    tags: None,
+                },
+            )))
+        };
+        let mut first: Script = vec![Vec::new(); 9];
+        let mut second: Script = vec![Vec::new(); 9];
+        first[0].push(release());
+        second[0].push(release());
+        first[3].push(wake());
+        if send_peer {
+            second[5].push(wake());
+        }
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                nccl_suspendable: true,
+                ..Setup::default()
+            },
+            vec![first, second],
+            no_reaction,
+        );
+        for rank in ranks {
+            assert_eq!(rank.outcome, Ok(()));
+            let expected = if send_peer {
+                vec![
+                    "release kv_cache,weights,nccl",
+                    "resume nccl,weights,kv_cache",
+                    "finish memory resume",
+                ]
+            } else {
+                vec!["release kv_cache,weights,nccl"]
+            };
+            assert_eq!(rank.device_ops, expected);
+        }
+    }
+}
+
 /// A JSON schema the toy vocabulary takes most of a second to compile.
 fn slow_schema() -> String {
     let names: Vec<String> = (0..3000).map(|i| format!("p{i}")).collect();
@@ -2517,21 +6800,10 @@ fn slow_schema() -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_cancels_the_requests_still_compiling_their_grammars() {
-    let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
-        rid: None,
-        http_worker_ipc: None,
-        tags: None,
-    });
+    let release = memory_request(true, None, None);
     for (drain, undo) in [
         (pause("wait"), resume()),
-        (
-            release,
-            ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
-                rid: None,
-                http_worker_ipc: None,
-                tags: None,
-            }),
-        ),
+        (release, memory_request(false, None, None)),
     ] {
         let engine = start_ranks_with(
             Layout::Single,
@@ -2616,6 +6888,9 @@ async fn an_abort_pause_aborts_what_runs_and_a_keep_pause_freezes_it() {
         before += 1;
     }
     assert!(before < 30, "the request kept running while frozen");
+    let load = engine.client.loads()[0];
+    assert_eq!(load.num_resident_tokens, Some(3 + before));
+    assert_eq!(load.num_waiting_uncached_tokens, Some(0));
     assert_eq!(
         control(&engine, resume()).await,
         [("ResumeSchedulerReqOutput", true)]
@@ -2659,25 +6934,2379 @@ async fn flushes_and_weight_updates_run_on_every_data_parallel_rank() {
             ("UpdateWeightFromDiskReqOutput", true)
         ]
     );
-    for rank in 0..2 {
+    for rank in &engine.ranks[..2] {
         assert_eq!(
-            *engine.ranks[rank].device_ops.lock().unwrap(),
+            *rank.device_ops.lock().unwrap(),
             ["UpdateWeightFromDiskReqInput"]
         );
     }
+    assert_weight_commits(&engine, &[true]).await;
     // Serving goes on.
     let chunks = run(&engine.client, request("r", 3, budget(2))).await;
     assert_eq!(tokens(&chunks), [1000, 1001]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_released_pd_engine_refuses_requests_until_it_wakes() {
-    let (prefill, decode, _wire) = start_pd_pair(1).await;
-    let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+#[test]
+fn different_data_parallel_weight_versions_do_not_change_the_collective_sequence() {
+    // Different versions violate the caller's model-consistency contract.
+    // They must still complete the same added namespace collectives, even
+    // when only one engine reports a local version transition.
+    for versions in [["v1", "v2"], ["v2", "v3"]] {
+        let scripts = versions
+            .iter()
+            .enumerate()
+            .map(|(rank, version)| {
+                let mut script: Script = vec![Vec::new(); 30];
+                script[0].push(EngineRequest::Control(Box::new(
+                    ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                        model_path: format!("/checkpoint-{version}"),
+                        load_format: None,
+                        weight_version: Some((*version).to_owned()),
+                        flush_cache: true,
+                    }),
+                )));
+                script[8].push(EngineRequest::Add(Box::new(request(
+                    &format!("after-version-load-{rank}"),
+                    1,
+                    budget(2),
+                ))));
+                script
+            })
+            .collect();
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            1,
+            Tiers::L3,
+            Setup {
+                l3_store: Some(Arc::new(StorageProbe::default())),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for (rank, result) in ranks.iter().enumerate() {
+            assert_eq!(result.outcome, Ok(()), "{versions:?}, DP {rank}");
+            assert_eq!(
+                outcome(result.replies.clone()),
+                [("UpdateWeightFromDiskReqOutput", true)],
+                "{versions:?}, DP {rank}"
+            );
+            assert_eq!(result.device_ops, ["UpdateWeightFromDiskReqInput"]);
+            assert_eq!(
+                result.weight_load_versions,
+                [Some(versions[rank].to_owned())]
+            );
+            assert_eq!(result.weight_commits, [true]);
+            assert_eq!(result.weight_commits, ranks[0].weight_commits);
+            assert_scripted_tokens(result, &format!("after-version-load-{rank}"), 2);
+        }
+    }
+}
+
+/// Wait until every rank recorded `expected` weight commits. The reply
+/// comes from one rank once the replica agreed; its peers record their own
+/// commit right after the same agreement, on their own threads.
+async fn assert_weight_commits(engine: &Engine, expected: &[bool]) {
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        while !engine
+            .ranks
+            .iter()
+            .all(|rank| *rank.weight_commits.lock().unwrap() == expected)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if settled.is_err() {
+        let commits: Vec<Vec<bool>> = engine
+            .ranks
+            .iter()
+            .map(|rank| rank.weight_commits.lock().unwrap().clone())
+            .collect();
+        panic!("weight commits {commits:?}, expected {expected:?} on every rank");
+    }
+}
+
+/// Flush until every engine accepts: a request that just finished (or a
+/// Host cache op still in flight) refuses a flush for a round or two.
+async fn flush_until_idle(engine: &Engine) {
+    let flush = ControlRequest::FlushCache(FlushCacheReqInput {
         rid: None,
         http_worker_ipc: None,
-        tags: None,
     });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while control(engine, flush.clone())
+            .await
+            .iter()
+            .any(|(_, ok)| !ok)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the engine did not go idle");
+}
+
+fn disk_load() -> ControlRequest {
+    ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+        rid: None,
+        http_worker_ipc: None,
+        model_path: "/checkpoint".to_owned(),
+        load_format: None,
+        weight_version: None,
+        flush_cache: true,
+    })
+}
+
+async fn controls_on_every_rank(engine: &Engine, request: ControlRequest) -> Vec<ControlOutput> {
+    let offsets: Vec<usize> = engine
+        .ranks
+        .iter()
+        .map(|rank| rank.control_replies.lock().unwrap().len())
+        .collect();
+    let tag = request.reply_tag();
+    tokio::time::timeout(Duration::from_secs(10), engine.client.control(request))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let outputs: Vec<Option<ControlOutput>> = engine
+                .ranks
+                .iter()
+                .zip(&offsets)
+                .map(|(rank, &offset)| {
+                    rank.control_replies.lock().unwrap()[offset..]
+                        .iter()
+                        .find(|output| output.tag() == tag)
+                        .cloned()
+                })
+                .collect();
+            if outputs.iter().all(Option::is_some) {
+                break outputs.into_iter().map(Option::unwrap).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a mirror did not record its control result")
+}
+
+async fn admission_on_every_rank(engine: &Engine) -> Vec<GetAdmissionReqOutput> {
+    controls_on_every_rank(
+        engine,
+        ControlRequest::GetAdmission(GetAdmissionReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        }),
+    )
+    .await
+    .into_iter()
+    .map(|output| match output {
+        ControlOutput::GetAdmission(output) => output,
+        _ => unreachable!(),
+    })
+    .collect()
+}
+
+async fn publication_on_every_rank(
+    engine: &Engine,
+    query_id: &str,
+    input_ids: &[i32],
+) -> Vec<GetSharedPrefixPublicationReqOutput> {
+    controls_on_every_rank(
+        engine,
+        ControlRequest::GetSharedPrefixPublication(GetSharedPrefixPublicationReqInput {
+            rid: None,
+            http_worker_ipc: None,
+            query_id: query_id.to_owned(),
+            input_ids: input_ids.to_vec(),
+            max_prefix_tokens: input_ids.len() as i32 - 1,
+        }),
+    )
+    .await
+    .into_iter()
+    .map(|output| match output {
+        ControlOutput::GetSharedPrefixPublication(output) => output,
+        _ => unreachable!(),
+    })
+    .collect()
+}
+
+fn storage_calls(
+    engine: &Engine,
+    stores: &[Arc<StorageProbe>],
+) -> Vec<(usize, usize, usize, usize)> {
+    engine
+        .ranks
+        .iter()
+        .zip(stores)
+        .map(|(rank, store)| {
+            (
+                *rank.storage_queries.lock().unwrap(),
+                *rank.storage_gets.lock().unwrap(),
+                store.puts.lock().unwrap().len(),
+                store.removed.lock().unwrap().len(),
+            )
+        })
+        .collect()
+}
+
+fn routed_prompt(rid: &str, input_ids: &[i32], dp_rank: Option<i64>) -> TokenizedGenerateReqInput {
+    TokenizedGenerateReqInput {
+        input_ids: Some(input_ids.to_vec()),
+        data_parallel_rank: dp_rank,
+        ..request(rid, input_ids.len(), budget(4))
+    }
+}
+
+fn agreed_namespace(outputs: &[GetSharedPrefixPublicationReqOutput], version: &str) -> String {
+    let namespace = outputs[0].storage_namespace.clone();
+    let base = ts_l3::keys::key_prefix("serving", version, "");
+    assert!(
+        namespace == base || namespace.starts_with(&format!("{base}-g")),
+        "{outputs:?}"
+    );
+    for mirror in outputs {
+        assert_eq!(mirror.storage_namespace, namespace);
+    }
+    namespace
+}
+
+async fn wait_for_publication(
+    engine: &Engine,
+    input_ids: &[i32],
+    owners: &[usize],
+    namespace: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let outputs = publication_on_every_rank(engine, "await-new-put", input_ids).await;
+            if owners.iter().all(|&owner| {
+                outputs[owner].storage_namespace == namespace
+                    && outputs[owner].status == "published"
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the new generation's PUT did not publish on every owner");
+}
+
+async fn wait_for_retained_capacity(engine: &Engine, expected: &[GetAdmissionReqOutput]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let now = admission_on_every_rank(engine).await;
+            if now.iter().zip(expected).all(|(now, expected)| {
+                now.host_total_blocks == expected.host_total_blocks
+                    && now.host_free_blocks == expected.host_free_blocks
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("retired new-generation holds did not drain to the original unsafe capacity");
+}
+
+async fn evict_and_restore_from_l3(
+    engine: &Engine,
+    stores: &[Arc<StorageProbe>],
+    input_ids: &[i32],
+    dp_rank: Option<i64>,
+    owners: &[usize],
+    namespace: &str,
+    target_keys: &HashSet<String>,
+) {
+    // Both tiers have 32 virtual blocks. Six independent nine-block prompts
+    // evict the target through ordinary cache policy, without clearing the
+    // new remote namespace or changing its generation.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for churn in 0..6 {
+            let start = 10_000 + churn * 1_000;
+            let ids: Vec<i32> = (start..start + 129).collect();
+            let chunks = run(
+                &engine.client,
+                routed_prompt(&format!("churn-{dp_rank:?}-{churn}"), &ids, dp_rank),
+            )
+            .await;
+            assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003]);
+        }
+    })
+    .await
+    .expect("bounded cache eviction did not finish");
+    let before = storage_calls(engine, stores);
+    let get_offsets: Vec<usize> = stores
+        .iter()
+        .map(|store| store.get_keys.lock().unwrap().len())
+        .collect();
+    let chunks = run(
+        &engine.client,
+        routed_prompt("restored-from-new-generation", input_ids, dp_rank),
+    )
+    .await;
+    assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003]);
+    assert!(chunks.last().unwrap().cached_tokens > 0);
+    let after = storage_calls(engine, stores);
+    for &owner in owners {
+        assert!(after[owner].1 > before[owner].1, "owner {owner} did no GET");
+        let keys = stores[owner].get_keys.lock().unwrap();
+        let cold = &keys[get_offsets[owner]..];
+        assert!(!cold.is_empty());
+        assert!(cold
+            .iter()
+            .flatten()
+            .all(|key| { key.starts_with(namespace) && target_keys.contains(key) }));
+    }
+    for output in publication_on_every_rank(engine, "after-cold-get", input_ids).await {
+        assert_eq!(output.storage_namespace, namespace);
+    }
+}
+
+struct ReleaseStoreGate(Arc<Gate>);
+
+impl Drop for ReleaseStoreGate {
+    fn drop(&mut self) {
+        *self.0.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0.opened.notify_all();
+    }
+}
+
+async fn wait_for_store_put(store: &StorageProbe) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.puts.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the PUT did not reach the Store");
+}
+
+/// Wait for completed requests and Device copies, while permitting the test's
+/// native storage jobs to remain held. A response or a fixed number of control
+/// rounds does not establish this state on every mirrored rank.
+async fn wait_for_storage_only_clear(engine: &Engine) {
+    let schedulers: Vec<SharedScheduler> = engine
+        .ranks
+        .iter()
+        .map(|rank| rank.scheduler.lock().unwrap().clone().unwrap())
+        .collect();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let schedulers = schedulers.clone();
+            // Queue real waiters: try_lock polling can miss every fairness
+            // bump while a running native job keeps the event loop busy.
+            let ready = tokio::task::spawn_blocking(move || {
+                schedulers.iter().all(|scheduler| {
+                    // Release this guard before inspecting another mirror;
+                    // an event-loop collective may need that mirror's lock.
+                    let scheduler = scheduler.lock();
+                    let sizes = scheduler.sizes();
+                    sizes.allocated_request_slots == 0 && scheduler.can_prepare_storage_clear()
+                })
+            })
+            .await
+            .unwrap();
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("model requests and Device copies did not retire before the storage-only control");
+}
+
+async fn assert_frontend_can_wait(engine: &Engine) {
+    engine.ranks[0].frontend_waits.lock().unwrap().clear();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if engine.ranks[0]
+                .frontend_waits
+                .lock()
+                .unwrap()
+                .back()
+                .is_some_and(|wait| wait.is_some_and(|duration| !duration.is_zero()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("terminal or retained storage kept the frontend in polling mode");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_and_retained_unsafe_storage_allow_the_idle_frontend_to_wait() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let remote = Arc::new(MemoryStore::new());
+        let stores: Vec<_> = (0..layout.sizes().0)
+            .map(|rank| {
+                Arc::new(StorageProbe {
+                    memory: remote.clone(),
+                    failed_put_retirement: Mutex::new((rank == 0).then_some(false)),
+                    ..StorageProbe::default()
+                })
+            })
+            .collect();
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::L3,
+            Setup {
+                l3_stores: stores.clone(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let ids: Vec<i32> = (1..=65).collect();
+        assert_eq!(
+            tokens(
+                &run(
+                    &engine.client,
+                    routed_prompt("before-idle-recovery", &ids, None)
+                )
+                .await
+            ),
+            [1000, 1001, 1002, 1003]
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stores
+                .iter()
+                .any(|store| store.put_results.lock().unwrap().is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the Store calls did not return their retirement facts");
+        assert!(stores[0].put_results.lock().unwrap().contains(&false));
+        wait_for_storage_only_clear(&engine).await;
+        // A final unretired completion cannot advance on another poll.
+        // Waiting for new ingress must be possible even before recovery.
+        assert_frontend_can_wait(&engine).await;
+        tokio::time::timeout(Duration::from_millis(200), flush_until_idle(&engine))
+            .await
+            .expect("idle waiting hid a current unsafe operation from clear recovery");
+        admission_on_every_rank(&engine).await;
+        let retained = admission_on_every_rank(&engine).await;
+        for capacity in &retained {
+            assert!(capacity.host_free_blocks > 0);
+            assert!(capacity.host_free_blocks < capacity.host_total_blocks);
+            assert_eq!(capacity.host_free_blocks, retained[0].host_free_blocks);
+        }
+        // Historical native references still consume physical capacity,
+        // but they cannot make ordinary empty rounds spin indefinitely.
+        assert_frontend_can_wait(&engine).await;
+        let after_wait = admission_on_every_rank(&engine).await;
+        for (before, after) in retained.iter().zip(after_wait) {
+            assert_eq!(after.host_free_blocks, before.host_free_blocks);
+            assert_eq!(after.host_total_blocks, before.host_total_blocks);
+        }
+        drop(engine);
+        assert!(!stores[0].closed.load(Ordering::SeqCst));
+        assert!(stores
+            .iter()
+            .skip(1)
+            .all(|store| store.closed.load(Ordering::SeqCst)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_loop_consumes_late_storage_retirement_without_new_ingress() {
+    let gate = Gate::closed();
+    let store = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let handle = Arc::new(Mutex::new(None));
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            l3_store: Some(store.clone()),
+            l3_clear_cache_drain_timeout: Some(Duration::ZERO),
+            scheduler: Some(handle.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let ids: Vec<i32> = (1..=65).collect();
+    run(
+        &engine.client,
+        routed_prompt("before-idle-late-retirement", &ids, None),
+    )
+    .await;
+    wait_for_store_put(&store).await;
+    wait_for_storage_only_clear(&engine).await;
+    flush_until_idle(&engine).await;
+    assert_frontend_can_wait(&engine).await;
+    let scheduler = handle.lock().unwrap().clone().unwrap();
+    let before = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(scheduler) = scheduler.try_lock() {
+                break scheduler.storage_stats();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the idle loop did not hand the scheduler to its observer");
+    assert!(before.retained_operations > 0);
+    assert!(before.retained_host_blocks > 0);
+    assert!(store.put_results.lock().unwrap().is_empty());
+
+    // No generate or control message follows. The bounded idle receive must
+    // return on its own so the loop consumes the worker's late completion.
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while store.put_results.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the released native PUT did not return");
+    let receipt = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(scheduler) = scheduler.try_lock() {
+                let stats = scheduler.storage_stats();
+                if stats.retained_operations == 0 && stats.held_blocks == 0 {
+                    assert_eq!(stats.retained_host_blocks, 0);
+                    assert_eq!(stats.operations, 0);
+                    break scheduler.shared_prefix_publication(&ids, 64).unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("late storage retirement required a new frontend message to advance");
+    assert_ne!(receipt.status, "published");
+    assert!(!store.memory.keys().is_empty());
+    drop(engine);
+    assert!(store.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_blocked_write_worker_does_not_close_new_generation_read_pressure() {
+    let gate = Gate::closed();
+    let store = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let handle = Arc::new(Mutex::new(None));
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            device_pages: Some(33),
+            l3_host_blocks: Some(32),
+            l3_default_pressure: true,
+            l3_store: Some(store.clone()),
+            l3_clear_cache_drain_timeout: Some(Duration::ZERO),
+            scheduler: Some(handle.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let old_ids: Vec<i32> = (1..=65).collect();
+    run(
+        &engine.client,
+        routed_prompt("old-blocked-writer", &old_ids, None),
+    )
+    .await;
+    wait_for_store_put(&store).await;
+    wait_for_storage_only_clear(&engine).await;
+    flush_until_idle(&engine).await;
+    let namespace = agreed_namespace(
+        &publication_on_every_rank(&engine, "blocked-writer-new-generation", &old_ids).await,
+        "v1",
+    );
+    let queries_before = store.queries.lock().unwrap().len();
+    let target_ids: Vec<i32> = (1001..=1065).collect();
+    let target = run(
+        &engine.client,
+        routed_prompt("new-backup-with-no-write-worker", &target_ids, None),
+    )
+    .await;
+    assert_eq!(tokens(&target), [1000, 1001, 1002, 1003]);
+    assert_eq!(target.last().unwrap().cached_tokens, 0);
+    let target_keys: HashSet<String> = store.queries.lock().unwrap()[queries_before..]
+        .iter()
+        .flat_map(|(keys, _)| keys.iter())
+        .filter(|key| key.starts_with(&namespace))
+        .cloned()
+        .collect();
+    assert!(!target_keys.is_empty());
+    // A separate writer can publish the same immutable objects while this
+    // engine's only native write worker remains held by the old generation.
+    // Seed the exact keys requested by the real scheduler, through Store API.
+    let keys: Vec<String> = target_keys.iter().cloned().collect();
+    let mut payload = vec![0x5a_u8; keys.len() * 8];
+    let ranges: Vec<Range> = (0..keys.len())
+        .map(|key| Range {
+            offset: key * 8,
+            size: 8,
+        })
+        .collect();
+    let seeded = store
+        .memory
+        .batch_put_from(
+            &keys,
+            HostBuffer {
+                base: payload.as_mut_ptr() as usize,
+                len: payload.len(),
+            },
+            &ranges,
+        )
+        .unwrap();
+    assert!(seeded.retired && seeded.success.iter().all(|success| *success));
+    // The production age high watermark is 500ms. A new backup must reject
+    // as retired, rather than sit behind the old worker and close read gates.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let scheduler = handle.lock().unwrap().clone().unwrap();
+    let stats = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(scheduler) = scheduler.try_lock() {
+                let stats = scheduler.storage_stats();
+                if stats.operations == stats.retained_operations {
+                    break stats;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("new backups remained queued behind an old native write");
+    assert!(stats.retained_operations > 0);
+    assert!(stats.retained_host_blocks > 0);
+    assert!(!stats.pressure_gate_closed);
+    assert!(store.put_results.lock().unwrap().is_empty());
+    let native_queries_before = engine.storage_queries();
+    evict_and_restore_from_l3(
+        &engine,
+        std::slice::from_ref(&store),
+        &target_ids,
+        None,
+        &[0],
+        &namespace,
+        &target_keys,
+    )
+    .await;
+    assert!(engine.storage_queries() > native_queries_before);
+    assert_eq!(store.puts.lock().unwrap().len(), 1);
+    assert!(store.put_results.lock().unwrap().is_empty());
+    gate.open();
+    drop(engine);
+    assert!(store.closed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn failed_nonce_preparation_keeps_weight_namespace_metadata_on_the_previous_version() {
+    const CHILD: &str = "TS_TEST_NONCE_PREPARATION_EMFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "failed_nonce_preparation_keeps_weight_namespace_metadata_on_the_previous_version",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "isolated nonce failure test timed out:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "isolated nonce failure test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    // RLIMIT_NOFILE is process-wide, so only this exact isolated test may
+    // lower it. Existing sockets stay live; opening the nonce file fails.
+    interpreter();
+    static ARM_EMFILE: AtomicBool = AtomicBool::new(false);
+    fn fail_nonce_after_return_a_load(op: &ControlRequest) {
+        let ControlRequest::UpdateWeightFromDisk(request) = op else {
+            return;
+        };
+        if request.weight_version.as_deref() != Some("v1")
+            || !ARM_EMFILE.swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        Python::attach(|py| {
+            // Imported before changing the limit; importing cannot itself
+            // become the filesystem failure this test intends to observe.
+            let resource = py.import("resource").unwrap();
+            let nofile = resource.getattr("RLIMIT_NOFILE").unwrap();
+            let (_, hard): (i64, i64) = resource
+                .call_method1("getrlimit", (&nofile,))
+                .unwrap()
+                .extract()
+                .unwrap();
+            resource
+                .call_method1("setrlimit", (&nofile, (0_i64, hard)))
+                .unwrap();
+        });
+    }
+    struct RestoreNoFile {
+        limits: (i64, i64),
+        restored: bool,
+    }
+    impl RestoreNoFile {
+        fn restore(&mut self) {
+            Python::attach(|py| {
+                let resource = py.import("resource").unwrap();
+                let nofile = resource.getattr("RLIMIT_NOFILE").unwrap();
+                resource
+                    .call_method1("setrlimit", (nofile, self.limits))
+                    .unwrap();
+            });
+            self.restored = true;
+        }
+    }
+    impl Drop for RestoreNoFile {
+        fn drop(&mut self) {
+            if !self.restored {
+                Python::attach(|py| {
+                    if let Ok(resource) = py.import("resource") {
+                        if let Ok(nofile) = resource.getattr("RLIMIT_NOFILE") {
+                            let _ = resource.call_method1("setrlimit", (nofile, self.limits));
+                        }
+                    }
+                });
+            }
+        }
+    }
+    let limits = Python::attach(|py| {
+        let resource = py.import("resource").unwrap();
+        let nofile = resource.getattr("RLIMIT_NOFILE").unwrap();
+        resource
+            .call_method1("getrlimit", (nofile,))
+            .unwrap()
+            .extract()
+            .unwrap()
+    });
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = Arc::new(StorageProbe {
+                failed_put_retirement: Mutex::new(Some(false)),
+                ..StorageProbe::default()
+            });
+            let engine = start_ranks_with(
+                Layout::Single,
+                1,
+                Tiers::L3,
+                Setup {
+                    l3_store: Some(store.clone()),
+                    weight_update_hook: Some(fail_nonce_after_return_a_load),
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let ids: Vec<i32> = (1..=65).collect();
+            run(
+                &engine.client,
+                routed_prompt("unsafe-a-before-nonce-failure", &ids, None),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !store.put_results.lock().unwrap().contains(&false) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the old A PUT did not report unknown retirement");
+            wait_for_storage_only_clear(&engine).await;
+            flush_until_idle(&engine).await;
+            *store.failed_put_retirement.lock().unwrap() = None;
+            let load = |version: &str, flush_cache: bool| {
+                ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    model_path: format!("/checkpoint-{version}"),
+                    load_format: None,
+                    weight_version: Some(version.to_owned()),
+                    flush_cache,
+                })
+            };
+            assert_eq!(
+                control(&engine, load("v2", true)).await,
+                [("UpdateWeightFromDiskReqOutput", true)]
+            );
+            let previous = ts_l3::keys::key_prefix("serving", "v2", "");
+            let mut restore = RestoreNoFile {
+                limits,
+                restored: false,
+            };
+            ARM_EMFILE.store(true, Ordering::SeqCst);
+            let failed =
+                tokio::time::timeout(Duration::from_secs(2), control(&engine, load("v1", true)))
+                    .await;
+            // Restore before inspecting results or sending any subsequent
+            // request, including when an assertion or reply timeout fails.
+            restore.restore();
+            assert!(!ARM_EMFILE.load(Ordering::SeqCst));
+            assert_eq!(
+                failed.expect("nonce preparation did not return a bounded failure"),
+                [("UpdateWeightFromDiskReqOutput", false)]
+            );
+            assert_weight_commits(&engine, &[true, false]).await;
+            for output in publication_on_every_rank(&engine, "after-failed-nonce", &ids).await {
+                assert_eq!(output.storage_namespace, previous);
+            }
+            assert_eq!(
+                control(&engine, load("v1", false)).await,
+                [("UpdateWeightFromDiskReqOutput", false)]
+            );
+            assert_weight_commits(&engine, &[true, false]).await;
+            assert_eq!(
+                control(&engine, load("v1", true)).await,
+                [("UpdateWeightFromDiskReqOutput", true)]
+            );
+            assert_weight_commits(&engine, &[true, false, true]).await;
+            let outputs = publication_on_every_rank(&engine, "after-retried-nonce", &ids).await;
+            let actual = agreed_namespace(&outputs, "v1");
+            assert_ne!(actual, ts_l3::keys::key_prefix("serving", "v1", ""));
+            assert_eq!(
+                *engine.ranks[0].weight_load_versions.lock().unwrap(),
+                [
+                    Some("v2".to_owned()),
+                    Some("v1".to_owned()),
+                    Some("v1".to_owned())
+                ]
+            );
+            drop(engine);
+            assert!(!store.closed.load(Ordering::SeqCst));
+        });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_phases_clear_with_a_budget_while_an_old_put_is_still_running() {
+    const IN_FLIGHT_DEPTH: usize = 1;
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let gate = Gate::closed();
+        let remote = Arc::new(MemoryStore::new());
+        let stores: Vec<_> = (0..layout.sizes().0)
+            .map(|_| {
+                Arc::new(StorageProbe {
+                    memory: remote.clone(),
+                    put_gate: Some(gate.clone()),
+                    ..StorageProbe::default()
+                })
+            })
+            .collect();
+        let _release = ReleaseStoreGate(gate.clone());
+        let engine = tokio::time::timeout(
+            Duration::from_secs(2),
+            start_ranks_with(
+                layout,
+                IN_FLIGHT_DEPTH,
+                Tiers::L3,
+                Setup {
+                    l3_stores: stores.clone(),
+                    l3_clear_cache_drain_timeout: Some(Duration::from_millis(40)),
+                    startup: vec![
+                        startup::Phase {
+                            batch: 1,
+                            prompt_len: 65,
+                        },
+                        startup::Phase {
+                            batch: 1,
+                            prompt_len: 81,
+                        },
+                    ],
+                    ..Setup::default()
+                },
+            ),
+        )
+        .await
+        .expect("startup waited for a background PUT before entering its clear budget");
+        let _release_engine = ReleaseStoreGate(gate.clone());
+        let original = ts_l3::keys::key_prefix("serving", "v1", "");
+        for (rank, store) in stores.iter().enumerate() {
+            let puts = store.puts.lock().unwrap();
+            assert!(!puts.is_empty());
+            assert!(puts[0].iter().all(|key| key.starts_with(&original)));
+            assert!(store.put_results.lock().unwrap().is_empty());
+            // Release records the fake device's physical samples, including
+            // the extra dispatched step beyond the accepted output budget.
+            let physical_samples = (STARTUP_OUTPUT_TOKENS + IN_FLIGHT_DEPTH) as i32;
+            assert_eq!(
+                engine.released_on(rank),
+                [
+                    (format!("{}0_0", startup::RID_PREFIX), physical_samples),
+                    (format!("{}1_0", startup::RID_PREFIX), physical_samples),
+                ]
+            );
+        }
+        let ids: Vec<i32> = (1001..=1065).collect();
+        let outputs = publication_on_every_rank(&engine, "after-budgeted-startup", &ids).await;
+        assert_ne!(agreed_namespace(&outputs, "v1"), original);
+        let capacities = admission_on_every_rank(&engine).await;
+        assert!(capacities
+            .iter()
+            .all(|capacity| capacity.host_free_blocks < capacity.host_total_blocks));
+        assert_eq!(
+            tokens(
+                &tokio::time::timeout(
+                    Duration::from_secs(2),
+                    run(
+                        &engine.client,
+                        routed_prompt("after-budgeted-startup", &ids, None),
+                    ),
+                )
+                .await
+                .expect("the attached frontend could not serve after startup recovery")
+            ),
+            [1000, 1001, 1002, 1003]
+        );
+        assert!(stores
+            .iter()
+            .all(|store| store.put_results.lock().unwrap().is_empty()));
+        gate.open();
+        drop(engine);
+        assert!(stores
+            .iter()
+            .all(|store| store.closed.load(Ordering::SeqCst)));
+    }
+}
+
+fn waiting_reload(id: &str, timeout_s: Option<f64>) -> ControlRequest {
+    ControlRequest::ReloadForward(ReloadForwardReqInput {
+        rid: None,
+        http_worker_ipc: None,
+        mode: "wait".to_owned(),
+        modules: None,
+        id: Some(id.to_owned()),
+        timeout_s,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_reload_during_storage_drain_restores_forward_progress() {
+    for cancel in [false, true] {
+        let gate = Gate::closed();
+        let remote = Arc::new(MemoryStore::new());
+        let stores: Vec<_> = (0..2)
+            .map(|_| {
+                Arc::new(StorageProbe {
+                    memory: remote.clone(),
+                    put_gate: Some(gate.clone()),
+                    ..StorageProbe::default()
+                })
+            })
+            .collect();
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::L3,
+            Setup {
+                l3_stores: stores.clone(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let _release = ReleaseStoreGate(gate.clone());
+        let old_ids: Vec<i32> = (1..=65).collect();
+        run(
+            &engine.client,
+            routed_prompt("before-ended-reload", &old_ids, None),
+        )
+        .await;
+        for store in &stores {
+            wait_for_store_put(store).await;
+        }
+        wait_for_storage_only_clear(&engine).await;
+        let reloaded = {
+            let reload = control(
+                &engine,
+                waiting_reload("ends-while-draining", (!cancel).then_some(0.05)),
+            );
+            tokio::pin!(reload);
+            let observe_wait = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                // The drain has no model or device-copy work left. These two
+                // complete rounds let reload readiness reach the clear gate,
+                // where the still-running native PUT prevents normal purging.
+                admission_on_every_rank(&engine).await;
+                admission_on_every_rank(&engine).await;
+                for rank in &engine.ranks {
+                    assert!(rank.device_ops.lock().unwrap().is_empty());
+                }
+                assert!(stores
+                    .iter()
+                    .all(|store| store.put_results.lock().unwrap().is_empty()));
+            };
+            tokio::select! {
+                output = &mut reload => panic!("reload ended before its storage-drain wait: {output:?}"),
+                () = observe_wait => {}
+            }
+            if cancel {
+                assert_eq!(
+                    control(&engine, resume()).await,
+                    [("ResumeSchedulerReqOutput", true)]
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(1), &mut reload)
+                .await
+                .expect("the expired or cancelled reload did not reply")
+        };
+        assert_eq!(reloaded, [("ReloadForwardReqOutput", false)]);
+        let next_ids: Vec<i32> = (1001..=1065).collect();
+        let chunks = tokio::time::timeout(
+            Duration::from_secs(2),
+            run(
+                &engine.client,
+                routed_prompt("after-ended-reload", &next_ids, None),
+            ),
+        )
+        .await
+        .expect("an ended reload left cache clearing frozen");
+        assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003]);
+        for rank in &engine.ranks {
+            assert!(rank.device_ops.lock().unwrap().is_empty());
+            assert!(rank.weight_commits.lock().unwrap().is_empty());
+        }
+        assert!(stores
+            .iter()
+            .all(|store| store.put_results.lock().unwrap().is_empty()));
+        gate.open();
+        drop(engine);
+        assert!(stores
+            .iter()
+            .all(|store| store.closed.load(Ordering::SeqCst)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_weight_load_refused_after_storage_drain_started_restores_forward_progress() {
+    let gate = Gate::closed();
+    let remote = Arc::new(MemoryStore::new());
+    let stores: Vec<_> = (0..2)
+        .map(|_| {
+            Arc::new(StorageProbe {
+                memory: remote.clone(),
+                put_gate: Some(gate.clone()),
+                ..StorageProbe::default()
+            })
+        })
+        .collect();
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::L3,
+        Setup {
+            l3_stores: stores.clone(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let old_ids: Vec<i32> = (1..=65).collect();
+    run(
+        &engine.client,
+        routed_prompt("before-late-weight-refusal", &old_ids, None),
+    )
+    .await;
+    for store in &stores {
+        wait_for_store_put(store).await;
+    }
+    wait_for_storage_only_clear(&engine).await;
+    let loaded = {
+        let load = control(
+            &engine,
+            ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+                rid: None,
+                http_worker_ipc: None,
+                model_path: "/checkpoint-v2".to_owned(),
+                load_format: None,
+                weight_version: Some("v2".to_owned()),
+                flush_cache: true,
+            }),
+        );
+        tokio::pin!(load);
+        let refuse_after_ready = async {
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while !engine
+                    .ranks
+                    .iter()
+                    .all(|rank| rank.weight_load_checks.load(Ordering::SeqCst) > 0)
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the weight load never passed its initial prerequisite check");
+            // A complete later control round proves the first successful
+            // prerequisite check has already yielded from the clear gate.
+            admission_on_every_rank(&engine).await;
+            admission_on_every_rank(&engine).await;
+            // Only one owner changes its prerequisites. Every mirror must
+            // remove the deferred load and release the clear-wait freeze.
+            engine.ranks[1]
+                .weight_load_refused
+                .store(true, Ordering::SeqCst);
+        };
+        let (loaded, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(&mut load, refuse_after_ready)
+        })
+        .await
+        .expect("the deferred weight load did not reply after its refusal");
+        loaded
+    };
+    assert_eq!(loaded, [("UpdateWeightFromDiskReqOutput", false)]);
+    for rank in &engine.ranks {
+        assert!(rank.weight_load_checks.load(Ordering::SeqCst) >= 2);
+        assert!(rank.device_ops.lock().unwrap().is_empty());
+        assert!(rank.weight_commits.lock().unwrap().is_empty());
+    }
+    let next_ids: Vec<i32> = (1001..=1065).collect();
+    let chunks = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(
+            &engine.client,
+            routed_prompt("after-late-weight-refusal", &next_ids, None),
+        ),
+    )
+    .await
+    .expect("a refused deferred weight load left cache clearing frozen");
+    assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003]);
+    assert!(stores
+        .iter()
+        .all(|store| store.put_results.lock().unwrap().is_empty()));
+    gate.open();
+    drop(engine);
+    assert!(stores
+        .iter()
+        .all(|store| store.closed.load(Ordering::SeqCst)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_unsafe_storage_does_not_prevent_a_forward_reload_from_becoming_ready() {
+    let remote = Arc::new(MemoryStore::new());
+    let stores = vec![
+        Arc::new(StorageProbe {
+            memory: remote.clone(),
+            failed_put_retirement: Mutex::new(Some(false)),
+            ..StorageProbe::default()
+        }),
+        Arc::new(StorageProbe {
+            memory: remote,
+            ..StorageProbe::default()
+        }),
+    ];
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::L3,
+        Setup {
+            l3_stores: stores.clone(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let old_ids: Vec<i32> = (1..=65).collect();
+    run(
+        &engine.client,
+        routed_prompt("before-retained-reload", &old_ids, None),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stores
+            .iter()
+            .any(|store| store.put_results.lock().unwrap().is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the original owners did not finish their native calls");
+    assert!(stores[0].put_results.lock().unwrap().contains(&false));
+    wait_for_storage_only_clear(&engine).await;
+    flush_until_idle(&engine).await;
+    *stores[0].failed_put_retirement.lock().unwrap() = None;
+    admission_on_every_rank(&engine).await;
+    let retained = admission_on_every_rank(&engine).await;
+    assert!(retained.iter().all(|capacity| {
+        capacity.host_free_blocks > 0 && capacity.host_free_blocks < capacity.host_total_blocks
+    }));
+    assert_eq!(retained[0].host_free_blocks, retained[1].host_free_blocks);
+    let reloaded = tokio::time::timeout(
+        Duration::from_secs(1),
+        control(&engine, waiting_reload("retained-storage", Some(0.2))),
+    )
+    .await
+    .expect("historical unsafe storage prevented reload readiness");
+    assert_eq!(reloaded, [("ReloadForwardReqOutput", true)]);
+    for rank in &engine.ranks {
+        assert_eq!(*rank.device_ops.lock().unwrap(), ["ReloadForwardReqInput"]);
+        assert!(rank.weight_commits.lock().unwrap().is_empty());
+    }
+    wait_for_retained_capacity(&engine, &retained).await;
+    let next_ids: Vec<i32> = (1001..=1065).collect();
+    let chunks = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(
+            &engine.client,
+            routed_prompt("after-retained-reload", &next_ids, None),
+        ),
+    )
+    .await
+    .expect("serving did not resume after a reload with retained storage");
+    assert_eq!(tokens(&chunks), [1000, 1001, 1002, 1003]);
+    drop(engine);
+    assert!(!stores[0].closed.load(Ordering::SeqCst));
+    assert!(stores[1].closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_healthy_pending_put_drains_without_blocking_controls_or_rotating_the_namespace() {
+    let gate = Gate::closed();
+    let store = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            l3_store: Some(store.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let ids: Vec<i32> = (1..=65).collect();
+    assert_eq!(
+        tokens(&run(&engine.client, routed_prompt("healthy-writer", &ids, None)).await),
+        [1000, 1001, 1002, 1003]
+    );
+    wait_for_store_put(&store).await;
+    wait_for_storage_only_clear(&engine).await;
+    let namespace = ts_l3::keys::key_prefix("serving", "v1", "");
+    let flush_finished = AtomicBool::new(false);
+    let flush = async {
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            control(
+                &engine,
+                ControlRequest::FlushCache(FlushCacheReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                }),
+            ),
+        )
+        .await
+        .expect("healthy flush did not finish after the native call retired");
+        flush_finished.store(true, Ordering::SeqCst);
+        output
+    };
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_millis(100), admission_on_every_rank(&engine))
+            .await
+            .expect("waiting for storage blocked the control event loop");
+        assert!(store.put_results.lock().unwrap().is_empty());
+        assert!(!flush_finished.load(Ordering::SeqCst));
+        gate.open();
+    };
+    let (flushed, ()) = tokio::join!(flush, release);
+    assert_eq!(flushed, [("FlushCacheReqOutput", true)]);
+    assert!(!store.put_results.lock().unwrap().is_empty());
+    assert_eq!(*store.removed.lock().unwrap(), [format!("{namespace}_")]);
+    assert!(store.memory.keys().is_empty());
+    for output in publication_on_every_rank(&engine, "healthy-after-flush", &ids).await {
+        assert_eq!(output.storage_namespace, namespace);
+        assert_ne!(output.status, "published");
+    }
+    for capacity in admission_on_every_rank(&engine).await {
+        assert_eq!(capacity.host_free_blocks, capacity.host_total_blocks);
+    }
+    drop(engine);
+    assert!(store.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_clear_drain_budgets_choose_between_waiting_and_isolating_healthy_io() {
+    for (layout, budgets, release_after) in [
+        (Layout::Single, vec![Duration::ZERO], None),
+        (Layout::Single, vec![Duration::from_millis(40)], None),
+        (
+            Layout::Single,
+            vec![Duration::from_millis(300)],
+            Some(Duration::from_millis(100)),
+        ),
+        (
+            Layout::Tp(2),
+            vec![Duration::ZERO, Duration::from_millis(300)],
+            None,
+        ),
+    ] {
+        let gate = Gate::closed();
+        let remote = Arc::new(MemoryStore::new());
+        let stores: Vec<_> = (0..layout.sizes().0)
+            .map(|_| {
+                Arc::new(StorageProbe {
+                    memory: remote.clone(),
+                    put_gate: Some(gate.clone()),
+                    ..StorageProbe::default()
+                })
+            })
+            .collect();
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::L3,
+            Setup {
+                l3_stores: stores.clone(),
+                l3_clear_cache_drain_timeouts: budgets.clone(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let _release = ReleaseStoreGate(gate.clone());
+        let ids: Vec<i32> = (1..=65).collect();
+        run(
+            &engine.client,
+            routed_prompt("before-configured-clear", &ids, None),
+        )
+        .await;
+        for store in &stores {
+            wait_for_store_put(store).await;
+        }
+        wait_for_storage_only_clear(&engine).await;
+        let original = ts_l3::keys::key_prefix("serving", "v1", "");
+        let started = std::time::Instant::now();
+        let flush = control(
+            &engine,
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        );
+        if let Some(release_after) = release_after {
+            let flush_finished = AtomicBool::new(false);
+            let flush = async {
+                let result = tokio::time::timeout(Duration::from_secs(2), flush)
+                    .await
+                    .expect("configured healthy drain did not finish after source retirement");
+                flush_finished.store(true, Ordering::SeqCst);
+                result
+            };
+            let release = async {
+                tokio::time::sleep(release_after).await;
+                tokio::time::timeout(Duration::from_millis(100), admission_on_every_rank(&engine))
+                    .await
+                    .expect("the configured drain blocked the event loop");
+                assert!(!flush_finished.load(Ordering::SeqCst));
+                assert!(stores
+                    .iter()
+                    .all(|store| store.put_results.lock().unwrap().is_empty()));
+                gate.open();
+            };
+            let (flushed, ()) = tokio::join!(flush, release);
+            assert!(flushed.iter().all(|(_, success)| *success));
+            for output in publication_on_every_rank(&engine, "configured-normal-clear", &ids).await
+            {
+                assert_eq!(output.storage_namespace, original);
+            }
+            for store in &stores {
+                assert_eq!(*store.removed.lock().unwrap(), [format!("{original}_")]);
+            }
+            for capacity in admission_on_every_rank(&engine).await {
+                assert_eq!(capacity.host_free_blocks, capacity.host_total_blocks);
+            }
+        } else {
+            let flushed = tokio::time::timeout(Duration::from_millis(200), flush)
+                .await
+                .unwrap_or_else(|_| panic!("clear did not honor owner budgets {budgets:?}"));
+            assert!(flushed.iter().all(|(_, success)| *success));
+            if budgets.iter().all(|budget| !budget.is_zero()) {
+                assert!(started.elapsed() >= Duration::from_millis(20));
+            }
+            assert!(stores
+                .iter()
+                .all(|store| store.put_results.lock().unwrap().is_empty()));
+            let outputs =
+                publication_on_every_rank(&engine, "configured-isolated-clear", &ids).await;
+            let namespace = agreed_namespace(&outputs, "v1");
+            assert_ne!(namespace, original);
+            let capacities = admission_on_every_rank(&engine).await;
+            for capacity in &capacities {
+                assert!(capacity.host_free_blocks < capacity.host_total_blocks);
+                assert_eq!(capacity.host_free_blocks, capacities[0].host_free_blocks);
+            }
+            // A DP/replica copy of the same request may have already purged
+            // the safe new generation; it can never purge the held prefix.
+            assert!(stores.iter().all(|store| {
+                store
+                    .removed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|prefix| prefix == &format!("{namespace}_"))
+            }));
+            gate.open();
+        }
+        drop(engine);
+        assert!(stores
+            .iter()
+            .all(|store| store.closed.load(Ordering::SeqCst)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn weight_operations_keep_their_order_and_load_once_after_async_storage_drain() {
+    let gate = Gate::closed();
+    let remote = Arc::new(MemoryStore::new());
+    let stores: Vec<_> = (0..2)
+        .map(|_| {
+            Arc::new(StorageProbe {
+                memory: remote.clone(),
+                put_gate: Some(gate.clone()),
+                ..StorageProbe::default()
+            })
+        })
+        .collect();
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::L3,
+        Setup {
+            l3_stores: stores.clone(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let ids: Vec<i32> = (1..=65).collect();
+    run(
+        &engine.client,
+        routed_prompt("before-weight-drain", &ids, None),
+    )
+    .await;
+    for store in &stores {
+        wait_for_store_put(store).await;
+    }
+    wait_for_storage_only_clear(&engine).await;
+    let first_finished = AtomicBool::new(false);
+    let second_finished = AtomicBool::new(false);
+    let first = async {
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            control(
+                &engine,
+                ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    model_path: "/checkpoint-v2".to_owned(),
+                    load_format: None,
+                    weight_version: Some("v2".to_owned()),
+                    flush_cache: true,
+                }),
+            ),
+        )
+        .await
+        .expect("the first queued weight update did not finish");
+        first_finished.store(true, Ordering::SeqCst);
+        output
+    };
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // A different wire kind can enter while the first request waits;
+        // EngineClient serializes requests of the same kind itself.
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            control(
+                &engine,
+                ControlRequest::UpdateWeightsFromDistributed(
+                    UpdateWeightsFromDistributedReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                        names: vec!["weight".to_owned()],
+                        dtype_names: vec!["float32".to_owned()],
+                        shapes: vec![vec![1]],
+                        group_name: "weight_update_group".to_owned(),
+                        weight_version: Some("v3".to_owned()),
+                        flush_cache: true,
+                    },
+                ),
+            ),
+        )
+        .await
+        .expect("the subsequent queued weight update did not finish");
+        second_finished.store(true, Ordering::SeqCst);
+        output
+    };
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_millis(100), admission_on_every_rank(&engine))
+            .await
+            .expect("weight-update storage drain blocked the event loop");
+        assert!(!first_finished.load(Ordering::SeqCst));
+        assert!(!second_finished.load(Ordering::SeqCst));
+        for rank in &engine.ranks {
+            assert!(rank.device_ops.lock().unwrap().is_empty());
+            assert!(rank.weight_commits.lock().unwrap().is_empty());
+        }
+        gate.open();
+    };
+    let (first, second, ()) = tokio::join!(first, second, release);
+    assert_eq!(first, [("UpdateWeightFromDiskReqOutput", true)]);
+    assert_eq!(second, [("UpdateWeightsFromDistributedReqOutput", true)]);
+    assert_weight_commits(&engine, &[true, true]).await;
+    for rank in &engine.ranks {
+        assert_eq!(
+            *rank.device_ops.lock().unwrap(),
+            [
+                "UpdateWeightFromDiskReqInput",
+                "UpdateWeightsFromDistributedReqInput"
+            ]
+        );
+        assert_eq!(
+            *rank.weight_load_versions.lock().unwrap(),
+            [Some("v2".to_owned()), Some("v3".to_owned())]
+        );
+    }
+    let namespace = ts_l3::keys::key_prefix("serving", "v3", "");
+    for output in publication_on_every_rank(&engine, "after-ordered-weight-drain", &ids).await {
+        assert_eq!(output.storage_namespace, namespace);
+    }
+    drop(engine);
+    assert!(stores
+        .iter()
+        .all(|store| store.closed.load(Ordering::SeqCst)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_healthy_put_that_outlasts_the_clear_budget_is_isolated_without_waiting_forever() {
+    let gate = Gate::closed();
+    let store = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            l3_store: Some(store.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let ids: Vec<i32> = (1..=65).collect();
+    run(
+        &engine.client,
+        routed_prompt("slow-healthy-writer", &ids, None),
+    )
+    .await;
+    wait_for_store_put(&store).await;
+    wait_for_storage_only_clear(&engine).await;
+    let started = std::time::Instant::now();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            control(
+                &engine,
+                ControlRequest::FlushCache(FlushCacheReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                }),
+            ),
+        )
+        .await
+        .expect("clear waited indefinitely for a healthy but stalled native call"),
+        [("FlushCacheReqOutput", true)]
+    );
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(store.put_results.lock().unwrap().is_empty());
+    assert!(store.removed.lock().unwrap().is_empty());
+    let before = publication_on_every_rank(&engine, "slow-put-isolated", &ids).await;
+    let namespace = agreed_namespace(&before, "v1");
+    let original = ts_l3::keys::key_prefix("serving", "v1", "");
+    assert_ne!(namespace, original);
+    for capacity in admission_on_every_rank(&engine).await {
+        assert!(capacity.host_free_blocks < capacity.host_total_blocks);
+    }
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.put_results.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the released old PUT did not return");
+    assert!(store
+        .memory
+        .keys()
+        .iter()
+        .all(|key| key.starts_with(&original)));
+    for output in publication_on_every_rank(&engine, "slow-put-late-result", &ids).await {
+        assert_eq!(output.storage_namespace, namespace);
+        assert_ne!(output.status, "published");
+    }
+    drop(engine);
+    assert!(store.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn returning_to_a_weight_version_with_old_unsafe_io_isolates_its_old_remote_objects() {
+    let store = Arc::new(StorageProbe::default());
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            l3_store: Some(store.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let original_ids: Vec<i32> = (1..=65).collect();
+    let original = ts_l3::keys::key_prefix("serving", "v1", "");
+    run(
+        &engine.client,
+        routed_prompt("published-before-recovery", &original_ids, None),
+    )
+    .await;
+    wait_for_publication(&engine, &original_ids, &[0], &original).await;
+    let old_keys = store.memory.keys();
+    assert!(!old_keys.is_empty());
+    let finished = store.put_results.lock().unwrap().len();
+    *store.failed_put_retirement.lock().unwrap() = Some(false);
+    let unsafe_ids: Vec<i32> = (1001..=1065).collect();
+    run(
+        &engine.client,
+        routed_prompt("unretired-before-weight-change", &unsafe_ids, None),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.put_results.lock().unwrap()[finished..].contains(&false) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the old weight namespace did not receive its unsafe result");
+    wait_for_storage_only_clear(&engine).await;
+    flush_until_idle(&engine).await;
+    *store.failed_put_retirement.lock().unwrap() = None;
+    let load = |version: &str| {
+        ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+            rid: None,
+            http_worker_ipc: None,
+            model_path: format!("/checkpoint-{version}"),
+            load_format: None,
+            weight_version: Some(version.to_owned()),
+            flush_cache: true,
+        })
+    };
+    assert_eq!(
+        control(&engine, load("v2")).await,
+        [("UpdateWeightFromDiskReqOutput", true)]
+    );
+    assert_eq!(
+        control(&engine, load("v1")).await,
+        [("UpdateWeightFromDiskReqOutput", true)]
+    );
+    assert_weight_commits(&engine, &[true, true]).await;
+    assert!(store
+        .memory
+        .batch_exists(&old_keys)
+        .unwrap()
+        .iter()
+        .all(|exists| *exists));
+    let outputs =
+        publication_on_every_rank(&engine, "returned-weight-version", &original_ids).await;
+    let returned = agreed_namespace(&outputs, "v1");
+    assert_ne!(returned, original);
+    assert!(outputs.iter().all(|output| output.status != "published"));
+    let queries_before = store.queries.lock().unwrap().len();
+    let gets_before = store.get_keys.lock().unwrap().len();
+    let restored = run(
+        &engine.client,
+        routed_prompt("recompute-after-return", &original_ids, None),
+    )
+    .await;
+    assert_eq!(tokens(&restored), [1000, 1001, 1002, 1003]);
+    assert_eq!(restored.last().unwrap().cached_tokens, 0);
+    assert_eq!(store.get_keys.lock().unwrap().len(), gets_before);
+    {
+        let queries = store.queries.lock().unwrap();
+        assert!(queries.len() > queries_before);
+        assert!(queries[queries_before..]
+            .iter()
+            .flat_map(|(keys, _)| keys)
+            .all(|key| key.starts_with(&returned)));
+    }
+    wait_for_publication(&engine, &original_ids, &[0], &returned).await;
+    drop(engine);
+    assert!(!store.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keep_pause_allows_an_already_running_put_to_publish() {
+    let gate = Gate::closed();
+    let store = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            l3_store: Some(store.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let ids: Vec<i32> = (1..=65).collect();
+    run(&engine.client, routed_prompt("paused-writer", &ids, None)).await;
+    wait_for_store_put(&store).await;
+    wait_for_storage_only_clear(&engine).await;
+    assert_eq!(
+        control(&engine, pause("keep")).await,
+        [("PauseSchedulerReqOutput", true)]
+    );
+    gate.open();
+    let namespace = ts_l3::keys::key_prefix("serving", "v1", "");
+    wait_for_publication(&engine, &ids, &[0], &namespace).await;
+    assert_eq!(
+        control(&engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    drop(engine);
+    assert!(store.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_storage_flush_refusal_keeps_an_existing_backup_attached() {
+    let gate = Gate::closed();
+    let store = Arc::new(StorageProbe {
+        put_gate: Some(gate.clone()),
+        ..StorageProbe::default()
+    });
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            l3_store: Some(store.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let _release = ReleaseStoreGate(gate.clone());
+    let ids: Vec<i32> = (1..=65).collect();
+    run(&engine.client, routed_prompt("existing-backup", &ids, None)).await;
+    wait_for_store_put(&store).await;
+    wait_for_storage_only_clear(&engine).await;
+    let previous_stores = engine.cache_ops(CacheOpKind::WriteBack);
+    *engine.ranks[0].ack_gate.open.lock().unwrap() = false;
+    let pending_ids: Vec<i32> = (1001..=1065).collect();
+    run(
+        &engine.client,
+        routed_prompt("unretired-device-copy", &pending_ids, None),
+    )
+    .await;
+    assert!(engine.cache_ops(CacheOpKind::WriteBack) > previous_stores);
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            control(
+                &engine,
+                ControlRequest::FlushCache(FlushCacheReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                }),
+            ),
+        )
+        .await
+        .expect("non-storage flush refusal did not return"),
+        [("FlushCacheReqOutput", false)]
+    );
+    gate.open();
+    let namespace = ts_l3::keys::key_prefix("serving", "v1", "");
+    wait_for_publication(&engine, &ids, &[0], &namespace).await;
+    assert!(store.removed.lock().unwrap().is_empty());
+    engine.ranks[0].ack_gate.open();
+    flush_until_idle(&engine).await;
+    drop(engine);
+    assert!(store.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_unsafe_owner_preserves_host_holds_and_restores_l3_in_a_new_generation() {
+    for layout in [Layout::Tp(2), Layout::TpKvp(2, 2)] {
+        let late = Gate::closed();
+        let remote = Arc::new(MemoryStore::new());
+        let stores = vec![
+            Arc::new(StorageProbe {
+                memory: remote.clone(),
+                failed_put_retirement: Mutex::new(Some(false)),
+                ..StorageProbe::default()
+            }),
+            Arc::new(StorageProbe {
+                memory: remote.clone(),
+                put_gate: Some(late.clone()),
+                ..StorageProbe::default()
+            }),
+        ];
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::L3,
+            Setup {
+                device_pages: Some(33),
+                l3_host_blocks: Some(32),
+                l3_stores: stores.clone(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        struct Release(Arc<Gate>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+        let _release = Release(late.clone());
+        let old_ids: Vec<i32> = (1..=65).collect();
+        let warm_new_ids: Vec<i32> = (1001..=1065).collect();
+        let target_ids: Vec<i32> = (2001..=2065).collect();
+        assert_eq!(
+            tokens(&run(&engine.client, routed_prompt("old-weights", &old_ids, None)).await),
+            [1000, 1001, 1002, 1003]
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stores[0].put_results.lock().unwrap().is_empty()
+                || stores[1].puts.lock().unwrap().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("both owners must reach their old Store PUT");
+        assert!(stores[0]
+            .put_results
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|retired| !retired));
+        assert!(stores[1].put_results.lock().unwrap().is_empty());
+        let old_namespace = ts_l3::keys::key_prefix("serving", "v1", "");
+
+        wait_for_storage_only_clear(&engine).await;
+        tokio::time::timeout(Duration::from_millis(200), flush_until_idle(&engine))
+            .await
+            .expect("current unsafe I/O should recover without waiting for the drain deadline");
+        // The first following round consumes the recovery's queued-cancel
+        // reports. Measure permanent holds after those safe tickets retire.
+        admission_on_every_rank(&engine).await;
+        let retained = admission_on_every_rank(&engine).await;
+        for mirror in &retained {
+            assert!(mirror.success);
+            assert!(mirror.host_free_blocks > 0, "{layout:?}: {mirror:?}");
+            assert!(mirror.host_free_blocks < mirror.host_total_blocks);
+            assert_eq!(mirror.host_free_blocks, retained[0].host_free_blocks);
+            assert_eq!(mirror.host_total_blocks, retained[0].host_total_blocks);
+        }
+        let first = publication_on_every_rank(&engine, "first-generation", &old_ids).await;
+        let first_namespace = agreed_namespace(&first, "v1");
+        assert_ne!(first_namespace, old_namespace);
+        assert!(stores
+            .iter()
+            .all(|store| store.removed.lock().unwrap().is_empty()));
+        // Historical holds do not poison the new generation. With no current
+        // work left, the next clear purges it without rotating again.
+        flush_until_idle(&engine).await;
+        let second = publication_on_every_rank(&engine, "second-generation", &old_ids).await;
+        assert_eq!(agreed_namespace(&second, "v1"), first_namespace);
+        let second_capacity = admission_on_every_rank(&engine).await;
+        for (before, after) in retained.iter().zip(second_capacity) {
+            assert_eq!(before.host_free_blocks, after.host_free_blocks);
+        }
+        assert!(stores.iter().all(|store| {
+            store.removed.lock().unwrap().last() == Some(&format!("{first_namespace}_"))
+        }));
+        // Only the old call is uncertain. The backend can service new jobs.
+        *stores[0].failed_put_retirement.lock().unwrap() = None;
+        let load = ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+            rid: None,
+            http_worker_ipc: None,
+            model_path: "/checkpoint-v2".to_owned(),
+            load_format: None,
+            weight_version: Some("v2".to_owned()),
+            flush_cache: true,
+        });
+        assert!(control(&engine, load).await.iter().all(|(_, ok)| *ok));
+        assert_weight_commits(&engine, &[true]).await;
+        let switched = publication_on_every_rank(&engine, "after-switch", &old_ids).await;
+        let namespace = agreed_namespace(&switched, "v2");
+        assert!(switched.iter().all(|output| output.status != "published"));
+        let fresh = run(
+            &engine.client,
+            routed_prompt("new-weights-while-old-write-is-held", &warm_new_ids, None),
+        )
+        .await;
+        assert_eq!(tokens(&fresh), [1000, 1001, 1002, 1003]);
+        assert_eq!(fresh.last().unwrap().cached_tokens, 0);
+        for output in publication_on_every_rank(&engine, "blocked-new-backup", &warm_new_ids).await
+        {
+            assert_ne!(output.status, "published");
+        }
+
+        // The healthy worker is still in the old native call. Once released,
+        // its late result keeps the old keys. Best-effort backups rejected
+        // while that worker was full are not replayed automatically.
+        late.open();
+        let schedulers: Vec<SharedScheduler> = engine
+            .ranks
+            .iter()
+            .map(|rank| rank.scheduler.lock().unwrap().clone().unwrap())
+            .collect();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let schedulers = schedulers.clone();
+                // Queue real waiters: a mirror without the frontend never
+                // waits idle, so it hands its scheduler only to a queued
+                // locker at its per-round fairness bump, never to try_lock.
+                let retired = tokio::task::spawn_blocking(move || {
+                    schedulers.iter().all(|scheduler| {
+                        let stats = scheduler.lock().storage_stats();
+                        // Every owner's native result has reached agreement:
+                        // the old mixed-retirement ticket is now quarantined.
+                        stats.quarantined > 0 && stats.operations == stats.retained_operations
+                    })
+                })
+                .await
+                .unwrap();
+                if retired {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old native PUT completion did not reach the scheduler");
+        let put_offsets: Vec<usize> = stores
+            .iter()
+            .map(|store| store.puts.lock().unwrap().len())
+            .collect();
+        // A distinct prefill after actual worker retirement is a new backup
+        // opportunity. It must publish normally on every owner.
+        let fresh = run(
+            &engine.client,
+            routed_prompt("new-weights-after-old-write-retired", &target_ids, None),
+        )
+        .await;
+        assert_eq!(tokens(&fresh), [1000, 1001, 1002, 1003]);
+        assert_eq!(fresh.last().unwrap().cached_tokens, 0);
+        wait_for_publication(&engine, &target_ids, &[0, 1], &namespace).await;
+        assert!(remote
+            .keys()
+            .iter()
+            .any(|key| key.starts_with(&old_namespace)));
+        assert!(stores[1].puts.lock().unwrap()[0]
+            .iter()
+            .all(|key| key.starts_with(&old_namespace)));
+        let mut target_keys = HashSet::new();
+        for (owner, store) in stores.iter().enumerate() {
+            let puts = store.puts.lock().unwrap();
+            let new: Vec<_> = puts[put_offsets[owner]..]
+                .iter()
+                .flatten()
+                .filter(|key| key.starts_with(&namespace))
+                .cloned()
+                .collect();
+            assert!(!new.is_empty(), "owner {owner} did no new-generation PUT");
+            target_keys.extend(new);
+        }
+        for output in publication_on_every_rank(&engine, "old-late-receipt", &old_ids).await {
+            assert_eq!(output.storage_namespace, namespace);
+            assert_ne!(output.status, "published");
+        }
+        evict_and_restore_from_l3(
+            &engine,
+            &stores,
+            &target_ids,
+            None,
+            &[0, 1],
+            &namespace,
+            &target_keys,
+        )
+        .await;
+        // The current generation is healthy even though old sources remain
+        // unsafe. Normal clear must purge this namespace and keep its name.
+        wait_for_storage_only_clear(&engine).await;
+        flush_until_idle(&engine).await;
+        wait_for_retained_capacity(&engine, &retained).await;
+        for output in
+            publication_on_every_rank(&engine, "healthy-generation-cleared", &target_ids).await
+        {
+            assert_eq!(output.storage_namespace, namespace);
+        }
+        assert!(stores.iter().all(|store| {
+            store.removed.lock().unwrap().last() == Some(&format!("{namespace}_"))
+        }));
+        engine.settle().await;
+        assert_eq!(engine.released_on(0), engine.released_on(1));
+        drop(engine);
+        assert!(stores[1].closed.load(Ordering::SeqCst));
+        assert!(!stores[0].closed.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unequal_data_parallel_host_capacity_keeps_new_l3_generations_and_forwards_in_step() {
+    let remote = Arc::new(MemoryStore::new());
+    let stores = vec![
+        Arc::new(StorageProbe {
+            memory: remote.clone(),
+            failed_put_retirement: Mutex::new(Some(false)),
+            ..StorageProbe::default()
+        }),
+        Arc::new(StorageProbe {
+            memory: remote,
+            ..StorageProbe::default()
+        }),
+    ];
+    let engine = start_ranks_with(
+        Layout::Dp(2),
+        1,
+        Tiers::L3,
+        Setup {
+            device_pages: Some(33),
+            l3_host_blocks: Some(32),
+            l3_stores: stores.clone(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let old_ids: Vec<i32> = (1..=65).collect();
+    assert_eq!(
+        tokens(
+            &run(
+                &engine.client,
+                routed_prompt("old-on-dp0", &old_ids, Some(0))
+            )
+            .await
+        ),
+        [1000, 1001, 1002, 1003]
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stores[0].put_results.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("DP rank 0 must receive its unretired PUT result");
+    assert!(stores[0]
+        .put_results
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|retired| !retired));
+    assert!(stores[1].puts.lock().unwrap().is_empty());
+    assert!(engine.released_on(1).is_empty());
+    wait_for_storage_only_clear(&engine).await;
+    tokio::time::timeout(Duration::from_millis(200), flush_until_idle(&engine))
+        .await
+        .expect("current unsafe I/O should recover without the drain deadline");
+    admission_on_every_rank(&engine).await;
+    let retained = admission_on_every_rank(&engine).await;
+    assert_eq!(retained[0].host_total_blocks, retained[1].host_total_blocks);
+    assert!(retained[0].host_free_blocks > 0);
+    assert!(retained[0].host_free_blocks < retained[1].host_free_blocks);
+    assert_eq!(retained[1].host_free_blocks, retained[1].host_total_blocks);
+    let original = ts_l3::keys::key_prefix("serving", "v1", "");
+    let recovered = publication_on_every_rank(&engine, "unequal-dp-recovered", &old_ids).await;
+    let recovered_namespace = agreed_namespace(&recovered, "v1");
+    assert_ne!(recovered_namespace, original);
+    // DP engines can receive the broadcast flush in different rounds. A
+    // peer's later copy may already purge the new safe prefix, but the old
+    // unsafe namespace must never be deleted by either engine.
+    assert!(stores.iter().all(|store| {
+        store
+            .removed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|prefix| prefix == &format!("{recovered_namespace}_"))
+    }));
+    let removed_before: Vec<usize> = stores
+        .iter()
+        .map(|store| store.removed.lock().unwrap().len())
+        .collect();
+    flush_until_idle(&engine).await;
+    let cleared = publication_on_every_rank(&engine, "unequal-dp-safe-clear", &old_ids).await;
+    assert_eq!(agreed_namespace(&cleared, "v1"), recovered_namespace);
+    for (store, offset) in stores.iter().zip(removed_before) {
+        let removed = store.removed.lock().unwrap();
+        assert!(removed.len() > offset);
+        assert!(removed[offset..]
+            .iter()
+            .all(|prefix| prefix == &format!("{recovered_namespace}_")));
+    }
+    for (before, after) in retained.iter().zip(admission_on_every_rank(&engine).await) {
+        assert_eq!(before.host_free_blocks, after.host_free_blocks);
+    }
+    *stores[0].failed_put_retirement.lock().unwrap() = None;
+    let load = ControlRequest::UpdateWeightFromDisk(UpdateWeightFromDiskReqInput {
+        rid: None,
+        http_worker_ipc: None,
+        model_path: "/checkpoint-v2".to_owned(),
+        load_format: None,
+        weight_version: Some("v2".to_owned()),
+        flush_cache: true,
+    });
+    assert_eq!(
+        control(&engine, load).await,
+        [
+            ("UpdateWeightFromDiskReqOutput", true),
+            ("UpdateWeightFromDiskReqOutput", true)
+        ]
+    );
+    assert_weight_commits(&engine, &[true]).await;
+    let outputs = publication_on_every_rank(&engine, "unequal-dp-after-switch", &old_ids).await;
+    let namespace = agreed_namespace(&outputs, "v2");
+    assert!(outputs.iter().all(|output| output.status != "published"));
+    let after_switch = admission_on_every_rank(&engine).await;
+    for (before, after) in retained.iter().zip(after_switch) {
+        assert_eq!(before.host_free_blocks, after.host_free_blocks);
+    }
+    for rank in 0..2 {
+        let peer = 1 - rank;
+        let idle_before = engine.idle_forwards(peer);
+        let start = 1001 + rank as i32 * 1000;
+        let target_ids: Vec<i32> = (start..start + 65).collect();
+        let put_offset = stores[rank].puts.lock().unwrap().len();
+        let fresh = run(
+            &engine.client,
+            routed_prompt(&format!("new-on-dp{rank}"), &target_ids, Some(rank as i64)),
+        )
+        .await;
+        assert_eq!(tokens(&fresh), [1000, 1001, 1002, 1003]);
+        assert_eq!(fresh.last().unwrap().cached_tokens, 0);
+        wait_for_publication(&engine, &target_ids, &[rank], &namespace).await;
+        let target_keys: HashSet<String> = stores[rank].puts.lock().unwrap()[put_offset..]
+            .iter()
+            .flatten()
+            .filter(|key| key.starts_with(&namespace))
+            .cloned()
+            .collect();
+        assert!(!target_keys.is_empty());
+        evict_and_restore_from_l3(
+            &engine,
+            &stores,
+            &target_ids,
+            Some(rank as i64),
+            &[rank],
+            &namespace,
+            &target_keys,
+        )
+        .await;
+        assert!(engine.idle_forwards(peer) > idle_before);
+    }
+    for output in publication_on_every_rank(&engine, "unequal-dp-old-receipt", &old_ids).await {
+        assert_eq!(output.storage_namespace, namespace);
+        assert_ne!(output.status, "published");
+    }
+    wait_for_storage_only_clear(&engine).await;
+    flush_until_idle(&engine).await;
+    wait_for_retained_capacity(&engine, &retained).await;
+    for output in
+        publication_on_every_rank(&engine, "healthy-dp-generation-cleared", &old_ids).await
+    {
+        assert_eq!(output.storage_namespace, namespace);
+    }
+    assert!(stores
+        .iter()
+        .all(|store| { store.removed.lock().unwrap().last() == Some(&format!("{namespace}_")) }));
+    drop(engine);
+    assert!(stores[1].closed.load(Ordering::SeqCst));
+    assert!(!stores[0].closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_weight_flush_commits_nothing_and_can_be_retried() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2), Layout::Pp(2)] {
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::HostL2,
+            Setup {
+                held_cache_acks: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            tokens(&run(&engine.client, request("warm", 65, budget(2))).await),
+            [1000, 1001]
+        );
+        for _ in 0..500 {
+            if engine.cache_ops(CacheOpKind::WriteBack) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(engine.cache_ops(CacheOpKind::WriteBack) > 0);
+        // A write-back in flight refuses the flush, so no rank loads.
+        let refused = control(&engine, disk_load()).await;
+        assert_eq!(refused.len(), layout.sizes().2);
+        assert!(refused.iter().all(|(_, success)| !success));
+        for rank in &engine.ranks {
+            assert!(rank.device_ops.lock().unwrap().is_empty());
+            assert!(rank.weight_commits.lock().unwrap().is_empty());
+        }
+        // The untouched weights keep serving.
+        assert_eq!(
+            tokens(&run(&engine.client, request("after-refusal", 3, budget(2))).await),
+            [1000, 1001]
+        );
+        for rank in &engine.ranks {
+            rank.ack_gate.open();
+        }
+        flush_until_idle(&engine).await;
+        assert!(control(&engine, disk_load())
+            .await
+            .iter()
+            .all(|(_, success)| *success));
+        assert_weight_commits(&engine, &[true]).await;
+        assert_eq!(
+            tokens(&run(&engine.client, request("after-retry", 3, budget(2))).await),
+            [1000, 1001]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_refused_by_any_rank_runs_on_none_and_can_be_retried() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2), Layout::Pp(2)] {
+        // Every rank refuses, or only rank zero while its peers are ready:
+        // a ready peer must not start loading without it.
+        let refusals: [fn(usize) -> bool; 2] = [|_| true, |rank| rank == 0];
+        for refused in refusals {
+            let engine = start_ranks_with(
+                layout,
+                1,
+                Tiers::DeviceOnly,
+                Setup {
+                    weight_load_refused: Some(refused),
+                    ..Setup::default()
+                },
+            )
+            .await;
+            run(&engine.client, request("warm", 65, budget(2))).await;
+            let replies = control(&engine, disk_load()).await;
+            assert_eq!(replies.len(), layout.sizes().2);
+            assert!(replies.iter().all(|(_, success)| !success));
+            for rank in &engine.ranks {
+                assert!(rank.device_ops.lock().unwrap().is_empty());
+                assert!(rank.weight_commits.lock().unwrap().is_empty());
+            }
+            // The refusal came before the load's flush: the prefix cache
+            // still serves the warm prompt (on the one engine that took it).
+            let one_engine = layout.sizes().2 == 1;
+            let chunks = run(&engine.client, request("after-refusal", 65, budget(2))).await;
+            assert_eq!(tokens(&chunks), [1000, 1001]);
+            if one_engine {
+                assert!(chunks.last().unwrap().cached_tokens > 0, "{layout:?}");
+            }
+            for rank in &engine.ranks {
+                rank.weight_load_refused.store(false, Ordering::SeqCst);
+            }
+            // The retry's flush can race the request that just finished; a
+            // refused flush loads and commits nothing, so send it again.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while control(&engine, disk_load())
+                    .await
+                    .iter()
+                    .any(|(_, success)| !success)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retried load never succeeded");
+            assert_weight_commits(&engine, &[true]).await;
+            // An admitted load flushes as asked.
+            let chunks = run(&engine.client, request("after-retry", 65, budget(2))).await;
+            assert_eq!(tokens(&chunks), [1000, 1001]);
+            assert_eq!(chunks.last().unwrap().cached_tokens, 0, "{layout:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_weight_load_is_committed_as_invalid_on_every_rank() {
+    for layout in [Layout::Dp(2), Layout::Tp(2), Layout::Pp(2)] {
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                weight_update_failure_rank: Some(1),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let replies = control(&engine, disk_load()).await;
+        assert_eq!(replies.len(), layout.sizes().2);
+        assert!(replies
+            .iter()
+            .all(|(tag, success)| { *tag == "UpdateWeightFromDiskReqOutput" && !success }));
+        assert_weight_commits(&engine, &[false]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_pd_engine_refuses_requests_until_it_wakes() {
+    let (prefill, decode, _wire) =
+        start_pd_pair(1, Layout::Single, Tiers::DeviceOnly, Setup::default()).await;
+    let release = memory_request(true, None, None);
     assert_eq!(
         control(&decode, release).await,
         [("ReleaseMemoryOccupationReqOutput", true)]
@@ -2693,11 +9322,7 @@ async fn a_released_pd_engine_refuses_requests_until_it_wakes() {
          resume_memory_occupation"
             .into()
     );
-    let wake = ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
-        rid: None,
-        http_worker_ipc: None,
-        tags: None,
-    });
+    let wake = memory_request(false, None, None);
     assert_eq!(
         control(&decode, wake).await,
         [("ResumeMemoryOccupationReqOutput", true)]
@@ -2717,11 +9342,7 @@ async fn a_released_pd_engine_refuses_requests_until_it_wakes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_is_released_after_the_drain_and_resumed_in_reverse_order() {
     let engine = start_engine(1).await;
-    let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
-        rid: None,
-        http_worker_ipc: None,
-        tags: None,
-    });
+    let release = memory_request(true, None, None);
     let running = engine
         .client
         .generate(request("r1", 3, budget(20)))
@@ -2743,11 +9364,7 @@ async fn memory_is_released_after_the_drain_and_resumed_in_reverse_order() {
         control(&engine, resume()).await,
         [("ResumeSchedulerReqOutput", false)]
     );
-    let wake = ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
-        rid: None,
-        http_worker_ipc: None,
-        tags: None,
-    });
+    let wake = memory_request(false, None, None);
     assert_eq!(
         control(&engine, wake).await,
         [("ResumeMemoryOccupationReqOutput", true)]
@@ -2781,55 +9398,473 @@ async fn memory_is_released_after_the_drain_and_resumed_in_reverse_order() {
     assert_eq!(tokens(&chunks), [1000, 1001]);
 }
 
+fn memory_request(release: bool, tags: Option<&[&str]>, id: Option<&str>) -> ControlRequest {
+    let tags = tags.map(|tags| tags.iter().map(|tag| (*tag).to_owned()).collect());
+    let transition_id = id.map(str::to_owned);
+    if release {
+        ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+            rid: None,
+            transition_id,
+            http_worker_ipc: None,
+            tags,
+        })
+    } else {
+        ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
+            rid: None,
+            transition_id,
+            http_worker_ipc: None,
+            tags,
+        })
+    }
+}
+
+fn memory_transition(release: bool, tags: Option<&[&str]>) -> EngineRequest {
+    EngineRequest::Control(Box::new(memory_request(release, tags, None)))
+}
+
+#[path = "serving/test_memory_saver.rs"]
+mod test_memory_saver;
+
+#[test]
+fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
+    let sleeping = || {
+        EngineRequest::Control(Box::new(ControlRequest::IsSleeping(IsSleepingReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })))
+    };
+    let mut script = vec![Vec::new(); 8];
+    script[0].push(EngineRequest::Add(Box::new(request("r", 3, budget(2)))));
+    script[0].push(EngineRequest::Add(Box::new(request("s", 3, budget(2)))));
+    // A weights-only release exercises drain itself without a cache clear.
+    script[0].push(EngineRequest::Control(Box::new(
+        ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+            transition_id: None,
+            rid: None,
+            http_worker_ipc: None,
+            tags: Some(vec!["weights".to_owned()]),
+        }),
+    )));
+    // The last forward queues both exits at the tail of round 1. The
+    // slower rank completes retirement in round 5.
+    script[2].push(sleeping());
+    script[4].push(sleeping());
+    script[6].push(sleeping());
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            replay_ack_polls: Some(|rank| 1 + 3 * rank),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    let rank = &ranks[0];
+    assert_scripted_tokens(rank, "r", 2);
+    assert_scripted_tokens(rank, "s", 2);
+    assert!(rank.cache_ops.is_empty());
+    assert_eq!(rank.device_ops, ["release weights"]);
+    assert_eq!(
+        outcome(rank.replies.clone()),
+        [
+            ("IsSleepingReqOutput", false),
+            ("IsSleepingReqOutput", false),
+            ("ReleaseMemoryOccupationReqOutput", true),
+            ("IsSleepingReqOutput", true),
+        ]
+    );
+}
+
+#[test]
+fn dp_memory_release_waits_for_every_rank_to_pause_and_drain() {
+    let release = memory_request(true, None, None);
+    for peer_pause in [pause("wait"), release.clone()] {
+        let peer_releases = matches!(&peer_pause, ControlRequest::ReleaseMemoryOccupation(_));
+        let mut busy = vec![Vec::new(); 340];
+        busy[0].push(EngineRequest::Add(Box::new(request(
+            "busy",
+            3,
+            budget(300),
+        ))));
+        busy[10].push(EngineRequest::Control(Box::new(peer_pause)));
+        let mut idle = vec![Vec::new(); 340];
+        idle[2].push(EngineRequest::Control(Box::new(release.clone())));
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![busy, idle],
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
+            assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
+        }
+        assert_eq!(
+            ranks[0].finished,
+            [("busy".to_owned(), "length".to_owned())]
+        );
+        assert!(ranks[0].forwards >= 300);
+        // Every real forward still has its peer's device participation,
+        // including the rounds after the idle rank requested its release.
+        assert_eq!(ranks[1].idle_forwards, ranks[0].forwards);
+        assert_eq!(ranks[1].device_ops, ["release kv_cache,weights"]);
+        assert_eq!(
+            outcome(ranks[0].replies.clone()),
+            [(
+                if peer_releases {
+                    "ReleaseMemoryOccupationReqOutput"
+                } else {
+                    "PauseSchedulerReqOutput"
+                },
+                true
+            )]
+        );
+        assert_eq!(
+            outcome(ranks[1].replies.clone()),
+            [("ReleaseMemoryOccupationReqOutput", true)]
+        );
+    }
+}
+
+#[test]
+fn dp_memory_release_waits_for_an_idle_peer_to_pause() {
+    let mut peer = vec![Vec::new(); 60];
+    peer[12].push(EngineRequest::Add(Box::new(request(
+        "later",
+        3,
+        budget(20),
+    ))));
+    let mut releasing = vec![Vec::new(); 60];
+    releasing[2].push(EngineRequest::Control(Box::new(memory_request(
+        true, None, None,
+    ))));
+    let ranks = run_scripted(
+        Layout::Dp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup::default(),
+        vec![peer, releasing],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
+        assert!(
+            rank.device_ops.is_empty(),
+            "an unpaused peer prevents release"
+        );
+        assert!(rank.replies.is_empty());
+    }
+    assert_eq!(
+        ranks[0].finished,
+        [("later".to_owned(), "length".to_owned())]
+    );
+    assert_eq!(ranks[1].idle_forwards, ranks[0].forwards);
+}
+
+#[test]
+fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
+    for (nccl, wake_peer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut scripts = vec![vec![Vec::new(); 90]; 2];
+        for (rank, script) in scripts.iter_mut().enumerate() {
+            script[0].push(memory_transition(true, None));
+            let mut wake = vec![(4 + rank * 16, "weights"), (8 + rank * 22, "kv_cache")];
+            if nccl {
+                wake.insert(0, (2, "nccl"));
+            }
+            for (round, tag) in wake {
+                if rank == 1 && tag == "kv_cache" && !wake_peer {
+                    continue;
+                }
+                script[round].push(memory_transition(false, Some(&[tag])));
+            }
+        }
+        scripts[0][5].push(EngineRequest::Add(Box::new(request(
+            "awake",
+            3,
+            budget(40),
+        ))));
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                nccl_suspendable: nccl,
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
+            assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
+        }
+        for (rank, result) in ranks.iter().enumerate() {
+            let mut expected = if nccl {
+                vec!["release kv_cache,weights,nccl", "resume nccl"]
+            } else {
+                vec!["release kv_cache,weights"]
+            };
+            expected.push("resume weights");
+            if rank == 0 || wake_peer {
+                expected.push("resume kv_cache");
+            }
+            if nccl && wake_peer {
+                expected.push("finish memory resume");
+            }
+            assert_eq!(result.device_ops, expected);
+        }
+        assert_eq!(ranks[1].idle_forwards, ranks[0].forwards);
+        if wake_peer {
+            assert_eq!(
+                ranks[0].finished,
+                [("awake".to_owned(), "length".to_owned())]
+            );
+            assert!(ranks[0].forwards >= 40);
+        } else {
+            assert!(ranks[0].finished.is_empty());
+            assert_eq!(ranks[0].forwards, 0);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_drain_cancels_the_requests_still_receiving_their_embeddings() {
-    let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
-        rid: None,
-        http_worker_ipc: None,
-        tags: None,
-    });
-    let wake = ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
-        rid: None,
-        http_worker_ipc: None,
-        tags: None,
-    });
+async fn memory_release_waits_for_the_host_stores_in_flight() {
+    // The devices hold every cache acknowledgment until the test opens their
+    // gates; then the odd ranks of a mirrored replica acknowledge three polls
+    // late. Under write-through a finished request's prefix is stored to the
+    // Host; under write-back, what the third of three 3000-token prompts
+    // evicts of the first one. Either way the KV cache cannot be cleared, nor
+    // released, until the stores land.
+    for layout in [
+        Layout::Single,
+        Layout::Tp(2),
+        Layout::TpKvp(2, 2),
+        Layout::Dp(2),
+    ] {
+        for (tiers, prompts) in [
+            (Tiers::HostL2, &[("r1", 0, 65)][..]),
+            (
+                Tiers::HostL2WriteBack,
+                &[("a", 0, 3000), ("b", 10_000, 3000), ("c", 20_000, 3000)][..],
+            ),
+        ] {
+            let write_back = matches!(tiers, Tiers::HostL2WriteBack);
+            let case = format!("{layout:?}, write-back {write_back}");
+            let num_engines = layout.sizes().2;
+            let engine = start_ranks_with(
+                layout,
+                1,
+                tiers,
+                Setup {
+                    cache_ack_polls: Some(|rank| 3 * (rank % 2)),
+                    held_cache_acks: true,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            for &(rid, first, len) in prompts {
+                let chunks = run(
+                    &engine.client,
+                    TokenizedGenerateReqInput {
+                        input_ids: Some((first + 1..=first + len).collect()),
+                        data_parallel_rank: Some(0),
+                        ..request(rid, 1, budget(2))
+                    },
+                )
+                .await;
+                assert_eq!(tokens(&chunks), [1000, 1001], "{rid} on {case}");
+            }
+            for _ in 0..500 {
+                if engine.cache_ops(CacheOpKind::WriteBack) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(engine.cache_ops(CacheOpKind::WriteBack) > 0, "{case}");
+            // The final streamed token can reach the client before a mirror
+            // finishes that round. Start the release experiment only after
+            // the model requests retired and all mirrors dispatched the same
+            // held Host writes. Other DP replicas own independent requests.
+            let mirrored = layout.sizes().1;
+            let host_ops = |rank: usize| -> Vec<u32> {
+                engine.ranks[rank]
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|(_, _, operations)| operations)
+                    .filter(|operation| operation.kind == CacheOpKind::WriteBack)
+                    .map(|operation| operation.op_id)
+                    .collect()
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let expected_ops = host_ops(0);
+                    if (0..mirrored).all(|rank| {
+                        let released = engine.released_on(rank);
+                        released.len() == prompts.len()
+                            && released
+                                .iter()
+                                .zip(prompts)
+                                .all(|((rid, _), (expected, _, _))| rid == expected)
+                            && host_ops(rank) == expected_ops
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Host-store preconditions did not settle on {case}"));
+            for rank in &engine.ranks {
+                assert!(rank.acknowledged.lock().unwrap().is_empty(), "{case}");
+            }
+            let release =
+                ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+                    transition_id: None,
+                    rid: None,
+                    http_worker_ipc: None,
+                    tags: Some(vec!["kv_cache".to_owned()]),
+                });
+            let mut release = std::pin::pin!(engine.client.control(release));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), release.as_mut())
+                    .await
+                    .is_err(),
+                "released with Host stores in flight on {case}"
+            );
+            for rank in &engine.ranks {
+                assert!(rank.device_ops.lock().unwrap().is_empty(), "{case}");
+                rank.ack_gate.open();
+            }
+            let released = tokio::time::timeout(Duration::from_secs(10), release)
+                .await
+                .unwrap_or_else(|_| {
+                    let progress: Vec<_> = engine
+                        .ranks
+                        .iter()
+                        .enumerate()
+                        .map(|(rank, member)| {
+                            (
+                                rank,
+                                engine.released_on(rank),
+                                host_ops(rank),
+                                member.acknowledged.lock().unwrap().clone(),
+                                member.device_ops.lock().unwrap().clone(),
+                            )
+                        })
+                        .collect();
+                    panic!("no reply after Host gates opened on {case}: {progress:?}");
+                })
+                .unwrap();
+            assert_eq!(
+                outcome(released),
+                vec![("ReleaseMemoryOccupationReqOutput", true); num_engines],
+                "{case}"
+            );
+            let wake = ControlRequest::ResumeMemoryOccupation(ResumeMemoryOccupationReqInput {
+                transition_id: None,
+                rid: None,
+                http_worker_ipc: None,
+                tags: Some(vec!["kv_cache".to_owned()]),
+            });
+            assert_eq!(
+                control(&engine, wake).await,
+                vec![("ResumeMemoryOccupationReqOutput", true); num_engines],
+                "{case}"
+            );
+            // The first prompt is served exactly after the wake. Under
+            // write-through it hits its full pages on the Host. Under
+            // write-back the Host holds only the first prompt's last pages,
+            // which continued a prefix the cleared Device alone held: nothing
+            // reaches them, and nothing hits.
+            let (_, first, len) = prompts[0];
+            let chunks = run(
+                &engine.client,
+                TokenizedGenerateReqInput {
+                    input_ids: Some((first + 1..=first + len).collect()),
+                    data_parallel_rank: Some(0),
+                    ..request("again", 1, budget(2))
+                },
+            )
+            .await;
+            assert_eq!(tokens(&chunks), [1000, 1001], "{case}");
+            assert_eq!(
+                chunks.last().unwrap().cached_tokens,
+                if write_back { 0 } else { 64 },
+                "{case}"
+            );
+            // Each rank released and resumed the KV cache once; a follower may
+            // get there after the first member replied.
+            engine.settle().await;
+            for (rank, member) in engine.ranks.iter().enumerate() {
+                assert_eq!(
+                    *member.device_ops.lock().unwrap(),
+                    ["release kv_cache", "resume kv_cache"],
+                    "rank {rank}, {case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drain_cancels_the_requests_still_receiving_their_embeddings() {
+    let release = memory_request(true, None, None);
+    let wake = memory_request(false, None, None);
     for (drain, undo) in [(pause("wait"), resume()), (release, wake)] {
-        let engine = start_ranks_with(
+        let tag = drain.reply_tag();
+        let undo_tag = undo.reply_tag();
+        let mut script = vec![Vec::new(); 16];
+        script[0].push(EngineRequest::Add(Box::new(epd_request("pending"))));
+        // The receive lands on the third poll. Drain on the second round
+        // while it is pending, then wait for the landed rows' copy to release
+        // their receive slot before resuming the drained engine.
+        script[1].push(EngineRequest::Control(Box::new(drain)));
+        script[4].push(EngineRequest::Control(Box::new(undo)));
+        script[5].push(EngineRequest::Add(Box::new(epd_request("img-1"))));
+        let ranks = run_scripted(
             Layout::Single,
             1,
             Tiers::DeviceOnly,
             Setup {
-                epd_prefill: true,
+                epd_receive_enabled: true,
                 ..Setup::default()
             },
-        )
-        .await;
-        // The drain arrives while the request waits for its image's
-        // embeddings: it is not in the scheduler, so the drain must end it
-        // rather than answer with it staged until the resume.
-        let stream = engine.client.generate(epd_request("slow-0")).await.unwrap();
-        let tag = drain.tag();
-        let drained = control(&engine, drain).await;
-        assert_eq!(drained.len(), 1);
-        assert!(drained[0].1, "{tag}");
-        let chunks = tokio::time::timeout(Duration::from_secs(1), collect(stream))
-            .await
-            .unwrap_or_else(|_| panic!("{tag} answered while the request still waits"));
-        let last = chunks.last().unwrap();
-        assert_eq!(last.finish_reason.as_deref(), Some("abort"), "{tag}");
-        let details = &last.finish_details.as_ref().unwrap().0;
+            vec![script],
+            no_reaction,
+        );
+        let rank = &ranks[0];
+        assert_eq!(rank.outcome, Ok(()), "{tag}");
+        assert_eq!(
+            outcome(rank.replies.clone()),
+            [(tag, true), (undo_tag, true)]
+        );
+        let aborted = rank
+            .outputs
+            .iter()
+            .find(|output| output.rid == "pending")
+            .unwrap();
+        assert_eq!(aborted.finish_reason, Some("abort"), "{tag}");
+        assert!(aborted.output_ids.is_empty(), "{tag}");
+        let details = &aborted.finish_details.as_ref().unwrap().0;
         assert!(
             details
                 .iter()
                 .any(|(k, v)| k == "message" && *v == Value::from("Aborted by pause")),
             "{tag}: {details:?}"
         );
-        assert!(control(&engine, undo).await[0].1);
-        // The engine serves on.
-        assert_eq!(
-            tokens(&run(&engine.client, epd_request("img-1")).await),
-            [1000, 1001, 1002]
-        );
+        let recovered: Vec<_> = rank
+            .outputs
+            .iter()
+            .filter(|output| output.rid == "img-1")
+            .flat_map(|output| output.output_ids.iter().copied())
+            .collect();
+        assert_eq!(recovered, [1000, 1001, 1002], "{tag}");
     }
 }
 
@@ -2844,6 +9879,7 @@ fn an_engine_stops_once_its_frontend_is_gone() {
     )))]];
     for (rank, outcome) in run_scripted(
         Layout::Tp(2),
+        0,
         Tiers::DeviceOnly,
         Setup::default(),
         vec![script],
@@ -2878,6 +9914,7 @@ fn a_frozen_data_parallel_rank_keeps_its_rebalance_in_step() {
     second[60].push(EngineRequest::Control(Box::new(resume())));
     let ranks = run_scripted(
         Layout::Dp(2),
+        0,
         Tiers::DeviceOnly,
         Setup {
             eplb: Some(eplb_config),
@@ -2928,6 +9965,7 @@ fn a_flush_under_a_keep_pause_runs_once_the_cache_work_did() {
     )));
     let ranks = run_scripted(
         Layout::Single,
+        0,
         Tiers::HostL2,
         Setup::default(),
         vec![script],
@@ -2944,4 +9982,1584 @@ fn a_flush_under_a_keep_pause_runs_once_the_cache_work_did() {
         ]
     );
     assert!(rank.cache_ops.contains(&CacheOpKind::WriteBack));
+}
+
+/// The process's one span recording: the tests that record take turns.
+static PROFILE: Mutex<()> = Mutex::new(());
+
+#[test]
+fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
+    // One rank, run on this thread: its spans carry this thread's id.
+    let setup = Setup::default();
+    let config = loop_config(1, false, &setup);
+    let (mut mesh_listeners, addresses) = mesh_listeners(1);
+    let device = fake_device(Layout::Single, 0, &setup);
+    let plans = device.plans.clone();
+    // A request in the first round; the rounds after it finishes have
+    // nothing to do, as a loop waiting on a transfer.
+    const ROUNDS: usize = 40;
+    let mut script: Script = vec![Vec::new(); ROUNDS];
+    script[0] = vec![EngineRequest::Add(Box::new(request("r", 16, budget(3))))];
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let frontend = ScriptedFrontend {
+        input: None,
+        script: script.into(),
+        react: no_reaction,
+        reacted: Vec::new(),
+        replies: Arc::new(Mutex::new(Vec::new())),
+        finished: finished.clone(),
+        outputs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let spec = RankSpec {
+        rank: 0,
+        layout: Layout::Single,
+        tiers: Tiers::DeviceOnly,
+        config,
+        setup,
+        mesh_listener: mesh_listeners.pop().unwrap(),
+        addresses,
+        scheduler_observer: None,
+    };
+
+    let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
+    profile::start();
+    drop(profile::span("marker"));
+    let outcome = run_rank(spec, device, None, || frontend, &AtomicBool::new(false));
+    let recording = profile::stop();
+    outcome.unwrap();
+    assert_eq!(finished.lock().unwrap().len(), 1);
+
+    // Other tests share the process: count this thread's spans only.
+    let tid = recording
+        .spans
+        .iter()
+        .find(|span| span.name == "marker")
+        .unwrap()
+        .tid;
+    let count = |name: &str| {
+        recording
+            .spans
+            .iter()
+            .filter(|span| span.tid == tid && span.name == name)
+            .count()
+    };
+    let rounds = count("EventLoop::round");
+    let forwards = plans
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, rids, _)| !rids.is_empty())
+        .count();
+    assert!(forwards > 0);
+    // Every round that dispatched or committed a forward is kept, the empty
+    // rounds are not, and a dropped round takes its phases with it.
+    assert!(
+        forwards <= rounds && rounds < ROUNDS / 2,
+        "{rounds} rounds kept"
+    );
+    assert_eq!(count("Scheduler::next_execution_plan"), rounds);
+    assert!(count("EventLoop::commit") >= forwards);
+    // The request's admission, once.
+    assert_eq!(count("ingress::admit"), 1);
+    assert_eq!(count("EventLoop::register"), 1);
+}
+
+/// What [`HeldQueryFrontend`] noted of a run.
+#[derive(Default)]
+struct RoundNotes {
+    /// Each round's start, with the plans the device had run before it.
+    starts: Vec<(i64, usize)>,
+    /// The round that let the store answer the query.
+    opened: Option<usize>,
+}
+
+/// Hands the engine one request and lets the store answer its L3 query
+/// once the loop spun `held` rounds waiting on it; gone once the request
+/// finished.
+struct HeldQueryFrontend {
+    request: Option<EngineRequest>,
+    gate: Arc<Gate>,
+    queries: Arc<Mutex<usize>>,
+    plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    held: usize,
+    finished: bool,
+    notes: Arc<Mutex<RoundNotes>>,
+}
+
+impl Frontend for HeldQueryFrontend {
+    fn receive(&mut self, _wait: Option<Duration>) -> Vec<EngineRequest> {
+        let mut notes = self.notes.lock().unwrap();
+        let round = notes.starts.len();
+        notes
+            .starts
+            .push((profile::now_ns(), self.plans.lock().unwrap().len()));
+        if notes.opened.is_none() && *self.queries.lock().unwrap() > 0 {
+            if self.held == 0 {
+                self.gate.open();
+                notes.opened = Some(round);
+            } else {
+                self.held -= 1;
+            }
+        }
+        self.request.take().into_iter().collect()
+    }
+
+    fn closed(&self) -> bool {
+        self.finished
+    }
+
+    fn send(&mut self, outputs: Vec<StreamedOutput>, _load: Load) {
+        self.finished |= outputs.iter().any(|output| output.finish_reason.is_some());
+    }
+
+    fn reply(&mut self, _output: ControlOutput) {}
+}
+
+#[test]
+fn a_profile_keeps_the_rounds_that_only_advance_storage() {
+    // One rank with L3, run on this thread. Its request waits on its L3
+    // query, then on the get that follows, before the device sees it: in
+    // between, the loop's only work is the storage operations'.
+    const HELD: usize = 20;
+    let setup = Setup::default();
+    let config = loop_config(1, false, &setup);
+    let (mut mesh_listeners, addresses) = mesh_listeners(1);
+    let device = fake_device(Layout::Single, 0, &setup);
+    let plans = device.plans.clone();
+    let store = ScriptedStore {
+        landed: None,
+        gate: Gate::closed(),
+        queries: Arc::new(Mutex::new(0)),
+        gets: Arc::new(Mutex::new(0)),
+        probe: None,
+    };
+    let (queries, gets) = (store.queries.clone(), store.gets.clone());
+    let notes = Arc::new(Mutex::new(RoundNotes::default()));
+    let frontend = HeldQueryFrontend {
+        request: Some(EngineRequest::Add(Box::new(request("r", 65, budget(2))))),
+        gate: store.gate.clone(),
+        queries: queries.clone(),
+        plans: plans.clone(),
+        held: HELD,
+        finished: false,
+        notes: notes.clone(),
+    };
+    let spec = RankSpec {
+        rank: 0,
+        layout: Layout::Single,
+        tiers: Tiers::L3,
+        config,
+        setup,
+        mesh_listener: mesh_listeners.pop().unwrap(),
+        addresses,
+        scheduler_observer: None,
+    };
+
+    let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
+    profile::start();
+    drop(profile::span("marker"));
+    let outcome = run_rank(
+        spec,
+        device,
+        Some(store),
+        || frontend,
+        &AtomicBool::new(false),
+    );
+    let recording = profile::stop();
+    outcome.unwrap();
+    assert_eq!((*queries.lock().unwrap(), *gets.lock().unwrap()), (1, 1));
+
+    let notes = notes.lock().unwrap();
+    let opened = notes.opened.expect("the store held the query");
+    let (opened_ns, plans_before) = notes.starts[opened];
+    // The first round from then on that ran a plan on the device.
+    let device_round = (opened..notes.starts.len() - 1)
+        .find(|&round| notes.starts[round + 1].1 > plans_before)
+        .expect("the request reached the device");
+    let device_ns = notes.starts[device_round].0;
+    // Other tests share the process: count this thread's spans only.
+    let tid = recording
+        .spans
+        .iter()
+        .find(|span| span.name == "marker")
+        .unwrap()
+        .tid;
+    let kept_rounds = |within: &dyn Fn(i64, i64) -> bool| {
+        recording
+            .spans
+            .iter()
+            .filter(|span| {
+                span.tid == tid
+                    && span.name == "EventLoop::round"
+                    && within(span.begin_ns, span.end_ns)
+            })
+            .count()
+    };
+    // The rounds waiting on the query leave no spans, though each takes the
+    // replica's storage tick; a round taking the query's answer or starting
+    // the get does.
+    let waiting_ns = notes.starts[opened - HELD].0;
+    assert_eq!(
+        kept_rounds(&|begin, end| begin > waiting_ns && end < opened_ns),
+        0
+    );
+    assert!(
+        kept_rounds(&|_, end| end > opened_ns && end < device_ns) > 0,
+        "no round of the {} before the device's was kept",
+        device_round - opened
+    );
+}
+
+/// Read the real Prometheus files without involving a server or GPU.
+fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("directory", directory.to_str().unwrap())
+            .unwrap();
+        py.run(c"import glob, json\nfrom prometheus_client.mmap_dict import MmapedDict\nvalues = {json.loads(key)[1]: value for path in glob.glob(directory + '/gauge_*.db') for key, value, *_ in MmapedDict.read_all_values_from_file(path)}", Some(&globals), None).unwrap();
+        globals
+            .get_item("values")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap()
+    })
+}
+
+/// Histogram sample counts after the metrics adapter's real multiprocess export.
+fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("directory", directory.to_str().unwrap())
+            .unwrap();
+        py.run(c"from prometheus_client import CollectorRegistry, multiprocess\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry, path=directory)\nvalues = {sample.name: sample.value for metric in registry.collect() for sample in metric.samples if sample.name.endswith('_count')}", Some(&globals), None).unwrap();
+        globals
+            .get_item("values")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap()
+    })
+}
+
+#[test]
+fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
+    interpreter();
+    for (role, deferred_allocation) in [
+        (Role::Plain, false),
+        (Role::Prefill, false),
+        (Role::Prefill, true),
+        (Role::Decode, false),
+    ] {
+        for depth in [0, 1] {
+            let directory = std::env::temp_dir().join(format!(
+                "ts-control-metrics-{}-{role:?}-{depth}-{deferred_allocation}",
+                std::process::id()
+            ));
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                ready_routes: Vec::new(),
+                rooms: (0..12)
+                    .map(|room| {
+                        (
+                            room,
+                            WireRoom {
+                                decode_registered: true,
+                                preallocated: (role == Role::Prefill).then_some(room as i32 + 1),
+                                sent: (role == Role::Decode).then_some(1000),
+                                sent_by: if role == Role::Decode {
+                                    vec![0]
+                                } else {
+                                    Vec::new()
+                                },
+                                ..WireRoom::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            }));
+            let mut script = vec![Vec::new(); 80];
+            for row in 0..12 {
+                let rid = format!("metrics-{row}");
+                let request = if role == Role::Plain {
+                    request(&rid, 80, budget(4))
+                } else {
+                    disaggregated(&rid, row, 80, 4)
+                };
+                script[0].push(EngineRequest::Add(Box::new(request)));
+            }
+            let ranks = run_scripted(
+                Layout::Single,
+                depth,
+                Tiers::DeviceOnly,
+                Setup {
+                    metrics_dir: Some(directory.clone()),
+                    deferred_allocation,
+                    resident_requests: Some(if role == Role::Decode { 12 } else { 8 }),
+                    pd: (role != Role::Plain).then_some(Pd { role, wire }),
+                    ..Setup::default()
+                },
+                vec![script],
+                no_reaction,
+            );
+            assert_eq!(ranks[0].outcome, Ok(()));
+            assert_eq!(ranks[0].released.len(), 12);
+            assert!(ranks[0].forwards > 0);
+            let gauges = exported_gauges(&directory.join("0"));
+            for name in [
+                "num_requests_running",
+                "num_requests_waiting",
+                "num_requests_inflight",
+            ] {
+                assert_eq!(
+                    gauges[&format!("tokenspeed:{name}")],
+                    0.0,
+                    "{role:?}/{depth}/{name}"
+                );
+            }
+            let counts = exported_histogram_counts(&directory.join("0"));
+            for (name, expected) in [
+                (
+                    "pd_bootstrap_wait_seconds",
+                    role != Role::Plain && !deferred_allocation,
+                ),
+                (
+                    "pd_prefill_schedule_wait_seconds",
+                    role == Role::Prefill && !deferred_allocation,
+                ),
+                ("pd_prefill_dispatch_wait_seconds", role == Role::Prefill),
+                ("pd_prefill_time_seconds", role == Role::Prefill),
+                ("pd_prefill_kv_transfer_tail_seconds", role == Role::Prefill),
+                ("pd_decode_kv_reserve_wait_seconds", role == Role::Decode),
+                ("pd_decode_kv_arrival_wait_seconds", role == Role::Decode),
+                ("decode_ready_wait_seconds", role == Role::Decode),
+            ] {
+                assert_eq!(
+                    counts
+                        .get(&format!("tokenspeed:{name}_count"))
+                        .copied()
+                        .unwrap_or(0.0),
+                    if expected { 12.0 } else { 0.0 },
+                    "{role:?}/{depth}/{name}"
+                );
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+}
+
+#[test]
+fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
+    interpreter();
+    let directory = std::env::temp_dir().join(format!("ts-metrics-ready-{}", std::process::id()));
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ready_routes: Vec::new(),
+        rooms: (0..12)
+            .map(|room| {
+                (
+                    room,
+                    WireRoom {
+                        sent: Some(1000),
+                        sent_by: vec![0],
+                        ..WireRoom::default()
+                    },
+                )
+            })
+            .collect(),
+    }));
+    let mut script = vec![Vec::new(); 20];
+    script[0] = (0..12)
+        .map(|row| {
+            EngineRequest::Add(Box::new(disaggregated(
+                &format!("ready-{row}"),
+                row,
+                80,
+                100,
+            )))
+        })
+        .collect();
+    let ranks = run_scripted(
+        Layout::Single,
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            metrics_dir: Some(directory.clone()),
+            resident_requests: Some(12),
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire,
+            }),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    assert_eq!(ranks[0].outcome, Ok(()));
+    let gauges = exported_gauges(&directory.join("0"));
+    assert_eq!(gauges["tokenspeed:num_requests_running"], 8.0);
+    assert_eq!(gauges["tokenspeed:num_decode_ready_waiting_reqs"], 4.0);
+    assert_eq!(gauges["tokenspeed:num_requests_waiting"], 4.0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn scheduler_metrics_keep_paused_queues_current_without_a_forward() {
+    interpreter();
+    let directory = std::env::temp_dir().join(format!("ts-metrics-paused-{}", std::process::id()));
+    let mut script = vec![Vec::new(); 6];
+    script[0].push(EngineRequest::Add(Box::new(request(
+        "running",
+        16,
+        budget(100),
+    ))));
+    script[1].push(EngineRequest::Control(Box::new(pause("keep"))));
+    script[2].push(EngineRequest::Add(Box::new(request(
+        "paused",
+        16,
+        budget(100),
+    ))));
+    let ranks = run_scripted(
+        Layout::Single,
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            metrics_dir: Some(directory.clone()),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    assert_eq!(ranks[0].outcome, Ok(()));
+    let gauges = exported_gauges(&directory.join("0"));
+    assert_eq!(gauges["tokenspeed:num_requests_running"], 0.0);
+    assert_eq!(gauges["tokenspeed:num_requests_waiting"], 1.0);
+    assert_eq!(gauges["tokenspeed:num_requests_inflight"], 2.0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn scheduler_metrics_exclude_dp_idle_padding() {
+    interpreter();
+    let directory = std::env::temp_dir().join(format!("ts-metrics-dp-{}", std::process::id()));
+    let mut active = vec![Vec::new(); 20];
+    active[0].push(EngineRequest::Add(Box::new(request(
+        "active",
+        16,
+        budget(4),
+    ))));
+    let ranks = run_scripted(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            metrics_dir: Some(directory.clone()),
+            ..Setup::default()
+        },
+        vec![active, vec![Vec::new(); 20]],
+        no_reaction,
+    );
+    assert!(ranks[1].idle_forwards > 0);
+    assert_eq!(ranks[1].forwards, 0);
+    for (rank, outcome) in ranks.iter().enumerate() {
+        assert_eq!(outcome.outcome, Ok(()));
+        let gauges = exported_gauges(&directory.join(rank.to_string()));
+        assert_eq!(gauges["tokenspeed:num_requests_running"], 0.0);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+fn assert_room_conflict_409(outputs: &[StreamedOutput], rid: &str) {
+    let finals: Vec<_> = outputs
+        .iter()
+        .filter(|output| output.rid == rid && output.finish_reason.is_some())
+        .collect();
+    assert_eq!(finals.len(), 1, "{rid}: expected one final output");
+    assert_eq!(finals[0].finish_reason, Some("abort"));
+    assert_eq!(finals[0].completion_tokens, 0);
+    assert_eq!(
+        finals[0]
+            .finish_details
+            .as_ref()
+            .unwrap()
+            .get(&"status_code".to_owned()),
+        Some(&Value::from(409i64)),
+        "{rid}: expected a 409 refusal"
+    );
+}
+
+/// The final chunk of a client stream refused for its bootstrap room.
+fn assert_chunks_room_conflict_409(chunks: &[OutputChunk]) {
+    let last = chunks.last().expect("a final chunk");
+    assert!(tokens(chunks).is_empty());
+    assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+    let details = &last.finish_details.as_ref().unwrap().0;
+    let field = |key: &str| details.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    assert_eq!(field("status_code"), Some(&Value::from(409i64)));
+    assert!(matches!(
+        field("message"),
+        Some(Value::Str(message)) if message.starts_with("Bootstrap room")
+    ));
+}
+
+/// Wait until `room` on the wire satisfies `ready`.
+async fn wait_for_room(wire: &Arc<Mutex<Wire>>, room: u64, ready: impl Fn(&WireRoom) -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !wire.lock().unwrap().rooms.get(&room).is_some_and(&ready) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("room {room} never became ready"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_bootstrap_room_is_refused_with_409_while_active_and_reusable_after_retirement() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        for role in [Role::Decode, Role::Prefill] {
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                ..Wire::default()
+            }));
+            let engine = start_ranks_with(
+                layout,
+                1,
+                Tiers::DeviceOnly,
+                Setup {
+                    pd: Some(Pd {
+                        role,
+                        wire: wire.clone(),
+                    }),
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let original = engine
+                .client
+                .generate(disaggregated("orig", 42, 16, 3))
+                .await
+                .unwrap();
+            // The original is tracked by the transfer peer: Decode allocated
+            // its landing pages, Prefill registered and waits for them.
+            match role {
+                Role::Decode => wait_for_room(&wire, 42, |room| room.preallocated.is_some()).await,
+                _ => wait_for_room(&wire, 42, |_| true).await,
+            }
+
+            let refused = run(&engine.client, disaggregated("dup", 42, 16, 3)).await;
+            assert_chunks_room_conflict_409(&refused);
+
+            // Let the original finish on its untouched state.
+            {
+                let mut wire = wire.lock().unwrap();
+                let room = wire.rooms.get_mut(&42).unwrap();
+                match role {
+                    Role::Decode => {
+                        room.sent = Some(1000);
+                        room.sent_by = vec![0];
+                    }
+                    _ => room.preallocated = Some(0),
+                }
+            }
+            let original = collect(original).await;
+            let expected: &[i32] = match role {
+                Role::Decode => &[1000, 1001, 1002],
+                _ => &[1000],
+            };
+            assert_eq!(tokens(&original), expected, "{layout:?} {role:?}");
+            engine.settle().await;
+
+            // Healthy retirement frees the room for a fresh request.
+            wire.lock().unwrap().rooms.insert(
+                42,
+                match role {
+                    Role::Decode => WireRoom {
+                        sent: Some(1000),
+                        sent_by: vec![0],
+                        ..WireRoom::default()
+                    },
+                    _ => WireRoom {
+                        preallocated: Some(0),
+                        ..WireRoom::default()
+                    },
+                },
+            );
+            let reused = run(&engine.client, disaggregated("reused", 42, 16, 3)).await;
+            assert_eq!(tokens(&reused), expected, "{layout:?} {role:?}");
+            engine.settle().await;
+            for rank in 0..engine.ranks.len() {
+                let released: Vec<String> = engine
+                    .released_on(rank)
+                    .into_iter()
+                    .map(|(rid, _)| rid)
+                    .collect();
+                // The refused request never reached the data plane.
+                assert_eq!(released, ["orig", "reused"], "{layout:?} {role:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_bootstrap_room_is_refused_with_409_while_draining_until_stopped() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock()
+        .unwrap()
+        .rooms
+        .entry(77)
+        .or_default()
+        .hold_cancel = true;
+    let decode = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: wire.clone(),
+            }),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let stream = decode
+        .client
+        .generate(disaggregated("draining", 77, 20, 3))
+        .await
+        .unwrap();
+    wait_for_room(&wire, 77, |room| room.preallocated.is_some()).await;
+
+    // The failure ends the output while the held cancellation keeps
+    // `Stopped` back: the transfer peer still owns room 77.
+    wire.lock().unwrap().rooms.get_mut(&77).unwrap().fails = true;
+    let failed = collect(stream).await;
+    assert_eq!(
+        failed.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+
+    let refused = run(&decode.client, disaggregated("dup", 77, 20, 3)).await;
+    assert_chunks_room_conflict_409(&refused);
+
+    // Once the writers retire, the room is free again. Wait on `FlushCache`,
+    // which succeeds only once every rank's transfer peer retired `draining`.
+    wire.lock().unwrap().rooms.get_mut(&77).unwrap().hold_cancel = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if control(
+                &decode,
+                ControlRequest::FlushCache(FlushCacheReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                }),
+            )
+            .await
+                == [("FlushCacheReqOutput", true)]
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the draining transfer retired");
+    decode.settle().await;
+    wire.lock().unwrap().rooms.insert(
+        77,
+        WireRoom {
+            sent: Some(1000),
+            sent_by: vec![0],
+            ..WireRoom::default()
+        },
+    );
+    let reused = run(&decode.client, disaggregated("reused", 77, 20, 2)).await;
+    assert_eq!(tokens(&reused), [1000, 1001]);
+    decode.settle().await;
+    for rank in 0..decode.ranks.len() {
+        let released: Vec<String> = decode
+            .released_on(rank)
+            .into_iter()
+            .map(|(rid, _)| rid)
+            .collect();
+        assert_eq!(released, ["draining", "reused"]);
+    }
+}
+
+#[test]
+fn duplicate_bootstrap_room_is_refused_while_withheld_and_released_when_aborted() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock().unwrap().rooms.insert(
+        88,
+        WireRoom {
+            sent: Some(1000),
+            sent_by: vec![0],
+            ..WireRoom::default()
+        },
+    );
+    let mut script: Script = vec![Vec::new(); 30];
+    script[0] = vec![
+        EngineRequest::Control(Box::new(pause("freeze"))),
+        EngineRequest::Add(Box::new(disaggregated("withheld-orig", 88, 16, 3))),
+        EngineRequest::Add(Box::new(disaggregated("dup-same-round", 88, 16, 3))),
+    ];
+    // Arrives while `withheld-orig` sits in `withheld`, before `TransferPeer::register`.
+    script[1].push(EngineRequest::Add(Box::new(disaggregated(
+        "dup-while-withheld",
+        88,
+        16,
+        3,
+    ))));
+    // Aborting the withheld request and resuming drops its `RoomLease`.
+    script[2] = vec![
+        EngineRequest::Abort(vec!["withheld-orig".to_owned()]),
+        EngineRequest::Control(Box::new(resume())),
+    ];
+    script[4].push(EngineRequest::Add(Box::new(disaggregated(
+        "after-withheld-abort",
+        88,
+        16,
+        3,
+    ))));
+
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire,
+            }),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert!(!rank
+            .released
+            .iter()
+            .any(|(rid, _)| rid == "dup-same-round" || rid == "dup-while-withheld"));
+    }
+    assert_room_conflict_409(&ranks[0].outputs, "dup-same-round");
+    assert_room_conflict_409(&ranks[0].outputs, "dup-while-withheld");
+    assert_scripted_tokens(&ranks[0], "after-withheld-abort", 3);
+}
+
+#[test]
+fn duplicate_bootstrap_room_is_refused_while_epd_staged_and_released_on_epd_failure() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock().unwrap().rooms.insert(
+        91,
+        WireRoom {
+            preallocated: Some(0),
+            ..WireRoom::default()
+        },
+    );
+    let mut lost_epd = epd_request("lost-staged");
+    lost_epd.bootstrap_host = Some("127.0.0.1".to_owned());
+    lost_epd.bootstrap_port = Some(8998);
+    lost_epd.bootstrap_room = Some(91);
+
+    let mut script: Script = vec![Vec::new(); 25];
+    script[0] = vec![
+        EngineRequest::Add(Box::new(lost_epd)),
+        EngineRequest::Add(Box::new(disaggregated("dup-same-round", 91, 8, 2))),
+    ];
+    // `lost-staged` is still waiting in `staged` on round 1 before failing on round 2.
+    script[1].push(EngineRequest::Add(Box::new(disaggregated(
+        "dup-while-staged",
+        91,
+        8,
+        2,
+    ))));
+    // Once `lost-staged` fails EPD staging, its `RoomLease` is dropped and a
+    // fresh request can use room 91.
+    script[6].push(EngineRequest::Add(Box::new(disaggregated(
+        "after-epd-fail",
+        91,
+        8,
+        2,
+    ))));
+
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire,
+            }),
+            epd_receive_enabled: true,
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert!(!rank
+            .released
+            .iter()
+            .any(|(rid, _)| rid == "dup-same-round" || rid == "dup-while-staged"));
+    }
+    assert_room_conflict_409(&ranks[0].outputs, "dup-same-round");
+    assert_room_conflict_409(&ranks[0].outputs, "dup-while-staged");
+    assert_scripted_tokens(&ranks[0], "after-epd-fail", 1);
+}
+
+/// What a test's pool did, in order.
+#[derive(Debug, Clone, PartialEq)]
+enum PoolEvent {
+    /// One lookup request: the requests it asked about, and the plans the
+    /// device had run by then.
+    Lookup {
+        rids: Vec<String>,
+        plans: usize,
+    },
+    /// The write `op_id`, of this many blocks, was started, after the
+    /// device's `commits`-th forward was committed.
+    Wrote {
+        op_id: u32,
+        blocks: usize,
+        commits: usize,
+    },
+    /// A write was reported finished.
+    WriteDone,
+    Released(u64),
+    /// The proxy blocks of a round's answers were mapped to pool pages, this
+    /// many.
+    Mapped(usize),
+}
+
+/// A shared L2 pool as one rank sees it: the owner and the rank's client in
+/// one, scripted by the test.
+#[derive(Default)]
+struct FakePool {
+    /// How many of its prompt's full pages the pool holds, per request; a
+    /// request not named misses.
+    held: HashMap<String, usize>,
+    /// The owner answers no lookup request.
+    fail_lookups: bool,
+    /// Every write fails; the next poll reports it.
+    fail_writes: bool,
+    /// The client's ping to the owner fails once the device ran this many
+    /// plans; every poll from then on reports it.
+    ping_fails_after: Option<usize>,
+    /// Every load from the pool fails: the client holds the failure from
+    /// the plan that carries the load on.
+    fail_loads: bool,
+    /// The polls a write stays in flight before it is reported finished.
+    write_polls: usize,
+    /// Writes started and not reported, each with the polls it still waits.
+    writes: Vec<(usize, u32)>,
+    tickets: u64,
+    pages: i32,
+    log: Vec<PoolEvent>,
+}
+
+/// One rank's client of a [`FakePool`].
+struct FakePoolClient {
+    pool: Arc<Mutex<FakePool>>,
+    /// The rank's device: the plans it ran and the forwards committed.
+    plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    commits: Arc<Mutex<usize>>,
+}
+
+impl PoolClient for FakePoolClient {
+    fn lookup(
+        &mut self,
+        lookups: &[SharedL2LookupView],
+    ) -> Result<Vec<SharedL2AnswerView>, PoolError> {
+        let plans = self.plans.lock().unwrap().len();
+        let mut pool = self.pool.lock().unwrap();
+        if pool.fail_lookups {
+            return Err(PoolError("the owner did not answer the lookups".to_owned()));
+        }
+        pool.log.push(PoolEvent::Lookup {
+            rids: lookups
+                .iter()
+                .map(|lookup| lookup.request_id.clone())
+                .collect(),
+            plans,
+        });
+        let mut answers = Vec::new();
+        for lookup in lookups {
+            let hit = pool
+                .held
+                .get(&lookup.request_id)
+                .map_or(0, |held| *held.min(&lookup.prefix_hashes.len()));
+            if hit > 0 {
+                pool.tickets += 1;
+            }
+            let first_page = pool.pages;
+            pool.pages += hit as i32;
+            answers.push(SharedL2AnswerView {
+                request_id: lookup.request_id.clone(),
+                ticket: if hit > 0 { pool.tickets } else { 0 },
+                num_tokens: 16 * hit as i32,
+                kv_tokens: 16 * hit as i32,
+                tail_tokens: 0,
+                tail_hash: String::new(),
+                keys: lookup.prefix_hashes[..hit]
+                    .iter()
+                    .map(|hash| StorageKeyView {
+                        group_id: 0,
+                        content_hash: hash.clone(),
+                        page_offset: 0,
+                    })
+                    .collect(),
+                buckets: vec![0; hit],
+                pool_pages: (1..=hit as i32).map(|page| first_page + page).collect(),
+            });
+        }
+        Ok(answers)
+    }
+
+    fn poll_writes(&mut self) -> Result<Vec<u32>, PoolError> {
+        let plans = self.plans.lock().unwrap().len();
+        let mut pool = self.pool.lock().unwrap();
+        if pool.ping_fails_after.is_some_and(|after| plans >= after) {
+            return Err(PoolError("the owner did not answer a ping".to_owned()));
+        }
+        if let (true, Some((_, write))) = (pool.fail_writes, pool.writes.first()) {
+            return Err(PoolError(format!("pool write {write} failed")));
+        }
+        for (polls, _) in &mut pool.writes {
+            *polls = polls.saturating_sub(1);
+        }
+        let (finished, open) = std::mem::take(&mut pool.writes)
+            .into_iter()
+            .partition(|(polls, _)| *polls == 0);
+        pool.writes = open;
+        let finished: Vec<u32> = finished.into_iter().map(|(_, write)| write).collect();
+        for _ in &finished {
+            pool.log.push(PoolEvent::WriteDone);
+        }
+        Ok(finished)
+    }
+
+    fn map_proxy_blocks(&mut self, proxy_blocks: &[SharedL2ProxyBlockView]) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.log.push(PoolEvent::Mapped(proxy_blocks.len()));
+    }
+
+    fn submit(&mut self, ops: &[SharedL2OpView]) -> Result<(), PoolError> {
+        let commits = *self.commits.lock().unwrap();
+        let mut pool = self.pool.lock().unwrap();
+        for op in ops {
+            match op.kind {
+                SharedL2OpKind::Write => {
+                    let polls = pool.write_polls;
+                    pool.writes.push((polls, op.op_id));
+                    pool.log.push(PoolEvent::Wrote {
+                        op_id: op.op_id,
+                        blocks: op.keys.len(),
+                        commits,
+                    });
+                }
+                SharedL2OpKind::Release => pool.log.push(PoolEvent::Released(op.ticket)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_failure(&self) -> Result<(), PoolError> {
+        let loaded = self
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, ops)| ops.iter().any(|op| op.kind == CacheOpKind::LoadBack));
+        if loaded && self.pool.lock().unwrap().fail_loads {
+            return Err(PoolError("a load from the pool failed".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// A request whose prompt is `len` tokens from `first` on, so that prompts
+/// with different `first` share no prefix.
+fn add(rid: &str, first: i32, len: i32, max_new_tokens: i64) -> EngineRequest {
+    EngineRequest::Add(Box::new(TokenizedGenerateReqInput {
+        input_ids: Some((first..first + len).collect()),
+        stream: true,
+        ..TokenizedGenerateReqInput::new(rid, budget(max_new_tokens))
+    }))
+}
+
+/// Run one rank whose Host tier is the proxy of `pool` through `script`,
+/// its frontend reacting to outputs with `react`; returns what the rank
+/// left behind and what the pool did.
+fn run_with_pool(
+    pool: FakePool,
+    in_flight_depth: usize,
+    script: Script,
+    react: fn(&[StreamedOutput]) -> Vec<EngineRequest>,
+) -> (ScriptedRank, Vec<PoolEvent>) {
+    let pool = Arc::new(Mutex::new(pool));
+    let setup = Setup {
+        pool: Some(pool.clone()),
+        ..Setup::default()
+    };
+    let rank = run_scripted(
+        Layout::Single,
+        in_flight_depth,
+        Tiers::SharedL2,
+        setup,
+        vec![script],
+        react,
+    )
+    .remove(0);
+    let log = pool.lock().unwrap().log.clone();
+    (rank, log)
+}
+
+#[test]
+fn a_round_looks_up_its_new_prompts_in_one_request_before_its_plan() {
+    // A prompt the pool holds three pages of arrives once "first" has its
+    // fifth token: at the head of the round whose plan, the sixth the device
+    // runs, gives "first" its next one.
+    fn late_arrival(outputs: &[StreamedOutput]) -> Vec<EngineRequest> {
+        if outputs
+            .iter()
+            .any(|output| output.rid == "first" && output.output_ids.contains(&1004))
+        {
+            vec![add("late", 5000, 64, 2)]
+        } else {
+            Vec::new()
+        }
+    }
+    let mut script: Script = vec![Vec::new(); 40];
+    script[0] = vec![add("first", 1, 64, 30), add("second", 1000, 64, 30)];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            held: HashMap::from([("late".to_owned(), 3)]),
+            ..FakePool::default()
+        },
+        0,
+        script,
+        late_arrival,
+    );
+    // The prompts a round took in are asked about together, in one request,
+    // before the round's plan: no plan ran between a prompt's arrival and
+    // its lookup.
+    let lookups: Vec<_> = log
+        .iter()
+        .filter_map(|event| match event {
+            PoolEvent::Lookup { rids, plans } => Some((rids.clone(), *plans)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lookups,
+        [
+            (vec!["first".to_owned(), "second".to_owned()], 0),
+            (vec!["late".to_owned()], 5)
+        ],
+        "{log:?}"
+    );
+    // The plan built after each lookup returned ran its prompts, with the
+    // answers: the late one in the plan of the round it arrived in, behind
+    // the pages the pool holds.
+    assert_eq!(
+        rank.prefixes,
+        [
+            (0, "first".to_owned(), 0),
+            (0, "second".to_owned(), 0),
+            (5, "late".to_owned(), 48),
+        ]
+    );
+    for (rid, count) in [("first", 30), ("second", 30), ("late", 2)] {
+        assert_scripted_tokens(&rank, rid, count);
+    }
+}
+
+#[test]
+fn metadata_demotion_ack_precedes_the_next_forward() {
+    for depth in [0, 1] {
+        let setup = Setup::default();
+        let (mut listeners, addresses) = mesh_listeners(1);
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let mut device = fake_device(Layout::Single, 0, &setup);
+        let plans = device.plans.clone();
+        device.required_demote_ack = Some(replies.clone());
+        let mut script: Script = vec![Vec::new(); 10];
+        script[0] = vec![
+            EngineRequest::Control(Box::new(ControlRequest::DemoteSessions(
+                ts_wire::control::DemoteSessionsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    session_ids: vec!["finished".into()],
+                    ended: true,
+                },
+            ))),
+            EngineRequest::Control(Box::new(ControlRequest::DemoteCacheGroups(
+                ts_wire::control::DemoteCacheGroupsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    cache_group_ids: vec!["finished".into()],
+                    ended: true,
+                },
+            ))),
+            EngineRequest::Add(Box::new(request("next", 16, budget(3)))),
+        ];
+        let frontend = ScriptedFrontend {
+            input: None,
+            script: script.into(),
+            react: no_reaction,
+            reacted: Vec::new(),
+            replies: replies.clone(),
+            finished: Arc::new(Mutex::new(Vec::new())),
+            outputs: Arc::new(Mutex::new(Vec::new())),
+        };
+        let spec = RankSpec {
+            rank: 0,
+            layout: Layout::Single,
+            tiers: Tiers::DeviceOnly,
+            config: loop_config(depth, false, &setup),
+            setup,
+            mesh_listener: listeners.pop().unwrap(),
+            addresses,
+            scheduler_observer: None,
+        };
+        run_rank(spec, device, None, || frontend, &AtomicBool::new(false)).unwrap();
+        assert!(!plans.lock().unwrap().is_empty());
+        assert_eq!(replies.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn a_failed_lookup_stops_the_engine_and_plans_nothing_for_its_prompt() {
+    let mut script: Script = vec![Vec::new(); 20];
+    script[0] = vec![add("asked", 1, 64, 2)];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            fail_lookups: true,
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    // The pool's failure is the engine's: no miss stands in for the answer.
+    let error = rank.outcome.unwrap_err();
+    assert!(
+        error.contains("the owner did not answer the lookups"),
+        "{error}"
+    );
+    assert_eq!((rank.forwards, &rank.prefixes[..]), (0, &[][..]));
+    assert!(rank.outputs.is_empty() && log.is_empty());
+}
+
+#[test]
+fn a_failed_pool_write_stops_the_engine() {
+    let mut script: Script = vec![Vec::new(); 20];
+    script[0] = vec![add("writer", 1, 64, 2)];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            fail_writes: true,
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    // The write of the pages the prompt published failed: the poll that
+    // reports it ends serving, and the write is not dropped.
+    let error = rank.outcome.unwrap_err();
+    let [.., PoolEvent::Wrote {
+        op_id, blocks: 4, ..
+    }] = &log[..]
+    else {
+        panic!("{log:?}");
+    };
+    assert!(
+        error.contains(&format!("pool write {op_id} failed")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_failed_pool_load_fails_the_commit_of_the_forward_it_let_go() {
+    // The prompt's first plan loads its hit from the pool and computes the
+    // rest. The load fails and lets the forward go over pages it never
+    // filled: the client holds the failure, and the commit of that forward
+    // ends serving before its token is streamed.
+    let mut script: Script = vec![Vec::new(); 20];
+    script[0] = vec![add("hit", 1, 64, 4)];
+    let failing = || FakePool {
+        held: HashMap::from([("hit".to_owned(), 3)]),
+        fail_loads: true,
+        ..FakePool::default()
+    };
+    let (rank, log) = run_with_pool(failing(), 0, script, no_reaction);
+    let error = rank.outcome.unwrap_err();
+    assert!(error.contains("a load from the pool failed"), "{error}");
+    assert_eq!(
+        (rank.forwards, &rank.cache_ops[..]),
+        (1, &[CacheOpKind::LoadBack][..])
+    );
+    assert!(rank.outputs.is_empty(), "{:?}", rank.outputs);
+    assert!(log.contains(&PoolEvent::Mapped(3)), "{log:?}");
+
+    // One forward ahead of its commit, and a prompt of three chunks: the
+    // second plan carries the write of the pages the first forward computed,
+    // which waits for that forward's commit. The commit ends serving, and
+    // the write never starts.
+    let mut script: Script = vec![Vec::new(); 20];
+    script[0] = vec![add("hit", 1, 2 * MAX_SCHEDULED_TOKENS as i32 + 64, 4)];
+    let (rank, log) = run_with_pool(failing(), 1, script, no_reaction);
+    let error = rank.outcome.unwrap_err();
+    assert!(error.contains("a load from the pool failed"), "{error}");
+    assert_eq!(rank.forwards, 2, "{log:?}");
+    assert!(
+        !log.iter()
+            .any(|event| matches!(event, PoolEvent::Wrote { .. })),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_failure_the_client_stored_stops_the_engine_with_no_write_in_flight() {
+    // An idle rank, which never sent the pool anything: the poll at the head
+    // of its round reads the failed ping.
+    let (idle, log) = run_with_pool(
+        FakePool {
+            ping_fails_after: Some(0),
+            ..FakePool::default()
+        },
+        0,
+        vec![Vec::new(); 20],
+        no_reaction,
+    );
+    let error = idle.outcome.unwrap_err();
+    assert!(error.contains("the owner did not answer a ping"), "{error}");
+    assert!(log.is_empty(), "{log:?}");
+
+    // A rank that only decodes: the write of the prompt's pages finished
+    // long before the ping fails, and the next page is not full yet. The
+    // round after the eighth plan stops the engine, with eight tokens out.
+    let mut script: Script = vec![Vec::new(); 40];
+    script[0] = vec![add("decoding", 1, 64, 30)];
+    let (decoding, log) = run_with_pool(
+        FakePool {
+            ping_fails_after: Some(8),
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    let error = decoding.outcome.unwrap_err();
+    assert!(error.contains("the owner did not answer a ping"), "{error}");
+    assert_eq!(decoding.forwards, 8, "{log:?}");
+    assert!(
+        matches!(log[..], [.., PoolEvent::Wrote { .. }, PoolEvent::WriteDone]),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_pool_miss_computes_its_prompt_as_without_a_pool() {
+    let mut script: Script = vec![Vec::new(); 12];
+    script[0] = vec![add("miss", 1, 64, 4)];
+    let (with_pool, log) = run_with_pool(FakePool::default(), 0, script.clone(), no_reaction);
+    let without = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup::default(),
+        vec![script],
+        no_reaction,
+    )
+    .remove(0);
+    // The pool was asked and holds nothing of the prompt: no page is mapped
+    // or loaded, and the prompt runs through the same plans as on a rank
+    // without a pool.
+    assert_eq!(
+        log[0],
+        PoolEvent::Lookup {
+            rids: vec!["miss".to_owned()],
+            plans: 0
+        }
+    );
+    assert!(
+        !log.iter()
+            .any(|event| matches!(event, PoolEvent::Mapped(1..) | PoolEvent::Released(_))),
+        "{log:?}"
+    );
+    assert_eq!(with_pool.prefixes, [(0, "miss".to_owned(), 0)]);
+    assert_eq!(with_pool.prefixes, without.prefixes);
+    assert_eq!(with_pool.forwards, without.forwards);
+    assert_eq!(
+        (&with_pool.cache_ops[..], &without.cache_ops[..]),
+        (&[][..], &[][..])
+    );
+    for rank in [&with_pool, &without] {
+        assert_scripted_tokens(rank, "miss", 4);
+    }
+}
+
+#[test]
+fn a_pool_hit_loads_its_prefix_and_releases_its_ticket() {
+    let mut script: Script = vec![Vec::new(); 12];
+    script[0] = vec![add("hit", 1, 64, 2)];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            held: HashMap::from([("hit".to_owned(), 3)]),
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    // The prompt resumes behind the three pages the pool holds, which a
+    // load-back reads through the proxy blocks the client was told of; the
+    // load-back's acknowledgment lets go of them, and of the ticket.
+    assert_eq!(rank.prefixes, [(0, "hit".to_owned(), 48)]);
+    assert_eq!(rank.cache_ops, [CacheOpKind::LoadBack]);
+    assert!(log.contains(&PoolEvent::Mapped(3)), "{log:?}");
+    assert!(log.contains(&PoolEvent::Released(1)), "{log:?}");
+    assert_scripted_tokens(&rank, "hit", 2);
+}
+
+#[test]
+fn a_pool_write_pins_its_blocks_until_the_client_reports_it_even_while_frozen() {
+    let flush = || {
+        EngineRequest::Control(Box::new(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })))
+    };
+    let mut script: Script = vec![Vec::new(); 34];
+    script[0] = vec![add("writer", 1, 64, 2)];
+    // The request is gone, but what it published is on its way to the pool:
+    // a flush cannot drop the blocks the write reads.
+    script[8] = vec![EngineRequest::Control(Box::new(pause("keep"))), flush()];
+    // The frozen rounds took the write's completion to the scheduler.
+    script[28] = vec![flush()];
+    script[30] = vec![EngineRequest::Control(Box::new(resume()))];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            write_polls: 16,
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    assert_eq!(
+        outcome(rank.replies.clone()),
+        [
+            ("PauseSchedulerReqOutput", true),
+            ("FlushCacheReqOutput", false),
+            ("FlushCacheReqOutput", true),
+            ("ResumeSchedulerReqOutput", true),
+        ]
+    );
+    // The writes carried the pages the prompt published and the partial
+    // page its finish published, and both were reported.
+    let wrote: Vec<usize> = log
+        .iter()
+        .filter_map(|event| match event {
+            PoolEvent::Wrote { blocks, .. } => Some(*blocks),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wrote, [4, 1], "{log:?}");
+    assert_eq!(
+        log.iter()
+            .filter(|event| **event == PoolEvent::WriteDone)
+            .count(),
+        2
+    );
+    assert_scripted_tokens(&rank, "writer", 2);
+}
+
+#[test]
+fn a_pool_command_planned_while_paused_reaches_the_client() {
+    // The prompt's hit is loaded by its first plan. The device acknowledges
+    // the load-back eight polls later, long after the pause of the third
+    // round: the plan that drops the hit's proxy blocks, and so releases the
+    // owner's ticket, is a frozen round's.
+    let mut script: Script = vec![Vec::new(); 30];
+    script[0] = vec![add("hit", 1, 64, 2)];
+    script[2] = vec![EngineRequest::Control(Box::new(pause("keep")))];
+    let pool = Arc::new(Mutex::new(FakePool {
+        held: HashMap::from([("hit".to_owned(), 3)]),
+        ..FakePool::default()
+    }));
+    let setup = Setup {
+        pool: Some(pool.clone()),
+        cache_ack_polls: Some(|_| 8),
+        ..Setup::default()
+    };
+    let rank = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::SharedL2,
+        setup,
+        vec![script],
+        no_reaction,
+    )
+    .remove(0);
+    let log = pool.lock().unwrap().log.clone();
+    assert_eq!(
+        outcome(rank.replies.clone()),
+        [("PauseSchedulerReqOutput", true)]
+    );
+    // The request ran its two forwards before the pause, and no forward ran
+    // after it.
+    assert_scripted_tokens(&rank, "hit", 2);
+    assert_eq!(rank.forwards, 2);
+    assert_eq!(rank.cache_ops, [CacheOpKind::LoadBack]);
+    // The frozen round's release reached the client: the engine never
+    // resumed.
+    assert!(log.contains(&PoolEvent::Released(1)), "{log:?}");
+}
+
+#[test]
+fn a_pool_write_starts_only_once_the_forward_that_fills_its_blocks_landed() {
+    // One forward ahead of its commit, and a prompt of three chunks: the
+    // plan that carries the write of a chunk's pages is made while the
+    // forward that computes them is still on the device.
+    let mut script: Script = vec![Vec::new(); 20];
+    script[0] = vec![add("writer", 1, 2 * MAX_SCHEDULED_TOKENS as i32 + 64, 4)];
+    let (rank, log) = run_with_pool(FakePool::default(), 1, script, no_reaction);
+    let started: Vec<(usize, usize)> = log
+        .iter()
+        .filter_map(|event| match event {
+            PoolEvent::Wrote {
+                blocks, commits, ..
+            } => Some((*blocks, *commits)),
+            _ => None,
+        })
+        .collect();
+    // The client reads the Device blocks at once, beside the device's
+    // streams. Each chunk's pages go in a write of their own, in the plan
+    // after the chunk's: the client got the k-th write only once the k-th
+    // forward was committed, not merely the first.
+    assert_eq!(
+        started
+            .iter()
+            .map(|(blocks, _)| *blocks)
+            .collect::<Vec<_>>()[..3],
+        [16, 16, 4],
+        "{log:?}"
+    );
+    for (write, (_, commits)) in started.iter().enumerate() {
+        assert!(*commits > write, "write {write}: {log:?}");
+    }
+    assert_scripted_tokens(&rank, "writer", 4);
+}
+
+#[test]
+fn with_a_pool_weight_loads_and_forward_reloads_are_refused_as_they_arrive() {
+    let reload = ControlRequest::ReloadForward(ReloadForwardReqInput {
+        rid: None,
+        http_worker_ipc: None,
+        mode: "abort".to_owned(),
+        modules: None,
+        id: Some("pool".to_owned()),
+        timeout_s: None,
+    });
+    let mut script: Script = vec![Vec::new(); 50];
+    script[0] = vec![add("running", 1, 64, 30)];
+    script[3] = vec![EngineRequest::Control(Box::new(reload))];
+    script[40] = vec![EngineRequest::Control(Box::new(disk_load()))];
+    script[42] = vec![add("again", 1, 64, 2)];
+    let (rank, _) = run_with_pool(FakePool::default(), 0, script, no_reaction);
+    assert_eq!(
+        outcome(rank.replies.clone()),
+        [
+            ("ReloadForwardReqOutput", false),
+            ("UpdateWeightFromDiskReqOutput", false),
+        ]
+    );
+    for reply in &rank.replies {
+        let message = match reply {
+            ControlOutput::ReloadForward(reply) => &reply.message,
+            ControlOutput::UpdateWeightFromDisk(reply) => &reply.message,
+            other => panic!("unexpected {}", other.tag()),
+        };
+        assert!(message.contains("shared L2 pool"), "{message}");
+    }
+    // Neither drained nor flushed anything: the abort-mode reload left the
+    // running request alone, and the same prompt still resumes behind its
+    // pages on the Device.
+    assert_scripted_tokens(&rank, "running", 30);
+    assert!(rank
+        .prefixes
+        .iter()
+        .any(|(_, rid, prefix)| rid == "again" && *prefix == 48));
+    assert_scripted_tokens(&rank, "again", 2);
+}
+
+#[path = "serving/test_epd_retirement.rs"]
+mod test_epd_retirement;
+
+#[path = "serving/test_epd_encode_pools.rs"]
+mod test_epd_encode_pools;
+
+#[test]
+fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Dp(2)] {
+        let (_, _, engines) = layout.sizes();
+        let mut script: Script = vec![Vec::new(); 3];
+        script[0] = vec![
+            EngineRequest::Control(Box::new(ControlRequest::DemoteSessions(
+                ts_wire::control::DemoteSessionsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    session_ids: vec!["ended".into()],
+                    ended: true,
+                },
+            ))),
+            EngineRequest::Control(Box::new(ControlRequest::DemoteCacheGroups(
+                ts_wire::control::DemoteCacheGroupsReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                    cache_group_ids: vec!["ended".into()],
+                    ended: true,
+                },
+            ))),
+        ];
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script; engines],
+            no_reaction,
+        );
+        let mut owners = 0;
+        for rank in ranks {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(rank.forwards, 0);
+            if !rank.replies.is_empty() {
+                owners += 1;
+                assert!(matches!(&rank.replies[0], ControlOutput::DemoteSessions(r) if r.success));
+                assert!(
+                    matches!(&rank.replies[1], ControlOutput::DemoteCacheGroups(r) if r.success)
+                );
+                assert_eq!(rank.replies.len(), 2);
+            }
+        }
+        assert_eq!(owners, engines);
+    }
 }

@@ -30,11 +30,6 @@ FLASH_MLA_PAGE_SIZE = 64
 # (block-split FP8 payload + FP32 scales).
 DSA_SPARSE_PAGE_SIZE = 64
 
-# DeepSeek V4 kernels consume compressed-KV pages spanning this many raw
-# tokens (256 / compress_ratio rows per page). The V4 cache spec and the
-# model's default prefix granularity both derive from it.
-DEEPSEEK_V4_PAGE_SIZE = 256
-
 # V4.1 FlatKV has 64-row global pages: raw spans are 128 (ratio 2) and
 # 64 (ratio 1). SWA remains a separate 64-token page address domain.
 DEEPSEEK_V41_SWA_PAGE_SIZE = 64
@@ -54,6 +49,10 @@ MLA_PAGE_SIZE = 64
 # kernel constraint, not a chosen default.
 MSA_PAGE_SIZE = 128
 TRTLLM_MHA_PAGE_SIZE = 64
+
+# The gfx950 Gluon MHA decode kernels (tokenspeed_kernel/ops/attention/mha/
+# gluon.py: page_size {64}) stream one 64-token page per tile.
+GLUON_MHA_DECODE_PAGE_SIZE = 64
 
 # Constrained kernels: default within the supported set.
 TRTLLM_MLA_DEFAULT_PAGE_SIZE = 64

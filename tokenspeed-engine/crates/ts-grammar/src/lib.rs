@@ -27,11 +27,17 @@
 
 #![allow(unsafe_code)]
 
+pub mod json_guard;
 pub mod table;
+mod thinking_budget;
 
-use std::fmt;
+use std::{fmt, sync::Arc};
+
+pub use json_guard::{string_steps_of, JsonStringGuard};
 
 use cxx::UniquePtr;
+
+use thinking_budget::ThinkingBudget;
 
 #[cxx::bridge(namespace = "ts_grammar")]
 mod ffi {
@@ -135,7 +141,11 @@ pub enum GrammarKind {
 
 /// Compiles grammars against one vocabulary. Compiles may run on several
 /// threads at once: xgrammar's compiler guards its own state.
-pub struct Compiler(UniquePtr<ffi::Compiler>);
+pub struct Compiler(
+    UniquePtr<ffi::Compiler>,
+    /// The vocabulary's size, which a framed answer's guard must cover.
+    i32,
+);
 
 // SAFETY: see the type's documentation.
 unsafe impl Send for Compiler {}
@@ -146,7 +156,10 @@ impl Compiler {
     /// A compiler using up to `max_threads` threads per compile, with
     /// xgrammar's own cache off.
     pub fn new(info: &TokenizerInfo, max_threads: i32) -> Result<Self, Error> {
-        Ok(Self(ffi::new_compiler(&info.0, max_threads)?))
+        Ok(Self(
+            ffi::new_compiler(&info.0, max_threads)?,
+            info.vocab_size(),
+        ))
     }
 
     /// Compile one grammar. `any_whitespace` applies to JSON schemas.
@@ -162,12 +175,39 @@ impl Compiler {
             GrammarKind::Ebnf => ffi::compile_ebnf(&self.0, source),
             GrammarKind::StructuralTag => ffi::compile_structural_tag(&self.0, source),
         }?;
-        Ok(CompiledGrammar(compiled))
+        Ok(CompiledGrammar(compiled, None))
+    }
+
+    /// The grammar of a framed JSON answer, a structural tag: its matchers
+    /// keep protocol tokens out of JSON strings (`guard`, which must
+    /// cover the compiler's vocabulary). `starts_in_json` when the grammar
+    /// starts inside the answer's payload.
+    pub fn compile_framed_answer(
+        &self,
+        tag: &str,
+        starts_in_json: bool,
+        guard: Arc<JsonStringGuard>,
+    ) -> Result<CompiledGrammar, Error> {
+        if guard.vocab_size() != self.1 as usize {
+            return Err(Error(format!(
+                "the JSON string guard covers {} tokens but the tokenizer info {}",
+                guard.vocab_size(),
+                self.1
+            )));
+        }
+        Ok(CompiledGrammar(
+            ffi::compile_structural_tag(&self.0, tag)?,
+            Some(json_guard::Guard::new(guard, starts_in_json)),
+        ))
     }
 }
 
 /// A compiled grammar; matchers share it.
-pub struct CompiledGrammar(UniquePtr<ffi::Compiled>);
+pub struct CompiledGrammar(
+    UniquePtr<ffi::Compiled>,
+    /// The guard its matchers start with.
+    Option<json_guard::Guard>,
+);
 
 // SAFETY: a compiled grammar is immutable; matchers only read it.
 unsafe impl Send for CompiledGrammar {}
@@ -182,23 +222,49 @@ impl CompiledGrammar {
 
     /// A fresh matcher at the grammar's start.
     pub fn matcher(&self, max_rollback_tokens: i32) -> Result<Matcher, Error> {
-        Ok(Matcher(ffi::new_matcher(&self.0, max_rollback_tokens)?))
+        Ok(Matcher(Kind::Grammar(
+            ffi::new_matcher(&self.0, max_rollback_tokens)?,
+            self.1.clone(),
+        )))
     }
 }
 
-/// One request's progress through its grammar. Not thread-safe: callers
-/// serialize access.
-pub struct Matcher(UniquePtr<ffi::Matcher>);
+/// What a matcher follows.
+enum Kind {
+    /// An xgrammar grammar, with the guard of a framed JSON answer.
+    Grammar(UniquePtr<ffi::Matcher>, Option<json_guard::Guard>),
+    /// A thinking budget.
+    Thinking(ThinkingBudget),
+}
+
+/// One request's progress through its grammar or thinking budget. Not
+/// thread-safe: callers serialize access.
+pub struct Matcher(Kind);
 
 // SAFETY: a matcher has no thread affinity; access is serialized by its
 // owner.
 unsafe impl Send for Matcher {}
 
 impl Matcher {
+    /// Holds a thinking block to `limit` tokens, then allows only `close`.
+    /// `implicit_close`, a token sequence, also ends the block but is never
+    /// forced.
+    pub fn thinking_budget(close: i32, implicit_close: &[i32], limit: u64) -> Result<Self, Error> {
+        Ok(Self(Kind::Thinking(ThinkingBudget::new(
+            close,
+            implicit_close.to_vec(),
+            limit,
+        )?)))
+    }
+
     /// Advance by one token; `false` if the grammar rejects it, leaving
     /// the matcher as it was.
     pub fn accept_token(&mut self, token: i32) -> bool {
-        ffi::matcher_accept_token(self.0.pin_mut(), token)
+        match &mut self.0 {
+            Kind::Grammar(matcher, Some(guard)) => guard.accept_token(matcher.pin_mut(), token),
+            Kind::Grammar(matcher, None) => ffi::matcher_accept_token(matcher.pin_mut(), token),
+            Kind::Thinking(budget) => budget.accept_token(token),
+        }
     }
 
     /// Write the tokens allowed next into row `row` of a `[rows, width]`
@@ -214,13 +280,22 @@ impl Matcher {
         width: i64,
         row: i32,
     ) -> Result<(), Error> {
-        Ok(ffi::matcher_fill_bitmask(
-            self.0.pin_mut(),
-            data,
-            rows,
-            width,
-            row,
-        )?)
+        match &mut self.0 {
+            Kind::Grammar(matcher, Some(guard)) => {
+                guard.fill_bitmask(matcher.pin_mut(), data, rows, width, row)
+            }
+            Kind::Grammar(matcher, None) => Ok(ffi::matcher_fill_bitmask(
+                matcher.pin_mut(),
+                data,
+                rows,
+                width,
+                row,
+            )?),
+            // SAFETY: the caller's contract.
+            Kind::Thinking(budget) => unsafe {
+                budget.fill_bitmask(data, rows, width, i64::from(row))
+            },
+        }
     }
 
     /// Fill one bitmask row per draft-tree node: row `k` holds the tokens
@@ -239,28 +314,46 @@ impl Matcher {
         bitmask: usize,
         width: i64,
     ) -> Result<(), Error> {
-        Ok(ffi::matcher_traverse_draft_tree(
-            self.0.pin_mut(),
-            next_node,
-            next_sibling,
-            draft_tokens,
-            bitmask,
-            width,
-        )?)
+        if let Kind::Grammar(matcher, None) = &mut self.0 {
+            return Ok(ffi::matcher_traverse_draft_tree(
+                matcher.pin_mut(),
+                next_node,
+                next_sibling,
+                draft_tokens,
+                bitmask,
+                width,
+            )?);
+        }
+        // xgrammar's walk cannot consult a guard or a budget.
+        json_guard::traverse_draft_tree(self, next_node, next_sibling, draft_tokens, bitmask, width)
     }
 
     /// Undo the last `num_tokens` accepted tokens.
     pub fn rollback(&mut self, num_tokens: i32) -> Result<(), Error> {
-        Ok(ffi::matcher_rollback(self.0.pin_mut(), num_tokens)?)
+        match &mut self.0 {
+            Kind::Grammar(matcher, Some(guard)) => guard.rollback(matcher.pin_mut(), num_tokens),
+            Kind::Grammar(matcher, None) => {
+                Ok(ffi::matcher_rollback(matcher.pin_mut(), num_tokens)?)
+            }
+            Kind::Thinking(budget) => budget.rollback(
+                u64::try_from(num_tokens).map_err(|_| Error("a negative rollback".into()))?,
+            ),
+        }
     }
 
-    /// The grammar accepted its stop token.
+    /// The grammar accepted its stop token. A thinking budget never ends.
     pub fn is_terminated(&self) -> bool {
-        ffi::matcher_is_terminated(&self.0)
+        match &self.0 {
+            Kind::Grammar(matcher, _) => ffi::matcher_is_terminated(matcher),
+            Kind::Thinking(_) => false,
+        }
     }
 
-    /// The tokens that end the grammar.
+    /// The tokens that end the grammar; none for a thinking budget.
     pub fn stop_token_ids(&self) -> Vec<i32> {
-        ffi::matcher_stop_token_ids(&self.0)
+        match &self.0 {
+            Kind::Grammar(matcher, _) => ffi::matcher_stop_token_ids(matcher),
+            Kind::Thinking(_) => Vec::new(),
+        }
     }
 }

@@ -24,9 +24,10 @@ import math
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.numerics.torch.embedding import rotate
 from tokenspeed_kernel.numerics.torch.quantization import (
-    quantize_fp8_groups,
+    dequantize_fp8_blocks,
+    dequantize_fp8_groups,
+    unpack_ue8m0_words,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -61,6 +62,14 @@ _MXFP8_UE8M0_1X32_SCALE = ScaleFormat(
 _MXFP8_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "mxfp8", {fp8_dtype}, scale=_FP8_BLOCK_SCALE
 ) | format_signatures(("a", "b"), "mxfp8", {fp8_dtype}, scale=_MXFP8_UE8M0_1X32_SCALE)
+_MXFP8_PACKED_UE8M0_FORMAT_SIGNATURES = format_signatures(
+    ("a", "b"),
+    "mxfp8",
+    {fp8_dtype},
+    scale=ScaleFormat(
+        storage_dtype=torch.int32, granularity="block", block_shape=(128, 128)
+    ),
+)
 _FP8_TENSOR_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "scaled-fp8", {fp8_dtype}, scale=_FP8_TENSOR_SCALE
 )
@@ -70,13 +79,6 @@ _FP8_SCALED_BMM_FORMAT_SIGNATURES = _FP8_TENSOR_FORMAT_SIGNATURES | format_signa
 _DENSE_GEMM_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "dense", {torch.bfloat16, torch.float16, torch.float32}
 )
-
-
-def _dequant_scales(scales: torch.Tensor) -> torch.Tensor:
-    if scales.dtype == torch.uint8:
-        # ue8m0: biased power-of-two exponent bytes.
-        return torch.exp2(scales.float() - 127.0)
-    return scales.float()
 
 
 def _as_baddbmm_alpha(alpha: torch.Tensor | float | int | None) -> float | int:
@@ -120,7 +122,7 @@ def _reference_mxfp8_quantize(
     "mm",
     name="torch_mm_fp8_blockscale",
     solution="torch",
-    signatures=_MXFP8_FORMAT_SIGNATURES,
+    signatures=_MXFP8_FORMAT_SIGNATURES | _MXFP8_PACKED_UE8M0_FORMAT_SIGNATURES,
     traits={},
     priority=Priority.PORTABLE + 2,
 )
@@ -147,6 +149,11 @@ def torch_mm_fp8_blockscale(
 
     block_n, block_k = block_size
     k_tiles = math.ceil(K / block_k)
+    if A_scales.dtype == torch.int32:
+        A_scales = unpack_ue8m0_words(A_scales, k_tiles)
+    if B_scales.dtype == torch.int32:
+        B_scales = unpack_ue8m0_words(B_scales, k_tiles)
+        block_n = 1
     n_tiles = math.ceil(N / block_n)
     assert A_scales.shape == (M, k_tiles), (
         f"A_scales shape mismatch: expected {(M, k_tiles)}, "
@@ -157,13 +164,10 @@ def torch_mm_fp8_blockscale(
         f"got {tuple(B_scales.shape)}"
     )
 
-    A_scaled = _dequant_scales(A_scales).repeat_interleave(block_k, dim=1)[:, :K]
-    B_scaled = (
-        _dequant_scales(B_scales)
-        .repeat_interleave(block_n, dim=0)
-        .repeat_interleave(block_k, dim=1)[:N, :K]
+    output = (
+        dequantize_fp8_groups(A, A_scales, block_k)
+        @ dequantize_fp8_blocks(B, B_scales, block_n, block_k).T
     )
-    output = (A.float() * A_scaled) @ (B.float() * B_scaled).T
 
     if alpha is not None:
         output = output * alpha.float()
@@ -291,6 +295,18 @@ def torch_mm(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if out_dtype == torch.float32 and A.dtype in (torch.bfloat16, torch.float16):
+        # Widen the accumulator, not a rounded result; CPU mm lacks out_dtype.
+        if A.is_cuda:
+            output = torch.mm(A, B.T, out_dtype=out_dtype, out=out)
+        else:
+            output = torch.mm(A.float(), B.T.float(), out=out)
+        if alpha is not None:
+            output.mul_(alpha.float())
+        if bias is not None:
+            output.add_(bias.float())
+        return output
+
     if out is not None:
         if out_dtype != A.dtype:
             raise ValueError(
@@ -547,10 +563,11 @@ def torch_grouped_bf16_projection(
     x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None
 ) -> torch.Tensor:
     """Preserve the original batched projection and its BF16 rounding."""
-    result = torch.einsum("tgd,grd->tgr", x, weight)
     if out is None:
-        return result
-    out.copy_(result)
+        out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
+    # Token-major rows flatten as a view; out= rejects inputs that need grad.
+    with torch.no_grad():
+        torch.bmm(x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1))
     return out
 
 
@@ -627,66 +644,3 @@ def torch_simt_gemm_fp32(
         out.copy_(total)
         return out
     return total.to(device)
-
-
-@register_kernel(
-    "gemm",
-    "dsv4_grouped_output_projection",
-    name="torch_dsv4_grouped_output_projection",
-    solution="torch",
-    signatures=frozenset(
-        format_signature(
-            attention=dense_tensor_format(input_dtype),
-            weight=dense_tensor_format(fp8_dtype),
-        )
-        for input_dtype in (torch.float16, torch.bfloat16)
-    ),
-    traits={},
-    priority=Priority.REFERENCE,
-)
-def torch_dsv4_grouped_output_projection(
-    *,
-    attention: torch.Tensor,
-    positions: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    num_groups: int,
-    heads_per_group: int,
-    output_dim: int,
-    nope_dim: int,
-    rope_dim: int,
-    block_size: tuple[int, int],
-) -> torch.Tensor:
-    """DeepSeek-V4 grouped output projection of the attention output.
-
-    Inverse-rotates the last ``rope_dim`` features of each head (GPT-J pairs),
-    quantizes each group's FP32 row to FP8 with power-of-two scales per
-    ``block_size[1]`` columns (no intermediate BF16 rounding), and multiplies
-    by the canonical ``[num_groups * output_dim, heads_per_group * head_dim]``
-    FP8 weight dequantized with its ``block_size`` FP32 scales.
-
-    Returns:
-        ``[tokens, num_groups, output_dim]`` in FP32, unrounded.
-    """
-    tokens = attention.shape[0]
-    values = attention.float().clone()
-    cos, sin = cos_sin_cache[positions].float().unsqueeze(1).chunk(2, dim=-1)
-    values[..., nope_dim : nope_dim + rope_dim] = rotate(
-        values[..., nope_dim : nope_dim + rope_dim], cos, -sin, is_neox=False
-    )
-    block_n, block_k = block_size
-    codes, scales = quantize_fp8_groups(
-        values.reshape(tokens, num_groups, -1),
-        block_k,
-        power_of_two_scale=True,
-        min_scale=1e-10 / 448.0,
-    )
-    dequantized = codes.float() * scales.repeat_interleave(block_k, dim=-1)
-    dequantized_weight = weight.float() * weight_scale.repeat_interleave(
-        block_n, dim=0
-    ).repeat_interleave(block_k, dim=1)
-    grouped_weight = dequantized_weight.reshape(num_groups, output_dim, -1)
-    return torch.bmm(
-        dequantized.transpose(0, 1), grouped_weight.transpose(1, 2)
-    ).transpose(0, 1)

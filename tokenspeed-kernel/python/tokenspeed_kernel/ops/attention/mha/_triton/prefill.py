@@ -93,7 +93,10 @@ def _fwd_kernel(
         cur_seq_len = tl.load(cache_seqlens + cur_seq)
     else:
         cur_seq_len = cur_seq_len_extend
-    cur_q_start = tl.maximum(cur_seq_len - cur_seq_len_extend, 0)
+    # Unclamped: a causal query run longer than its keys keeps query i at key
+    # cur_seq_len - len + i, so its leading rows see fewer keys or none (the
+    # tree cascade's prefix half). Without a cache this is 0.
+    cur_q_start = cur_seq_len - cur_seq_len_extend
 
     if USE_CUSTOM_MASK:
         cur_seq_mask_start_idx = tl.load(cu_seqlens_q + cur_seq)
@@ -361,7 +364,12 @@ def prefill_attention_fwd(
         BLOCK_DPE = 0
     BLOCK_DV = triton.next_power_of_2(Lv)
 
-    if platform.is_amd:
+    waves_per_eu = 1
+    if platform.is_rdna4 and has_kv_cache:
+        BLOCK_M, BLOCK_N = (128, 32)
+        num_warps = 8
+        waves_per_eu = 2
+    elif platform.is_amd:
         BLOCK_M, BLOCK_N = (64, 64)
         num_warps = 4
 
@@ -410,7 +418,7 @@ def prefill_attention_fwd(
 
     extra_kargs = {}
     if platform.is_amd:
-        extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16}
+        extra_kargs = {"waves_per_eu": waves_per_eu, "matrix_instr_nonkdim": 16}
 
     _fwd_kernel[grid](
         q_extend,

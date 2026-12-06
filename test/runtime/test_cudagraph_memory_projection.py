@@ -34,6 +34,7 @@ import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -54,6 +55,9 @@ from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
 )
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
 from tokenspeed.runtime.layers.attention import utils as attn_utils  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    CacheGroupSpec,
+)
 
 MIB = 1 << 20
 GIB = 1 << 30
@@ -336,6 +340,7 @@ def _probe(samples, ladders, *, world_size=1, gpu_id=0, hungriest=None, startup=
         capture_graphs=lambda entries, observer: seen.update(entries=entries),
         drafter=None,
         captures_drafter_prefill_graph=False,
+        drafter_extend_ladders=lambda entries: {},
         forward_step=SimpleNamespace(
             capture_ladders=lambda entries: {
                 k: v for k, v in ladders.items() if "decode" in k
@@ -455,6 +460,7 @@ def test_memory_taken_between_captures_is_not_reserved() -> None:
         device="cuda",
         drafter=None,
         captures_drafter_prefill_graph=False,
+        drafter_extend_ladders=lambda entries: {},
         prefill_graph=SimpleNamespace(capture_ladders=lambda entries: {}),
         forward_step=SimpleNamespace(
             capture_ladders=lambda entries: {"decode:default": _top(2, 2)}
@@ -500,9 +506,11 @@ def test_the_drafters_own_pool_is_declared_captured_and_labelled() -> None:
     drafter = SimpleNamespace(
         captures_prefill_graph=True,
         capture_prefill_graph=lambda _stream, observer: seen.append(observer),
+        extend_graph_plan=lambda token_buckets: {},
     )
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cuda"
+    executor.config = SimpleNamespace(enable_cudagraph_gc=False)
     executor.drafter = drafter
     executor.forward_step = SimpleNamespace(
         disable=True, capture_ladders=lambda entries: {}, stream="stream"
@@ -514,6 +522,7 @@ def test_the_drafters_own_pool_is_declared_captured_and_labelled() -> None:
 
     executor.prefill_graph = SimpleNamespace(
         disable=False,
+        capture_buckets=[16],
         capture_ladders=lambda entries: {"prefill": _top(4, entries)},
         capture=lambda *a, **k: None,
     )
@@ -529,20 +538,132 @@ def test_the_drafters_own_pool_is_declared_captured_and_labelled() -> None:
     assert seen == [observer.measure.return_value]
 
 
-def test_the_boot_step_measures_releases_rebuilds_then_publishes() -> None:
+def test_the_drafter_extend_graphs_are_declared_captured_and_labelled() -> None:
+    """The drafter's extend-graph plan is the one channel: the projection
+    prices its series off it, and the capture hands the drafter exactly the
+    positions the projection sampled, the shared stream and the observer."""
+    seen = []
+
+    class Drafter:
+        captures_prefill_graph = False
+
+        def extend_graph_plan(self, token_buckets):
+            return {
+                "prefill:drafter-kv": [(max(token_buckets), 1)],
+                "prefill:drafter-decode": [(bs, bs) for bs in range(7, 0, -1)],
+                "prefill:drafter-unused": [],
+            }
+
+        def capture_extend_graphs(self, capture, *, observer):
+            seen.append((capture, observer))
+
+    buckets = [16, 32, 48, 64, 80, 96, 112]
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cuda"
+    executor.config = SimpleNamespace(enable_cudagraph_gc=False)
+    executor.drafter = Drafter()
+    executor.draft_attn_backend = "draft backend"
+    executor.forward_step = SimpleNamespace(
+        disable=True, capture_ladders=lambda entries: {}, stream="stream"
+    )
+    executor.prefill_graph = SimpleNamespace(
+        disable=True, capture_ladders=lambda entries: {}, capture_buckets=buckets
+    )
+    # No prefill graph, no drafter graphs.
+    assert _ladders(executor, 5) == {}
+
+    dummies = []
+    executor.prefill_graph = SimpleNamespace(
+        disable=False,
+        capture_buckets=buckets,
+        num_warmup=2,
+        capture_ladders=lambda entries: {"prefill": _top(len(buckets), entries)},
+        capture=lambda *a, **k: None,
+        captured_hidden_spec=lambda: (64, torch.bfloat16),
+        make_dummy_draft_batch=lambda tokens, bs, backend: dummies.append(
+            (tokens, bs, backend)
+        ),
+    )
+    decode_steps = [(bs, bs) for bs in range(7, 0, -1)]
+    ladders = _ladders(executor, 5)
+    # The empty series is not declared; a probe takes positions 0, 1, 2, 4 of seven.
+    assert ladders == {
+        "prefill": _top(len(buckets), 5),
+        "prefill:drafter-kv": CapturedLadder([112], [0]),
+        "prefill:drafter-decode": CapturedLadder([7, 6, 5, 4, 3, 2, 1], [0, 1, 2, 4]),
+    }
+
+    observer = mock.Mock()
+    with mock.patch.object(model_executor, "workspace_pool", lambda _d: mock.Mock()):
+        ModelExecutor.capture_graphs(executor, entries=None, observer=observer)
+    [(capture, handed)] = seen
+    assert handed is observer
+    assert capture.plan == {
+        "prefill:drafter-kv": [(112, 1)],
+        "prefill:drafter-decode": decode_steps,
+    }
+    assert capture.ladders == executor.drafter_extend_ladders(None)
+    assert list(capture.ladders["prefill:drafter-decode"].sampled) == list(
+        range(len(decode_steps))
+    )
+    assert (capture.stream, capture.num_warmup) == ("stream", 2)
+    assert (capture.target_hidden_width, capture.target_hidden_dtype) == (
+        64,
+        torch.bfloat16,
+    )
+    # The dummy batch carries the draft metadata too.
+    capture.prepare_batch(48, 2)
+    assert dummies == [(48, 2, "draft backend")]
+
+
+def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) -> None:
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=16,
+        entry_stride_tokens=1,
+        replayable=False,
+    )
+    probe_pool = make_mha_pool_for_groups((group,), device="cpu")
+    retained_view = probe_pool.get_key_buffer(0)
+    retained_shape = retained_view.shape
+    assert retained_view[0, 0, 0].item() == 0
+    assert retained_view.untyped_storage().nbytes() > 0
+
     order = []
+
+    def release_graphs():
+        assert retained_view.untyped_storage().nbytes() > 0
+        order.append(("release",))
+
     executor = SimpleNamespace(
         attn_backend="target backend",
         draft_attn_backend="draft backend",
-        release_graphs=lambda: order.append(("release",)),
+        token_to_kv_pool=probe_pool,
+        release_graphs=release_graphs,
         set_cache_pool=lambda target, draft: order.append(("adopt", target, draft)),
     )
-    built = SimpleNamespace(token_to_kv_pool="pool", draft_token_to_kv_pool="draft")
 
     def build_components(**kwargs):
         order.append(("build", kwargs))
-        return built
+        assert retained_view.untyped_storage().nbytes() == 0
+        assert retained_view.shape == retained_shape
+        # Scalar indexing checks the storage bounds before touching the data.
+        with pytest.raises(RuntimeError, match="out of bounds for storage of size 0"):
+            retained_view[0, 0, 0].item()
+        return SimpleNamespace(
+            token_to_kv_pool=make_mha_pool_for_groups((group,), device="cpu"),
+            draft_token_to_kv_pool="draft",
+        )
 
+    server_args = SimpleNamespace(device="cpu")
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda _device: SimpleNamespace(
+            synchronize=lambda _gpu_id: None, empty_cache=lambda: None
+        ),
+    )
     with mock.patch.object(
         cudagraph_memory,
         "probe_cudagraph_memory",
@@ -554,15 +675,14 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes() -> None:
         rebuilt = reserve_and_rebind(
             executor,
             build_components,
-            "args",
+            server_args,
             3,
             profiled_cache_bytes=9000,
             startup_resident_bytes=500,
         )
-    assert rebuilt is built
 
     assert order == [
-        ("probe", "args", 3, 500),
+        ("probe", server_args, 3, 500),
         ("release",),
         (
             "build",
@@ -574,8 +694,11 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes() -> None:
                 reuse_draft_backend="draft backend",
             ),
         ),
-        ("adopt", "pool", "draft"),
+        ("adopt", rebuilt.token_to_kv_pool, "draft"),
     ]
+    serving_view = rebuilt.token_to_kv_pool.get_key_buffer(0)
+    serving_view.fill_(1)
+    assert (serving_view == 1).all()
 
 
 @pytest.mark.parametrize(

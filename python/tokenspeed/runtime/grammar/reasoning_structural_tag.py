@@ -32,26 +32,37 @@ structural-tag JSON string that:
 2. Substitutes the response-channel content (default ``any_text``) with
    the supplied content format, so the constraint only kicks in inside
    that channel — reasoning content stays free-form.
-3. Picks the template's reasoning mode from the prompt. A chat template
-   may open the reasoning block in the prompt (``...<think>\\n``) or leave
-   it to the model, depending on the model and on options such as
-   ``enable_thinking``. ``prompt_ends_in_reasoning()`` tells which from
-   the prompt tokens.
+3. Picks the template's reasoning mode: a chat template may open the
+   reasoning block in the prompt (``...<think>\\n``) or leave it to the
+   model, depending on the model and on options such as
+   ``enable_thinking``.
 
 This avoids the channel-preamble corruption that activating any grammar
 at token 0 would cause for reasoning models (the model emits
 ``<|channel|>analysis<|message|>...`` etc. before the response, and a
 naïve grammar would reject those tokens).
 
-Convenience wrappers per content type are provided
-(``..._json_schema``, ``..._regex``, ``..._grammar``); call sites that
-already have an xgrammar Format instance can call the base function.
+The engine applies it to a request's ``json_schema`` at admission (the
+host's ingress), whatever frontend sent the request: ``reasoning_grammar``
+gives the host the tags for both modes, with a slot for the schema, and the
+reasoning block's marker ids, from which the host tells the mode by the
+prompt. The host also uses those ids to count cumulative reasoning usage;
+that accounting stays enabled when ``--grammar-backend none`` disables
+schema constraints. DeepSeek V4.1's tool-block opener is an additional
+implicit reasoning closer.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import dataclasses
+import json
 from typing import Any
+
+from tokenspeed.runtime.grammar.inkling2_json import (
+    MessageBoundary,
+    inkling2_boundary,
+    inkling2_structural_tag,
+)
 
 # smg reasoning_parser name → xgrammar builtin model template. Keys
 # must match ``smg::get_available_reasoning_parsers()`` exactly. Unmapped
@@ -108,14 +119,53 @@ def _structural_tag_for_inkling(content_format: Any) -> str:
     return tag.model_dump_json(by_alias=True)
 
 
+def _structural_tag_for_longcat(
+    content_format: Any, *, prompt_opens_reasoning: bool
+) -> str:
+    """Constrain LongCat's answer after its free-form reasoning block.
+
+    Continue the block when the prompt opened it; otherwise allow an optional
+    ``<longcat_think>...</longcat_think>`` block before the answer. Standard
+    tag primitives avoid requiring the native LongCat tool-protocol extension;
+    this wrapper does not implement that tool protocol.
+    """
+    from xgrammar.structural_tag import (
+        AnyTextFormat,
+        OptionalFormat,
+        SequenceFormat,
+        StructuralTag,
+        TagFormat,
+    )
+
+    reasoning = TagFormat(
+        begin="" if prompt_opens_reasoning else "<longcat_think>",
+        content=AnyTextFormat(),
+        end="</longcat_think>",
+    )
+    tag = StructuralTag(
+        format=SequenceFormat(
+            elements=[
+                (
+                    reasoning
+                    if prompt_opens_reasoning
+                    else OptionalFormat(content=reasoning)
+                ),
+                content_format,
+            ]
+        )
+    )
+    return tag.model_dump_json(by_alias=True)
+
+
 def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     """Return the strings that open and close the reasoning block.
 
     For example ``("<think>", "</think>")``. They are read from xgrammar's
-    builtin template in ``"auto"`` mode, where the block is optional and
-    keeps its opener. Returns ``None`` when the parser has no mapping or the
-    template has another layout.
+    builtin template in ``"auto"`` mode, or the model-specific layout.
+    Returns ``None`` when neither supplies a pair of markers.
     """
+    if reasoning_parser == "longcat_xml":
+        return ("<longcat_think>", "</longcat_think>")
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
     if model is None:
         return None
@@ -137,29 +187,11 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     return block.begin, block.end
 
 
-def prompt_ends_in_reasoning(
-    prompt_ids: Sequence[int], begin_id: int, end_id: int
-) -> bool:
-    """Return whether the prompt ends inside an open reasoning block.
-
-    True when the last reasoning marker in the prompt is the opener, as in a
-    prompt that ends with ``<think>\\n``. False when the prompt never opens
-    the block, or closes it, for example ``<think>\\n\\n</think>\\n\\n`` with
-    thinking off or the reasoning of an earlier turn.
-    """
-    for token_id in reversed(prompt_ids):
-        if token_id == end_id:
-            return False
-        if token_id == begin_id:
-            return True
-    return False
-
-
 def structural_tag_for_reasoning_response(
     reasoning_parser: str,
     content_format: Any,
     *,
-    prompt_opens_reasoning: bool | None,
+    prompt_opens_reasoning: bool,
 ) -> str | None:
     """Build a JSON-serialized xgrammar structural tag for ``reasoning + content``.
 
@@ -168,23 +200,25 @@ def structural_tag_for_reasoning_response(
     replaces the response channel's default ``any_text``.
 
     ``prompt_opens_reasoning`` says whether the prompt ends inside an open
-    reasoning block (see ``prompt_ends_in_reasoning``). If it does, the
-    reply continues that block (xgrammar's ``"enabled"`` mode). If not, the
-    reply may open the block itself or answer directly (``"auto"``).
+    reasoning block. If it does, the reply continues that block (xgrammar's
+    ``"enabled"`` mode). If not, the reply may open the block itself or
+    answer directly (``"auto"``).
 
-    Returns ``None`` if ``reasoning_parser`` has no xgrammar mapping —
+    Returns ``None`` if ``reasoning_parser`` has no supported layout —
     the caller should leave the user's constraint unchanged in that case.
-    Also returns ``None`` when ``prompt_opens_reasoning`` is ``None``: the
-    mode depends on the prompt, so a caller that cannot see it (such as the
-    gRPC servicer, which converts sampling params before the request reaches
-    the engine) keeps the plain constraint, and ``InputProcessor`` wraps it
-    once the prompt is known.
     """
+    if reasoning_parser == "longcat_xml":
+        return _structural_tag_for_longcat(
+            content_format, prompt_opens_reasoning=prompt_opens_reasoning
+        )
     if reasoning_parser == "inkling":
         return _structural_tag_for_inkling(content_format)
+    if reasoning_parser == "inkling2":
+        # reasoning_grammar picks this or an answer continuation by the prompt's end.
+        return inkling2_structural_tag(content_format, continue_final_message=False)
 
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
-    if model is None or prompt_opens_reasoning is None:
+    if model is None:
         return None
 
     import xgrammar
@@ -264,54 +298,198 @@ def structural_tag_for_reasoning_response(
     return tag.model_dump_json(by_alias=True)
 
 
-def structural_tag_for_reasoning_json_schema(
-    reasoning_parser: str,
-    user_schema: Any,
-    *,
-    prompt_opens_reasoning: bool | None = None,
-) -> str | None:
-    """Convenience wrapper: response channel constrained to a JSON schema.
+# The JSON schema a template's answer carries until the host puts a
+# request's schema there: an object no request sends.
+_SCHEMA_SLOT = {"__tokenspeed_reasoning_schema__": True}
 
-    ``prompt_opens_reasoning`` defaults to ``None`` because the gRPC servicer
-    calls this with two arguments, without the prompt; it then keeps
-    ``json_schema`` and ``InputProcessor`` wraps it.
+
+# The bounded tag's budget until the host substitutes the request's.
+_BUDGET_SLOT = 2_147_483_647
+
+
+def _bound_reasoning_block(tag: str, closer: str, closer_id: int) -> str:
+    """``tag`` with its reasoning block (the tag ending in ``closer``) held to
+    ``_BUDGET_SLOT`` tokens and ended by the single token ``closer_id``.
+
+    The block's text version of it, ``any_text``, excludes the closer's
+    spelling: an ``any_tokens`` block would let the model spell the closer out
+    of several tokens, and a reasoning parser reading the text would end the
+    block early. The token end keeps the closer a single sampled token."""
+
+    def blocks_ending_in(node):
+        if isinstance(node, dict):
+            if node.get("type") == "tag" and node.get("end") == closer:
+                yield node
+            for child in node.values():
+                yield from blocks_ending_in(child)
+        elif isinstance(node, list):
+            for child in node:
+                yield from blocks_ending_in(child)
+
+    structural_tag = json.loads(tag)
+    blocks = list(blocks_ending_in(structural_tag["format"]))
+    if len(blocks) != 1 or blocks[0]["content"]["type"] != "any_text":
+        raise RuntimeError(
+            f"the structural tag has {len(blocks)} blocks ending in {closer!r}; "
+            "a thinking budget needs exactly one, holding free text"
+        )
+    blocks[0]["content"] = {
+        "type": "any_text",
+        "excludes": [closer],
+        "max_tokens": _BUDGET_SLOT,
+    }
+    blocks[0]["end"] = {"type": "token", "token": closer_id}
+    return json.dumps(structural_tag, ensure_ascii=False, separators=(",", ":"))
+
+
+@dataclasses.dataclass(frozen=True)
+class ReasoningGrammar:
+    """How the engine lets a request's JSON schema wait for the reasoning
+    block (``--reasoning-parser``): structural tags whose answer is
+    ``schema_slot``, which the host replaces with the request's schema.
+
+    Attributes:
+        continues: The tag for a reply that continues a reasoning block the
+            prompt opened.
+        may_open: The tag for a reply that may open the block itself or
+            answer directly.
+        schema_slot: The JSON text in both tags that the schema replaces.
+        bounded: ``continues`` with the block held to ``budget_slot``
+            tokens, for a request with a ``thinking_budget``. None when
+            ``markers`` is None.
+        budget_slot: The number in ``bounded`` that the budget replaces.
+        markers: The block's opener and closer token ids, which tell
+            whether a prompt ends inside the block: it does when the last of
+            them in the prompt is the opener. None when they are not single
+            tokens; every prompt then counts as having opened the block.
+        implicit_closer: The token ids of a marker that ends reasoning without
+            a closing marker (DeepSeek V4.1's tool block opener, from its
+            "｜DSML｜ calls" text: the "<" and ">" around it merge with the
+            neighbouring text and are not matched), in order, or (). The
+            engine ends the block and its budget there too.
+        boundary: For a model that writes each block's header itself
+            (Inkling2), where a prompt may end, in place of ``markers``:
+            ``continues`` then continues an empty answer header and
+            ``may_open`` follows a closed message.
+    """
+
+    continues: str
+    may_open: str
+    schema_slot: str
+    bounded: str | None
+    budget_slot: str
+    markers: tuple[int, int] | None
+    implicit_closer: tuple[int, ...]
+    boundary: MessageBoundary | None
+
+
+def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | None:
+    ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
+    if not all(isinstance(i, int) for i in ids):
+        return None
+    if list(tokenizer.convert_ids_to_tokens(ids)) != list(markers):
+        return None
+    return tuple(ids)
+
+
+def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] | None:
+    markers = reasoning_block_markers(reasoning_parser)
+    if markers is None:
+        return None
+    ids = _single_token_ids(tokenizer, markers)
+    return (ids[0], ids[1]) if ids is not None else None
+
+
+# DeepSeek V4.1's tool block opener. Where the model writes it, its "<" and ">"
+# merge with the text next to them (">" and the newline after it are one token,
+# "<" joins a preceding "." or space), so the opener is not the token sequence
+# its own text gives in isolation. The text between them is the part no
+# neighbour changes.
+_DSML_OPENER = "<｜DSML｜ calls>"
+_DSML_OPENER_CORE = "｜DSML｜ calls"
+
+
+def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, ...]:
+    """The token ids of a marker that ends the block without the closer, or ().
+
+    DeepSeek V4.1 may write a tool block straight after thinking. Its opener
+    is one token on some vocabularies; on others only the text between its
+    "<" and ">" has tokens that do not depend on the neighbours, and that text
+    is what is matched.
+    """
+    if reasoning_parser != "deepseek_v41":
+        return ()
+    ids = _single_token_ids(tokenizer, (_DSML_OPENER,))
+    if ids is not None:
+        return ids
+    ids = tuple(
+        tokenizer.convert_tokens_to_ids(piece)
+        for piece in tokenizer.tokenize(_DSML_OPENER_CORE)
+    )
+    if not ids or any(not isinstance(i, int) for i in ids):
+        return ()
+    # Decoded, not joined from the token strings: a byte-level vocabulary
+    # spells a space as "Ġ" there.
+    if tokenizer.decode(list(ids)) != _DSML_OPENER_CORE:
+        return ()
+    return ids
+
+
+def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | None:
+    """The engine's ``ReasoningGrammar`` for ``reasoning_parser``, or None
+    when xgrammar has no template for it: a JSON schema then constrains the
+    whole reply.
+
+    The engine's ``--reasoning-parser`` enables this configuration; setting a
+    frontend parser alone does not enable the engine counter. Single-token
+    markers also enable host-side usage accounting, independently of schema
+    constraints, including with ``--grammar-backend none``. The host excludes
+    prompt tokens and delimiters, continues a prompt-opened reasoning block,
+    and counts committed reasoning tokens even without a generated closer.
     """
     from xgrammar.structural_tag import JSONSchemaFormat
 
-    return structural_tag_for_reasoning_response(
-        reasoning_parser,
-        JSONSchemaFormat(json_schema=user_schema),
-        prompt_opens_reasoning=prompt_opens_reasoning,
-    )
-
-
-def structural_tag_for_reasoning_regex(
-    reasoning_parser: str,
-    pattern: str,
-    *,
-    prompt_opens_reasoning: bool | None,
-) -> str | None:
-    """Convenience wrapper: response channel constrained to a regex pattern."""
-    from xgrammar.structural_tag import RegexFormat
-
-    return structural_tag_for_reasoning_response(
-        reasoning_parser,
-        RegexFormat(pattern=pattern),
-        prompt_opens_reasoning=prompt_opens_reasoning,
-    )
-
-
-def structural_tag_for_reasoning_grammar(
-    reasoning_parser: str,
-    ebnf_grammar: str,
-    *,
-    prompt_opens_reasoning: bool | None,
-) -> str | None:
-    """Convenience wrapper: response channel constrained to an EBNF grammar."""
-    from xgrammar.structural_tag import GrammarFormat
-
-    return structural_tag_for_reasoning_response(
-        reasoning_parser,
-        GrammarFormat(grammar=ebnf_grammar),
-        prompt_opens_reasoning=prompt_opens_reasoning,
+    tags = [
+        structural_tag_for_reasoning_response(
+            reasoning_parser,
+            JSONSchemaFormat(json_schema=_SCHEMA_SLOT),
+            prompt_opens_reasoning=opens,
+        )
+        for opens in (True, False)
+    ]
+    boundary = None
+    if reasoning_parser == "inkling2":
+        boundary = inkling2_boundary(tokenizer)
+        tags[0] = inkling2_structural_tag(
+            JSONSchemaFormat(json_schema=_SCHEMA_SLOT), continue_final_message=True
+        )
+    if None in tags:
+        return None
+    schema_slot = json.dumps(_SCHEMA_SLOT, separators=(",", ":"))
+    for tag in tags:
+        if tag.count(schema_slot) != 1:
+            raise RuntimeError(
+                f"reasoning-parser={reasoning_parser}: the structural tag "
+                f"carries the schema slot {tag.count(schema_slot)} times"
+            )
+    markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
+    bounded = None
+    if markers is not None:
+        closer = reasoning_block_markers(reasoning_parser)[1]
+        bounded = _bound_reasoning_block(tags[0], closer, markers[1])
+        for slot in (schema_slot, str(_BUDGET_SLOT)):
+            if bounded.count(slot) != 1:
+                raise RuntimeError(
+                    f"reasoning-parser={reasoning_parser}: the bounded structural "
+                    f"tag carries {slot} {bounded.count(slot)} times"
+                )
+    return ReasoningGrammar(
+        continues=tags[0],
+        may_open=tags[1],
+        schema_slot=schema_slot,
+        bounded=bounded,
+        budget_slot=str(_BUDGET_SLOT),
+        markers=markers,
+        implicit_closer=_reasoning_implicit_closer(reasoning_parser, tokenizer),
+        boundary=boundary,
     )

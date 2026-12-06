@@ -18,16 +18,24 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Cluster topology discovery from the launcher environment."""
+"""Launcher environment defaults and cluster topology discovery."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
 import socket
+import subprocess
+import sys
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import psutil
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.distributed.mapping import Mapping
 
 SLURM_STEP_NUM_NODES = "SLURM_STEP_NUM_NODES"
 SLURM_NODEID = "SLURM_NODEID"
@@ -42,6 +50,161 @@ DIST_INIT_DEFAULT_PORT = 23456
 
 _BRACKET_RE = re.compile(r"\[([^\]]*)\]")
 _EPHEMERAL_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+# How long the allocator probe's child interpreter may take to import torch.
+_ALLOCATOR_PROBE_TIMEOUT_S = 60
+
+
+def _supports_allocator_setting(setting: str) -> bool:
+    """Check the native parser without changing the launcher's allocator state."""
+    # Even reading a snapshot initializes allocator settings, so keep capability
+    # detection in a child without visible GPUs before worker processes fork.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import torch; torch.cuda.memory._set_allocator_settings({setting!r})",
+        ],
+        env=dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES="",
+            HIP_VISIBLE_DEVICES="",
+            ROCR_VISIBLE_DEVICES="",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=_ALLOCATOR_PROBE_TIMEOUT_S,
+    )
+    if result.returncode == 0:
+        return True
+    name = setting.split(":", 1)[0]
+    if (
+        f"Unrecognized CachingAllocator option: {name}" in result.stderr
+        or f"Unrecognized key '{name}'" in result.stderr
+    ):
+        return False
+    raise RuntimeError(
+        f"Cannot probe pinned allocator setting: {result.stderr.strip()}"
+    )
+
+
+# Pinned-allocator options that choose how a buffer is page-locked; either
+# spelling of the registration switch counts as an explicit choice.
+_HOST_REGISTRATION_OPTIONS = (
+    "pinned_use_cuda_host_register",
+    "pinned_use_hip_host_register",
+    "pinned_num_register_threads",
+)
+# hipHostMalloc page-locks a large buffer serially; malloc plus parallel
+# hipHostRegister is faster, most of all on cloud VMs behind a virtualizing
+# IOMMU, where serial allocation of a large Host L2 can hold startup for a long
+# time.
+ROCM_HOST_REGISTRATION_DEFAULT = (
+    "pinned_use_hip_host_register:True",
+    "pinned_num_register_threads:64",
+)
+# Kernel NUMA balancing migrates private anonymous pages between NUMA nodes.
+# Registered pinned buffers (malloc plus hipHostRegister) are such pages, and
+# each migration makes the GPU driver suspend all of the process's queues while
+# it revalidates the registered range, stalling the forward pass. hipHostMalloc
+# memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
+# balancing is on.
+NUMA_BALANCING_SYSCTL = "/proc/sys/kernel/numa_balancing"
+
+
+def numa_balancing_enabled(sysctl_path: str) -> bool:
+    """Return whether kernel NUMA balancing is on.
+
+    Args:
+        sysctl_path: The ``kernel.numa_balancing`` sysctl file. Any nonzero
+            mode (1 balances, 2 tiers memory) migrates pages. A kernel built
+            without NUMA balancing has no such file.
+
+    Returns:
+        True when the sysctl holds a nonzero mode.
+    """
+    try:
+        with open(sysctl_path) as sysctl:
+            return sysctl.read().strip() != "0"
+    except FileNotFoundError:
+        return False
+
+
+def set_pinned_allocator_default() -> None:
+    """Default the pinned host allocator for fresh worker processes.
+
+    Large pinned buffers take exact sizes. A helper thread checks freed
+    blocks' events: when the forward thread checks them itself, for its
+    per-step staging copies, a CUDA host function in flight (the captured
+    grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
+    On ROCm, buffers are also page-locked by parallel registration
+    (``ROCM_HOST_REGISTRATION_DEFAULT``) unless any registration option is
+    set or kernel NUMA balancing is on (see ``NUMA_BALANCING_SYSCTL``). Each
+    setting applies only where the native allocator parses it.
+    """
+    import torch
+
+    # PyTorch reads the first defined variable in this order.
+    key = next(
+        (
+            name
+            for name in (
+                "PYTORCH_CUDA_ALLOC_CONF",
+                "PYTORCH_HIP_ALLOC_CONF",
+                "PYTORCH_ALLOC_CONF",
+            )
+            if name in os.environ
+        ),
+        "PYTORCH_ALLOC_CONF",
+    )
+    config = os.environ.get(key, "").strip().rstrip(",")
+    added = False
+    for default in (
+        "pinned_max_round_threshold_mb:1024",
+        "pinned_use_background_threads:True",
+    ):
+        if default.split(":", 1)[0] not in config and _supports_allocator_setting(
+            default
+        ):
+            config = f"{config},{default}" if config else default
+            added = True
+    if (
+        torch.version.hip
+        and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        and _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
+    ):
+        config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))
+        added = True
+    if added:
+        os.environ[key] = config
+
+
+def set_rocm_tool_registration_default() -> None:
+    """Default ROCm worker processes to no profiler-tool registration with ROCr.
+
+    Once a profiler tool registers with ROCr -- PyTorch's kineto does on every
+    import -- ROCm 7.2 wraps each queue in an ``InterceptQueue`` whose staging
+    buffer holds 256 packets. A larger backlog that wraps the ring is copied
+    past that buffer and corrupts the host heap (fixed upstream after 7.2 by
+    ROCm/rocm-systems#4066). Serving builds such a backlog whenever the host
+    enqueues far ahead of a stalled stream, e.g. a forward that waits on a
+    large Host KV cache load, and then crashes inside the HIP runtime.
+
+    Unregistered, GPU profilers record no kernels. An explicit
+    ``HSA_TOOLS_DISABLE_REGISTER`` (``0`` keeps GPU profiling, and the bug) and
+    a tool attached at launch through ``ROCP_TOOL_LIBRARIES`` (``rocprofv3``)
+    are kept.
+    """
+    import torch
+
+    if not torch.version.hip:
+        return
+    if (
+        "HSA_TOOLS_DISABLE_REGISTER" in os.environ
+        or "ROCP_TOOL_LIBRARIES" in os.environ
+    ):
+        return
+    os.environ["HSA_TOOLS_DISABLE_REGISTER"] = "1"
 
 
 def _split_top_level(hostlist: str) -> list[str]:
@@ -134,17 +297,22 @@ def interface_for_host(host: str) -> str | None:
         address the kernel would use.
     """
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        family, _, _, _, target = socket.getaddrinfo(
+            host.strip("[]"), 9, socket.AF_UNSPEC, socket.SOCK_DGRAM
+        )[0]
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
             # No packet is sent; this only asks the kernel which source
             # address it would route from.
-            sock.connect((host, 9))
+            sock.connect(target)
             source = sock.getsockname()[0]
     except OSError:
         return None
 
     for name, addrs in psutil.net_if_addrs().items():
         for addr in addrs:
-            if addr.family == socket.AF_INET and addr.address == source:
+            # psutil gives an IPv6 address with its zone ID (fe80::1%eth0).
+            address = addr.address.split("%", 1)[0]
+            if addr.family == family and address == source.split("%", 1)[0]:
                 return name
     return None
 
@@ -282,3 +450,34 @@ def detect_topology(env: dict[str, str] | None = None) -> LauncherTopology | Non
         dist_init_port=DIST_INIT_DEFAULT_PORT,
         source="Slurm",
     )
+
+
+def prepare_worker_start_context(
+    device: str,
+    mapping: Mapping,
+    worker_count: int,
+    configure_subprocess: Callable[[], contextlib.AbstractContextManager],
+) -> Callable[[Mapping], contextlib.AbstractContextManager]:
+    """Return the subprocess context for a worker's rank mapping."""
+    from tokenspeed.runtime.utils.env import envs
+
+    if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
+        return lambda _: configure_subprocess()
+
+    # CPU affinity is a launch policy, so it uses the platform API directly.
+    from tokenspeed_kernel.platform import prepare_npu_worker_cpu_affinity
+
+    device_ids = tuple(
+        mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
+    )
+    bind_cpu = prepare_npu_worker_cpu_affinity(
+        device_ids, envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get()
+    )
+
+    @contextlib.contextmanager
+    def start_context(rank_mapping: Mapping):
+        # The native host and its new threads inherit the spawning thread's mask.
+        with bind_cpu(rank_mapping.gpu_id), configure_subprocess():
+            yield
+
+    return start_context

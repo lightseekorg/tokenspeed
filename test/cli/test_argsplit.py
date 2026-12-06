@@ -91,6 +91,27 @@ def test_reasoning_parser_fans_out_to_both():
     assert r.gateway == ["--reasoning-parser", "qwen3"]
 
 
+@pytest.mark.parametrize(
+    ("flags", "gateway"),
+    [
+        ([], []),
+        (["--trust-remote-code"], ["--trust-remote-code"]),
+        (["--no-trust-remote-code"], []),
+        (["--trust-remote-code", "--no-trust-remote-code"], []),
+        (["--no-trust-remote-code", "--trust-remote-code"], ["--trust-remote-code"]),
+    ],
+)
+def test_trust_remote_code_follows_engine_policy(flags, gateway):
+    r = _split(flags)
+    assert r.engine == flags
+    assert r.gateway == gateway
+
+
+def test_trust_remote_code_rejects_a_value():
+    with pytest.raises(ValueError, match="--trust-remote-code does not take a value"):
+        _split(["--trust-remote-code=false"])
+
+
 def test_tp_alias_routes_to_engine():
     r = _split(["--tp", "2"])
     assert r.engine == ["--tensor-parallel-size", "2"]
@@ -129,10 +150,30 @@ def test_multi_value_capture_sizes_route_to_engine():
         "--prefill-graph-capture-sizes",
         "--prefill-graph-capture-token-sizes",
         "--prefill-graph-capture-batch-sizes",
+        "--prefill-graph-decoder-capture-token-sizes",
     ):
         r = _split([flag, "288", "320", "--dp-sampling"])
         assert r.engine == [flag, "288", "320", "--dp-sampling"]
         assert r.gateway == []
+
+
+@pytest.mark.parametrize(
+    "flag, values",
+    [
+        ("--prefix-cache-gds-prefill-cost", ["9.39e-06", "4.771e-07"]),
+        ("--prefix-cache-gds-disk-read-cost", ["1e-06", "2e-07"]),
+        ("--disk-tier-paths", ["/mnt/a", "/mnt/b"]),
+    ],
+)
+def test_engine_nargs_flags_keep_all_values(flag, values):
+    r = _split([flag, *values, "--dp-sampling"])
+    assert r.engine == [flag, *values, "--dp-sampling"]
+    assert r.gateway == []
+
+
+def test_fixed_arity_engine_flag_rejects_extra_values():
+    with pytest.raises(ValueError, match="unexpected positional arg: '3'"):
+        _split(["m", "--prefix-cache-gds-prefill-cost", "1", "2", "3"])
 
 
 def test_unknown_flag_falls_through_to_gateway():
@@ -266,3 +307,67 @@ def test_trailing_positional_still_raises():
     """Only the FIRST argument may be positional; later ones remain illegal."""
     with pytest.raises(ValueError, match="unexpected positional arg"):
         _split(["--host", "0.0.0.0", "stray-positional"])
+
+
+@pytest.mark.parametrize(
+    "flag,values",
+    [
+        (
+            "--cors-allowed-origins",
+            ["https://app.example.com", "https://admin.example.com"],
+        ),
+        ("--routing-key-headers", ["x-session-id", "x-user-id"]),
+        ("--access-log-fields", ["client_addr", "user_agent"]),
+    ],
+)
+def test_gateway_multi_value_flags_preserve_all_values(flag, values):
+    result = _split(["example/model", flag, *values, "--tp", "2", "--port", "8000"])
+    assert result.engine == ["--model", "example/model", "--tensor-parallel-size", "2"]
+    assert result.gateway == [
+        "--model",
+        "example/model",
+        flag,
+        *values,
+        "--port",
+        "8000",
+    ]
+
+
+def test_gateway_multi_value_flag_can_be_empty():
+    result = _split(["--cors-allowed-origins", "--port", "8000"])
+    assert result.gateway == ["--cors-allowed-origins", "--port", "8000"]
+    assert result.engine == []
+
+
+def test_engine_scalar_flag_still_rejects_extra_values():
+    with pytest.raises(ValueError, match="unexpected positional arg"):
+        _split(["--max-model-len", "4096", "8192"])
+
+
+@pytest.mark.parametrize("equals_form", [False, True])
+def test_gateway_cors_arguments_reach_smg_parser(equals_form):
+    pytest.importorskip("smg")
+    from smg.launch_router import parse_router_args
+
+    origins = ["https://app.example.com", "https://admin.example.com"]
+    cors_args = (
+        [f"--cors-allowed-origins={origins[0]}"]
+        if equals_form
+        else ["--cors-allowed-origins", *origins]
+    )
+    result = _split([*cors_args, "--port", "8100"])
+    parsed = parse_router_args(
+        ["--worker-urls", "http://127.0.0.1:30000", *result.gateway]
+    )
+    assert parsed.cors_allowed_origins == (origins[:1] if equals_form else origins)
+    assert parsed.port == 8100
+
+
+def test_gateway_parser_rejects_extra_values_for_scalar_flag():
+    pytest.importorskip("smg")
+    from smg.launch_router import parse_router_args
+
+    result = _split(["--policy", "passthrough", "extra"])
+    with pytest.raises(SystemExit) as error:
+        parse_router_args(["--worker-urls", "http://127.0.0.1:30000", *result.gateway])
+    assert error.value.code == 2

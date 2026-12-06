@@ -40,8 +40,12 @@ struct StoragePressure {
     void Validate() const;
 };
 
-// All limits are explicit at the runtime/scheduler boundary. Host credits count
-// CacheBlock references conservatively: each can prevent one parent recycling.
+// All limits are explicit at the runtime/scheduler boundary. Host credits
+// (max_host_blocks) count the CacheBlock references storage operations hold,
+// in any group, up to the Host's parents times its densest packing: a GET of a
+// hybrid model holds every KV page under the State checkpoint it restores, and
+// a held block can keep its parent from recycling, so the credits are a share
+// of the pool.
 struct StorageConfig {
     std::int32_t max_operations;
     std::int32_t max_keys_per_operation;
@@ -60,6 +64,8 @@ struct StorageQueryOperation {
     static constexpr StorageKind kKind = StorageKind::kQuery;
     std::uint64_t op_id;
     std::vector<CacheKey> keys;
+
+    bool operator==(const StorageQueryOperation&) const = default;
 };
 
 struct StorageGetOperation {
@@ -67,6 +73,8 @@ struct StorageGetOperation {
     std::uint64_t op_id;
     std::vector<CacheKey> keys;
     std::vector<std::int32_t> host_blocks;  // Destinations held until native retirement.
+
+    bool operator==(const StorageGetOperation&) const = default;
 };
 
 struct StoragePutOperation {
@@ -74,11 +82,15 @@ struct StoragePutOperation {
     std::uint64_t op_id;
     std::vector<CacheKey> keys;
     std::vector<std::int32_t> host_blocks;  // Sources held until native retirement.
+
+    bool operator==(const StoragePutOperation&) const = default;
 };
 
 struct StorageCancelOperation {
     static constexpr StorageKind kKind = StorageKind::kCancel;
     std::uint64_t op_id;  // The original operation; no new ticket or completion.
+
+    bool operator==(const StorageCancelOperation&) const = default;
 };
 
 using StorageOperation =
@@ -89,6 +101,10 @@ using StorageOperation =
 struct StorageStats {
     std::uint64_t operations{0};
     std::uint64_t held_blocks{0};
+    std::uint64_t retained_operations{0};
+    std::uint64_t retained_host_blocks{0};
+    bool retained_capacity_exhausted{false};
+    std::uint64_t retained_capacity_warnings{0};
     std::uint64_t quarantined{0};
     std::uint64_t negative_keys{0};
     std::uint64_t backup_candidates{0};

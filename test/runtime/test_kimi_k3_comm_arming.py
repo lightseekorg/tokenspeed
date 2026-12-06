@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -80,6 +81,13 @@ def _capture_iris_preparation(monkeypatch):
             sharded=SimpleNamespace(
                 output=torch.empty((kwargs["sharded_max_rows"], 7168), device="meta")
             ),
+            pull_exchange=None,
+            word_max=(
+                SimpleNamespace(max_rows=kwargs["word_max_rows"])
+                if kwargs["word_max_rows"]
+                else None
+            ),
+            topk_merge=None,
         )
 
     prepare = Mock(side_effect=allocate)
@@ -99,8 +107,12 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
     )
     monkeypatch.setattr(K3AttnComm, "iris_states", {})
+    # Server args resolve max_num_seqs before the model prepares communication.
+    monkeypatch.setitem(kimi_k3.global_server_args_dict, "max_num_seqs", 128)
     mapping = Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8)
-    config = SimpleNamespace(hidden_size=7168, routed_expert_hidden_size=3584)
+    config = SimpleNamespace(
+        hidden_size=7168, routed_expert_hidden_size=3584, num_experts=None
+    )
 
     def moe():
         value = kimi_k3.KimiLinearMoE.__new__(kimi_k3.KimiLinearMoE)
@@ -108,6 +120,9 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         value.iris_state = None
         value.comm = None
         value.shared_experts = SimpleNamespace(shared_parallel=None)
+        value.experts = SimpleNamespace(plan={"weight_dtype": "unquant"})
+        # As on CDNA4: the execution plan leaves the decode chain off.
+        value.execution_plan = SimpleNamespace(decode_chain=False)
         return value
 
     layers = []
@@ -117,6 +132,8 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         layer.is_moe_layer = True
         layer.block_sparse_moe = moe()
         layer.k3_comm = K3AttnComm.__new__(K3AttnComm)
+        layer.k3_comm.mapping = mapping
+        layer.k3_comm.hidden_size = config.hidden_size
         layer.k3_comm.iris_state = None
         layers.append(layer)
     prepare_tail = Mock(return_value=True)
@@ -173,12 +190,17 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
         lambda: SimpleNamespace(is_cdna4=True),
     )
 
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_lamport_word_max_supported,
+    )
+
     assert kimi_k3.prepare_k3_all_reduce_buffers(
         mapping=mapping,
         hidden_size=7168,
         routed_hidden_size=3584,
         max_num_tokens=max_rows,
         states={},
+        word_max_rows=1024,
     )
     prepare.assert_called_once_with(
         group=group,
@@ -192,6 +214,10 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
         all_reduce=None,
         device=torch.device("cuda:0"),
         rank_in_group=0,
+        pull_exchange_max_bytes=0,
+        word_max_rows=1024 if iris_lamport_word_max_supported(8) else 0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -233,6 +259,10 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
             all_reduce=None,
             device=torch.device("cuda:0"),
             rank_in_group=0,
+            pull_exchange_max_bytes=0,
+            word_max_rows=0,
+            topk_merge_max_rows=0,
+            topk_merge_rider_bytes=0,
         ),
         call(
             group=moe_group,
@@ -246,6 +276,10 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
             all_reduce=None,
             device=torch.device("cuda:0"),
             rank_in_group=0,
+            pull_exchange_max_bytes=0,
+            word_max_rows=0,
+            topk_merge_max_rows=0,
+            topk_merge_rider_bytes=0,
         ),
     ]
 
@@ -287,6 +321,10 @@ def test_iris_preparation_handles_moe_only_group(monkeypatch):
         all_reduce=None,
         device=torch.device("cuda:0"),
         rank_in_group=0,
+        pull_exchange_max_bytes=0,
+        word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -326,6 +364,10 @@ def test_iris_preparation_keeps_baseline_window_for_equal_tp4(monkeypatch):
         all_reduce=None,
         device=torch.device("cuda:0"),
         rank_in_group=0,
+        pull_exchange_max_bytes=0,
+        word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     )
 
 
@@ -564,6 +606,15 @@ def test_attention_producer_window(monkeypatch, rows, eligible):
     out = comm.acquire_projection_output(like, projection)
     assert (out is destination) == eligible
     assert acquire.call_count == int(eligible)
+    # Acquiring storage for a new producer forgets an earlier publication.
+    comm.iris_state = SimpleNamespace(take_published=Mock(return_value=object()))
+    out = comm.acquire_projection_output(like, projection)
+    assert (out is destination) == eligible
+    if eligible:
+        comm.iris_state.take_published.assert_called_once_with(destination)
+    else:
+        comm.iris_state.take_published.assert_not_called()
+    comm.iris_state = None
     if rows == 16 and eligible:
         projection.reduce_results = True
         assert comm.acquire_projection_output(like, projection) is None
@@ -575,9 +626,10 @@ def test_attention_producer_window(monkeypatch, rows, eligible):
 @pytest.mark.parametrize(
     "rows,is_cdna4,eligible",
     [
-        (48, True, False),
-        (56, True, True),
-        (57, True, False),
+        (64, True, False),
+        (192, True, False),
+        (200, True, True),
+        (201, True, False),
         (8192, True, True),
         (8200, True, False),
         (512, False, False),
@@ -599,6 +651,7 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
     monkeypatch.setattr(
         module, "current_platform", lambda: SimpleNamespace(is_cdna4=is_cdna4)
     )
+    published = object()
     result = comm.mix_for_moe(
         partial,
         None,
@@ -609,6 +662,9 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
         out_norm_weight=weight,
         out_norm_eps=1e-5,
         num_valid_blocks=4,
+        residual_is_sharded=False,
+        published=published,
+        defer_gather=True,
     )
     if eligible:
         assert result is expected
@@ -622,10 +678,400 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
             out_norm_weight=weight,
             out_norm_eps=1e-5,
             num_valid_blocks=4,
+            residual_is_sharded=False,
+            published=published,
+            defer_gather=True,
         )
     else:
         assert result is None
         operation.assert_not_called()
+
+
+@pytest.mark.parametrize("publisher", [None, 0, 1])
+def test_attention_projection_publishes_or_falls_back_to_mm(monkeypatch, publisher):
+    from tokenspeed.runtime.models import kimi_k3_comm as module
+
+    activation = torch.empty((8192, 1536), dtype=torch.bfloat16, device="meta")
+    weight = torch.empty((7168, 1536), dtype=torch.bfloat16, device="meta")
+    out = torch.empty((8192, 7168), dtype=torch.bfloat16, device="meta")
+    states = {
+        (index,): SimpleNamespace(
+            project_attention=Mock(return_value=index == publisher)
+        )
+        for index in range(2)
+    }
+    gemm = Mock(return_value=out)
+    monkeypatch.setattr(module.K3AttnComm, "iris_states", states)
+    monkeypatch.setattr(module, "mm", gemm)
+    assert module.project_attention_partial(activation, weight, out) is out
+    if publisher is None:
+        gemm.assert_called_once_with(activation, weight, bias=None, out=out)
+    else:
+        gemm.assert_not_called()
+    for index, state in enumerate(states.values()):
+        if publisher is None or index <= publisher:
+            state.project_attention.assert_called_once_with(activation, weight, out)
+        else:
+            state.project_attention.assert_not_called()
+
+
+def test_take_published_needs_an_iris_state():
+    from tokenspeed.runtime.models import kimi_k3_comm as module
+
+    comm = module.K3AttnComm.__new__(module.K3AttnComm)
+    comm.iris_state = None
+    partial = torch.empty((8192, 7168), dtype=torch.bfloat16, device="meta")
+    assert comm.take_published(partial) is None
+    record = object()
+    comm.iris_state = SimpleNamespace(take_published=Mock(return_value=record))
+    assert comm.take_published(partial) is record
+    comm.iris_state.take_published.assert_called_once_with(partial)
+
+
+def _staged_projection_comm(monkeypatch, staged):
+    from tokenspeed.runtime.models import kimi_k3_comm as module
+
+    comm = module.K3AttnComm.__new__(module.K3AttnComm)
+    comm.iris_state = None
+    comm.hidden_size = 7168
+    comm.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=8, tp_group=(0, 1)))
+    monkeypatch.setattr(module.K3AttnComm, "staged_projection", staged)
+    monkeypatch.setattr(
+        module, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+    )
+    return module, comm
+
+
+@pytest.mark.parametrize(
+    "rows,eligible",
+    [(1024, False), (1025, True), (8192, True), (8193, False)],
+)
+def test_staged_projection_window(monkeypatch, rows, eligible):
+    from tokenspeed.runtime.layers.dense import UnquantizedLinearMethod
+
+    module, comm = _staged_projection_comm(monkeypatch, ("tp", 8192))
+    view = Mock()
+    take_view = Mock(return_value=view)
+    monkeypatch.setattr(module, "multimem_view", take_view)
+    like = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    projection = SimpleNamespace(
+        quant_method=UnquantizedLinearMethod(),
+        weight=torch.empty((7168, 1536), dtype=torch.bfloat16),
+        bias=None,
+        reduce_results=False,
+        input_is_parallel=True,
+    )
+    out = comm.acquire_projection_output(like, projection)
+    assert (out is view) == eligible
+    if not eligible:
+        take_view.assert_not_called()
+        return
+    take_view.assert_called_once_with(rows, 7168, "tp")
+    projection.reduce_results = True
+    assert comm.acquire_projection_output(like, projection) is None
+    projection.reduce_results = False
+    projection.quant_method = object()
+    assert comm.acquire_projection_output(like, projection) is None
+    projection.quant_method = UnquantizedLinearMethod()
+    monkeypatch.setattr(module.K3AttnComm, "staged_projection", None)
+    assert comm.acquire_projection_output(like, projection) is None
+
+
+def test_staged_projection_reduce_copies_only_the_residual(monkeypatch):
+    module, comm = _staged_projection_comm(monkeypatch, ("tp", 8192))
+    partial = torch.arange(12, dtype=torch.bfloat16).view(3, 4)
+    reduce = Mock(side_effect=lambda view, group_name: view.mul_(2))
+    plain = Mock(side_effect=lambda tensor, group: tensor)
+    monkeypatch.setattr(module, "multimem_all_reduce_staged", reduce)
+    monkeypatch.setattr(module, "all_reduce", plain)
+    prefix = torch.ones(3, 4, dtype=torch.bfloat16)
+    residual, delta = comm.reduce_for_attnres(partial, prefix, producer_direct=True)
+    reduce.assert_called_once_with(partial, "tp")
+    plain.assert_not_called()
+    assert residual is prefix
+    # AttnRes adds the delta in place before the shared experts write the buffer.
+    assert delta is partial
+    assert torch.equal(delta, torch.arange(12, dtype=torch.bfloat16).view(3, 4) * 2)
+    # A block-write layer's residual is the sum itself and outlives the shared partial.
+    residual, delta = comm.reduce_for_attnres(partial, None, producer_direct=True)
+    assert delta is None
+    assert residual.data_ptr() != partial.data_ptr()
+    assert torch.equal(residual, torch.arange(12, dtype=torch.bfloat16).view(3, 4) * 4)
+    comm.reduce_for_attnres(partial, None, producer_direct=False)
+    assert reduce.call_count == 2
+    plain.assert_called_once_with(partial, (0, 1))
+
+
+@pytest.mark.parametrize(
+    "is_nvidia,tp_size,max_tokens,flag,prepared",
+    [
+        (True, 8, 8192, None, True),
+        (False, 8, 8192, None, False),
+        (True, 1, 8192, None, False),
+        (True, 8, 1024, None, False),
+        (True, 8, 8192, "force_deterministic_rsag", False),
+        (True, 8, 8192, "batch_invariant_collectives", False),
+    ],
+)
+def test_prepare_staged_projection(
+    monkeypatch, is_nvidia, tp_size, max_tokens, flag, prepared
+):
+    module, comm = _staged_projection_comm(monkeypatch, None)
+    comm.mapping.attn.tp_size = tp_size
+    monkeypatch.setattr(
+        module,
+        "current_platform",
+        lambda: SimpleNamespace(is_nvidia=is_nvidia, is_cdna4=False),
+    )
+    monkeypatch.setattr(
+        module, "global_server_args_dict", {} if flag is None else {flag: True}
+    )
+    monkeypatch.setattr(
+        module, "_get_process_group", lambda ranks: SimpleNamespace(group_name="tp")
+    )
+    prealloc = Mock(return_value=True)
+    monkeypatch.setattr(module, "multimem_prealloc", prealloc)
+    assert comm.prepare_staged_projection(max_tokens) == prepared
+    if not prepared:
+        prealloc.assert_not_called()
+        assert module.K3AttnComm.staged_projection is None
+        return
+    prealloc.assert_called_once_with(8192, (7168,), "tp")
+    assert module.K3AttnComm.staged_projection == ("tp", 8192)
+    # Later layers share the buffer; a wider request cannot grow it.
+    assert comm.prepare_staged_projection(4096)
+    assert prealloc.call_count == 1
+    with pytest.raises(RuntimeError, match="Cannot grow"):
+        comm.prepare_staged_projection(16384)
+
+
+def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, request):
+    from tokenspeed_kernel.hot_reload import SourceTracker, reload_modules
+
+    from tokenspeed.runtime.models import kimi_k3_comm
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm, K3MoeTailComm
+
+    # As prepare() and the first instance leave it; objects stand in for workspaces.
+    prepared = {
+        (K3AttnComm, "_prepared_hidden_size"): 7168,
+        (K3AttnComm, "attn_ar_fusion_ok"): True,
+        (K3AttnComm, "dummy_norm"): object(),
+        (K3AttnComm, "cute_ar"): object(),
+        (K3AttnComm, "staged_projection"): ("group", 8192),
+        (K3AttnComm, "row_junction"): object(),
+        (K3AttnComm, "iris_states"): {(0, 1): object()},
+        (K3MoeTailComm, "_routed_workspace"): object(),
+        (K3MoeTailComm, "_latent_tail"): object(),
+        (K3MoeTailComm, "_stage2_capacity"): 8192,
+        (K3MoeTailComm, "_multimem_group_name"): "group",
+        (K3MoeTailComm, "_workspace_config"): ((0, 1), 3584, 16, 1e-5),
+    }
+    for (owner, name), value in prepared.items():
+        monkeypatch.setattr(owner, name, value)
+    tracker = SourceTracker([kimi_k3_comm.__name__], loaded_at=time.time())
+    tracker.remember_bindings([kimi_k3_comm.__name__])
+
+    report = reload_modules(tracker.read([kimi_k3_comm.__name__]))
+    request.addfinalizer(report.revert)
+
+    assert kimi_k3_comm.K3MoeTailComm is K3MoeTailComm
+    for (owner, name), value in prepared.items():
+        assert vars(owner)[name] is value, f"{owner.__name__}.{name}"
+
+
+def _recording_junction():
+    """An AttnResJunction with the real ``serves`` that records its launches."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
+    from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+        PLAIN_ALL_REDUCE_MIN_BYTES,
+    )
+
+    class RecordingJunction(AttnResJunction):
+        def __init__(self):
+            self.hidden_size, self.max_rows = 7168, 512
+            self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * 7168))
+            self.calls = []
+
+        def __call__(self, *args):
+            self.calls.append(args)
+            return "hidden"
+
+    return RecordingJunction()
+
+
+def _junction_mix(monkeypatch, rows, num_valid_blocks):
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    junction = _recording_junction()
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    prefix = torch.empty_like(partial)
+    blocks = torch.empty((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
+    weights = (Mock(), Mock(), Mock())
+    mixed = K3AttnComm.junction_mix(
+        partial,
+        0,
+        prefix,
+        blocks,
+        num_valid_blocks,
+        weights,
+        eps=1e-6,
+        out_norm_eps=1e-6,
+    )
+    return junction, prefix, mixed
+
+
+@pytest.mark.parametrize(
+    "rows, served", [(73, False), (74, True), (512, True), (513, False)]
+)
+def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served):
+    """One launch replaces BT and the mix from BT's payload threshold to the mailboxes' rows."""
+    junction, prefix, mixed = _junction_mix(monkeypatch, rows, 2)
+    assert (mixed is not None) == served
+    assert len(junction.calls) == int(served)
+    if served:
+        assert mixed == (prefix, "hidden")
+        args = junction.calls[0]
+        assert args[2] is prefix and args[3] is True and args[5] == 2
+        assert args[4].shape == (2, rows, 7168)
+
+
+@pytest.mark.parametrize("sources, served", [(12, True), (13, False)])
+def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, served):
+    """Past the kernel's source count the separate reduce and mix serve instead."""
+    junction, _, mixed = _junction_mix(monkeypatch, 128, sources - 1)
+    assert (mixed is not None) == served
+    assert len(junction.calls) == int(served)
+
+
+def _recording_row_junction(rank):
+    """An AttnResRowJunction with the real ``serves`` and split that records its launches."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
+
+    class RecordingRowJunction(AttnResRowJunction):
+        def __init__(self):
+            self.hidden_size, self.max_rows, self.rank = 7168, 8192, rank
+            self.calls = []
+
+        def __call__(self, *args, scatter_columns):
+            self.calls.append((args, scatter_columns))
+            return "hidden"
+
+    return RecordingRowJunction()
+
+
+@pytest.mark.parametrize("case", ["full", "sharded", "no_prefix", "block_write", "eps"])
+def test_the_row_junction_keeps_this_rank_rows(monkeypatch, case):
+    """The residual the row junction updates is this rank's rows of the right tensor."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    rows, rank = 2047, 7
+    junction = _recording_row_junction(rank)
+    monkeypatch.setattr(K3AttnComm, "row_junction", junction)
+    monkeypatch.setattr(K3AttnComm, "staged_projection", ("tp", 8192))
+    address = Mock(return_value=1234)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.kimi_k3_comm.multimem_multicast_address", address
+    )
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((5, rows, 7168), dtype=torch.bfloat16)
+    full = torch.empty_like(partial)
+    prefix = {
+        "full": full,
+        "sharded": full[1792:].clone(),
+        "no_prefix": None,
+        "block_write": None,
+        "eps": full,
+    }[case]
+    weights = (Mock(), Mock(), Mock())
+    mixed = K3AttnComm.mix_rows(
+        partial,
+        prefix,
+        blocks,
+        3,
+        weights,
+        eps=1e-6,
+        out_norm_eps=1e-5 if case == "eps" else 1e-6,
+        block_write_idx=4 if case == "block_write" else -1,
+        residual_is_sharded=case == "sharded",
+        scatter_columns=case == "full",
+    )
+    if case == "eps":
+        assert mixed is None and not junction.calls
+        return
+    args, scatter = junction.calls[0]
+    residual = args[2]
+    assert mixed == (residual, "hidden")
+    assert residual.shape == (255, 7168)
+    assert args[0] is partial and args[1] == 1234 and args[3] is (prefix is not None)
+    assert args[4] is blocks and args[5] == 3
+    assert args[6:9] == weights and args[9] == 1e-6
+    assert scatter is (case == "full")
+    address.assert_called_once_with(partial, "tp")
+    if case == "full":
+        assert residual.data_ptr() == full[1792].data_ptr()
+    elif case == "sharded":
+        assert residual is prefix
+    elif case == "block_write":
+        assert residual.data_ptr() == blocks[4, 1792].data_ptr()
+
+
+def test_the_row_junction_mixes_at_most_its_sources(monkeypatch):
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(K3AttnComm, "row_junction", _recording_row_junction(0))
+    partial = torch.empty((2048, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((12, 2048, 7168), dtype=torch.bfloat16)
+    mixed = K3AttnComm.mix_rows(
+        partial,
+        None,
+        blocks,
+        12,
+        (Mock(), Mock(), Mock()),
+        eps=1e-6,
+        out_norm_eps=1e-6,
+        block_write_idx=-1,
+        residual_is_sharded=False,
+        scatter_columns=False,
+    )
+    assert mixed is None and not K3AttnComm.row_junction.calls
+
+
+@pytest.mark.parametrize(
+    "staged, tp_size, moe_group, prepared",
+    [
+        (("tp", 8192), 8, (0, 1), True),
+        (None, 8, (0, 1), False),
+        (("tp", 8192), 4, (0, 1), False),
+        (("tp", 8192), 8, (2, 3), False),
+    ],
+)
+def test_prepare_row_junction(monkeypatch, staged, tp_size, moe_group, prepared):
+    module, comm = _staged_projection_comm(monkeypatch, staged)
+    comm.mapping.attn.tp_size = tp_size
+    comm.mapping.moe = SimpleNamespace(tp_ep_group=moe_group)
+    monkeypatch.setattr(module.K3AttnComm, "row_junction", None)
+    monkeypatch.setattr(
+        module, "_get_process_group", lambda ranks: SimpleNamespace(group_name="tp")
+    )
+    built = []
+
+    class BuiltJunction(module.AttnResRowJunction):
+        def __init__(self, group, max_rows, hidden_size):
+            built.append((group.group_name, max_rows, hidden_size))
+            self.max_rows = max_rows
+
+    monkeypatch.setattr(module, "AttnResRowJunction", BuiltJunction)
+    assert comm.prepare_row_junction() == prepared
+    if not prepared:
+        assert not built and module.K3AttnComm.row_junction is None
+        return
+    assert built == [("tp", 8192, 7168)]
+    # Later layers share the buffers; a wider staging buffer cannot grow them.
+    assert comm.prepare_row_junction() and len(built) == 1
+    monkeypatch.setattr(module.K3AttnComm, "staged_projection", ("tp", 16384))
+    with pytest.raises(RuntimeError, match="Cannot grow"):
+        comm.prepare_row_junction()
 
 
 if __name__ == "__main__":

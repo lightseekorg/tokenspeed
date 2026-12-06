@@ -25,21 +25,59 @@ from __future__ import annotations
 from dataclasses import replace
 
 import torch
-from tokenspeed_kernel.ops.attention.mla.ascend import ascend_mla_dcp_kernels
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.ops.attention.mla.ascend import (
+    ascend_mla_dcp_kernels,
+    prepare_ascend_mla_qcp_prefill,
+)
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
-from tokenspeed.runtime.layers.attention.backends.paged.mla import MLAAttnBackend
-from tokenspeed.runtime.layers.attention.dcp.ascend import AscendDCPContext
-from tokenspeed.runtime.layers.attention.dcp.metadata import (
-    CompactDCPLayout,
-    refresh_dcp_page_table_metadata,
+from tokenspeed.runtime.layers.attention.ascend_qcp_prefill import (
+    AscendQCPPrefill,
+    AscendQCPPrefillBackend,
+    prefill_history_group,
+)
+from tokenspeed.runtime.layers.attention.backends.paged.mla import (
+    MLAAttnBackend,
+    MLAPrefillMetadata,
+)
+from tokenspeed.runtime.layers.attention.dcp.ascend import (
+    AscendDCPContext,
+    AscendDCPMetadata,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 
-class AscendMLABackend(MLAAttnBackend):
+def ascend_mla_prefill_backend(backend):
+    """Find the MLA leaf without adding prefetch hooks to shared routers."""
+    pending = [backend]
+    leaves = []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, AscendMLABackend):
+            leaves.append(node)
+        else:
+            pending.extend(node.child_backends())
+    if len(leaves) != 1:
+        raise ValueError("MLA Prefill needs exactly one MLA cache leaf")
+    return leaves[0]
+
+
+def mla_prefill_spans(extends, prefixes, *, first, rows):
+    """Return local query slices and their causal starting KV positions."""
+    if len(extends) != len(prefixes) or min([first, rows, *extends, *prefixes]) < 0:
+        raise ValueError("MLA Prefill lengths and query partition are invalid")
+    if first + rows > sum(extends):
+        raise ValueError("MLA Prefill query partition exceeds the extend rows")
+    offset = 0
+    spans = []
+    for extent, prefix in zip(extends, prefixes, strict=True):
+        begin, end = max(first, offset), min(first + rows, offset + extent)
+        if begin < end:
+            spans.append((begin - first, end - first, prefix + begin - offset))
+        offset += extent
+    return tuple(spans)
+
+
+class AscendMLABackend(AscendQCPPrefillBackend, MLAAttnBackend):
     supports_mla_dcp = True
     supports_mla_projected_value_decode = False
     supports_layer_sliding_window = False
@@ -68,6 +106,10 @@ class AscendMLABackend(MLAAttnBackend):
         super().__init__(
             config, replace(spec, backend_name=None), kernel_page_size=kernel_page_size
         )
+        # Native decode returns latent rows; the caller applies the value projection.
+        self.supports_mla_projected_value_decode = False
+        # Native decode attends to the full history of each sequence.
+        self.supports_layer_sliding_window = False
         if config.kvp_size not in (1, 8):
             raise ValueError("Ascend MLA native merge supports DCP1/8")
         self._dcp = AscendDCPContext(
@@ -78,25 +120,124 @@ class AscendMLABackend(MLAAttnBackend):
         )
         self._placement = None
         self._local_views = {}
-        self._page_metadata = {}
+        self._decode_metadata = AscendDCPMetadata(
+            degree=self._dcp.degree,
+            rank=self._dcp.rank,
+            ranks=self._dcp.ranks,
+            virtual_block_count=None,
+        )
+        self._current_active: torch.Tensor | None = None
         self._current_local = None
+        self._prefill: AscendQCPPrefill | None = None
+        self._prefill_spans: tuple[tuple[int, int, int], ...] = ()
+        self._prefill_pages: torch.Tensor | None = None
+        self._prefill_layout = None
+        self._prefill_cpu_table = None
+
+    def init_forward_metadata(self, *args, page_table_cpu=None, **kwargs):
+        self._prefill_cpu_table = page_table_cpu
+        return super().init_forward_metadata(
+            *args, page_table_cpu=page_table_cpu, **kwargs
+        )
 
     def _publish_cache_pool(self, cache_pool):
         super()._publish_cache_pool(cache_pool)
-        self._page_metadata.clear()
+        self._prefill_layout = None
+        self._decode_metadata.clear_forward_metadata()
+        self._current_active = None
         self._local_views.clear()
         self._current_local = None
         self._placement = None
+        self._prefill = None
+        self._prefill_pages = None
+        self._prefill_spans = ()
 
-    def configure_runtime(
-        self, *, block_granularity, virtual_block_count, shard_count, **kwargs
-    ):
-        super().configure_runtime(**kwargs)
+    def _create_qcp_prefill(self, layout, layer_id):
+        kv = self.cache_pool.get_key_buffer(layer_id)
+        runtime = prepare_ascend_mla_qcp_prefill(
+            kv,
+            ranks=self._dcp.ranks,
+            history_group=prefill_history_group(self._dcp.ranks),
+            layout=layout,
+        )
+        return AscendQCPPrefill(
+            layout=layout,
+            page_size=self.kernel_page_size,
+            topk=1,
+            runtime=runtime,
+        )
+
+    def _init_prefill_metadata(self, **kwargs):
+        if not self.prefill_enabled:
+            return super()._init_prefill_metadata(**kwargs)
+        # The plan reads its own host table and the prefix lengths instead.
+        del kwargs["page_table_cpu"], kwargs["extend_with_prefix"]
+        extends = kwargs["extend_seq_lens_cpu"].tolist()
+        prefixes = kwargs["extend_prefix_lens_cpu"].tolist()
+        cumulative = torch.zeros(
+            len(extends) + 1, dtype=torch.int32, device=kwargs["seq_lens"].device
+        )
+        torch.cumsum(kwargs["extend_seq_lens"], 0, out=cumulative[1:])
+        metadata = MLAPrefillMetadata(
+            **kwargs,
+            cum_extend_seq_lens=cumulative,
+            cum_seq_lens_kv=None,
+            max_extend_seq_len=max(extends, default=0),
+            max_extend_prefix_len=max(prefixes, default=0),
+            use_absorbed_cached_extend=False,
+            chunked_loop_num=0,
+            chunk_kv_indices_list=[],
+            chunked_seq_len=kwargs["seq_lens"][:0],
+            cu_chunked_seq_len=cumulative[:0],
+            max_chunk_len_per_loop=[],
+        )
+        if self.cache_pool is None or self._placement is None:
+            raise RuntimeError("Prepare MLA Prefill cache and geometry before metadata")
+        plan = self._prefill
+        plan.prepare_batch_metadata(
+            metadata,
+            self._placement,
+            query_partition=(0, sum(extends)),
+            page_table_cpu=self._prefill_cpu_table,
+        )
+        self._prefill_pages = plan.page_table.long()
+        self._prefill_spans = mla_prefill_spans(
+            extends, prefixes, first=plan.row_start, rows=plan.row_end - plan.row_start
+        )
+        self.forward_prefill_metadata = metadata
+        self.chunked_prefill_metadata = metadata
+
+    def prepare_prefill_kv(self, layer_id, latent, slots):
+        """Gather this layer's history, then gather and commit current KV."""
+        kv, _ = self._prefill.prepare_layer_kv(
+            self.cache_pool.get_key_buffer(layer_id), None, latent, None, slots
+        )
+        return kv
+
+    def read_prefill_rows(self, kv, sequence, begin, end):
+        """Read a bounded logical span; the mapped table is prepared on device."""
+        pages = self._prefill_pages[
+            sequence, begin // self.kernel_page_size : -(-end // self.kernel_page_size)
+        ]
+        cache = kv.view(-1, self.kernel_page_size, 576)
+        rows = cache.index_select(0, pages).flatten(0, 1)
+        return rows[
+            begin % self.kernel_page_size : begin % self.kernel_page_size + end - begin
+        ]
+
+    def _configure_cache_geometry(
+        self, *, block_granularity: int, virtual_block_count: int, shard_count: int
+    ) -> None:
         if shard_count != self._dcp.degree:
             raise ValueError("MLA cache sharding and DCP group disagree")
+        if block_granularity < self.kernel_page_size or (
+            block_granularity % self.kernel_page_size
+        ):
+            raise ValueError("MLA ownership blocks must contain whole kernel pages")
         self._placement = CachePlacement(
             block_granularity, virtual_block_count, self._dcp.ranks, self._dcp.rank
         )
+        self._decode_metadata.bind_virtual_block_count(virtual_block_count)
 
     def cache_placement(self, layer):
         if self._dcp.degree == 1:
@@ -109,8 +250,30 @@ class AscendMLABackend(MLAAttnBackend):
         return False
 
     def _should_use_absorbed_cached_extend(self, **kwargs):
-        # The generic model's gathered-prefix path handles sharded history.
+        # Expanded prefill reads sharded history through read_prefix_history.
         return False
+
+    def read_prefix_history(self, pool, layer, chunk_kv_indices_list, *, dst_dtype):
+        if not chunk_kv_indices_list:
+            return iter(())
+        if self._dcp.degree == 1:
+            return super().read_prefix_history(
+                pool, layer, chunk_kv_indices_list, dst_dtype=dst_dtype
+            )
+        placement = self.cache_placement(layer)
+        rows = self._dcp.gather_cache_rows(
+            pool.get_key_buffer(layer.layer_id),
+            chunk_kv_indices_list,
+            block_granularity=placement.block_granularity,
+            virtual_block_count=placement.virtual_block_count,
+        )
+        return (
+            (
+                kv[..., : self.kv_lora_rank].to(dst_dtype).contiguous(),
+                kv[..., self.kv_lora_rank :].to(dst_dtype).contiguous(),
+            )
+            for kv in rows
+        )
 
     def refresh_decode_metadata(
         self,
@@ -138,37 +301,44 @@ class AscendMLABackend(MLAAttnBackend):
         # to the verify floor. Their page table is already all-null.
         key = (bs, num_extends, width)
         seq_lens = metadata.seq_lens[num_extends:]
-        endpoints = (
-            seq_lens[:, None].to(torch.int64)
-            + torch.arange(1 - width, 1, device=seq_lens.device)
-        ).clamp_min(0)
-        local = refresh_dcp_page_table_metadata(
+        self._decode_metadata.clear_forward_metadata()
+        self._decode_metadata.prepare_metadata(
+            seq_lens=seq_lens,
             page_table=metadata.page_table[num_extends:],
-            virtual_block_count=self._placement.virtual_block_count,
-            degree=self._dcp.degree,
-            rank=self._dcp.rank,
-            layout=CompactDCPLayout(
-                seq_lens=seq_lens,
-                page_size=self.kernel_page_size,
-                block_granularity=self._placement.block_granularity,
-                visible_lens=endpoints,
-            ),
-            previous=self._page_metadata.get(key),
+            page_size=self.kernel_page_size,
+            block_granularity=self._placement.block_granularity,
+            init_tokens=0,
+            local_tokens=0,
+            query_width=width,
+            query_group_size=width,
+            slots=None,
         )
-        self._page_metadata[key] = local
+        local = self._decode_metadata.metadata(start=0, end=seq_lens.numel() * width)
+        # FIA consumes host int[] lengths; refresh outside capture/task update.
+        # Keep this binding and the padding mask at stable addresses per bucket.
+        active = (
+            metadata.page_table[num_extends:].ne(0).any(-1).repeat_interleave(width)
+        )
         previous = self._local_views.get(key)
-        table = local.local_page_table.repeat_interleave(width, dim=0)
         if previous is None:
-            previous = (
-                table,
-                self._lengths_class(local.local_visible_lens),
-                local.local_visible_lens,
-            )
+            previous = (self._lengths_class(local.seq_lens), active)
             self._local_views[key] = previous
         else:
-            previous[0].copy_(table)
-            previous[1].refresh(local.local_visible_lens)
-        self._current_local = previous
+            previous[0].refresh(local.seq_lens)
+            previous[1].copy_(active)
+        self._current_local = (local.page_table, previous[0], local.seq_lens)
+        self._current_active = previous[1]
+
+    def init_cuda_graph_state(self, max_bs):
+        super().init_cuda_graph_state(max_bs)
+        self._decode_metadata.allocate_decode_buffers(
+            max_bs * self.spec_num_tokens, self.max_num_pages, self.device
+        )
+
+    def prepare_prolog_metadata(self, locations):
+        if self._current_local is None or self._placement is None:
+            raise RuntimeError("MLA decode metadata was not refreshed")
+        return self._decode_metadata.prepare_write_slots(locations, self._placement)
 
     def forward_decode(
         self, q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
@@ -190,7 +360,3 @@ class AscendMLABackend(MLAAttnBackend):
         empty = visible.flatten()[:, None] == 0
         lse = torch.where(empty, -torch.inf, lse)
         return self._dcp.combine(output, lse, merge=self._merge_partials).flatten(1)
-
-
-if current_platform().is_npu:
-    register_backend("tokenspeed_mla", {AttentionArch.MLA}, AscendMLABackend)

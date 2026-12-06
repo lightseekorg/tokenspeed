@@ -33,11 +33,15 @@ from test.l3_test_utils import StorageOp, run_storage
 import pytest
 import torch
 from tokenspeed_engine import L3Executor
-from tokenspeed_scheduler import StorageKind
+from tokenspeed_engine.scheduler import StorageKind
 from transformers import Qwen3Config
 
 from tokenspeed.runtime.cache.host_storage import HostCacheResources, HostCacheStorage
-from tokenspeed.runtime.cache.l3.factory import l3_settings
+from tokenspeed.runtime.cache.l3.factory import (
+    _kv_producer_options,
+    cache_deployment_id,
+    l3_settings,
+)
 from tokenspeed.runtime.cache.transfer.layout import (
     CacheField,
     CacheGroupLayout,
@@ -55,6 +59,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheMemoryPlan,
     CachePlaneLayout,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -118,7 +123,21 @@ def construction(tmp_path):
             buffers=(torch.zeros(68, dtype=torch.uint8),),
             consumers=(("layer.0.k",),),
         ),
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
+        group_specs=(
+            CacheGroupSpec(
+                "full",
+                "full_history",
+                rows_per_page=1,
+                entry_stride_tokens=2,
+                replayable=False,
+            ),
+        ),
         num_host_lcm_blocks=16,
+        block_alignment=1,
+        align_host_buffer=False,
     )
     host_cache = HostCacheResources(
         storage=storage,
@@ -145,6 +164,15 @@ def construction(tmp_path):
         draft_attention_backend_name="",
     )
     return args, model, storage, {"host_cache": host_cache, "world_cpu_group": None}
+
+
+def test_live_peer_identity_without_checkpoint_shards(construction):
+    args, model, _, kwargs = construction
+    shard = Path(model.model_path, "model.safetensors")
+    shard.unlink()
+    before = cache_deployment_id(args, model, model, for_peer=True, **kwargs)
+    shard.write_bytes(b"replaced live weights")
+    assert cache_deployment_id(args, model, model, for_peer=True, **kwargs) == before
 
 
 def test_settings_place_the_shared_host_pool(construction):
@@ -205,6 +233,21 @@ def test_settings_freeze_namespace_inputs_before_weight_version_switch(construct
         executor.close(5.0)
 
 
+def test_settings_separate_yarn_frequency_devices(construction):
+    args, model, _, factory_kwargs = construction
+    args.yarn_ramp_mask_device = "cpu"
+    args.yarn_frequency_device = "cpu"
+    cpu = l3_settings(args, model, None, **factory_kwargs)
+    args.yarn_frequency_device = "cuda"
+    cuda = l3_settings(args, model, None, **factory_kwargs)
+    assert cpu.deployment_id != cuda.deployment_id
+    args.yarn_frequency_device = "cpu"
+    assert (
+        l3_settings(args, model, None, **factory_kwargs).deployment_id
+        == cpu.deployment_id
+    )
+
+
 def test_settings_include_the_draft_checkpoint_identity(construction, tmp_path):
     args, model, _, factory_kwargs = construction
     path = tmp_path / "draft"
@@ -216,6 +259,116 @@ def test_settings_include_the_draft_checkpoint_identity(construction, tmp_path):
     with_draft = l3_settings(args, model, draft, **factory_kwargs)
     assert not target_only.has_draft and with_draft.has_draft
     assert target_only.deployment_id != with_draft.deployment_id
+
+
+def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
+    args, model, _, factory_kwargs = construction
+    # Off, the producer facts are those of a build without the option, so
+    # existing deployments keep their identity.
+    assert "enable_qsa_prefill_bf16_scratch" not in _kv_producer_options(
+        args, draft_dtype="", plugin_runtime_config=False
+    )
+    without = l3_settings(args, model, None, **factory_kwargs)
+    args.enable_qsa_prefill_bf16_scratch = True
+    with_scratch = l3_settings(args, model, None, **factory_kwargs)
+    # Large prefill calls attend through another kernel.
+    assert with_scratch.deployment_id != without.deployment_id
+
+
+def test_settings_separate_plugin_execution_options(construction):
+    from dataclasses import dataclass
+
+    from tokenspeed.runtime.plugins.registry import (
+        recording,
+        register_extra_server_args,
+    )
+
+    @dataclass(frozen=True)
+    class Options:
+        fixture_arithmetic: str = "native"
+
+    args, model, _, factory_kwargs = construction
+    original = l3_settings(args, model, None, **factory_kwargs)
+    model.runtime_config = Options()
+    default_policy = l3_settings(args, model, None, **factory_kwargs)
+    assert default_policy.deployment_id != original.deployment_id
+    with recording() as registration:
+        register_extra_server_args("l3_fixture", Options, validate=None)
+    try:
+        native = replace(args, extra_server_args={"fixture_arithmetic": "native"})
+        precise = replace(args, extra_server_args={"fixture_arithmetic": "bitwise"})
+        native.mapping.rank = args.mapping.rank
+        precise.mapping.rank = args.mapping.rank
+        left = l3_settings(native, model, None, **factory_kwargs)
+        right = l3_settings(precise, model, None, **factory_kwargs)
+        assert left.deployment_id != right.deployment_id
+        snapshot = _kv_producer_options(
+            native, draft_dtype="", plugin_runtime_config=True
+        )
+        native.extra_server_args["fixture_arithmetic"] = "bitwise"
+        assert snapshot["extra_server_args"]["fixture_arithmetic"] == "native"
+    finally:
+        for undo in reversed(registration.undo):
+            undo()
+
+
+def test_settings_ignore_flat_kv_flag_for_an_unchanged_layout(construction):
+    args, model, _, factory_kwargs = construction
+    with_flat_kv = l3_settings(args, model, None, **factory_kwargs)
+    args.qwen4_exp_flat_kv = False
+    without_flat_kv = l3_settings(args, model, None, **factory_kwargs)
+    assert with_flat_kv.deployment_id == without_flat_kv.deployment_id
+
+
+def test_qwen4_flat_and_ordinary_layouts_have_distinct_namespaces(construction):
+    from test.runtime.test_flat_kv_cache import _qwen4_exp_pool
+
+    from tokenspeed.runtime.cache.l3.identity import (
+        cache_layout_signature,
+        storage_deployment_id,
+    )
+    from tokenspeed.runtime.cache.transfer.layout import combine_cache_transfer_layouts
+
+    args, _, _, _ = construction
+    identities = {}
+    for flat in (False, True):
+        _, arena, (target, draft) = _qwen4_exp_pool(
+            flat=flat,
+            device="cpu",
+            kv_dtype=torch.bfloat16,
+            draft_num_kv_heads=2,
+        )
+        layout = combine_cache_transfer_layouts(
+            target.cache_transfer_layout(),
+            draft.cache_transfer_layout(),
+            group_ids=tuple(group.group_id for group in arena.plan.groups),
+        )
+        signature = cache_layout_signature(layout, cache_dtype="bfloat16")
+        for flag in (False, True):
+            args.qwen4_exp_flat_kv = flag
+            identities[flat, flag] = storage_deployment_id(
+                "qwen4-exp-test",
+                revision="checkpoint",
+                model_overrides={},
+                cache_signature=signature,
+                pipeline_rank=0,
+                attn_tp_size=1,
+                group_shard_counts=(1,) * len(layout.groups),
+                draft_model="qwen4-exp-draft-test",
+                draft_revision="checkpoint",
+                cache_quantization="bfloat16",
+                runtime_compat="test",
+                attention_backend="mha",
+                draft_attention_backend="mha",
+                skip_softmax_threshold=0.0,
+                eagle3_layers_to_capture=(),
+                kv_producer=_kv_producer_options(
+                    args, draft_dtype="bfloat16", plugin_runtime_config=False
+                ),
+            )
+    assert identities[False, False] == identities[False, True]
+    assert identities[True, False] == identities[True, True]
+    assert identities[False, False] != identities[True, False]
 
 
 def test_settings_refuse_head_partitioned_payload_on_cyclic_owners(construction):
@@ -238,7 +391,7 @@ def test_settings_validate_limits_against_actual_host_capacity(construction):
     args.kvstore_storage_backend_extra_config = json.dumps(
         {"async": {"max_host_blocks": storage.num_host_lcm_blocks + 1}}
     )
-    with pytest.raises(ValueError, match="exceeds usable Host parents"):
+    with pytest.raises(ValueError, match="exceeds the Host pool's blocks"):
         l3_settings(args, model, None, **factory_kwargs)
 
 

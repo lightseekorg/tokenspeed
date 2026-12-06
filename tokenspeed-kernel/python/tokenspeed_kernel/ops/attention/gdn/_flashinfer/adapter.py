@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 
 import torch
 from flashinfer.gdn_decode import (
@@ -33,6 +34,20 @@ from flashinfer.gdn_kernels.gdn_decode_mtp import (
     get_vec_size_mtp,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule as _original_prefill
+
+
+def prefill_supports_state_pages() -> bool:
+    """Whether the native prefill API accepts separate read and write indices."""
+    return {"state_indices", "output_state", "output_state_indices"} <= set(
+        inspect.signature(_original_prefill).parameters
+    )
+
+
+def is_rubin_prefill_available() -> bool:
+    """Whether FlashInfer includes the SM107 prefill implementation."""
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+
+    return compatibility_error("prefill") is None
 
 
 def gated_delta_rule_mtp(
@@ -76,7 +91,7 @@ def gated_delta_rule_mtp(
             cache, ``[>=B, >=T, HV, V, K]``. Every live step is overwritten.
         ssm_state_indices: Optional int32 ``[B, T]`` per-token pool write rows;
             mutually exclusive with the intermediate cache and requires
-            state updates, T >= 2 and a contiguous pool (verify scratch).
+            state updates and T >= 2. The pool may have padded page strides.
         disable_state_update: Suppress pool writes. Otherwise the final state
             overwrites the read row unless per-token destinations are supplied.
         use_qk_l2norm: Normalize q/k inside the kernel.
@@ -172,7 +187,7 @@ def _mtp_runner(enable_pdl: bool):
     if not enable_pdl:
         return gdn_decode_mtp.run_mtp_decode
 
-    from tokenspeed_kernel.ops.attention.gdn._flashinfer.pdl import _adapt_module
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import _adapt_module
 
     return _adapt_module(
         gdn_decode_mtp,
@@ -191,7 +206,7 @@ def _bf16_runners(enable_pdl: bool):
     if not enable_pdl:
         return vars(gdn_decode_bf16_state)
 
-    from tokenspeed_kernel.ops.attention.gdn._flashinfer.pdl import _adapt_module
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import _adapt_module
 
     return _adapt_module(
         gdn_decode_bf16_state,
@@ -223,7 +238,7 @@ def _decode_runner(enable_pdl: bool):
 
     from flashinfer import gdn_decode
     from flashinfer.gdn_kernels import gdn_decode_pretranspose
-    from tokenspeed_kernel.ops.attention.gdn._flashinfer.pdl import (
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
         _adapt_module,
         _clone_function,
     )
@@ -249,17 +264,26 @@ def _decode_runner(enable_pdl: bool):
             _gated_delta_rule_bf16_state=bf16["gated_delta_rule"],
             _gated_delta_rule_bf16_state_mtp=bf16["gated_delta_rule_mtp"],
         )
-    return _clone_function(_original_decode, {**vars(gdn_decode), **overrides})
+    return gdn_decode.flashinfer_api(trace=gdn_decode.gated_delta_rule_decode_trace)(
+        _clone_function(_original_decode, {**vars(gdn_decode), **overrides})
+    )
 
 
 @functools.cache
 def _prefill_runner(enable_pdl: bool):
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+
+    if current_platform().arch_version == ArchVersion(10, 7):
+        reason = compatibility_error("prefill")
+        if reason is not None:
+            raise RuntimeError(reason)
     if not enable_pdl:
         return _original_prefill
 
     from flashinfer import gdn_prefill
     from flashinfer.gdn_kernels.blackwell import gdn_prefill as sm100
-    from tokenspeed_kernel.ops.attention.gdn._flashinfer.pdl import (
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
         _adapt_module,
         _clone_function,
         _PdlKernel,
@@ -268,21 +292,38 @@ def _prefill_runner(enable_pdl: bool):
     class PdlGatedDeltaNetChunkedKernel(sm100.GatedDeltaNetChunkedKernel):
         kernel = _PdlKernel(sm100.GatedDeltaNetChunkedKernel.kernel)
 
+    overrides = {"GatedDeltaNetChunkedKernel": PdlGatedDeltaNetChunkedKernel}
+    if "_PREFILL_KERNEL_CLASSES" in vars(sm100):
+        # New FlashInfer selects a device body through this table. Rebinding
+        # only the old class name would silently bypass PDL on both variants.
+        overrides["_PREFILL_KERNEL_CLASSES"] = {
+            variant: type(
+                f"Pdl{kernel_class.__name__}",
+                (kernel_class,),
+                {"kernel": _PdlKernel(kernel_class.kernel)},
+            )
+            for variant, kernel_class in sm100._PREFILL_KERNEL_CLASSES.items()
+        }
+
     adapted = _adapt_module(
         sm100,
         kernels=(),
         launchers=(),
         entrypoints=("chunk_gated_delta_rule_sm100",),
         caches=("_get_compiled_cache",),
-        overrides={"GatedDeltaNetChunkedKernel": PdlGatedDeltaNetChunkedKernel},
+        overrides=overrides,
     )
-    return _clone_function(
+    rebound = _clone_function(
         _original_prefill,
         {
             **vars(gdn_prefill),
             "chunk_gated_delta_rule_sm100": adapted["chunk_gated_delta_rule_sm100"],
         },
     )
+
+    # Preserve the public API's logging, tensor dumps and trace template. Only
+    # the host dispatch globals change; the API body keeps its input checks.
+    return gdn_prefill.flashinfer_api(trace=gdn_prefill.gdn_prefill_trace)(rebound)
 
 
 def gated_delta_rule_decode_pretranspose(*, enable_pdl: bool, **kwargs):

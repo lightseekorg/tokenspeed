@@ -142,21 +142,28 @@ class Metric:
             self._prometheus_metric.observe(value)
         self._emit(value, weight=1)
 
-    def observe_batched(self, interval: float, num_new_tokens: int) -> None:
-        """Record a per-token interval with its token count as weight."""
+    def observe_weighted(self, value: float, *, total: float, weight: int) -> None:
+        """Emit an atomic weighted sample and update Prometheus without a loop.
+
+        The sample is an aggregate mean, not a distribution of individual values.
+        Supply the original total to keep the Prometheus sum exact. Raw events
+        carry only value and weight; sinks reconstructing their product may round.
+        """
         self._check_operation("observe")
-        if num_new_tokens <= 0:
+        if weight <= 0:
             return
-        value = interval / num_new_tokens
-        histogram = self._prometheus_metric
-        if histogram is not None:
-            # Retain the original total interval without multiply-back rounding.
-            histogram._sum.inc(interval)
-            for index, bound in enumerate(histogram._upper_bounds):
+        if self._prometheus_metric is not None:
+            histogram = self._prometheus_metric
+            # Mirror Histogram.observe using prometheus_client internals; the
+            # reporter tests cover sum, count, and buckets across dependency upgrades.
+            histogram._sum.inc(total)
+            for bound, bucket in zip(
+                histogram._upper_bounds, histogram._buckets, strict=True
+            ):
                 if value <= bound:
-                    histogram._buckets[index].inc(num_new_tokens)
+                    bucket.inc(weight)
                     break
-        self._emit(value, weight=num_new_tokens)
+        self._emit(value, weight=weight)
 
 
 class MetricFactory:

@@ -38,6 +38,8 @@ from tokenspeed_kernel.ops.communication import (
     prepare_allreduce_fusion as kernel_prepare_allreduce_fusion,
 )
 from tokenspeed_kernel.ops.communication import (
+    prepare_quantized_allreduce_residual_rmsnorm,
+    quantized_allreduce_residual_rmsnorm_heap_bytes,
     reducescatter_residual_rmsnorm,
 )
 
@@ -165,7 +167,7 @@ def try_fused_dp_column_linear(
         weight: Local output-channel shard of the linear weight.
         weight_scales: Block-FP8 weight scales, or None for unsupported formats.
         owner_rows: Physical counts in subgroup order, including graph padding.
-        out: Caller-owned destination for this owner's complete output channels.
+        out: Destination for this owner's complete output channels.
         workspace: Collectively prepared scratch for this linear operation.
         backend: Backend used to prepare the workspace; None selects the global
             backend.
@@ -238,6 +240,91 @@ def projection_all_gather(
     return backend.projection_all_gather(tensor, rows, quantize, workspace)
 
 
+def projection_gather_mm(
+    tensor: torch.Tensor,
+    rows: int,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    workspace: ProjectionWorkspace,
+    backend: CommBackend | None,
+) -> torch.Tensor:
+    """Gather every owner's rows and project them through this rank's weight shard.
+
+    Args:
+        tensor: This owner's ``[local_rows, K]`` rows, ``local_rows <= rows``.
+        rows: Physical per-owner extent, the same on every rank.
+        weight: This rank's unquantized ``[N / TP, K]`` output shard.
+        out: Caller-owned ``[TP * rows, N / TP]`` destination; owner ``p``'s
+            rows land at ``[p * rows, (p + 1) * rows)``, with zero rows for its
+            padding.
+        workspace: A collectively prepared ``gather`` projection workspace.
+        backend: Backend used to prepare the workspace; None selects the global
+            backend.
+
+    Returns:
+        out.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.projection_gather_mm(tensor, rows, weight, out, workspace)
+
+
+def projection_mm_reduce_scatter(
+    tensor: torch.Tensor,
+    rows: int,
+    weight: torch.Tensor,
+    workspace: ProjectionWorkspace,
+    backend: CommBackend | None,
+) -> torch.Tensor:
+    """Project all rows through this rank's weight shard and sum every rank's
+    partial into owner rows.
+
+    Args:
+        tensor: All ``[rows_total, K / TP]`` rows, ``rows_total <= TP * rows``;
+            owner ``p`` owns rows ``[p * rows, (p + 1) * rows)``.
+        rows: Physical per-owner extent, the same on every rank.
+        weight: This rank's unquantized ``[N, K / TP]`` input shard.
+        workspace: A collectively prepared ``scatter`` projection workspace.
+        backend: Backend used to prepare the workspace; None selects the global
+            backend.
+
+    Returns:
+        This owner's ``[rows, N]`` sums, owned by the caller.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.projection_mm_reduce_scatter(tensor, rows, weight, workspace)
+
+
+def projection_mm_to_owners(
+    tensor: torch.Tensor,
+    rows: int,
+    weight: torch.Tensor,
+    workspace: ProjectionWorkspace,
+    backend: CommBackend | None,
+) -> torch.Tensor:
+    """Project all rows through this rank's output shard and return this owner's
+    rows with every rank's shard.
+
+    Args:
+        tensor: All ``[rows_total, K]`` rows, the same on every rank,
+            ``rows_total <= TP * rows``; owner ``p`` owns rows
+            ``[p * rows, (p + 1) * rows)``.
+        rows: Physical per-owner extent, the same on every rank.
+        weight: This rank's unquantized ``[N / TP, K]`` output shard.
+        workspace: A collectively prepared ``transpose`` projection workspace.
+        backend: Backend used to prepare the workspace; None selects the global
+            backend.
+
+    Returns:
+        This owner's ``[rows, N]`` rows with zero padding rows, borrowed until
+        the next projection.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.projection_mm_to_owners(tensor, rows, weight, workspace)
+
+
 def projection_all_to_all(
     tensor: torch.Tensor,
     rows: int,
@@ -297,6 +384,57 @@ def all_reduce(
     if backend is None:
         backend = get_global_backend()
     return backend.all_reduce(tensor, group, op=op)
+
+
+def supports_all_reduce_sconv(
+    x: torch.Tensor, weight: torch.Tensor, group: Group
+) -> bool:
+    """Select ``all_reduce_sconv`` before scheduling the producer's all-reduce.
+
+    x describes the producer's anticipated ``[T, H]`` partial (shape, dtype,
+    device, contiguity) and weight the convolution's ``[H, W]`` taps; no
+    values are read. The backend configuration and its workspace stay fixed
+    between this query and execution.
+    """
+    return get_global_backend().supports_all_reduce_sconv(x, weight, group)
+
+
+def all_reduce_sconv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    ring: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    seq_idx: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    checkpoint: torch.Tensor,
+    output_scale: float,
+    group: Group,
+) -> torch.Tensor:
+    """Execute fusion selected by ``supports_all_reduce_sconv``: sum this
+    rank's ``[T, H]`` partial x over group and convolve the sum as
+    ``inkling_ring_sconv``'s decode kernel does (static taps, residual, no
+    activation or live publish), updating the ring. The all-reduce releases
+    the convolution before it ends, so the convolution's cold reads of its
+    taps, ring and routing run under it. Returns the ``[T, H]`` convolution,
+    bit for bit the all-reduce followed by the convolution.
+    """
+    return get_global_backend().all_reduce_sconv(
+        x,
+        weight,
+        ring,
+        cu_seqlens,
+        seq_idx,
+        cache_indices,
+        has_initial_state,
+        seq_lens,
+        block_table,
+        checkpoint,
+        output_scale,
+        group,
+    )
 
 
 def supports_all_reduce_mhc_norm(
@@ -366,6 +504,67 @@ def prepare_all_reduce_lane(
     return backend.prepare_all_reduce_lane(group, hidden_dim)
 
 
+def prepare_shard_exchange(
+    group: Group,
+    channels: int,
+    max_rows: int,
+    dtype: torch.dtype,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Prepare a backend-owned exchange for even ``all_to_all_transpose`` /
+    ``all_to_all_head_scatter`` calls before graph capture.
+
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments (layers do it at build time, like ``prepare_all_reduce_lane``).
+
+    Args:
+        group: Global ranks of the exchange.
+        channels: The full feature width ``W * F_local`` of the exchanged rows.
+        max_rows: Rows per rank the prepared exchange serves; larger calls
+            and uneven row counts take the generic all-to-all.
+        dtype: Element type of the exchanged rows.
+        backend: Backend to prepare, or ``None`` for the global backend.
+
+    Returns:
+        Whether the backend prepared a dedicated exchange.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_shard_exchange(group, channels, max_rows, dtype)
+
+
+def prepare_small_exchange(
+    group: Group,
+    cap_bytes: int,
+    float_cap_bytes: int,
+    timeout_ns: int,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Prepare a one-hop exchange for small payloads before graph capture.
+
+    It serves ``all_gather_single``, ``all_gather`` and equal-split
+    ``all_to_all_single`` calls, and :func:`all_gather_float_words_single`
+    calls of up to ``float_cap_bytes`` per rank.
+
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments. Larger or unaligned calls keep the generic collectives.
+
+    Args:
+        group: Global ranks of the exchange.
+        cap_bytes: Largest per-rank payload the exchange serves, a multiple of 16.
+        float_cap_bytes: Largest per-rank float-word gather it serves, a
+            multiple of 16, or 0 for none.
+        timeout_ns: Bound of every in-kernel wait for a peer.
+        backend: Backend to prepare, or ``None`` for the global backend.
+
+    Returns:
+        Whether the backend prepared a dedicated exchange.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_small_exchange(group, cap_bytes, float_cap_bytes, timeout_ns)
+
+
 def prepare_all_reduce_buffers(
     group: Group,
     *,
@@ -397,6 +596,50 @@ def prepare_all_reduce_buffers(
     )
 
 
+def prepare_all_reduce_runtime(
+    groups: tuple[Group, ...],
+    dtype: torch.dtype,
+    backend: CommBackend | None,
+) -> bool:
+    """Prepare ordinary reductions before profiling memory or capturing graphs.
+
+    Args:
+        groups: Shared device groups in collective preparation order.
+        dtype: Model activation dtype.
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether any group has a prepared ordinary all-reduce implementation.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    prepared = False
+    for group in groups:
+        prepared = backend.prepare_all_reduce_runtime(group, dtype) or prepared
+    return prepared
+
+
+def prepare_word_max(group: Group, max_rows: int, backend: CommBackend | None) -> bool:
+    """Prepare ``group``'s all-reduce MAX of int64 words before graph capture.
+
+    The greedy argmax over a vocab-sharded LM head reduces one packed key per
+    sampled row (``VocabParallelArgmax``); with the word MAX prepared that is
+    one launch (``CommBackend.try_word_max``) instead of an all-reduce MAX.
+    Collective over ``group``.
+
+    Args:
+        group: The LM head's tensor-parallel group.
+        max_rows: Most rows one argmax reduces.
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether the group's word MAX takes ``max_rows`` words.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_word_max(group, max_rows)
+
+
 def prepare_all_reduce_fusion(
     group: Group,
     hidden_dim: int,
@@ -414,6 +657,73 @@ def prepare_all_reduce_fusion(
         )
     except Exception:
         return False
+
+
+# Elements per scale of the quantized fused all-reduce
+# (--allreduce-quantization): the more accurate of the kernel's groups, and
+# no slower than the other.
+QUANTIZED_ALL_REDUCE_GROUP_SIZE = 32
+
+
+def quantized_allreduce_selected(num_tokens: int) -> bool:
+    """Whether a fused all-reduce + residual + RMSNorm of ``num_tokens`` rows
+    reduces quantized payloads (``--allreduce-quantization``).
+
+    The quantized kernel takes the rows past ``--comm-fusion-max-num-tokens``,
+    where the exact fused kernels stop and the transfer dominates; every rank
+    of the group decides alike from the row count. ``CommManager.should_fuse``
+    and ``RMSNorm``'s fused forwards follow this one predicate.
+    """
+    # utils.env imports server_args, which imports this package.
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    return (
+        global_server_args_dict["allreduce_quantization"] != "none"
+        and num_tokens > global_server_args_dict["comm_fusion_max_num_tokens"]
+    )
+
+
+def reserve_quantized_allreduce(
+    group: Group, hidden_dim: int, max_token_num: int
+) -> None:
+    """Reserve the Iris heap that ``prepare_quantized_allreduce`` takes for
+    ``group`` and ``hidden_dim``, beside the reservations of other widths;
+    call before the heap exists (the ordinary reductions' preparation
+    creates it)."""
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+    reserve_iris_heap(
+        f"quantized_allreduce_residual_rmsnorm{group}x{hidden_dim}",
+        quantized_allreduce_residual_rmsnorm_heap_bytes(
+            len(group), max_token_num, hidden_dim, QUANTIZED_ALL_REDUCE_GROUP_SIZE
+        ),
+    )
+
+
+def prepare_quantized_allreduce(
+    group: Group, hidden_dim: int, max_token_num: int, quantization: str
+) -> None:
+    """Prepare the quantized fused all-reduce of ``group`` before graph
+    capture, on the heap ``reserve_quantized_allreduce`` reserved. Collective
+    over ``group``.
+
+    Raises:
+        ValueError: No quantized kernel serves the group size and width.
+    """
+    from tokenspeed_kernel.ops.communication.iris import create_iris_heap
+
+    # Creates the heap, with the reservation, where no earlier preparation
+    # did (the ordinary reductions' usually has).
+    create_iris_heap()
+    process_group = _get_process_group(group)
+    prepare_quantized_allreduce_residual_rmsnorm(
+        rank=process_group.rank(),
+        group=process_group,
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        quantization=quantization,
+        group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+    )
 
 
 def can_acquire_all_reduce_outputs(
@@ -455,6 +765,97 @@ def acquire_all_reduce_outputs(
     return backend.acquire_all_reduce_outputs(shapes, like, group, op=op)
 
 
+def acquire_exchange_input(
+    nbytes: int,
+    like: torch.Tensor,
+    group: Group,
+    backend: CommBackend | None = None,
+) -> torch.Tensor:
+    """Acquire ``nbytes`` (uint8) for a producer to fill, then send with
+    :func:`all_gather_single`, an even :func:`all_to_all_single` or
+    :func:`try_combine_records`. Launches nothing.
+
+    A backend that pulls inputs in place lends its storage, which the next
+    such exchange's producer may overwrite: fill and exchange it before
+    acquiring again. Every rank of ``group`` asks for the same size.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.acquire_exchange_input(nbytes, like, group)
+
+
+def try_combine_records(
+    records: torch.Tensor,
+    group: Group,
+    *,
+    head_dim: int,
+    partial_dtype: torch.dtype,
+    output_dtype: torch.dtype,
+    backend: CommBackend | None = None,
+) -> torch.Tensor | None:
+    """Exchange DCP attention ``records`` (int32 ``[len(group), tokens,
+    local_heads, words + 1]``, row ``r`` for group rank ``r``) and combine
+    this rank's in one step, as ``CommBackend.try_combine_records``; None
+    where the backend has no such step."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.try_combine_records(
+        records,
+        group,
+        head_dim=head_dim,
+        partial_dtype=partial_dtype,
+        output_dtype=output_dtype,
+    )
+
+
+def supports_gather_owned_topk(
+    rows: int,
+    topk: int,
+    group: Group,
+    rider_bytes: int,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Whether the group can run :func:`gather_owned_topk` on ``rows`` rows of
+    ``topk`` local candidates, each with ``rider_bytes`` of rider, as
+    ``CommBackend.supports_gather_owned_topk``. Host values only."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.supports_gather_owned_topk(rows, topk, group, rider_bytes)
+
+
+def gather_owned_topk(
+    scores: torch.Tensor,
+    positions: torch.Tensor,
+    local_page_table: torch.Tensor,
+    query_requests: torch.Tensor,
+    group: Group,
+    *,
+    page_size: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+    rider: torch.Tensor | None = None,
+    gathered_rider: torch.Tensor | None = None,
+    backend: CommBackend | None = None,
+) -> None:
+    """This rank's share of the global top-k over ``group``'s local
+    candidates as local slots, without gathering the scores, and every
+    rank's ``rider`` rows; see ``CommBackend.gather_owned_topk``."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.gather_owned_topk(
+        scores,
+        positions,
+        local_page_table,
+        query_requests,
+        group,
+        page_size=page_size,
+        out=out,
+        lens_out=lens_out,
+        rider=rider,
+        gathered_rider=gathered_rider,
+    )
+
+
 def all_gather(
     tensor: torch.Tensor,
     group: Group,
@@ -477,6 +878,23 @@ def all_gather_single(
     if backend is None:
         backend = get_global_backend()
     backend.all_gather_single(output, input, group)
+
+
+def all_gather_float_words_single(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    group: Group,
+    backend: CommBackend | None = None,
+) -> None:
+    """All-gather float words (FP32, BF16 pairs, or E4M3 bytes) into ``output``.
+
+    As :func:`all_gather_single`, except that a NaN word may come back with
+    other NaN bits, which lets a prepared one-hop exchange send the words as
+    themselves.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    backend.all_gather_float_words_single(output, input, group)
 
 
 def all_gather_single_async(
@@ -576,6 +994,12 @@ def all_to_all_transpose(
         # Nothing to move for the whole group (every rank reads the same
         # counts, so every rank skips the collective together).
         return x.new_empty(0, world_size * width)
+    if backend is None:
+        backend = get_global_backend()
+    if all(count == rows for count in input_split_sizes):
+        exchanged = backend.try_shard_exchange(x, group, inverse=True)
+        if exchanged is not None:
+            return exchanged
     received = x.new_empty(world_size * rows, width)
     all_to_all_single(
         received,
@@ -632,6 +1056,14 @@ def all_to_all_head_scatter(
     if rows_full == 0:
         # Nothing to move for the whole group; every rank skips together.
         return x.new_empty(0, heads_local, dim)
+    if backend is None:
+        backend = get_global_backend()
+    if all(count == rows_own for count in output_split_sizes):
+        exchanged = backend.try_shard_exchange(
+            x.reshape(rows_own, heads * dim), group, inverse=False
+        )
+        if exchanged is not None:
+            return exchanged.view(rows_full, heads_local, dim)
     # Head block i (destined for rank i) becomes send chunk i.
     sent = (
         x.view(rows_own, world_size, heads_local * dim)

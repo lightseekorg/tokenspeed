@@ -39,6 +39,16 @@ if TYPE_CHECKING:
 _MAX_LCM_BLOCK_BYTES = (1 << 63) - 1
 _MAX_KERNEL_PAGE_ID = (1 << 31) - 1
 
+# Atom-addressed history uses a distinct plane id from native byte-page layouts.
+# Pipeline stages append their index to give each stage its own plane.
+FLAT_KV_PLANE = "flatkv_atoms"
+
+
+def is_flat_kv_plane(plane_id: str) -> bool:
+    """Whether the plane's full-history fields use atom page IDs."""
+    return plane_id == FLAT_KV_PLANE or plane_id.startswith(f"{FLAT_KV_PLANE}.")
+
+
 # Byte width per cache dtype name. This module stays torch-free (pure integer
 # geometry, and the plan travels the PD wire as JSON), so dtypes are named by
 # string and their widths live in this table.
@@ -118,6 +128,10 @@ def cache_dtype_bytes(dtype_name: str) -> int:
 # kernels, so the shape they imply is built here once.
 MXFP8_KV_SCALE_TILE_TOKENS = 128
 MXFP8_SCALE_BLOCK_SIZE = 32
+# Number of channels covered by one E4M3 scale byte in an FP4 KV row.
+FP4_KV_SCALE_BLOCK_SIZE = 16
+# The field name distinguishes these persisted bytes from token-major V scales.
+FP4_VALUE_SCALE_PLANE = "v_scale_interleaved"
 
 
 def _split_cache_field_id(field_id: str) -> tuple[int, str]:
@@ -279,6 +293,48 @@ class CacheMemoryPlan:
 
     def plane(self, plane_id: str) -> CachePlaneLayout:
         return self._planes_by_id[plane_id]
+
+    def validate_kernel_page_range(
+        self,
+        group_id: str,
+        *,
+        atom_pages_per_block: int,
+        kernel_subpages: int,
+        kernel_page_size: int,
+        max_write_slot: int,
+        shard_count: int,
+    ) -> None:
+        """Check translated page IDs fit signed int32 and token write slots stay
+        at or below ``max_write_slot``, the largest value their consumer stores.
+
+        ``kernel_subpages`` is the logical pages per scheduler block;
+        ``atom_pages_per_block`` also includes any physical gaps. Capacity
+        includes the null page. Sharded tables address all owners before mapping
+        their virtual slots to owner-local rows.
+        This check uses only metadata, never an arena allocation.
+        """
+        if (
+            shard_count < 1
+            or kernel_subpages < 1
+            or atom_pages_per_block < kernel_subpages
+            or kernel_page_size < 1
+        ):
+            raise ValueError(f"cache group {group_id!r}: invalid kernel page geometry")
+        max_atom = (
+            (self.group(group_id).page_count - 1) * shard_count * atom_pages_per_block
+            + kernel_subpages
+            - 1
+        )
+        max_slot = max_atom * kernel_page_size + kernel_page_size - 1
+        for name, value, limit in (
+            ("atom page id", max_atom, _MAX_KERNEL_PAGE_ID),
+            ("kernel token slot", max_slot, max_write_slot),
+        ):
+            if value > limit:
+                raise ValueError(
+                    f"cache group {group_id!r}: {name} {value} exceeds "
+                    f"the maximum {limit}"
+                )
 
     def field_page_byte_offset(self, field_id: str, page_id: int) -> int:
         """Return one field page's byte offset in the shared cache arena."""

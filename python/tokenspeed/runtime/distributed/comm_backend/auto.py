@@ -22,7 +22,8 @@
 
 Wraps NCCL and optional low-latency GPU backends. CUDA IPC and symmetric-memory
 backends are only selected for node-local groups; groups spanning nodes fall
-back to NCCL. ``AutoBackend.route`` is the one place that decides which
+back to NCCL, except for the Iris all-reduce on gfx1250, which maps a world in
+one fabric domain. ``AutoBackend.route`` is the one place that decides which
 implementation serves a collective; every public method asks it first.
 """
 
@@ -30,6 +31,7 @@ import enum
 import logging
 
 import torch
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import (
@@ -49,6 +51,9 @@ from tokenspeed.runtime.distributed.comm_backend.triton_rsag import TritonRSAGBa
 from tokenspeed.runtime.distributed.comm_backend.trtllm_allreduce import (
     MAX_ONESHOT_BYTES,
     TrtllmAllReduceBackend,
+)
+from tokenspeed.runtime.distributed.process_group_manager import (
+    process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -111,6 +116,12 @@ class Route(enum.Enum):
     TIERED = "tiered"
 
 
+def _aligned(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` contiguous at a 16-byte aligned address: itself, or a copy."""
+    tensor = tensor.contiguous()
+    return tensor.clone() if tensor.data_ptr() % 16 else tensor
+
+
 class AutoBackend(CommBackend):
     """Composite backend that selects the best strategy per call."""
 
@@ -121,6 +132,11 @@ class AutoBackend(CommBackend):
         self._rsag = TritonRSAGBackend(fallback=self._nccl)
         # Projection fallbacks retain Auto's ordinary routing and numerics.
         self._projection = ProjectionBackend(fallback=self)
+        # Lamport token/channel-shard exchanges prepared by layers at build
+        # time (prepare_shard_exchange), keyed by (group, full channel width).
+        self._shard_exchanges: dict[tuple[Group, int], object] = {}
+        # One-hop LL exchanges of small payloads (prepare_small_exchange).
+        self._small_exchanges: dict[Group, object] = {}
 
     @property
     def nccl(self) -> NcclBackend:
@@ -174,9 +190,19 @@ class AutoBackend(CommBackend):
             if folded is not None:
                 return folded
         rows = tensor.contiguous().view(-1, tensor.shape[-1] if tensor.dim() else 1)
-        # Last-dim gather on the multicast kernels: [rows, world * width], rank-major.
-        gathered = self.all_gather(rows, group, dim=-1)
-        parts = gathered.view(rows.shape[0], world_size, rows.shape[1]).transpose(0, 1)
+        if current_platform().is_amd and not self._iris.gathers_in_one_launch(
+            rows, group
+        ):
+            # Past one Iris launch, NCCL's row gather is faster (TP4 MI350, 2048
+            # rows of 2304: 221 against 778 us) and is already rank-major.
+            parts = rows.new_empty((world_size, *rows.shape))
+            self._nccl.all_gather_single(parts.view(-1, rows.shape[1]), rows, group)
+        else:
+            # Last-dim gather on the multicast kernels: [rows, world * width], rank-major.
+            gathered = self.all_gather(rows, group, dim=-1)
+            parts = gathered.view(rows.shape[0], world_size, rows.shape[1]).transpose(
+                0, 1
+            )
         ordered_fold_sum(parts, rows)
         if rows.data_ptr() != tensor.data_ptr():
             tensor.copy_(rows.view(tensor.shape))
@@ -237,6 +263,31 @@ class AutoBackend(CommBackend):
             return False
         nprocs_per_node = mapping.nprocs_per_node
         return len({rank // nprocs_per_node for rank in group}) > 1
+
+    @staticmethod
+    def _iris_maps_world() -> bool | None:
+        """Whether the Iris heap, which spans the world, can map every rank.
+
+        Distributed initialization decides this on AMD; None before it does,
+        or off AMD, where the Iris module is never loaded.
+        """
+        if not current_platform().is_amd:
+            return None
+        from tokenspeed_kernel.ops.communication.iris import iris_maps_world
+
+        return iris_maps_world()
+
+    def _iris_reaches(self, group: Group) -> bool:
+        """Whether Iris may run over ``group``.
+
+        A world the heap cannot map keeps every group on NCCL. Groups spanning
+        nodes also need gfx1250 and a world known to be mapped; before that is
+        decided, only node-local groups qualify.
+        """
+        maps_world = self._iris_maps_world()
+        if not self._group_spans_nodes(group):
+            return maps_world is not False
+        return current_platform().is_cdna5 and maps_world is True
 
     @staticmethod
     def _multicast_reachable(group: Group) -> bool:
@@ -329,8 +380,16 @@ class AutoBackend(CommBackend):
     # ---- Public CommBackend interface ----
 
     def get_prepared_all_gather(self, group: Group, dtype: torch.dtype):
+        if current_platform().is_nvidia:
+            # One lamport exchange on the all-reduce workspace; the NCCL-only knob keeps NCCL.
+            if self._force_deterministic_rsag():
+                return None
+            return self._trtllm_ar.prepared_lamport_all_gather(group, dtype)
+        # Unlike the all-reduce gates, gathers keep spanning groups on NCCL even
+        # where Iris maps other nodes: the column gather is unvalidated across
+        # the gfx1250 fabric.
         if (
-            not current_platform().is_cdna4
+            not iris_kernels_supported(current_platform())
             or len(group) not in (4, 8)
             or self._force_deterministic_rsag()
             or self._group_spans_nodes(group)
@@ -348,6 +407,14 @@ class AutoBackend(CommBackend):
             return False
         return self._iris.broadcast_from_first_rank(tensor, group)
 
+    def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
+        return self._iris.try_word_max(words, group)
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        if not self.can_prepare_all_reduce_buffers(group, torch.bfloat16):
+            return False
+        return self._iris.prepare_word_max(group, max_rows)
+
     def all_reduce(
         self,
         tensor: torch.Tensor | tuple[torch.Tensor, ...],
@@ -364,9 +431,7 @@ class AutoBackend(CommBackend):
             tensors = tensor
             if len(tensors) == 0:
                 raise ValueError("all-reduce requires at least one tensor")
-            use_nccl = self._force_deterministic_rsag() or self._group_spans_nodes(
-                group
-            )
+            use_nccl = self._force_deterministic_rsag() or not self._iris_reaches(group)
             if (
                 not use_nccl
                 and current_platform().is_amd
@@ -407,10 +472,9 @@ class AutoBackend(CommBackend):
         # the trtllm backend then runs Tier 2 (mnnvl vs IPC, by pattern, payload
         # bytes and the IPC kernel's strategy) inside _ar_fusion_workspace.
         #   1. trtllm_ar armed for this group ...... trtllm_ar   (mnnvl / IPC fusion)
-        #   2. group spans nodes ................... NCCL
+        #   2. group Iris cannot map ............... NCCL
         #   3. producer-owned memory or Iris can run Iris
         #   4. otherwise ........................... NCCL
-        spans_nodes = self._group_spans_nodes(group)
         # trtllm_ar carries an mnnvl workspace that spans nodes; it is only
         # armed for a group when that succeeded, so has_trtllm_ar() is itself
         # the "usable here" test. Checking it before the cross-node NCCL
@@ -418,7 +482,7 @@ class AutoBackend(CommBackend):
         # the workspace is armed and never called.
         if self._trtllm_ar.has_trtllm_ar(group):
             return self._trtllm_ar.all_reduce(tensor, group, op=op)
-        if spans_nodes:
+        if not self._iris_reaches(group):
             return self._nccl.all_reduce(tensor, group, op=op)
         if self._iris.can_reduce_outputs((tensor,), group, op=op):
             # The producer wrote into acquired Iris symmetric memory, so the
@@ -427,6 +491,48 @@ class AutoBackend(CommBackend):
         if self._iris.can_run(tensor, group, op=op):
             return self._iris.all_reduce(tensor, group, op=op)
         return self._nccl.all_reduce(tensor, group, op=op)
+
+    def supports_all_reduce_sconv(
+        self, x: torch.Tensor, weight: torch.Tensor, group: Group
+    ) -> bool:
+        # The fusion sums as the tiered dispatch's trtllm all-reduce does;
+        # the batch-invariant and deterministic routes keep fusions off.
+        return (
+            self.route(Collective.ALL_REDUCE, x, group) is Route.TIERED
+            and self._trtllm_ar.has_trtllm_ar(group)
+            and self._trtllm_ar.supports_all_reduce_sconv(x, weight, group)
+        )
+
+    def all_reduce_sconv(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        ring: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        seq_idx: torch.Tensor,
+        cache_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        checkpoint: torch.Tensor,
+        output_scale: float,
+        group: Group,
+    ) -> torch.Tensor:
+        return self._trtllm_ar.all_reduce_sconv(
+            x,
+            weight,
+            ring,
+            cu_seqlens,
+            seq_idx,
+            cache_indices,
+            has_initial_state,
+            seq_lens,
+            block_table,
+            checkpoint,
+            output_scale,
+            group,
+            fp32_acc=False,
+        )
 
     def supports_all_reduce_mhc_norm(
         self, x: torch.Tensor, norm_weight: torch.Tensor, group: Group
@@ -456,12 +562,14 @@ class AutoBackend(CommBackend):
 
         Return None unless AMD uses a node-local tiered route without trtllm.
         """
-        # Same eligibility as the producer-direct all-reduce in _all_reduce_one.
+        # The fused mHC kernel runs only on gfx950, which keeps groups spanning
+        # nodes on NCCL. It stays node-local even where the Iris all-reduce spans trays.
         if (
             not current_platform().is_amd
             or self.route(Collective.ALL_REDUCE, tensor, group) is not Route.TIERED
             or self._trtllm_ar.has_trtllm_ar(group)
             or self._group_spans_nodes(group)
+            or not self._iris_reaches(group)
         ):
             return None
         return self._iris.all_reduce_mhc_post(tensor, residual, post, comb, group)
@@ -477,7 +585,7 @@ class AutoBackend(CommBackend):
             or dtype != torch.bfloat16
             or self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
+            or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         )
 
@@ -498,6 +606,11 @@ class AutoBackend(CommBackend):
             dtype=dtype,
         )
 
+    def prepare_all_reduce_runtime(self, group: Group, dtype: torch.dtype) -> bool:
+        if not self.can_prepare_all_reduce_buffers(group, dtype):
+            return False
+        return self._iris.prepare_all_reduce_runtime(group, dtype)
+
     def can_acquire_all_reduce_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],
@@ -514,12 +627,14 @@ class AutoBackend(CommBackend):
         if (
             self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
+            or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
             return False
         if current_platform().is_amd:
-            return self._iris.can_acquire_outputs(shapes, like, group, op=op)
+            return self._iris.can_acquire_outputs(
+                shapes, like, group, spans_nodes=self._group_spans_nodes(group), op=op
+            )
         return self._iris.can_acquire_all_reduce_outputs(shapes, like, group, op=op)
 
     def acquire_all_reduce_outputs(
@@ -535,23 +650,15 @@ class AutoBackend(CommBackend):
         if (
             self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
+            or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
             return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        if current_platform().is_amd and not self._iris.can_acquire_outputs(
-            shapes,
-            like,
-            group,
-            op=op,
-        ):
-            return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        return self._iris.acquire_all_reduce_outputs(
-            shapes,
-            like,
-            group,
-            op=op,
-        )
+        if current_platform().is_amd:
+            return self._iris.acquire_outputs(
+                shapes, like, group, spans_nodes=self._group_spans_nodes(group), op=op
+            )
+        return self._iris.acquire_all_reduce_outputs(shapes, like, group, op=op)
 
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
@@ -561,22 +668,219 @@ class AutoBackend(CommBackend):
             and tensor.dim() == 2
             and dim in (-1, tensor.dim() - 1)
         ):
+            # Spanning groups stay off Iris here too; see get_prepared_all_gather.
             if (
-                current_platform().is_cdna4
+                iris_kernels_supported(current_platform())
                 and not self._group_spans_nodes(group)
+                and self._iris_reaches(group)
                 and not self._trtllm_ar.has_trtllm_ar(group)
             ):
                 return self._iris.all_gather(tensor, group, dim)
             # Small rows ride the all-reduce workspace's barrier-free exchange.
             gathered = self._trtllm_ar.lamport_all_gather(tensor, group)
+            if gathered is None:
+                gathered = self._small_all_gather(tensor, group, dim)
             if gathered is not None:
                 return gathered
             return self._rsag.all_gather(tensor, group, dim)
+        gathered = self._small_all_gather(tensor, group, dim)
+        if gathered is not None:
+            return gathered
         return self._nccl.all_gather(tensor, group, dim)
+
+    def _small_all_gather(
+        self, tensor: torch.Tensor, group: Group, dim: int
+    ) -> torch.Tensor | None:
+        """Run ``all_gather`` through the group's prepared one-hop exchange.
+
+        Returns None where the exchange does not serve ``tensor``.
+        """
+        state = self._small_exchanges.get(group)
+        # Only the size decides, which every rank of a call shares.
+        if state is None or not state.serves(
+            tensor.numel() * tensor.element_size(), floats=False
+        ):
+            return None
+        from tokenspeed_kernel.ops.communication.cute_dsl import cute_dsl_ll_all_gather
+
+        # NCCL's layout: rank blocks gathered along dim 0, then moved to ``dim``.
+        world = len(group)
+        gathered = tensor.new_empty((world * tensor.shape[0], *tensor.shape[1:]))
+        cute_dsl_ll_all_gather(state, _aligned(tensor), gathered)
+        dim = dim + tensor.dim() if dim < 0 else dim
+        if dim == 0:
+            return gathered
+        blocks = gathered.reshape((world, *tensor.shape)).unbind(0)
+        return torch.cat(blocks, dim=dim)
+
+    def acquire_exchange_input(
+        self, nbytes: int, like: torch.Tensor, group: Group
+    ) -> torch.Tensor:
+        if self._iris_reaches(group):
+            return self._iris.acquire_exchange_input(nbytes, like, group)
+        return super().acquire_exchange_input(nbytes, like, group)
+
+    def try_combine_records(
+        self,
+        records: torch.Tensor,
+        group: Group,
+        *,
+        head_dim: int,
+        partial_dtype: torch.dtype,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        # The combine is the unfused one's, bit for bit, so neither the
+        # batch-invariant envelope nor determinism vetoes it.
+        if self._iris_reaches(group):
+            return self._iris.try_combine_records(
+                records,
+                group,
+                head_dim=head_dim,
+                partial_dtype=partial_dtype,
+                output_dtype=output_dtype,
+            )
+        return None
+
+    def supports_gather_owned_topk(
+        self, rows: int, topk: int, group: Group, rider_bytes: int
+    ) -> bool:
+        # The selection is the gathered one's, bit for bit.
+        return self._iris_reaches(group) and self._iris.supports_gather_owned_topk(
+            rows, topk, group, rider_bytes
+        )
+
+    def gather_owned_topk(
+        self,
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        group: Group,
+        *,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+        rider: torch.Tensor | None = None,
+        gathered_rider: torch.Tensor | None = None,
+    ) -> None:
+        self._iris.gather_owned_topk(
+            scores,
+            positions,
+            local_page_table,
+            query_requests,
+            group,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+            rider=rider,
+            gathered_rider=gathered_rider,
+        )
+
+    def prepare_small_exchange(
+        self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
+    ) -> bool:
+        # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
+        if group in self._small_exchanges:
+            state = self._small_exchanges[group]
+            return (
+                state.cap_bytes >= cap_bytes
+                and state.float_cap_bytes >= float_cap_bytes
+            )
+        if len(group) < 2 or not current_platform().is_nvidia:
+            return False
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            create_ll_exchange_state,
+        )
+
+        state = create_ll_exchange_state(
+            pg_manager.get_process_group("gloo", group),
+            torch.device("cuda", torch.cuda.current_device()),
+            cap_bytes=cap_bytes,
+            float_cap_bytes=float_cap_bytes,
+            timeout_ns=timeout_ns,
+            eligible=not self._force_deterministic_rsag(),
+        )
+        if state is None:
+            return False
+        self._small_exchanges[group] = state
+        return True
+
+    def all_gather_float_words_single(
+        self, output: torch.Tensor, input: torch.Tensor, group: Group
+    ) -> None:
+        # Words travel as themselves when the prepared exchange serves the size.
+        state = self._small_exchanges.get(group)
+        payload = input.numel() * input.element_size()
+        received = output.numel() * output.element_size()
+        if (
+            state is None
+            or not state.serves(payload, floats=True)
+            or received != payload * len(group)
+        ):
+            return self.all_gather_single(output, input, group)
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            cute_dsl_ll_all_gather_floats,
+        )
+
+        target = output
+        if not output.is_contiguous() or output.data_ptr() % 16:
+            target = torch.empty(output.shape, dtype=output.dtype, device=output.device)
+        cute_dsl_ll_all_gather_floats(state, _aligned(input), target)
+        if target is not output:
+            output.copy_(target)
+
+    def _small_exchange(
+        self, output: torch.Tensor, input: torch.Tensor, group: Group, gather: bool
+    ) -> object | None:
+        """The group's prepared LL exchange when it serves this call, else None.
+
+        Only sizes and the group decide, which every rank of a call shares;
+        a rank's unaligned or strided operands are staged locally
+        (``_run_small_exchange``).
+        """
+        state = self._small_exchanges.get(group)
+        if state is None:
+            return None
+        payload = input.numel() * input.element_size()
+        if not gather:
+            if payload % len(group):
+                return None
+            payload //= len(group)
+        received = output.numel() * output.element_size()
+        if not state.serves(payload, floats=False) or received != payload * len(group):
+            return None
+        return state
+
+    @staticmethod
+    def _run_small_exchange(
+        state, output: torch.Tensor, input: torch.Tensor, gather: bool
+    ) -> None:
+        """Run one LL call into ``output``, staging operands it cannot address."""
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            cute_dsl_ll_all_gather,
+            cute_dsl_ll_all_to_all,
+        )
+
+        exchange = cute_dsl_ll_all_gather if gather else cute_dsl_ll_all_to_all
+        # The call writes every output byte: a staged output needs no copy in.
+        target = output
+        if not output.is_contiguous() or output.data_ptr() % 16:
+            target = torch.empty(output.shape, dtype=output.dtype, device=output.device)
+        exchange(state, _aligned(input), target)
+        if target is not output:
+            output.copy_(target)
 
     def all_gather_single(
         self, output: torch.Tensor, input: torch.Tensor, group: Group
     ) -> None:
+        # Pure data movement: an input borrowed from Iris's pull exchange is
+        # pulled in place, every bit preserved. Only NVIDIA prepares the
+        # one-hop exchange, and Iris is AMD's.
+        state = self._small_exchange(output, input, group, gather=True)
+        if state is not None:
+            return self._run_small_exchange(state, output, input, gather=True)
+        if self._iris_reaches(group):
+            return self._iris.all_gather_single(output, input, group)
         return self._nccl.all_gather_single(output, input, group)
 
     def all_gather_single_async(
@@ -589,6 +893,63 @@ class AutoBackend(CommBackend):
             return self._ordered_fold_reduce_scatter(tensor, group)
         return self._nccl.reduce_scatter(tensor, group)
 
+    def prepare_shard_exchange(
+        self, group: Group, channels: int, max_rows: int, dtype: torch.dtype
+    ) -> bool:
+        # The Lamport exchange (tokenspeed_a2a_lamport): one NVLink hop per
+        # packet instead of NCCL's send/recv kernel, for the small decode
+        # exchanges of head / tensor parallel layouts. Pure data movement,
+        # every bit preserved, so no numerics envelope vetoes it.
+        world_size = len(group)
+        if (
+            not current_platform().is_nvidia
+            or dtype != torch.bfloat16
+            or world_size not in (2, 4, 8)
+            or channels <= 0
+            or channels % (2 * world_size)
+            or max_rows < 1
+            or 3 * (max_rows * channels // 2) + 2 * world_size > 2**31 - 1
+            or self._group_spans_nodes(group)
+        ):
+            return False
+        prepared = self._shard_exchanges.get((group, channels))
+        if prepared is not None:
+            # Growing would move scratch that captured graphs hold.
+            return prepared.max_rows >= max_rows
+        from tokenspeed_kernel.ops.communication.cuda import TokenSpeedA2ALamportState
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        self._shard_exchanges[(group, channels)] = TokenSpeedA2ALamportState(
+            pg_manager.get_device_process_group(group),
+            max_rows,
+            channels,
+            device,
+            min(128, sms),
+        )
+        return True
+
+    def try_shard_exchange(
+        self, tensor: torch.Tensor, group: Group, inverse: bool
+    ) -> torch.Tensor | None:
+        world_size = len(group)
+        rows = tensor.shape[0] // world_size if inverse else tensor.shape[0]
+        channels = tensor.shape[1] * world_size if inverse else tensor.shape[1]
+        state = self._shard_exchanges.get((group, channels))
+        # Only group-wide facts decide (preparation, rows, dtype): every rank
+        # takes the same path. Layout is fixed up locally.
+        if state is None or rows > state.max_rows or tensor.dtype != torch.bfloat16:
+            return None
+        from tokenspeed_kernel.ops.communication.cuda import tokenspeed_a2a_lamport
+
+        sent = tensor.contiguous()
+        if sent.data_ptr() % 16:
+            sent = sent.clone()
+        out = sent.new_empty(
+            (rows, channels) if inverse else (world_size * rows, channels // world_size)
+        )
+        return tokenspeed_a2a_lamport(state, sent, inverse=inverse, out=out)
+
     def all_to_all_single(
         self,
         output: torch.Tensor,
@@ -599,6 +960,20 @@ class AutoBackend(CommBackend):
     ) -> None:
         # Pure data movement: no reduction, so nothing to fold for the
         # batch-invariant envelope and no symmetric-memory path to veto.
+        even = output_split_sizes is None and input_split_sizes is None
+        state = (
+            self._small_exchange(output, input, group, gather=False) if even else None
+        )
+        if state is not None:
+            return self._run_small_exchange(state, output, input, gather=False)
+        if self._iris_reaches(group):
+            return self._iris.all_to_all_single(
+                output,
+                input,
+                group,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+            )
         return self._nccl.all_to_all_single(
             output,
             input,
@@ -664,6 +1039,34 @@ class AutoBackend(CommBackend):
         workspace: ProjectionWorkspace,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return self._projection.all_gather(tensor, rows, quantize, workspace)
+
+    def projection_gather_mm(
+        self,
+        tensor: torch.Tensor,
+        rows: int,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ProjectionWorkspace,
+    ) -> torch.Tensor:
+        return self._projection.gather_mm(tensor, rows, weight, out, workspace)
+
+    def projection_mm_reduce_scatter(
+        self,
+        tensor: torch.Tensor,
+        rows: int,
+        weight: torch.Tensor,
+        workspace: ProjectionWorkspace,
+    ) -> torch.Tensor:
+        return self._projection.mm_reduce_scatter(tensor, rows, weight, workspace)
+
+    def projection_mm_to_owners(
+        self,
+        tensor: torch.Tensor,
+        rows: int,
+        weight: torch.Tensor,
+        workspace: ProjectionWorkspace,
+    ) -> torch.Tensor:
+        return self._projection.mm_to_owners(tensor, rows, weight, workspace)
 
     def projection_all_to_all(
         self,

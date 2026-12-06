@@ -29,14 +29,15 @@ from __future__ import annotations
 
 import importlib.util
 import os
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from tokenspeed.runtime.cache.host_storage import host_block_capacity
 from tokenspeed.runtime.cache.l3.config import (
     L3Settings,
     MooncakeStoreSettings,
     parse_extra_config,
 )
-from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -46,7 +47,22 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
-def _kv_producer_options(args: ServerArgs, *, draft_dtype: str) -> dict[str, Any]:
+def model_checkpoint_id(server_args: ServerArgs, model_config: ModelConfig) -> str:
+    from tokenspeed.runtime.cache.l3.identity import l3_checkpoint_id
+
+    return l3_checkpoint_id(
+        model_config.model_path,
+        hf_config=model_config.hf_config,
+        revision=str(model_config.revision or ""),
+        load_format=str(server_args.load_format),
+        model_loader_extra_config=server_args.model_loader_extra_config,
+        ext_yaml=str(server_args.ext_yaml or ""),
+    )
+
+
+def _kv_producer_options(
+    args: ServerArgs, *, draft_dtype: str, plugin_runtime_config: bool
+) -> dict[str, Any]:
     """Snapshot numerical and partition choices for the deployment identity.
 
     Target dtype is already part of the packed-cache signature. An empty
@@ -58,7 +74,16 @@ def _kv_producer_options(args: ServerArgs, *, draft_dtype: str) -> dict[str, Any
     return {
         "draft_dtype": draft_dtype,
         "numerics": args.numerics,
+        # Runtime-config hooks separate plugin execution policy from HF data.
+        # Keep a marker even with no explicit options so old checkpoint-owned
+        # policies cannot share KV with the new launch-owned policy.
+        **(
+            {"extra_server_args": dict(args.extra_server_args)}
+            if args.extra_server_args or plugin_runtime_config
+            else {}
+        ),
         "yarn_ramp_mask_device": args.yarn_ramp_mask_device,
+        "yarn_frequency_device": args.yarn_frequency_device,
         "mla_lora_scale": args.mla_lora_scale,
         "layer_boundary_norm": args.layer_boundary_norm,
         "router_topk": args.router_topk,
@@ -89,29 +114,245 @@ def _kv_producer_options(args: ServerArgs, *, draft_dtype: str) -> dict[str, Any
         "dense_tp_size": mapping.dense.tp_size,
         "moe_tp_size": mapping.moe.tp_size,
         "moe_ep_size": mapping.moe.ep_size,
+        # Large prefill calls attend through another kernel; listed only when
+        # on, so deployments without it keep their identity.
+        **(
+            {"enable_qsa_prefill_bf16_scratch": True}
+            if args.enable_qsa_prefill_bf16_scratch
+            else {}
+        ),
     }
 
 
 def mooncake_store_library() -> str:
     """The Mooncake store library the engine host loads:
     ``TOKENSPEED_MOONCAKE_STORE_LIBRARY``, else the store's C ABI the
-    tokenspeed-mooncake wheel installs."""
+    installed Mooncake wheel ships."""
+    from tokenspeed.runtime.utils.env import envs
+
     override = envs.TOKENSPEED_MOONCAKE_STORE_LIBRARY.get()
     if override:
         return override
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
         raise ImportError(
-            "Please install tokenspeed-mooncake to use --kvstore-storage-backend "
-            "mooncake."
+            "Please install Mooncake to use --kvstore-storage-backend mooncake."
         )
     path = os.path.join(spec.submodule_search_locations[0], "libmooncake_store.so")
     if not os.path.exists(path):
         raise RuntimeError(
-            f"{path} is missing: the L3 store needs a tokenspeed-mooncake build "
-            "with the store's C ABI"
+            f"{path} is missing: the L3 store needs a Mooncake build with the "
+            "store's C ABI"
         )
     return path
+
+
+def _cache_checkpoint_ids(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+    world_cpu_group: ProcessGroup | None,
+    *,
+    for_peer: bool,
+) -> list[str]:
+    if for_peer:
+        from tokenspeed.runtime.cache.l3.identity import warn_if_unpinned_peer_weights
+
+        target = str(model_config.revision or "")
+        draft = (
+            str(draft_model_config.revision or "")
+            if draft_model_config is not None
+            else ""
+        )
+        if server_args.mapping.rank == 0:
+            revisions = [target] if draft_model_config is None else [target, draft]
+            warn_if_unpinned_peer_weights(server_args.weight_version, revisions)
+        return [target, draft]
+
+    import torch.distributed as dist
+
+    from tokenspeed.runtime.cache.l3.identity import share_l3_checkpoint_ids
+
+    initialized = dist.is_available() and dist.is_initialized()
+    if world_cpu_group is not None:
+        if not initialized or dist.get_backend(world_cpu_group) != "gloo":
+            raise ValueError("L3 checkpoint agreement requires a Gloo CPU group")
+        world_size = dist.get_world_size(world_cpu_group)
+        rank = dist.get_rank(world_cpu_group)
+    else:
+        if initialized and dist.get_world_size() > 1:
+            raise ValueError("L3 checkpoint agreement requires an explicit CPU group")
+        world_size, rank = 1, 0
+    checkpoint_id = model_checkpoint_id(server_args, model_config)
+    draft_revision = (
+        model_checkpoint_id(server_args, draft_model_config)
+        if draft_model_config is not None
+        else ""
+    )
+
+    def gather_checkpoint_ids(payload: list) -> list:
+        gathered = [None] * world_size
+        dist.all_gather_object(gathered, payload, group=world_cpu_group)
+        return gathered
+
+    return share_l3_checkpoint_ids(
+        [checkpoint_id, draft_revision],
+        rank=rank,
+        world_size=world_size,
+        gather=gather_checkpoint_ids,
+    )
+
+
+def cache_deployment_id(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+    *,
+    host_cache: HostCacheResources,
+    world_cpu_group: ProcessGroup | None,
+    for_peer: bool = False,
+) -> str:
+    """The cache namespace's deployment id: everything that shapes a cached
+    page's bytes (``storage_deployment_id``). Pages are shared only under one
+    id -- through the L3 tier, or between peer replicas
+    (``cache/peer.py``).
+
+    Args:
+        server_args: Resolved launch settings; numerical choices are snapshotted.
+        model_config: Target checkpoint configuration, without model weights.
+        draft_model_config: Draft checkpoint configuration, or None.
+        host_cache: Shared Host resources and resolved CPU cache facts.
+        for_peer: Apply the live peer cache compatibility rules.
+        world_cpu_group: Gloo group for multi-rank persistent L3 checkpoint
+            agreement. Live peers and single-process L3 pass None.
+
+    Returns:
+        The id; the weight version is not part of it.
+    """
+    return cache_layout_deployment_id(
+        server_args,
+        model_config,
+        draft_model_config,
+        cache_layout=host_cache,
+        checkpoint_granularities=host_cache.checkpoint_granularities,
+        group_shard_counts=host_cache.ownership.shard_counts,
+        attention_backend_name=host_cache.attention_backend_name,
+        draft_attention_backend_name=host_cache.draft_attention_backend_name,
+        world_cpu_group=world_cpu_group,
+        for_peer=for_peer,
+    )
+
+
+def cache_layout_deployment_id(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+    *,
+    cache_layout: Any,
+    checkpoint_granularities: tuple[tuple[str, int], ...],
+    group_shard_counts: Sequence[int],
+    attention_backend_name: str,
+    draft_attention_backend_name: str,
+    world_cpu_group: ProcessGroup | None,
+    for_peer: bool,
+) -> str:
+    """``cache_deployment_id`` from the cache facts themselves, for a rank
+    that has no ``HostCacheResources``: a rank of a shared L2 pool, which
+    allocates no Host storage and which the pool admits by this id
+    (``cache/shared_l2``).
+
+    Args:
+        server_args: Resolved launch settings; numerical choices are snapshotted.
+        model_config: Target checkpoint configuration, without model weights.
+        draft_model_config: Draft checkpoint configuration, or None.
+        cache_layout: The packed Host CacheBlock layout, as
+            ``cache_layout_signature`` reads it.
+        checkpoint_granularities: The groups whose checkpoints are coarser
+            than a page, with their granularity.
+        group_shard_counts: Each cache group's shard count.
+        attention_backend_name: The resolved target attention backend.
+        draft_attention_backend_name: The resolved draft attention backend.
+        world_cpu_group: The existing Gloo world group for checkpoint agreement;
+            None in a single-process deployment. Every rank calls this.
+        for_peer: Apply the live peer cache compatibility rules.
+
+    Returns:
+        The id; the weight version is not part of it.
+    """
+    from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS
+
+    eagle3_layers_to_capture: tuple[int, ...] = ()
+    if server_args.speculative_algorithm in AUX_CAPTURE_SPEC_ALGORITHMS:
+        configured_layers = server_args.eagle3_layers_to_capture
+        if configured_layers:
+            eagle3_layers_to_capture = tuple(int(layer) for layer in configured_layers)
+        elif draft_model_config is not None:
+            from tokenspeed.runtime.execution.factory import _eagle_aux_layer_ids
+
+            draft_layers = _eagle_aux_layer_ids(draft_model_config.hf_config)
+            if draft_layers:
+                eagle3_layers_to_capture = tuple(int(layer) for layer in draft_layers)
+    from tokenspeed.runtime.cache.l3.identity import cache_layout_signature
+
+    cache_signature = cache_layout_signature(
+        cache_layout,
+        cache_dtype=f"{server_args.kv_cache_dtype}:{model_config.dtype}",
+        checkpoint_granularities=checkpoint_granularities,
+    )
+    from tokenspeed.runtime.cache.l3.identity import (
+        L3_RUNTIME_COMPAT,
+        l3_cache_quantization_id,
+        storage_deployment_id,
+    )
+
+    checkpoint_id, draft_revision = _cache_checkpoint_ids(
+        server_args,
+        model_config,
+        draft_model_config,
+        world_cpu_group,
+        for_peer=for_peer,
+    )
+    pipeline_rank = server_args.mapping.pp_rank if server_args.mapping.has_pp else 0
+    if draft_model_config is not None:
+        draft_model = str(draft_model_config.model_path)
+        draft_quantization = str(draft_model_config.quantization or "")
+    else:
+        draft_model = ""
+        draft_quantization = ""
+    cache_quantization = l3_cache_quantization_id(
+        quantization=str(model_config.quantization or ""),
+        quantization_param_path=str(server_args.quantization_param_path or ""),
+        draft_quantization=draft_quantization,
+    )
+    return storage_deployment_id(
+        str(server_args.model),
+        revision=checkpoint_id,
+        model_overrides=model_config.model_override_args,
+        cache_signature=cache_signature,
+        pipeline_rank=pipeline_rank,
+        attn_tp_size=int(server_args.mapping.attn.tp_size),
+        group_shard_counts=group_shard_counts,
+        draft_model=draft_model,
+        draft_revision=draft_revision,
+        cache_quantization=cache_quantization,
+        runtime_compat=L3_RUNTIME_COMPAT,
+        attention_backend=attention_backend_name,
+        draft_attention_backend=draft_attention_backend_name,
+        skip_softmax_threshold=float(server_args.skip_softmax_threshold),
+        eagle3_layers_to_capture=eagle3_layers_to_capture,
+        for_peer=for_peer,
+        kv_producer=_kv_producer_options(
+            server_args,
+            plugin_runtime_config=(
+                model_config.runtime_config is not None
+                or draft_model_config is not None
+                and draft_model_config.runtime_config is not None
+            ),
+            draft_dtype=(
+                str(draft_model_config.dtype) if draft_model_config is not None else ""
+            ),
+        ),
+    )
 
 
 def l3_settings(
@@ -173,127 +414,27 @@ def l3_settings(
                         f"{field_id} is head-partitioned"
                     )
 
-    from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS
-
-    eagle3_layers_to_capture: tuple[int, ...] = ()
-    if server_args.speculative_algorithm in AUX_CAPTURE_SPEC_ALGORITHMS:
-        configured_layers = server_args.eagle3_layers_to_capture
-        if configured_layers:
-            eagle3_layers_to_capture = tuple(int(layer) for layer in configured_layers)
-        elif draft_model_config is not None:
-            from tokenspeed.runtime.execution.factory import _eagle_aux_layer_ids
-
-            draft_layers = _eagle_aux_layer_ids(draft_model_config.hf_config)
-            if draft_layers:
-                eagle3_layers_to_capture = tuple(int(layer) for layer in draft_layers)
-    attention_backend_name = host_cache.attention_backend_name
-    draft_attention_backend_name = host_cache.draft_attention_backend_name
     from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig
-    from tokenspeed.runtime.cache.l3.identity import cache_layout_signature
 
-    cache_signature = cache_layout_signature(
-        host_cache,
-        cache_dtype=f"{server_args.kv_cache_dtype}:{model_config.dtype}",
-    )
     config = StorageRuntimeConfig.from_extra_config(
         server_args.kvstore_storage_backend_extra_config,
-        host_blocks=host_storage.num_host_lcm_blocks,
+        host_blocks=host_block_capacity(host_storage, ownership.shard_counts),
         prefix_granularity=host_cache.memory_plan.prefix_granularity,
     )
-    import torch.distributed as dist
-
-    from tokenspeed.runtime.cache.l3.identity import (
-        L3_RUNTIME_COMPAT,
-        l3_cache_quantization_id,
-        l3_checkpoint_id,
-        share_l3_checkpoint_ids,
-        storage_deployment_id,
-    )
-
-    initialized = dist.is_available() and dist.is_initialized()
-    if world_cpu_group is not None:
-        if not initialized or dist.get_backend(world_cpu_group) != "gloo":
-            raise ValueError("L3 checkpoint agreement requires a Gloo CPU group")
-        world_size = dist.get_world_size(world_cpu_group)
-        rank = dist.get_rank(world_cpu_group)
-    else:
-        if initialized and dist.get_world_size() > 1:
-            raise ValueError("L3 checkpoint agreement requires an explicit CPU group")
-        world_size, rank = 1, 0
-    checkpoint_id = l3_checkpoint_id(
-        model_config.model_path,
-        hf_config=model_config.hf_config,
-        revision=str(model_config.revision or ""),
-        load_format=str(server_args.load_format),
-        # LoadConfig currently gets the same empty extra-config;
-        # both must stay aligned if a shard pattern is wired through.
-        model_loader_extra_config={},
-        ext_yaml=str(server_args.ext_yaml or ""),
-    )
-    if draft_model_config is not None:
-        draft_revision = l3_checkpoint_id(
-            draft_model_config.model_path,
-            hf_config=draft_model_config.hf_config,
-            revision=str(draft_model_config.revision or ""),
-            load_format=str(server_args.load_format),
-            model_loader_extra_config={},
-            ext_yaml=str(server_args.ext_yaml or ""),
-        )
-    else:
-        draft_revision = ""
-
-    def gather_checkpoint_ids(payload: list) -> list:
-        gathered = [None] * world_size
-        dist.all_gather_object(gathered, payload, group=world_cpu_group)
-        return gathered
-
-    checkpoint_id, draft_revision = share_l3_checkpoint_ids(
-        [checkpoint_id, draft_revision],
-        rank=rank,
-        world_size=world_size,
-        gather=gather_checkpoint_ids,
-    )
-    pipeline_rank = server_args.mapping.pp_rank if server_args.mapping.has_pp else 0
-    if draft_model_config is not None:
-        draft_model = str(draft_model_config.model_path)
-        draft_quantization = str(draft_model_config.quantization or "")
-    else:
-        draft_model = ""
-        draft_quantization = ""
-    cache_quantization = l3_cache_quantization_id(
-        quantization=str(model_config.quantization or ""),
-        quantization_param_path=str(server_args.quantization_param_path or ""),
-        draft_quantization=draft_quantization,
-    )
-    deployment_id = storage_deployment_id(
-        str(server_args.model),
-        revision=checkpoint_id,
-        model_overrides=model_config.model_override_args,
-        cache_signature=cache_signature,
-        pipeline_rank=pipeline_rank,
-        attn_tp_size=int(server_args.mapping.attn.tp_size),
-        group_shard_counts=ownership.shard_counts,
-        draft_model=draft_model,
-        draft_revision=draft_revision,
-        cache_quantization=cache_quantization,
-        runtime_compat=L3_RUNTIME_COMPAT,
-        attention_backend=attention_backend_name,
-        draft_attention_backend=draft_attention_backend_name,
-        skip_softmax_threshold=float(server_args.skip_softmax_threshold),
-        eagle3_layers_to_capture=eagle3_layers_to_capture,
-        kv_producer=_kv_producer_options(
-            server_args,
-            draft_dtype=(
-                str(draft_model_config.dtype) if draft_model_config is not None else ""
-            ),
-        ),
+    deployment_id = cache_deployment_id(
+        server_args,
+        model_config,
+        draft_model_config,
+        host_cache=host_cache,
+        world_cpu_group=world_cpu_group,
     )
 
     pp_size = server_args.mapping.pp_size if server_args.mapping.has_pp else 1
     return L3Settings(
         runtime=config,
         deployment_id=deployment_id,
-        has_draft=bool(draft_model),
+        has_draft=draft_model_config is not None
+        and bool(str(draft_model_config.model_path)),
         weight_version=str(server_args.weight_version),
         host_buffer=int(host_storage.host_buffer.data_ptr()),
         host_buffer_bytes=int(host_storage.host_buffer_bytes),

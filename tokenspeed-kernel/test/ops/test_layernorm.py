@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.layernorm import (
@@ -8,13 +10,21 @@ from tokenspeed_kernel.numerics.torch.layernorm import (
     torch_rmsnorm,
     torch_weightless_rmsnorm,
 )
-from tokenspeed_kernel.ops.layernorm import add_rmsnorm, grouped_rmsnorm
+from tokenspeed_kernel.ops.layernorm import (
+    add_rmsnorm,
+    gemma_rmsnorm,
+    grouped_rmsnorm,
+)
 from tokenspeed_kernel.ops.layernorm.triton import (
     _add_rmsnorm_kernel,
+    _fused_qk_rmsnorm_kernel,
+    _fused_qk_rmsnorm_rope_kernel,
+    _grouped_gemma_rmsnorm_kernel,
     _rmsnorm_kernel,
     fused_qk_rmsnorm_rope,
     qk_rmsnorm,
     rmsnorm,
+    triton_gemma_rmsnorm,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -249,6 +259,24 @@ def test_rmsnorm_reads_strided_rows_in_place(device: str) -> None:
     )
 
 
+def test_rmsnorm_writes_strided_rows_in_place(device: str) -> None:
+    # EAGLE-3/4 fc_norm: each aux hidden state's norm lands in its column slice
+    # of one concatenated buffer, leaving the other columns untouched.
+    x = torch.randn(9, 3 * 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(512, device=device, dtype=torch.float32)
+    out = torch.randn_like(x)
+    untouched = out.clone()
+    rmsnorm(x[:, 512:1024], weight, 1e-6, out=out[:, 512:1024])
+    torch.testing.assert_close(
+        out[:, 512:1024],
+        rmsnorm(x[:, 512:1024].contiguous(), weight, 1e-6),
+        rtol=0,
+        atol=0,
+    )
+    assert torch.equal(out[:, :512], untouched[:, :512])
+    assert torch.equal(out[:, 1024:], untouched[:, 1024:])
+
+
 def test_rmsnorm_inplace(device: str) -> None:
     num_tokens = 7
     hidden_size = 128
@@ -318,6 +346,94 @@ def test_fused_qk_rmsnorm_rope_matches_the_statements(
     )
     for got, want in zip(fused, contiguous, strict=True):
         assert torch.equal(got, want)
+
+
+def test_fused_qk_rmsnorm_rope_heads_do_not_depend_on_their_neighbors(
+    device: str,
+) -> None:
+    """Beam's 12 + 2 heads per rank, bit for bit each head launched alone."""
+    q, k, q_weight, k_weight, cache, positions = _rope_inputs(37, 12, 2, device)
+    q_out, k_out = _rope(q, k, q_weight, k_weight, cache, positions)
+    head_dim = q_weight.shape[0]
+    for head in range(12):
+        kv = head % 2
+        q_cols = slice(head * head_dim, (head + 1) * head_dim)
+        kv_cols = slice(kv * head_dim, (kv + 1) * head_dim)
+        alone = _rope(q[:, q_cols], k[:, kv_cols], q_weight, k_weight, cache, positions)
+        assert torch.equal(alone[0], q_out[:, q_cols])
+        assert torch.equal(alone[1], k_out[:, kv_cols])
+
+
+def test_fused_qk_rmsnorm_rope_rows_do_not_depend_on_the_call_size(
+    device: str,
+) -> None:
+    """A prefill-sized call's rows, bit for bit the same rows called alone."""
+    q, k, q_weight, k_weight, cache, positions = _rope_inputs(601, 12, 2, device)
+    whole = _rope(q, k, q_weight, k_weight, cache, positions)
+    for rows in (slice(0, 1), slice(37, 101), slice(597, 601)):
+        part = _rope(q[rows], k[rows], q_weight, k_weight, cache, positions[rows])
+        for got, want in zip(part, whole, strict=True):
+            assert torch.equal(got, want[rows])
+
+
+def test_fused_qk_rmsnorm_rope_compiles_once_per_token_block(device: str) -> None:
+    """One compile per tokens-per-program bucket, none per token count."""
+    q, k, q_weight, k_weight, cache, positions = _rope_inputs(1100, 12, 2, device)
+
+    def run(tokens: int) -> None:
+        _rope(q[:tokens], k[:tokens], q_weight, k_weight, cache, positions[:tokens])
+
+    run(1)
+    run(601)
+    with assert_no_triton_compile(_fused_qk_rmsnorm_rope_kernel):
+        for tokens in (2, 16, 37, 511, 512, 1024, 1100):
+            run(tokens)
+
+
+def _qk_norm(q, k, q_weight, k_weight, positions):
+    # The in-kernel SSMax is a PTX multiply; AMD runs Beam's SSMax through Gluon.
+    positions = positions if platform.is_nvidia else None
+    return qk_rmsnorm(
+        q, k, q_weight, k_weight, 1e-6, weight_offset=0.0, ssmax_positions=positions
+    )
+
+
+def test_qk_rmsnorm_heads_do_not_depend_on_their_neighbors(device: str) -> None:
+    """Beam's 12 + 2 heads per rank, bit for bit each head launched alone."""
+    q, k, q_weight, k_weight, _, positions = _rope_inputs(37, 12, 2, device)
+    q_out, k_out = _qk_norm(q, k, q_weight, k_weight, positions)
+    head_dim = q_weight.shape[0]
+    for head in range(12):
+        kv = head % 2
+        q_cols = slice(head * head_dim, (head + 1) * head_dim)
+        kv_cols = slice(kv * head_dim, (kv + 1) * head_dim)
+        alone = _qk_norm(q[:, q_cols], k[:, kv_cols], q_weight, k_weight, positions)
+        assert torch.equal(alone[0], q_out[:, q_cols])
+        assert torch.equal(alone[1], k_out[:, kv_cols])
+
+
+def test_qk_rmsnorm_rows_do_not_depend_on_the_call_size(device: str) -> None:
+    """A prefill-sized call's rows, bit for bit the same rows called alone."""
+    q, k, q_weight, k_weight, _, positions = _rope_inputs(601, 12, 2, device)
+    whole = _qk_norm(q, k, q_weight, k_weight, positions)
+    for rows in (slice(0, 1), slice(37, 101), slice(597, 601)):
+        part = _qk_norm(q[rows], k[rows], q_weight, k_weight, positions[rows])
+        for got, want in zip(part, whole, strict=True):
+            assert torch.equal(got, want[rows])
+
+
+def test_qk_rmsnorm_compiles_once_per_token_block(device: str) -> None:
+    """One compile per tokens-per-program bucket, none per token count."""
+    q, k, q_weight, k_weight, _, positions = _rope_inputs(1100, 12, 2, device)
+
+    def run(tokens: int) -> None:
+        _qk_norm(q[:tokens], k[:tokens], q_weight, k_weight, positions[:tokens])
+
+    run(1)
+    run(601)
+    with assert_no_triton_compile(_fused_qk_rmsnorm_kernel):
+        for tokens in (2, 16, 37, 511, 512, 1024, 1100):
+            run(tokens)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -555,3 +671,109 @@ def test_add_rmsnorm_contract(device: str) -> None:
             fp4_scale=None,
             gemma=False,
         )
+
+
+def _gemma_reference(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """FP32 Gemma RMSNorm of ``x`` (plus ``residual``), and the rounded residual sum."""
+    total = x.float() if residual is None else x.float() + residual.float()
+    normed = total * torch.rsqrt(total.pow(2).mean(-1, keepdim=True) + eps)
+    new_residual = None if residual is None else total.to(x.dtype)
+    return normed * (1.0 + weight.float()), new_residual
+
+
+def _assert_gemma_close(out: torch.Tensor, ref: torch.Tensor) -> None:
+    if out.dtype == torch.float32:
+        torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+        return
+    torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+    # Each value is the FP32 result rounded once: another summation order may
+    # round a value next to a rounding boundary the other way, never further
+    # than one unit in the last place.
+    finfo = torch.finfo(out.dtype)
+    magnitude = torch.maximum(out.float().abs(), ref.abs()).clamp_min(finfo.tiny)
+    ulp = finfo.eps * torch.exp2(torch.floor(torch.log2(magnitude)))
+    assert ((out.float() - ref).abs() <= ulp).all()
+
+
+# The selected kernel (FlashInfer on NVIDIA, Triton elsewhere) and the Triton
+# kernel by name, so NVIDIA runs also cover the portable kernel.
+GEMMA_NORMS = pytest.mark.parametrize(
+    "norm", [gemma_rmsnorm, triton_gemma_rmsnorm], ids=["selected", "triton"]
+)
+
+
+@GEMMA_NORMS
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("hidden_size", [128, 256, 2560, 5120])
+@pytest.mark.parametrize("rows", [1, 7, 300])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_gemma_rmsnorm_matches_reference(
+    norm,
+    dtype: torch.dtype,
+    hidden_size: int,
+    rows: int,
+    with_residual: bool,
+    device: str,
+) -> None:
+    eps = 1e-6
+    x = torch.randn(rows, hidden_size, device=device, dtype=dtype) * 3
+    residual = torch.randn_like(x) * 3 if with_residual else None
+    weight = (torch.randn(hidden_size, device=device) * 0.5).to(dtype)
+    ref, ref_residual = _gemma_reference(x, weight, eps, residual)
+
+    result = norm(x, weight, eps, residual)
+
+    if with_residual:
+        out, new_residual = result
+        assert torch.equal(new_residual, ref_residual)
+    else:
+        out = result
+    assert out.shape == x.shape and out.dtype == dtype
+    _assert_gemma_close(out, ref)
+
+
+@GEMMA_NORMS
+def test_gemma_rmsnorm_reads_strided_and_3d_inputs(norm, device: str) -> None:
+    """Column slices of a fused projection and per-head [tokens, heads, dim] views."""
+    eps = 1e-6
+    wide = torch.randn(9, 3 * 512, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(512, device=device, dtype=torch.bfloat16) * 0.5
+    untouched = wide[:, 512:].clone()
+
+    x = wide[:, :512]
+    residual_wide = torch.randn(9, 2 * 512, device=device, dtype=torch.bfloat16)
+    residual = residual_wide[:, 512:]
+    ref, ref_residual = _gemma_reference(x, weight, eps, residual)
+    out, new_residual = norm(x, weight, eps, residual)
+    _assert_gemma_close(out, ref)
+    assert torch.equal(new_residual, ref_residual)
+    assert torch.equal(wide[:, 512:], untouched)
+
+    x = wide[:, 512 : 2 * 512]
+    ref, _ = _gemma_reference(x, weight, eps, None)
+    _assert_gemma_close(norm(x, weight, eps, None), ref)
+
+    heads = wide.view(9, 3, 512)[:, 1:]
+    ref, _ = _gemma_reference(heads, weight, eps, None)
+    _assert_gemma_close(norm(heads, weight, eps, None), ref)
+
+
+def test_triton_gemma_rmsnorm_compiles_once_across_batch_sizes(device: str) -> None:
+    hidden_size = 5120
+    x = torch.randn(300, hidden_size, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(hidden_size, device=device, dtype=torch.bfloat16)
+
+    def run(rows: int) -> None:
+        triton_gemma_rmsnorm(x[:rows].clone(), weight, 1e-6, x[:rows].clone())
+        triton_gemma_rmsnorm(x[:rows], weight, 1e-6, None)
+
+    run(3)
+    with assert_no_triton_compile(_add_rmsnorm_kernel, _grouped_gemma_rmsnorm_kernel):
+        for rows in (1, 16, 37, 64, 300):
+            run(rows)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

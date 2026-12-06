@@ -176,7 +176,13 @@ def test_the_loader_checks_the_scale_file_of_an_fp8_cache(
     )
     with pytest.raises(RuntimeError, match="would load now"):
         weight_loader.WeightLoader.load_model(
-            None, server_args, "cuda", 0, None, checkpoint_load_group=None
+            None,
+            server_args,
+            "cuda",
+            0,
+            None,
+            checkpoint_load_group=None,
+            is_draft_worker=False,
         )
     assert checks == ([path] if checked else [])
 
@@ -325,6 +331,7 @@ def test_a_distributed_update_finishes_its_load_before_rejecting_a_scale(monkeyp
     post-load derivations included, before the update reports the scale."""
     import torch.distributed as dist
 
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.execution.model_runner import ModelRunner
 
     received = []
@@ -333,14 +340,16 @@ def test_a_distributed_update_finishes_its_load_before_rejecting_a_scale(monkeyp
     )
     loaded = []
 
-    def load_weights(weights):
-        loaded.extend(name for name, _ in weights)
-        loaded.append("post_load")
+    class _Model(torch.nn.Module):
+        def load_weights(self, weights):
+            loaded.extend(name for name, _ in weights)
+            loaded.append("post_load")
 
     runner = object.__new__(ModelRunner)
+    runner.mapping = Mapping(rank=0, world_size=1)
     runner._weight_update_pg = object()
     runner._weight_update_device = torch.device("cuda")
-    runner.model = SimpleNamespace(load_weights=load_weights)
+    runner.model = _Model()
     names = ["layers.0.self_attn.k_proj.k_scale", "layers.0.mlp.weight"]
     ok, message = runner.update_weights_from_distributed(
         SimpleNamespace(names=names, dtype_names=["float32"] * 2, shapes=[[], [2]])

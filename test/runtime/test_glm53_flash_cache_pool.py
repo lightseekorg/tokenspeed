@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from test.runtime.conftest import whole_row_spans, whole_row_windows
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype
 
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
@@ -74,6 +76,7 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         index_n_heads=text_config.index_n_heads,
         index_k_format="fp8_scaled",
         index_kpool=text_config.index_kpool,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=text_config.linear_num_heads,
@@ -89,9 +92,9 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         dtype=torch.bfloat16,
         kv_cache_dtype=torch.float8_e4m3fn,
         kv_cache_quant_method="none",
-        prefix_granularity=GLM53_FLASH_LOGICAL_BLOCK_TOKENS,
         context_len=4096,
         max_bs=8,
+        max_resident_requests=8,
         components=(dsa, linear),
     )
     draft_attn_config = replace(
@@ -102,6 +105,7 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
     groups = declare_glm53_flash_groups(
         text_config.num_hidden_layers,
         attn_config=attn_config,
+        recurrent_state_dtype=torch.float32,
         draft_attn_config=draft_attn_config,
         draft_layers=1,
     )
@@ -113,6 +117,7 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
     packing = glm53_flash_packing_counts(
         tp_size=4,
         mla_element_size=torch.float8_e4m3fn.itemsize,
+        recurrent_state_dtype=torch.float32,
         state_group_ids=state_group_ids,
     )
     plan = pack(
@@ -188,12 +193,18 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         spec.group_id: np.zeros((1, 1), dtype=np.int32)
         for spec in pool.arena.runtime_contract.group_specs
     }
-    forward_op = SimpleNamespace(block_tables_arrays=lambda: arrays)
+    spans = whole_row_spans(arrays)
+    forward_op = SimpleNamespace(
+        block_table_windows=lambda: whole_row_windows(arrays),
+        block_table_spans=lambda: spans,
+    )
     metadata = CacheBatchMetadata.from_forward_op(
         forward_op,
         device="cuda",
         contract=pool.arena.runtime_contract,
         num_requests=1,
+        validate_page_ids=True,
+        host_tables=False,
     )
     tables = metadata.tables(active_forward_op=forward_op)
     assert tables[FULL_ATTENTION].shape == (1, 1)
@@ -208,7 +219,7 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
     assert tuple(tail_gate.shape) == (10, 4, 128)
     values, scales = pool.index_k_block_views(index_k)
     assert values.dtype == torch.float8_e4m3fn
-    assert scales.dtype == torch.float32
+    assert scales.dtype == index_k_scale_dtype()
     assert all(
         view.untyped_storage().data_ptr() == backing_ptr
         for view in (index_k, values, scales)

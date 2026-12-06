@@ -23,14 +23,58 @@
 #include <cstdint>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "scheduler/types.h"
 
 namespace tokenspeed {
+
+// Production planning does not publish or retain anything. A positive offset
+// requests a third State output; zero leaves the existing chunk-end producer.
+struct CheckpointMaterializationPlan {
+    enum class Producer { kNatural, kInterior };
+    struct GroupOutput {
+        std::int32_t extra_blocks;
+        // Token intervals that must be published before history reclaim.
+        std::int32_t history_begin;
+        std::int32_t history_end;
+        std::int32_t sink_end;
+    };
+    std::int32_t target_tokens;
+    std::int32_t first_pos;
+    std::int32_t chunk_tokens;
+    std::int32_t checkpoint_offset;
+    Producer producer;
+    std::vector<GroupOutput> groups;
+    bool NeedsExtraOutput() const { return checkpoint_offset > 0; }
+    void ApplyOutputDemand(std::span<GroupDemand> demands) const {
+        _assert(demands.size() == groups.size(), "checkpoint demands cover every cache group");
+        for (std::size_t i = 0; i < demands.size(); ++i)
+            if (auto* state = std::get_if<StateStep>(&demands[i].extent))
+                state->checkpoint = groups[i].extra_blocks != 0;
+    }
+    CheckpointMaterializationPlan WithoutExtraOutput() const {
+        _assert(NeedsExtraOutput(), "only an interior checkpoint needs output fallback");
+        auto result = *this;
+        result.chunk_tokens = target_tokens - first_pos;
+        result.checkpoint_offset = 0;
+        result.producer = Producer::kNatural;
+        for (auto& group : result.groups) group.extra_blocks = 0;
+        return result;
+    }
+};
+CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpoint, std::int32_t first_pos,
+                                                            std::int32_t tokens, std::int32_t junction,
+                                                            std::int32_t max_chunk_tokens,
+                                                            std::int32_t prefix_granularity,
+                                                            CheckpointProductionConfig production,
+                                                            std::span<const CacheGroupConfig> groups);
 
 // How a local prefill chunk is cut. A chunk is min(budget, unscheduled)
 // shaped by what the cache groups need: a junction cut when a hit's KV
 // coverage reached further than its state checkpoint; for replayable groups
 // the re-fed window is debited from a hit chunk's budget and a prompt's final
-// chunk is never shorter than the window (ChunkKeepingFinalWindow). Every
+// chunk is never shorter than the window (ChunkKeepingFinalWindow). On the P
+// role a chunk that cannot finish may take a smaller budget so that whole
+// prompts waiting behind it join its forward (YieldingChunkBudget). Every
 // function here is pure token arithmetic on the coordinator's facts; the
 // forward planner calls PrefillChunkTokens and never branches on a group kind
 // itself.
@@ -43,6 +87,8 @@ namespace tokenspeed {
 // one chunk budget (a later prompt re-prefills it cheaply) and for a model
 // without State groups. The forward that spans the boundary writes the
 // state there (SchedulerConfig::state_checkpoint_in_forward); no chunk is cut.
+// Restricted State groups instead save the last aligned segment entrance,
+// including prompts that fit one chunk budget.
 std::int32_t PrefillStateCheckpointTokens(const CacheCoordinator& coordinator, std::int32_t prompt_tokens,
                                           std::int32_t chunk_budget, std::int32_t prefix_replay_tokens);
 
@@ -64,8 +110,24 @@ std::int32_t ChunkKeepingFinalWindow(std::int32_t prefill_tokens, std::int32_t u
 // token. A junction inside the prompt's final replay window yields to the
 // window rule: the chunk passes the junction rather than waiting for a chunk
 // end that satisfies both. Returns 0 when no chunk fits this round's budget.
+// For restricted State groups, nonterminal chunks contain whole checkpoint
+// segments; a terminal remainder is carried whole whenever it fits.
 std::int32_t PrefillChunkTokens(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
                                 std::int32_t unscheduled, std::int32_t token_budget, std::int32_t junction_tokens);
+
+// The round budget a local prefill chunk starting at first_pos takes when it
+// gives way to whole prompts (SchedulerConfig::prefill_chunk_yield_tokens):
+// `yield_tokens` is what those prompts take, replay included. A chunk that
+// cannot finish its prompt within token_budget (`resumes_hit`: a hit's first
+// chunk, whose replay window comes out of the budget) ends instead on the
+// last alignment boundary at least yield_tokens before the budget's end --
+// a page, or for restricted State groups a whole checkpoint segment -- so it
+// gives up fewer than yield_tokens plus one boundary. The budget is returned
+// unchanged when nothing is yielded, when the chunk finishes within it, and
+// when the cut would leave less than one boundary (or MinPrefillChunkTokens)
+// of new tokens.
+std::int32_t YieldingChunkBudget(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
+                                 std::int32_t unscheduled, std::int32_t token_budget, std::int32_t yield_tokens);
 
 // Budget a fused mixed-mode decode batch leaves untouched so a pending local
 // prefill can still advance: for replayable groups the replay window plus the

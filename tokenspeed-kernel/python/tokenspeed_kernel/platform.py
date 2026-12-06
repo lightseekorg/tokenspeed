@@ -27,9 +27,10 @@ import math
 import os
 import site
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache, lru_cache
+from functools import cache, lru_cache, wraps
+from inspect import signature
 from pathlib import Path
 
 import torch
@@ -88,9 +89,14 @@ def _prepend_env_path(name: str, path: Path) -> None:
 def _npu_is_available() -> bool:
     """Return whether torch-npu is installed and an Ascend device is visible."""
     try:
-        import torch_npu  # noqa: F401
+        import torch_npu
     except ImportError:
         return False
+    # Use timed completion events by default; preserve explicit constructor arguments.
+    torch_npu.npu.Event.__new__.__defaults__ = (
+        True,
+        *torch_npu.npu.Event.__new__.__defaults__[1:],
+    )
     return bool(torch.npu.is_available())
 
 
@@ -199,6 +205,10 @@ class PlatformInfo:
         return self.is_amd and self.arch_version == ArchVersion(12, 5)
 
     @property
+    def is_rdna4(self) -> bool:
+        return self.is_amd and self.arch_version == ArchVersion(12, 0)
+
+    @property
     def is_ampere_plus(self) -> bool:
         return self.is_nvidia and self.arch_version >= ArchVersion(8, 0)
 
@@ -232,6 +242,14 @@ class PlatformInfo:
         )
         if int(status) != 0:
             raise RuntimeError(f"cudaHostRegister failed with {status!s}")
+
+    def unregister_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
+        """Release a host registration while its backing tensor is still alive."""
+        if tensor.device.type != "cpu" or tensor.numel() == 0:
+            return
+        status = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
+        if int(status) != 0:
+            raise RuntimeError(f"cudaHostUnregister failed with {status!s}")
 
     def device_visible_data_ptr(self, tensor: torch.Tensor) -> int:
         """Return a pointer value that is valid to dereference from GPU kernels."""
@@ -438,6 +456,30 @@ def pdl_enabled(overwrite: bool | None = None) -> bool:
     elif _pdl_enabled is None:
         _pdl_enabled = current_platform().is_hopper_plus
     return _pdl_enabled
+
+
+def resolve_enable_pdl(enable_pdl: bool | None) -> bool:
+    """``enable_pdl``, or the process default (:func:`pdl_enabled`) when None."""
+    return pdl_enabled() if enable_pdl is None else enable_pdl
+
+
+def with_pdl_default(function):
+    """Wrap ``function`` so a missing or None ``enable_pdl`` takes the default."""
+    enable_pdl_index = tuple(signature(function).parameters).index("enable_pdl")
+
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        if len(args) > enable_pdl_index:
+            args = (
+                *args[:enable_pdl_index],
+                resolve_enable_pdl(args[enable_pdl_index]),
+                *args[enable_pdl_index + 1 :],
+            )
+        else:
+            kwargs["enable_pdl"] = resolve_enable_pdl(kwargs.get("enable_pdl"))
+        return function(*args, **kwargs)
+
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -867,3 +909,18 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
             f"hipHostGetDevicePointer returned null for registered host pointer 0x{host_ptr:x}"
         )
     return device_ptr.value
+
+
+def prepare_npu_worker_cpu_affinity(
+    device_ids: tuple[int, ...], reserve_percent: int
+) -> Callable[[int], contextlib.AbstractContextManager[None]]:
+    """Plan CPU masks for the given visible NPU IDs and reserve percentage.
+
+    The returned callable takes a device ID and binds CPUs for one spawn.
+
+    Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
+    existing worker affinity policy and require no Ascend package or driver.
+    """
+    from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_cpu_affinity
+
+    return prepare_worker_cpu_affinity(device_ids, reserve_percent)

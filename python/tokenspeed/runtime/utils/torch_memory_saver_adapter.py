@@ -18,30 +18,231 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""Map runtime allocation owners to shared pools and memory-saver lifecycle tags."""
+
+import logging
+import os
+import re
 from abc import ABC
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from threading import RLock
+from typing import ClassVar
 
 import torch
 
-try:
-    import torch_memory_saver
+logger = logging.getLogger(__name__)
 
-    _primary_memory_saver = torch_memory_saver.TorchMemorySaver()
-except ImportError:
-    pass
+_allocator_lock = RLock()
+_allocator_env = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+)
+
+
+def _warn_if_expandable_kv_requested():
+    if any(
+        re.search(
+            r"(?:^|,)\s*expandable_segments\s*:\s*true\s*(?:,|$)",
+            os.environ.get(name, ""),
+            re.IGNORECASE,
+        )
+        for name in _allocator_env
+    ):
+        logger.warning(
+            "The KV cache arena cannot temporarily disable expandable_segments "
+            "on this PyTorch build. RDMA registration (e.g. Mooncake) may fail."
+        )
+
+
+@contextmanager
+def _non_expandable_allocation(*, empty_cache: bool = False):
+    if torch.version.cuda is None and torch.version.hip is None:
+        yield
+        return
+    if not hasattr(torch.cuda.memory, "_set_allocator_settings") or not hasattr(
+        torch.cuda.memory, "get_allocator_backend"
+    ):
+        if empty_cache:
+            _warn_if_expandable_kv_requested()
+        yield
+        return
+    if torch.cuda.memory.get_allocator_backend() != "native":
+        yield
+        return
+    # PyTorch's setting is process-wide. Serialize saver scopes at startup and
+    # during drained maintenance, when other GPU allocators are idle.
+    with _allocator_lock:
+        try:
+            settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
+        except (AttributeError, NotImplementedError):
+            # Older builds may not expose live settings. The environment can
+            # be stale after a runtime override, so it cannot guide restoration.
+            settings = {}
+        config = settings.get("PYTORCH_CUDA_ALLOC_CONF")
+        if config is None:
+            config = settings.get("PYTORCH_HIP_ALLOC_CONF")
+        expandable = settings.get("expandable_segments")
+        if config is None or expandable is None:
+            if empty_cache:
+                _warn_if_expandable_kv_requested()
+            yield
+            return
+        if empty_cache and not expandable:
+            yield
+            return
+        previous = {name: os.environ.get(name) for name in _allocator_env}
+        try:
+            if expandable:
+                prefix = f"{config}," if config else ""
+                torch.cuda.memory._set_allocator_settings(
+                    f"{prefix}expandable_segments:False"
+                )
+                if empty_cache:
+                    torch.cuda.empty_cache()
+            for name, value in previous.items():
+                if value is not None:
+                    os.environ[name] = re.sub(
+                        r"(expandable_segments\s*:\s*)True\b", r"\g<1>False", value
+                    )
+            yield
+        finally:
+            for name, value in previous.items():
+                if value is not None:
+                    os.environ[name] = value
+            if expandable:
+                # The last config string may omit the still-active setting.
+                torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+                torch.cuda.memory._set_allocator_settings(config)
+
+
+_NAMED_REGION_POOLS = {
+    "cache_layout": "persistent_buffers",
+    "cache_transfer": "persistent_buffers",
+    "executor_inputs": "persistent_buffers",
+    "runtime_states": "persistent_buffers",
+    "attention_state": "persistent_buffers",
+    "workspace": "persistent_buffers",
+}
+
+# PTA uses a CPU Torch build. Keep its allocator independent of CUDA libraries.
+if not (
+    hasattr(torch, "npu") and torch.version.cuda is None and torch.version.hip is None
+):
+    try:
+        import torch_memory_saver
+
+        _primary_memory_saver = torch_memory_saver.TorchMemorySaver()
+        # A separate CUDA MemPool prevents allocator block reuse from mixing
+        # discardable weights/KV with persistent runtime buffers that must survive sleep.
+        _buffer_memory_savers = {
+            "persistent_buffers": torch_memory_saver.TorchMemorySaver()
+        }
+    except ImportError:
+        pass
+
+
+_active_buffer_pool: ContextVar[object | None] = ContextVar(
+    "tokenspeed_active_buffer_pool", default=None
+)
+
+
+_communication_initializers: ContextVar[list[Callable[[], None]] | None] = ContextVar(
+    "tokenspeed_communication_initializers", default=None
+)
+
+
+def initialize_communication(operation: Callable[[], None]) -> None:
+    """Allocate persistent communication storage after a managed region ends.
+
+    Deferring avoids nested CUDA MemPools: destroying an inner pool while a
+    managed outer pool is active aborts some supported Torch builds.
+    """
+    pending = _communication_initializers.get()
+    if pending is None:
+        operation()
+    else:
+        pending.append(operation)
+
+
+@contextmanager
+def _defer_communication_initializers():
+    pending: list[Callable[[], None]] = []
+    token = _communication_initializers.set(pending)
+    try:
+        yield
+    finally:
+        _communication_initializers.reset(token)
+    # A failed load never initializes communication. Callbacks run only after
+    # the managed allocator scope has exited.
+    for operation in pending:
+        operation()
 
 
 class TorchMemorySaverAdapter(ABC):
+    # Startup reads the selected class without constructing an allocator.
+    supports_replica_memory_transitions: ClassVar[bool] = False
+
     @staticmethod
-    def create(enable: bool):
-        return (
-            _TorchMemorySaverAdapterReal() if enable else _TorchMemorySaverAdapterNoop()
-        )
+    def adapter_class(enable: bool, *, device: str) -> type["TorchMemorySaverAdapter"]:
+        """Select the backend class without allocating or initializing a device."""
+        if not enable:
+            return _TorchMemorySaverAdapterNoop
+        if device.split(":", 1)[0] == "npu":
+            from tokenspeed.runtime.utils.ascend_memory_saver_adapter import (
+                AscendMemorySaverAdapter,
+            )
+
+            return AscendMemorySaverAdapter
+        return _TorchMemorySaverAdapterReal
+
+    @staticmethod
+    def create(enable: bool, *, device: str) -> "TorchMemorySaverAdapter":
+        adapter = TorchMemorySaverAdapter.adapter_class(enable, device=device)
+        if (
+            adapter is _TorchMemorySaverAdapterReal
+            and torch.version.cuda is None
+            and torch.version.hip is None
+        ):
+            raise RuntimeError(
+                "CUDA memory saver requires a CUDA or ROCm PyTorch build"
+            )
+        return adapter()
 
     def configure_subprocess(self):
         raise NotImplementedError
 
     def region(self, tag: str | None = None, enable_cpu_backup: bool = False):
+        raise NotImplementedError
+
+    @contextmanager
+    def kv_cache_region(
+        self, *, device: str, has_device_regions: bool, enable_cpu_backup: bool
+    ):
+        """Allocate RDMA-registerable CUDA/ROCm regions under either saver policy."""
+        if not has_device_regions:
+            yield
+            return
+        guard = nullcontext()
+        if torch.device(device).type == "cuda" and torch.cuda.is_available():
+            guard = _non_expandable_allocation(empty_cache=True)
+        with guard, self.region(tag="kv_cache", enable_cpu_backup=enable_cpu_backup):
+            yield
+
+    def named_region(self, name: str):
+        """Allocate an owner's persistent buffers in its named region.
+
+        Logical names may alias the same CPU-backed pool. These buffers keep
+        their addresses and contents across the existing ``weights`` lifecycle.
+
+        Args:
+            name: The allocation owner's registered region name.
+
+        Raises:
+            KeyError: The region name is not registered.
+        """
         raise NotImplementedError
 
     def cuda_graph(self, graph, *, pool, stream, tag: str):
@@ -59,37 +260,78 @@ class TorchMemorySaverAdapter(ABC):
 
 
 class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+    @contextmanager
+    def named_region(self, name: str):
+        """Resolve the owner's pool and reuse it across nested allocation scopes."""
+        pool = _buffer_memory_savers[_NAMED_REGION_POOLS[name]]
+        # The native pause/resume API operates on process-wide tags. Restore
+        # before weight updates, even when KV is still paused. Back up values:
+        # some buffers contain constant tables, pointers and kernel semaphores.
+        # A backend can construct or grow the shared WorkspacePool. TMS disallows
+        # nested regions; allocations in this case already have the right owner.
+        if _active_buffer_pool.get() is pool:
+            yield
+            return
+        token = _active_buffer_pool.set(pool)
+        try:
+            with _non_expandable_allocation(), pool.region(
+                tag="weights", enable_cpu_backup=True
+            ):
+                yield
+        finally:
+            _active_buffer_pool.reset(token)
+
     def configure_subprocess(self):
         return torch_memory_saver.configure_subprocess()
 
+    @contextmanager
     def region(self, tag: str | None = None, enable_cpu_backup: bool = False):
-        # tag defaults to "default" in the library; pass it through explicitly so
-        # weights vs kv_cache regions can be paused/resumed independently.
-        # enable_cpu_backup=True offloads (and restores) contents to CPU on
-        # pause (weights); False discards them (kv_cache).
-        return _primary_memory_saver.region(
-            tag=tag or "default", enable_cpu_backup=enable_cpu_backup
-        )
+        with (
+            _defer_communication_initializers(),
+            _non_expandable_allocation(),
+            _primary_memory_saver.region(
+                tag=tag or "default", enable_cpu_backup=enable_cpu_backup
+            ),
+        ):
+            yield
 
+    @contextmanager
     def cuda_graph(self, graph, *, pool, stream, tag: str):
+        """Back up graph RNG state before capturing discardable graph buffers."""
+        # PyTorch creates seed/offset storage when the generator is first
+        # registered, before graph capture enters its private allocator pool.
+        with self.named_region("runtime_states"):
+            graph.register_generator_state(
+                torch.cuda.default_generators[torch.cuda.current_device()]
+            )
         # Requires the library's preload hook mode, which configure_subprocess
         # sets up for the scheduler processes.
-        return _primary_memory_saver.cuda_graph(
+        with _non_expandable_allocation(), _primary_memory_saver.cuda_graph(
             cuda_graph=graph,
             pool=pool,
             stream=stream,
             tag=tag,
             enable_cpu_backup=False,
-        )
+        ):
+            yield
 
     def pause(self, tag: str | None = None):
-        return _primary_memory_saver.pause(tag=tag)
+        with _non_expandable_allocation():
+            return _primary_memory_saver.pause(tag=tag)
 
     def resume(self, tag: str | None = None):
-        return _primary_memory_saver.resume(tag=tag)
+        with _non_expandable_allocation():
+            return _primary_memory_saver.resume(tag=tag)
 
 
 class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
+    @contextmanager
+    def named_region(self, name: str):
+        """Validate the owner name while leaving its allocations unmanaged."""
+        if name not in _NAMED_REGION_POOLS:
+            raise KeyError(name)
+        yield
+
     @contextmanager
     def configure_subprocess(self):
         yield

@@ -27,42 +27,39 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass.cute.runtime import from_dlpack
+from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
+    empty_owned_symmetric,
+)
 from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection_kernel import (
     FusedTPProjectionKernel,
 )
 
 
-def _row_bucket(rows: int, row_parallel: bool, world_size: int) -> int:
-    """Choose prepared row buckets without specializing each batch size."""
-    if rows <= 32:
-        return 32
-    if rows <= 64:
-        return 64
-    if row_parallel and 128 < rows <= 160:
-        return 160
-    if row_parallel and 160 < rows <= 192:
-        return 192
-    if row_parallel and world_size == 4 and 192 < rows <= 224:
-        return 224
-    if row_parallel and world_size == 4 and 512 < rows <= 576:
-        return 576
-    if row_parallel and world_size == 4 and 896 < rows <= 960:
-        return 960
-    # Eight intervals per power-of-two range above 2048 bound startup work.
-    step = max(128, 1 << max(0, (rows - 1).bit_length() - 4))
-    return (rows + step - 1) // step * step
+def _dynamic_row_tensor(tensor: torch.Tensor):
+    # Contiguous one-row slices can retain a larger stride from their parent.
+    tensor = tensor.view(-1).view(tensor.shape)
+    return from_dlpack(tensor, assumed_align=16).mark_compact_shape_dynamic(
+        mode=0, stride_order=tensor.dim_order()
+    )
+
+
+from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
+    _row_bucket,
+)
+from tokenspeed_kernel.platform import pdl_enabled
 
 
 class FusedTPProjectionState:
-    """Collectively prepare a TP2/4/8 projection before graph capture.
+    """Collectively prepare a block-FP8 TP projection before graph capture.
 
     Args:
-        group: Node-local GB300 ranks in weight-shard order: TP2/4 for rows,
-            TP2/4/8 for columns.
-        device: This rank's CUDA device, with 152 SMs available to the grid.
+        group: NVLink-connected SM100/SM103 ranks in weight-shard order,
+            fitting one readiness warp and its int32 peer mask.
+        device: This rank's CUDA device, whose SM count bounds the resident grid.
         max_rows: Maximum physical rows on any owner.
         input_size: Full input channel count, divisible by 128.
-        output_size: Padded output width, divisible by group size times 128.
+        output_size: Padded output width, 128-aligned for rows; each column
+            weight shard is 128-aligned.
         row_parallel: Shard GEMM input channels and reduce output partials.
 
     Prepared row buckets share storage and epochs and compile before use.
@@ -82,24 +79,24 @@ class FusedTPProjectionState:
         *,
         row_parallel: bool,
     ) -> None:
+        device_arch = torch.cuda.get_device_capability(device)
+        output_alignment = 128 if row_parallel else group.size() * 128
         if (
-            group.size() not in (2, 4, 8)
+            not 1 < group.size() <= 32
             or max_rows < 1
             or input_size < 128
             or input_size % 128
-            or output_size < group.size() * 128
-            or output_size % (group.size() * 128)
-            or torch.cuda.get_device_capability(device) != (10, 3)
-            or torch.cuda.get_device_properties(device).multi_processor_count != 152
+            or output_size < output_alignment
+            or output_size % output_alignment
+            or device_arch not in ((10, 0), (10, 3))
         ):
             raise ValueError(
-                "Fused TP projection requires aligned widths and TP2/4/8 GB300 GPUs"
+                "Fused TP projection requires aligned widths and SM100/SM103 peers fitting one readiness warp"
             )
-        if row_parallel and (
-            group.size() not in (2, 4) or input_size % (128 * group.size())
-        ):
-            raise ValueError("Row projection requires TP2/4 and aligned input shards")
+        if row_parallel and input_size % (128 * group.size()):
+            raise ValueError("Row projection requires 128-aligned input shards")
         self.row_parallel = row_parallel
+        self.enable_pdl = pdl_enabled()
         self.gemm_input_size = (
             input_size // group.size() if row_parallel else input_size
         )
@@ -115,26 +112,43 @@ class FusedTPProjectionState:
         self.receive_width = self.shard_size * self.world_size
         self.closed = False
         self.max_rows = max_rows
+        self.active_ctas = torch.cuda.get_device_properties(
+            device
+        ).multi_processor_count
+        if not row_parallel:
+            # The receive copy assigns the same number of CTAs to every peer.
+            self.active_ctas = self.active_ctas // self.world_size * self.world_size
+            if self.active_ctas == 0:
+                raise ValueError(
+                    "Column projection needs at least one resident CTA per peer"
+                )
+        # Reserve a control cache line before CTA flags and align the peer epoch banks.
+        flag_words = 16 + self.active_ctas
+        epoch_offset = (flag_words + 15) // 16 * 16
         capacity = _row_bucket(max_rows, row_parallel, self.world_size)
-        self.a = symm_mem.empty(
+        self.a = empty_owned_symmetric(
             (capacity * self.world_size, self.gemm_input_size),
             dtype=torch.float8_e4m3fn,
             device=device,
         )
-        self.sa = symm_mem.empty(
+        self.sa = empty_owned_symmetric(
             (capacity * self.world_size, self.gemm_input_size // 128),
             dtype=torch.float32,
             device=device,
         )
-        self.receive = symm_mem.empty(
+        self.receive = empty_owned_symmetric(
             (capacity, self.receive_width), dtype=torch.bfloat16, device=device
         )
         if row_parallel:
             self.receive.view(torch.int16).fill_(-32768)
-        self.ready = symm_mem.empty((168,), dtype=torch.int64, device=device)
-        self.ack = symm_mem.empty((168,), dtype=torch.int64, device=device)
-        self.input_flags = symm_mem.empty(
-            (176 + self.world_size * 16 if row_parallel else 168,),
+        self.ready = empty_owned_symmetric(
+            (flag_words,), dtype=torch.int64, device=device
+        )
+        self.ack = empty_owned_symmetric(
+            (flag_words,), dtype=torch.int64, device=device
+        )
+        self.input_flags = empty_owned_symmetric(
+            (epoch_offset + self.world_size * 16 if row_parallel else flag_words,),
             dtype=torch.int64,
             device=device,
         )
@@ -158,9 +172,11 @@ class FusedTPProjectionState:
             )
             for handle, tensor in zip(self.handles, tensors)
         )
-        self.input_peers, self.scale_peers = (
-            tuple(from_dlpack(t.unsqueeze(-1), assumed_align=16) for t in peers)
-            for peers in self.peer_tensors[:2]
+        self.input_peers = tuple(
+            from_dlpack(t.unsqueeze(-1), assumed_align=16) for t in self.peer_tensors[0]
+        )
+        self.scale_peers = tuple(
+            from_dlpack(t.unsqueeze(-1), assumed_align=16) for t in self.peer_tensors[1]
         )
         # Every bucket addresses the same allocations with its own logical
         # row stride. Stream order and peer acknowledgements protect reuse;
@@ -175,8 +191,11 @@ class FusedTPProjectionState:
                 from_dlpack(
                     self.a[: rows * self.world_size].unsqueeze(-1), assumed_align=16
                 ),
-                from_dlpack(
-                    self.sa[: rows * self.world_size].unsqueeze(-1), assumed_align=16
+                (
+                    from_dlpack(
+                        self.sa[: rows * self.world_size].unsqueeze(-1),
+                        assumed_align=16,
+                    )
                 ),
                 (
                     from_dlpack(
@@ -215,15 +234,16 @@ class FusedTPProjectionState:
         # Each rank has one cache line for input and consumption epochs.
         # Keep remote polling available when multicast is unsupported.
         self.input_multicast_ptr = (
-            int(self.handles[5].multicast_ptr or 0) if row_parallel else 0
+            int(self.handles[-1].multicast_ptr or 0) if row_parallel else 0
         )
         self.peer_input_flags_local = self.peer_input_flags
         self.peer_ack_local = self.peer_ack
         if row_parallel:
             self.peer_input_flags = tuple(
-                from_dlpack(t[:168], assumed_align=16) for t in self.peer_tensors[5]
+                from_dlpack(t[:flag_words], assumed_align=16)
+                for t in self.peer_tensors[5]
             )
-            epoch_banks = self.input_flags[176:].view(self.world_size, 16)
+            epoch_banks = self.input_flags[epoch_offset:].view(self.world_size, 16)
             peer_epoch_banks = tuple(
                 epoch_banks[(self.rank + peer) % self.world_size]
                 for peer in range(self.world_size)
@@ -236,7 +256,7 @@ class FusedTPProjectionState:
                 self.peer_ack_local = tuple(
                     from_dlpack(bank[1:2], assumed_align=8) for bank in peer_epoch_banks
                 )
-        self.ready_cute = from_dlpack(self.ready[:168], assumed_align=16)
+        self.ready_cute = from_dlpack(self.ready, assumed_align=16)
         self.ack_cute = from_dlpack(self.ack, assumed_align=16)
         self.input_flags_cute = from_dlpack(self.input_flags, assumed_align=16)
         weight = torch.zeros(
@@ -253,16 +273,14 @@ class FusedTPProjectionState:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
         self.compiled = {}
-        # Prepared buckets can use fewer SMs; CTA zero advances inactive epochs.
-        self.active_ctas = 152
         for rows in self.row_views:
             resident_ctas = (
                 128
                 if row_parallel
                 and self.world_size == 2
-                and input_size == 12288
-                and output_size == 7168
-                and rows < 512
+                and (input_size == 12288)
+                and (output_size == 7168)
+                and (rows < 512)
                 else self.active_ctas
             )
             # Keep eight GEMM waves at 384 rows; align the 512-row grid with
@@ -270,8 +288,8 @@ class FusedTPProjectionState:
             if (
                 not row_parallel
                 and self.world_size == 4
-                and input_size == 7168
-                and output_size == 49664
+                and (input_size == 7168)
+                and (output_size == 49664)
             ):
                 if rows == 384:
                     resident_ctas = 148
@@ -280,12 +298,13 @@ class FusedTPProjectionState:
             if (
                 row_parallel
                 and self.world_size == 4
-                and input_size == 12288
-                and output_size == 7168
-                and rows == 192
+                and (input_size == 12288)
+                and (output_size == 7168)
+                and (rows == 192)
             ):
                 # Keep each CTA on the same M tile and reduce idle grid work.
                 resident_ctas = 132
+            resident_ctas = min(resident_ctas, self.active_ctas)
             inputs = torch.zeros(
                 (rows, input_size), dtype=torch.bfloat16, device=device
             )
@@ -297,21 +316,22 @@ class FusedTPProjectionState:
                 (1, 2)
                 if row_parallel
                 and self.world_size == 4
-                and input_size == 12288
-                and output_size == 7168
-                and rows in (2048, 2304, 4096, 4608)
+                and (input_size == 12288)
+                and (output_size == 7168)
+                and (rows in (2048, 2304, 4096, 4608))
                 else (1, 1)
             )
+            tile_n = 128
             kernel = FusedTPProjectionKernel(
                 cutlass.Float32,
-                False,
-                (tile_m, 128),
+                (tile_m, tile_n),
                 cluster_shape,
                 row_parallel=row_parallel,
                 accumulator_groups=(
                     2 if (row_parallel or self.world_size == 4) and rows >= 128 else 1
                 ),
                 use_input_multicast=bool(self.input_multicast_ptr),
+                enable_pdl=self.enable_pdl,
             )
             input_dtypes = (
                 (torch.bfloat16, torch.float8_e4m3fn)
@@ -362,25 +382,15 @@ class FusedTPProjectionState:
             sa,
             from_dlpack(scales.unsqueeze(-1), assumed_align=16),
             cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
-            from_dlpack(out, assumed_align=16).mark_compact_shape_dynamic(
-                mode=0, stride_order=out.dim_order()
-            ),
+            _dynamic_row_tensor(out),
             peers,
             self.ready_cute,
             self.peer_ready,
             self.ack_cute,
             self.peer_ack_local,
             cutlass.Int32(self.rank),
-            from_dlpack(inputs, assumed_align=16).mark_compact_shape_dynamic(
-                mode=0, stride_order=inputs.dim_order()
-            ),
-            (
-                from_dlpack(input_scales, assumed_align=16).mark_compact_shape_dynamic(
-                    mode=0, stride_order=input_scales.dim_order()
-                )
-                if input_scales is not None
-                else None
-            ),
+            _dynamic_row_tensor(inputs),
+            (_dynamic_row_tensor(input_scales) if input_scales is not None else None),
             self.input_peers,
             self.scale_peers,
             self.input_flags_cute,
@@ -393,6 +403,10 @@ class FusedTPProjectionState:
             cutlass.Int32(live_rows),
         )
 
+    def borrow_column_output(self, owner_rows: tuple[int, ...]) -> None:
+        """FP8 projections write an independent caller-owned output."""
+        return None
+
     def run(
         self,
         inputs: torch.Tensor,
@@ -403,13 +417,13 @@ class FusedTPProjectionState:
         *,
         input_scales: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Launch BF16 quantization or directly exchange supplied E4M3/scales."""
+        """Launch the prepared block-FP8 projection specialization."""
         if self.closed:
             raise RuntimeError("Fused TP projection workspace is closed")
         if (
             len(owner_rows) != self.world_size
             or min(owner_rows) < 0
-            or not 0 < max(owner_rows) <= self.max_rows
+            or max(owner_rows) > self.max_rows
         ):
             raise ValueError("Fused TP projection counts exceed prepared capacity")
         rows = owner_rows[self.rank]
@@ -417,33 +431,57 @@ class FusedTPProjectionState:
         bucket = _row_bucket(live_rows, self.row_parallel, self.world_size)
         if input_scales is not None and not self.row_parallel:
             raise ValueError("Prequantized input is supported for row projection")
+        if weight_scales is None:
+            raise ValueError("Block-FP8 projection requires weight scales")
         tensors = [
             (
+                "inputs",
                 inputs,
                 (rows, self.input_size),
                 torch.float8_e4m3fn if input_scales is not None else torch.bfloat16,
             ),
-            (weight, (self.shard_size, self.gemm_input_size), torch.float8_e4m3fn),
             (
-                weight_scales,
-                (self.shard_size // 128, self.gemm_input_size // 128),
-                torch.float32,
+                "weight",
+                weight,
+                (self.shard_size, self.gemm_input_size),
+                torch.float8_e4m3fn,
             ),
-            (out, (rows, self.output_size), torch.bfloat16),
+            ("out", out, (rows, self.output_size), torch.bfloat16),
         ]
+        if weight_scales is not None:
+            tensors.append(
+                (
+                    "weight_scales",
+                    weight_scales,
+                    (self.shard_size // 128, self.gemm_input_size // 128),
+                    torch.float32,
+                )
+            )
         if input_scales is not None:
             tensors.append(
-                (input_scales, (rows, self.input_size // 128), torch.float32)
+                (
+                    "input_scales",
+                    input_scales,
+                    (rows, self.input_size // 128),
+                    torch.float32,
+                )
             )
-        for tensor, shape, dtype in tensors:
+        for name, tensor, shape, dtype in tensors:
             if (
                 tensor.shape != shape
                 or tensor.dtype != dtype
                 or tensor.device != self.device
-                or not tensor.is_contiguous()
-                or tensor.data_ptr() % 16
             ):
-                raise ValueError("Incompatible fused TP projection tensor")
+                raise ValueError(
+                    f"Fused TP projection {name} must have shape {shape} "
+                    f"and dtype {dtype} on {self.device}"
+                )
+            if not tensor.is_contiguous():
+                raise ValueError(f"Fused TP projection {name} must be contiguous")
+            if tensor.data_ptr() % 16:
+                raise ValueError(f"Fused TP projection {name} must be 16-byte aligned")
+        if live_rows == 0:
+            return out
         self.compiled[bucket, inputs.dtype](
             *self._arguments(
                 inputs, input_scales, weight, weight_scales, bucket, out, live_rows

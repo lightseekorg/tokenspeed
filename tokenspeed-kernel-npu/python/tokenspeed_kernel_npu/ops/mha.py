@@ -33,6 +33,10 @@ _CAUSAL_MASKS: dict[torch.device, torch.Tensor] = {}
 def _causal_mask(device: torch.device) -> torch.Tensor:
     mask = _CAUSAL_MASKS.get(device)
     if mask is None:
+        # Warmup must allocate the shared mask outside the graph private pool.
+        # Every layer and batch bucket reads it across graph releases.
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Initialize the Ascend causal mask before capture")
         mask = torch.triu(
             torch.ones((2048, 2048), dtype=torch.bool, device=device), diagonal=1
         )
@@ -82,10 +86,12 @@ def mha_prefill(
         sinks=sinks,
         return_lse=return_lse,
     )
+    # q/k/v usually arrive as views split out of one fused qkv projection, and
+    # the non-paged FIA path rejects non-contiguous inputs.
     output, _ = torch_npu.npu_fused_infer_attention_score(
-        q,
-        k,
-        v,
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
         atten_mask=_causal_mask(q.device),
         actual_seq_lengths=cu_seqlens_cpu[1:],
         actual_seq_lengths_kv=cu_seqlens_cpu[1:],

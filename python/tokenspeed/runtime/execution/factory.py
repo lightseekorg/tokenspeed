@@ -32,6 +32,7 @@ from tokenspeed.runtime.execution.model_executor import (
     ModelExecutorConfig,
 )
 from tokenspeed.runtime.execution.model_runner import ModelRunner
+from tokenspeed.runtime.execution.weight_loader import weights_region
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.logits_processor import (
     should_apply_lm_head_quant_method,
@@ -171,6 +172,7 @@ def _check_shared_head_layout(target_model, draft_model) -> None:
         target.tp_group == draft.tp_group
         and target.tp_size == draft.tp_size
         and target.dp_lm_head_tp == draft.dp_lm_head_tp
+        and (not target.dp_lm_head_tp or target.attn_tp_size == draft.attn_tp_size)
     ):
         return
     raise ValueError(
@@ -213,9 +215,21 @@ def configure_draft_target(
         )
     if DrafterImpl.shares_target_embed_head:
         _share_target_embed_and_head(model_runner, draft_model)
-    if server_args.speculative_algorithm in AUX_CAPTURE_SPEC_ALGORITHMS and hasattr(
-        model_runner.model, "set_eagle3_layers_to_capture"
-    ):
+    if server_args.speculative_draft_lm_head_quantization != "none":
+        # The draft's quantized copy of the shared head is draft weight memory:
+        # allocated like the draft's loaded weights, before the KV-cache
+        # budget is profiled. ServerArgs admits the flag only for drafts
+        # with quantize_lm_head (DRAFT_QUANTIZATION_ARCHITECTURES).
+        with weights_region(
+            draft_model_runner.memory_saver_adapter,
+            server_args,
+            device=draft_model_runner.device,
+            is_draft_worker=True,
+        ):
+            draft_model.quantize_lm_head(
+                server_args.speculative_draft_lm_head_quantization
+            )
+    if server_args.speculative_algorithm in AUX_CAPTURE_SPEC_ALGORITHMS:
         # capture the layers the draft was trained on, not the default
         aux_layer_ids = server_args.eagle3_layers_to_capture or _eagle_aux_layer_ids(
             draft_model_runner.model_config.hf_config
@@ -233,8 +247,8 @@ def pipeline_stage_builds_draft(spec_algo: str | None, mapping) -> bool:
     reads only the last stage's final hidden states, so the other stages skip
     its construction, weights and memory: nothing is wired there and
     ``ModelExecutor`` takes ``draft_model_runner=None``. The skip leaves no
-    collective the other stages would have to join: the draft's weight loading
-    synchronizes within its stage (``checkpoint_load_group``), the cache
+    collective the other stages would have to join: the draft's checkpoint
+    reads are scoped to its stage (``checkpoint_load_group``), the cache
     budget's world all-reduce runs with or without a draft, and the layer
     communicators a draft reuses are the target's, scoped to the stage.
     """
@@ -311,16 +325,18 @@ def create_model_executor(
         config.spec_num_tokens if config.spec_algo is not None else 1
     )
 
-    sampling_backend = create_sampling_backend(
-        server_args,
-        max_bs=max_bs,
-        max_draft_tokens_per_req=max_draft_tokens_per_req,
-        device=config.device,
-        max_req_pool_size=config.max_req_pool_size,
-        vocab_size=config.vocab_size,
-        # Same TP group as LogitsProcessor.
-        tp_group=model_runner.mapping.attn.tp_group,
-    )
+    with token_to_kv_pool.arena.memory_saver_adapter.named_region("runtime_states"):
+        sampling_backend = create_sampling_backend(
+            server_args,
+            hf_config=model_runner.model_config.hf_text_config,
+            max_bs=max_bs,
+            max_draft_tokens_per_req=max_draft_tokens_per_req,
+            device=config.device,
+            max_req_pool_size=config.max_req_pool_size,
+            vocab_size=config.vocab_size,
+            # Same TP group as LogitsProcessor.
+            tp_group=model_runner.mapping.attn.tp_group,
+        )
 
     return ModelExecutor(
         config=config,

@@ -19,7 +19,7 @@
 # SOFTWARE.
 from __future__ import annotations
 
-from functools import cache, wraps
+from functools import cache
 from inspect import signature
 
 import torch
@@ -27,7 +27,8 @@ from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
-    pdl_enabled,
+    resolve_enable_pdl,
+    with_pdl_default,
 )
 from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -42,32 +43,10 @@ nvfp4_block_scale_interleave = error_fn
 fp8_blockscale_quantize_runner_sm90 = error_fn
 
 
-def _resolve_enable_pdl(enable_pdl: bool | None) -> bool:
-    return pdl_enabled() if enable_pdl is None else enable_pdl
-
-
-def _with_pdl_default(function):
-    enable_pdl_index = tuple(signature(function).parameters).index("enable_pdl")
-
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        if len(args) > enable_pdl_index:
-            args = (
-                *args[:enable_pdl_index],
-                _resolve_enable_pdl(args[enable_pdl_index]),
-                *args[enable_pdl_index + 1 :],
-            )
-        else:
-            kwargs["enable_pdl"] = _resolve_enable_pdl(kwargs.get("enable_pdl"))
-        return function(*args, **kwargs)
-
-    return wrapper
-
-
 if platform.is_nvidia:
     from flashinfer import mxfp8_quantize as _mxfp8_quantize
 
-    mxfp8_quantize = _with_pdl_default(_mxfp8_quantize)
+    mxfp8_quantize = with_pdl_default(_mxfp8_quantize)
 
     if platform.is_hopper:
         from flashinfer.gemm.gemm_base import (
@@ -94,7 +73,7 @@ if platform.is_nvidia:
         x: torch.Tensor,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return mxfp8_quantize(x, False, enable_pdl=_resolve_enable_pdl(enable_pdl))
+        return mxfp8_quantize(x, False, enable_pdl=resolve_enable_pdl(enable_pdl))
 
 
 if platform.is_nvidia and platform.is_blackwell:
@@ -103,7 +82,7 @@ if platform.is_nvidia and platform.is_blackwell:
         nvfp4_block_scale_interleave,
     )
 
-    _fp4_quantize = _with_pdl_default(_fp4_quantize)
+    _fp4_quantize = with_pdl_default(_fp4_quantize)
 
     @cache
     def _fp4_output_module(major: int, minor: int):
@@ -124,6 +103,24 @@ if platform.is_nvidia and platform.is_blackwell:
             raise RuntimeError("Initialize FP4 output buffers before graph capture")
         return generators[major, minor]().build_and_load()
 
+    def _empty_fp4_quantize(
+        input: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """FlashInfer's outputs for zero rows, without its kernel launch.
+
+        FlashInfer launches an empty grid on zero rows, which fails and leaves
+        the launch error for the next kernel to report.
+        """
+        options = signature(_fp4_quantize).bind(input, *args, **kwargs)
+        options.apply_defaults()
+        cols = input.shape[-1] // options.arguments["sf_vec_size"]
+        if options.arguments["is_sf_swizzled_layout"]:
+            cols = (cols + 3) // 4 * 4
+        values = input.new_empty(
+            (*input.shape[:-1], input.shape[-1] // 2), dtype=torch.uint8
+        )
+        return values, input.new_empty((0, cols), dtype=torch.uint8)
+
     def fp4_quantize(
         input: torch.Tensor,
         global_scale: torch.Tensor | None = None,
@@ -140,6 +137,8 @@ if platform.is_nvidia and platform.is_blackwell:
         Return the packed values and the first M scale rows.
         """
         if out is None:
+            if input.numel() == 0:
+                return _empty_fp4_quantize(input, global_scale, *args, **kwargs)
             return _fp4_quantize(input, global_scale, *args, **kwargs)
         if args or kwargs.keys() - {"is_sf_swizzled_layout", "enable_pdl"}:
             raise ValueError(
@@ -192,7 +191,7 @@ if platform.is_nvidia and platform.is_blackwell:
             False,
             False,
             False,
-            _resolve_enable_pdl(kwargs.get("enable_pdl")),
+            resolve_enable_pdl(kwargs.get("enable_pdl")),
             nvfp4_4over6_code(resolve_nvfp4_4over6()),
         )
         return values, scales[:rows]
@@ -226,7 +225,7 @@ if platform.is_nvidia and platform.is_blackwell:
             global_scale=scale_inv,
             sf_vec_size=16,
             is_sf_swizzled_layout=scale_layout == "swizzled",
-            enable_pdl=_resolve_enable_pdl(enable_pdl),
+            enable_pdl=resolve_enable_pdl(enable_pdl),
         )
 
 

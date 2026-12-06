@@ -78,7 +78,13 @@ class BlockOwnerTranslation:
 
     @classmethod
     def for_host_pool(
-        cls, layout, contract, *, num_host_lcm_blocks: int, rank: int
+        cls,
+        layout,
+        contract,
+        *,
+        num_host_lcm_blocks: int,
+        host_group_packing: Sequence[int],
+        rank: int,
     ) -> BlockOwnerTranslation:
         """The translation between the arena and a Host pool of ``num_host_lcm_blocks``.
 
@@ -88,6 +94,8 @@ class BlockOwnerTranslation:
             contract: The arena's ``CacheRuntimeContract`` (shard counts and
                 Device bounds).
             num_host_lcm_blocks: The Host pool's LCM blocks, null excluded.
+            host_group_packing: Physical Host children per parent in layout
+                order, independent of the Device packing.
             rank: This rank in the owner subgroup.
         """
         shard_by_id = {
@@ -95,14 +103,18 @@ class BlockOwnerTranslation:
         }
         device_counts = contract.virtual_block_counts
         shard_counts = [shard_by_id[group.group_id] for group in layout.groups]
+        if len(host_group_packing) != len(layout.groups):
+            raise ValueError("Host packing must cover every layout group")
+        if any(packing <= 0 for packing in host_group_packing):
+            raise ValueError("Host packing must be positive")
         return cls(
             shard_counts=shard_counts,
             device_virtual_counts=[
                 device_counts[group.group_id] for group in layout.groups
             ],
             host_virtual_counts=[
-                1 + num_host_lcm_blocks * group.cache_blocks_per_lcm_block * shard
-                for group, shard in zip(layout.groups, shard_counts)
+                1 + num_host_lcm_blocks * packing * shard
+                for packing, shard in zip(host_group_packing, shard_counts)
             ],
             rank=rank,
         )
@@ -146,24 +158,9 @@ class BlockOwnerTranslation:
         for group, shard in enumerate(self.shard_counts):
             if not device_ids[group]:
                 continue
-            device_owned, device_local = owned_local_pages(
-                device_ids[group],
-                shard_count=shard,
-                rank=self.rank,
-                virtual_block_count=self.device_virtual_counts[group],
+            device_owned, device_local, host_local = self._translate_group_pair(
+                group, device_ids[group], host_ids[group]
             )
-            host_owned, host_local = owned_local_pages(
-                host_ids[group],
-                shard_count=shard,
-                rank=self.rank,
-                virtual_block_count=self.host_virtual_counts[group],
-            )
-            if not np.array_equal(device_owned, host_owned):
-                raise ValueError(
-                    f"cache transfer of group {group} pairs blocks owned by "
-                    "different ranks; a Host block must sit in its Device "
-                    "block's residue class"
-                )
             owned_positions = [
                 position
                 for position, is_owned in zip(positions[group], device_owned.tolist())
@@ -176,6 +173,107 @@ class BlockOwnerTranslation:
                 )
             )
         return owned
+
+    def _translate_group_pair(
+        self,
+        group: int,
+        device_ids: Sequence[int] | np.ndarray,
+        host_ids: Sequence[int] | np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Map one group's scheduler block IDs to this rank's local IDs.
+
+        Returns:
+            ``(owned, device_local, host_local)``: the per-row ownership mask,
+            then the local Device and Host IDs of the owned rows.
+
+        Raises:
+            ValueError: If a row pairs Device and Host blocks of different
+                ranks.
+        """
+        shard = self.shard_counts[group]
+        device_owned, device_local = owned_local_pages(
+            device_ids,
+            shard_count=shard,
+            rank=self.rank,
+            virtual_block_count=self.device_virtual_counts[group],
+        )
+        host_owned, host_local = owned_local_pages(
+            host_ids,
+            shard_count=shard,
+            rank=self.rank,
+            virtual_block_count=self.host_virtual_counts[group],
+        )
+        if not np.array_equal(device_owned, host_owned):
+            raise ValueError(
+                f"cache transfer of group {group} pairs blocks owned by "
+                "different ranks; a Host block must sit in its Device "
+                "block's residue class"
+            )
+        return device_owned, device_local, host_local
+
+    def owned_group_pairs(
+        self,
+        group_ids: Sequence[int] | np.ndarray,
+        device_blocks: Sequence[int] | np.ndarray,
+        host_blocks: Sequence[int] | np.ndarray,
+    ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+        """Translate columnar transfer block IDs into per-group arrays.
+
+        Preserves the validation guarantees of :meth:`owned_positions` without
+        per-row Python tuple boxing.
+
+        Args:
+            group_ids: Cache group index for each transfer row.
+            device_blocks: 1-based virtual device block ID for each row.
+            host_blocks: 1-based virtual host block ID for each row.
+
+        Returns:
+            A ``(device_groups, host_groups)`` pair of tuples whose ``g``-th
+            entry is a 1-D ``int64`` NumPy array of this rank's owned local
+            block IDs for group ``g`` in input order.
+
+        Raises:
+            ValueError: If input lengths differ, a null block (``<= 0``) is
+                passed, or a device/host pair belongs to different ranks.
+            IndexError: If a group index or block ID is out of range.
+        """
+        groups_arr = np.asarray(group_ids, dtype=np.int64).reshape(-1)
+        dev_arr = np.asarray(device_blocks, dtype=np.int64).reshape(-1)
+        host_arr = np.asarray(host_blocks, dtype=np.int64).reshape(-1)
+        if not (groups_arr.size == dev_arr.size == host_arr.size):
+            raise ValueError(
+                "cache transfer columns must contain the same number of rows"
+            )
+        empty = np.empty(0, dtype=np.int64)
+        device_groups = [empty] * self.num_groups
+        host_groups = [empty] * self.num_groups
+        if groups_arr.size == 0:
+            return tuple(device_groups), tuple(host_groups)
+
+        group_min = int(groups_arr.min())
+        group_max = int(groups_arr.max())
+        if group_min < 0 or group_max >= self.num_groups:
+            bad = group_min if group_min < 0 else group_max
+            raise IndexError(f"cache transfer names unknown group {bad}")
+        if int(dev_arr.min()) <= 0 or int(host_arr.min()) <= 0:
+            raise ValueError("a cache transfer cannot name the null block 0")
+
+        for group in range(self.num_groups):
+            if group_min == group_max:
+                if group != group_min:
+                    continue
+                d_slice, h_slice = dev_arr, host_arr
+            else:
+                mask = groups_arr == group
+                if not np.any(mask):
+                    continue
+                d_slice, h_slice = dev_arr[mask], host_arr[mask]
+            _, device_local, host_local = self._translate_group_pair(
+                group, d_slice, h_slice
+            )
+            device_groups[group] = device_local
+            host_groups[group] = host_local
+        return tuple(device_groups), tuple(host_groups)
 
     def owned_host_positions(
         self, rows: Sequence[tuple[int, int]]

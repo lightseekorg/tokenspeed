@@ -46,6 +46,10 @@ For platform checks:
 from tokenspeed_kernel.platform  import current_platform
 ```
 
+Ascend platform detection enables timing by default for `torch.npu.Event()`.
+Explicit `enable_timing` arguments and the other event options retain their
+original behavior.
+
 ## Design goals
 
 TokenSpeed-kernel is designed with these functionality goals in mind:
@@ -161,6 +165,11 @@ TokenSpeed-kernel carefully curates external dependencies and actively
 re-evaluates their inclusion to maintain minimal dependencies and enable
 faster iteration.
 
+CUDA provider discovery tolerates missing optional native packages, including
+FlashMLA and DeepGEMM. Providers expose native implementations when their
+corresponding packages are available. Direct calls to unavailable native
+entry points raise an error.
+
 ### Numerics, benchmarking, profiling
 
 - `python -m tokenspeed_kernel.numerics` — dtype-aware tolerances, standard
@@ -174,11 +183,11 @@ faster iteration.
 - Runtime shape capture feeds replay and tuning workflows. `kernel_scope`
   scopes are visible in Proton/Chrome traces. The joint BF16 `mm` fast path
   records the same shape metadata and scopes as registry-selected kernels.
-- End-to-end serving: POST `/start_profile` with
-  `{"activities": ["PROTON"]}`, run the workload, then POST `/stop_profile`.
-  Each scheduler process — the process where
-  kernels actually launch — runs its own Proton session and finalizes it on
-  `/stop_profile`, writing
+- End-to-end serving: start a profile with the `PROTON` activity (the
+  engine's `ProfileReq` control operation, which the frontend driving the
+  engine sends), run the workload, then stop it. Each scheduler process — the
+  process where kernels actually launch — runs its own Proton session and
+  finalizes it when the profile stops, writing
   `<output_dir>/<profile_id>[-DP<rank>]-TP<rank>.proton.<fmt>`
   per rank. `PROTON` composes only with host-side activities (`CPU`, `MEM`,
   `VIZTRACER`). To see Python activity and Proton's kernel lanes on one
@@ -202,6 +211,12 @@ for workflow behavior and runner requirements.
 Plugins register through the same `@register_kernel` decorator from their
 own package, set their own priority, and participate in selection like
 in-tree backends. See `tokenspeed_kernel/plugins/README.md`.
+
+Registered implementations may be `ImportRef` declarations. Stateful callables
+use `ImportRef(...).construct(...)`; selection resolves and retains one callable
+per entry. Optional-provider checks and SDK-derived limits run during planning,
+while discovery remains independent of execution imports. See the
+[registration contract](../docs/design/plugin-registration.md).
 
 ### Weight preprocessing
 
@@ -231,6 +246,14 @@ Operators can prepare compilation variants during ordinary execution with
 `ops.tuning.kernel_warmup(enabled=True)` and `is_warming_up()`. FlashInfer
 profiling uses a separate `autotune` context.
 
+Triton operators can register finite launch variants with
+`warmup.register_triton_warmup` for scalar alignment classes and bounded tile
+choices that vary with request shapes. `warmup.kernel_launcher` prepares these
+variants during ordinary startup execution, then launches the original call.
+Fixed-geometry cache management operations retain lazy compilation on first
+use; they need no synthetic startup writes, transfers, or waits. Per-request
+sizes must still be runtime arguments, even when their variants are warmed.
+
 ### JIT compilation while serving
 
 Compile-time kernel parameters (`tl.constexpr`, `gl.constexpr`) key the
@@ -238,15 +261,51 @@ Triton compile cache. A per-batch value passed as one compiles a new binary
 on the forward thread for every new batch shape (100 ms to seconds each).
 
 `tokenspeed_kernel.compile_monitor` hooks Triton's JIT (Gluon shares it) and
-records every compilation. The runtime installs it in each scheduler process
-and marks the end of startup. After that, the monitor logs each compilation
-with its duration, what changed in the compile key, and the launching call
-site. When a compile-time parameter keeps taking new values from one call
-site, the monitor names it (`TOKENSPEED_JIT_COMPILE_CHECK=warn`, the
-default) or raises (`error`, which CI serving jobs use). Kernel tests guard
-batch-varying launches with `assert_no_triton_compile` in `test/utils.py`.
-The monitor does not observe JITs outside Triton, such as DeepGEMM's
-per-shape kernels; they need the same discipline at their call sites.
+CuTe DSL's, and records every compilation. The runtime installs it in each
+scheduler process and marks the end of startup. After that, the monitor logs
+each compilation with its duration, what changed in the compile key, and the
+launching call site. When a compile-time parameter keeps taking new values
+from one call site, the monitor names it (`TOKENSPEED_JIT_COMPILE_CHECK=warn`,
+the default) or raises (`error`, which CI serving jobs use). Kernel tests guard
+batch-varying launches with `assert_no_triton_compile` and
+`assert_no_cute_compile` in `test/utils.py`. The monitor does not observe
+other JITs, such as DeepGEMM's per-shape kernels; they need the same
+discipline at their call sites.
+
+CuTe DSL leaves the compile cache to the caller: `cute.compile` traces and
+compiles on every call, and the caller keeps the result under a key of its
+choosing. That key must hold only what the kernel specializes on: its
+`cutlass.Constexpr` arguments, the dtypes and static layouts of its tensors,
+and the kernel object's attributes. A per-batch size belongs in a dynamic
+dimension (`mark_layout_dynamic`, `cute.sym_int`) or an `Int32` argument, and
+then out of the key. A key that holds a value the kernel takes at runtime
+compiles the same kernel again for every new value; the monitor reports a call
+site that keeps doing so. Calling a `@cute.jit` function directly, instead of
+the compiled function, traces it in Python on every call even when CuTe DSL
+has cached its binary, so the monitor reports such a call while serving.
+
+Across processes, `tokenspeed_kernel.cute_compile_cache` keeps `cute.compile`
+binaries in CuTe DSL's on-disk cache (`CUTE_DSL_CACHE_DIR`), which cutlass-dsl
+itself uses only for direct `@cute.jit` calls. It wraps
+`BaseDSL.compile_and_cache`, so tracing still runs and a hit skips lowering and
+ptxas (about half of the startup CuTe compile time). The key adds the source
+of the kernel's defining module, the cutlass-dsl version, the target and device
+architecture, the compile options and, with `--enable-tvm-ffi`, the TVM-FFI
+argument spec (attached after compiling, so an explicit stream and the
+environment stream need separate entries) to cutlass-dsl's own module hash, so
+an edit to a kernel file never loads a stale binary. The runtime installs it
+with the monitor; `CUTE_DSL_DISABLE_FILE_CACHING=1` turns it off. An unset
+`CUTE_DSL_CACHE_DIR` becomes `$XDG_CACHE_HOME/tokenspeed/cute-dsl` (beside the
+FlashInfer autotune cache), because cutlass-dsl's default under `$TMPDIR` starts
+empty in each new container; point it at persistent storage in deployments.
+Like Triton's cache it is never pruned, and each kernel-file edit adds entries
+for that file's kernels, so clear it from time to time while developing.
+cutlass-dsl's own helpers are not cached: their traces carry process
+addresses. The wrapped function is private to cutlass-dsl, so the cache
+installs only on the cutlass-dsl releases it was verified against, and only
+when the parameters it reads are still there; otherwise it stays off with one
+warning. Verify a new release with `test/nvidia/test_cute_compile_cache.py`
+before widening that range.
 
 A runtime argument still keys the cache: Triton specializes an integer on
 whether it is 1 or divisible by 16, and a pointer on 16-byte alignment.
@@ -302,3 +361,8 @@ This installs the Python registry and Ascend Triton provider and skips CUDA
 compilation. Install a compatible Torch/TorchNPU stack first. The
 `tokenspeed-kernel-npu` package and its native operator dependencies are separate
 installations.
+
+Shared modules may define GPU kernels during import. The Ascend Triton adapter
+accepts Gluon JIT and constexpr helper decorators without loading the GPU
+provider; calling these decorated functions still raises an explicit error.
+Capability selection must exclude them on Ascend.

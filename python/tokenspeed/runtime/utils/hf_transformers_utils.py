@@ -31,6 +31,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any
 
+import huggingface_hub
 import torch
 from huggingface_hub import snapshot_download
 from transformers import (
@@ -41,18 +42,23 @@ from transformers import (
     PreTrainedTokenizer,
     PreTrainedTokenizerFast,
 )
-from transformers.utils import cached_file
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from tokenspeed.runtime.configs import (
-    DeepseekV4Config,
     DeepseekV41Config,
     DeepseekV41TextConfig,
+    Inkling2LoopMMConfig,
+    Inkling2MMConfig,
+    Inkling2ModelConfig,
+    Inkling2MTPConfig,
+    Inkling2VisionConfig,
     InklingMMConfig,
     InklingModelConfig,
     KimiK2Config,
     KimiK3Config,
     KimiK3DSparkConfig,
     KimiK25Config,
+    KimiK31Config,
     MiniMaxM3Config,
     MuseSparkConfig,
     Qwen3_5Config,
@@ -69,6 +75,12 @@ from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.nemotron_omni_config import NemotronHOmniConfig
+from tokenspeed.runtime.configs.qwen4_exp_config import (
+    QWEN4_ARCHITECTURES,
+    QWEN4_MOE_ARCHITECTURE_CONFIGS,
+    QWEN4_MOE_CONFIGS,
+    qwen4_moe_runtime_config,
+)
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
 from tokenspeed.runtime.utils import lru_cache_frozenset
 
@@ -82,7 +94,6 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Qwen3Config.model_type: Qwen3Config,
     Qwen3MoeConfig.model_type: Qwen3MoeConfig,
     Qwen3ASRConfig.model_type: Qwen3ASRConfig,
-    DeepseekV4Config.model_type: DeepseekV4Config,
     DeepseekV41Config.model_type: DeepseekV41Config,
     DeepseekV41TextConfig.model_type: DeepseekV41TextConfig,
     Qwen3_5Config.model_type: Qwen3_5Config,
@@ -94,9 +105,15 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     KimiK2Config.model_type: KimiK2Config,
     KimiK25Config.model_type: KimiK25Config,
     KimiK3Config.model_type: KimiK3Config,
+    KimiK31Config.model_type: KimiK31Config,
     KimiK3DSparkConfig.model_type: KimiK3DSparkConfig,
     InklingModelConfig.model_type: InklingModelConfig,
     InklingMMConfig.model_type: InklingMMConfig,
+    Inkling2ModelConfig.model_type: Inkling2ModelConfig,
+    Inkling2MMConfig.model_type: Inkling2MMConfig,
+    Inkling2LoopMMConfig.model_type: Inkling2LoopMMConfig,
+    Inkling2MTPConfig.model_type: Inkling2MTPConfig,
+    Inkling2VisionConfig.model_type: Inkling2VisionConfig,
     Glm53FlashConfig.model_type: Glm53FlashConfig,
     NemotronHConfig.model_type: NemotronHConfig,
     NemotronHOmniConfig.model_type: NemotronHOmniConfig,
@@ -112,20 +129,28 @@ _ARCHITECTURE_CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {}
 
 
 def _resolve_registered_config(
-    raw_config: dict[str, Any],
+    raw_config: dict[str, Any], *, trust_remote_code: bool
 ) -> type[PretrainedConfig] | None:
-    """Return the registered config class for a raw ``config.json``, if any.
+    """Return the local config class for a raw ``config.json``, if any.
 
     ``model_type`` wins; a config without a registered type falls back to its
     first ``architectures`` entry.
     """
-    model_type = raw_config.get("model_type", "llama")
+    model_type = raw_config.get("model_type")
     if model_type in _CONFIG_REGISTRY:
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
-    if architectures:
-        return _ARCHITECTURE_CONFIG_REGISTRY.get(architectures[0])
-    return None
+    architecture = architectures[0] if architectures else ""
+    # Allow exports identified by architecture when Transformers has no parser.
+    if model_type not in CONFIG_MAPPING and not (
+        trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})
+    ):
+        config_class = QWEN4_MOE_CONFIGS.get(model_type) or (
+            QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
+        )
+        if config_class is not None:
+            return config_class
+    return _ARCHITECTURE_CONFIG_REGISTRY.get(architecture)
 
 
 _GLM53_FLASH_ARCHITECTURE_ALIASES = {
@@ -215,8 +240,13 @@ def get_hf_text_config(config: PretrainedConfig):
     if text_config is None:
         return config
 
-    if hasattr(config, "quantization_config") and not hasattr(
-        text_config, "quantization_config"
+    if (
+        hasattr(config, "quantization_config")
+        and config.quantization_config is not None
+        and (
+            not hasattr(text_config, "quantization_config")
+            or text_config.quantization_config is None
+        )
     ):
         quantization_config = config.quantization_config
         for key in ["ignore", "ignored_layers", "modules_to_not_convert"]:
@@ -309,6 +339,70 @@ def _restore_raw_glm_dsa_fields(config: PretrainedConfig, raw_config: dict) -> N
             setattr(config, key, raw_config[key])
 
 
+def _is_speculators_dspark_config(raw_config: dict) -> bool:
+    """Whether ``raw_config`` is a DSpark draft saved by the ``speculators``
+    library (e.g. ``Inferact/Kimi-K3.1-Pro-DSpark``)."""
+    return raw_config.get("speculators_model_type") == "dspark"
+
+
+def _convert_speculators_dspark_config(raw_config: dict) -> dict:
+    """Flatten a ``speculators`` DSpark config into the DFlash layout.
+
+    ``speculators`` nests the draft layers' Qwen3 config under
+    ``transformer_layer_config`` and names its target taps in hidden-states
+    index form (index 0 is the embedding output), where DFlash's
+    ``target_layer_ids`` name the layer whose output is tapped: one less.
+    Its sliding-window layers attend causally within the proposal block
+    unless ``sliding_window_non_causal`` says otherwise.
+    """
+    layer_config = raw_config["transformer_layer_config"]
+    if layer_config.get("model_type") != "qwen3":
+        raise ValueError(
+            "speculators DSpark drafts are supported with Qwen3 draft layers; "
+            f"got transformer_layer_config.model_type="
+            f"{layer_config.get('model_type')!r}."
+        )
+    layer_types = set(layer_config.get("layer_types") or ())
+    if layer_types == {"sliding_attention"}:
+        causal = not bool(raw_config["sliding_window_non_causal"])
+    elif layer_types == {"full_attention"}:
+        causal = False
+    else:
+        # One proposal block has one mask; a per-layer mix needs per-layer
+        # block metadata, which the block-decode path does not carry.
+        raise ValueError(
+            "speculators DSpark drafts must use one attention type for every "
+            f"layer; got layer_types={sorted(layer_types)}."
+        )
+    if not raw_config.get("sample_from_anchor", False):
+        raise ValueError(
+            "TokenSpeed's DSpark drafter samples the first proposal from the "
+            "anchor row; this checkpoint sets sample_from_anchor=false."
+        )
+    converted = dict(layer_config)
+    converted["architectures"] = list(raw_config["architectures"])
+    converted["dflash_config"] = {
+        "mask_token_id": int(raw_config["mask_token_id"]),
+        "target_layer_ids": [
+            int(index) - 1 for index in raw_config["aux_hidden_state_layer_ids"]
+        ],
+        "causal": causal,
+    }
+    for key in (
+        "block_size",
+        "markov_rank",
+        "markov_head_type",
+        "enable_confidence_head",
+        "confidence_head_with_markov",
+        "target_hidden_size",
+        "draft_vocab_size",
+        "tie_word_embeddings",
+    ):
+        if key in raw_config:
+            converted[key] = raw_config[key]
+    return converted
+
+
 def _restore_raw_dflash_fields(config: PretrainedConfig, raw_config: dict) -> None:
     """Re-assert a DFLASH/DSpark draft's sliding window.
 
@@ -341,6 +435,7 @@ def get_config(
     model_override_args: dict | None = None,
     is_draft_worker: bool | None = False,
     speculative_algorithm: str | None = None,
+    download_dir: str | None = None,
     **kwargs,
 ):
     """Load one config from one revision-pinned metadata snapshot.
@@ -352,10 +447,17 @@ def get_config(
     racing across tensor-parallel worker processes.
     """
 
-    def load_raw_config(model_path: str) -> dict[str, Any]:
+    def load_raw_config(model_path: str) -> tuple[dict[str, Any], bool]:
+        """Read ``config.json``; returns the config and whether it was
+        converted from the ``speculators`` layout."""
         try:
             with open(os.path.join(model_path, "config.json")) as file:
-                return json.load(file)
+                raw = json.load(file)
+                # Converted before parsing: the checkpoint's own config code
+                # imports the speculators package.
+                if _is_speculators_dspark_config(raw):
+                    return _convert_speculators_dspark_config(raw), True
+                return raw, False
         except FileNotFoundError:
             raise RuntimeError(
                 f"Config file not found in {model}. Please check the path."
@@ -368,7 +470,15 @@ def get_config(
 
     config = None
     raw_config = None
-    is_remote_model = not os.path.isdir(model)
+    raw_config_converted = False
+    from tokenspeed.runtime.model_loader.object_store import (
+        resolve_checkpoint_metadata_dir,
+    )
+
+    resolved_dir = resolve_checkpoint_metadata_dir(
+        model, download_dir=download_dir, sync=True
+    )
+    is_remote_model = resolved_dir is None
     if is_remote_model:
         from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
@@ -377,6 +487,7 @@ def get_config(
                 model,
                 revision=revision,
                 ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
+                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             )
 
         with get_lock(model):
@@ -384,7 +495,7 @@ def get_config(
                 f"downloading metadata of {model}",
                 download_metadata,
             )
-            raw_config = load_raw_config(model_path)
+            raw_config, raw_config_converted = load_raw_config(model_path)
 
             # Local snapshot parsing is mandatory for ordinary configs: a
             # second remote config lookup can silently construct defaults (as
@@ -392,7 +503,11 @@ def get_config(
             # exception because Transformers 5.12 resolves its relative
             # imports incorrectly from symlink-backed local snapshots. Keep
             # that remote-code load revision-pinned and inside the same lock.
-            if _resolve_registered_config(raw_config) is None and trust_remote_code:
+            if (
+                trust_remote_code
+                and _resolve_registered_config(raw_config, trust_remote_code=True)
+                is None
+            ):
                 snapshot_revision = _snapshot_commit_hash(model_path)
                 if snapshot_revision is not None:
                     # Keep the lock while Transformers copies executable code
@@ -426,19 +541,25 @@ def get_config(
                         "Remote-code sibling imports may fail in this layout.",
                     )
     else:
-        model_path = model
+        model_path = resolved_dir
 
     if raw_config is None:
-        raw_config = load_raw_config(model_path)
+        raw_config, raw_config_converted = load_raw_config(model_path)
 
     if config is None:
-        config_class = _resolve_registered_config(raw_config)
-        if config_class is not None:
+        config_class = _resolve_registered_config(
+            raw_config, trust_remote_code=trust_remote_code
+        )
+        if config_class is not None and raw_config_converted:
+            config = config_class.from_dict(raw_config)
+        elif config_class is not None:
             config = config_class.from_pretrained(model_path)
         else:
             config = AutoConfig.from_pretrained(
                 model_path, trust_remote_code=trust_remote_code, **kwargs
             )
+
+    config = qwen4_moe_runtime_config(config, raw_config)
 
     # Keep user-facing diagnostics and downstream cache keys stable even though
     # parsing is deliberately pinned to the immutable local snapshot.
@@ -454,11 +575,24 @@ def get_config(
 
     # quantization config will copy to text_config
     if hasattr(text_config, "quantization_config"):
-        if "modules_to_not_convert" in text_config.quantization_config:
+        # An explicit null describes an unquantized checkpoint, just like
+        # omitted metadata. Some registered config classes declare it eagerly.
+        if (
+            text_config.quantization_config is not None
+            and "modules_to_not_convert" in text_config.quantization_config
+        ):
             text_config.quantization_config["ignored_layers"] = (
                 text_config.quantization_config["modules_to_not_convert"]
             )
             del text_config.quantization_config["modules_to_not_convert"]
+
+    if is_draft_worker and isinstance(config, (Inkling2MMConfig, Inkling2MTPConfig)):
+        if speculative_algorithm != "DSPARK":
+            raise NotImplementedError("Inkling2 requires its separate DSpark MTP model")
+        if isinstance(config, Inkling2MMConfig):
+            config = Inkling2MTPConfig.from_target(config)
+        config._name_or_path = model
+        text_config = config
 
     # If the draft head ships in the same checkpoint as the base model,
     # rewrite the architecture in place so the model loader dispatches
@@ -478,7 +612,12 @@ def get_config(
         is_draft_worker
         and config.architectures
         and config.architectures[0]
-        in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+        in (
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        )
     ):
         config.architectures[0] = "Qwen4ExpForCausalLMNextN"
         text_config.num_hidden_layers = 1
@@ -494,9 +633,9 @@ def get_config(
         and "DFlash" not in config.architectures[0]
         and "DSpark" not in config.architectures[0]
     ):
-        if speculative_algorithm == "DSPARK" and config.architectures[0] in (
-            "DeepseekV4ForCausalLM",
-            "DeepseekV41ForCausalLM",
+        if (
+            speculative_algorithm == "DSPARK"
+            and config.architectures[0] == "DeepseekV41ForCausalLM"
         ):
             config.architectures[0] += "DSpark"
         else:
@@ -518,7 +657,9 @@ def get_config(
         "KimiK25Config",
         "KimiK3ForConditionalGeneration",
         "KimiK3ForConditionalGenerationNextN",
+        "KimiK31ForConditionalGeneration",
         "KimiK3Config",
+        "KimiK31Config",
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
         "Glm53FlashConfig",
@@ -527,12 +668,14 @@ def get_config(
         "Qwen3_5MoeConfig",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5ForConditionalGenerationNextN",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForCausalLMNextN",
+        *QWEN4_ARCHITECTURES,
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationNextN",
         "InklingMMConfig",
+        "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
+        "Inkling2MMConfig",
+        "Inkling2LoopMMConfig",
         "Qwen3OmniMoeForConditionalGeneration",
         "Qwen3OmniMoeConfig",
         "Qwen3ASRForConditionalGeneration",
@@ -554,7 +697,7 @@ def get_config(
 
     entry = registered_model(resolve_architecture(config))
     if entry is not None:
-        if entry.cls.model_profile(config).is_multimodal:
+        if entry.model_profile(config).is_multimodal:
             return config
         # A composite checkpoint can register a text-only draft. Keep its
         # selected entry architecture when returning the language config.
@@ -568,12 +711,21 @@ def get_generation_config(
     model: str,
     trust_remote_code: bool,
     revision: str | None = None,
+    download_dir: str | None = None,
     **kwargs,
 ):
     """Load generation metadata from one revision-pinned local snapshot."""
+    from tokenspeed.runtime.model_loader.object_store import (
+        resolve_checkpoint_metadata_dir,
+    )
+
+    resolved_dir = resolve_checkpoint_metadata_dir(
+        model, download_dir=download_dir, sync=True
+    )
     try:
-        model_path = model
-        if not os.path.isdir(model):
+        if resolved_dir is not None:
+            model_path = resolved_dir
+        else:
             from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
             def download_generation_config() -> str:
@@ -581,6 +733,7 @@ def get_generation_config(
                     model,
                     revision=revision,
                     ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
+                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
                 )
 
             with get_lock(model):
@@ -633,65 +786,6 @@ def get_context_length(config):
 _FAST_LLAMA_TOKENIZER = "hf-internal-testing/llama-tokenizer"
 
 
-_DEEPSEEK_V4_TOKENIZER_ARCHITECTURES: frozenset = frozenset(
-    {
-        "DeepseekV4ForCausalLM",
-    }
-)
-
-
-def prefers_deepseek_v4_tokenizer(architectures: list[str] | None) -> bool:
-    if not architectures:
-        return False
-    return any(arch in _DEEPSEEK_V4_TOKENIZER_ARCHITECTURES for arch in architectures)
-
-
-def _find_deepseek_v4_encoding_file(
-    tokenizer_name: str,
-    tokenizer_revision: str | None,
-) -> str:
-    if os.path.isdir(tokenizer_name):
-        encoding_path = os.path.join(tokenizer_name, "encoding", "encoding_dsv4.py")
-        if os.path.exists(encoding_path):
-            return encoding_path
-        raise RuntimeError(
-            "DeepSeek V4 tokenizer mode requires "
-            f"`encoding/encoding_dsv4.py` in {tokenizer_name}."
-        )
-
-    try:
-        encoding_path = cached_file(
-            tokenizer_name,
-            "encoding/encoding_dsv4.py",
-            revision=tokenizer_revision,
-            _raise_exceptions_for_gated_repo=False,
-            _raise_exceptions_for_missing_entries=False,
-            _raise_exceptions_for_connection_errors=False,
-        )
-    except TypeError:
-        encoding_path = cached_file(
-            tokenizer_name,
-            "encoding/encoding_dsv4.py",
-            revision=tokenizer_revision,
-        )
-
-    if not encoding_path:
-        raise RuntimeError(
-            "DeepSeek V4 tokenizer mode requires "
-            "`encoding/encoding_dsv4.py` from the model repository."
-        )
-    return encoding_path
-
-
-def _load_deepseek_v4_encode_messages(
-    tokenizer_name: str,
-    tokenizer_revision: str | None,
-) -> Callable[..., str]:
-    return _load_deepseek_encode_messages(
-        _find_deepseek_v4_encoding_file(tokenizer_name, tokenizer_revision)
-    )
-
-
 def _load_deepseek_encode_messages(encoding_path: str) -> Callable[..., str]:
     """Load a standalone encoder from the already resolved checkpoint snapshot."""
     if not os.path.isfile(encoding_path):
@@ -707,14 +801,6 @@ def _load_deepseek_encode_messages(encoding_path: str) -> Callable[..., str]:
     if encode_messages is None:
         raise RuntimeError(f"{encoding_path} does not define encode_messages")
     return encode_messages
-
-
-def _wrap_deepseek_v4_tokenizer(
-    tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast,
-    encode_messages: Callable[..., str],
-) -> PreTrainedTokenizer | PreTrainedTokenizerFast:
-    """Attach DeepSeek V4's model-provided chat encoder to a HF tokenizer."""
-    return _wrap_deepseek_tokenizer(tokenizer, encode_messages, is_v41=False)
 
 
 def _validate_deepseek_v41_text_content(content: Any) -> None:
@@ -742,22 +828,17 @@ def _validate_deepseek_v41_text_content(content: Any) -> None:
 def _wrap_deepseek_tokenizer(
     tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast,
     encode_messages: Callable[..., str],
-    *,
-    is_v41: bool,
 ) -> PreTrainedTokenizer | PreTrainedTokenizerFast:
     """Attach the checkpoint encoder without changing the backend vocabulary.
 
     V4.1 accepts text-only messages and passes numeric reasoning budgets and
-    low/high/max aliases unchanged to encoding/encoding.py. V4 retains its
-    high/max filtering and legacy vocabulary bookkeeping.
+    low/high/max aliases unchanged to encoding/encoding.py.
     """
     wrapped_tokenizer = copy.copy(tokenizer)
     added_vocab = tokenizer.get_added_vocab()
     # V4.1's added tokens overlap its base vocabulary. Double-counting them
     # changes Engram's compressed token map and therefore its n-gram hashes.
-    tokenizer_vocab_size = (
-        len(tokenizer) if is_v41 else tokenizer.vocab_size + len(added_vocab)
-    )
+    tokenizer_vocab_size = len(tokenizer)
 
     class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore
         def apply_chat_template(
@@ -775,12 +856,9 @@ def _wrap_deepseek_tokenizer(
                 conversation.insert(0, {"role": "system", "tools": tools})
 
             reasoning_effort = kwargs.get("reasoning_effort")
-            if is_v41:
-                for message in conversation:
-                    for key in ("content", "content_blocks", "reasoning_content"):
-                        _validate_deepseek_v41_text_content(message.get(key))
-            elif reasoning_effort not in ("max", "high"):
-                reasoning_effort = None
+            for message in conversation:
+                for key in ("content", "content_blocks", "reasoning_content"):
+                    _validate_deepseek_v41_text_content(message.get(key))
 
             prompt = encode_messages(
                 conversation,
@@ -819,8 +897,7 @@ def _wrap_deepseek_tokenizer(
         def get_added_vocab(self) -> dict[str, int]:
             return added_vocab.copy()
 
-    version = "DSV41" if is_v41 else "DSV4"
-    _DeepseekTokenizer.__name__ = f"{version}{tokenizer.__class__.__name__}"
+    _DeepseekTokenizer.__name__ = f"DSV41{tokenizer.__class__.__name__}"
     wrapped_tokenizer.__class__ = _DeepseekTokenizer
     return wrapped_tokenizer
 
@@ -833,6 +910,7 @@ def get_tokenizer(
     tokenizer_revision: str | None = None,
     revision: str | None = None,
     architectures: list[str] | None = None,
+    download_dir: str | None = None,
     **kwargs,
 ) -> PreTrainedTokenizer | PreTrainedTokenizerFast:
     """Gets a tokenizer for the given model name via Huggingface.
@@ -930,16 +1008,19 @@ def get_tokenizer(
                 _load_deepseek_encode_messages(
                     os.path.join(tokenizer_path, "encoding", "encoding.py")
                 ),
-                is_v41=True,
-            )
-        elif tokenizer_mode == "auto" and prefers_deepseek_v4_tokenizer(architectures):
-            loaded_tokenizer = _wrap_deepseek_v4_tokenizer(
-                loaded_tokenizer,
-                _load_deepseek_v4_encode_messages(tokenizer_path, tokenizer_revision),
             )
         return loaded_tokenizer
 
-    if not os.path.isdir(tokenizer_name):
+    from tokenspeed.runtime.model_loader.object_store import (
+        resolve_checkpoint_metadata_dir,
+    )
+
+    resolved_dir = resolve_checkpoint_metadata_dir(
+        tokenizer_name, download_dir=download_dir, sync=True
+    )
+    if resolved_dir is not None:
+        tokenizer_path = resolved_dir
+    else:
         from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
         def download_tokenizer_files() -> str:
@@ -947,6 +1028,7 @@ def get_tokenizer(
                 tokenizer_name,
                 revision=tokenizer_revision,
                 ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
+                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             )
 
         with get_lock(tokenizer_name):
@@ -998,10 +1080,9 @@ def reconcile_special_tokens(tokenizer):
             if getattr(tok, "special", False) and tid not in existing_ids
         ]
         if missing:
-            tokenizer.add_special_tokens(
-                {"additional_special_tokens": missing},
-                replace_extra_special_tokens=False,
-            )
+            # The second parameter was renamed across Transformers versions.
+            # Pass it positionally to append without replacing existing tokens.
+            tokenizer.add_special_tokens({"additional_special_tokens": missing}, False)
 
     # Turn-final markers resolve by name; Muse's <|eom|> only ends a channel, not the turn.
     added_vocab = tokenizer.get_added_vocab()

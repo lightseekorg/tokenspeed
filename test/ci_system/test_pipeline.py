@@ -50,7 +50,7 @@ def test_stale_process_patterns_match_smg_router_proctitle():
     survive between runs and the next run hits port-bind conflicts."""
     sample_cmdlines = [
         "smg::router",
-        "smg::router --worker-urls grpc://127.0.0.1:1234",
+        "smg::router --worker-urls ipc:///tmp/smg-zmq/ts0.ipc",
     ]
     for cmdline in sample_cmdlines:
         assert any(
@@ -61,8 +61,8 @@ def test_stale_process_patterns_match_smg_router_proctitle():
 def test_stale_process_patterns_match_existing_targets():
     cmdlines = [
         "/usr/bin/python /usr/local/bin/ts serve --model foo",
-        "/usr/bin/python -m smg launch --worker-urls grpc://127.0.0.1:1234",
-        "/usr/bin/python -m smg_grpc_servicer.tokenspeed --host 127.0.0.1",
+        "/usr/bin/python -m smg launch --worker-urls ipc:///tmp/smg-zmq/ts-serve-1234",
+        "/usr/bin/python -m tokenspeed.runtime.entrypoints.engine --host 127.0.0.1",
         "/usr/bin/python /repo/test/runtime/run_ci_suite.py --device cuda",
     ]
     for cmdline in cmdlines:
@@ -720,7 +720,6 @@ def test_slurm_runner_override_keeps_task_env_and_uses_gb300_hardware(
     [
         ("eval", None, {}, "error"),
         ("perf", None, {}, "error"),
-        ("server_smoke", None, {}, "error"),
         ("eval", None, {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
         ("eval", "off", {}, "error"),
         ("perf", "off", {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
@@ -749,6 +748,13 @@ def test_b200v2_tasks_set_cache_and_jit_check_defaults(
         "env": task_env,
         "ut": {"commands": ["run test"]},
     }
+    env = _task_run_env(monkeypatch, tmp_path, task)
+    assert env.get("TOKENSPEED_JIT_COMPILE_CHECK") == expected
+    assert env[cache_env] == str(cache_root / "tokenspeed" / "flashinfer-autotune")
+
+
+def _task_run_env(monkeypatch, tmp_path, task):
+    """The environment ``execute_task`` sets up for ``task`` on a b200v2 runner."""
     captured = {}
 
     class FakeProcessGroupManager:
@@ -776,10 +782,61 @@ def test_b200v2_tasks_set_cache_and_jit_check_defaults(
         result_json=None,
         setup_mode="ci",
     )
-    assert captured["env"].get("TOKENSPEED_JIT_COMPILE_CHECK") == expected
-    assert captured["env"][cache_env] == str(
-        cache_root / "tokenspeed" / "flashinfer-autotune"
+    return captured["env"]
+
+
+@pytest.mark.parametrize(
+    ("task_type", "inherited", "expected"),
+    [
+        ("eval", None, "error"),
+        ("perf", None, "error"),
+        ("eval", "warn", "error"),
+        ("ut", None, None),
+        ("ut", "warn", "warn"),
+    ],
+)
+def test_serving_tasks_raise_on_data_plane_syncs(
+    monkeypatch, tmp_path, task_type, inherited, expected
+):
+    if inherited is None:
+        monkeypatch.delenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", inherited)
+    task = {
+        "name": "sync-check",
+        "type": task_type,
+        "runner": {"labels": ["b200v2-1gpu"]},
+        "env": {},
+        "ut": {"commands": ["run test"]},
+    }
+    env = _task_run_env(monkeypatch, tmp_path, task)
+    assert env.get("TOKENSPEED_DATA_PLANE_SYNC_DEBUG") == expected
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "env:\n  TOKENSPEED_DATA_PLANE_SYNC_DEBUG: warn\n",
+        "env:\n  TOKENSPEED_DATA_PLANE_SYNC_DEBUG: error\n",
+    ],
+)
+def test_validate_task_rejects_a_task_setting_the_sync_check(tmp_path, extra):
+    import yaml as _yaml
+
+    path = _write_task_yaml(
+        tmp_path, "task.yaml", _default_body("ut-a", ["b300-1gpu"], extra=extra)
     )
+    with pytest.raises(ValueError, match="TOKENSPEED_DATA_PLANE_SYNC_DEBUG"):
+        validate_task(_yaml.safe_load(path.read_text()), path)
+
+
+def test_validate_task_rejects_a_runner_env_setting_the_sync_check():
+    import yaml as _yaml
+
+    task = _yaml.safe_load(_default_body("ut-a", ["b300-1gpu"]))
+    task["runner"]["env"] = {"b300-1gpu": {"TOKENSPEED_DATA_PLANE_SYNC_DEBUG": "warn"}}
+    with pytest.raises(ValueError, match=r"runner\.env\['b300-1gpu'\]"):
+        validate_task(task, Path("task.yaml"))
 
 
 def test_runner_specific_env_uses_original_label_after_b200_override(monkeypatch):
@@ -1240,14 +1297,14 @@ def test_scan_filters_task_yaml_only_changes(
 @pytest.mark.parametrize(
     ("changed", "expected"),
     [
-        ("tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/mla.json\n", ["bench"]),
+        ("tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/dsa.json\n", ["bench"]),
         (
-            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/mla.json\n"
+            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/dsa.json\n"
             "test/ci/ut.yaml\n",
             ["bench", "ut"],
         ),
         (
-            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/mla.json\n"
+            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/dsa.json\n"
             "tokenspeed-kernel/python/tokenspeed_kernel/benchmark/harness.py\n",
             ["bench", "ut"],
         ),
@@ -1271,6 +1328,464 @@ def test_scan_runs_only_kernel_benchmarks_for_suite_only_changes(
     assert pipeline.main(argv) == 0
     matrix = json.loads(capsys.readouterr().out)
     assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("changed", "trigger", "expected"),
+    [
+        ("python/tokenspeed/runtime/a.py\n", "per-commit", ["other"]),
+        (
+            "python/tokenspeed/runtime/a.py\ntest/runtime/test_a.py\ndocs/a.md\n",
+            "per-commit",
+            ["other"],
+        ),
+        ("python/tokenspeed/data.json\n", "per-commit", ["other"]),
+        (
+            "python/tokenspeed/runtime/a.py\ntokenspeed-kernel/python/a.py\n",
+            "per-commit",
+            ["kernel", "other"],
+        ),
+        ("python/tokenspeed_extra/a.py\n", "per-commit", ["kernel", "other"]),
+        (
+            "python/tokenspeed/runtime/a.py\ntest/ci_system/pipeline.py\n",
+            "per-commit",
+            ["kernel", "other"],
+        ),
+        ("python/tokenspeed/runtime/a.py\n", "post-submit", ["kernel", "other"]),
+        (
+            "\n".join(f"python/tokenspeed/runtime/{i}.py" for i in range(300)),
+            "per-commit",
+            ["kernel", "other"],
+        ),
+    ],
+)
+def test_scan_drops_tasks_whose_ignored_paths_cover_every_change(
+    changed, trigger, expected, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    ignored = "ignore_changes:\n  - python/tokenspeed\n  - test/runtime\n"
+    _write_task_yaml(
+        root, "kernel.yaml", _default_body("kernel", ["b200-1gpu"], ignored)
+    )
+    _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
+    changed_file = tmp_path / "changed.txt"
+    changed_file.write_text(changed)
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", trigger]
+    argv += ["--changed-files", str(changed_file)]
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("trigger", "changed", "expected"),
+    [
+        (
+            "per-commit",
+            "tokenspeed-kernel/python/a.py\n python/tokenspeed/b.py\n",
+            {"kernel": "tokenspeed-kernel/python/a.py\npython/tokenspeed/b.py"},
+        ),
+        ("post-submit", "tokenspeed-kernel/python/a.py\n", {"kernel": None}),
+        (
+            "per-commit",
+            "\n".join(f"tokenspeed-kernel/python/{i}.py" for i in range(300)),
+            {"kernel": None},
+        ),
+    ],
+)
+def test_scan_hands_changed_paths_only_to_tasks_that_ask(
+    trigger, changed, expected, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    opt_in = "changed_paths: true\n"
+    _write_task_yaml(
+        root, "kernel.yaml", _default_body("kernel", ["b200-1gpu"], opt_in)
+    )
+    _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
+    changed_file = tmp_path / "changed.txt"
+    changed_file.write_text(changed)
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", trigger]
+    argv += ["--changed-files", str(changed_file)]
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    assert {
+        entry["name"]: entry.get("changed_paths") for entry in matrix["include"]
+    } == {**expected, "other": None}
+
+
+def test_scan_full_tests_request_skips_every_narrowing(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    narrowed = "ignore_changes:\n  - python/tokenspeed\nchanged_paths: true\n"
+    _write_task_yaml(
+        root, "kernel.yaml", _default_body("kernel", ["b200-1gpu"], narrowed)
+    )
+    _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
+    changed_file = tmp_path / "changed.txt"
+    changed_file.write_text("python/tokenspeed/runtime/a.py\n")
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", "per-commit"]
+    argv += ["--changed-files", str(changed_file), "--full-tests"]
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    assert [
+        (entry["name"], entry.get("changed_paths")) for entry in matrix["include"]
+    ] == [("kernel", None), ("other", None)]
+
+
+_RUN_SUITE = (
+    "python3 test/runtime/run_ci_suite.py --device cuda --max-parallel-files 1 --suite"
+)
+_RUNTIME_FILES = {
+    "test/runtime/test_long.py": 'register_cuda_ci(est_time=100, suite="runtime-1gpu")\n',
+    "test/runtime/test_short.py": 'register_cuda_ci(est_time=10, suite="runtime-1gpu")\n',
+    "test/runtime/test_pair.py": (
+        'register_cuda_ci(est_time=10, suite="runtime-2gpu", '
+        'disabled_on_runners=["h100-*"])\n'
+    ),
+    "test/runtime/test_pair_anywhere.py": (
+        'register_cuda_ci(est_time=10, suite="runtime-2gpu")\n'
+    ),
+    "test/runtime/helper.py": "",
+}
+# name: (runner labels, ut commands, changed_paths)
+_SUITE_TASKS = {
+    "part-i": (
+        ["h100-1gpu"],
+        [f"{_RUN_SUITE} runtime-1gpu --auto-partition-id 0 --auto-partition-size 2"],
+        True,
+    ),
+    "part-ii": (
+        ["h100-1gpu"],
+        [f"{_RUN_SUITE} runtime-1gpu --auto-partition-id 1 --auto-partition-size 2"],
+        True,
+    ),
+    "pair": (["h100-2gpu", "gb200-2gpu"], [f"{_RUN_SUITE} runtime-2gpu"], True),
+    # The scan cannot tell what the second command runs.
+    "cli": (
+        ["h100-1gpu"],
+        [f"{_RUN_SUITE} runtime-2gpu", "python3 -m pytest test/cli"],
+        True,
+    ),
+    "chained": (["h100-1gpu"], [f"{_RUN_SUITE} runtime-2gpu && echo done"], True),
+    # Without the changed paths the task runs the whole suite.
+    "unnarrowed": (["h100-1gpu"], [f"{_RUN_SUITE} runtime-2gpu"], False),
+}
+
+
+def _write_suite_repo(tmp_path: Path, tasks: dict) -> list[str]:
+    """Write the runtime test files and ``tasks``; return the scan arguments."""
+    for name, text in _RUNTIME_FILES.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    for name, (labels, commands, changed_paths) in tasks.items():
+        extra = "changed_paths: true\n" if changed_paths else ""
+        extra += "ut:\n  commands:\n"
+        extra += "".join(f"    - {command}\n" for command in commands)
+        _write_task_yaml(root, f"{name}.yaml", _default_body(name, labels, extra))
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", "per-commit"]
+    return argv + ["--changed-files", str(tmp_path / "changed.txt")]
+
+
+@pytest.mark.parametrize(
+    ("changed", "dropped"),
+    [
+        # No runtime test can see a kernel test or Markdown.
+        (
+            "tokenspeed-kernel/test/ops/test_x.py\nREADME.md\n",
+            {
+                ("part-i", "h100-1gpu"),
+                ("part-ii", "h100-1gpu"),
+                ("pair", "h100-2gpu"),
+                ("pair", "gb200-2gpu"),
+            },
+        ),
+        # The partitions split the files the changes reach: one fills the first.
+        (
+            "test/runtime/test_short.py\n",
+            {("part-ii", "h100-1gpu"), ("pair", "h100-2gpu"), ("pair", "gb200-2gpu")},
+        ),
+        # The changed file is disabled on the H100 runner.
+        (
+            "test/runtime/test_pair.py\n",
+            {("part-i", "h100-1gpu"), ("part-ii", "h100-1gpu"), ("pair", "h100-2gpu")},
+        ),
+        # A helper or a runtime source can reach any test.
+        ("test/runtime/helper.py\n", set()),
+        ("python/tokenspeed/runtime/engine.py\n", set()),
+    ],
+)
+def test_scan_drops_runtime_suite_tasks_that_run_no_test(
+    changed, dropped, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    argv = _write_suite_repo(tmp_path, _SUITE_TASKS)
+    (tmp_path / "changed.txt").write_text(changed)
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    every = {
+        (name, label)
+        for name, (labels, _, _) in _SUITE_TASKS.items()
+        for label in labels
+    }
+    assert {(e["name"], e["runner"]) for e in matrix["include"]} == every - dropped
+
+
+def test_scan_rejects_runtime_suite_arguments_the_task_would_reject(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    command = f"{_RUN_SUITE} runtime-1gpu --auto-partition-id 2 --auto-partition-size 2"
+    argv = _write_suite_repo(tmp_path, {"bad": (["h100-1gpu"], [command], True)})
+    (tmp_path / "changed.txt").write_text("test/runtime/test_short.py\n")
+    with pytest.raises(SystemExit):
+        pipeline.main(argv)
+
+
+def test_validate_task_rejects_a_non_boolean_changed_paths(tmp_path):
+    body = _default_body("ut-a", ["b300-1gpu"], extra="changed_paths: yes please\n")
+    path = _write_task_yaml(tmp_path, "bad.yaml", body)
+    import yaml as _yaml
+
+    with pytest.raises(ValueError, match=r"changed_paths must be a boolean"):
+        validate_task(_yaml.safe_load(path.read_text()), path)
+
+
+_MODELS = "python/tokenspeed/runtime/models"
+_MODEL_FILES = {
+    f"{_MODELS}/alpha.py": "EntryClass = Alpha\n",
+    # A helper only the alpha task lists.
+    f"{_MODELS}/alpha_vision.py": "",
+    f"{_MODELS}/beta.py": "EntryClass = [Beta]\n",
+    f"{_MODELS}/gamma.py": "EntryClass = Gamma\n",
+    # A draft model, shared by every target it can serve.
+    f"{_MODELS}/gamma_nextn.py": "EntryClass = [GammaNextN]\n",
+    f"{_MODELS}/utils.py": "",
+    f"{_MODELS}/base/layer.py": "",
+}
+
+
+@pytest.mark.parametrize(
+    ("changed", "trigger", "expected"),
+    [
+        (f"{_MODELS}/beta.py\n", "per-commit", ["beta", "other"]),
+        (f"{_MODELS}/alpha_vision.py\n", "per-commit", ["alpha", "other"]),
+        (f"{_MODELS}/gamma.py\n", "per-commit", ["other"]),
+        (
+            f"{_MODELS}/gamma.py\ntest/runtime/test_a.py\ntokenspeed-kernel/test/t.py\n"
+            "docs/a.md\n",
+            "per-commit",
+            ["other"],
+        ),
+        (f"{_MODELS}/utils.py\n", "per-commit", ["alpha", "beta", "other"]),
+        (f"{_MODELS}/gamma_nextn.py\n", "per-commit", ["alpha", "beta", "other"]),
+        (f"{_MODELS}/base/layer.py\n", "per-commit", ["alpha", "beta", "other"]),
+        (f"{_MODELS}/deleted.py\n", "per-commit", ["alpha", "beta", "other"]),
+        (
+            f"{_MODELS}/gamma.py\npython/tokenspeed/runtime/layers/a.py\n",
+            "per-commit",
+            ["alpha", "beta", "other"],
+        ),
+        (f"{_MODELS}/gamma.py\n", "post-submit", ["alpha", "beta", "other"]),
+    ],
+)
+def test_scan_drops_model_tasks_for_other_models_changes(
+    changed, trigger, expected, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    for name, text in _MODEL_FILES.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    for name, sources in [("alpha", ["alpha", "alpha_vision"]), ("beta", ["beta"])]:
+        listed = "".join(f"  - {_MODELS}/{source}.py\n" for source in sources)
+        _write_task_yaml(
+            root, f"{name}.yaml", _model_task_body(name, f"model_sources:\n{listed}")
+        )
+    _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
+    changed_file = tmp_path / "changed.txt"
+    changed_file.write_text(changed)
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", trigger]
+    argv += ["--changed-files", str(changed_file)]
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("task_type", "stage", "valid"),
+    [
+        ("eval", "model-test", True),
+        ("eval", "unit-test", False),
+        ("ut", "model-test", False),
+    ],
+)
+def test_task_type_must_match_its_workflow_stage(tmp_path, task_type, stage, valid):
+    body = _default_body("task", ["amd-mi355-1gpu"]).replace(
+        "type: ut", f"type: {task_type}"
+    )
+    body = body.replace("workflow_stage: unit-test", f"workflow_stage: {stage}")
+    path = _write_task_yaml(tmp_path, "task.yaml", body)
+    if valid:
+        assert pipeline.normalize_task(path, tmp_path)["workflow_stage"] == stage
+    else:
+        with pytest.raises(ValueError, match="incompatible with workflow_stage"):
+            pipeline.normalize_task(path, tmp_path)
+
+
+def test_eval_task_without_a_server_runs_only_its_command():
+    task = {
+        "type": "eval",
+        "install": ["install deps"],
+        "eval": {"command": "check serving"},
+    }
+    assert pipeline.get_stage_commands(task) == [
+        ("install", ["install deps"]),
+        ("eval", ["check serving"]),
+    ]
+
+
+def _model_task_body(name: str, extra: str) -> str:
+    body = _default_body(name, ["b200-1gpu"], extra)
+    body = body.replace("type: ut", "type: perf")
+    body = body.replace("workflow_stage: unit-test", "workflow_stage: model-test")
+    return body + "perf:\n  command: true\n"
+
+
+def test_scan_keeps_a_model_unit_test_task_for_test_changes(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    for name, text in _MODEL_FILES.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    listed = f"model_sources:\n  - {_MODELS}/alpha.py\n"
+    runs = (
+        "ut:\n  commands:\n"
+        "    - pytest test/runtime/test_alpha_pd.py::TestPD -v\n"
+        "    - pytest 'test/runtime/distributed/'\n"
+    )
+    _write_task_yaml(root, "ut.yaml", _default_body("ut", ["b200-1gpu"], listed + runs))
+    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed))
+    for changed, expected in [
+        # The unit-test task runs these tests; the eval never reads tests.
+        ("test/runtime/test_alpha_pd.py\n", ["ut"]),
+        ("test/runtime/distributed/test_beta_pd.py\n", ["ut"]),
+        ("test/runtime/pd_helpers.py\n", ["ut"]),
+        ("test/runtime/test_alpha_pd_extra.py\n", []),
+        ("test/runtime/distributed_extra/test_x.py\n", []),
+    ]:
+        changed_file = tmp_path / "changed.txt"
+        changed_file.write_text(changed)
+        argv = ["scan", "--repo-root", str(tmp_path), "--trigger", "per-commit"]
+        argv += ["--changed-files", str(changed_file)]
+        assert pipeline.main(argv) == 0
+        matrix = json.loads(capsys.readouterr().out)
+        assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    "gamma_import",
+    [
+        "from tokenspeed.runtime.models.gamma import Gamma",
+        "from tokenspeed.runtime.models import gamma",
+        "from .gamma import Gamma",
+        "from . import gamma",
+    ],
+)
+def test_scan_fails_when_a_listed_module_imports_an_unlisted_model(
+    tmp_path, monkeypatch, gamma_import
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    for name, text in _MODEL_FILES.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    (tmp_path / _MODELS / "alpha.py").write_text(
+        "def build():\n"
+        f"    {gamma_import}\n"
+        "    from tokenspeed.runtime.models import utils\n"
+        "EntryClass = Alpha\n"
+    )
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    listed = f"model_sources:\n  - {_MODELS}/alpha.py\n"
+    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed))
+    # gamma.py defines EntryClass; the shared utils.py need not be listed.
+    with pytest.raises(
+        ValueError, match=r"imports \['python/tokenspeed/runtime/models/gamma.py'\]"
+    ):
+        pipeline.main(["scan", "--repo-root", str(tmp_path)])
+
+
+def test_scan_fails_on_a_missing_model_source(tmp_path, monkeypatch):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    listed = f"model_sources:\n  - {_MODELS}/renamed.py\n"
+    _write_task_yaml(root, "eval.yaml", _default_body("eval", ["b200-1gpu"], listed))
+    with pytest.raises(ValueError, match="model_sources do not exist"):
+        pipeline.main(["scan", "--repo-root", str(tmp_path)])
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        "[]",
+        f"{_MODELS}/alpha.py",
+        f"[{_MODELS}/base/layer.py]",
+        "[python/tokenspeed/runtime/layers/a.py]",
+    ],
+)
+def test_validate_task_rejects_malformed_model_sources(tmp_path, sources):
+    body = _default_body("ut-a", ["b300-1gpu"], extra=f"model_sources: {sources}\n")
+    path = _write_task_yaml(tmp_path, "bad.yaml", body)
+    import yaml as _yaml
+
+    with pytest.raises(ValueError, match=r"model_sources must be"):
+        validate_task(_yaml.safe_load(path.read_text()), path)
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["gamma_nextn", "llama_eagle3", "dflash2", "minimax_m3_dspark", "dspark2"],
+)
+def test_validate_task_rejects_speculative_model_sources(tmp_path, module):
+    body = _default_body(
+        "ut-a", ["b300-1gpu"], extra=f"model_sources: [{_MODELS}/{module}.py]\n"
+    )
+    path = _write_task_yaml(tmp_path, "bad.yaml", body)
+    import yaml as _yaml
+
+    with pytest.raises(ValueError, match=r"speculative-decoding modules"):
+        validate_task(_yaml.safe_load(path.read_text()), path)
+
+
+@pytest.mark.parametrize(
+    "prefixes", ["[]", "python/tokenspeed", "['']", "[python/tokenspeed/]"]
+)
+def test_validate_task_rejects_malformed_ignore_changes(tmp_path, prefixes):
+    body = _default_body("ut-a", ["b300-1gpu"], extra=f"ignore_changes: {prefixes}\n")
+    path = _write_task_yaml(tmp_path, "bad.yaml", body)
+    import yaml as _yaml
+
+    with pytest.raises(ValueError, match=r"ignore_changes must be"):
+        validate_task(_yaml.safe_load(path.read_text()), path)
 
 
 def test_validate_task_accepts_known_priorities(tmp_path):
@@ -1444,7 +1959,15 @@ def test_execute_task_retries_eval_after_command_failure(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("group", "expected"),
     [
-        ("npu", ["tokenspeed-npu-arm64"]),
+        (
+            "npu",
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+        ),
         ("amd-mi350", ["amd-mi35x-1gpu-test"]),
         ("amd-mi450", ["amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
         ("amd", ["amd-mi35x-1gpu-test", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
@@ -1463,7 +1986,10 @@ def test_build_matrix_keeps_npu_separate_from_gpu_groups(
         _default_body(
             "ut-vendors",
             [
-                "tokenspeed-npu-arm64",
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
                 "amd-mi35x-1gpu-test",
                 "amd-mi450-1gpu",
                 "amd-mi45x-cpu-test",
@@ -2045,3 +2571,18 @@ def test_stale_torch_extension_cleanup_fails_if_lock_survives(tmp_path, monkeypa
 def test_jit_cache_env_keeps_explicit_overrides():
     env = {"RUNNER_NAME": "gb200-1gpu-0", "TRITON_CACHE_DIR": "/mnt/triton"}
     assert "TRITON_CACHE_DIR" not in get_jit_cache_env(env)
+
+
+def test_npu_model_task_can_plan_eval(capsys):
+    repo_root = Path(__file__).resolve().parents[2]
+    result = pipeline.execute_task(
+        config="test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml",
+        runner="tokenspeed-npu-arm64-1npu",
+        work_dir=str(repo_root),
+        dry_run=True,
+        print_plan=True,
+        result_json=None,
+    )
+    assert result == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["stages"] == ["install", "server", "eval.install", "eval"]

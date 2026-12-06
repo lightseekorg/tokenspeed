@@ -20,9 +20,12 @@
 
 //! Per-step outputs from the engine to a frontend (`engine/io_struct.py`).
 
+use bytes::Bytes;
+
 use crate::{
     codec::Dict,
     error::{Error, Result},
+    request_timing::RequestTiming,
     value::Value,
 };
 
@@ -30,8 +33,8 @@ wire_struct! {
     /// One step's output for a frontend that detokenizes itself.
     ///
     /// Every column is parallel to `rids`. The load fields at the tail are
-    /// the scheduler's latest snapshot; an older producer omits them and
-    /// they decode as zero.
+    /// the scheduler's latest snapshot; fields omitted by an older producer
+    /// take their declared defaults.
     #[derive(Debug, Clone, PartialEq)]
     pub struct BatchTokenIDOutSlim: array("BatchTokenIDOutSlim") {
         /// Request ids. Always present on this wire.
@@ -89,6 +92,23 @@ wire_struct! {
         pub output_top_logprobs_val: Vec<Vec<Vec<f64>>> = Vec::new(),
         /// Their token ids.
         pub output_top_logprobs_idx: Vec<Vec<Vec<i32>>> = Vec::new(),
+        /// Resident LCM blocks, including reclaimable prefix-cache entries.
+        pub kv_used_pages: i64 = 0,
+        /// Selected tokens' cumulative probability mass, parallel to the
+        /// logprob rows. Empty for the frame when diagnostics are disabled.
+        pub output_token_cumulative_probs_val: Vec<Vec<f64>> = Vec::new(),
+        /// Reasoning tokens generated so far, excluding structural markers;
+        /// zero when no reasoning parser is configured. Cumulative, like
+        /// `completion_tokens`. Appended to preserve older columns' positions.
+        pub reasoning_tokens: Vec<i64> = Vec::new(),
+        /// Prompt plus committed output tokens of every request held by the rank.
+        pub num_resident_tokens: Option<i64> = None,
+        /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
+        pub num_waiting_uncached_tokens: Option<i64> = None,
+        /// Request timing metadata only on terminal rows; absent on older producers.
+        pub request_timing: Vec<Option<RequestTiming>> = Vec::new(),
+        /// Packed little-endian full-vocabulary rows for each request.
+        pub output_full_vocab_topk: Vec<Bytes> = Vec::new(),
     }
 }
 
@@ -124,8 +144,13 @@ pub struct RequestOutput<'a> {
     pub completion_tokens: i64,
     /// Prompt tokens served from the prefix cache.
     pub cached_tokens: i64,
+    /// Reasoning tokens generated so far, excluding structural markers.
+    pub reasoning_tokens: i64,
     /// Logprobs of this step's tokens; empty when not requested.
     pub output_token_logprobs: &'a [f64],
+    /// Cumulative probability mass of this step's selected tokens; empty
+    /// without diagnostics or logprobs.
+    pub output_token_cumulative_probs: &'a [f64],
     /// The finish reason in full, once the request ended (from a producer
     /// that sends it).
     pub finish_details: Option<&'a FinishDetails>,
@@ -142,6 +167,10 @@ pub struct RequestOutput<'a> {
     /// This step's tokens' top-k alternatives, when the request asked for
     /// them.
     pub output_top_logprobs: Option<TopLogprobRows<'a>>,
+    /// The terminal request boundaries, when the producer reports them.
+    pub request_timing: Option<&'a RequestTiming>,
+    /// Packed rows for this chunk, empty unless requested.
+    pub output_full_vocab_topk: &'a [u8],
 }
 
 impl BatchTokenIDOutSlim {
@@ -193,6 +222,13 @@ impl BatchTokenIDOutSlim {
                 "output_top_logprobs_idx",
                 self.output_top_logprobs_idx.len(),
             ),
+            (
+                "output_token_cumulative_probs_val",
+                self.output_token_cumulative_probs_val.len(),
+            ),
+            ("reasoning_tokens", self.reasoning_tokens.len()),
+            ("request_timing", self.request_timing.len()),
+            ("output_full_vocab_topk", self.output_full_vocab_topk.len()),
         ];
         if let Some((name, found)) = optional
             .iter()
@@ -202,6 +238,20 @@ impl BatchTokenIDOutSlim {
                 "column `{name}` has {found} entries for {len} requests"
             )));
         }
+        for (i, probs) in self.output_token_cumulative_probs_val.iter().enumerate() {
+            if !probs.is_empty()
+                && (probs.len() != self.output_ids[i].len()
+                    || probs.len() != self.output_token_logprobs_val[i].len())
+            {
+                return Err(Error::Invalid(format!(
+                    "request {} has {} cumulative probabilities for {} tokens and {} logprobs",
+                    rids[i],
+                    probs.len(),
+                    self.output_ids[i].len(),
+                    self.output_token_logprobs_val[i].len()
+                )));
+            }
+        }
         fn pair<'a, A, B>(
             values: &'a [Vec<A>],
             ids: &'a [Vec<B>],
@@ -210,13 +260,23 @@ impl BatchTokenIDOutSlim {
             Some((values.get(i)?.as_slice(), ids.get(i)?.as_slice())).filter(|(v, _)| !v.is_empty())
         }
         Ok((0..len).map(move |i| RequestOutput {
+            request_timing: self.request_timing.get(i).and_then(Option::as_ref),
             rid: &rids[i],
+            output_full_vocab_topk: self
+                .output_full_vocab_topk
+                .get(i)
+                .map_or(&[], Bytes::as_ref),
             output_ids: &self.output_ids[i],
             finish_reason: Some(self.finished_reasons[i].as_str()).filter(|r| !r.is_empty()),
             prompt_tokens: self.prompt_tokens[i],
             completion_tokens: self.completion_tokens[i],
             cached_tokens: self.cached_tokens[i],
+            reasoning_tokens: self.reasoning_tokens.get(i).copied().unwrap_or(0),
             output_token_logprobs: &self.output_token_logprobs_val[i],
+            output_token_cumulative_probs: self
+                .output_token_cumulative_probs_val
+                .get(i)
+                .map_or(&[], Vec::as_slice),
             finish_details: self.finish_reason_details.get(i).and_then(Option::as_ref),
             spec_verify_ct: self.spec_verify_ct.get(i).copied(),
             accept_draft_tokens: self.accept_draft_tokens.get(i).copied().flatten(),

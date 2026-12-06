@@ -31,6 +31,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
+    _direct_mxfp4_k_loop,
     _direct_mxfp4_load_tile,
     _direct_mxfp4_mfma,
     _direct_mxfp4_mfma_layouts,
@@ -190,6 +191,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                         I_PACKED,
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
+                        False,
                     ),
                 )
             updated = ()
@@ -262,6 +264,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                     I_PACKED,
                     BLOCK_K_PACKED,
                     BLOCK_K_SCALE,
+                    False,
                 )
                 for kt in range(0, TOTAL_KT - 1):
                     next_a, next_b, next_a_scale, next_b_scale = (
@@ -294,6 +297,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                             I_PACKED,
                             BLOCK_K_PACKED,
                             BLOCK_K_SCALE,
+                            False,
                         )
                     )
                     acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
@@ -335,6 +339,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                         I_PACKED,
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
+                        False,
                     )
                     acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             # Match the reference combine epilogue ordering.  Its GEMM kernel first
@@ -480,7 +485,19 @@ def _route_tile_launch_metadata(grid, kernel, args):
     return {"name": f"{kernel.name} (routes={args['out'].shape[0]})"}
 
 
-@gluon.jit(launch_metadata=_route_tile_launch_metadata)
+@gluon.jit
+def _issue_here(value):
+    # An empty asm that uses the value keeps the compiler from sinking its
+    # load below the job loop's bound check, so it overlaps the group-count
+    # load instead of following it.
+    # asm: an empty template (no instruction). Gluon has no op that keeps a
+    # value at a program point.
+    return gl.inline_asm("", "=s,0", [value], gl.int32, is_pure=False)
+
+
+@gluon.jit(
+    launch_metadata=_route_tile_launch_metadata, do_not_specialize=["descriptor_rows"]
+)
 def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
     x,
     xscale,
@@ -489,6 +506,7 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
     sorted_routes,
     descriptors,
     group_count,
+    descriptor_rows,
     out,
     INTERMEDIATE: gl.constexpr,
     OUTPUT: gl.constexpr,
@@ -501,8 +519,19 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     BLOCK_M: gl.constexpr,
+    PREFETCH_TILES: gl.constexpr,
+    PERSISTENT_PROGRAMS: gl.constexpr,
+    SINGLE_ROUND_JOBS: gl.constexpr,
 ):
-    """Read expert route tiles and return separate token/slot outputs."""
+    """Read expert route tiles and return separate token/slot outputs.
+
+    ``sorted_routes``, ``descriptors`` and ``group_count`` hold the routes
+    grouped by expert, as stage 1
+    (``gluon_mxfp4_moe_stage1_route_tiles_gfx950``) writes them;
+    ``descriptor_rows`` is the descriptor table's row count. Up to
+    ``SINGLE_ROUND_JOBS`` jobs every program takes at most one; past it the
+    first ``PERSISTENT_PROGRAMS`` programs loop over the jobs and the rest exit.
+    """
     gl.static_assert(
         INTERMEDIATE % BLOCK_K == 0, "route tiles require complete K tiles"
     )
@@ -510,7 +539,9 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
     K_PACKED: gl.constexpr = INTERMEDIATE // 2
     KP: gl.constexpr = BLOCK_K // 2
     KS: gl.constexpr = BLOCK_K // 32
-    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(BLOCK_M, BLOCK_N, KS, 1)
+    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
+        BLOCK_M, BLOCK_N, KS, gl.num_warps()
+    )
     mfma: gl.constexpr = layouts[0]
     la: gl.constexpr = layouts[1]
     lb: gl.constexpr = layouts[2]
@@ -524,59 +555,80 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
     ask = gl.arange(0, KS, layout=gl.SliceLayout(0, lsa))[None, :]
     bsn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, lsb))[:, None]
     bsk = gl.arange(0, KS, layout=gl.SliceLayout(0, lsb))[None, :]
+    # The first job's descriptor is read alongside the group count instead of
+    # after it (a program rarely has a second job), so the route loads wait
+    # for one round trip less. Padding rows repeat the group's last route.
     groups = gl.load(group_count)
-    for job in range(
-        gl.program_id(0), groups * (OUTPUT // BLOCK_N), gl.num_programs(0)
-    ):
+    first_group = gl.minimum(
+        gl.program_id(0) // (OUTPUT // BLOCK_N), descriptor_rows - 1
+    )
+    first_start = gl.load(descriptors + first_group * 3)
+    first_count = gl.load(descriptors + first_group * 3 + 1)
+    first_expert = gl.load(descriptors + first_group * 3 + 2)
+    first_start = _issue_here(first_start)
+    first_count = _issue_here(first_count)
+    first_expert = _issue_here(first_expert)
+    jobs = groups * (OUTPUT // BLOCK_N)
+    single_round = (jobs <= SINGLE_ROUND_JOBS).to(gl.int32)
+    stride = PERSISTENT_PROGRAMS + single_round * (
+        gl.num_programs(0) - PERSISTENT_PROGRAMS
+    )
+    # Programs past the stride have no job.
+    start = gl.program_id(0) + (gl.program_id(0) >= stride).to(gl.int32) * jobs
+    for job in range(start, jobs, stride):
         group = job // (OUTPUT // BLOCK_N)
         n = job % (OUTPUT // BLOCK_N)
-        start = gl.load(descriptors + group * 3)
-        count = gl.load(descriptors + group * 3 + 1)
-        expert = gl.load(descriptors + group * 3 + 2)
-        first = gl.load(sorted_routes + start)
-        routes = gl.load(sorted_routes + start + am, am < count, other=first)
-        scale_routes = gl.load(sorted_routes + start + asm, asm < count, other=first)
+        if job == gl.program_id(0):
+            start = first_start
+            count = first_count
+            expert = first_expert
+        else:
+            start = gl.load(descriptors + group * 3)
+            count = gl.load(descriptors + group * 3 + 1)
+            expert = gl.load(descriptors + group * 3 + 2)
+        routes = gl.load(sorted_routes + start + gl.minimum(am, count - 1))
+        scale_routes = gl.load(sorted_routes + start + gl.minimum(asm, count - 1))
         xoff = routes.to(gl.int64) * K_PACKED
         woff = expert.to(gl.int64) * WE
         wsoff = expert.to(gl.int64) * SE
         ncols = n * BLOCK_N + bn
         nscols = n * BLOCK_N + bsn
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-        for kt in range(K_PACKED // KP):
-            a, b, sa, sb = _direct_mxfp4_load_tile(
-                kt,
-                ak,
-                bk,
-                ask,
-                bsk,
-                am,
-                asm,
-                x,
-                xscale,
-                w,
-                wscale,
-                xoff,
-                woff,
-                wsoff,
-                ncols,
-                nscols,
-                scale_routes,
-                1,
-                XS0,
-                XS1,
-                SS0,
-                SS1,
-                OUTPUT,
-                INTERMEDIATE,
-                OUTPUT,
-                K_PACKED,
-                KP,
-                KS,
-            )
-            acc = _direct_mxfp4_mfma(acc, a, b, sa, sb)
+        acc = _direct_mxfp4_k_loop(
+            acc,
+            ak,
+            bk,
+            ask,
+            bsk,
+            am,
+            asm,
+            x,
+            xscale,
+            w,
+            wscale,
+            xoff,
+            woff,
+            wsoff,
+            ncols,
+            nscols,
+            scale_routes,
+            1,
+            XS0,
+            XS1,
+            SS0,
+            SS1,
+            OUTPUT,
+            INTERMEDIATE,
+            OUTPUT,
+            K_PACKED,
+            KP,
+            KS,
+            PREFETCH_TILES,
+            True,
+        )
         sm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, mfma))[:, None]
         sn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, mfma))[None, :]
-        destinations = gl.load(sorted_routes + start + sm, sm < count, other=first)
+        destinations = gl.load(sorted_routes + start + gl.minimum(sm, count - 1))
         gl.store(
             out + destinations.to(gl.int64) * OUTPUT + n * BLOCK_N + sn,
             acc.to(gl.bfloat16),

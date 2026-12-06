@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.kda.triton import (
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
     copy_state_rows,
+    copy_state_rows_compact,
     state_verify_commit_rows,
 )
 
@@ -343,6 +344,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             self._ple_verify_tables = self._build_verify_tables()
         return (
             sum(tensor.nbytes for tensor in self._ple_verify_scratch.values())
+            + self._ple_verify_tables["conv_dst_stride"].nbytes
             + self._ple_commit_rows.nbytes
         )
 
@@ -387,19 +389,12 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         ]
         conv_shape = tuple(conv_fields[0].shape[1:])
         conv_dtype = conv_fields[0].dtype
-        conv_dst_stride = row_stride_i32(conv_fields[0])
         for layer, field in zip(self._conv_field_ids, conv_fields, strict=True):
             if tuple(field.shape[1:]) != conv_shape or field.dtype != conv_dtype:
                 raise RuntimeError(
                     f"PLE layer {layer} convolution cache geometry "
                     f"{tuple(field.shape[1:])}/{field.dtype} differs from layer "
                     f"{self._conv_field_ids[0]} {conv_shape}/{conv_dtype}"
-                )
-            if row_stride_i32(field) != conv_dst_stride:
-                raise RuntimeError(
-                    f"PLE layer {layer} convolution page stride "
-                    f"{row_stride_i32(field)} must match layer "
-                    f"{self._conv_field_ids[0]} {conv_dst_stride}"
                 )
         device = context_field.device
         return {
@@ -409,14 +404,31 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             "context_dst_stride": self._i64([row_stride_i32(context_field)], device),
             "context_row_bytes": context_field[0].numel()
             * context_field.element_size(),
+            "conv_compact": (
+                (conv_scratches[0], self.spec_num_tokens)
+                if context_field.is_cuda
+                else None
+            ),
             "conv_src": self._u64(
                 [scratch.data_ptr() for scratch in conv_scratches], device
             ),
             "conv_dst": self._u64([field.data_ptr() for field in conv_fields], device),
-            "conv_src_stride": self._i64(
-                [row_stride_i32(scratch) for scratch in conv_scratches], device
+            "conv_src_stride": (
+                None
+                if context_field.is_cuda
+                else self._i64(
+                    [row_stride_i32(scratch) for scratch in conv_scratches], device
+                )
             ),
-            "conv_dst_stride": self._i64([conv_dst_stride] * len(conv_fields), device),
+            # A plane spaces its pages by its widest tenant, so PLE layers on
+            # different planes can have different page strides.
+            "conv_dst_stride": self._i64(
+                [
+                    field.stride(0) if context_field.is_cuda else row_stride_i32(field)
+                    for field in conv_fields
+                ],
+                device,
+            ),
             "conv_row_bytes": conv_fields[0][0].numel() * conv_fields[0].element_size(),
         }
 
@@ -469,13 +481,27 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 src_row_strides=tables["context_src_stride"],
                 dst_row_strides=tables["context_dst_stride"],
             )
-        copy_state_rows(
-            tables["conv_src"],
-            tables["conv_dst"],
-            src_rows,
-            dst_rows,
-            row_bytes=tables["conv_row_bytes"],
-            src_row_strides=tables["conv_src_stride"],
-            dst_row_strides=tables["conv_dst_stride"],
-        )
+        compact = tables["conv_compact"]
+        if compact is None:
+            copy_state_rows(
+                tables["conv_src"],
+                tables["conv_dst"],
+                src_rows,
+                dst_rows,
+                row_bytes=tables["conv_row_bytes"],
+                src_row_strides=tables["conv_src_stride"],
+                dst_row_strides=tables["conv_dst_stride"],
+            )
+        else:
+            scratch, verify_width = compact
+            copy_state_rows_compact(
+                tables["conv_src"],
+                tables["conv_dst"],
+                src_rows,
+                dst_rows,
+                row_bytes=tables["conv_row_bytes"],
+                dst_row_strides=tables["conv_dst_stride"],
+                scratch=scratch,
+                verify_width=verify_width,
+            )
         self._verify_commit_ctx = None

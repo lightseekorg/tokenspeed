@@ -55,13 +55,21 @@ WIDE = HC_COUNT * HIDDEN_SIZE
 def _fused_diagnostic_workspace(device: torch.device, projection_rows: int):
     from tokenspeed_kernel.ops.residual.cute_fused import _workspace_for_plan
 
-    return _workspace_for_plan(
+    clusters = (projection_rows + 63) // 64
+    activation, _, epochs = _workspace_for_plan(
         device,
         projection_rows,
+        ((projection_rows + 31) // 32) * 32,
         1,
-        (projection_rows + 63) // 64,
+        clusters,
+        clusters,
         16,
+        LOWRANK,
+        1,
+        16,
+        1,
     )
+    return activation, epochs
 
 
 @pytest.fixture(autouse=True)
@@ -254,10 +262,11 @@ def test_general_triton_mix_projection_storage(
     dtype: torch.dtype,
     strided: bool,
     monkeypatch,
+    set_matmul_precision,
 ) -> None:
     if dtype is torch.float32:
         monkeypatch.setenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0")
-        monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+        set_matmul_precision("ieee")
     generator = torch.Generator(device="cuda").manual_seed(19)
     wide = hc_count * hidden_size
     normalized = torch.randn(17, wide, dtype=dtype, device="cuda", generator=generator)
@@ -352,9 +361,10 @@ def test_general_triton_mix_prefill_projection_padding(
     capture = ShapeCapture.get()
     capture.enabled = True
     with assert_no_triton_compile(_projection_epilogue_kernel, _mix_epilogue_kernel):
+        # Platforms with a specialized prefill mix select it by default.
         actual = _mix(
             (normalized, projection, up),
-            override=None,
+            override="triton_hyperconnection_mix",
             projection_scale=scale,
             weights_independent=False,
         )
@@ -1187,6 +1197,36 @@ def test_fused_cluster_split_k_does_not_exceed_sixteen():
 
     with pytest.raises(ValueError, match="split-K"):
         FusedGatedResidualKernel(
+            hc_count=4,
+            hidden_size=2560,
+            lowrank=320,
+            up_k=128,
+            down_k_order="interleaved",
+            down_token_parts=1,
+            epilogue_threads=128,
+            token_major_up=False,
+            up_token_tail_overlap=False,
+            up_output_parts=1,
+            up_token_parts=1,
+            up_stage_counts=None,
+            rotate_up_k=False,
+            partial_stride=352,
+            reduction_groups=1,
+            token_tile_batches=1,
+            up_clusters=0,
+            pin_up_activation=False,
+            reuse_down_storage=False,
+            evict_up_weights_first=True,
+            evict_down_weights_first=False,
+            pipelines_per_cta=1,
+            up_columns=256,
+            pipeline_shared_budget=227 * 1024,
+            down_pair_reduction="auto",
+            down_producer_mode="auto",
+            up_activation_ready_mode="auto",
+            up_l2_prefetch_k=0,
+            up_sigmoid_mode="exp_rcp",
+            down_x_cache_mode="native",
             projection_tile=64,
             token_tile=8,
             projection_rows=324,

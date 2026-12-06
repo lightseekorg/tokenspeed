@@ -23,6 +23,21 @@ from contextlib import contextmanager
 import torch
 
 
+def _hip_graph_capture() -> bool:
+    """Whether the current stream is capturing a HIP graph.
+
+    AMD GPUs have no hardware graph scheduler: the HIP runtime replays a graph
+    with concurrent branches by spreading its linear segments over several
+    in-order hardware queues, ordered by completion signals and barrier
+    packets. Every fork and join adds that cross-queue synchronization to each
+    launch, and the runtime folds a graph back onto one queue only when its
+    dependency depth is small, which a fork per layer exceeds. The
+    synchronization costs far more than the branch overlap recovers, so a
+    stream fork keeps its branches on the capturing stream.
+    """
+    return torch.version.hip is not None and torch.cuda.is_current_stream_capturing()
+
+
 class StreamFork:
     def __init__(self, aux_stream: torch.cuda.Stream | None):
         self.aux_stream = aux_stream
@@ -32,10 +47,15 @@ class StreamFork:
         self._active = False
         self._overlap = True
         self._current: torch.cuda.Stream | None = None
+        # Whether main is ordered after every branch so far in this scope.
+        self._joined = True
 
     @contextmanager
     def scope(self, *, enable: bool, overlap: bool = True):
         """Configure auxiliary-stream execution for work in this scope.
+
+        Under a HIP graph capture, branches stay on the current stream (see
+        ``_hip_graph_capture``).
 
         Args:
             enable: Whether calls to ``branch()`` use the auxiliary stream.
@@ -45,11 +65,14 @@ class StreamFork:
         Yields:
             This stream fork, ready to create branches with ``branch()``.
         """
-        self._active = enable and self.aux_stream is not None
+        self._active = (
+            enable and self.aux_stream is not None and not _hip_graph_capture()
+        )
         self._overlap = overlap
         if self._active:
             self._current = torch.cuda.current_stream()
             self.fork_event.record(self._current)
+            self._joined = True
         try:
             yield self
         finally:
@@ -60,9 +83,15 @@ class StreamFork:
                 self._current = None
 
     def join(self):
-        """Order the main stream after the latest branch without closing the scope."""
-        if self._active:
+        """Order the main stream after the latest branch without closing the scope.
+
+        Main waits only for branch work it has not joined yet. A repeated wait
+        would add a second dependency to main's next kernel, and a kernel with
+        two dependencies loses its programmatic (PDL) launch.
+        """
+        if self._active and not self._joined:
             self.join_event.wait(self._current)
+            self._joined = True
 
     def record_checkpoint(self):
         """Mark an intermediate point inside a branch on the auxiliary stream.
@@ -100,5 +129,6 @@ class StreamFork:
             self.fork_event.wait(self.aux_stream)
             yield
             self.join_event.record(self.aux_stream)
+        self._joined = False
         if not self._overlap:
-            self.join_event.wait(self._current)
+            self.join()

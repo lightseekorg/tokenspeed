@@ -47,7 +47,7 @@ def registry(monkeypatch):
     registry = KernelRegistry()
     monkeypatch.setattr(KernelRegistry, "_instance", registry)
     monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
-    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "sorted")
+    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "selection")
     return registry
 
 
@@ -75,7 +75,7 @@ def _register(registry, invariant, *, graph):
                 features=(frozenset({"batch_invariant"}) if invariant else frozenset())
                 | (frozenset({"cuda_graph"}) if graph else frozenset()),
                 traits={
-                    "slot_order": frozenset({"sorted"}),
+                    "slot_order": frozenset({"selection"}),
                     "q_len": frozenset({1, 2}),
                 },
             ),
@@ -120,15 +120,16 @@ def _backend():
         index_head_dim=128,
         index_n_heads=16,
         index_k_format="bf16",
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",
         dtype=torch.bfloat16,
         kv_cache_dtype=torch.bfloat16,
         kv_cache_quant_method="none",
-        prefix_granularity=64,
         context_len=128,
         max_bs=2,
+        max_resident_requests=2,
         components=(spec,),
         speculative_num_draft_tokens=2,
     )
@@ -153,7 +154,7 @@ def test_sparse_plans_keep_their_provider_across_batches_and_registry_changes(re
         qk_rope_head_dim=64,
         softmax_scale=192**-0.5,
         page_size=64,
-        slot_order="sorted",
+        slot_order="selection",
     )
     expected = dsa_prefill(
         q,
@@ -195,3 +196,34 @@ def test_sparse_plans_decide_decode_graph_capture(registry, graph):
     assert support.decode_graph is graph
     # DSA keeps prefills eager whatever the planned leaf declares.
     assert not support.prefill_graph
+
+
+def test_pinned_prefill_plan_keeps_its_core_for_kvp_prefill(registry):
+    _register(registry, True, graph=False)
+    backend = _backend()
+    assert backend.prefill_kernel_plan is not None
+    # The rank-major query layout would replace the pinned plan's sparse core.
+    assert backend.kvp_prefill_query_layout is False
+
+
+def test_unplanned_leaf_takes_the_kvp_prefill_query_layout(registry, monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "selection")
+    backend = _backend()
+    assert backend.prefill_kernel_plan is None
+    assert backend.kvp_prefill_query_layout is True
+
+
+@pytest.mark.parametrize("degree", [1, 4])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_dsa_read_range_checks_virtual_selected_slots(registry, degree, overflow):
+    from test.runtime.cache_pool_test_utils import make_mla_pool_at_read_limit
+
+    _register(registry, True, graph=False)
+    backend = _backend()
+    pool = make_mla_pool_at_read_limit(degree, overflow=overflow)
+    if overflow:
+        with pytest.raises(ValueError, match="DSA selected read slots"):
+            backend.validate_cache_group_read_range(pool, "history")
+    else:
+        backend.validate_cache_group_read_range(pool, "history")
