@@ -344,7 +344,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # Every row count lays the mailbox out alike; the widest needs the most.
         proj = weights.head is not None
         plan = _dsv41_layer.ffn_plan(
-            weights.dims, max_rows, 1, weights.tail is not None, proj
+            weights.dims, max_rows, 1, weights.tail is not None, proj, None
         )
         # Every FFN plan lays the mailbox out alike (``ffn_plan``).
         front_pairs = 0
@@ -382,9 +382,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         parity: int,
         bases: torch.Tensor,
         rank: int,
+        proj: bool,
+        core: tuple | None,
         tail_outputs: tuple | None = None,
-        proj: bool = False,
-        core: tuple | None = None,
     ) -> None:
         """Launch the FFN half of one layer for one decode step on this rank.
 
@@ -513,8 +513,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         device: torch.device,
         rank: int,
         tail: bool,
-        proj: bool = False,
-        core_widths: tuple[int, int] | None = None,
+        proj: bool,
+        core_widths: tuple[int, int] | None,
     ) -> None:
         """Compile the launch for rows token rows on rank without running it.
 

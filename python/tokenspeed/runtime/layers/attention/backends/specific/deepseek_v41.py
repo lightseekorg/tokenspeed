@@ -2494,6 +2494,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         forward_v41's decode reads them."""
         if self.kvp_size > 1 or self.spec.index_sources[layer_id] == layer_id:
             raise ValueError("V4.1 decode core inputs need a local Reuse layer")
+        owner = self.spec.kv_owners[layer_id]
+        if owner < 0:
+            raise ValueError("V4.1 decode core inputs need a global cache")
         metadata = self.query_metadata(forward_mode)
         prepared = self._prepared_selections.pop(
             (layer_id, forward_mode, id(positions), id(request_indices)), None
@@ -2512,9 +2515,6 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             )
         else:
             global_slots, global_lens = prepared[2]
-        owner = self.spec.kv_owners[layer_id]
-        if owner < 0:
-            raise ValueError("V4.1 decode core inputs need a global cache")
         return (
             metadata.swa_read_slots,
             metadata.swa_read_lens,

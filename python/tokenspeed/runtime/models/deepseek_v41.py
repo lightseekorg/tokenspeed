@@ -2973,12 +2973,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         slots = backend.decode_swa_slots(positions, requests, mode)
         if slots is None:
             return None
+        # The core's operands first: the backend refuses a layer it cannot
+        # serve before the front writes this step's SWA rows.
+        swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
+            self.layer_id, positions, requests, mode
+        )
         swa = backend.cache_pool.swa(self.layer_id)
         q, _, _ = self.monokernel.run_front(
             self.layer_id, joined.codes, joined.scales, positions, slots, swa
-        )
-        swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
-            self.layer_id, positions, requests, mode
         )
         return (
             q,

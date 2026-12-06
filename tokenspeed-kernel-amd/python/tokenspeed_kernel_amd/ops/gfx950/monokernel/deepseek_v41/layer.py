@@ -147,7 +147,7 @@ def ffn_plan(
     chain: int,
     tail: bool,
     proj: bool,
-    core_widths: tuple[int, int] | None = None,
+    core_widths: tuple[int, int] | None,
 ) -> Plan:
     """The FFN launch's plan for ``rows`` token rows of requests of
     ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``), with
@@ -540,12 +540,12 @@ def gluon_deepseek_v41_front_gfx950(
         for i in range(rounds):
             front.qkv_stage(mb, task + i * G, ops, H, "qkv")
     gl.amd.hint.sched_barrier()
-    # The wqb weights load past the CTA's qkv task (from the start on a CTA
-    # without one), under its q / kv norms and the wait on every row's q.
-    wqb_task, wqb_active = schedule.stage_task(PLAN, "wqb")
-    wqb_wts = front.wqb_weights(
-        gl.minimum(wqb_task, schedule.stage_tasks(PLAN, "wqb") - 1), ops
-    )
+    # The wqb weights of the CTA's first wqb task load past its qkv task
+    # (from the start on a CTA without one), under its q / kv norms and the
+    # wait on every row's q. Past one round (TP2) a task loads its own.
+    WQB: gl.constexpr = schedule.stage_tasks(PLAN, "wqb")
+    wqb_task, wqb_rounds = schedule.stage_rounds(PLAN, "wqb")
+    wqb_wts = front.wqb_weights(gl.minimum(wqb_task, WQB - 1), ops)
     if schedule.has_stage(PLAN, "qn"):
         task, active = schedule.stage_task(PLAN, "qn")
         if active:
@@ -556,8 +556,13 @@ def gluon_deepseek_v41_front_gfx950(
         if active:
             front.kv_stage(mb, task, ops, swa_page_stride, swa_pages, KV_EPS, "kv")
     gl.amd.hint.sched_barrier()
-    if wqb_active:
+    if wqb_rounds > 0:
         front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
+    if WQB > G:
+        for i in range(1, wqb_rounds):
+            gl.amd.hint.sched_barrier()
+            task = wqb_task + i * G
+            front.wqb_stage(mb, task, ops, front.wqb_weights(task, ops), "wqb")
     trace.flush(table, trace_buf)
 
 
