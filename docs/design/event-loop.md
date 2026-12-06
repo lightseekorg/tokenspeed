@@ -1887,7 +1887,8 @@ For orientation, one `EventLoop::round`:
    which hands the staged batch and zeroing/load landing fences to the host
    outbox's ordered worker thread (`ts-pd-handoff`). That worker waits for the
    fences before issuing CPU-side RDMA work so `ts-forward` can proceed without
-   blocking behind the step in flight. A
+   blocking behind the step in flight; memory release flushes `ts-pd-handoff`
+   before deregistering the cache so queued handoffs drain first. A
    store names the victim's request-pool slot, which the scheduler
    freed in the same plan build: its next owner first writes it in a
    forward, and every forward is enqueued behind the store fence, so the

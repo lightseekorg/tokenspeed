@@ -2776,10 +2776,13 @@ def build_device_side(
 class TransferPeer(Protocol):
     """Protocol for a PD transfer peer driven by ``DeviceHandle``.
 
-    ``mode`` is the peer's role, a ``DeviceRole`` value (``"prefill"`` or
-    ``"decode"``). ``execute`` hands off the plan's remote stream of that role
-    either after device prerequisites finish or together with deferred
-    ``landing_fences`` synchronized before CPU-issued RDMA work.
+    ``execute`` hands off the plan's remote stream either after device
+    prerequisites finish or together with deferred ``landing_fences``
+    synchronized before CPU-issued RDMA work.
+
+    Attributes:
+        mode: Peer role, a ``DeviceRole`` value (``"prefill"`` or
+            ``"decode"``).
     """
 
     mode: str

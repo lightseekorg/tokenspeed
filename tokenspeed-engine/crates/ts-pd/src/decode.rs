@@ -53,6 +53,7 @@ use crate::{
         contract::Contract,
         manifest::{build_manifest, validate_manifest},
         registration::{plan_route, PrefillRoute},
+        LayoutError,
     },
     sleep_or_stop,
     status::{RoomTable, TransferPoll},
@@ -1159,17 +1160,24 @@ impl DecodeOutbox {
     ///
     /// # Errors
     ///
-    /// Returns an error if taking the staged batch from the plan fails (for
-    /// example when no remote prefill is currently staged) or if the staged
-    /// batch mixes extend and non-extend rows (`num_extends !=
+    /// Returns [`RemotePrefillHandoverError::Staging`] if taking the staged
+    /// batch from the plan fails (for example when no remote prefill is
+    /// currently staged), or [`RemotePrefillHandoverError::MixedBatch`] if the
+    /// staged batch mixes extend and non-extend rows (`num_extends !=
     /// request_ids.len()`). In the mixed-batch case, every tracked room in the
     /// batch is failed before returning the error.
-    pub fn take_staged_remote_prefill(&self) -> Result<PendingRemotePrefill, String> {
-        let rows = self.staged.take()?;
+    pub fn take_staged_remote_prefill(
+        &self,
+    ) -> Result<PendingRemotePrefill, RemotePrefillHandoverError> {
+        let rows = self
+            .staged
+            .take()
+            .map_err(RemotePrefillHandoverError::Staging)?;
         if rows.num_extends != rows.request_ids.len() {
-            let reason = "CachePD Decode admission does not support mixed batches";
-            fail_rooms(&self.shared, &rows.request_ids, reason);
-            return Err(reason.to_owned());
+            let error = RemotePrefillHandoverError::MixedBatch;
+            let reason = error.to_string();
+            fail_rooms(&self.shared, &rows.request_ids, &reason);
+            return Err(error);
         }
         Ok(PendingRemotePrefill {
             shared: Arc::clone(&self.shared),
@@ -1181,13 +1189,30 @@ impl DecodeOutbox {
     /// prompt's manifest to its Prefill ranks (`HostDecodePeer.execute`).
     /// Every row is planned before any goes out.
     pub fn hand_over_remote_prefill(&self) -> Result<(), String> {
-        self.take_staged_remote_prefill()?.hand_over()
+        self.take_staged_remote_prefill()
+            .and_then(PendingRemotePrefill::hand_over)
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]
     fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
         receive_manifest(&self.shared, rid, room, request_pool_index, manifest);
     }
+}
+
+/// Errors returned when taking or handing over a staged Decode remote prefill.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemotePrefillHandoverError {
+    /// Taking the staged batch from the plan failed (for example, when no
+    /// remote prefill is currently staged).
+    #[error("{0}")]
+    Staging(String),
+    /// The staged batch mixes extend and non-extend rows.
+    #[error("CachePD Decode admission does not support mixed batches")]
+    MixedBatch,
+    /// Building, validating, or serializing a row's destination manifest failed.
+    #[error(transparent)]
+    Manifest(#[from] LayoutError),
 }
 
 /// A staged remote prefill taken from [`DecodeOutbox`] awaiting device fences.
@@ -1205,10 +1230,11 @@ impl PendingRemotePrefill {
     ///
     /// # Errors
     ///
-    /// Returns an error if building, validating, or serializing any row's
-    /// destination manifest fails. On error, no manifests are sent and every
-    /// tracked room in the batch is failed before returning the error.
-    pub fn hand_over(mut self) -> Result<(), String> {
+    /// Returns [`RemotePrefillHandoverError::Manifest`] if building,
+    /// validating, or serializing any row's destination manifest fails. On
+    /// error, no manifests are sent and every tracked room in the batch is
+    /// failed before returning the error.
+    pub fn hand_over(mut self) -> Result<(), RemotePrefillHandoverError> {
         let Some(rows) = self.rows.as_ref() else {
             return Ok(());
         };
@@ -1232,11 +1258,12 @@ impl PendingRemotePrefill {
             }) {
                 Ok(manifest) => manifest,
                 Err(error) => {
-                    let message = error.0;
+                    let error = RemotePrefillHandoverError::from(error);
+                    let reason = error.to_string();
                     if let Some(rows) = self.rows.take() {
-                        fail_rooms(&self.shared, &rows.request_ids, &message);
+                        fail_rooms(&self.shared, &rows.request_ids, &reason);
                     }
-                    return Err(message);
+                    return Err(error);
                 }
             };
             tracing::debug!(

@@ -50,7 +50,8 @@ use ts_pd::{
         manifest::{BlockTable, BlockTables},
     },
     BatchRows, DecodeConfig, DecodeOutbox, DecodePeer, EmbeddingReceiver, Layerwise, PeerConfig,
-    PendingRemotePrefill, PrefillConfig, PrefillLayout, PrefillOutbox, PrefillPeer, TransferPeer,
+    PendingRemotePrefill, PrefillConfig, PrefillLayout, PrefillOutbox, PrefillPeer,
+    RemotePrefillHandoverError, TransferPeer,
 };
 use ts_scheduler::{ExecutionPlan, TransferBatchView};
 
@@ -144,12 +145,12 @@ impl Streams {
 }
 
 trait RemotePrefillHandover: Send {
-    fn hand_over(self: Box<Self>) -> Result<(), String>;
+    fn hand_over(self: Box<Self>) -> Result<(), RemotePrefillHandoverError>;
     fn fail(self: Box<Self>, reason: &str);
 }
 
 impl RemotePrefillHandover for PendingRemotePrefill {
-    fn hand_over(self: Box<Self>) -> Result<(), String> {
+    fn hand_over(self: Box<Self>) -> Result<(), RemotePrefillHandoverError> {
         (*self).hand_over()
     }
 
@@ -197,20 +198,20 @@ impl HandoffWorker {
 
 fn sync_and_drop_fences(
     fences: Vec<Py<PyAny>>,
-    device: &Option<(String, usize)>,
+    device: Option<(&str, usize)>,
     bound_device: &mut Option<(String, usize)>,
 ) -> Result<(), String> {
     Python::attach(|py| {
         let result = (|| -> PyResult<()> {
-            if let Some((dev_type, dev_index)) = device.as_ref() {
+            if let Some((dev_type, dev_index)) = device {
                 match bound_device {
-                    Some((k, i)) if k == dev_type && *i == *dev_index => {}
+                    Some((k, i)) if k == dev_type && *i == dev_index => {}
                     _ => {
                         let module = py
                             .import("torch")?
-                            .call_method1("get_device_module", (dev_type.as_str(),))?;
-                        module.call_method1("set_device", (*dev_index,))?;
-                        *bound_device = Some((dev_type.clone(), *dev_index));
+                            .call_method1("get_device_module", (dev_type,))?;
+                        module.call_method1("set_device", (dev_index,))?;
+                        *bound_device = Some((dev_type.to_owned(), dev_index));
                     }
                 }
             }
@@ -238,7 +239,8 @@ fn run_handoff_worker(rx: mpsc::Receiver<HandoffJob>) {
                 device,
             } => {
                 if !fences.is_empty() {
-                    if let Err(message) = sync_and_drop_fences(fences, &device, &mut bound_device) {
+                    let target = device.as_ref().map(|(kind, idx)| (kind.as_str(), *idx));
+                    if let Err(message) = sync_and_drop_fences(fences, target, &mut bound_device) {
                         tracing::error!(detail = %message, "event=ts_pd_handoff_fence_failed");
                         pending.fail(&message);
                         continue;
@@ -342,11 +344,11 @@ impl Outbox {
             Streams::Decode(outbox) => {
                 let pending = outbox
                     .take_staged_remote_prefill()
-                    .map_err(PyRuntimeError::new_err)?;
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 if fences.is_empty() {
                     return py
                         .detach(|| pending.hand_over())
-                        .map_err(PyRuntimeError::new_err);
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()));
                 }
                 let tx = self.handoff_sender().map_err(PyRuntimeError::new_err)?;
                 tx.send(HandoffJob::RemotePrefill {
@@ -359,8 +361,9 @@ impl Outbox {
         }
     }
 
-    /// A sleep releases the cache: deregister it from the transfer engine
-    /// (refused while transfers are in flight). Blocks without the GIL.
+    /// A sleep releases the cache: flush queued handoffs and deregister the
+    /// cache from the transfer engine (refused while transfers are in flight).
+    /// Blocks without the GIL.
     fn release_registration(&self, py: Python<'_>) -> PyResult<()> {
         let streams = self.streams()?;
         py.detach(|| {
@@ -606,7 +609,7 @@ mod tests {
     }
 
     impl RemotePrefillHandover for RecordingHandover {
-        fn hand_over(self: Box<Self>) -> Result<(), String> {
+        fn hand_over(self: Box<Self>) -> Result<(), RemotePrefillHandoverError> {
             self.handed_over.store(true, Ordering::Release);
             Ok(())
         }
@@ -624,8 +627,10 @@ mod tests {
             Some(("cuda".to_owned(), 2))
         );
         assert_eq!(parse_fence_device(None, None).unwrap(), None);
-        assert!(parse_fence_device(Some("cuda".to_owned()), None).is_err());
-        assert!(parse_fence_device(None, Some(0)).is_err());
+        let err = parse_fence_device(Some("cuda".to_owned()), None).unwrap_err();
+        Python::attach(|py| assert!(err.is_instance_of::<PyValueError>(py)));
+        let err = parse_fence_device(None, Some(0)).unwrap_err();
+        Python::attach(|py| assert!(err.is_instance_of::<PyValueError>(py)));
     }
 
     #[test]
@@ -746,12 +751,12 @@ bad = BadFence()
         .unwrap();
 
         let mut bound = None;
-        sync_and_drop_fences(vec![ok_fence], &None, &mut bound).unwrap();
+        sync_and_drop_fences(vec![ok_fence], None, &mut bound).unwrap();
         let synced: bool =
             Python::attach(|py| ok_called.bind(py).getattr("synced")?.extract()).unwrap();
         assert!(synced);
 
-        let err = sync_and_drop_fences(vec![bad_fence], &None, &mut bound).unwrap_err();
+        let err = sync_and_drop_fences(vec![bad_fence], None, &mut bound).unwrap_err();
         assert!(err.contains("fence boom"), "{err}");
     }
 }

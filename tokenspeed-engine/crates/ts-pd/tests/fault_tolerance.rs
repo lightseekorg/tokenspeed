@@ -24,7 +24,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use ts_pd::{BootstrapInfo, PdEvent, TransferPeer};
+use ts_pd::{BootstrapInfo, PdEvent, RemotePrefillHandoverError, TransferPeer};
 #[path = "../src/tests_support.rs"]
 mod native;
 mod support;
@@ -560,4 +560,43 @@ fn taking_staged_remote_prefill_and_handing_over_off_thread_lands() {
         PdEvent::RemotePrefillDone(_)
     ));
     assert!(landed(&destination, &source));
+}
+
+#[test]
+fn taking_staged_remote_prefill_reports_staging_and_mixed_batch_errors() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let mut pair = pair(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+    );
+    let (mut mesh, group) = single_rank();
+    assert!(matches!(
+        pair.decode_outbox.take_staged_remote_prefill(),
+        Err(RemotePrefillHandoverError::Staging(_))
+    ));
+
+    let rid = "mixed-batch-remote-prefill";
+    let info = BootstrapInfo {
+        room: 203,
+        ..pair.bootstrap.clone()
+    };
+    pair.prefill.register(rid, &info).unwrap();
+    pair.decode.register(rid, &info).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+
+    let mut mixed = admission(rid);
+    mixed.num_extends = 0;
+    pair.decode_outbox.stage_remote_prefill(mixed).unwrap();
+    assert_eq!(
+        pair.decode_outbox.take_staged_remote_prefill().unwrap_err(),
+        RemotePrefillHandoverError::MixedBatch
+    );
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
 }
