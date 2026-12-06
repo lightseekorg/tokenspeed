@@ -39,7 +39,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (  # 
     launch_gluon_latent_input_decode_gfx1250,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_largem import (  # noqa: E402
-    _decode_tail,
+    _cluster_tail,
     launch_gluon_latent_input_largem_gfx1250,
 )
 
@@ -138,10 +138,12 @@ def test_decode_replays_in_a_graph() -> None:
 
 # 848 and 2000 leave a partial 128- and 256-row tile, so they exercise the
 # clamped load descriptor and the clipped store that whole tiles never reach;
-# 1280 and 1281 straddle the change from 128-row to 256-row tiles; 2561, 3072
-# and 5632 leave 1, 512 and 256 rows past whole rounds of cluster tiles, which
-# the decode kernels take.
-@pytest.mark.parametrize("tokens", [848, 1280, 1281, 2000, 2561, 3072, 5632, 8192])
+# 1280 and 1281 straddle the change from 128-row to 256-row tiles; 2561,
+# 3072, 3360 and 5632 leave 1, 512, 800 and 256 rows past whole rounds of
+# cluster tiles, which the decode kernels or 128-row tiles take.
+@pytest.mark.parametrize(
+    "tokens", [848, 1280, 1281, 2000, 2561, 3072, 3360, 5632, 8192]
+)
 def test_prefill_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -159,7 +161,9 @@ def test_prefill_matches_reference(tokens: int) -> None:
         (2561, 1),
         (3072, 512),
         (3200, 640),
-        (3201, 0),
+        (3201, 641),
+        (3840, 1280),
+        (3841, 0),
         (5376, 0),
         (5632, 256),
         (8192, 0),
@@ -168,21 +172,31 @@ def test_prefill_matches_reference(tokens: int) -> None:
 )
 def test_prefill_tail_past_whole_rounds_of_cluster_tiles(tokens, tail) -> None:
     """2560, 5376 and 8192 rows are the most whole 256-row tiles (24 CTAs
-    each) that one, two and three rounds over the 256 CUs hold; up to 640
-    rows past them go to the decode kernels, more take another round."""
-    assert _decode_tail(tokens) == tail
+    each) that one, two and three rounds over the 256 CUs hold. The rows
+    past them run apart while one wave of 128-row tiles holds them; more
+    take another round."""
+    assert _cluster_tail(tokens) == tail
 
 
-def test_prefill_tail_rows_come_from_the_decode_kernels() -> None:
+@pytest.mark.parametrize(
+    ("tokens", "tail_launcher"),
+    [
+        (3072, launch_gluon_latent_input_decode_gfx1250),
+        (3360, launch_gluon_latent_input_largem_gfx1250),
+    ],
+)
+def test_prefill_tail_rows_match_a_launch_of_their_own(tokens, tail_launcher):
+    """Up to 640 tail rows come from the decode kernels, more from the
+    128-row tiles a launch of only those rows runs."""
     packed, views = _weights()
-    hidden = torch.randn(3072, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     def launch(fn, rows):
         return fn(rows, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP)
 
     got = launch(launch_gluon_latent_input_largem_gfx1250, hidden)
     lead = launch(launch_gluon_latent_input_largem_gfx1250, hidden[:2560])
-    tail = launch(launch_gluon_latent_input_decode_gfx1250, hidden[2560:])
+    tail = launch(tail_launcher, hidden[2560:])
     for output, head, rest in zip(got, lead, tail, strict=True):
         torch.testing.assert_close(output[:2560], head, atol=0.0, rtol=0.0)
         torch.testing.assert_close(output[2560:], rest, atol=0.0, rtol=0.0)
