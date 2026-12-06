@@ -301,6 +301,35 @@ TEST_P(PeerPrefillProgressTest, HostFetchOverlapsResidentWithoutConsumingItsDevi
     EXPECT_EQ(completed, (std::vector<std::string>{"A", "B"}));
 }
 
+TEST_P(PeerPrefillProgressTest, AConfirmedHostSuffixCompletesBesideTheYieldingResident) {
+    auto cfg = Config(64);
+    cfg.max_scheduled_tokens = 8;
+    cfg.prefill_chunk_yield_tokens = 4;
+    Scheduler reader{cfg};
+    reader.SubmitRequests({{.request_id = "resident", .tokens = MakeAlignedTokens(24, kP)},
+                           {.request_id = "peer", .peer_holder = "holder", .tokens = MakeAlignedTokens(7, kP, 100)}});
+    Send(reader, pd::BootstrappedEvent{"resident"});
+    Send(reader, pd::BootstrappedEvent{"peer"});
+
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    Send(reader, forward::ExtendResult{"resident", {}});
+    Send(reader, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 12});
+    const auto fetching = Plan(reader);
+    ASSERT_EQ(fetching.peer_fetches.size(), 1u);
+    Send(reader, forward::ExtendResult{"resident", {}});
+    Send(reader, cache::PeerFetchDone{.request_id = "peer", .num_tokens = 12, .lease = fetching.peer_fetches[0].lease});
+
+    const auto carried = Plan(reader);
+    const auto* batch = FindForwardBatch(carried);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"peer", "resident"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 6}));
+    EXPECT_EQ(batch->extend_prefix_lens.front(), 12);
+    EXPECT_FALSE(CacheOpIds<LoadBackBatch>(carried).empty());
+}
+
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
                          ::testing::Values(PrefillSchedulingPolicyKind::kFifo,
                                            PrefillSchedulingPolicyKind::kShortPrefillFirst));

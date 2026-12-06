@@ -444,7 +444,12 @@ shares its forward with waiting bootstrapped prompts that fit whole: they
 fill the budget it leaves and, with `prefill_chunk_yield_tokens` N
 (`--prefill-chunk-yield-tokens`, opt-in), it first gives way to them. Once per
 round, `wholePromptsAfter` probes up to eight `Submitted` candidates (for a
-new prompt's chunk, only those behind it) the way admission would. A
+new prompt's chunk, only those behind it). With chunk yield enabled, a
+candidate whose confirmed peer Host prefix is still held can use its published
+end to estimate the input tokens, replay included, when they fit the yield
+budget. Other candidates use prefix matching. Every carried prompt is matched
+again at complete-only Device admission, after the holder's chunk. A stale
+estimate can leave some of the yielded tokens unused. A
 candidate qualifies when its first chunk could complete it: no eviction store
 pending on its prefix, no junction cut, no in-forward checkpoint spanned from
 inside a page, and — beside a resident chunk on a model with State groups,
