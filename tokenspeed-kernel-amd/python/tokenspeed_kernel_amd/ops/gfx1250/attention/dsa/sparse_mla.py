@@ -360,6 +360,78 @@ def _accumulate_histogram_tile_pair(
 
 
 @gluon.jit
+def _stream_histogram_tiles(
+    candidate_logits,
+    candidate_len,
+    prefix,
+    shared_histogram,
+    shift: gl.constexpr,
+    radix_bits: gl.constexpr,
+    value_layout: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LOAD_ELEMS: gl.constexpr,
+    HIST_REPLICAS: gl.constexpr,
+    FIRST_PASS: gl.constexpr,
+):
+    """Count the row's full tiles, each tile's loads issued before the tile
+    ahead of it is counted. Two tiles a step keep their own registers (a
+    loop-carried copy would wait on the load); prefetches past the last full
+    tile reload it instead of reading past the row, and are not counted."""
+    num_tiles = candidate_len // BLOCK_N
+    last_start = gl.maximum(num_tiles - 1, 0) * BLOCK_N
+    if num_tiles > 0:
+        _, values_a, valid_a = _load_topk_tile(
+            candidate_logits, 0, candidate_len, value_layout, BLOCK_N, False
+        )
+        for tile in range(0, num_tiles, 2):
+            _, values_b, valid_b = _load_topk_tile(
+                candidate_logits,
+                gl.minimum((tile + 1) * BLOCK_N, last_start),
+                candidate_len,
+                value_layout,
+                BLOCK_N,
+                False,
+            )
+            gl.amd.hint.sched_barrier()
+            _add_histogram_tile(
+                values_a,
+                valid_a,
+                prefix,
+                shared_histogram,
+                shift,
+                radix_bits,
+                value_layout,
+                BLOCK_N,
+                LOAD_ELEMS,
+                HIST_REPLICAS,
+                FIRST_PASS,
+            )
+            _, values_a, valid_a = _load_topk_tile(
+                candidate_logits,
+                gl.minimum((tile + 2) * BLOCK_N, last_start),
+                candidate_len,
+                value_layout,
+                BLOCK_N,
+                False,
+            )
+            gl.amd.hint.sched_barrier()
+            if tile + 1 < num_tiles:
+                _add_histogram_tile(
+                    values_b,
+                    valid_b,
+                    prefix,
+                    shared_histogram,
+                    shift,
+                    radix_bits,
+                    value_layout,
+                    BLOCK_N,
+                    LOAD_ELEMS,
+                    HIST_REPLICAS,
+                    FIRST_PASS,
+                )
+
+
+@gluon.jit
 def _candidate_positions(page, logical_offsets, values, mask, PAGE: gl.constexpr):
     """Return selected columns' logical positions, given the logical page of
     each column's page, and their scores; -1 and -inf where a score is -inf."""
@@ -1253,38 +1325,19 @@ def _dsa_wave32_radix_topk_kernel(
             shift = 0
         if not (pass_index == 0 and SAMPLED_FIRST_PASS):
             full_end = candidate_len & -BLOCK_N
-            paired_end = candidate_len & -(2 * BLOCK_N)
-            for tile_start in range(0, paired_end, 2 * BLOCK_N):
-                _accumulate_histogram_tile_pair(
-                    candidate_logits,
-                    tile_start,
-                    candidate_len,
-                    prefix,
-                    histogram,
-                    shift,
-                    radix_bits,
-                    value_layout,
-                    BLOCK_N,
-                    LOAD_ELEMS,
-                    HIST_REPLICAS,
-                    pass_index == 0,
-                )
-            for tile_start in range(paired_end, full_end, BLOCK_N):
-                _accumulate_histogram_tile(
-                    candidate_logits,
-                    tile_start,
-                    candidate_len,
-                    prefix,
-                    histogram,
-                    shift,
-                    radix_bits,
-                    value_layout,
-                    BLOCK_N,
-                    LOAD_ELEMS,
-                    HIST_REPLICAS,
-                    pass_index == 0,
-                    False,
-                )
+            _stream_histogram_tiles(
+                candidate_logits,
+                candidate_len,
+                prefix,
+                histogram,
+                shift,
+                radix_bits,
+                value_layout,
+                BLOCK_N,
+                LOAD_ELEMS,
+                HIST_REPLICAS,
+                pass_index == 0,
+            )
             if full_end < candidate_len:
                 _accumulate_histogram_tile(
                     candidate_logits,
