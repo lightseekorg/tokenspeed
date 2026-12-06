@@ -112,6 +112,34 @@ def test_paged_bf16_scores_subtile_history(width):
     )
 
 
+@pytest.mark.parametrize("q_len,heads", [(4, 32), (8, 16), (8, 32), (16, 32)])
+@pytest.mark.parametrize("page_size", [64, 128])
+def test_spec_scores_match_independent_queries(q_len, heads, page_size):
+    rng = torch.Generator(device="cuda").manual_seed(812)
+    rows, width = 2 * q_len, page_size * 5 + 3
+    q = torch.randn(
+        (rows, heads, 128), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    k = q.new_empty((8 * page_size, 128)).normal_(generator=rng)
+    w = torch.randn((rows, heads), device="cuda", generator=rng)
+    pages = torch.tensor(
+        [[0, 4, -1, 5, 1, 7], [3, -1, 0, 2, 6, 4]], device="cuda", dtype=torch.int32
+    )
+    # The longest row can be anywhere in the group, including before an empty row.
+    lengths = torch.tensor(
+        [width, 0, 64, 1, 65, 2, 193, 3], device="cuda", dtype=torch.int32
+    ).repeat(rows // 8)
+    expected = dsa_paged_score(
+        q, k, w, pages.repeat_interleave(q_len, dim=0), lengths, width, page_size, 1
+    )
+    actual = dsa_paged_score(q, k, w, pages, lengths, width, page_size, q_len)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+    padded_q = q.new_empty((rows, heads + 1, 128))[:, :heads].copy_(q)
+    padded = dsa_paged_score(padded_q, k, w, pages, lengths, width, page_size, q_len)
+    assert torch.equal(padded.view(torch.int32), expected.view(torch.int32))
+
+
 def test_paged_bf16_graph_replay_and_dynamic_shapes():
     rng = torch.Generator(device="cuda").manual_seed(406)
     page_size, q_len, heads, width = 64, 8, 16, 8193
