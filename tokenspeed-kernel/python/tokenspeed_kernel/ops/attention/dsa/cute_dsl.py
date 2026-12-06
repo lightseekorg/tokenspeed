@@ -20,10 +20,6 @@
 
 """CuTe DSL kernels of the DSA indexer.
 
-``has_cute_dsl_decode_topk`` reports whether the vendored TensorRT-LLM CuTe DSL
-radix top-k runners (``thirdparty/cute_dsl/topk``) can run; the vocabulary
-top-k uses them.
-
 ``gvr_decode_topk`` and ``gvr_prefill_topk`` wrap TensorRT-LLM's self-sampling
 GVR exact top-k (``thirdparty/cute_dsl/gvr_topk``) on SM 10.0, 10.3 and 10.7,
 for FP32 or BF16 logits; the DeepGEMM decode, prefill and KVP candidate leaves
@@ -43,9 +39,6 @@ write in one cluster launch.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
-
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
 
@@ -64,14 +57,12 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from tokenspeed_kernel.workspace import add_state_region_setter
 
 __all__ = [
     "DECODE_FRONT_MAX_ROWS",
     "decode_front_rows_supported",
     "gvr_decode_topk",
     "gvr_prefill_topk",
-    "has_cute_dsl_decode_topk",
     "has_gvr_topk",
     "warmup_gvr_prefill_topk",
 ]
@@ -89,7 +80,7 @@ if current_platform().is_hopper:
 
 
 def _ts_supported_arch() -> bool:
-    """Gate: the CuTe DSL multi-CTA / cluster radix top-k needs NVIDIA sm_100+.
+    """Whether the fused Blackwell DSA kernels can run.
 
     Returns False if platform detection raises (e.g. CPU-only host) so callers
     fall back transparently.
@@ -104,24 +95,6 @@ def _ts_supported_arch() -> bool:
     return sm >= 100
 
 
-_CUTE_DSL_TOPK_AVAILABLE = False
-
-if _ts_supported_arch():
-    try:
-        import cutlass  # noqa: F401  (import probe: kernels JIT via cutlass-dsl)
-        import cutlass.cute  # noqa: F401
-        import tokenspeed_kernel.thirdparty.cute_dsl.topk  # noqa: F401
-
-        _CUTE_DSL_TOPK_AVAILABLE = True
-    except ImportError:
-        _CUTE_DSL_TOPK_AVAILABLE = False
-
-
-def has_cute_dsl_decode_topk() -> bool:
-    """Whether the vendored CuTe DSL radix top-k runners can run on this platform."""
-    return _CUTE_DSL_TOPK_AVAILABLE
-
-
 # TensorRT-LLM's self-sampling GVR exact top-k (thirdparty/cute_dsl/gvr_topk).
 # Its plans also cover Hopper (SM 9.0), where TokenSpeed has not measured them
 # against the leaves' other selectors.
@@ -133,55 +106,12 @@ if _ts_supported_arch() and current_platform().arch_version in _GVR_TOPK_ARCHS:
     from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
         gvr_topk_decode_self_sampling_host as _gvr_host,
     )
-
-_GVR_WORKSPACE_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
+    from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.workspace import gvr_workspace
 
 
 def has_gvr_topk() -> bool:
-    """Whether the GVR top-k can run on this platform."""
+    """Whether the production DSA and KPool leaves select with GVR."""
     return _gvr_host is not None
-
-
-def _set_gvr_workspace_region(
-    region: Callable[[], AbstractContextManager[object]],
-) -> None:
-    """Allocate the GVR workspace inside ``region()``, the zeroed state region.
-
-    The workspace is process-wide and must keep its zeros across a memory
-    release, like the other kernel state ``tokenspeed_kernel.workspace``
-    places; CUDA graph capture never allocates one.
-    """
-    global _GVR_WORKSPACE_REGION
-    _GVR_WORKSPACE_REGION = region
-
-
-add_state_region_setter(_set_gvr_workspace_region)
-
-
-def _gvr_workspace(device: torch.device) -> torch.Tensor:
-    """GVR's per-device workspace, allocated zero-filled inside the region.
-
-    GVR's multi-CTA rows publish partial counts there and restore the zeros
-    they use, so it is never re-zeroed. It is stored as GVR's own per-device
-    default (``_ws_keep``, the int32 view GVR allocates otherwise), so launches
-    that take the default, such as GVR's prefill warmup, share it.
-    """
-    index = torch.cuda.current_device() if device.index is None else device.index
-    workspace = _gvr_host._ws_keep.get(index)
-    if workspace is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "the GVR top-k workspace is not allocated for CUDA graph "
-                "capture; run a DSA top-k before capture"
-            )
-        # Persistent: calls outside the inference-mode context that allocated
-        # it reuse it too.
-        with torch.inference_mode(False), _GVR_WORKSPACE_REGION():
-            workspace = torch.zeros(
-                _gvr_host.WS_BYTES // 4, dtype=torch.int32, device=device
-            )
-        _gvr_host._ws_keep[index] = workspace
-    return workspace
 
 
 def gvr_decode_topk(
@@ -227,7 +157,7 @@ def gvr_decode_topk(
             allocated the device's workspace or compiled this batch's decode
             plan; run one eager call (kernel warmup) before capture.
     """
-    workspace = _gvr_workspace(logits.device)
+    workspace = gvr_workspace(logits.device)
     pdl = pdl_enabled()
     if not _gvr_host.varlen_ready(
         logits, out, q_len_per_req, max_seq_len=max_seq_len, pdl=pdl
@@ -318,7 +248,7 @@ def warmup_gvr_prefill_topk(
 ) -> None:
     """Warm the prefill and decode fallback plans for this K, score dtype and PDL mode."""
     with torch.cuda.device(device):
-        _gvr_workspace(device)
+        gvr_workspace(device)
         _gvr_host.warmup_prefill(
             topk, _GVR_PREFILL_WARMUP_COLUMNS, dtype=dtype, pdl=pdl
         )
@@ -359,7 +289,7 @@ def gvr_prefill_topk(
             allocated the device's workspace; run one eager call (kernel
             warmup) before capture.
     """
-    workspace = _gvr_workspace(logits.device)
+    workspace = gvr_workspace(logits.device)
     pdl = pdl_enabled()
     if is_warming_up():
         warmup_gvr_prefill_topk(out.shape[1], logits.dtype, logits.device, pdl=pdl)

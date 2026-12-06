@@ -404,6 +404,7 @@ class TritonSamplingBackend(SamplingBackend):
             ids,
             values,
             logprob_values,
+            max_rows=self._vocab_shard_ids.numel() // self._vocab_shard_top_k,
         )
         return ids, values, logprob_values
 

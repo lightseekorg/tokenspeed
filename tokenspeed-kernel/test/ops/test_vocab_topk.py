@@ -28,7 +28,10 @@ from tokenspeed_kernel.numerics.torch.sampling import (
     torch_vocab_shard_topk,
     torch_vocab_topk_merge,
 )
-from tokenspeed_kernel.ops.sampling import vocab_shard_topk, vocab_topk_merge
+from tokenspeed_kernel.ops.sampling import (
+    vocab_shard_topk,
+    vocab_topk_merge,
+)
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (
     _vocab_shard_topk_kernel,
     _vocab_topk_merge_kernel,
@@ -56,6 +59,40 @@ def _logits(
     return logits.to(device, dtype)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [7, 112])
+def test_pairs_preserve_scores_and_global_ids(dtype, rows, device: str):
+    logits = _logits(rows, 11, device, 2, _SHARD, dtype)
+    out = torch.empty((rows, 32), device=device)
+    expected = torch.empty_like(out)
+    vocab_shard_topk(
+        logits,
+        16,
+        0.125,
+        _VOCAB_START,
+        out,
+        max_rows=logits.shape[0],
+        softcap=None,
+        softcap_form=None,
+        vocab_mask=None,
+        values_out=None,
+        halo_out=None,
+    )
+    torch_vocab_shard_topk(
+        logits,
+        16,
+        0.125,
+        _VOCAB_START,
+        expected,
+        softcap=None,
+        softcap_form=None,
+        vocab_mask=None,
+        values_out=None,
+        halo_out=None,
+    )
+    assert torch.equal(out, expected)
+
+
 @pytest.mark.parametrize("k", [16, 10])
 @pytest.mark.parametrize("levels", [None, 2])
 @pytest.mark.parametrize("scale", [None, 0.1767766952966369])
@@ -80,6 +117,7 @@ def test_shard_topk_keeps_the_best_values_lowest_column_first(
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        max_rows=logits.shape[0],
     )
 
     expected = torch.empty_like(out)
@@ -120,6 +158,7 @@ def test_shard_topk_splits_a_shard_wider_than_one_program(
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        max_rows=logits.shape[0],
     )
 
     expected = torch.empty_like(out)
@@ -153,6 +192,7 @@ def test_shard_topk_handles_a_shard_narrower_than_its_block(device: str) -> None
         vocab_mask=None,
         values_out=None,
         halo_out=None,
+        max_rows=logits.shape[0],
     )
     expected = torch.empty_like(out)
     torch_vocab_shard_topk(
@@ -222,6 +262,7 @@ def test_row_counts_and_shard_offsets_never_recompile(device: str) -> None:
             vocab_mask=None,
             values_out=None,
             halo_out=None,
+            max_rows=rows,
         )
         vocab_topk_merge(pairs[:, :rows], k, 20.0, ids_out[:rows], values_out[:rows])
     with assert_no_triton_compile(_vocab_shard_topk_kernel, _vocab_topk_merge_kernel):
@@ -237,6 +278,7 @@ def test_row_counts_and_shard_offsets_never_recompile(device: str) -> None:
                 vocab_mask=None,
                 values_out=None,
                 halo_out=None,
+                max_rows=rows,
             )
             vocab_topk_merge(
                 pairs[:, :rows], k, 30.0, ids_out[:rows], values_out[:rows]

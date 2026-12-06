@@ -136,6 +136,8 @@ class SampledVocabShard:
         ids_out: torch.Tensor,
         values_out: torch.Tensor,
         logprob_values: torch.Tensor | None,
+        *,
+        max_rows: int,
     ) -> None:
         """Each row's ``k`` best logits over the whole vocabulary.
 
@@ -145,6 +147,7 @@ class SampledVocabShard:
 
         Args:
             k: Candidates per row.
+            max_rows: Row capacity used to prepare selection kernels at startup.
             vocab_mask: int32 whole-vocabulary token bitmask (xgrammar
                 layout, bit set when allowed) per row, or None.
             staged: Contiguous fp32 ``[rows, 2k + halo]`` scratch, ``halo``
@@ -168,6 +171,7 @@ class SampledVocabShard:
             self.logit_scale,
             self.vocab_start,
             staged[:, :width],
+            max_rows=max_rows,
             softcap=self.softcap,
             softcap_form=self.softcap_form,
             vocab_mask=vocab_mask,

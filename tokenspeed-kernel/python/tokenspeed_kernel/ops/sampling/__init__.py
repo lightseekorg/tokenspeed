@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
 from tokenspeed_kernel.ops.sampling.synthetic import write_synthetic_verify_outputs
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -382,6 +383,7 @@ def vocab_shard_topk(
     vocab_start: int,
     out: _torch.Tensor,
     *,
+    max_rows: int,
     softcap: float | None,
     softcap_form: str | None,
     vocab_mask: _torch.Tensor | None,
@@ -401,6 +403,9 @@ def vocab_shard_topk(
         out: ``[M, 2 * k]`` fp32: the values, then the global ids as exact
             fp32 integers, in descending value order (lowest column first
             among equal values).
+        max_rows: Deployment row capacity. Startup warmup prepares the
+            implementations selected at one row and at this capacity, using
+            the current input even when the warmup forward is smaller.
         softcap: Final logit softcapping ``c`` in ``c * tanh(x / c)``, applied
             after the scale and rounded to the logits' dtype before the
             selection (as the logits processor writes softcapped logits), or
@@ -422,23 +427,42 @@ def vocab_shard_topk(
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
     """
-    kernel = select_kernel(
-        "sampling",
-        "vocab_shard_topk",
-        format_signature(logits=dense_tensor_format(logits.dtype)),
-    )
-    kernel(
-        logits,
-        k,
-        logit_scale,
-        vocab_start,
-        out,
-        softcap=softcap,
-        softcap_form=softcap_form,
-        vocab_mask=vocab_mask,
-        values_out=values_out,
-        halo_out=halo_out,
-    )
+    signature = format_signature(logits=dense_tensor_format(logits.dtype))
+    traits = {
+        "m": logits.shape[0],
+        "n": logits.shape[1],
+        "k": k,
+        "softcap": softcap is not None,
+        "softcap_form": softcap_form,
+        "vocab_mask": vocab_mask is not None,
+        "values_out": values_out is not None,
+        "halo_out": halo_out is not None,
+    }
+    kernel = select_kernel("sampling", "vocab_shard_topk", signature, traits=traits)
+    kernels = (kernel,)
+    if is_warming_up():
+        # The workload cutoff may choose a different leaf at serving sizes.
+        # Both leaves accept the current rows; only selection uses the bounds.
+        variants = {kernel.name: kernel}
+        for rows in (1, max_rows):
+            variant = select_kernel(
+                "sampling", "vocab_shard_topk", signature, traits={**traits, "m": rows}
+            )
+            variants[variant.name] = variant
+        kernels = tuple(variants.values())
+    for kernel in kernels:
+        kernel(
+            logits,
+            k,
+            logit_scale,
+            vocab_start,
+            out,
+            softcap=softcap,
+            softcap_form=softcap_form,
+            vocab_mask=vocab_mask,
+            values_out=values_out,
+            halo_out=halo_out,
+        )
 
 
 def vocab_topk_merge(
@@ -729,10 +753,10 @@ def vocab_shard_logprobs(
     kernel(partials, rows, tokens, row_max, shard_columns, vocab_size, out)
 
 
+# Backend registration (side-effect imports).
+import tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.ascend_vocab_mask  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda  # noqa: E402,F401
-
-# Backend registration (side-effect imports).
 import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401

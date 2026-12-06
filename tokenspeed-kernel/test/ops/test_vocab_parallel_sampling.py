@@ -76,6 +76,7 @@ def _shard_candidates(
             vocab_mask=vocab_mask,
             values_out=None,
             halo_out=None,
+            max_rows=shard.shape[0],
         )
     ids = torch.empty(rows, k, dtype=torch.int32, device=logits.device)
     values = torch.empty(rows, k, device=logits.device)

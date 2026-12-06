@@ -83,6 +83,7 @@ class _Shards:
                 vocab_mask=mask,
                 values_out=self.values[r],
                 halo_out=out[:, 2 * K :],
+                max_rows=raw.shape[0],
             )
             staged.append(out)
         gathered = torch.stack(staged)
