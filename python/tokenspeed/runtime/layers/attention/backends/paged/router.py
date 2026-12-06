@@ -1020,6 +1020,18 @@ class CacheGroupRouter(AttentionBackend):
         for leaf in self.leaves.values():
             leaf.fill_block_decode_seq_lens(bs, block_seq_lens)
 
+    def block_decode_seq_lens_target(
+        self, bs: int
+    ) -> tuple[torch.Tensor, int, int] | None:
+        if (
+            type(self).fill_block_decode_seq_lens
+            is not CacheGroupRouter.fill_block_decode_seq_lens
+            or len(self.leaves) != 1
+        ):
+            return None
+        (leaf,) = self.leaves.values()
+        return leaf.block_decode_seq_lens_target(bs)
+
     @contextmanager
     def override_num_extends(self, num_extends: int):
         with ExitStack() as stack:

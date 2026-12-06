@@ -830,6 +830,16 @@ class AttentionBackend(CachePoolBinding, ABC):
         """DFLASH: broadcast block-end lengths to each request's materialized
         decode entries."""
 
+    def block_decode_seq_lens_target(
+        self, bs: int
+    ) -> tuple[torch.Tensor, int, int] | None:
+        """``(entries, low, high)`` when :meth:`fill_block_decode_seq_lens`
+        of INT32 lengths is exactly ``torch.clamp(block_seq_lens[:bs], low,
+        high, out=entries)``, so a drafter's prep launch can write the
+        entries in its place; None for any other fill."""
+        del bs
+        return None
+
     @contextmanager
     def override_num_extends(self, num_extends: int):
         """Temporarily override the decode-row slice discriminator (MLA

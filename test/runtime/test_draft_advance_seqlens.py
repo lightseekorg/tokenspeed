@@ -438,6 +438,37 @@ def test_hybrid_composite_forwards_every_draft_length_hook_to_full_attn_child():
 
     router.update_draft_forward_metadata.assert_called_once_with(frontier)
     router.fill_block_decode_seq_lens.assert_called_once_with(2, block_seq_lens)
+    # The composite keeps its fill: the drafter's prep launch writes no entries.
+    assert hybrid.block_decode_seq_lens_target(2) is None
+
+
+def test_router_hands_out_its_one_leafs_block_lengths_target():
+    """The block drafter's prep launch writes a router's block-end lengths
+    only through its one leaf's target: a router of several leaves, or one
+    with a fill of its own, keeps the fill."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+
+    target = (torch.zeros(2, dtype=torch.int32), 4, 1024)
+    leaf = SimpleNamespace(block_decode_seq_lens_target=Mock(return_value=target))
+    router = object.__new__(CacheGroupRouter)
+    router.leaves = {"full": leaf}
+    assert router.block_decode_seq_lens_target(2) is target
+    leaf.block_decode_seq_lens_target.assert_called_once_with(2)
+    router.leaves = {"full": leaf, "swa": leaf}
+    assert router.block_decode_seq_lens_target(2) is None
+
+    class OwnFill(CacheGroupRouter):
+        def fill_block_decode_seq_lens(self, bs, block_seq_lens):
+            del bs, block_seq_lens
+
+    own = object.__new__(OwnFill)
+    own.leaves = {"full": leaf}
+    assert own.block_decode_seq_lens_target(2) is None
 
 
 # Step 0: the drafter publishes the accepted frontier (vc + N -> vc + a); the

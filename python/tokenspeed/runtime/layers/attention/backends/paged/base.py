@@ -485,6 +485,24 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
             .unsqueeze(1)
         )
 
+    def block_decode_seq_lens_target(
+        self, bs: int
+    ) -> tuple[torch.Tensor, int, int] | None:
+        """``(entries, low, high)`` when :meth:`fill_block_decode_seq_lens`
+        of INT32 lengths is exactly ``torch.clamp(block_seq_lens[:bs], low,
+        high, out=entries)``: one INT32 entry per request and this class's
+        fill. A leaf with its own fill returns None."""
+        if (
+            type(self).fill_block_decode_seq_lens
+            is not PagedAttentionBackend.fill_block_decode_seq_lens
+            or self.block_decode_expansion != 1
+        ):
+            return None
+        buffer = self.decode_seq_lens_buffer
+        if buffer is None or buffer.dtype != torch.int32:
+            return None
+        return buffer[:bs], self.spec_num_tokens, self.max_context_len
+
     @property
     def decode_seq_lens_buffer(self) -> torch.Tensor:
         """The persistent cache-seqlens buffer decode metadata views."""

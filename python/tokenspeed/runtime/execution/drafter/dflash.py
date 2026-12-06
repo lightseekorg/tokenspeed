@@ -1521,7 +1521,11 @@ class DFlash(BaseDrafter):
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        *,
+        block_lens_filled: bool = False,
     ) -> torch.Tensor:
+        """``block_lens_filled``: the prep launch also wrote the attention
+        backend's block-end lengths (``block_decode_seq_lens_target``)."""
         bs = current_tokens.shape[0]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
         prefix_lens = self.draft_seq_lens_buf[:bs]
@@ -1556,7 +1560,7 @@ class DFlash(BaseDrafter):
                 block_tables=self.round_block_tables,
                 num_extends=metadata_num_extends,
             )
-        else:
+        elif not block_lens_filled:
             self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
         # The block's write window (draft_query_width slots per request at
         # prefix..prefix+width-1). Published AFTER the refresh: the refresh
@@ -1844,6 +1848,7 @@ class DFlash(BaseDrafter):
         if base_ctx.num_extends == 0:
             history = self.attn_backend.draft_history_view()
             max_draft_prefix = history.max_tokens - self.draft_query_width
+            block_lens = self.attn_backend.block_decode_seq_lens_target(bs)
             dflash_prepare_decode(
                 output_tokens=output_tokens,
                 accept_lengths=accept_lengths[:bs],
@@ -1856,8 +1861,11 @@ class DFlash(BaseDrafter):
                 verify_width=self.spec_num_tokens,
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
+                block_seq_lens_out=block_lens,
             )
-            return self._draft_native(current_tokens, prepared=True)
+            return self._draft_native(
+                current_tokens, prepared=True, block_lens_filled=block_lens is not None
+            )
 
         self._current_tokens_from_output(
             output_tokens,
