@@ -1291,12 +1291,12 @@ class DSABackend(PagedAttentionBackend):
         self._publish_decode_rows(bs, seq_lens)
 
     def decode_buffer_targets(
-        self, bs: int
+        self, bs: int, *, replay: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         # A subclass with its own refresh refreshes itself.
         if type(self).refresh_decode_metadata is not DSABackend.refresh_decode_metadata:
             return None
-        return self._dense_backend.decode_buffer_targets(bs)
+        return self._dense_backend.decode_buffer_targets(bs, replay=replay)
 
     @property
     def decode_seq_lens_floor(self) -> int:

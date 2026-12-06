@@ -812,7 +812,13 @@ class CacheGroupRouter(AttentionBackend):
                 f"refresh_decode_metadata serves decode only ({forward_mode})"
             )
         self._check_live_delivery(actual_bs, block_tables)
-        targets = self._fill_decode_stacks(bs, actual_bs, block_tables, seq_lens)
+        targets = self._fill_decode_stacks(
+            bs,
+            actual_bs,
+            block_tables,
+            seq_lens,
+            replay=for_graph_replay and actual_bs > 0,
+        )
         # Draft refreshes after mixed rounds still publish only their decode tail.
         self._decode_request_offset = num_extends
         self._publish_decode_locations(bs, self._decode_tokens_per_req)
@@ -838,13 +844,17 @@ class CacheGroupRouter(AttentionBackend):
         actual_bs: int,
         block_tables: Mapping[str, torch.Tensor],
         seq_lens: torch.Tensor,
+        *,
+        replay: bool = False,
     ) -> dict:
         """Fill the stacks, the decode write window and the leaves' copy-only
         buffers for a decode step of ``actual_bs`` live requests (0: idle);
         returns each leaf's buffer targets (None for a leaf that refreshes
-        itself)."""
+        itself). ``replay``: a live graph replay, as ``decode_buffer_targets``
+        takes it."""
         targets = {
-            gid: leaf.decode_buffer_targets(bs) for gid, leaf in self.leaves.items()
+            gid: leaf.decode_buffer_targets(bs, replay=replay)
+            for gid, leaf in self.leaves.items()
         }
         self.stacks.fill_decode(
             bs,

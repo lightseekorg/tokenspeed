@@ -229,6 +229,13 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.decode_schedule_buf = torch.zeros(
             (self.seq_lens_buf.shape[0] + 1, 2), dtype=torch.int32, device=self.device
         )
+        # A block draft's replay refresh hands the router only its table; the
+        # lengths the router writes alongside land here, unread.
+        self._replay_lengths_scratch = (
+            torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
+            if self.block_decode_active
+            else None
+        )
 
     def supports_narrowed_draft_decode(self, forward_mode: ForwardMode) -> bool:
         # Decode metadata exists only in decode rounds.
@@ -427,10 +434,14 @@ class MHAAttnBackend(PagedAttentionBackend):
         self._schedule_stale = True
 
     def decode_buffer_targets(
-        self, bs: int
+        self, bs: int, *, replay: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         if self.block_decode_active:
-            return None
+            # A replay re-derives the block lengths in-graph, so its refresh
+            # only copies a one-entry table.
+            if not replay or self.block_decode_expansion != 1:
+                return None
+            return self._replay_lengths_scratch[:bs], self.page_table_buf[:bs]
         return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
 
     @property
@@ -441,8 +452,9 @@ class MHAAttnBackend(PagedAttentionBackend):
         self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
     ) -> None:
         del seq_lens, num_extends
-        # The router filled seq_lens_buf (floored) through decode_buffer_targets.
-        self._refresh_tree_prefix(bs, self.seq_lens_buf)
+        if not self.block_decode_active:
+            # The router filled seq_lens_buf (floored) through decode_buffer_targets.
+            self._refresh_tree_prefix(bs, self.seq_lens_buf)
         self.forward_decode_metadata = self._decode_views(bs)
         self._schedule_stale = True
 
