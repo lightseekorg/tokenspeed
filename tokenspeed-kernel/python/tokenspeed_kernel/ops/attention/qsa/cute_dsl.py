@@ -710,7 +710,7 @@ def can_use_cute_dsl_qsa_byte_union(
     """Check SM107 byte-union prefill eligibility without reading device values.
 
     Args:
-        q: BF16 queries shaped [rows, 24, 256].
+        q: BF16 queries shaped [rows, Hq, 256] with 16 or 24 query heads.
         k: Physical E4M3FN keys shaped [slots, 2, 256] with unit descale.
         v: Values with the same shape and dtype as k.
         metadata: Logical block selections, page table and device query offsets.
@@ -733,7 +733,7 @@ def can_use_cute_dsl_qsa_byte_union(
         or not q.is_cuda
         or torch.cuda.get_device_capability(q.device) != (10, 7)
         or q.dtype != torch.bfloat16
-        or q.shape[1:] != (24, _HEAD_DIM)
+        or q.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM))
         or k.dtype != torch.float8_e4m3fn
         or k.shape[1:] != (2, _HEAD_DIM)
         or v.shape != k.shape
@@ -777,7 +777,7 @@ def cute_dsl_qsa_byte_union_prefill(
     """Compute FP8 sparse prefill over request-local six-query unions on SM107.
 
     Args:
-        q: Contiguous BF16 queries [rows,24,256].
+        q: Contiguous BF16 queries [rows,Hq,256] with 16 or 24 query heads.
         k: Contiguous physical E4M3FN keys [slots,2,256] with unit descale.
         v: Values with the same geometry, device and dtype as k.
         selected_blocks: Int32 [rows,topk] logical four-token blocks per query.
@@ -794,7 +794,7 @@ def cute_dsl_qsa_byte_union_prefill(
             May reuse q after packing. It must be disjoint from k and v.
 
     Returns:
-        BF16 [rows,24,256] attention in original query order. The builder
+        BF16 [rows,Hq,256] attention in original query order. The builder
         includes each query's private causal tail in its selection.
     """
     if (

@@ -94,7 +94,7 @@ def case():
 def oracle(q, k, v, slots):
     """Compute FP64 attention over each query row's visible physical slots.
 
-    Each KV head serves 12 query heads. Rows with no visible slots return zeros.
+    Each KV head serves a contiguous group of query heads. Empty rows return zeros.
     """
     result = torch.zeros_like(q, dtype=torch.float64)
     keys, values = k.double(), v.double()
@@ -102,19 +102,25 @@ def oracle(q, k, v, slots):
         if visible:
             ids = torch.tensor(visible, dtype=torch.int64, device=q.device)
             scores = torch.einsum(
-                "hgd,shd->hgs", q[row].double().view(2, 12, 256), keys[ids]
+                "hgd,shd->hgs",
+                q[row].double().view(k.shape[1], -1, q.shape[-1]),
+                keys[ids],
             )
             result[row] = torch.einsum(
                 "hgs,shd->hgd", (scores / 16).softmax(-1), values[ids]
-            ).reshape(24, 256)
+            ).reshape_as(q[row])
     return result
 
 
-def test_byte_union_prefill_independent_membership_and_dynamic_rows():
+@pytest.mark.parametrize("query_heads", [16, 24])
+def test_byte_union_prefill_independent_membership_and_dynamic_rows(query_heads):
     args, lengths, selected = case()
     rng = torch.Generator(device="cuda").manual_seed(17)
     q = torch.randn(
-        (len(selected), 24, 256), device="cuda", dtype=torch.bfloat16, generator=rng
+        (len(selected), query_heads, 256),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=rng,
     )
     k, v = (
         torch.randn((13 * 16, 2, 256), device="cuda", generator=rng).to(
@@ -234,7 +240,8 @@ def _slots_for_blocks(blocks: list[int], *, base_slot: int) -> list[int]:
     return slots
 
 
-def test_byte_union_late_extrema_with_empty_and_live_heads():
+@pytest.mark.parametrize("query_heads", [16, 24])
+def test_byte_union_late_extrema_with_empty_and_live_heads(query_heads):
     # Four tiles share a 512-token union. Queries see different subsets before
     # tile 2 crosses the fixed-pivot bound. Some heads see a very negative first
     # score, others a large positive score, and others stay in range throughout.
@@ -247,8 +254,10 @@ def test_byte_union_late_extrema_with_empty_and_live_heads():
         [],
     ]
     blocks = i32([row + [-1] * (128 - len(row)) for row in selected])
-    q = torch.zeros((6, 24, 256), dtype=torch.bfloat16, device="cuda")
-    q[:, :, 0] = torch.tensor([32, -32, 0.5, 1] * 6, dtype=q.dtype, device=q.device)
+    q = torch.zeros((6, query_heads, 256), dtype=torch.bfloat16, device="cuda")
+    q[:, :, 0] = torch.tensor(
+        [32, -32, 0.5, 1] * (query_heads // 4), dtype=q.dtype, device=q.device
+    )
     k = torch.zeros((640, 2, 256), dtype=torch.float8_e4m3fn, device="cuda")
     v = torch.zeros_like(k)
     for tile, (score, value) in enumerate(((0, 1), (0, 2), (-64, 4), (64, 8))):
@@ -457,9 +466,12 @@ def test_byte_union_physical_slots_near_int32_limit(page_size, build_union):
     assert not any(byte_members[count:])
 
 
-def test_reader_bytes_and_packed_queries(build_union):
+@pytest.mark.parametrize("query_heads", [16, 24])
+def test_reader_bytes_and_packed_queries(build_union, query_heads):
     inputs, lengths, selected = case()
-    q = torch.randn(len(selected), 24, 256, dtype=torch.bfloat16, device="cuda")
+    q = torch.randn(
+        len(selected), query_heads, 256, dtype=torch.bfloat16, device="cuda"
+    )
     slots, words, meta, packed = build_union(
         *inputs,
         q,
@@ -475,9 +487,9 @@ def test_reader_bytes_and_packed_queries(build_union):
         assert set(live_slots[:count]) == expected_slots
         assert not any(live_slots[count:])
         members = words[group, : ntiles * 32].view(torch.uint8).tolist()
-        expected_queries = torch.zeros_like(packed[group]).reshape(2, 6, 12, 256)
+        expected_queries = torch.zeros_like(packed[group]).reshape(2, 6, -1, 256)
         for row in range(nrows):
-            expected_queries[:, row] = q[start + row].view(2, 12, 256)
+            expected_queries[:, row] = q[start + row].view(2, -1, 256)
             actual = [
                 slot for slot, byte in zip(live_slots, members) if byte & (1 << row)
             ]
