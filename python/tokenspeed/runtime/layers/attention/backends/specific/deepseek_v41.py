@@ -2466,6 +2466,63 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
         return padded
 
+    def decode_swa_slots(
+        self,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ) -> torch.Tensor | None:
+        """The decode window's int64 SWA write slots, or None when the rows
+        are not that window (the layer then writes them through forward_v41)."""
+        if not forward_mode.is_decode():
+            return None
+        window = self._window(positions, request_indices, forward_mode)
+        return None if window is None else window[0].swa_write_slots
+
+    def decode_core_inputs(
+        self,
+        layer_id: int,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ) -> tuple:
+        """The operands of a decode step's attention outside this backend (a
+        decode monokernel's attention core) for layer ``layer_id``, whose SWA
+        rows a kernel outside it wrote at :meth:`decode_swa_slots`: the
+        window's int32 read slots and lengths, the global cache and the
+        layer's int32 global selection (its source's) and lengths, as
+        forward_v41's decode reads them."""
+        if self.kvp_size > 1 or self.spec.index_sources[layer_id] == layer_id:
+            raise ValueError("V4.1 decode core inputs need a local Reuse layer")
+        metadata = self.query_metadata(forward_mode)
+        prepared = self._prepared_selections.pop(
+            (layer_id, forward_mode, id(positions), id(request_indices)), None
+        )
+        if prepared is None:
+            global_slots, global_lens = self.select_global(
+                layer_id,
+                None,
+                None,
+                positions,
+                request_indices,
+                forward_mode,
+                None,
+                projected_partition=None,
+                query_shard=None,
+            )
+        else:
+            global_slots, global_lens = prepared[2]
+        owner = self.spec.kv_owners[layer_id]
+        if owner < 0:
+            raise ValueError("V4.1 decode core inputs need a global cache")
+        return (
+            metadata.swa_read_slots,
+            metadata.swa_read_lens,
+            self.cache_pool.global_kv(owner),
+            global_slots.to(torch.int32),
+            global_lens.to(torch.int32),
+        )
+
     def _scatter_decode_swa(
         self,
         swa_kv,

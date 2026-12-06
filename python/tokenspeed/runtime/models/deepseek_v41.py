@@ -2909,29 +2909,90 @@ class DeepseekV41DecoderLayer(nn.Module):
         """The attention sublayer, then the FFN half as one monokernel launch
         from the attention's unreduced output. With ``join_next`` and a
         launch packed with the next layer's boundary, the launch also
-        computes that boundary (``V41HCJoined``)."""
-        residual, partial, (attn_pre, post, comb), _, captured = (
-            self._attention_sublayer(
-                hidden_states,
-                pre_mix,
-                positions,
-                ctx,
-                rows,
-                pending_post=pending_post,
-                capture_input=capture_input,
-                decoder_view=None,
-                partial_output=True,
+        computes that boundary (``V41HCJoined``). A layer packed with the
+        attention front, entered from such a boundary, runs as two launches:
+        the front (projections, norms, RoPE and this step's SWA rows), then
+        the FFN launch from the rotated query (the attention core, the output
+        projections and the FFN half)."""
+        core = None
+        if (
+            isinstance(pending_post, V41HCJoined)
+            and self.monokernel.fronts(self.layer_id)
+            and rows.keep_rows is None
+        ):
+            core = self._front(ctx, rows, pending_post)
+        if core is not None:
+            residual = hidden_states
+            attn_pre, post, comb = (
+                pending_post.pre,
+                pending_post.post,
+                pending_post.comb,
             )
-        )
+            partial = core[0]
+            captured = residual.mean(dim=1) if capture_input else None
+        else:
+            residual, partial, (attn_pre, post, comb), _, captured = (
+                self._attention_sublayer(
+                    hidden_states,
+                    pre_mix,
+                    positions,
+                    ctx,
+                    rows,
+                    pending_post=pending_post,
+                    capture_input=capture_input,
+                    decoder_view=None,
+                    partial_output=True,
+                )
+            )
         join = join_next and self.monokernel.joins(self.layer_id)
         residual, ffn_pre, ffn_post, ffn_comb, out, *joined = self.monokernel.run(
-            self.layer_id, residual, partial, post, comb, attn_pre, join
+            self.layer_id,
+            residual,
+            partial,
+            post,
+            comb,
+            attn_pre,
+            join,
+            proj=core is not None,
+            core=core,
         )
         if join:
             residual2, pre2, post2, comb2, x2, codes, scales = joined
             joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2)
             return residual2, ffn_pre, joined, captured
         return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
+
+    def _front(self, ctx, rows: V41RowPlan, joined: V41HCJoined):
+        """The first launch of a decode step's layer from the joined
+        boundary: the monokernel's attention front. Returns the attention
+        core's operands for the FFN launch (the rotated query first), or None
+        when the rows are not the decode window (nothing ran)."""
+        attn = self.attn
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        positions, requests = rows.source.positions, rows.source.request_indices
+        slots = backend.decode_swa_slots(positions, requests, mode)
+        if slots is None:
+            return None
+        swa = backend.cache_pool.swa(self.layer_id)
+        q, _, _ = self.monokernel.run_front(
+            self.layer_id, joined.codes, joined.scales, positions, slots, swa
+        )
+        swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
+            self.layer_id, positions, requests, mode
+        )
+        return (
+            q,
+            swa,
+            swa_slots,
+            swa_lens,
+            glb,
+            glb_slots,
+            glb_lens,
+            attn._kernel_attn_sink(),
+            positions,
+            attn.rotary_emb.inverse_cos_sin_cache,
+            attn.head_dim**-0.5,
+        )
 
     def _attention_sublayer(
         self,

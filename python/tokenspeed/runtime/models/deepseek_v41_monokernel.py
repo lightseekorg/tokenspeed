@@ -44,6 +44,8 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     FusedFfnLayer,
     deepseek_v41_ffn_compile,
     deepseek_v41_ffn_decode,
+    deepseek_v41_front_compile,
+    deepseek_v41_front_decode,
     prepare_deepseek_v41_ffn,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -95,6 +97,8 @@ class DeepseekV41Monokernel:
         self.mapping = mapping
         self.rank = mapping.attn.tp_rank
         self.world = mapping.attn.tp_size
+        # The top-k global rows a decode query attends (the attention core's).
+        self.index_topk = int(model.config.index_topk)
         # Up to 2 requests' DSpark verify blocks: past 12 rows the launch's
         # routed experts (a weight stream a row's pick) fall behind the
         # regular path's sorted MoE, which streams each expert once.
@@ -120,6 +124,17 @@ class DeepseekV41Monokernel:
         layers = self.model.layers
         self._joining = {
             i for i in range(len(layers) - 1) if layers[i + 1].engram is None
+        }
+        # Layers whose attention runs as the front launch and the FFN launch
+        # from the attention output: their input is a joined boundary, and
+        # they score no index and write no compressed KV of their own.
+        self._fronted = {
+            i
+            for i in range(1, len(layers))
+            if i - 1 in self._joining
+            and not layers[i].attn.is_index_source
+            and not layers[i].attn.is_kv_source
+            and not layers[i].attn.wo_a_fp8
         }
         for i, layer in enumerate(layers):
             ffn = layer.ffn
@@ -162,9 +177,33 @@ class DeepseekV41Monokernel:
                     "norm": following.attn_norm.weight,
                     "rms_eps": following.attn_norm.variance_epsilon,
                 }
+            if i in self._fronted:
+                attn = layer.attn
+                attn.rotary_emb._prepare_cache(attn.wq_b.weight.device)
+                tensors["front"] = {
+                    "wqkv": attn.wq_a_wkv.weight,
+                    "wqkv_s": attn.wq_a_wkv.weight_scale_inv,
+                    "q_norm": attn.q_norm.weight,
+                    "kv_norm": attn.kv_norm.weight,
+                    "q_eps": attn.q_norm.variance_epsilon,
+                    "kv_eps": attn.kv_norm.variance_epsilon,
+                    "wqb": attn.wq_b.weight,
+                    "wqb_s": attn.wq_b.weight_scale_inv,
+                    "cos_sin": attn.rotary_emb.cos_sin_cache,
+                }
+                tensors["head"] = {
+                    "woa": attn.wo_a.weight.view(attn.n_local_groups, 1024, -1),
+                    "wob": attn.wo_b.weight,
+                    "wob_s": attn.wo_b.weight_scale_inv,
+                }
             self.layers.append(
                 prepare_deepseek_v41_ffn(max(self.rows), tensors, self.world)
             )
+
+    def fronts(self, layer_id: int) -> bool:
+        """Whether layer ``layer_id`` runs as the front launch and the FFN
+        launch from the attention output (it was packed with them)."""
+        return layer_id in self._fronted
 
     def joins(self, layer_id: int) -> bool:
         """Whether layer ``layer_id``'s launch can end with the next layer's
@@ -210,17 +249,42 @@ class DeepseekV41Monokernel:
                 torch.zeros(rows, hidden // 32, dtype=torch.uint8, device=device),
             )
 
+        heads = self.model.layers[0].attn.n_local_heads
         with saver.named_region("runtime_states"):
             # A layer packed with the next boundary also holds that boundary's.
             self.outputs = [
                 boundary() + (boundary() + codes() if i in self._joining else ())
                 for i in range(len(self.layers))
             ]
+            # The fronts run one layer at a time: one scratch and one set of
+            # outputs (the query, its latent's codes and exponents) serve all.
+            front_pairs = max(packed.front_pairs for packed in self.layers)
+            self.front_scratch = torch.zeros(
+                max(front_pairs, 1), dtype=torch.int64, device=device
+            )
+            self.front_outputs = (
+                torch.zeros(rows, heads, 512, dtype=torch.bfloat16, device=device),
+                torch.zeros(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
+                torch.zeros(rows, 40, dtype=torch.uint8, device=device),
+            )
         # A launch waits on its peers and a cold compile can outlast the
         # poll bound: every rank compiles every binary, then the ranks meet.
+        fronted = [self.layers[i] for i in sorted(self._fronted)]
         for r in self.rows:
             for join in (False, True) if self._joining else (False,):
                 deepseek_v41_ffn_compile(self.layers[0], r, device, self.rank, join)
+                if fronted:
+                    deepseek_v41_ffn_compile(
+                        fronted[0],
+                        r,
+                        device,
+                        self.rank,
+                        join,
+                        proj=True,
+                        core_widths=(128, self.index_topk),
+                    )
+            if fronted:
+                deepseek_v41_front_compile(fronted[0], r, device)
         dist.barrier(
             group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
         )
@@ -254,8 +318,13 @@ class DeepseekV41Monokernel:
         comb: torch.Tensor,
         pre: torch.Tensor,
         join: bool,
+        proj: bool = False,
+        core: tuple | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        """Launch layer ``layer_id``'s FFN half. Returns the residual after
+        """Launch layer ``layer_id``'s FFN half (from the attention output,
+        ``attn_part`` ``[rows, heads, 512]``, with ``proj``: a layer that
+        :meth:`fronts`; from the rotated query with ``core``, the attention
+        core's operands). Returns the residual after
         the attention post, the FFN pre, post and comb mixes, and the
         all-reduced MoE output; with ``join`` (a layer that :meth:`joins`)
         the MoE output is not written and the next layer's attention
@@ -286,7 +355,41 @@ class DeepseekV41Monokernel:
             bases=self.bases,
             rank=self.rank,
             tail_outputs=outputs[5:] if join else None,
+            proj=proj,
+            core=core,
         )
         self.launches += 1
         self.state.launched = True
         return outputs if join else outputs[:5]
+
+    def run_front(
+        self,
+        layer_id: int,
+        codes: torch.Tensor,
+        scales: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        swa: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Launch layer ``layer_id``'s attention front (a layer that
+        :meth:`fronts`) from its input's E4M3 codes and scales: it writes the
+        rows' SWA records into ``swa`` at ``slots``. Returns the rotated
+        query ``[rows, heads, 512]`` and the normed q latent's E4M3 codes and
+        exponents."""
+        rows = codes.shape[0]
+        q, qc, qs = (t[:rows] for t in self.front_outputs)
+        deepseek_v41_front_decode(
+            self.layers[layer_id],
+            x8=codes,
+            x8s=scales,
+            positions=positions,
+            slots=slots,
+            swa=swa,
+            q_out=q,
+            qc_out=qc,
+            qs_out=qs,
+            scratch=self.front_scratch,
+            step=self.state.step,
+            layer_index=layer_id,
+        )
+        return q, qc, qs
