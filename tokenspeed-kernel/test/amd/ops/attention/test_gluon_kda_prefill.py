@@ -281,6 +281,45 @@ def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> Non
         actual.final_state, expected.final_state, atol=4e-3, rtol=2e-2
     )
     torch.testing.assert_close(states, expected_states, atol=0, rtol=0)
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 reads strided betas in place")
+def test_kda_prefill_reads_betas_from_a_projection_column_slice() -> None:
+    """The model's betas are a column slice of its input projection; reading
+    them through their token stride matches a contiguous copy bit for bit."""
+    torch.manual_seed(37)
+    lengths = [700, 1, 130]
+    total_tokens = sum(lengths)
+    heads, dim, width = 12, 128, 6288
+    q = torch.randn(1, total_tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    projection = torch.randn(
+        1, total_tokens, width, device="cuda", dtype=torch.bfloat16
+    )
+    beta = projection[:, :, width - 16 : width - 16 + heads]
+    cu_seqlens_cpu = torch.tensor([0, *accumulate(lengths)], dtype=torch.int64)
+    args = (
+        q,
+        torch.randn_like(q),
+        torch.randn_like(q),
+        torch.randn_like(q),
+    )
+    params = (
+        torch.randn(heads, device="cuda", dtype=torch.float32) * 0.1 - 2.0,
+        torch.randn(heads, dim, device="cuda", dtype=torch.float32),
+    )
+    options = dict(
+        initial_state=torch.randn(
+            len(lengths), heads, dim, dim, device="cuda", dtype=torch.float32
+        ),
+        cu_seqlens=cu_seqlens_cpu.cuda(),
+        lower_bound=-5.0,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+    )
+    assert beta.stride(1) == width
+    strided = launch_kda_prefill(*args, beta, *params, **options)
+    packed = launch_kda_prefill(*args, beta.contiguous(), *params, **options)
+    assert torch.equal(strided[0], packed[0])
+    assert torch.equal(strided[1], packed[1])
+
+
 
 
 _KERNELS = [
