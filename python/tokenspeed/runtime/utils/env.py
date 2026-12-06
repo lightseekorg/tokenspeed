@@ -340,6 +340,9 @@ class Envs:
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
+    # Rank 0 appends a JSON line per EAGLE-Harness draft tree (depth, verify width,
+    # accept lengths, draft/verify GPU time) to this path (empty: off).
+    TOKENSPEED_EAGLE_HARNESS_ROUND_TRACE = EnvStr("")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports

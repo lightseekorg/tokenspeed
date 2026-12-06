@@ -90,6 +90,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.round_trace import (
+    RoundTrace,
+    TraceSlot,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -131,6 +135,7 @@ class _PendingRound:
     sampled: bool  # the round draws its children (planned depth)
     chained: bool  # the GPU launches its depths and finalize (DeviceChain)
     depth: int = 1  # last launched depth (host-launched rounds)
+    trace: TraceSlot | None = None  # its RoundTrace slot (None: no trace)
 
 
 class Eagle4(Eagle):
@@ -233,6 +238,10 @@ class EagleHarness(Eagle4):
             if interval > 0 and self.draft_model_runner.mapping.rank == 0
             else None
         )
+        # Rank 0's per-tree trace (TOKENSPEED_EAGLE_HARNESS_ROUND_TRACE; None: off), made by bind_tree.
+        self._trace: RoundTrace | None = None
+        # The trace slot of the round the next finish_round takes.
+        self._trace_slot: TraceSlot | None = None
 
     @override
     def bind_tree(self, tree_spec: TreeSpec) -> None:
@@ -260,6 +269,19 @@ class EagleHarness(Eagle4):
             self._chain = DeviceChain(max_bs, depth - 1, self.device)
         pool_nodes = max(1024, topk * topk * depth)
         self._allocate(max_bs, topk, depth, pool_nodes, max(64, topk * (depth + 1) + 1))
+        trace_path = envs.TOKENSPEED_EAGLE_HARNESS_ROUND_TRACE.get()
+        if trace_path and self.draft_model_runner.mapping.rank == 0:
+            if self.measurement is not None:
+                raise ValueError(
+                    "TOKENSPEED_EAGLE_HARNESS_ROUND_TRACE traces served rounds; "
+                    "exec mode 2 measures them"
+                )
+            self._trace = RoundTrace(
+                trace_path,
+                max_bs=max_bs,
+                padded=self.spec_num_tokens,
+                device=self.device,
+            )
         if self.harness.sampled_trees:
             if not eagle_harness_sampled_trees_available():
                 raise ValueError(
@@ -311,6 +333,9 @@ class EagleHarness(Eagle4):
         """Exec mode 2: every request commits the root alone, as the fixed
         token (the context grows by one token a round), or as an EOS once the
         batch has its rounds."""
+        if self._trace is not None and ctx.num_extends == 0:
+            # Inside the decode graph: the traced verify ends here.
+            self._trace.verify_end.record()
         measurement = self.measurement
         if measurement is None or ctx.num_extends > 0:
             return
@@ -522,6 +547,8 @@ class EagleHarness(Eagle4):
 
         # Depth 1: the root's K best children (head softmax, best first).
         top_p, top_tokens = logits_output.draft_topk
+        if self._trace is not None:
+            self._trace.accepted[:bs].copy_(draft_input.accept_lengths)
         if self.harness.sampled_trees:
             self._load_round_sampling(bs)
             self._sample_children(
@@ -583,19 +610,29 @@ class EagleHarness(Eagle4):
         stream and launch its round's depth 1 behind it: the forward's stream
         waits for the decode graph alone, so the verified-state commit, the
         outputs and the next forward's staging run beside the round."""
+        trace = self._trace if bs > 0 else None
         if self._chain is None or bs == 0:
+            if trace is not None:
+                trace.before_replay()
             graph.replay()
+            if trace is not None:
+                trace.after_replay(bs)
             return
         if self._launched_rows is not None:
             raise RuntimeError(
                 "EAGLE-Harness decode graph replayed before finish_round took "
                 "the round the last replay launched"
             )
-        self._open_round(bs, graph_bs, num_extends=0)
         stream, round_stream = torch.cuda.current_stream(), self._round_stream
         round_stream.wait_stream(stream)
         with torch.cuda.stream(round_stream):
+            if trace is not None:
+                trace.before_replay()
+        self._open_round(bs, graph_bs, num_extends=0)
+        with torch.cuda.stream(round_stream):
             graph.replay()
+            if trace is not None:
+                trace.after_replay(bs)
             self._target_done.record()
             # Its graph launches the rest of the round.
             self._depth_graphs[(graph_bs, 1)].replay()
@@ -634,7 +671,9 @@ class EagleHarness(Eagle4):
             graph_bs=graph_bs,
             sampled=self._round_sampled,
             chained=chained,
+            trace=self._trace_slot,
         )
+        self._trace_slot = None
         if launched is not None:
             return
         self._round_stream.wait_stream(pending.stream)
@@ -645,6 +684,8 @@ class EagleHarness(Eagle4):
                 # Its graph launches the rest of the round.
                 self._depth_graphs[(graph_bs, 1)].replay()
             else:
+                if pending.trace is not None:
+                    self._trace.start_depths(pending.trace)
                 # Depth 1 begins the round on the device; the policy always drafts it.
                 self._launch_depth(pending, 1)
                 self._advance(pending, pause_before_wait=True)
@@ -669,6 +710,13 @@ class EagleHarness(Eagle4):
                 line = self._round_stats.record(bs, width, num_extends > 0)
                 if line is not None:
                     logger.info(line)
+            if self._trace is not None:
+                self._trace_slot = self._trace.open_round(
+                    bs,
+                    self.round_depth(bs),
+                    num_extends > 0,
+                    replayed=graph_bs is not None,
+                )
         state = self._round
         if bs != self._live_rows:
             state["live_rows"].fill_(bs)
@@ -731,6 +779,19 @@ class EagleHarness(Eagle4):
                     self._finalize_graphs[(pending.graph_bs, pending.sampled)].replay()
                 else:
                     self._write_verify_tree(pending.bs, pending.sampled)
+        if pending.trace is not None:
+            policy = self.policy
+            with torch.cuda.stream(self._round_stream):
+                self._trace.complete_round(
+                    pending.trace,
+                    None if pending.chained else pending.depth,
+                    [
+                        policy.verify_num,
+                        policy.verify_count,
+                        policy.cumu_count,
+                        policy.last_depth,
+                    ],
+                )
         pending.stream.wait_stream(self._round_stream)
 
     def _advance(self, pending: _PendingRound, *, pause_before_wait: bool) -> None:

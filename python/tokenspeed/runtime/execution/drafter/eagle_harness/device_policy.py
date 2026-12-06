@@ -639,7 +639,8 @@ class DevicePolicy:
     Per-round outputs (device int32, valid once the step writing them ran):
     ``past_verify_num``; per depth ``widths``, ``cumu_starts``,
     ``work_sizes``, ``go`` (``[tree_depth + 1]``); ``cumu_count`` (pool size
-    after the round), ``verify_count``, ``verify_num``.
+    after the round), ``verify_count``, ``verify_num``, ``last_depth`` (the
+    depth whose decision stopped the round: the depths it drafted).
     """
 
     def __init__(
@@ -722,6 +723,7 @@ class DevicePolicy:
         self.cumu_count = self._state[_CUMU_COUNT : _CUMU_COUNT + 1]
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
+        self.last_depth = self._state[_LAST_DEPTH : _LAST_DEPTH + 1]
 
     def next_round(self, batch_size: int) -> None:
         """On the host before each round (its ``begin_round``) of

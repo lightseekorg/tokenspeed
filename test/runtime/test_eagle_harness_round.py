@@ -81,6 +81,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # noqa: E402
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.round_trace import (  # noqa: E402
+    summarize,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
@@ -821,6 +824,114 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
     assert stats.record(5, None, False) == (
         "EAGLE-Harness rounds 2: bs<=8 rule 1r/5q; bs<=512 prefill 1r/300q w3 1r/300q"
     )
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+@torch.inference_mode()
+def test_rank_0_traces_each_tree(tmp_path, graphs) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_ROUND_TRACE`` each tree's line, once
+    the next forward verified it, holds the depths the policy drafted (all
+    the host launched, and no fewer than the verify tree's deepest node
+    needs), the nodes it verifies (the verify tree's non-padding slots), the
+    next forward's accept lengths, and, behind a replayed decode graph, its
+    GPU time split, which the cycle bounds."""
+    root = str(tmp_path / "data")
+    _write_cost_data(root)
+    path = str(tmp_path / "trace.jsonl")
+    with envs.TOKENSPEED_EAGLE_HARNESS_ROUND_TRACE.override(path):
+        rounds = _rounds(root, late=None, forward_cycles=0, shape=_TREE)
+    trace = rounds.drafter._trace
+    if graphs:
+        rounds.capture((4, MAX_BS))
+    # A decode graph standing in for the target's: the verify, then its outputs.
+    decode = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(decode):
+        torch.cuda._sleep(_LAG_CYCLES)
+        trace.verify_end.record()
+        torch.cuda._sleep(_LAG_CYCLES // 4)
+    batch_sizes = [1, 4, 2, 8, 1, 3, 1, 1]
+    trees, accepted = [], []
+    for i, bs in enumerate(batch_sizes):
+        slots = rounds.draft(bs, random.Random(i))
+        accepted.append(trace.accepted[:bs].tolist())
+        if graphs:
+            rounds.drafter.replay_decode_graph(
+                decode, bs=bs, graph_bs=rounds.graph_bs(bs)
+            )
+        rounds.finish_round(bs)
+        rounds.drafter.complete_round()
+        trees.append(rounds.verify_tree(slots).cpu())
+    trace.close()
+    with open(path) as f:
+        lines = [json.loads(line) for line in f]
+    assert [line["round"] for line in lines] == list(range(len(batch_sizes) - 1))
+    for i, line in enumerate(lines):
+        tree = trees[i]
+        assert line["bs"] == batch_sizes[i] and line["padded"] == NODES
+        assert line["launched"] == line["depth"] and not line["prefill"]
+        assert 1 <= line["depth"] <= line["max_depth"] == STEPS - 1
+        assert max(max(_depths(row[NODES:])) for row in tree) <= line["depth"] + 1
+        for row in tree:
+            assert line["verify"] == 1 + int((row[NODES + 1 :] >= 0).sum())
+        assert line["verify"] <= line["verify_count"] <= line["pool"]
+        assert line["accept"] == accepted[i + 1]
+        if graphs:
+            parts = [line[k] for k in ("verify_ms", "draft0_ms", "depths_ms")]
+            assert min(parts) > 0 and sum(parts) <= line["cycle_ms"] * 1.01
+        else:
+            assert line["cycle_ms"] is None
+    summary = summarize(lines)
+    assert summary["trees"] == len(lines) == summary["launched_eq_depth"]
+    assert sum(summary["steps_pct"].values()) == pytest.approx(100.0, abs=0.5)
+    assert ("ms" in summary) == graphs
+
+
+def test_summarize_reads_distributions_and_the_time_split() -> None:
+    """``summarize`` keeps the decode trees, buckets verify widths by powers
+    of two with each bucket's accept length, counts draft forwards as
+    ``depth + 1``, and splits the timed cycles' mean."""
+
+    def line(depth, verify, accept, ms=None, prefill=False):
+        verify_ms, draft0_ms, depths_ms, cycle_ms = ms or (None,) * 4
+        return dict(
+            round=0,
+            bs=len(accept),
+            prefill=prefill,
+            depth=depth,
+            launched=depth,
+            max_depth=11,
+            verify=verify,
+            verify_count=verify,
+            pool=64,
+            padded=32,
+            accept=accept,
+            verify_ms=verify_ms,
+            draft0_ms=draft0_ms,
+            depths_ms=depths_ms,
+            cycle_ms=cycle_ms,
+        )
+
+    summary = summarize(
+        [
+            line(3, 8, [2], (10.0, 0.5, 1.0, 12.0)),
+            line(5, 12, [4, 6], (11.0, 0.5, 2.0, 14.5)),
+            line(11, 32, [6]),
+            line(11, 32, [1], prefill=True),
+        ]
+    )
+    assert summary["trees"] == 3 and summary["timed"] == 2
+    assert summary["accept_mean"] == pytest.approx(13 / 3, abs=1e-3)
+    assert summary["steps_pct"] == {4: 33.3, 6: 33.3, 12: 33.3}
+    assert summary["verify_bucket_pct"] == {8: 33.3, 16: 33.3, 32: 33.3}
+    assert summary["verify_bucket_accept"] == {8: 2.0, 16: 5.0, 32: 6.0}
+    assert summary["ms"] == {
+        "verify_ms": 10.5,
+        "draft0_ms": 0.5,
+        "depths_ms": 1.5,
+        "cycle_ms": 13.25,
+        "other_ms": 0.75,
+    }
+    assert summary["depths_ms_by_steps"] == {4: 1.0, 6: 2.0}
 
 
 if __name__ == "__main__":
