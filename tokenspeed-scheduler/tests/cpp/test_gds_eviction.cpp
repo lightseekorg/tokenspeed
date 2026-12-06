@@ -1248,6 +1248,53 @@ TEST_F(GdsWriteBack, HostOnlyPressureUsesTheSameLogicalRetentionDecision) {
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), before.watermark);
 }
 
+TEST_F(GdsWriteBack, WholeHostLandingRollsBackAndRetriesWithSharedCheckpointHistory) {
+    const Point shorter{16}, longer{24};
+    Publish(shorter);
+    Publish(longer);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    for (const auto& hash : longer.hashes) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, std::nullopt);
+    }
+    // The first page is the only Host copy required by both checkpoints.
+    // Pin the State blocks so an oversized landing cannot sacrifice either point.
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{longer.hashes.front()}};
+    auto location = store.LocationOf(device, 0, first);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *location,
+                                                           &CacheEvictor::DeviceEvictionStats::admission, nullptr));
+    for (const Point* point : {&shorter, &longer}) {
+        auto state = cache.GroupPrefixIndex(1).Find(device, {.group_id = 1, .content_hash = point->Hash()});
+        ASSERT_TRUE(state);
+        pins.push_back(std::move(state));
+    }
+    while (host.NumEmptyLcmBlocks()) pins.push_back(host.AcquireBlock(0));
+
+    std::vector<std::uint32_t> groups(longer.hashes.size(), 0);
+    std::vector<std::int32_t> buckets(groups.size(), 0);
+    auto rejected = cache.Host().AcquireHostLanding(groups, buckets);
+    EXPECT_EQ(rejected.stats.allocated, 0u);
+    for (const auto& hash : longer.hashes)
+        EXPECT_TRUE(cache.Host().ContainsHostCachedBlock({.group_id = 0, .content_hash = ContentHash{hash}}));
+
+    groups.pop_back();
+    buckets.pop_back();
+    auto accepted = cache.Host().AcquireHostLanding(groups, buckets);
+    ASSERT_EQ(accepted.stats.allocated, groups.size());
+    for (std::size_t i = 0; i < longer.hashes.size(); ++i)
+        EXPECT_EQ(cache.Host().ContainsHostCachedBlock({.group_id = 0, .content_hash = ContentHash{longer.hashes[i]}}),
+                  i == 0);
+    for (const Point* point : {&shorter, &longer}) {
+        CheckIndexedRoute(cache, *point);
+        EXPECT_EQ(cache.Prober().ProbePrefix(point->hashes).host.num_common_tokens,
+                  static_cast<std::int32_t>(point->tokens.size()));
+    }
+    EXPECT_EQ(cache.GdsStats().logical_evictions, 0u);
+    EXPECT_EQ(cache.GdsStats().logical_rejections, 0u);
+    EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
+}
+
 TEST_F(GdsWriteBack, FailedJointPlanLeavesResidencyAndWatermarksUntouched) {
     Point point{19};
     Publish(point);

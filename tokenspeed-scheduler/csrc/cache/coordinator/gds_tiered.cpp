@@ -741,17 +741,21 @@ private:
         auto coverage = Cover();
         // A copy unused by the selected legal routes is a placement victim,
         // irrespective of its old aged rank. Recheck after every logical drop.
+        std::vector<RecoveryIndex::View::Change> changes;
         for (;;) {
             for (std::size_t c = 0; c < components_[1].size(); ++c) {
                 if (work_.removed[1].contains(c)) continue;
                 const auto p = components_[1][c].position;
                 if (p && coverage->counts->users[1][*p] != 0) continue;
-                Remove(1, c);
-                // No selected surviving route uses this copy. Keep its coverage
-                // across successful rows while still updating the route overlay.
-                work_.coverage = coverage;
-                if (Fits(1)) return true;
+                if (auto change = RecordRemoval(1, c)) changes.push_back(*change);
+                if (Fits(1)) break;
             }
+            // These copies have no surviving route users. Refresh their shared
+            // checkpoints together before choosing a Disk substitute or a logical loss.
+            ApplyChanges(changes);
+            changes.clear();
+            work_.coverage = coverage;
+            if (Fits(1)) return true;
             // Replacing an eligible Host key with the same published Disk
             // key leaves Host-or-Disk coverage unchanged. Price the added
             // reads on selected routes from their shared consumer counts;

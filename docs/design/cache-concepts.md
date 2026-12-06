@@ -3884,8 +3884,12 @@ Host placement builds coverage before a pressure trial's snapshot, so a
 rejected trial restores the same coverage rather than rebuilding it for the
 next demand. Demand alone does not change coverage; residency and survivor
 changes still invalidate it, except that removing a Host copy unused by every
-selected surviving route preserves that coverage. The route overlay still
-records the removal; subsequent rows reuse the unchanged selected paths.
+selected surviving route preserves that coverage. The planner charges each
+unused Host copy to its physical group and bucket in candidate order. It
+updates the route overlay once for the selected copies before returning a
+successful allocation or considering a Disk substitute or logical eviction.
+Shared checkpoints are resolved once per batch. The same trial owns both the
+capacity and route changes, including their rollback.
 Device removal, logical loss and Disk-backed replacement retain their normal
 coverage invalidation. Free capacity needs no snapshot. Without a Disk
 pool, placement skips the clean-copy scan entirely. Within one Host plan, a
