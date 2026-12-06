@@ -1640,20 +1640,25 @@ Algorithm:
 ### gfx950 DSA decode top-k across workgroups
 
 `_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k of up to
-32 query rows (72 for a top-2048, as MTP verify batches reach) with two
-kernels that spread each row over many workgroups;
-larger batches, prefill and decode logits of at most 16384 columns keep one
-workgroup per row. The second launch costs ~1.8 us, so the split pays off only
-on rows past ~9K candidates (~12K from 16 rows); on short rows it is 0.5-2 us
-slower, and rows of at most `topk` candidates take ~4.2 us instead of ~2.4 us.
+32 query rows (72 for a top-2048, as MTP verify batches reach) with
+workgroups that spread each row; larger batches, prefill and decode logits of
+at most 16384 columns keep one workgroup per row. Below 12 rows it runs two
+kernels (`_dsa_multi_cta_histogram_kernel`, `_dsa_multi_cta_select_kernel`,
+below); from 12 rows one (`_dsa_sampled_multi_cta_topk_kernel`, next
+section), which reads the logits once. The row count is a measured
+crossover: at 4-8 rows the two kernels are faster, since the single kernel's
+fixed latency outweighs a read of the logits; at 12 rows the two tie on real
+GLM-5.3 logits and the single kernel wins on logits crowded like the decode
+traces'; from 16 rows the single kernel is faster.
 
 #### Contract
 
 - Inputs and outputs are the one-workgroup top-k's: FP32 logits
   `[rows, pages * page_size]` whose rows start 16-byte aligned (otherwise the
   one-workgroup kernel runs), and each row's global KV slots in any order,
-  padded with -1 past its length. Exact ties at the k-th value take any of the
-  tied keys.
+  padded with -1 past its length. Exact ties at the k-th value take tied keys
+  in the two-kernel version's listing order (below); where it lists past a
+  tile's chunk, in atomic arrival order.
 - Batch rows and row lengths are runtime values. Rows 1-8 use 2048-column
   workgroups and rows 9-72 4096-column ones, each one compiled variant. From
   36 to 72 rows a top-2048 over 100K-250K keys runs faster split than one
@@ -1662,7 +1667,7 @@ slower, and rows of at most `topk` candidates take ~4.2 us instead of ~2.4 us.
 - A per-stream workspace holds each row's histogram and counters and is back
   to zero after every call, so graph replays reuse it.
 
-#### Algorithm
+#### Two kernels (1-11 rows)
 
 A row's workgroup `t` of `n` takes every `n`-th run of 64 columns, so keys
 crowded into a few runs spread evenly. The histogram kernel counts the
@@ -1683,6 +1688,64 @@ listed keys with system-scope loads, counts their next 12 bits in LDS, and
 either ranks the few keys sharing the resulting 24-bit prefix in LDS or
 counts their last 8 bits, then emits the rest of the row's top-k and zeroes
 the row's histogram and counters.
+
+#### One sampled kernel (12-72 rows)
+
+`_dsa_sampled_multi_cta_topk_kernel` reads the logits once and takes no
+per-key atomics. Its per-call scratch is a list of 8192 keys and slots a row
+(64 KiB), against ~10 bytes a row per logits column for the two kernels.
+
+1. **Sizing.** Each of `CUs` CTAs (one a CU) reads the batch's row lengths,
+   sets tiles per CTA to the batch's 4096-key tiles over the CTAs (at least
+   2), and gives a row CTAs in proportion to its tiles, so the CTAs of 100K
+   and 280K rows end together. Each XCD takes an equal, contiguous range of
+   the batch's CTAs, so a row's CTAs share an L2 and every XCD works however
+   few CTAs the batch needs.
+2. **Sampled bound.** Each CTA of a row longer than the list (8192 keys)
+   reads the same sample, 8-key runs every 128 keys, and takes the largest
+   key sharing the 24-bit prefix of its rank-256 smallest key with two
+   12-bit LDS histograms. Past 131K keys the stride doubles to 256 and the
+   rank halves to 128, so the first 8192 sampled keys stay in registers;
+   past 262K keys the rest of the sample streams through each histogram in
+   batches of 8192. About 4096 of the row's keys lie at or below the bound:
+   2826-5270 on 8992 real GLM-5.3 decode rows of 186K-910K keys from every
+   indexer layer (natural text and random-word prompts). The rank must stay
+   large because a row's top keys cluster in position (recent tokens,
+   repeated passages): doubling the stride without a cap, so a fixed-size
+   sample takes ever fewer runs, kept fewer than topk keys on 0.4-1.8% of
+   186K-246K-key rows with 4096 keys in 16-key runs, and on 5.6% of
+   524K-910K-key rows with 8192 keys in 8-key runs. Each such row costs
+   whole-row radix passes, which outweighed the kernel's gain end to end. Its
+   first tile loads meanwhile.
+3. **Listing.** A CTA streams its tiles (one prefetched), ranks the keys at
+   or below the bound with one block scan and lists them with their
+   positions in LDS (past 4095, directly to the row's list). No tile waits on
+   a gather: once the tiles are done, one atomic reserves the CTA's places in
+   the row's list and one block-table gather maps its positions to slots.
+   The arrival atomic also sums the listed counts.
+4. **Selection.** The last CTA to arrive loads the row's list (system-scope
+   loads past the caches) and finds the k-th smallest key with 12-bit radix
+   passes whose digits start at the keys' highest differing bit, so the
+   crowded candidates spread over the histogram; once at most 64 keys share
+   the bits found so far they rank themselves in LDS. It emits the keys below
+   the threshold and the tied ones that fit, and re-zeroes the counters.
+
+Recovery, each in its own function:
+
+- **Bound off the row** (fewer than `topk` keys listed, or more than the
+  list holds): the last CTA runs 12/12/8-bit radix passes over the whole row
+  (`_select_multi_cta_row`).
+- **Excess ties** (`_emit_ties_in_listing_order`): the tied keys the two
+  kernels pick, so a row selects alike on both sides of the 12-row
+  threshold. They list a row's keys in the threshold's top-12-bit bucket by
+  tiles of 64-key runs (a tile every n-th run), each tile its first chunk at
+  its slots and the rest in an overflow list (taken here in tile order), and
+  visit them in one compacted list or in groups of 16 tiles' chunks, then the
+  overflow lists, each list in the rank order of its 4-key vectors. One read
+  over those tiles records both orders for the tied keys and picks the
+  first; rows with 4096 or more ties pick by three more radix reads. Real
+  GLM-5.3 decode rows tie across the k-th place at 0.14% (8 of 5600 rows), so
+  the extra read is rare.
 
 ### gfx950 DSA prefill top-k
 

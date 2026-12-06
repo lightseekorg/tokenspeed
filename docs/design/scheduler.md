@@ -446,13 +446,19 @@ shares its forward with waiting bootstrapped prompts that fit whole: they
 fill the budget it leaves and, with `prefill_chunk_yield_tokens` N
 (`--prefill-chunk-yield-tokens`, opt-in), it first gives way to them. Once per
 round, `wholePromptsAfter` probes up to eight `Submitted` candidates (for a
-new prompt's chunk, only those behind it) the way admission would. A
-candidate qualifies when its first chunk could complete it: no eviction store
-pending on its prefix, no junction cut, no in-forward checkpoint spanned from
-inside a page, and — beside a resident chunk on a model with State groups,
-with prefix caching — no page shared with what that chunk's admission is
-about to publish (its probe would be stale). What it takes is counted past its hit, replay
-included: a 100k-token prompt with 1k uncached tokens takes 1k. With N > 0,
+new prompt's chunk, only those behind it). With chunk yield enabled, a
+candidate whose confirmed peer Host prefix is still held can use its published
+end to estimate the input tokens, replay included, when they fit the yield
+budget. Other candidates use prefix matching, which screens out a pending
+eviction store that would extend the prefix or a junction that would cut the
+first chunk short. Both estimates exclude a chunk that would span an in-forward
+checkpoint from inside a page. With State groups and prefix caching, both also
+exclude a candidate whose first missing KV page the resident is about to publish.
+After the holder's chunk, complete-only Device admission matches every carried
+prompt against the current cache and checks capacity. For a candidate sized
+from its published end, this is where pending stores and junctions can prevent
+it from running, leaving some of the yielded budget unused. A 100k-token prompt
+with 1k input tokens left, including replay, needs 1k tokens of budget. With N > 0,
 `carriedPrompts` keeps those of at most N tokens in FIFO order while together
 they fit N, the batch, the free request slots and, with `max_kv_page_num`, the
 page budget. The chunk then ends on the last page (with aligned State

@@ -144,11 +144,12 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy verification can use DP-local graphs without adaptive
-verification. Sampled adaptive verification retains the prerequisites and
-options described earlier. `--enable-dp-local-cuda-graph` doesn't enable
-adaptive verification by itself. Validate correctness and performance on the
-intended workload and hardware.
+Fixed-width greedy verification and fixed-width Sonic sampled verification
+(`--sampling-backend sonic --enable-speculative-sampling`) can use the flag
+without adaptive verification. Sampled adaptive verification uses the existing
+requirements above, including recorded proposals and the per-request sampling
+stream. The flag does not enable adaptive verification by itself. Validate
+correctness and performance on the intended workload and hardware.
 
 ## Capture and startup overhead
 
