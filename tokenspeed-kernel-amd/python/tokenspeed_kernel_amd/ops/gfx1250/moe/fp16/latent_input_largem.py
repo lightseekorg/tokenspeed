@@ -36,6 +36,10 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16._common import (
     _is_packed_projection_view,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (
+    _decode_config,
+    _launch_decode,
+)
 
 _HIDDEN = 7168
 _ROUTER_N = 896
@@ -58,6 +62,10 @@ _SMALL_TILE_M = 128
 _SMALL_GROUP_M = 8
 _N_SLICES = 24
 _NUM_CUS = 256
+# Up to this many rows past the last whole round of cluster tiles go to the
+# decode kernels, which take them in 17-34 us; one more round of cluster
+# tiles costs 57-84 us (3072 tokens: 143.2 -> 115.9 us, 8480: 339.5 -> 280.3).
+_DECODE_TAIL_MAX = 640
 # MI450 places consecutive workgroups on its eight XCDs in turn.
 _NUM_XCDS = 8
 
@@ -537,6 +545,8 @@ def launch_gluon_latent_input_largem_gfx1250(
         hidden_states: Contiguous BF16 activation shaped ``[tokens, 7168]``.
             Any positive ``tokens`` works; a partial final row tile is
             masked. Automatic dispatch uses this kernel from 641 tokens.
+            The decode kernels project up to ``_DECODE_TAIL_MAX`` rows past
+            the last whole round of cluster tiles.
         router_weight: Packed weight view shaped ``[896, 7168]``.
         routed_down_weight: Packed weight view shaped ``[3584, 7168]``.
         shared_gate_up_weight: Packed weight view shaped ``[1536, 7168]``.
@@ -583,17 +593,46 @@ def launch_gluon_latent_input_largem_gfx1250(
         # One short wave: a per-K-tile cluster barrier costs more than the
         # multicast saves.
         cluster, tile_m, group_m = (1, 1), _SMALL_TILE_M, _SMALL_GROUP_M
+        tail = 0
     else:
         cluster, tile_m, group_m = _CLUSTER, _TILE_M, _GROUP_M
-    return _launch_largem(
-        hidden_states,
+        tail = _decode_tail(tokens)
+    device = hidden_states.device
+    outputs = (
+        torch.empty((tokens, _ROUTER_N), dtype=torch.float32, device=device),
+        torch.empty((tokens, _LATENT_N), dtype=torch.bfloat16, device=device),
+        torch.empty((tokens, _SHARED_N), dtype=torch.bfloat16, device=device),
+    )
+    lead = tokens - tail
+    _launch_largem(
+        hidden_states[:lead],
         packed_weight,
         beta,
         linear_beta,
+        tuple(output[:lead] for output in outputs),
         cluster=cluster,
         tile_m=tile_m,
         group_m=group_m,
     )
+    if tail:
+        _launch_decode(
+            hidden_states[lead:],
+            packed_weight,
+            beta,
+            linear_beta,
+            _decode_config(tail),
+            tuple(output[lead:] for output in outputs),
+        )
+    return outputs
+
+
+def _decode_tail(tokens: int) -> int:
+    """Return the rows past the last whole round of cluster tiles when the
+    decode kernels should take them, else 0."""
+    rounds = triton.cdiv(triton.cdiv(tokens, _TILE_M) * _N_SLICES, _NUM_CUS)
+    lead = (rounds - 1) * _NUM_CUS // _N_SLICES * _TILE_M
+    tail = tokens - lead
+    return tail if lead and tail <= _DECODE_TAIL_MAX else 0
 
 
 def _launch_largem(
@@ -601,16 +640,14 @@ def _launch_largem(
     packed_weight: torch.Tensor,
     beta: float,
     linear_beta: float | None,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     *,
     cluster: tuple[int, int],
     tile_m: int,
     group_m: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> None:
     tokens = hidden_states.shape[0]
-    device = hidden_states.device
-    router_out = torch.empty((tokens, _ROUTER_N), dtype=torch.float32, device=device)
-    routed_out = torch.empty((tokens, _LATENT_N), dtype=torch.bfloat16, device=device)
-    shared_out = torch.empty((tokens, _SHARED_N), dtype=torch.bfloat16, device=device)
+    router_out, routed_out, shared_out = outputs
 
     cta_m, cta_n = cluster
     panel_n = cta_n * _HALF_N
@@ -646,7 +683,6 @@ def _launch_largem(
         waves_per_eu=2,
         num_ctas=cta_m * cta_n,
     )
-    return router_out, routed_out, shared_out
 
 
 __all__ = ["launch_gluon_latent_input_largem_gfx1250"]

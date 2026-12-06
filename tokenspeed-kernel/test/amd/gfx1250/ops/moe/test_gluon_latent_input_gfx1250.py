@@ -38,6 +38,10 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (  # 
     gluon_latent_input_decode_nosplit_gfx1250,
     launch_gluon_latent_input_decode_gfx1250,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_largem import (  # noqa: E402
+    _decode_tail,
+    launch_gluon_latent_input_largem_gfx1250,
+)
 
 HIDDEN = 7168
 WIDTHS = (896, 3584, 1536)
@@ -134,8 +138,10 @@ def test_decode_replays_in_a_graph() -> None:
 
 # 848 and 2000 leave a partial 128- and 256-row tile, so they exercise the
 # clamped load descriptor and the clipped store that whole tiles never reach;
-# 1280 and 1281 straddle the change from 128-row to 256-row tiles.
-@pytest.mark.parametrize("tokens", [848, 1280, 1281, 2000, 8192])
+# 1280 and 1281 straddle the change from 128-row to 256-row tiles; 2561, 3072
+# and 5632 leave 1, 512 and 256 rows past whole rounds of cluster tiles, which
+# the decode kernels take.
+@pytest.mark.parametrize("tokens", [848, 1280, 1281, 2000, 2561, 3072, 5632, 8192])
 def test_prefill_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -143,6 +149,43 @@ def test_prefill_matches_reference(tokens: int) -> None:
     assert got[0].dtype == torch.float32
     for output, reference in zip(got, _reference(hidden, views), strict=True):
         torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "tail"),
+    [
+        (1281, 0),
+        (2560, 0),
+        (2561, 1),
+        (3072, 512),
+        (3200, 640),
+        (3201, 0),
+        (5376, 0),
+        (5632, 256),
+        (8192, 0),
+        (8480, 288),
+    ],
+)
+def test_prefill_tail_past_whole_rounds_of_cluster_tiles(tokens, tail) -> None:
+    """2560, 5376 and 8192 rows are the most whole 256-row tiles (24 CTAs
+    each) that one, two and three rounds over the 256 CUs hold; up to 640
+    rows past them go to the decode kernels, more take another round."""
+    assert _decode_tail(tokens) == tail
+
+
+def test_prefill_tail_rows_come_from_the_decode_kernels() -> None:
+    packed, views = _weights()
+    hidden = torch.randn(3072, HIDDEN, dtype=torch.bfloat16, device="cuda")
+
+    def launch(fn, rows):
+        return fn(rows, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP)
+
+    got = launch(launch_gluon_latent_input_largem_gfx1250, hidden)
+    lead = launch(launch_gluon_latent_input_largem_gfx1250, hidden[:2560])
+    tail = launch(launch_gluon_latent_input_decode_gfx1250, hidden[2560:])
+    for output, head, rest in zip(got, lead, tail, strict=True):
+        torch.testing.assert_close(output[:2560], head, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(output[2560:], rest, atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize(
