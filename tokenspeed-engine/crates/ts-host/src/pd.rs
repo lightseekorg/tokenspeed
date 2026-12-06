@@ -296,10 +296,21 @@ impl Outbox {
 
 #[pymethods]
 impl Outbox {
-    /// The plan's remote stream may go out once its device prerequisites (`fences`)
-    /// complete. When `fences` is non-empty on a Decode rank, the forward thread
-    /// queues fence synchronization and manifest handover to an ordered worker
-    /// thread so it never stalls `ts-forward`.
+    /// Hand off the plan's remote stream once its device prerequisites (`fences`)
+    /// complete.
+    ///
+    /// When `fences` is non-empty on a Decode rank, the forward thread queues
+    /// fence synchronization and manifest handover to an ordered worker thread
+    /// (`ts-pd-handoff`) so it never stalls `ts-forward`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `ValueError` if only one of `device_type` / `device_index` is
+    /// provided. Returns a `RuntimeError` if the outbox is not attached to a PD
+    /// peer, if non-empty `fences` are supplied on a Prefill rank, if taking or
+    /// handing over the staged stream fails (for example no staged work or a
+    /// mixed/invalid batch), if spawning the `ts-pd-handoff` worker thread
+    /// fails, or if the worker queue has already stopped.
     #[pyo3(signature = (fences, device_type=None, device_index=None))]
     fn remote_stream_ready(
         &self,
