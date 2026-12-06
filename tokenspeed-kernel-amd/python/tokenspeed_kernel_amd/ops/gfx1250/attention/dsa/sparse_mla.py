@@ -1854,6 +1854,7 @@ def _dsa_split_topk_select_kernel(
     out,
     lens_out,
     logits_stride: tl.int64,
+    width,
     out_stride: gl.constexpr,
     block_table_cols: gl.constexpr,
     page_size: gl.constexpr,
@@ -1896,40 +1897,19 @@ def _dsa_split_topk_select_kernel(
     req, start, length = _split_topk_row(
         row, row_starts, row_ends, q_len_per_req, IS_DECODE
     )
-    row_out = out + row * out_stride
-    if length <= topk:
-        if program == 0:
-            output_offsets = gl.arange(0, topk, layout=output_layout)
-            valid = output_offsets < length
-            slots = _split_topk_slots(
-                block_table,
-                req,
-                start + output_offsets.to(gl.int32),
-                valid,
-                block_table_cols,
-                page_size,
-                IS_DECODE,
-            )
-            gl.store(row_out + output_offsets, gl.where(valid, slots, -1))
-            gl.store(lens_out + row, length)
-        return
-    tile_start = program * BLOCK_N
-    if tile_start >= length:
-        return
-    if program == 0:
-        gl.store(lens_out + row, gl.full([], topk, gl.int32))
-
-    # The tile, its pages, and the row histogram load together: the selection
+    # The tile, its pages, and the row histogram load together, within the
+    # ``width``-column buffer row and beside the row's length: the selection
     # is a chain of dependent round trips, so each one it skips counts.
+    tile_start = program * BLOCK_N
     row_logits = logits + row * logits_stride + start
-    offsets, values, valid = _load_split_tile(
-        row_logits, tile_start, length, value_layout, BLOCK_N
+    offsets, values, buffered = _load_split_tile(
+        row_logits, tile_start, width - start, value_layout, BLOCK_N
     )
     slots = _split_topk_slots(
         block_table,
         req,
         start + offsets.to(gl.int32),
-        valid,
+        buffered,
         block_table_cols,
         page_size,
         IS_DECODE,
@@ -1937,6 +1917,29 @@ def _dsa_split_topk_select_kernel(
     row_workspace = workspace + row * WORKSPACE_STRIDE
     bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
     counts = gl.load(row_workspace + bucket_offsets, cache_modifier=".cg")
+    row_out = out + row * out_stride
+    if length <= topk:
+        if program == 0:
+            output_offsets = gl.arange(0, topk, layout=output_layout)
+            output_valid = output_offsets < length
+            output_slots = _split_topk_slots(
+                block_table,
+                req,
+                start + output_offsets.to(gl.int32),
+                output_valid,
+                block_table_cols,
+                page_size,
+                IS_DECODE,
+            )
+            gl.store(row_out + output_offsets, gl.where(output_valid, output_slots, -1))
+            gl.store(lens_out + row, length)
+        return
+    if tile_start >= length:
+        return
+    if program == 0:
+        gl.store(lens_out + row, gl.full([], topk, gl.int32))
+
+    valid = offsets < length
     bucket, count_greater, bucket_count = _select_bucket(
         counts, gl.full([], topk, gl.int32), bucket_offsets, group_layout
     )
@@ -3109,6 +3112,7 @@ def _dsa_split_topk(
         out,
         lens_out,
         logits.stride(0),
+        cols,
         out.stride(0),
         block_table_cols,
         page_size=int(page_size),
