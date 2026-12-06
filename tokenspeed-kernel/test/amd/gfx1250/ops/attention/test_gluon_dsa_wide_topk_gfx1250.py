@@ -131,10 +131,42 @@ def test_wide_topk_resolves_ties_to_the_lowest_columns():
         assert torch.equal(torch.sort(out[row]).values, want)
 
 
+def test_wide_topk_counts_every_bucket_when_the_sample_misleads():
+    """The first pass counts only the buckets its sampled runs of keys place
+    around the threshold; rows whose high scores the runs miss, or whose runs
+    hold only the highest scores, still select exactly."""
+    columns, topk = 100000, 2048
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    logits = torch.rand(4, columns, device="cuda", generator=gen) * 0.1
+    # Between the first two sampled runs, every top score.
+    logits[0, 5000:30000] += 1.0
+    # Low everywhere but in the runs.
+    runs = int(sparse_mla._SAMPLE_RUNS)
+    run = int(sparse_mla._SAMPLE_N)
+    stride = ((columns - run) // (runs - 1)) & -4
+    for index in range(runs):
+        logits[1, index * stride : index * stride + run] += 5.0
+    # Ties across the whole row.
+    logits[2] = 1.0
+    # Scores rising along the row, so each run sees one level.
+    logits[3] = torch.arange(columns, device="cuda") / columns
+    starts = torch.zeros(4, device="cuda", dtype=torch.int32)
+    ends = torch.full((4,), columns, device="cuda", dtype=torch.int32)
+    out, lens = sparse_mla.gluon_dsa_logical_topk_gfx1250(
+        logits, starts, ends, topk=topk, out=None, lens_out=None
+    )
+    want = _reference_sets(logits, starts, ends, topk)
+    for row in range(4):
+        assert int(lens[row]) == topk
+        assert torch.equal(torch.sort(out[row]).values, want[row])
+    sixteen, _ = _launch(logits, starts, ends, topk, block_n=4096, num_warps=16)
+    assert torch.equal(out, sixteen)
+
+
 @pytest.mark.parametrize("topk", [512, 1024, 2048])
 def test_wide_topk_keeps_the_sixteen_warp_selection_order(topk):
-    """The wide plan's warps and tiles change neither the selection nor the
-    order it is written in."""
+    """The wide plan's warps, tiles and sampled first pass change neither the
+    selection nor the order it is written in."""
     logits, starts, ends = _bounded_rows(5, 131072, seed=topk)
     out, lens = sparse_mla.gluon_dsa_logical_topk_gfx1250(
         logits, starts, ends, topk=topk, out=None, lens_out=None
