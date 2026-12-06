@@ -666,6 +666,28 @@ class MLAMetadataBackend(PagedMLABackend):
             self._refresh_dcp_metadata(bs)
         self.forward_decode_metadata = metadata
 
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self._expands_block or self._dcp_active:
+            return None
+        return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        # The q_len_per_req of _decode_views' unexpanded metadata.
+        return self.spec_num_tokens if self._dcp_causal_block else self.verify_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        del seq_lens
+        # The router filled seq_lens_buf (floored) and the page table through
+        # decode_buffer_targets.
+        metadata = self._decode_views(bs)
+        metadata.num_extends = num_extends
+        self.forward_decode_metadata = metadata
+
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
