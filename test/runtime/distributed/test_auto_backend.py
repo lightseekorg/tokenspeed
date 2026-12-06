@@ -208,18 +208,17 @@ def test_prepared_group_stages_ordinary_all_reduces_up_to_its_capacity(monkeypat
     monkeypatch.setattr(
         iris_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
     )
-    monkeypatch.setattr(
-        backend,
-        "_create",
-        lambda group, dtype, staged, producer: backend.install(
-            group,
-            SimpleNamespace(
-                staged_max_numel=staged,
-                producer_direct_max_numel=producer,
-                dtype=dtype,
-            ),
-        ),
-    )
+
+    def create(requested_group, dtype, staged_numel, producer_numel):
+        state = SimpleNamespace(
+            staged_max_numel=staged_numel,
+            producer_direct_max_numel=producer_numel,
+            dtype=dtype,
+        )
+        backend.install(requested_group, state)
+        return state
+
+    monkeypatch.setattr(backend, "_create", create)
     assert backend.prepare_all_reduce_buffers(
         group,
         staged_max_numel=staged,
