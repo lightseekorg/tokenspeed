@@ -106,7 +106,7 @@ in microseconds per call, on a 212-SM GPU with eight ranks over two nodes, 12
 heads per rank, the decode-sized 512-row mailbox, and CUDA graphs of
 back-to-back calls.
 
-**Table 1.** Streamed merge, 212-SM GPU.
+**Table 1.** Streamed merge, 212-SM GPU
 
 | rows | merge | dispatch, all-to-all, combine |
 |-----:|-----:|-----:|
@@ -118,7 +118,7 @@ back-to-back calls.
 Table 2 gives decode-sized calls on GB300, eight ranks over two nodes, 12 heads
 per rank, CUDA graphs of back-to-back calls, in microseconds per call.
 
-**Table 2.** Decode-sized tail, GB300.
+**Table 2.** Decode-sized tail, GB300
 
 | rows | tail | dispatch, LL all-to-all, combine, projection | with NCCL |
 |-----:|-----:|-----:|-----:|
