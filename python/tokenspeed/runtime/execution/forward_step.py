@@ -571,7 +571,7 @@ class ForwardStepRunner:
         )
         if torch.device(self.device).type == "cuda" and whole_batches:
             # Imported here: layers.moe imports this module (latent.py). The
-            # pair is state of the DeepGEMM MegaMoE solution, not a kernel op.
+            # pair is shared MegaMoE staging state, not a kernel op.
             # Hooks on a registered kernel (plan["warmup"]) are reached through
             # a MoE layer's plan, and the runner holds no MoE layer; the pair
             # is one buffer for every MegaMoE layer, target and drafter alike.

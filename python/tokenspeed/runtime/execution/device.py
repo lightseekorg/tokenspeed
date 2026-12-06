@@ -174,6 +174,11 @@ from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
 from tokenspeed.runtime.cache.transfer.observations import (
     cache_observation_capacity_from_env,
 )
+from tokenspeed.runtime.distributed.comm_backend.registry import (
+    CommLifecycleOwner,
+    comm_lifecycle_owners,
+    unregister_comm_lifecycle_owner,
+)
 from tokenspeed.runtime.distributed.cuda_stack import (
     restore_cuda_stack,
     trim_cuda_stack,
@@ -218,6 +223,43 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
     from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
     from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+def _any_rank(flag: bool) -> bool:
+    """Agree on a lifecycle transition even on ranks without local workspaces."""
+    if not torch.distributed.is_initialized():
+        return flag
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    world = tuple(range(torch.distributed.get_world_size()))
+    process_group_manager.init_process_group(world, backend="gloo")
+    group = process_group_manager.get_process_group("gloo", world)
+    value = torch.tensor(int(flag), device="cpu")
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
+    return bool(value.item())
+
+
+def _collect_lifecycle_error(
+    action: Callable[[], None], errors: list[Exception]
+) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        errors.append(exc)
+
+
+def _raise_lifecycle_errors(
+    phase: str, errors: list[Exception], any_failed: bool
+) -> None:
+    if not any_failed:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup(f"communication lifecycle {phase} failed", errors)
+    raise RuntimeError(f"peer rank failed during communication lifecycle {phase}")
 
 
 @dataclass(frozen=True)
@@ -478,7 +520,9 @@ class DeviceHandle:
         # distributed init set: torch starts every new thread on device 0.
         self._forward_device = _thread_device(executor.device)
         self._awake_cuda_stack_limit: int | None = None
+        self._released_comm_owners: tuple[CommLifecycleOwner, ...] = ()
         self._released_dp_projections: tuple[tuple[ModelRunner, int], ...] | None = None
+        self._comm_workspaces_released: bool = False
         # The compact Host cache -- the L2 prefix tier, the retraction
         # snapshot pool, or both -- or None with neither. Behind the handle
         # for the same reason the pools are: its submit path launches
@@ -904,15 +948,33 @@ class DeviceHandle:
         return self._l2.poll_cache_observations()
 
     def shutdown_model(self) -> None:
-        """Drain local readers, then release shared model weights
-        collectively. Called by the forward thread as its last task, after
-        the last forward's readers: the release joins the other weight
-        owners, who must all reach it."""
+        """Drain readers and close registered communication lifecycle owners.
+
+        The forward thread releases shared peer weights collectively as its last task.
+        """
         from tokenspeed.runtime.layers.moe.peer_weights import PeerWeightOwner
+
+        close_errors: list[Exception] = []
+        if owners := comm_lifecycle_owners():
+            with allow_host_sync("close communication lifecycle owners"):
+                _collect_lifecycle_error(self.synchronize, close_errors)
+                _collect_lifecycle_error(self._executor.release_graphs, close_errors)
+                for owner in owners:
+                    try:
+                        _collect_lifecycle_error(owner.close, close_errors)
+                    finally:
+                        unregister_comm_lifecycle_owner(owner)
 
         model = self._executor.model_runner.model
         if isinstance(model, PeerWeightOwner):
-            model.close_peer_weights()
+            try:
+                model.close_peer_weights()
+            except Exception as exc:
+                if not close_errors:
+                    raise
+                close_errors.append(exc)
+        if close_errors:
+            raise ExceptionGroup("model shutdown failed", close_errors)
 
     def shutdown_cache(self) -> None:
         """Close the Host cache (the L2 tier and the snapshot pool), once the
@@ -1102,38 +1164,44 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_resumed()
 
+    @allow_host_sync("drain device work and release communication workspaces")
     def suspend_nccl(self) -> None:
-        """Drain GPU work and release projection workspaces and NCCL buffers."""
+        """Release registered communication owners and DP workspaces before suspending NCCL."""
         self.synchronize()
-        if self._released_dp_projections is None:
+        if not self._comm_workspaces_released:
             executor = self._executor
-            projections = tuple(
-                (runner, capacity)
-                for runner in (executor.model_runner, executor.draft_model_runner)
-                if runner is not None
-                if (capacity := runner.dp_linear_max_tokens) is not None
-            )
-            rebuild_graphs = bool(projections)
-            if torch.distributed.is_initialized():
-                from tokenspeed.runtime.distributed.process_group_manager import (
-                    process_group_manager,
+            if self._released_dp_projections is not None:
+                owners = self._released_comm_owners
+                projections = self._released_dp_projections
+                rebuild_graphs = True
+            else:
+                owners = comm_lifecycle_owners()
+                projections = tuple(
+                    (runner, capacity)
+                    for runner in (executor.model_runner, executor.draft_model_runner)
+                    if runner is not None
+                    if (capacity := runner.dp_linear_max_tokens) is not None
                 )
-
-                # Some ranks may lack a local projection, but graph capture
-                # uses the whole world. All ranks agree before dropping graphs.
-                world = tuple(range(torch.distributed.get_world_size()))
-                process_group_manager.init_process_group(world, backend="gloo")
-                group = process_group_manager.get_process_group("gloo", world)
-                needs_rebuild = torch.tensor(int(rebuild_graphs), device="cpu")
-                torch.distributed.all_reduce(
-                    needs_rebuild, op=torch.distributed.ReduceOp.MAX, group=group
-                )
-                rebuild_graphs = bool(needs_rebuild.item())
+                rebuild_graphs = _any_rank(bool(projections or owners))
             if rebuild_graphs:
-                executor.release_graphs()
+                self._released_dp_projections = projections
+                self._released_comm_owners = owners
+                # A peer with live graphs cannot safely join collective owner hooks.
+                graph_errors: list[Exception] = []
+                _collect_lifecycle_error(executor.release_graphs, graph_errors)
+                _raise_lifecycle_errors(
+                    "graph release", graph_errors, _any_rank(bool(graph_errors))
+                )
+                owner_errors: list[Exception] = []
+                for owner in owners:
+                    _collect_lifecycle_error(owner.release, owner_errors)
+                _raise_lifecycle_errors(
+                    "release", owner_errors, _any_rank(bool(owner_errors))
+                )
+                # Coordinated retry ends here: projection release cannot retry rank-locally.
                 for runner, _ in projections:
                     runner.release_dp_linear_communication()
-                self._released_dp_projections = projections
+                self._comm_workspaces_released = True
         suspend_nccl_communicators()
         self.empty_cache()
         if self._forward_device.type == "cuda" and torch.version.hip is None:
@@ -1148,12 +1216,19 @@ class DeviceHandle:
         resume_nccl_communicators()
 
     def finish_memory_resume(self) -> None:
-        """Rebind projection workspaces and capture graphs on fully awake ranks."""
+        """Restore registered communication owners and DP workspaces before graph capture."""
         if self._released_dp_projections is None:
             return
         from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
 
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
+            owner_errors: list[Exception] = []
+            for owner in self._released_comm_owners:
+                _collect_lifecycle_error(owner.restore, owner_errors)
+            _raise_lifecycle_errors(
+                "restore", owner_errors, _any_rank(bool(owner_errors))
+            )
+            # Coordinated retry ends here: projection setup and capture cannot retry rank-locally.
             for runner, capacity in self._released_dp_projections:
                 runner.prepare_dp_linear_communication(capacity)
             with torch.random.fork_rng(devices=[self._forward_device.index]):
@@ -1162,6 +1237,8 @@ class DeviceHandle:
                     entries=None, observer=NULL_MEMORY_DELTA_OBSERVER
                 )
         self._released_dp_projections = None
+        self._released_comm_owners = ()
+        self._comm_workspaces_released = False
 
     def run_remote_prefill_landing(
         self,
@@ -1628,10 +1705,8 @@ def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -
             )
 
 
-def _capture_serving_graphs(
-    executor, server_args: ServerArgs, replays_prefill_graphs: bool
-) -> None:
-    """Capture every serving graph and reset the generator."""
+def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
+    """Capture serving graphs, release unused startup cache, and reset the generator."""
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
     from tokenspeed.runtime.utils import set_random_seed
 
@@ -1639,16 +1714,15 @@ def _capture_serving_graphs(
     if executor.drafter is not None:
         with startup_phase("drafter.profile"):
             executor.drafter.profile_startup(executor)
-    if replays_prefill_graphs and not executor.prefill_graph.disable:
-        # Release capture-stream cache no forward reuses; graph pools are not freed.
-        device_module = torch.get_device_module(server_args.device)
-        before = device_module.memory_reserved() - device_module.memory_allocated()
-        device_module.empty_cache()
-        after = device_module.memory_reserved() - device_module.memory_allocated()
-        logger.info(
-            f"post-capture allocator cache: {before / 2**30:.2f} -> "
-            f"{after / 2**30:.2f} GiB"
-        )
+    # Release unused startup blocks; live graph pools retain their addresses.
+    device_module = torch.get_device_module(server_args.device)
+    before = device_module.memory_reserved() - device_module.memory_allocated()
+    device_module.empty_cache()
+    after = device_module.memory_reserved() - device_module.memory_allocated()
+    logger.info(
+        f"post-capture allocator cache: {before / 2**30:.2f} -> "
+        f"{after / 2**30:.2f} GiB"
+    )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
 
@@ -1661,11 +1735,7 @@ def recapture_graphs(executor, server_args: ServerArgs) -> None:
     _warm_rebound_draft(
         executor, server_args, has_draft=executor.draft_model_runner is not None
     )
-    _capture_serving_graphs(
-        executor,
-        server_args,
-        _replays_prefill_graphs(server_args, executor.model_runner.model_config),
-    )
+    _capture_serving_graphs(executor, server_args)
 
 
 def _cudagraph_probe_refusal(server_args: ServerArgs) -> str | None:
@@ -1973,7 +2043,11 @@ def build_device_side(
     cache_observation_capacity = cache_observation_capacity_from_env(os.environ)
     # Imported here: these pull in the model/backend registries, which
     # import execution types — a module-level import would cycle.
-    from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_runtime
+    from tokenspeed.runtime.distributed.comm_ops import (
+        prepare_all_reduce_runtime,
+        prepare_quantized_allreduce,
+        reserve_quantized_allreduce,
+    )
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2028,7 +2102,22 @@ def build_device_side(
         max_forward_tokens,
         max_batch_size * decode_input_tokens,
     )
+    # The quantized fused all-reduce runs the target's fused norms and a
+    # draft's, whose width may differ; each width gets its own state.
+    quantized_allreduce_widths: set[int] = set()
+    if server_args.allreduce_quantization != "none":
+        quantized_allreduce_widths.add(model_config.hidden_size)
+        if draft_model_config is not None:
+            quantized_allreduce_widths.add(draft_model_config.hidden_size)
     with startup_phase("communication.prepare"):
+        # The quantized fused all-reduce's mailboxes join the Iris heap,
+        # which the preparations below create.
+        for hidden_size in sorted(quantized_allreduce_widths):
+            reserve_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                hidden_size,
+                max_forward_tokens,
+            )
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
@@ -2078,6 +2167,19 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        # The fused all-reduce + norm launches past the exact kernels' rows
+        # (CommManager.should_fuse), on the attention TP group: the same
+        # ranks as the dense TP group of the final norms, since
+        # resolve_communication turns the fusion off when their sizes
+        # differ. A width the kernel does not serve fails here, not on the
+        # first large prefill chunk.
+        for hidden_size in sorted(quantized_allreduce_widths):
+            prepare_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                hidden_size,
+                max_forward_tokens,
+                server_args.allreduce_quantization,
+            )
     if communication_first:
         prepare_multimodal()
 
@@ -2400,7 +2502,7 @@ def build_device_side(
         )
 
     with startup_phase("graph.capture"):
-        _capture_serving_graphs(executor, server_args, replays_prefill_graphs)
+        _capture_serving_graphs(executor, server_args)
         start_expert_load_window(executor)
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).

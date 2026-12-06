@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
+from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
@@ -53,7 +54,6 @@ GROUP_SIZE_M = 2
 MAX_M = 1024
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
-_partial_cache: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
 
 
 def _dense16_bmm_launch_metadata(grid, kernel, args):
@@ -1345,27 +1345,19 @@ def _get_partial_scratch(
     block_n: int,
     block_m: int = DENSE16_BLOCK_M,
 ) -> torch.Tensor:
-    """Return stream-local split-K partial sums.
+    """Return stream-local split-K partial sums (``_scratch.stream_scratch``).
 
     Same-stream calls are ordered, so they can safely reuse scratch. Different
     streams must not share the buffer because the producer and reducer kernels run
     asynchronously and can otherwise overwrite another invocation's partial sums.
-    During CUDA/HIP graph capture, allocate from PyTorch's graph-aware allocator
-    without storing graph-private memory in the eager cache.
     """
-    if torch.cuda.is_current_stream_capturing():
-        return _allocate_partial_scratch(device, total_tiles, split_k, block_n, block_m)
-
-    device_index = torch.cuda.current_device() if device.index is None else device.index
-    stream_id = torch.cuda.current_stream(device_index).cuda_stream
-    key = (device_index, stream_id, total_tiles, split_k, block_m * block_n)
-    cached = _partial_cache.get(key)
-    if cached is not None:
-        return cached
-
-    partial = _allocate_partial_scratch(device, total_tiles, split_k, block_n, block_m)
-    _partial_cache[key] = partial
-    return partial
+    return stream_scratch(
+        ("dense16_partials", total_tiles, split_k, block_m * block_n),
+        device,
+        lambda: _allocate_partial_scratch(
+            device, total_tiles, split_k, block_n, block_m
+        ),
+    )
 
 
 def _check_supported_dense16_shape(M: int, N: int, K: int) -> None:
@@ -1750,6 +1742,14 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 DECODE_M_SUB_BUCKETS = (144, 160, 192, 288)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
+    # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
+    # size: long K split eight ways. Swept on MI355X under graph replay with
+    # cold weights.
+    (160, 6144): {
+        4: (32, 32, 256, 2, 2, 2, 8, 8),
+        **dict.fromkeys((8, 16, 32, 64, 128), (32, 32, 256, 2, 2, 3, 8, 8)),
+        256: (32, 32, 512, 2, 2, 2, 4, 8),
+    },
     # Muse attention output and MoE post-expert projection. One single-pass tile covers all
     # buckets, so the usual M=2/16 warmup also covers intermediate row counts.
     (8192, 2048): {
@@ -2042,6 +2042,23 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # so _DECODE_FIRST_M starts the bucket at 193 rows.
     (13312, 2560): {
         256: (128, 128, 64, 4, 2, 3, 1, 8),
+    },
+    # Qwen4-35B-A3B TP1 at speculative verify of 5-16 requests (17-64 rows):
+    # 12-32% faster than hipBLASLt in HIP-graph replay with cold weights on
+    # MI350X. Fewer rows take the GEMV; the wider projections keep hipBLASLt.
+    # MoE router gate and QSA indexer query/key projection.
+    (256, 2048): {
+        32: (16, 16, 512, 1, 4, 3, 1, 1),
+        64: (16, 16, 512, 1, 4, 3, 1, 1),
+    },
+    (640, 2048): {
+        32: (16, 16, 512, 1, 4, 3, 1, 1),
+        64: (16, 16, 512, 1, 4, 3, 1, 1),
+    },
+    # Gated DeltaNet out_proj and attention o_proj.
+    (2048, 4096): {
+        32: (32, 32, 256, 2, 2, 3, 4, 1),
+        64: (64, 32, 256, 2, 2, 3, 4, 1),
     },
     # QSA indexer query/key projection.
     (640, 2560): {

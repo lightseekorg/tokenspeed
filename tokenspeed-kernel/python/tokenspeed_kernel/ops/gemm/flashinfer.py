@@ -1063,16 +1063,14 @@ if _bf16_splitk is not None:
 # ===-----------------------------------------------------------------------===#
 #
 # With PDL and before serving, mm() runs a bias-free BF16 GEMM with
-# TGV_DECODE_MIN_M < M <= TGV_DECODE_MAX_M rows and
-# TGV_DECODE_MIN_K <= K <= TGV_DECODE_MAX_K on a weight of at most
-# TGV_DECODE_MAX_WEIGHT_BYTES (SM107: its TGV_DECODE_WINDOWS entry's bounds)
-# with one TGV tile instead of cuBLASLt. Under
+# TGV_DECODE_MIN_M < M <= TGV_DECODE_MAX_M rows that select_tgv_decode_tile
+# admits with one TGV tile instead of cuBLASLt. Under
 # PDL, TGV's weight-load warp fills its shared-memory stages while the
 # producer kernel still runs; only its activation-load warp waits for the
 # producer. cuBLASLt loads nothing before the producer finishes. FI's tactic
 # profiling times each GEMM alone and cannot see this overlap, so the tile is
-# chosen here rather than by FI's tuner: the deepest-staged tile whose grid
-# fits in one wave (half the SMs on SM107). Without PDL there is no overlap,
+# chosen here rather than by FI's tuner, from the GEMM's shape and the GPU's
+# SM count, shared memory and L2. Without PDL there is no overlap,
 # and cuBLASLt stays.
 #
 # FI's tuner keeps the 2-CTA TGV tactics 16 to 28, SM100's tiles among them,
@@ -1087,14 +1085,18 @@ if _bf16_splitk is not None:
 # keeps its own bound and depends only on its arguments.
 TGV_DECODE_MIN_M = 32
 TGV_DECODE_MAX_M = 512
-TGV_DECODE_MAX_WEIGHT_BYTES = 16 << 20
 # Measured on GB300 against cuBLASLt in a captured PDL chain (an RMSNorm, then
-# this GEMM on a weight cold in L2): with K in this window TGV was faster on
-# most shapes; outside it, it lost on many shapes, down to 0.73x cuBLASLt's
-# speed: at K of 512 to 1024, at K >= 4096 with few weight rows, and on some
-# shapes at K = 1536.
+# this GEMM on a weight cold in L2): below this K, TGV lost on many shapes, down
+# to 0.73x cuBLASLt's speed at K of 512 to 1024 and on some shapes at K = 1536.
 TGV_DECODE_MIN_K = 2048
-TGV_DECODE_MAX_K = 3072
+# K-columns a pipeline stage holds (FlashInfer's _TGV_CUTE_EXT_CTA_K).
+TGV_CTA_K = 128
+# Activation rows per tile of the pinned tiles, in the order the policy tries them.
+TGV_DECODE_TILE_ROWS = (16, 32, 64, 128)
+# Pipeline bytes a grid may stage; above it, larger grids lost on a 212-SM GPU.
+TGV_DECODE_STAGED_BYTES = 36 << 20
+# Rows per SM below which TGV lost when most of K streams (on GB300 too, at K >= 4096).
+TGV_DECODE_MIN_ROWS_PER_SM = 10
 
 
 class TgvTile(NamedTuple):
@@ -1110,50 +1112,30 @@ class TgvTile(NamedTuple):
     use_2cta: bool  # a pair of CTAs computes a tile of 2 * cta_m weight rows
 
 
-# 2-CTA tiles of 128 weight rows by 16, 32 and 64 activation rows, each with
-# the most stages that fit in shared memory, in the order the policy tries them.
-TGV_DECODE_TILES = (
-    TgvTile(cta_m=64, cta_n=16, num_ab_stage=12, use_2cta=True),
-    TgvTile(cta_m=64, cta_n=32, num_ab_stage=11, use_2cta=True),
-    TgvTile(cta_m=64, cta_n=64, num_ab_stage=9, use_2cta=True),
-)
-# The same tile shapes with the most stages SM107's larger shared memory fits.
-TGV_DECODE_SM107_TILES = (
-    TgvTile(cta_m=64, cta_n=16, num_ab_stage=18, use_2cta=True),
-    TgvTile(cta_m=64, cta_n=32, num_ab_stage=16, use_2cta=True),
-    TgvTile(cta_m=64, cta_n=64, num_ab_stage=13, use_2cta=True),
-)
+def tgv_decode_tiles(smem_bytes: int) -> tuple[TgvTile, ...]:
+    """The pinned tiles for CTAs of ``smem_bytes`` of shared memory.
 
+    Each is a 2-CTA tile of 128 weight rows by one of
+    :data:`TGV_DECODE_TILE_ROWS` activation rows with as many stages as fit:
+    a stage holds :data:`TGV_CTA_K` columns of the CTA's 64 weight rows and
+    of half the tile's activation rows. FI's tactic table lists the tiles for
+    227 KiB (SM100, SM103) and 327 KiB (SM107) of shared memory.
 
-class TgvDecodeWindow(NamedTuple):
-    """One architecture's pinned TGV tiles and the GEMMs they take."""
+    Args:
+        smem_bytes: Shared memory per CTA that the TGV kernel launches with.
 
-    tiles: tuple[TgvTile, ...]  # in the order the policy tries them
-    min_n: int  # fewest weight rows the window was measured on
-    max_k: int
-    max_weight_bytes: int
-    sms_per_cta: int  # a grid may hold at most sm_count // sms_per_cta CTAs
-
-
-_SM100_TGV_DECODE_WINDOW = TgvDecodeWindow(
-    tiles=TGV_DECODE_TILES,
-    min_n=1,
-    max_k=TGV_DECODE_MAX_K,
-    max_weight_bytes=TGV_DECODE_MAX_WEIGHT_BYTES,
-    sms_per_cta=1,
-)
-# Measured like SM100's window (README "Decode GEMMs on small weights").
-TGV_DECODE_WINDOWS = {
-    ArchVersion(10, 0): _SM100_TGV_DECODE_WINDOW,
-    ArchVersion(10, 3): _SM100_TGV_DECODE_WINDOW,
-    ArchVersion(10, 7): TgvDecodeWindow(
-        tiles=TGV_DECODE_SM107_TILES,
-        min_n=512,
-        max_k=6144,
-        max_weight_bytes=32 << 20,
-        sms_per_cta=2,
-    ),
-}
+    Returns:
+        One tile per entry of :data:`TGV_DECODE_TILE_ROWS`, in that order.
+    """
+    return tuple(
+        TgvTile(
+            cta_m=64,
+            cta_n=rows,
+            num_ab_stage=smem_bytes // ((64 + rows // 2) * TGV_CTA_K * 2),
+            use_2cta=True,
+        )
+        for rows in TGV_DECODE_TILE_ROWS
+    )
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -1166,56 +1148,78 @@ def select_tgv_decode_tile(
     n: int,
     k: int,
     weight_bytes: int,
-    arch: ArchVersion,
     sm_count: int,
+    smem_bytes: int,
+    l2_bytes: int,
     pdl: bool,
 ) -> TgvTile | None:
     """Choose the pinned TGV tile for a bias-free BF16 GEMM, or None.
 
-    The choice depends only on the arguments, and it can only be one of the
-    tiles of the architecture's :data:`TGV_DECODE_WINDOWS` entry, so
-    compiling those tiles at startup covers every row count.
+    The choice depends only on the arguments, and it can only be one of
+    ``tgv_decode_tiles(smem_bytes)``, so compiling those tiles at startup
+    covers every row count.
+
+    TGV gives each CTA a whole SM's shared memory and has no split-K. A
+    tile's grid is its weight-row tiles, rounded up to whole clusters, times
+    its activation-row tiles. While the producer runs, each CTA stages the
+    first ``num_ab_stage * TGV_CTA_K`` columns of its weight rows.
+
+    - When the deepest tile stages at least half of K, the policy chooses the
+      first of the 16-, 32- and 64-row tiles whose grid holds at most
+      :data:`TGV_DECODE_STAGED_BYTES` of ``smem_bytes`` pipelines and fits
+      in one wave.
+    - Otherwise most of K streams after the producer, each weight tile's K
+      on one CTA. The policy then routes only weights of at least
+      :data:`TGV_DECODE_MIN_ROWS_PER_SM` rows per SM and chooses the first
+      of the four tiles within that bound; failing that, for weights of
+      twice as many rows, it chooses the tile whose grid has the fewest CTAs
+      if that grid fits in one wave.
 
     Args:
         m: Activation rows.
         n: Weight rows, i.e. output columns.
         k: Weight columns, the reduction length.
         weight_bytes: Size of the weight in bytes.
-        arch: GPU architecture.
         sm_count: Number of streaming multiprocessors of the GPU.
+        smem_bytes: Shared memory per CTA that the TGV kernel launches with.
+        l2_bytes: L2 cache size of the GPU.
         pdl: Whether kernels launch with programmatic dependent launch
             (:func:`~tokenspeed_kernel.platform.pdl_enabled`). The tiles are
             pinned for the overlap PDL gives them, so without it no tile is
             chosen.
 
     Returns:
-        With PDL on an architecture of :data:`TGV_DECODE_WINDOWS`, for
-        ``TGV_DECODE_MIN_M < m <= TGV_DECODE_MAX_M``, ``n >= window.min_n``,
-        ``TGV_DECODE_MIN_K <= k <= window.max_k`` and
-        ``weight_bytes <= window.max_weight_bytes``, the first of the
-        window's tiles whose grid has at most
-        ``sm_count // window.sms_per_cta`` CTAs. TGV gives each CTA a whole
-        SM's shared memory and has no split-K, so a grid of more than
-        ``sm_count`` CTAs runs in more than one wave. None otherwise.
+        With PDL, for ``TGV_DECODE_MIN_M < m <= TGV_DECODE_MAX_M``,
+        ``k >= TGV_DECODE_MIN_K`` and ``weight_bytes <= l2_bytes``, the tile
+        described above. None otherwise, or when no tile's grid fits.
     """
-    window = TGV_DECODE_WINDOWS.get(arch)
     if (
         not pdl
-        or window is None
         or not TGV_DECODE_MIN_M < m <= TGV_DECODE_MAX_M
-        or n < window.min_n
-        or not TGV_DECODE_MIN_K <= k <= window.max_k
-        or weight_bytes > window.max_weight_bytes
+        or k < TGV_DECODE_MIN_K
+        or weight_bytes > l2_bytes
     ):
         return None
-    for tile in window.tiles:
-        # TGV's grid: weight-row tiles rounded up to whole clusters, times
-        # activation-row tiles.
-        cluster = 2 if tile.use_2cta else 1
-        weight_ctas = _ceil_div(_ceil_div(n, tile.cta_m), cluster) * cluster
-        if weight_ctas * _ceil_div(m, tile.cta_n) <= sm_count // window.sms_per_cta:
+    tiles = tgv_decode_tiles(smem_bytes)
+    streaming = k > 2 * tiles[0].num_ab_stage * TGV_CTA_K
+    if streaming and n < TGV_DECODE_MIN_ROWS_PER_SM * sm_count:
+        return None
+    # The 128-row tile stages the least K; it won only where most of K streams.
+    candidates = tiles if streaming else tiles[:-1]
+    # TGV's grid: weight-row tiles rounded up to whole clusters, times
+    # activation-row tiles.
+    grids = [
+        _ceil_div(_ceil_div(n, tile.cta_m), 2) * 2 * _ceil_div(m, tile.cta_n)
+        for tile in candidates
+    ]
+    staged = min(sm_count, TGV_DECODE_STAGED_BYTES // smem_bytes)
+    for tile, grid in zip(candidates, grids):
+        if grid <= staged:
             return tile
-    return None
+    if not streaming or n < 2 * TGV_DECODE_MIN_ROWS_PER_SM * sm_count:
+        return None
+    grid, tile = min(zip(grids, candidates))
+    return tile if grid <= sm_count else None
 
 
 def resolve_tgv_tactics(
@@ -1230,8 +1234,7 @@ def resolve_tgv_tactics(
     Args:
         tactic_table: FI's TGV tactic table. Entry ``i`` describes tactic
             ``i`` as ``(cta_m, cta_n, num_ab_stage, use_2cta)``.
-        tiles: The pinned tiles, such as one :data:`TGV_DECODE_WINDOWS`
-            entry's.
+        tiles: The pinned tiles, such as :func:`tgv_decode_tiles`.
 
     Returns:
         The tactic id of every tile of ``tiles``, or None when the table lacks
@@ -1250,9 +1253,11 @@ def resolve_tgv_tactics(
 
 @dataclass(frozen=True)
 class _FlashInferTgv:
-    """FlashInfer's TGV launcher and the tactic id of each pinned tile."""
+    """FlashInfer's TGV launcher, the GPU's limits, and each pinned tactic."""
 
     run: Callable[..., torch.Tensor]
+    smem_bytes: int  # shared memory per CTA that the TGV kernel launches with
+    l2_bytes: int
     tactics: Mapping[TgvTile, int]
 
 
@@ -1260,12 +1265,17 @@ class _FlashInferTgv:
 def _flashinfer_tgv() -> _FlashInferTgv | None:
     """Bind the installed FlashInfer's TGV launcher and pinned tactics.
 
+    The pinned tiles are those of :func:`tgv_decode_tiles` for the shared
+    memory that FI's TGV kernel launches with on this GPU, CuTe DSL's
+    capacity for its architecture.
+
     Returns:
         The binding, or None, with one warning, when FlashInfer lacks the TGV
         module, a launcher this file can call, or one of the pinned tiles. The
         GEMMs then keep cuBLASLt.
     """
     try:
+        from cutlass.utils import get_smem_capacity_in_bytes
         from flashinfer.gemm.kernels.tgv_gemm_cute_ext import (
             _TGV_CUTE_EXT_TACTIC_CONFIGS,
             run_tgv_cute_ext,
@@ -1287,7 +1297,9 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
             "GEMMs on small weights keep cuBLASLt"
         )
         return None
-    tiles = TGV_DECODE_WINDOWS[platform.arch_version].tiles
+    arch = platform.arch_version
+    smem_bytes = get_smem_capacity_in_bytes(f"sm_{arch.major}{arch.minor}")
+    tiles = tgv_decode_tiles(smem_bytes)
     tactics = resolve_tgv_tactics(_TGV_CUTE_EXT_TACTIC_CONFIGS, tiles)
     if tactics is None:
         logger.warning(
@@ -1295,7 +1307,12 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
             "decode-sized BF16 GEMMs on small weights keep cuBLASLt"
         )
         return None
-    return _FlashInferTgv(run=run_tgv_cute_ext, tactics=tactics)
+    return _FlashInferTgv(
+        run=run_tgv_cute_ext,
+        smem_bytes=smem_bytes,
+        l2_bytes=torch.cuda.get_device_properties().L2_cache_size,
+        tactics=tactics,
+    )
 
 
 def flashinfer_tgv_decode_tactic(
@@ -1315,21 +1332,22 @@ def flashinfer_tgv_decode_tactic(
         FlashInfer lists the pinned tiles. None otherwise, and the caller
         keeps its GEMM.
     """
-    if not flashinfer_joint_bf16_supported(x, weight, out):
+    if (
+        not flashinfer_joint_bf16_supported(x, weight, out)
+        or (tgv := _flashinfer_tgv()) is None
+    ):
         return None
     tile = select_tgv_decode_tile(
         m=x.shape[0],
         n=weight.shape[0],
         k=weight.shape[1],
         weight_bytes=weight.numel() * weight.element_size(),
-        arch=platform.arch_version,
         sm_count=platform.sm_count,
+        smem_bytes=tgv.smem_bytes,
+        l2_bytes=tgv.l2_bytes,
         pdl=pdl_enabled(),
     )
-    if tile is None:
-        return None
-    tgv = _flashinfer_tgv()
-    return None if tgv is None else tgv.tactics[tile]
+    return None if tile is None else tgv.tactics[tile]
 
 
 def flashinfer_tgv_decode_gemm(
@@ -1389,7 +1407,8 @@ def warm_tgv_decode_gemm(x: torch.Tensor, weight: torch.Tensor) -> None:
             are used.
         weight: ``[N, K]`` weight of the encountered GEMM.
     """
-    if not is_warming_up():
+    # Only SM100, SM103 and SM107 bind FlashInfer's TGV.
+    if not is_warming_up() or _fi_gemm is None or (tgv := _flashinfer_tgv()) is None:
         return
     # The fewest rows routed. Fewer rows never need a larger grid, so if
     # they get no tile, no row count does.
@@ -1400,8 +1419,9 @@ def warm_tgv_decode_gemm(x: torch.Tensor, weight: torch.Tensor) -> None:
             n=weight.shape[0],
             k=weight.shape[1],
             weight_bytes=weight.numel() * weight.element_size(),
-            arch=platform.arch_version,
             sm_count=platform.sm_count,
+            smem_bytes=tgv.smem_bytes,
+            l2_bytes=tgv.l2_bytes,
             pdl=pdl_enabled(),
         )
         is None
@@ -1412,9 +1432,6 @@ def warm_tgv_decode_gemm(x: torch.Tensor, weight: torch.Tensor) -> None:
     with torch.no_grad():
         sample = x.new_zeros((m, weight.shape[1]))
         if not flashinfer_joint_bf16_supported(sample, weight, None):
-            return
-        tgv = _flashinfer_tgv()
-        if tgv is None:
             return
         for tactic in tgv.tactics.values():
             flashinfer_tgv_decode_gemm(sample, weight, None, tactic)

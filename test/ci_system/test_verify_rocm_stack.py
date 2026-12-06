@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 CHECKER = Path(__file__).with_name("verify_rocm_stack.py")
 
@@ -106,44 +107,97 @@ def test_torch_requires_an_exact_local_version_and_device_package(tmp_path):
     assert "amd-torch-device-gfx1250" in result.stderr
 
 
-ROCM_MOONCAKE = "0.3.13.post20261119+rocm7.2"
+ROCM_MOONCAKE = "0.3.13.post20261119"
+KERNEL_ROCM_REQUIREMENTS = (
+    CHECKER.parents[2] / "tokenspeed-kernel/python/requirements/rocm-thirdparty.txt"
+)
+
+
+def write_rocm_requirements(root: Path, *lines: str) -> Path:
+    path = root / "rocm-thirdparty.txt"
+    path.write_text("".join(f"{line}\n" for line in lines))
+    return path
 
 
 @pytest.mark.parametrize(
     "installed",
-    # The pinned build; another ROCm build; PyPI's CUDA wheel of the same
-    # and of a newer post-release; nothing installed.
-    [
-        ROCM_MOONCAKE,
-        "0.3.13.post20261119+rocm7.1",
-        "0.3.13.post20261119",
-        "0.3.13.post20261201",
-        None,
-    ],
+    # The pinned release; a newer release; nothing installed.
+    [ROCM_MOONCAKE, "0.3.13.post20261201", None],
 )
-def test_mooncake_requires_the_pinned_rocm_build(tmp_path, installed):
+def test_mooncake_requires_the_pinned_rocm_distribution(tmp_path, installed):
+    requirements = write_rocm_requirements(
+        tmp_path,
+        "tokenspeed-kernel-amd>=0.1.4",
+        "# Mooncake's ROCm build.",
+        f"tokenspeed-mooncake-rocm=={ROCM_MOONCAKE}",
+    )
     if installed is not None:
-        write_distribution(tmp_path, "tokenspeed-mooncake", installed)
+        write_distribution(tmp_path, "tokenspeed-mooncake-rocm", installed)
 
-    result = run_checker(tmp_path, "mooncake", ROCM_MOONCAKE)
+    result = run_checker(tmp_path, "mooncake", str(requirements))
 
     assert (result.returncode == 0) == (installed == ROCM_MOONCAKE), result.stderr
     if result.returncode:
         expected = (
-            f"tokenspeed-mooncake: expected {ROCM_MOONCAKE}, "
+            f"tokenspeed-mooncake-rocm: expected {ROCM_MOONCAKE}, "
             f"found {installed or 'missing'}"
         )
         assert expected in result.stderr
 
 
-def test_mooncake_rejects_a_public_version_pin(tmp_path):
-    # A pin without the local tag would accept PyPI's CUDA wheel.
-    write_distribution(tmp_path, "tokenspeed-mooncake", "0.3.13.post20261119")
+@pytest.mark.parametrize("rocm_installed", [True, False])
+@pytest.mark.parametrize(
+    "twin",
+    # PyPI's CUDA build, and a former ROCm nightly build under the same name.
+    [ROCM_MOONCAKE, "0.3.13.post20261119+rocm7.2"],
+)
+def test_mooncake_rejects_tokenspeed_mooncake(tmp_path, twin, rocm_installed):
+    # Both distributions install the mooncake package, so either version of
+    # tokenspeed-mooncake overwrites or replaces the ROCm build's files.
+    requirements = write_rocm_requirements(
+        tmp_path, f"tokenspeed-mooncake-rocm=={ROCM_MOONCAKE}"
+    )
+    if rocm_installed:
+        write_distribution(tmp_path, "tokenspeed-mooncake-rocm", ROCM_MOONCAKE)
+    write_distribution(tmp_path, "tokenspeed-mooncake", twin)
 
-    result = run_checker(tmp_path, "mooncake", "0.3.13.post20261119")
+    result = run_checker(tmp_path, "mooncake", str(requirements))
 
     assert result.returncode == 1
-    assert (
-        "tokenspeed-mooncake: pin 0.3.13.post20261119 must include the local "
-        "build tag" in result.stderr
-    )
+    assert f"tokenspeed-mooncake {twin} must not be installed" in result.stderr
+    assert ("tokenspeed-mooncake-rocm: expected" in result.stderr) != rocm_installed
+
+
+@pytest.mark.parametrize(
+    "pin",
+    # No ROCm pin, only the CUDA build's; a range instead of an exact pin.
+    [
+        f"tokenspeed-mooncake=={ROCM_MOONCAKE}",
+        f"tokenspeed-mooncake-rocm>={ROCM_MOONCAKE}",
+    ],
+)
+def test_mooncake_requires_an_exact_rocm_pin(tmp_path, pin):
+    requirements = write_rocm_requirements(tmp_path, pin)
+    write_distribution(tmp_path, "tokenspeed-mooncake-rocm", ROCM_MOONCAKE)
+
+    result = run_checker(tmp_path, "mooncake", str(requirements))
+
+    assert result.returncode == 1
+    assert "must pin tokenspeed-mooncake-rocm==<version>" in result.stderr
+
+
+def test_mooncake_accepts_the_kernel_rocm_pin(tmp_path):
+    # The ROCm installs pass the kernel's requirements file itself.
+    pins = [
+        Requirement(line)
+        for line in KERNEL_ROCM_REQUIREMENTS.read_text().splitlines()
+        if line.startswith("tokenspeed-mooncake")
+    ]
+    assert [pin.name for pin in pins] == ["tokenspeed-mooncake-rocm"]
+    (specifier,) = pins[0].specifier
+    assert specifier.operator == "=="
+    write_distribution(tmp_path, "tokenspeed-mooncake-rocm", specifier.version)
+
+    result = run_checker(tmp_path, "mooncake", str(KERNEL_ROCM_REQUIREMENTS))
+
+    assert result.returncode == 0, result.stderr

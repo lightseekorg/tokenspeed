@@ -957,6 +957,7 @@ def muse_attntail_attention(
         request,
         head_block,
         split,
+        cache_seqlens_ptr,
     )
     # Every split loads its row block's gate now; only the last arriver uses it.
     m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))

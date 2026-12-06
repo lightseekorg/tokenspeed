@@ -20,6 +20,24 @@
 
 """Triton sampling kernel entry points."""
 
+from tokenspeed_kernel.ops.sampling.triton.domino_pool import (
+    domino_merge_pool,
+    domino_shard_pool,
+)
+from tokenspeed_kernel.ops.sampling.triton.domino_rollout import (
+    domino_context_attention,
+    domino_correction,
+    domino_project,
+    domino_score,
+    domino_slot_attention,
+    domino_start_streams,
+    domino_take_best,
+)
+from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
+    chain_verify_draft_probs,
+    target_probs_from_pools,
+    tree_verify_coins,
+)
 from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
     draft_tree_expand,
     draft_tree_finalize,
@@ -77,6 +95,9 @@ from .topp import gumbel_sample_top_p_parallel_from_pools
 
 __all__ = [
     "_QRITA_PERCENTILE_TO_STD_TABLE",
+    "chain_verify_draft_probs",
+    "target_probs_from_pools",
+    "tree_verify_coins",
     "gather_and_expand_scalars",
     "gumbel_sample_from_pools",
     "gumbel_sample_from_pools_compact",
@@ -92,6 +113,15 @@ __all__ = [
     "DRAFT_SAMPLE_OFFSET_SALT",
     "block_verify_coins_from_pools",
     "dflash2_sample_path",
+    "domino_context_attention",
+    "domino_correction",
+    "domino_merge_pool",
+    "domino_project",
+    "domino_score",
+    "domino_shard_pool",
+    "domino_slot_attention",
+    "domino_start_streams",
+    "domino_take_best",
     "dspark_block_candidate_tiles",
     "dspark_block_greedy_resolve",
     "dspark_block_greedy_step",

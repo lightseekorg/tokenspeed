@@ -905,6 +905,46 @@ def test_dspark_block_greedy_reads_strided_anchors(device: str) -> None:
     assert torch.equal(out.long(), expected)
 
 
+def test_dspark_block_greedy_reads_rank_strided_candidates(device: str) -> None:
+    """A gather padded to an even row count leaves a padding row after each
+    rank's rows; the kernels must step over it, not read it as a candidate."""
+    torch.manual_seed(5)
+    rows, block, vocab, rank, tp = 3, 4, 4 * 1000, 32, 4
+    local = vocab // tp
+    tiles = dspark_block_candidate_tiles(local)
+    embedding = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
+    projection = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
+    base = torch.randn(rows, block, vocab, device=device) * 4
+    anchors = torch.randint(0, vocab, (rows,), device=device, dtype=torch.int32)
+    # The padding row holds a key above every real candidate.
+    padded = torch.full(
+        (tp, rows + 1, tiles), (1 << 63) - 1, dtype=torch.int64, device=device
+    )
+    candidates = padded[:, :rows]
+    partials = torch.empty(tp, rows, tiles, dtype=torch.int64, device=device)
+    out = torch.empty(rows, block, dtype=torch.int32, device=device)
+    for step in range(block):
+        for shard_rank in range(tp):
+            shard = slice(shard_rank * local, (shard_rank + 1) * local)
+            dspark_block_greedy_step(
+                base[:, :, shard].contiguous(),
+                step,
+                anchors,
+                candidates,
+                embedding,
+                projection[shard].contiguous(),
+                shard_rank * local,
+                local,
+                partials[shard_rank],
+                out,
+            )
+        candidates.copy_(partials)
+    dspark_block_greedy_resolve(candidates, out, block - 1)
+
+    expected = torch_dspark_block_greedy(base, anchors, embedding, projection)
+    assert torch.equal(out.long(), expected)
+
+
 def test_dspark_block_greedy_breaks_ties_toward_the_lowest_token(device: str) -> None:
     """Rounded logits tie constantly; the winner must be the first maximum."""
     torch.manual_seed(1)

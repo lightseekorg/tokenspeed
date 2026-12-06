@@ -1236,12 +1236,12 @@ protected:
 
 TEST_F(PdDecodeCapacityTestSuite, SingleRequestCapacityChargesTheLandingShapeOnly) {
     // Full KV uses one 2-token page per two tokens, two pages per parent. A
-    // State group is two slots whatever the prompt length: two parents, since
-    // the D role never prefills locally -- a retracted request comes back by
-    // restoring that same shape. Eight usable parents therefore admit 24
-    // total tokens: 12 pages = 6 full-KV parents plus 2 state parents, where
-    // 25 would need a seventh.
-    EXPECT_EQ(scheduler_->MaxSingleRequestTokens(), 24);
+    // State group is one live slot whatever the prompt length: one parent,
+    // since the D role never prefills locally -- a retracted request comes back
+    // by restoring that same shape. Eight usable parents therefore admit 28
+    // total tokens: 14 pages = 7 full-KV parents plus 1 state parent, where
+    // 29 would need an eighth.
+    EXPECT_EQ(scheduler_->MaxSingleRequestTokens(), 28);
 }
 
 // The D role's State input is a Device tail checkpoint when its prompt

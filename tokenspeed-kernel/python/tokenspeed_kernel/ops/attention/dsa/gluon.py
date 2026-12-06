@@ -124,7 +124,9 @@ if current_platform().is_amd:
                 for weight_dtype in (torch.bfloat16, torch.float32)
             }
         ),
-        priority=Priority.SPECIALIZED + 1,
+        # Above the fp8_rows decode leaf (+2): faster for E4M3 queries at every
+        # measured shape but 64 heads x 8 rows a request at batch 1-2.
+        priority=Priority.SPECIALIZED + 3,
         traits={
             "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
@@ -134,6 +136,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_decode_topk_standard_gfx950(
@@ -170,6 +173,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_prefill_topk_standard_gfx950(
@@ -281,6 +285,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_prefill_topk_fp8_rows_gfx950(
@@ -318,6 +323,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"mxfp4"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_prefill_topk_mxfp4_rows_gfx950(

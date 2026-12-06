@@ -54,6 +54,9 @@ BUILTIN_MODELS = {
     "DFlash2DraftModel": ImportRef(
         "tokenspeed.runtime.models.dflash2", "DFlash2DraftModel"
     ),
+    "DFlash2DominoDraftModel": ImportRef(
+        "tokenspeed.runtime.models.dflash2_domino", "DFlash2DominoDraftModel"
+    ),
     "Dots3NoteForCausalLM": ImportRef(
         "tokenspeed.runtime.models.dots3_note", "Dots3NoteForCausalLM"
     ),
