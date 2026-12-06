@@ -100,7 +100,7 @@ def suite_argument_parser() -> argparse.ArgumentParser:
         type=str,
         help="Comma-separated PATTERN=N limits replacing --max-parallel-files "
         "where the fnmatch PATTERN matches CI_RUNNER_LABEL; the first match "
-        "applies. For runners whose CPUs and host memory carry more files.",
+        "applies.",
     )
     parser.add_argument(
         "--continue-on-error",
