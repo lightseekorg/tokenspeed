@@ -98,13 +98,15 @@ so a prefill takes the same path without a larger mailbox:
   The credit records the last round that the owner merged and re-armed, and
   the owner raises it in every peer's symmetric memory.
 - Such a call raises its credit when it starts and ends only once every peer
-  merged all of its rounds but the last, so the next call's first round, like
+  has merged all of its rounds but the last, so the next call's first round, like
   every single-round call, waits for no credit.
 
-The following table compares the merge with dispatch, all-to-all and combine,
+Table 1 compares the merge with dispatch, all-to-all and combine,
 in microseconds per call, on a 212-SM GPU with eight ranks over two nodes, 12
 heads per rank, the decode-sized 512-row mailbox, and CUDA graphs of
-back-to-back calls:
+back-to-back calls.
+
+**Table 1.** Streamed merge, 212-SM GPU.
 
 | rows | merge | dispatch, all-to-all, combine |
 |-----:|-----:|-----:|
@@ -113,8 +115,10 @@ back-to-back calls:
 | 8,192 | 716 | 1,463 |
 | 16,384 | 1,420 | 2,823 |
 
-On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
-back-to-back calls, microseconds per call:
+Table 2 gives decode-sized calls on GB300, eight ranks over two nodes, 12 heads
+per rank, CUDA graphs of back-to-back calls, in microseconds per call.
+
+**Table 2.** Decode-sized tail, GB300.
 
 | rows | tail | dispatch, LL all-to-all, combine, projection | with NCCL |
 |-----:|-----:|-----:|-----:|

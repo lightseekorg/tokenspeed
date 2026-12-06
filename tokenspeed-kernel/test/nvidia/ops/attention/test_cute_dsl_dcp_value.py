@@ -236,7 +236,7 @@ def test_dcp_value_is_the_combine_and_projection_bit_for_bit(degree):
 
 
 def _prefill_worker(rank, degree, port):
-    """Merges past the mailbox capacity, run by every rank with the same collective calls.
+    """Merge past mailbox capacity with the same collective calls on every rank.
 
     Eager merges of many rounds between decode-sized ones match the records exchange bit for
     bit and advance the use count by one per mailbox of rows; other row counts reuse the
