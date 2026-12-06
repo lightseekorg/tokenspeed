@@ -733,6 +733,182 @@ def grouped_rmsnorm(
 
 
 @triton.jit
+def _nextn_input_rmsnorm_row(
+    x,
+    weight_ptr,
+    out_row_ptr,
+    offsets,
+    mask,
+    out_offset,
+    width,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """RMSNorm one FP32 row in ``_rmsnorm_kernel``'s order and store the
+    columns that land in ``[0, width)`` after shifting by ``out_offset``."""
+    variance = tl.sum(x * x, axis=0) / hidden_size
+    x *= tl.rsqrt(variance + eps)
+    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    columns = offsets + out_offset
+    tl.store(
+        out_row_ptr + columns,
+        x * weight,
+        mask=mask & (columns >= 0) & (columns < width),
+    )
+
+
+@triton.jit
+def _nextn_input_rmsnorm_kernel(
+    embed_ptr,
+    embed_row_stride,
+    vocab_rows,
+    ids_ptr,
+    positions_ptr,
+    hidden_ptr,
+    hidden_row_stride,
+    enorm_weight_ptr,
+    hnorm_weight_ptr,
+    out_ptr,
+    out_row_stride,
+    column_start,
+    width,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_POSITIONS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < hidden_size
+    out_row_ptr = out_ptr + row * out_row_stride
+    # Columns [0, hidden_size) of the concatenation: the embedding's norm.
+    if column_start < hidden_size:
+        # Graph-capture warmup may feed out-of-range ids; clamp as the
+        # unsharded embedding lookup does.
+        token = tl.load(ids_ptr + row).to(tl.int64)
+        token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        x = tl.load(
+            embed_ptr + token * embed_row_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        if HAS_POSITIONS:
+            x = tl.where(tl.load(positions_ptr + row) == 0, 0.0, x)
+        _nextn_input_rmsnorm_row(
+            x,
+            enorm_weight_ptr,
+            out_row_ptr,
+            offsets,
+            mask,
+            -column_start,
+            width,
+            hidden_size,
+            eps,
+        )
+    # Columns [hidden_size, 2 * hidden_size): the hidden state's norm.
+    if column_start + width > hidden_size:
+        h = tl.load(
+            hidden_ptr + row * hidden_row_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        _nextn_input_rmsnorm_row(
+            h,
+            hnorm_weight_ptr,
+            out_row_ptr,
+            offsets,
+            mask,
+            hidden_size - column_start,
+            width,
+            hidden_size,
+            eps,
+        )
+
+
+def nextn_input_rmsnorm(
+    embed_weight: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor | None,
+    hidden_states: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    column_start: int,
+    width: int,
+) -> torch.Tensor:
+    """A column window of a NextN (MTP) layer's ``eh_proj`` input.
+
+    Row ``t`` of the full input is ``[enorm(e_t) | hnorm(hidden_t)]`` with
+    ``e_t = embed_weight[input_ids[t]]``, zeroed where ``positions[t] == 0``
+    when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
+    arithmetic (FP32 mean of squares, ``rsqrt(mean + eps)``, the weight
+    multiply, one rounding to the output dtype), so the columns equal what
+    the two ``rmsnorm`` calls and their concatenation produce. One launch
+    replaces the embedding gather, the mask, both norms and the
+    concatenation, and computes only the norms whose columns it stores.
+
+    Args:
+        embed_weight: The whole ``[vocab, hidden]`` embedding table, unit
+            column stride.
+        input_ids: ``[rows]`` integer token ids.
+        positions: ``[rows]`` integer positions, or None for no mask.
+        hidden_states: ``[rows, hidden]`` target hidden states, unit column
+            stride.
+        enorm_weight: ``[hidden]`` embedding norm weight.
+        hnorm_weight: ``[hidden]`` hidden-state norm weight.
+        eps: Epsilon of both norms.
+        column_start: First column of the window, in ``[0, 2 * hidden)``.
+        width: Window width; ``column_start + width <= 2 * hidden``.
+
+    Returns:
+        ``[rows, width]`` contiguous tensor in ``hidden_states``' dtype.
+    """
+    rows, hidden_size = hidden_states.shape
+    if embed_weight.dim() != 2 or embed_weight.shape[1] != hidden_size:
+        raise ValueError(
+            f"embed_weight must be [vocab, {hidden_size}], got "
+            f"{tuple(embed_weight.shape)}"
+        )
+    if embed_weight.stride(1) != 1 or hidden_states.stride(1) != 1:
+        raise ValueError("embed_weight and hidden_states need unit column stride")
+    if input_ids.shape != (rows,) or (
+        positions is not None and positions.shape != (rows,)
+    ):
+        raise ValueError(f"input_ids and positions must be [{rows}]")
+    if enorm_weight.shape != (hidden_size,) or hnorm_weight.shape != (hidden_size,):
+        raise ValueError(f"the norm weights must be [{hidden_size}]")
+    if not (
+        0 <= column_start and 0 < width and column_start + width <= 2 * hidden_size
+    ):
+        raise ValueError(
+            f"window [{column_start}, {column_start + width}) is outside "
+            f"[0, {2 * hidden_size})"
+        )
+    out = torch.empty(
+        (rows, width), dtype=hidden_states.dtype, device=hidden_states.device
+    )
+    if rows == 0:
+        return out
+    _nextn_input_rmsnorm_kernel[(rows,)](
+        embed_weight,
+        embed_weight.stride(0),
+        embed_weight.shape[0],
+        input_ids.contiguous(),
+        positions.contiguous() if positions is not None else input_ids,
+        hidden_states,
+        hidden_states.stride(0),
+        enorm_weight.contiguous(),
+        hnorm_weight.contiguous(),
+        out,
+        out.stride(0),
+        column_start,
+        width,
+        hidden_size=hidden_size,
+        eps=eps,
+        BLOCK=triton.next_power_of_2(hidden_size),
+        HAS_POSITIONS=positions is not None,
+    )
+    return out
+
+
+@triton.jit
 def _ssmax_scale_f32(position):
     """apply_ssmax_root10's FP32 scale for one position (offset 1, denominator 2048,
     exponent 0.1): exp(0.1 * log1p((p + 1) * 2^-11)) with the CUDA math library
