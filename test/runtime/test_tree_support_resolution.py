@@ -129,8 +129,12 @@ def test_trtllm_router_supports_verify_and_lanes(kv_cache_dtype):
     )
 
 
-def test_mha_router_supports_verify_and_lanes():
-    resolve_tree_support(_router(_mha()), _router(_mha()))
+@pytest.mark.parametrize("kv_cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_mha_router_supports_verify_and_lanes(kv_cache_dtype):
+    resolve_tree_support(
+        _router(_mha(kv_cache_dtype=kv_cache_dtype)),
+        _router(_mha(kv_cache_dtype=kv_cache_dtype)),
+    )
 
 
 @pytest.mark.parametrize("cls", [TRTLLMMLABackend, CuteDSLMLABackend])
@@ -164,28 +168,19 @@ def test_mamba2_target_verifies_trees(replay_ssm):
 
 
 @pytest.mark.parametrize("served", [False, True])
-def test_mha_fp8_trees_follow_the_tree_decode_kernel(monkeypatch, served):
-    """An FP8 E4M3 cache has a tree path on the MHA leaf exactly where a
-    tree_decode kernel (the gfx950 Gluon one) reads it, for both the full and
-    the sliding draft layers."""
-    asked = []
-
-    def query_dtype(**kwargs):
-        asked.append(kwargs["sliding_window"])
-        return torch.bfloat16 if served else None
-
+def test_mha_fp8_trees_do_not_need_the_tree_decode_kernel(monkeypatch, served):
+    """An FP8 E4M3 cache has a tree path on the MHA leaf whether or not a
+    tree_decode kernel (the gfx950 Gluon one) reads it: the Triton cascade
+    reads it otherwise."""
     monkeypatch.setattr(
         "tokenspeed.runtime.layers.attention.backends.paged.mha."
         "tree_decode_query_dtype",
-        query_dtype,
+        lambda **kwargs: torch.bfloat16 if served else None,
     )
-    target = _router(_mha(kv_cache_dtype=torch.float8_e4m3fn))
-    if served:
-        resolve_tree_support(target, _router(_mha(kv_cache_dtype=torch.float8_e4m3fn)))
-        assert sorted(set(asked)) == [False, True]
-    else:
-        with pytest.raises(NotImplementedError, match="verify: .*float8_e4m3fn"):
-            resolve_tree_support(target, _router(_trtllm()))
+    resolve_tree_support(
+        _router(_mha(kv_cache_dtype=torch.float8_e4m3fn)),
+        _router(_mha(kv_cache_dtype=torch.float8_e4m3fn)),
+    )
 
 
 def test_draft_with_linear_layers_is_refused():

@@ -118,9 +118,10 @@ def attention_samples(
     its ``window``-key tree window. The prefix half is the one
     ``attention_backend`` serves with: ``trtllm`` the trtllm-gen decode,
     ``mha`` the Triton decode, with the sliding-window lanes folded into it as
-    query heads (``MHAAttnBackend._tree_cascade``). Where a ``tree_decode``
-    kernel serves the cache (``mha`` on gfx950), serving and this timing run
-    it instead: one pass over the prefix and the window.
+    query heads (``MHAAttnBackend._tree_cascade``); over a unit-scale FP8
+    E4M3 cache both ``mha`` halves widen it to the bf16 query. Where a
+    ``tree_decode`` kernel serves the cache (``mha`` on gfx950), serving and
+    this timing run it instead: one pass over the prefix and the window.
 
     Serving forwards all ``rows`` whatever the round's width, so one timing
     per context stands for every swept width.
@@ -177,9 +178,6 @@ def attention_samples(
             sliding_window=not causal,
         )
     )
-    if tree_q_dtype is None and kv_cache_dtype != dtype:
-        # The cascade's prefix decode reads the cache in the query's dtype.
-        raise ValueError(f"no tree decode kernel serves a {kv_cache_dtype} cache")
     # Row r sees its path's window keys: a chain for verify rows, one ancestor per depth for lanes.
     if causal:
         bits = [(1 << (r + 1)) - 1 for r in range(rows)]
