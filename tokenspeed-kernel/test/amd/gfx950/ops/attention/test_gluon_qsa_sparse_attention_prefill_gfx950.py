@@ -157,6 +157,35 @@ def test_prefill_groups_handle_short_empty_and_cross_request_rows():
     assert torch.all(output[5] == 0)
 
 
+# Short requests at their start: rows below position 3 select no complete
+# block, only their in-progress group. Whole groups of such rows (no union
+# tile at all) attend their tails, next to a group that does select blocks.
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_prefill_groups_of_tail_only_rows_attend_their_tails(cache_dtype):
+    starts = 6
+    pool = Pool(1024, cache_dtype, seed=24, num_requests=starts + 1)
+    generator = torch.Generator(device="cuda").manual_seed(25)
+    selected = torch.cat(
+        [
+            _prefill_selection(pool, request, 0, BLOCK - 1, 0.0, generator)
+            for request in range(starts)
+        ]
+        + [_prefill_selection(pool, starts, 2000, 9, 0.7, generator)]
+    ).contiguous()
+    tail_only = starts * (BLOCK - 1)
+    # Two whole groups and the start of a third hold only tails.
+    assert tail_only > 16
+    assert torch.all(selected[:tail_only, : TOPK_BLOCKS * BLOCK] <= 0)
+    assert torch.all(selected[:tail_only, TOPK_BLOCKS * BLOCK] > 0)
+    rows = selected.shape[0]
+    q = queries(rows, 26)
+    output = _launch(q, pool, selected)
+    expected = reference(q, pool.k_cache, pool.v_cache, selected, DIM**-0.5)
+    _check(output.float(), expected, slice(None))
+    per_row = per_row_kernel(q, pool.k_cache, pool.v_cache, selected)
+    torch.testing.assert_close(output, per_row, atol=4e-3, rtol=1e-2)
+
+
 # A group whose rows share nothing (union of 8 x 512 blocks) fills the whole
 # table.
 def test_prefill_groups_without_overlap_fill_the_table():
@@ -263,6 +292,44 @@ def test_prefill_groups_reject_blocks_crossing_pages():
     selected = torch.zeros((8, WIDTH), dtype=torch.int32, device="cuda")
     with pytest.raises(ValueError, match="cross cache pages"):
         _launch(queries(8, 20), pool, selected, page_size=PAGE + 2)
+
+
+# The union's hash table needs a power-of-two block count that fills the
+# workgroup's lanes and fits its shared memory: other selection widths are
+# rejected before any compile.
+@pytest.mark.parametrize("num_blocks", [384, 16, 2048])
+def test_prefill_groups_reject_unsupported_block_counts(num_blocks):
+    pool = Pool(65, torch.bfloat16, seed=27)
+    width = num_blocks * BLOCK + BLOCK - 1
+    selected = torch.zeros((8, width), dtype=torch.int32, device="cuda")
+    with assert_no_triton_compile(gluon_qsa_sparse_attention_prefill_gfx950):
+        with pytest.raises(ValueError, match="power-of-two block count"):
+            _launch(queries(8, 28), pool, selected)
+
+
+# Block counts other than the indexer's 512, at both ends of the range.
+@pytest.mark.parametrize("num_blocks", [32, 1024])
+def test_prefill_groups_match_reference_at_other_block_counts(num_blocks):
+    pool = Pool(1024, torch.bfloat16, seed=29, max_tokens=16384)
+    generator = torch.Generator(device="cuda").manual_seed(30)
+    rows = 21
+    positions = 16000 + torch.arange(rows, device="cuda")
+    blocks = torch.stack(
+        [
+            torch.randperm(3000, generator=generator, device="cuda")[:num_blocks]
+            .sort()
+            .values
+            for _ in range(rows)
+        ]
+    )
+    blocks[4, num_blocks // 2 :] = -1
+    selected = slots_from_blocks(pool, 0, blocks, positions)
+    q = queries(rows, 31)
+    output = _launch(q, pool, selected)
+    per_row = per_row_kernel(q, pool.k_cache, pool.v_cache, selected)
+    torch.testing.assert_close(output, per_row, atol=4e-3, rtol=1e-2)
+    expected = reference(q, pool.k_cache, pool.v_cache, selected, DIM**-0.5)
+    _check(output.float(), expected, slice(None))
 
 
 # A graph captured at a fixed row extent replays any live rows: the slots are

@@ -193,7 +193,6 @@ def gluon_qsa_sparse_attention_decode_union_gfx950(
     keys_smem.store(key)
     slots_smem.store(slot)
     flags_smem.store(gl.zeros([ELEMS], gl.int32, elem_layout))
-    gl.barrier()
 
     # Each block looks itself up in the other rows: a binary search of its
     # logical id, then the same slot. A block found in an earlier row belongs
@@ -240,7 +239,6 @@ def gluon_qsa_sparse_attention_decode_union_gfx950(
         mask=hit,
     )
     flags_smem.atomic_scatter_or(1 << t_row, base + pos, 0, mask=hit)
-    gl.barrier()
     flags = flags_smem.load(elem_layout)
     owns = (valid & (((flags & EARLIER) == 0) | (sorted_rows == 0))).to(gl.int32)
     entry_mask = (1 << e_row) | gl.where(sorted_rows > 0, flags & (EARLIER - 1), 0)
@@ -399,7 +397,6 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     t_live = t_slot > 0
     tail_slot_smem.store(gl.where(t_live, t_slot, 1))
     tail_mask_smem.store(gl.where(t_live, 1 << t_row_local, 0))
-    gl.barrier()
 
     q_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, q_layout))
     q_d = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_layout))

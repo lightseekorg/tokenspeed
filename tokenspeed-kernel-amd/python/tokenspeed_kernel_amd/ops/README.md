@@ -1983,7 +1983,12 @@ lists 44%).
   slots inside one page (`page_size % block_size == 0`), a block either
   entirely valid (first slot positive) or entirely `<= 0`; the remaining
   columns (the in-progress compression group, `block_size - 1` slots) are
-  single slots. The slots of a row are distinct and below `2^31 - 1`. Padding
+  single slots. The block count `width // block_size` is a power of two with
+  256 to 8192 blocks over a group's rows (32 to 1024 a row at 8 rows): the
+  hash table below holds twice the group's blocks, its build spreads them
+  evenly over the workgroup's 256 lanes, and a larger table does not fit LDS.
+  The launcher rejects other widths. The slots of a row are distinct and
+  below `2^31 - 1`. Padding
   (`<= 0`, slot 0 may hold NaN), empty rows (zeros), the causal bound (it is
   in the slots) and in-chunk versus cached keys (both are slots of the same
   pool, written before the call) behave as in the per-row kernel.
@@ -2024,7 +2029,8 @@ holds the 8 query heads of two rows in the 16 MFMA M rows.
    four waves. A head's score for a slot whose block its row did not select is
    `-inf` (mask bit test), so the streaming softmax over tiles sees exactly the
    row's own slots. The 3 in-progress-group slots of each row form one
-   last private tile.
+   last private tile, the only one of a group whose rows select no complete
+   block (rows at the start of short requests).
 3. Output. `acc / l` is stored in the query dtype; no split or merge pass.
 
 LDS is 66 KB (the key table, 32 KB, and its masks, 8 KB, share space with the

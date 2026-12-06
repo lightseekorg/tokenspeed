@@ -801,7 +801,6 @@ def _list_chunk_candidates(
     fits = (listed <= LIST_CAP) & (gl.max(count, axis=0) <= slab)
     # Chunks past the row start past every entry.
     starts_smem.store(gl.where(c < chunks, first, LIST_CAP + 1))
-    gl.barrier()
     index = gl.arange(0, CAP, layout=flat_list)
     # The chunk of each list entry: the last chunk starting at or before it.
     chunk = gl.zeros([CAP], gl.int32, flat_list)
@@ -960,7 +959,6 @@ def gluon_qsa_block_topk_select_gfx950(
 
     if listed <= LIST_CAP:
         # 3. Resolve the threshold on the list.
-        gl.barrier()
         shape: gl.constexpr = [THREADS, LIST_VEC]
         keys = _select_key(
             list_scores.reshape(shape).load(list_layout).to(gl.float32, bitcast=True)
@@ -1095,7 +1093,6 @@ def gluon_qsa_block_topk_select_histogram_gfx950(
         row_ptr = gl.multiple_of(logits + row.to(gl.int64) * stride_l_n, 16)
         row_desc = cdna4.buffer.make_buffer_descriptor(row_ptr, n_cols * 4)
         hist_smem.store(gl.zeros([BINS], gl.int32, flat))
-        gl.barrier()
         lane = gl.arange(
             0, THREADS, layout=gl.SliceLayout(1, gl.SliceLayout(2, layout))
         )
@@ -1128,7 +1125,6 @@ def gluon_qsa_block_topk_select_histogram_gfx950(
                 gl.reshape(digits, [CHUNK // GROUP]),
                 0,
             )
-        gl.barrier()
         first, _, _, live_groups = _pick_digit(hist_smem, 1, BINS, num_warps)
         last, _, _, _ = _pick_digit(hist_smem, TOPK, BINS, num_warps)
         last = gl.where(live_groups >= TOPK, last, BINS - 1)
@@ -1225,7 +1221,6 @@ def gluon_qsa_block_topk_select_compact_gfx950(
         low = gl.min(c_first, axis=0)
         high = gl.min(c_last, axis=0)
         hist_smem.store(gl.zeros([BINS], gl.int32, flat))
-        gl.barrier()
         # Band bins, BAND_BINS at a time, of BAND_CHUNKS chunks per load.
         band = gl.arange(0, BAND_BINS, layout=gl.SliceLayout(0, band_layout))
         band_chunk = gl.arange(0, BAND_CHUNKS, layout=gl.SliceLayout(1, band_layout))
@@ -1250,7 +1245,6 @@ def gluon_qsa_block_topk_select_compact_gfx950(
             hist_smem.atomic_scatter_add(
                 sums, gl.minimum(b, BINS - 1), 0, mask=b <= high
             )
-        gl.barrier()
         # The candidate bound of gluon_qsa_block_topk_select_gfx950's step 1:
         # bins outside the band are zero here, but the TOPK-th group maximum
         # and every larger one are in it, and the live count is the row's.

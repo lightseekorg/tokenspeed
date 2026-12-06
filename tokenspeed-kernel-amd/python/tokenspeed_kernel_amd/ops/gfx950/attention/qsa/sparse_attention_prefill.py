@@ -49,6 +49,11 @@ _LOG2E = 1.4426950408889634
 _BLOCKS_PER_TILE = 8
 # Waves per workgroup: each takes the heads of two rows (16 MFMA rows).
 _NUM_WARPS = 4
+# Selected blocks of a row group, a power of two: the hash table holds twice as
+# many entries, its build spreads the blocks evenly over the workgroup's lanes,
+# and the next power of two (16384) fills the whole 160 KB of LDS.
+_MIN_GROUP_BLOCKS = 64 * _NUM_WARPS
+_MAX_GROUP_BLOCKS = 8192
 
 
 def _prefill_metadata(grid, kernel, args):
@@ -100,6 +105,27 @@ def _union_tile_slots(
     slots = gl.where(live, lslot_smem.gather(safe, 0) + n % BLOCK_SIZE, 1)
     masks = gl.where(live, lmask_smem.gather(safe, 0), 0)
     return slots, masks
+
+
+@gluon.jit
+def _gather_tile_slots(
+    lslot_smem,
+    lmask_smem,
+    tail_slot_smem,
+    tile,
+    num_union,
+    num_tiles,
+    layout: gl.constexpr,
+    BLOCKS_PER_TILE: gl.constexpr,
+    BLOCK_SIZE: gl.constexpr,
+):
+    # Slots to gather for tile ``tile``: a union tile, or the tail tile once
+    # the union tiles are done (at once when the rows select no complete block).
+    slots, masks_unused = _union_tile_slots(
+        lslot_smem, lmask_smem, tile, num_union, layout, BLOCKS_PER_TILE, BLOCK_SIZE
+    )
+    n = gl.arange(0, BLOCKS_PER_TILE * BLOCK_SIZE, layout=layout)
+    return gl.where(tile >= num_tiles, tail_slot_smem.gather(n, 0), slots)
 
 
 @gluon.jit
@@ -260,14 +286,11 @@ def gluon_qsa_sparse_attention_prefill_gfx950(
     live_count = gl.sum(active.to(gl.int32), axis=0)
     while live_count > 0:
         current = table_key.gather(pos, 0)
-        gl.barrier()
         # Only entries empty before this round are claimed. The smallest key of
         # an entry's claimants wins whatever the arrival order, which makes
         # the table, and so the tile order, reproducible; the others probe on.
         table_key.atomic_scatter_min(key, pos, 0, mask=active & (current == EMPTY))
-        gl.barrier()
         stored = table_key.gather(pos, 0)
-        gl.barrier()
         hit = active & (stored == key)
         placed = gl.where(hit, pos, placed)
         active = active & (stored != key)
@@ -293,9 +316,7 @@ def gluon_qsa_sparse_attention_prefill_gfx950(
     num_union = gl.sum(occupied, axis=0)
     lslot_smem = table_key.slice(0, ELEMS)
     lmask_smem = table_key.slice(ELEMS, ELEMS)
-    gl.barrier()
     table_key.store(gl.zeros([TABLE], gl.int32, table_layout))
-    gl.barrier()
     # Occupied entries have distinct ranks: OR into the zeroed lists.
     lslot_smem.atomic_scatter_or(entry_key, rank, 0, mask=occupied > 0)
     lmask_smem.atomic_scatter_or(entry_mask, rank, 0, mask=occupied > 0)
@@ -368,37 +389,84 @@ def gluon_qsa_sparse_attention_prefill_gfx950(
     # gathered. Non-temporal gathers measured 9-25% slower here (MI350X,
     # 8192-row chunks at 8k-60k tokens, 4 x 1024 rows at 90k, 32 x 500).
     GATHER_NT: gl.constexpr = False
-    k_slots, k_masks_unused = _union_tile_slots(
-        lslot_smem, lmask_smem, 0, num_union, k_n, BLOCKS_PER_TILE, BLOCK_SIZE
-    )
-    v_slots, v_masks_unused = _union_tile_slots(
-        lslot_smem, lmask_smem, 0, num_union, v_n, BLOCKS_PER_TILE, BLOCK_SIZE
-    )
+    # The first tile; each iteration below gathers the next tile while it
+    # attends the current one, and the tail tile is attended last.
     k_cur = _gather_rows(
-        k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
+        k_words,
+        _gather_tile_slots(
+            lslot_smem,
+            lmask_smem,
+            tail_slot_smem,
+            0,
+            num_union,
+            num_tiles,
+            k_n,
+            BLOCKS_PER_TILE,
+            BLOCK_SIZE,
+        ),
+        k_head,
+        k_row_words,
+        k_word_load,
+        K_WORDS,
+        GATHER_NT,
     )
     v_cur = _gather_rows(
-        v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
+        v_words,
+        _gather_tile_slots(
+            lslot_smem,
+            lmask_smem,
+            tail_slot_smem,
+            0,
+            num_union,
+            num_tiles,
+            v_n,
+            BLOCKS_PER_TILE,
+            BLOCK_SIZE,
+        ),
+        v_head,
+        v_row_words,
+        v_word_load,
+        V_WORDS,
+        GATHER_NT,
     )
     for tile in range(0, num_tiles):
-        # Gather the next tile (the tail tile after the last union tile).
-        nxt = tile + 1
-        k_slots, k_masks_unused = _union_tile_slots(
-            lslot_smem, lmask_smem, nxt, num_union, k_n, BLOCKS_PER_TILE, BLOCK_SIZE
-        )
-        v_slots, v_masks_unused = _union_tile_slots(
-            lslot_smem, lmask_smem, nxt, num_union, v_n, BLOCKS_PER_TILE, BLOCK_SIZE
-        )
-        is_tail = nxt >= num_tiles
-        kn = gl.arange(0, BLOCK_N, layout=k_n)
-        vn = gl.arange(0, BLOCK_N, layout=v_n)
-        k_slots = gl.where(is_tail, tail_slot_smem.gather(kn, 0), k_slots)
-        v_slots = gl.where(is_tail, tail_slot_smem.gather(vn, 0), v_slots)
         k_nxt = _gather_rows(
-            k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
+            k_words,
+            _gather_tile_slots(
+                lslot_smem,
+                lmask_smem,
+                tail_slot_smem,
+                tile + 1,
+                num_union,
+                num_tiles,
+                k_n,
+                BLOCKS_PER_TILE,
+                BLOCK_SIZE,
+            ),
+            k_head,
+            k_row_words,
+            k_word_load,
+            K_WORDS,
+            GATHER_NT,
         )
         v_nxt = _gather_rows(
-            v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
+            v_words,
+            _gather_tile_slots(
+                lslot_smem,
+                lmask_smem,
+                tail_slot_smem,
+                tile + 1,
+                num_union,
+                num_tiles,
+                v_n,
+                BLOCKS_PER_TILE,
+                BLOCK_SIZE,
+            ),
+            v_head,
+            v_row_words,
+            v_word_load,
+            V_WORDS,
+            GATHER_NT,
         )
         s_slots_unused, tile_masks = _union_tile_slots(
             lslot_smem,
@@ -498,7 +566,9 @@ def launch_gluon_qsa_sparse_attention_prefill_gfx950(
             block_size)`` hold blocks of ``block_size`` consecutive slots
             (a block is entirely valid, its first slot positive, or entirely
             ``<= 0``), the remaining columns single slots; ``<= 0`` is
-            padding. The slots of a row are distinct.
+            padding. The slots of a row are distinct. The block count
+            ``width // block_size`` is a power of two, 256 to 8192 blocks
+            over the rows of a group.
         scale: Softmax scale applied to query-key scores.
         block_size: Slots per block (the indexer's compression ratio).
         page_size: Slots per cache page; blocks do not cross pages.
@@ -523,6 +593,16 @@ def launch_gluon_qsa_sparse_attention_prefill_gfx950(
         raise ValueError("QSA blocks must not cross cache pages")
     if width % block_size == 0:
         raise ValueError("QSA selected slots must end with the in-progress group")
+    num_blocks = width // block_size
+    group_blocks = rows_per_group * num_blocks
+    if (
+        num_blocks & (num_blocks - 1)
+        or not _MIN_GROUP_BLOCKS <= group_blocks <= _MAX_GROUP_BLOCKS
+    ):
+        raise ValueError(
+            "QSA prefill groups need a power-of-two block count, "
+            f"{_MIN_GROUP_BLOCKS} to {_MAX_GROUP_BLOCKS} blocks a group"
+        )
     if q.stride(-1) != 1 or k_cache.stride(-1) != 1 or v_cache.stride(-1) != 1:
         raise ValueError("QSA Q/K/V head dimensions must be contiguous")
     if selected_slots.stride(-1) != 1 or selected_slots.dtype != torch.int32:
