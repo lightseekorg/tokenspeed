@@ -26,6 +26,8 @@ Complete the following preparations before you start:
   [Commit attribution](#commit-attribution) in this document.
 - Install [Git](https://git-scm.com/downloads) and
   [`pre-commit`](https://pre-commit.com/#install).
+- For VitePress documentation changes, install the Bun version declared in
+  [`docs/package.json`](docs/package.json).
 - For changes that require a local runtime, set up your environment with the
   [source-installation instructions](docs/guides/getting-started.md#from-source)
   and the README for each affected component. Use the hardware required by the
@@ -59,10 +61,11 @@ After choosing a contribution, follow these steps:
 3. Implement your change using the existing codebase patterns. Add or update
    tests for changed behavior, and update the corresponding documentation.
 4. Run the existing targeted tests that exercise your change, including relevant
-   failure paths and boundary cases. For documentation changes, check the
-   rendered headings, code examples, and local links. Record the exact commands
-   and observable results for your PR. If you cannot run a test, record the
-   reason and the remaining validation plan instead of claiming that it passed.
+   failure paths and boundary cases. For documentation changes, follow
+   [Verify documentation changes](#verify-documentation-changes). Record the
+   exact commands and observable results for your PR. If you cannot run a test,
+   record the reason and the remaining validation plan instead of claiming that
+   it passed.
 5. Before creating a commit, run the complete `pre-commit` check from the
    repository root:
 
@@ -77,6 +80,38 @@ After choosing a contribution, follow these steps:
    freshly started server before opening a PR. For iteration, follow the reload
    workflow in the
    [repository contributor instructions](AGENTS.md#development-environment).
+
+## Verify documentation changes
+
+For changes to the VitePress site under `docs/`, follow these steps:
+
+1. From the repository root, install the locked dependencies and build the site:
+
+   ```bash
+   cd docs
+   bun install --frozen-lockfile
+   bun run docs:build
+   ```
+
+   A successful build exits without errors, writes `docs/.vitepress/dist`, and
+   reports no dead internal page links.
+
+2. From `docs/`, start the local preview:
+
+   ```bash
+   bun run docs:preview
+   ```
+
+   Open the local URL printed by the command and inspect each changed page.
+   VitePress checks internal page links during the build, but it does not fetch
+   external links or validate URL fragments. Follow the external links and
+   fragment links that you changed, and confirm that each destination and anchor
+   matches the intended content.
+
+3. Check the changed content for a continuous heading hierarchy, complete code
+   blocks, meaningful image alt text, table headers, descriptive link text, and
+   text cues in addition to color. For theme or interactive changes, also verify
+   keyboard navigation, visible focus, and color contrast.
 
 ## Open a pull request
 

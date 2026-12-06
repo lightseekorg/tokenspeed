@@ -1,8 +1,8 @@
 # Configure split parallelism
 
-Use split parallelism when attention, dense, and MoE layers need different
-process groups. For one shared tensor-parallel group, [start with tensor
-parallelism](quick-start.md) instead.
+Use split parallelism when attention, dense, and mixture-of-experts (MoE)
+layers need different process groups. For one shared tensor-parallel (TP)
+group, [start with tensor parallelism](quick-start.md) instead.
 
 ## Prerequisites
 
@@ -11,7 +11,10 @@ each layer family. Replace `<model>` with your model ID or local path.
 
 ## Start with split TP sizes
 
-1. Set the total world size and the attention, dense, and MoE TP sizes:
+1. Start the server with your total world size and the attention, dense, and
+   MoE TP sizes. This example uses eight workers and TP size 4 for every layer
+   family. Replace `<model>` with your model ID or local path, and replace the
+   example sizes with your values:
 
    ```bash
    tokenspeed serve <model> \
@@ -22,9 +25,12 @@ each layer family. Replace `<model>` with your model ID or local path.
    ```
 
 2. [Validate the parallel deployment](validation.md) before sending benchmark
-   traffic.
+   traffic. Confirm that the worker count matches `--world-size`, readiness
+   returns HTTP `200 OK`, and the validation prompt returns `4`.
 
 ## Select the layout controls
+
+The following table describes the process-count and layer-layout controls:
 
 | Parameter | Use |
 | --- | --- |
@@ -56,7 +62,10 @@ That layout replicates every non-MoE weight on every rank: the MLA head
 projections (`q_b_proj`, `kv_b_proj`, `o_proj`), the dense MLPs, and the LM
 head. On a large model that is tens of GB per rank that could hold KV
 instead. Three knobs shard those weights over contiguous groups of DP ranks
-(one node, typically) while attention and the KV stay TP1/DP:
+(one node, typically) while attention and the KV stay TP1/DP.
+
+The following table describes the weight-sharding controls and the
+batch-invariant numerics option:
 
 | Parameter | Use |
 | --- | --- |
@@ -90,6 +99,7 @@ of them, each attention layer runs:
 The head exchange precedes the prologue, so the prologue sees one row count
 for the query, the latent and the write slots (RoPE commutes with the head
 permutation). The KV write and any sparse-attention indexer stay as they are.
+
 The head group's ranks all take part in every leg, including a DP rank with
 no rows this step: it still owns a head shard of the group's tokens. That
 participation lives in the attention module alone -- every decoder layer
@@ -97,12 +107,13 @@ calls its attention on an idle forward too, with its empty rows, and the
 attention joins the exchanges or returns at once depending on the layout --
 so no layer branches on the layout (the NextN and Eagle3 drafters' layers and
 LongCat's two-attention layer included). A head group whose ranks are all
-idle moves nothing and skips its collectives together. The exchange counts
-come from the gathered per-rank token tables, so there is no device sync: the
-legs up to core attention move the forward's input rows, the legs after it
-the rows a narrowing draft step reported as its collective sizing (one live
-row per request), and an idle rank sizes by the same tables. Decode CUDA
-graphs pad every DP rank to the same batch.
+idle moves nothing and skips its collectives together.
+
+The exchange counts come from the gathered per-rank token tables, so there is
+no device sync: the legs up to core attention move the forward's input rows,
+the legs after it the rows a narrowing draft step reported as its collective
+sizing (one live row per request), and an idle rank sizes by the same tables.
+Decode CUDA graphs pad every DP rank to the same batch.
 
 ### Restrict the layout to decode rows
 

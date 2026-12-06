@@ -1,6 +1,6 @@
 # Weight updates
 
-Use this reference to coordinate checkpoint and distributed weight updates, weight versions, and GPU memory release during RL workflows. For the initial API flags, see [API surface](api.md#api-parameters).
+Use this reference to coordinate checkpoint and distributed weight updates, weight versions, and GPU memory release during reinforcement learning (RL) workflows. For the initial API flags, see [API parameters](api.md#api-parameters).
 
 ## Weight versions
 
@@ -33,17 +33,17 @@ engine's client library (`ts-client`, or its Python binding,
 
 TokenSpeed serves no HTTP route for them. `ts serve`'s gateway (SMG's direct
 lane) serves them under its `/v1/rl` routes (`--enable-rl`), with the
-SGLang-compatible route names and bodies: each POST route is a control call
+SGLang-compatible route names and bodies: each `POST` route is a control call
 of the same name on every engine of the worker, its JSON body the call's
 argument, read with the route's field names and defaults
 (`ts-control/src/calls.rs`): `pause_generation`, `continue_generation`,
 `init_weights_update_group`, `destroy_weights_update_group`,
 `update_weights_from_distributed`, `update_weights_from_disk`,
 `update_weights_from_mooncake`, `release_memory_occupation`,
-`resume_memory_occupation`, `rebalance_experts` and `flush_cache`. The GET
+`resume_memory_occupation`, `rebalance_experts`, and `flush_cache`. The `GET`
 routes, such as `get_weight_version`, have no call, and a response's
 `weight_version` stays the one the engine registered with. Attention data
-parallelism of any size is
+parallelism (DP) of any size is
 supported: the scheduler completes an operation only in a round where every
 DP rank holds it (see
 [Weight updates under attention DP](#weight-updates-under-attention-dp)).
@@ -58,39 +58,48 @@ the engine warns when it joins. For RL weight sync on a single-GPU engine, set
 default); an explicit setting is never overridden.
 
 <a id="releasing-gpu-memory---enable-memory-saver"></a>
-### Releasing GPU memory (`--enable-memory-saver`)
+### GPU memory release with the `--enable-memory-saver` flag
 
-Set `--weight-memory-policy cpu_backup|discard` explicitly whenever
-`--enable-memory-saver` is enabled. The host Python package, native host and
-kernel package must be built from matching sources; an older native host is
-rejected before device initialization. See [weight memory policies](../serving/weight-memory.md)
-for the update contract and validation procedure.
+When you use `--enable-memory-saver`, set
+`--weight-memory-policy cpu_backup|discard` explicitly. The host Python
+package, native host, and kernel package must be built from matching sources;
+an older native host is rejected before device initialization. See
+[weight memory policies](../serving/weight-memory.md) for the update contract
+and validation procedure.
 
 `ReleaseMemoryOccupationReqInput` frees GPU memory between rollouts so a
 trainer colocated on the same GPUs can use it;
-`ResumeMemoryOccupationReqInput` maps it back. Both take optional `tags`; a
-release without tags frees every region the engine has, a resume without tags
-restores whatever is released:
+`ResumeMemoryOccupationReqInput` maps it back. Both take optional `tags`. A
+release without tags frees every region the engine has, and a resume without
+tags restores whatever is released. The following table describes the memory
+that each tag controls and its resume behavior:
 
 | Tag | Memory | On resume |
 | --- | --- | --- |
 | `kv_cache` | the cache arena's device regions | zeroed; a PD engine registers it with the transfer engine again |
-| `weights` | model and draft parameters, persistent attention/runtime buffers and shared workspaces | parameters use CPU backup or remain invalid until a complete update; frozen drafts and attention/runtime buffers retain CPU backup |
+| `weights` | model and draft parameters, persistent attention/runtime buffers, and shared workspaces | parameters use CPU backup or remain invalid until a complete update; frozen drafts and attention/runtime buffers retain CPU backup |
 | `cuda_graph` | the decode CUDA graphs' memory pool | discarded; replays rewrite it |
-| `acl_graph` | Ascend decode graph private pools | `--acl-graph-memory-policy` selects `discard` (default) or `cpu_backup`; see [Ascend Memory Saver](../serving/ascend-memory-saver.md) for eligibility, dependencies and wake order |
+| `acl_graph` | Ascend decode graph private pools | `--acl-graph-memory-policy` selects `discard` (default) or `cpu_backup`; see [Ascend Memory Saver](../serving/ascend-memory-saver.md) for eligibility, dependencies, and wake order |
 | `nccl` | NCCL communicator buffers (`ProcessGroupNCCL.suspend`); requires a PyTorch build with suspend support and NCCL 2.29.7 or later | resumed in place |
 
 A release waits until the scheduler is drained, and on a disaggregated
 (`--disaggregation-mode prefill|decode`) engine also until no request is
-bootstrapping, no pages are pinned for a transfer and the transfer peer holds
+bootstrapping, no pages are pinned for a transfer, and the transfer peer holds
 no sender or receiver. While a release is draining or memory is released, a
 disaggregated engine finishes new requests with an abort. Weight updates are
-refused while `weights` or `nccl` is released, so the RL order is: release
-everything, train, resume `["nccl", "cuda_graph", "weights"]` (without `nccl`
-on an older NCCL), push the new
-weights (`UpdateWeightsFromMooncakeReqInput`), resume `["kv_cache"]`. With `discard`,
-KV must be released before the weight update and cannot resume until every rank
-has loaded and committed the complete version. Under either policy, a weight
+refused while `weights` or `nccl` is released. To release memory, train, and
+push new weights, follow this order:
+
+1. Release every memory region.
+2. Train the model.
+3. Resume `["nccl", "cuda_graph", "weights"]` (without `nccl` on an older
+   NCCL).
+4. Push the new weights with `UpdateWeightsFromMooncakeReqInput`.
+5. Resume `["kv_cache"]`.
+
+With `discard`, KV must be released before the weight update and cannot resume
+until every rank has loaded and committed the complete version. Under either
+policy, a weight
 load that fails after it started requires a restart; an update that any rank
 refuses before loading runs on no rank and can be retried. A bare resume of all
 tags immediately after discard is therefore invalid. Sparse KV
@@ -116,6 +125,8 @@ With memory saver enabled, startup skips the disposable CUDA-graph memory
 probe and captures the serving graphs once. The installed memory saver cannot
 destroy a tagged probe pool and then capture again. Graph memory is therefore
 not reserved by that probe; leave headroom in `--gpu-memory-utilization`.
+
+### Disk checkpoint updates
 
 `UpdateWeightFromDiskReqInput` reloads the weights in place from a checkpoint
 directory (`model_path`, and `load_format`, which defaults to the server's).
@@ -152,10 +163,12 @@ the load has started says that the worker's weights may now mix the two
 checkpoints: reload a complete checkpoint or restart the engine before relying
 on its output. The weight version does not advance on any failure.
 
+### Unsupported CUDA-IPC updates
+
 `UpdateWeightsFromTensorReqInput` (colocated CUDA-IPC updates) fails before
 anything reaches the scheduler: TokenSpeed's scheduler does not implement the
-CUDA-IPC receive path. Use the distributed or disk update, or the Mooncake
-update described below.
+CUDA-IPC receive path. Use the distributed or disk update, or the
+[Mooncake weight update](#mooncake-weight-updates).
 
 ## Weight updates under attention DP
 
@@ -167,25 +180,25 @@ per-round DP all-reduce that already carries flush intent. One op completes
 per round. TokenSpeed then MIN-reduces the device result across the replica
 before it publishes the L3 weight version, so a failure on one rank fails the
 update everywhere. A rank whose peer never receives the op waits
-indefinitely, as with a cache flush. The design rationale is in
-`docs/design/event-loop.md`.
+indefinitely, as with a cache flush. For the design rationale, see
+[Event loop: design principles](../design/event-loop.md).
 
 The engine does not wait for running requests before a load: a request that
-runs across one generates under both weights. Pause first (see the
-trainer-side contract below) when that matters.
+runs across one generates under both weights. When that matters, pause first
+(see the [Trainer-side contract](#trainer-side-contract) section of this page).
 
 ## Mooncake weight updates
 
 Install a Model Updater SDK provider in every scheduler environment and select
 its import path with `--model-update-sdk-module`. TokenSpeed supplies the update
 session and control-plane coordination; the provider owns store access, model
-support and publication metadata. The standalone WeightStore receiver is supplied
+support, and publication metadata. The standalone WeightStore receiver is supplied
 by an external plugin rather than bundled with the runtime. Follow that
-provider's documentation for its module path, dependencies and configuration.
+provider's documentation for its module path, dependencies, and configuration.
 
 `UpdateWeightsFromMooncakeReqInput` loads one committed checkpoint version
 that the RL trainer published to a Mooncake weight store through the Model
-Updater SDK. Fields: `version` (an integer), `flush_cache` (default true),
+Updater SDK. Fields: `version` (an integer), `flush_cache` (default `true`),
 `weight_version` (optional), and `snapshot` (optional SDK publication metadata
 passed unchanged to the provider). Every scheduler process reads its own shard
 with its global rank as the SDK reader rank, on the forward thread, ordered
@@ -208,7 +221,7 @@ update keeps the current namespace unless one is given, and with L3 storage
 a new `weight_version` still requires `flush_cache=true`. A successful update
 stamps the version into generation metadata.
 
-Trainer-side contract:
+### Trainer-side contract
 
 - Pause dispatch at the router, or the engine (`PauseSchedulerReqInput`),
   before calling and resume after the reply: requests that run across the

@@ -28,8 +28,8 @@ consistent across the deployment.
      --dist-init-addr <rank0-host>:25000
    ```
 
-2. Run one `tokenspeed serve` process per node. Node rank 0 serves the HTTP API.
-   Higher ranks run the engine only and expose no endpoint.
+2. Run the command once on each node. Node rank 0 serves the HTTP API. Higher
+   ranks run the engine only and expose no endpoint.
 
    Each attention-DP replica's first rank registers with node 0's bundled
    gateway: over a same-host socket when every one of them is on node 0,
@@ -49,6 +49,10 @@ on every node:
 srun --nodes=2 --ntasks-per-node=1 tokenspeed serve <model> --attn-tp-size 16
 ```
 
+The command starts one `tokenspeed serve` process on each of the two nodes.
+TokenSpeed derives the distributed arguments from the following Slurm
+environment variables:
+
 | Argument | Derived from |
 | --- | --- |
 | `--nnodes` | `SLURM_STEP_NUM_NODES` |
@@ -63,7 +67,7 @@ The following rules control launcher integration:
 - Derivation only engages inside an `srun` step of more than one node. Outside
   a step — including the batch script of a multi-node `sbatch` — or in a
   single-node step, behavior is unchanged: launch the ranks yourself and pass
-  `--nnodes`/`--node-rank`/`--dist-init-addr`.
+  `--nnodes`, `--node-rank`, and `--dist-init-addr`.
 - If TokenSpeed detects a multi-node step but cannot resolve the topology,
   startup fails with the reason rather than falling back to a single node.
 - The derived address is the one the head node's hostname resolves to. Where
@@ -85,7 +89,10 @@ The following rules control launcher integration:
 
 Apply the same NCCL transport and channel settings on every node as well. In
 particular, do not mix IB and Socket selection or different
-`NCCL_MIN_NCHANNELS` / `NCCL_MAX_NCHANNELS` values across ranks.
+`NCCL_MIN_NCHANNELS` and `NCCL_MAX_NCHANNELS` values across ranks.
+
+After launch, [validate the parallel deployment](validation.md) before sending
+load.
 
 ## Stop every node
 

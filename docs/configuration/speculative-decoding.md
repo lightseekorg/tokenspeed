@@ -1,6 +1,6 @@
 # Speculative decoding
 
-Use this reference to configure draft models, draft trees, rejection sampling, and benchmark-only synthetic acceptance. The block verification section describes its experimental support scope.
+Use this reference to configure draft models, draft trees, rejection sampling, and benchmark-only synthetic acceptance. The following table summarizes the command-line parameters and their requirements. For the experimental support scope, see [Block verification (experimental)](#block-verification-experimental).
 
 | Parameter | Purpose |
 | --- | --- |
@@ -10,17 +10,17 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
 | `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8 and Qwen4 MoE MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
-| `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 and Qwen4 MoE MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config` and `--decode-monokernel`. `none` (default) keeps them BF16. |
+| `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 and Qwen4 MoE MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config`, and `--decode-monokernel`. `none` (default) keeps them BF16. |
 | `--speculative-num-steps` | Number of draft model steps. Defaults to `3`. |
 | `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees. |
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
-| `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` (base or DFlash2 draft, see below). Off by default. |
-| `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4` or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
-| `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)) or `synthetic` (set by `--synthetic-acceptance-length`). |
+| `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` with a [base draft](#dflash-with-a-base-draft) or [DFlash2 draft](#dflash-with-a-dflash2-draft). Off by default. |
+| `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4`, or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
+| `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)), or `synthetic` (set by `--synthetic-acceptance-length`). |
 | `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft under token-wise verification, where it records a sparse `q`. |
-| `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
-| `--speculative-exec-mode` | `EAGLE4` drafting (see below): `-1` (default) static chains and trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
+| `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE, or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
+| `--speculative-exec-mode` | `EAGLE4` drafting (see [EAGLE-4](#eagle-4)): `-1` (default) static chains and trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
 | `--speculative-compute-intensity` | EAGLE-Harness policy tier: `high_intensity` (default) or `low_intensity` for trees, `chain_intensity` for chains (`--speculative-eagle-topk 1`). |
 | `--speculative-chain-width-table` | EAGLE-Harness chains in exec modes 0 and 1: `MIN_BS:WIDTH,...` fixes the verify width of rounds with at least `MIN_BS` live requests. `off` (default) lets the confidence rule decide every round. |
@@ -38,7 +38,7 @@ after its first draft step, so the verified-state commit, output copies and the
 next round's metadata refresh run beside the rest of the draft chain. Rank 0
 logs whether it is on. `TOKENSPEED_DRAFT_GRAPH_OVERLAP=0` turns it off; `=1`
 requires it and fails at startup when the configuration does not support it.
-See [the design note](../design/unified_path.md#whole-graph-draft-overlap).
+For more information, see [Whole-graph draft overlap](../design/unified_path.md#whole-graph-draft-overlap).
 
 ## Synthetic acceptance length
 
@@ -67,8 +67,8 @@ target-resampling pass.
 **Do not use generated text for correctness or accuracy evaluation.** Request
 termination can truncate the last verification's output.
 
-Either spelling below configures three draft slots (verify width four) and
-AL `2.6`:
+Either of the following argument forms configures three draft slots (verify
+width four) and AL `2.6`:
 
 ```bash
 --sampling-backend greedy --speculative-algorithm MTP --speculative-num-steps 3 --synthetic-acceptance-length 2.6
@@ -87,13 +87,17 @@ makes past a fully accepted window, with the same per-request noise.
 For block drafters with implicit widths, the upper bound is checked against
 the checkpoint's resolved verify width when the sampler is initialized.
 
+## Draft chains and trees
+
 `EAGLE3` and `MTP` drafts are chains by default: `--speculative-num-draft-tokens`
 must equal `--speculative-num-steps + 1`. With `--speculative-eagle-topk` above 1
 they draft a tree instead, and `--speculative-num-draft-tokens` is its node
 budget (root included). Set it explicitly: topk 1..16, steps 1..10,
 `(steps - 1) * topk` lane slots within the node budget, and at most 64 nodes. Trees need the `trtllm`
-attention backends (`trtllm_mla` or `tokenspeed_mla` for MLA models) and the `greedy`, `triton`, `flashinfer` or `sonic` sampling backend; see
+attention backends (`trtllm_mla` or `tokenspeed_mla` for MLA models) and the `greedy`, `triton`, `flashinfer`, or `sonic` sampling backend; see
 [draft-tree speculation](../design/tree-speculation.md) for the full scope.
+
+### MTP head shapes
 
 `MTP` serves two head shapes under one flag. An Eagle-like head (one MTP
 layer chained on its own hidden, such as DeepSeek NextN) runs the Eagle chain.
@@ -118,7 +122,7 @@ planned follow-up.
 `EAGLE4` serves an EAGLE-4 draft, whose candidate head scores a short list of
 candidate tokens per draft row instead of the whole vocabulary. With the
 default `--speculative-exec-mode -1` it drafts static chains and trees under
-the `EAGLE3` rules above.
+the preceding `EAGLE3` rules.
 
 The draft config selects its layer's structure: `attn_norm` merges the
 embedding and hidden inputs through `eh_proj`, `use_rope: false` attends
@@ -133,7 +137,7 @@ how deep the draft grows and how many nodes the target verifies. Measure the cos
 (`python -m tokenspeed.runtime.execution.drafter.eagle_harness.measure_run --help`),
 then serve with `--speculative-data-path` set to its run directory and the
 same draft shape, TP size, attention backends, KV-cache dtype
-(`--kv-cache-dtype`) and state dtype. Exec mode
+(`--kv-cache-dtype`), and state dtype. Exec mode
 `1` serves evaluation clients that write their batch size to
 `<data path>/config/benchmark_config.json`: it runs like exec mode `0`,
 except that a tree round far smaller than that batch drafts only the root's
@@ -198,7 +202,8 @@ prefill`): that role never verifies a chain and its candidates ship without
 role only.
 
 Requirements: `--speculative-algorithm EAGLE3`, `MTP`, `DSPARK` (each
-DSpark Markov step samples its token) or `DFLASH` (covered below),
+DSpark Markov step samples its token), or `DFLASH` (described in the following
+sections),
 `--speculative-eagle-topk 1`,
 and `--sampling-backend flashinfer`, `flashinfer_full`, `sonic`, or `triton`
 (`sonic` reads `q` at its top-128 target candidates; `triton` runs the rule
@@ -252,9 +257,10 @@ rule (`coin * q(x) < p(x)`, residual `norm(relu(p - q))`), so the served
 distribution is the target's `p`. The rows share no token dependency, so one
 GEMM projects all `num_draft_tokens - 1` of them through the head, and each
 row draws with its own noise offset. Greedy requests keep the argmax and a
-one-hot `q`. The verifier is one of `flashinfer`, `flashinfer_full` or `sonic`,
+one-hot `q`. The verifier is one of `flashinfer`, `flashinfer_full`, or `sonic`,
 or `triton` under [block verification](#block-verification-experimental);
-token-wise `triton` reads only the DFlash2 `q` below, so that pairing is
+token-wise `triton` reads only the DFlash2 `q` described in the following
+section, so that pairing is
 refused when the server loads the draft.
 
 Both rules serve `p`, so the flag changes the acceptance rate and not the
@@ -262,7 +268,7 @@ distribution. The draft-prob rule accepts `1 - TV(p, q)` of the drafts and the
 target-only rule `p(argmax q)`; which is higher for a draft trained to be read
 greedily is a measurement, not a given.
 
-- Memory: the same dense rows as the step drafters above,
+- Memory: the same dense rows as the step drafters,
   `(max_num_seqs + 2) x num_draft_tokens x vocab_size x 4` bytes, plus the
   verifier's gather buffer. Those rows are persistent; the block's own peak is
   transient and sits in the drafting round: the one GEMM's whole-vocabulary
@@ -285,26 +291,26 @@ greedily is a measurement, not a given.
 
 `DFLASH` takes the flag with a DFlash2 draft (a checkpoint with candidate
 selector weights) and `--sampling-backend triton` only; a DFlash2 draft with
-any other backend is refused when the server loads it, except under block
-verification (below). The DFlash2 walk picks
+any other backend is refused when the server loads it, except under [block
+verification](#block-verification-experimental). The DFlash2 walk picks
 one of the selector's `K` candidates per draft step. Under the flag a sampling request draws that
 candidate from `q = softmax(scores / T)` over the `K` edges out of the
-previous pick, with noise keyed by the request's seed, the round and the drawn
+previous pick, with noise keyed by the request's seed, the round, and the drawn
 token id, so every TP rank draws the same token. Greedy requests keep the best
-edge. Requests with top-k disabled and `top_p < 1` also keep it (see the
-routes below), as does a step whose scores are not finite. None of these
-three records a proposal. The walk records `q` and the candidate ids per step,
+edge. Requests with top-k disabled and `top_p < 1` also keep it (see the Routes
+entry in the following list), as does a step whose scores are not finite. None
+of these three records a proposal. The walk records `q` and the candidate ids per step,
 which is `K` entries instead of a vocabulary row. Verify accepts draft `x` with
 probability `min(1, p'(x) / q(x))` and on rejection samples from
 `norm(max(p' - q, 0))`, where `p'` is the target distribution after the
-request's temperature, top-k and top-p, the one the Triton backend serves.
+request's temperature, top-k, and top-p, the one the Triton backend serves.
 
 - Memory: `q` reuses the draft-tree q tables (`RuntimeStates.future_draft_q`),
   (C + 2) x (num_draft_tokens - 1) x K x 8 bytes, where C is the rank-local
   resident capacity, plus two int32 rows of num_draft_tokens per slot. That is under 1 MB at 512 slots, 8
   draft tokens and `K = 16`. No dense per-vocab rows, no gather buffer, and
   the draft head keeps its shard-local top-K.
-- No proposal: a fresh admission, a PD landing and a forced single-token
+- No proposal: a fresh admission, a PD landing, and a forced single-token
   verify record no `q`. Their drafts are checked by the target-only rule,
   which keeps a draft exactly when it equals the target's own draw at that
   position. So a landed request's first verify can still accept drafts,
@@ -332,6 +338,8 @@ rows, `(max_num_seqs + 2) x num_draft_tokens x vocab_size x 4` bytes, plus one
 fp32 vocabulary row per batch row for the draws; the draft head still keeps
 its shard-local top-K.
 
+## Block drafters
+
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
 block instead of one token per step, so their two token counts are coupled.
 `--speculative-num-draft-tokens` is the verify width -- one anchor row plus one
@@ -353,6 +361,8 @@ differently:
 
 A checkpoint that declares no `block_size` leaves both flags as given.
 
+### DFlash2 architectures
+
 A checkpoint whose architecture is `DFlash2DraftModel` uses the same `DFLASH`
 launch method. TokenSpeed selects its grouped-convolution and candidate-selector
 runtime from the checkpoint architecture, so you need no separate algorithm
@@ -366,8 +376,10 @@ proposed.
 transformer replaces the candidate selector and picks the block's tokens one
 at a time from a shared candidate pool. Greedy requests take each slot's best
 candidate. Under `--enable-speculative-sampling` the picks are drawn and
-record a dense `q`, zero off the pool, which `flashinfer`, `flashinfer_full`
+record a dense `q`, zero off the pool, which `flashinfer`, `flashinfer_full`,
 and `sonic` read, or `triton` under block verification.
+
+### Pipeline-parallel prefill
 
 On a prefill server with `--pipeline-parallel-size > 1`, TokenSpeed accepts
 speculation for `MTP` and `DSPARK` only. The drafter runs on the last stage,
@@ -386,6 +398,8 @@ same drafter would on a single-stage server (the `Mtp` and EAGLE-style
 drafters enqueue every depth's KV write inside their run, so they finalize
 layerwise; startup still rejects a drafter class without that guarantee
 there).
+
+### Draft attention backends
 
 A block drafter writes its KV at the target's cache locations, so it shares the
 target's page table: the prefix granularity is the target cache recipe's and
@@ -411,7 +425,7 @@ vocabulary-shard candidate selection and, unless the batch's top-k bounds the
 candidates, sorts whole rows. The names follow vLLM: `--enable-speculative-sampling` is
 `draft_sample_method=probabilistic`, and `--speculative-config` also accepts
 the `draft_sample_method` and `rejection_sample_method` keys. It supports `DSPARK` (probabilistic Markov drafting), `EAGLE3`
-with `--speculative-eagle-topk 1` and `DFLASH`; block verification is defined
+with `--speculative-eagle-topk 1`, and `DFLASH`; block verification is defined
 on a single chain, so draft trees are refused. EAGLE3 already samples its
 chain under `--enable-speculative-sampling`, and its hot-token `q` is recorded
 over the full vocabulary with zeros outside the draft vocabulary. Every
@@ -420,7 +434,7 @@ zero outside each step's `K` edges and a Domino corrector's outside its
 candidate pool. The feature is disabled by default; without it, the greedy
 DSpark path and the token-wise EAGLE3 and DFLASH verifiers are unchanged. The
 initial support scope is aggregate TP, including DCP, without
-attention DP, DP sampling, pipeline parallelism or PD disaggregation. Other
+attention DP, DP sampling, pipeline parallelism, or PD disaggregation. Other
 combinations fail at startup.
 
 Draft probabilities follow the request temperature; greedy requests retain
@@ -444,9 +458,9 @@ Markov drafting. Unlike `block`, it needs `--sampling-backend flashinfer`.
 The drafter still samples: the full-vocabulary draft logits (and DSpark's Markov
 steps) and the recorded fp32 draft probabilities all stay on the path. Verify
 gathers those probabilities and runs the standard draft-probability chain rule
-for its cost; the synthetic length then replaces its outcome, as in the greedy
-synthetic mode above. The block verifier itself is not run, because synthetic
-rejection replaces it. The token at the cutoff is drawn from the target
+for its cost; the synthetic length then replaces its outcome, as in the
+preceding greedy synthetic mode. The block verifier itself is not run because
+synthetic rejection replaces it. The token at the cutoff is drawn from the target
 probabilities at that position (the argmax for greedy requests); this costs one
 full-vocabulary pass per request. Do not use generated text for correctness or
 accuracy evaluation; validate the algorithm and its natural acceptance length

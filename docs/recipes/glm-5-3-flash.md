@@ -1,8 +1,9 @@
 # GLM 5.3 Flash
 
-TokenSpeed automatically configures the GLM-5.3-Flash Kimi Delta Attention
-(KDA) and DeepSeek Sparse Attention (DSA) backends and supports multi-token
-prediction (MTP) from the base checkpoint. On platforms without DeepGEMM, the
+Serve GLM-5.3-Flash on NVIDIA or AMD GPUs. TokenSpeed automatically configures
+the GLM-5.3-Flash Kimi Delta Attention (KDA) and DeepSeek Sparse Attention
+(DSA) backends and supports multi-token prediction (MTP) from the base
+checkpoint. On platforms without DeepGEMM, the
 four-stream hyper-connections (mHC) use a portable Triton path and switch to a
 tiled prefill projection above 256 tokens.
 
@@ -17,7 +18,8 @@ tiled prefill projection above 256 tokens.
     [AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4).
 - If you plan to serve multimodal requests, `ffmpeg`.
 
-## Install ffmpeg for multimodal requests
+<a id="install-ffmpeg-for-multimodal-requests"></a>
+## Optional: Install ffmpeg for multimodal requests
 
 If you plan to serve multimodal requests, install `ffmpeg` before starting the
 server:

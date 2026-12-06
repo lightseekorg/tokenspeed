@@ -17,17 +17,23 @@ a mode: the scheduler plans the same chunk on every rank, cache allocation and
 the P->D transfer see page ownership only, and `--chunked-prefill-size` keeps
 counting the whole chunk, so size it as `N x rows-per-rank`.
 
-Per layer the rows a rank holds are its shard: attention needs no gather or
-reduce around it (its weights are head-replicated by default, or its own
-head-TP tail returns the shard's rows; see [head TP over the query
-shards](#head-tp-over-the-query-shards)), the dense and MoE legs run the
-all-gather / reduce-scatter path over the shard's row table, the KV write
-all-gathers each rank's rotated latent to the whole span before the
-owner-masked store, the sparse DSA indexer and attention score the gathered
-history of each request group, and the model exit gathers only the sampled
-rows (one per request) before the LM head. Every QCP collective is data
-movement, so a row's bits do not depend on which rank computes it (see the
-[numerics design](../../design/numerics.md)).
+For each layer, the rows a rank holds are its shard. Attention needs no gather
+or reduce around the shard: its weights are head-replicated by default, or its
+own head-TP tail returns the shard's rows. For more information, see [Head TP
+over the query shards](#head-tp-over-the-query-shards). The rest of the
+per-layer data flow uses the shard as follows:
+
+- The dense and MoE legs run the all-gather / reduce-scatter path over the
+  shard's row table.
+- The KV write all-gathers each rank's rotated latent to the whole span before
+  the owner-masked store.
+- The sparse DSA indexer and attention score the gathered history of each
+  request group.
+- The model exit gathers only the sampled rows (one per request) before the LM
+  head.
+
+Every QCP collective is data movement, so a row's bits do not depend on which
+rank computes it (see the [numerics design](../../design/numerics.md)).
 
 DSA packs whole request histories into contiguous groups within its reserved
 history workspace. It keeps the minimum group count that fits the workspace,
@@ -59,27 +65,37 @@ every rank.
 
 ## Head TP over the query shards
 
-Without `--attn-head-tp-size` the shard group's ranks hold different rows and
+Without `--attn-head-tp-size`, the shard group's ranks hold different rows and
 every rank holds every head of `q_b_proj`, `kv_b_proj`, and `o_proj` (the
 mapping resolves `attn.head_tp_size` to 1). `--attn-head-tp-size N` shards
-those three projections by heads over the shard group instead — the same head
-group the [decode-side layout](split-parallelism.md#decode-side-tp-layouts-under-attention-dp)
-builds over DP ranks, here `== qcp_group`, with the same exchange around core
-attention: the ranks token-all-gather the normalized q latent to the span,
-`q_b_proj` runs this rank's `H / N` heads of every row, the heads-to-tokens
-all-to-all returns the shard's rows with every head, the prologue rotates them
-on the shard's own positions and writes the gathered KV as every QCP forward
-does, the sparse core attends the gathered history with every head, the
-tokens-to-heads all-to-all hands the head slice of every row to the local
-`w_vc`, and the `o_proj` tail returns the shard's rows (row-parallel `o_proj`
-plus a token reduce-scatter, or under `--tp-batch-invariant attn` the
-column-parallel `o_proj` with an all-gather of the heads in front and an
-all-to-all back). The exchange counts are the shard plan's, so there is no
-host sync. A rank whose shard is empty joins every leg. The drafter's decode
-steps hold every row on every rank, exchange nothing, attend this rank's head
-slice (the DCP arm over the KVP pages -- the page-sharded KV of
-`--kv-parallel-size` -- as attention TP runs it) and all-reduce the `o_proj`
-partials (all-gather the hidden shards under `--tp-batch-invariant attn`).
+those three projections by heads over the shard group instead. This is the
+same head group the [decode-side
+layout](split-parallelism.md#decode-side-tp-layouts-under-attention-dp) builds
+over DP ranks, here `== qcp_group`, with the same exchange around core
+attention:
+
+1. The ranks token-all-gather the normalized q latent to the span.
+2. `q_b_proj` runs this rank's `H / N` heads of every row.
+3. The heads-to-tokens all-to-all returns the shard's rows with every head.
+4. The prologue rotates them on the shard's own positions and writes the
+   gathered KV as every QCP forward does.
+5. The sparse core attends the gathered history with every head.
+6. The tokens-to-heads all-to-all hands the head slice of every row to the
+   local `w_vc`.
+7. The `o_proj` tail returns the shard's rows through row-parallel `o_proj`
+   plus a token reduce-scatter. Under `--tp-batch-invariant attn`, it instead
+   uses column-parallel `o_proj` with an all-gather of the heads in front and
+   an all-to-all back.
+
+The exchange counts are the shard plan's, so there is no host sync. A rank
+whose shard is empty joins every leg.
+
+The drafter's decode steps hold every row on every rank, exchange nothing,
+attend this rank's head slice (the DCP arm over the KVP pages -- the
+page-sharded KV of `--kv-parallel-size` -- as attention TP runs it), and
+all-reduce the `o_proj` partials (all-gather the hidden shards under
+`--tp-batch-invariant attn`).
+
 The expanded (dense MLA) prefill still refuses head TP; the layout serves the
 absorbed sparse prefill only. The decode-only rules of the DP layout (role,
 decode-shaped autotune) do not apply: the prefill role's requirements and
@@ -126,8 +142,10 @@ decode side.
      --chunked-prefill-size 16384
    ```
 
-2. [Validate the parallel deployment](validation.md), including rank startup,
-   API readiness through the serving frontend, and output correctness.
+2. [Validate the parallel deployment](validation.md) before sending benchmark
+   traffic. Confirm that every expected rank runs on its assigned GPU,
+   readiness through the serving frontend returns HTTP `200 OK`, and the
+   validation prompt returns `4`.
 
 Drop `--attn-head-tp-size 8 --tp-batch-invariant attn` for the head-replicated
 layout (the same bits, 189 MB more attention weight per instance per rank), or

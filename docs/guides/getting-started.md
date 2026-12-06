@@ -20,7 +20,7 @@ Prepare the resources required by your installation path:
 
 ## Choose an installation method
 
-Choose one of the following installation paths:
+Choose one installation path. Each link goes to a section of this page:
 
 - **[CUDA nightly wheels](#install-cuda-nightly-wheels)**: Install prebuilt
   packages for a CUDA 13 environment.
@@ -30,9 +30,10 @@ Choose one of the following installation paths:
   engine from a repository checkout. For H100/H200 with CUDA Toolkit 12.9, use
   the dedicated [Hopper / CUDA 12.9 source-install recipe](hopper-cu129.md).
 
-## Start a runner container
+<a id="start-a-runner-container"></a>
+## Optional: Start a runner container
 
-Optional: Use the runner container as your development environment. Replace
+Use the runner container as your development environment. Replace
 `/raid/cache` with the host directory that you want to mount as the container's
 cache directory.
 
@@ -83,7 +84,8 @@ On a CUDA 13 GPU host, install or upgrade TokenSpeed in an activated Python
 3.11–3.13 environment:
 
 ```bash
-python -m pip install --upgrade tokenspeed --extra-index-url https://lightseek.org/whl/nightly
+python -m pip install --upgrade tokenspeed \
+  --extra-index-url https://lightseek.org/whl/nightly
 ```
 
 Each TokenSpeed nightly uses a `.postYYYYMMDD` version and depends on the exact
@@ -91,7 +93,8 @@ same-date `tokenspeed-kernel` nightly. To select a particular date, pin its
 version. This example selects September 30, 2026:
 
 ```bash
-python -m pip install "tokenspeed==0.1.0.post20260930" --extra-index-url https://lightseek.org/whl/nightly
+python -m pip install "tokenspeed==0.1.0.post20260930" \
+  --extra-index-url https://lightseek.org/whl/nightly
 ```
 
 To reinstall a replaced nightly with the same version, add `--no-cache-dir` and
@@ -99,18 +102,32 @@ To reinstall a replaced nightly with the same version, add `--no-cache-dir` and
 
 #### Install ROCm nightly wheels
 
-For ROCm 7.2 on Linux x86_64, use a fresh Python 3.11–3.13 environment. Install
-ROCm PyTorch before installing TokenSpeed from the separate ROCm nightly index.
-The final two commands verify the ROCm PyTorch build and installed dependencies:
+For ROCm 7.2 on Linux x86_64, complete these steps in a fresh, activated Python
+3.11–3.13 environment:
 
-```bash
-python -m pip install "torch==2.14.0" "torchvision==0.29.0" \
-  --index-url https://download.pytorch.org/whl/rocm7.2
-python -m pip install --upgrade tokenspeed \
-  --extra-index-url https://lightseek.org/whl/nightly/rocm7.2
-python -c 'import torch; assert torch.version.hip, torch.__version__'
-python -m pip check
-```
+1. Install ROCm PyTorch:
+
+   ```bash
+   python -m pip install "torch==2.14.0" "torchvision==0.29.0" \
+     --index-url https://download.pytorch.org/whl/rocm7.2
+   ```
+
+2. Install or upgrade TokenSpeed from the separate ROCm nightly index:
+
+   ```bash
+   python -m pip install --upgrade tokenspeed \
+     --extra-index-url https://lightseek.org/whl/nightly/rocm7.2
+   ```
+
+3. Verify the ROCm PyTorch build and installed dependencies:
+
+   ```bash
+   python -c 'import torch; assert torch.version.hip, torch.__version__'
+   python -m pip check
+   ```
+
+   Both commands exit with status `0` when the ROCm build and installed
+   dependencies pass these checks.
 
 Preinstalling ROCm PyTorch matters because pip's extra index does not take
 priority over PyPI when selecting dependencies. The ROCm index supplies ROCm
@@ -118,7 +135,8 @@ priority over PyPI when selecting dependencies. The ROCm index supplies ROCm
 TokenSpeed wheel. When upgrading, avoid accidentally choosing a newer CUDA-only
 PyPI release.
 
-You can pin `tokenspeed==0.1.1.postYYYYMMDD` once that date is present in both
+To select a particular ROCm nightly, pin
+`tokenspeed==0.1.1.postYYYYMMDD`. Replace `YYYYMMDD` with a date present in both
 ROCm nightly package indexes.
 
 For the nightly publication schedule, replacement behavior, and recovery
@@ -162,7 +180,8 @@ activated Python 3.11 environment:
    pip install -e tokenspeed-engine/
    ```
 
-## Verify
+<a id="verify"></a>
+## Verify the installation
 
 Verify the installation from the same activated environment:
 
@@ -175,13 +194,15 @@ tokenspeed serve --help
 All three commands should exit successfully. `tokenspeed env` prints the
 runtime environment, and `tokenspeed serve --help` prints the server options.
 
-## Launch
+<a id="launch"></a>
+## Launch a server
 
 Follow [Launching a server](launching.md) to start your first server, check its
 readiness, and verify inference with an API request. For model-specific launch
 configurations, see [Model recipes](../recipes/models.md).
 
-### AMD RDNA4 (`gfx1201`)
+<a id="amd-rdna4-gfx1201"></a>
+### Optional: Launch on AMD RDNA4 (`gfx1201`)
 
 `gfx1201` devices, including the Radeon AI PRO R9700, use the existing portable
 Triton kernels and ROCm library implementations. Install a ROCm PyTorch build

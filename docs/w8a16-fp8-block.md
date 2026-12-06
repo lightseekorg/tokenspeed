@@ -1,7 +1,8 @@
 # FP8 block storage with BF16 computation
 
 Use FP8 block storage to keep E4M3 checkpoint weights and FP32 block scales
-while computing with BF16 activations and GEMMs.
+while computing with BF16 activations and general matrix multiplication (GEMM)
+operations.
 
 ## Select the quantization mode
 
@@ -49,8 +50,8 @@ The following constraints apply to kernel planning and selection:
   planner.
 - The `rl-bitwise` envelope requires a batch-invariant BF16 GEMM implementation.
   When none is registered for the device and shape, layer construction fails.
-- MoE execution requires a registered kernel advertising `w8a16_fp8_block`.
-  Unsupported backends fail selection.
+- Mixture-of-experts (MoE) execution requires a registered kernel advertising
+  `w8a16_fp8_block`. Unsupported backends fail selection.
 
 ## Online updates and validation
 

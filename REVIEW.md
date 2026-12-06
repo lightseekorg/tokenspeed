@@ -44,6 +44,15 @@ pre-existing issues from regressions introduced by the PR.
 - Broken code/documentation references and configuration documentation that
   disagrees with the implementation.
 
+## Review documentation changes
+
+Use the [documentation verification guide](CONTRIBUTING.md#verify-documentation-changes)
+to review documentation changes. Check technical claims, commands, parameters,
+and examples against the source, configuration, or existing tests. Confirm that
+the PR describes the reader-facing change and records the applicable build,
+link, anchor, and accessibility checks. If a relevant check was not run, require
+the reason and remaining validation plan rather than assuming that it passed.
+
 ## Domain references
 
 Treat the design documents as the source of truth. Justify and document
@@ -64,7 +73,6 @@ deliberate deviations in the same change.
 ## Skip
 
 - Formatting-only changes and style comments already enforced by tooling.
-- Documentation-only PRs under `docs/**`.
 - Dependency version bumps with no code changes.
 
 ## Claude workflow setup and operation

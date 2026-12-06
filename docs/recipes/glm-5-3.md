@@ -9,6 +9,7 @@ draft checkpoint.
 
 - Complete the [TokenSpeed environment setup](../guides/getting-started.md) and
   make the `ts` command available.
+- Make the `curl` command available to verify server readiness.
 - Provide eight NVIDIA GPUs for the NVIDIA command, or eight AMD
   MI350X/MI355X (`gfx950`) GPUs for the AMD command.
 - Make sure that you can access the checkpoint for your platform:

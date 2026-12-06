@@ -82,6 +82,10 @@ export default defineConfig({
             text: "DeepSeek V4.1-Flash",
             link: "/recipes/deepseek-v4-1-flash"
           },
+          {
+            text: "Adaptive DSpark verification for DeepSeek V4.1",
+            link: "/guides/dsv41-adaptive-dspark"
+          },
           { text: "GLM 5.3", link: "/recipes/glm-5-3" },
           { text: "GLM 5.3 Flash", link: "/recipes/glm-5-3-flash" },
           { text: "GLM5 / GLM5.2", link: "/recipes/glm5-glm5-2" },
@@ -93,6 +97,10 @@ export default defineConfig({
             link: "/recipes/kimi-k2-5-k2-6"
           },
           { text: "Kimi K3", link: "/recipes/kimi-k3" },
+          {
+            text: "Kimi K3 on Hopper with PD, DeepEP, and DSpark",
+            link: "/guides/kimi-k3-hopper-pd"
+          },
           { text: "Kimi K3.1 Pro", link: "/recipes/kimi-k3-1-pro" },
           { text: "MiniMax M3", link: "/recipes/minimax-m3" },
           { text: "MiniMax M3.1", link: "/recipes/minimax-m3-1" },
@@ -253,14 +261,6 @@ export default defineConfig({
             link: "/guides/forward-reload"
           },
           {
-            text: "Deploy Kimi K3 on Hopper with PD, DeepEP, and DSpark",
-            link: "/guides/kimi-k3-hopper-pd"
-          },
-          {
-            text: "Adaptive DSpark verification",
-            link: "/guides/dsv41-adaptive-dspark"
-          },
-          {
             text: "Sampling probability calibration",
             link: "/guides/sampling-calibration"
           },
@@ -284,6 +284,64 @@ export default defineConfig({
             link: "/npu-operator-ci"
           },
           { text: "Metric output plugins", link: "/metrics-plugins" }
+        ]
+      },
+      {
+        text: "Architecture and decisions",
+        collapsed: true,
+        items: [
+          {
+            text: "Design notes",
+            collapsed: true,
+            items: [
+              {
+                text: "Event loop design",
+                link: "/design/event-loop"
+              },
+              {
+                text: "Cache concepts",
+                link: "/design/cache-concepts"
+              },
+              {
+                text: "Scheduler design",
+                link: "/design/scheduler"
+              },
+              {
+                text: "Unified decode path",
+                link: "/design/unified_path"
+              }
+            ]
+          },
+          {
+            text: "RFCs and decision history",
+            collapsed: true,
+            items: [
+              {
+                text: "RFC 0002: Rust control plane",
+                link: "/rfcs/0002-rust-control-plane"
+              },
+              {
+                text: "RFC 0003: Forward reload",
+                link: "/rfcs/0003-forward-reload"
+              },
+              {
+                text: "RFC 0004: Peer prefix sharing",
+                link: "/rfcs/0004-peer-prefix-sharing"
+              },
+              {
+                text: "RFC 0005: Runtime PD roles",
+                link: "/rfcs/0005-runtime-pd-roles"
+              },
+              {
+                text: "RFC 0006: Disk tier",
+                link: "/rfcs/0006-disk-tier"
+              },
+              {
+                text: "RFC 0007: Dependency-aware hybrid cache management",
+                link: "/rfcs/0007-dependency-aware-hybrid-cache-management"
+              }
+            ]
+          }
         ]
       }
     ],

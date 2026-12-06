@@ -2,6 +2,10 @@
 
 Use this reference to choose model and tokenizer sources, control checkpoint loading, and configure remote code. It also describes checkpoint prefetch and rank-sharded loading behavior.
 
+## Command-line parameters
+
+The following table lists the parameters for selecting model and tokenizer sources and controlling checkpoint loading:
+
 | Parameter | Purpose |
 | --- | --- |
 | positional `model` | Model path or Hugging Face repo ID. |
@@ -9,15 +13,35 @@ Use this reference to choose model and tokenizer sources, control checkpoint loa
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Select tokenizer behavior. `auto` uses fast tokenizers and model-specific hooks when available. |
 | `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
-| `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` (requires `runai-model-streamer>=0.16.1`, or `pip install "tokenspeed[runai]"`): `concurrency` (positive int), `memory_limit` (non-negative int bytes), `distributed` (bool), and `distributed_scope` (`"local"` or `"global"`, required when `distributed` is `true` and rejected when `false`). `"local"` sets `RUNAI_STREAMER_DIST_GLOBAL=0` (broadcast within each node); `"global"` sets `RUNAI_STREAMER_DIST_GLOBAL=1` (shard reads and broadcast across all hosts in the default NCCL process group). Distributed streaming requires CUDA and a multi-rank process group with NCCL serving CUDA, pins `RUNAI_STREAMER_DIST=1`, and streams through `cuda:<rank>` (subject to `runai-model-streamer`'s internal `2 * max_chunk` free-VRAM check). Yielded tensors are copied out of streamer staging buffers to standalone CPU storage in both distributed and non-distributed modes. |
+| `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` options, see [Run:ai model streamer options](#run-ai-model-streamer-options) on this page. |
 | `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |
 | `--revision` | Model branch, tag, or commit. |
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
 
-When constructing `ServerArgs` or `ModelConfig` in Python, remote code is
+<a id="run-ai-model-streamer-options"></a>
+### Run:ai model streamer options
+
+To install the dependency required by `runai_streamer` with TokenSpeed, run `pip install "tokenspeed[runai]"`. Pass the following options in `--model-loader-extra-config`:
+
+- `concurrency`: A positive integer.
+- `memory_limit`: A non-negative integer number of bytes.
+- `distributed`: A Boolean value.
+- `distributed_scope`: `"local"` or `"global"`. This option is required when `distributed` is `true` and rejected when `distributed` is `false`:
+  - `"local"` sets `RUNAI_STREAMER_DIST_GLOBAL=0` to broadcast within each node.
+  - `"global"` sets `RUNAI_STREAMER_DIST_GLOBAL=1` to shard reads and broadcast across all hosts in the default NCCL process group.
+
+Distributed streaming requires CUDA and a multi-rank process group with NCCL serving CUDA. It pins `RUNAI_STREAMER_DIST=1` and streams through `cuda:<rank>`, subject to `runai-model-streamer`'s internal `2 * max_chunk` free-VRAM check.
+
+The loader copies yielded tensors out of streamer staging buffers to standalone CPU storage in both distributed and non-distributed modes.
+
+## Remote code
+
+When you construct `ServerArgs` or `ModelConfig` in Python, remote code is
 disabled by default. Pass `trust_remote_code=True` to allow custom code from
 the model repository.
+
+## Checkpoint file permissions
 
 Safetensors checkpoints only need read permission. The loader does not create
 shared writable mappings of source shards. Models that need shared writable
@@ -34,6 +58,8 @@ wait for another rank and can demand-page an unfinished peer shard. Models
 with rank-dependent weight-name filters prefetch independently. Use
 `--disable-weight-loader-prefetch-checkpoints` to disable prefetch or
 `--weight-loader-prefetch-num-threads` to set reader concurrency per rank.
+
+## Rank-sharded state loading
 
 The programmatic `LoadConfig(load_format="sharded_state")` loader reads only
 the current global rank's files,

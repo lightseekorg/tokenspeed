@@ -5,11 +5,14 @@ then apply the model-family and transport constraints for that deployment.
 
 ## Choose a deployment shape
 
-Large MoE models usually choose one of these shapes:
+For a large MoE model, choose one of these shapes:
 
-- TP only: simplest startup path, often best for smaller MoE checkpoints.
-- TP + EP: tensor parallelism within a replica, expert parallelism across ranks.
-- DP + EP: multiple replicated decode groups with experts distributed inside each group.
+- Tensor parallelism (TP) only: simplest startup path, often best for smaller MoE
+  checkpoints.
+- TP + expert parallelism (EP): tensor parallelism within a replica, expert
+  parallelism across ranks.
+- Data parallelism (DP) + EP: multiple replicated decode groups with experts
+  distributed inside each group.
 
 Start with the recipe closest to your model family, then tune:
 
@@ -32,7 +35,7 @@ details](runtime-notes.md#moe-backend-padding-details).
 On Hopper, MXFP4 routed experts with a SiLU/SwiGLU activation and dense EP
 (`--all2all-backend none`) default to the FlashInfer CUTLASS mixed-input
 kernel (`flashinfer_cutlass`), which needs the per-rank intermediate size and
-the hidden size to be multiples of 128. Other widths, SiTU experts and DeepEP
+the hidden size to be multiples of 128. Other widths, SiTU experts, and DeepEP
 all-to-all layouts keep `marlin`. `--moe-mxfp4-fp8-activation` selects its
 W4A8 variant.
 
@@ -88,11 +91,12 @@ transport and quantization internals](runtime-notes.md#moe-transport-and-quantiz
 
 ### Tensor-parallel subgroups within DP
 
-Shard selected dense weights across contiguous groups of DP ranks with these
-independent settings. Set the same values on every worker before launch.
-Unset or `1` keeps that component replicated. Non-integer values produce a
-warning and use `1`. Workers must agree on the resulting sizes before
-creating TP subgroups.
+Set the same values on every worker before launch. Unset or `1` keeps that
+component replicated. Non-integer values produce a warning and use `1`. Workers
+must agree on the resulting sizes before creating TP subgroups.
+
+The following table lists the independent settings for sharding selected dense
+weights across contiguous groups of DP ranks:
 
 | Environment variable | Sharded computation |
 |---|---|
@@ -111,7 +115,7 @@ QKV and output projection sharding support BF16 and 128×128 block-FP8 weights
 with BF16 activations, including the FP8 attention weights in an NVFP4
 checkpoint. The sharding preserves checkpoint FP8 codes and scales. QKV TP
 requires gated MLA with Q-LoRA. TokenSpeed rejects gated MLA without Q-LoRA
-even with replicated projections. MLA Q-B, KV-B, KDA convolution and
+even with replicated projections. MLA Q-B, KV-B, KDA convolution, and
 norms keep their existing mapping. Target-model projection settings do not
 change the draft model.
 Kimi-K3.1 sparse MLA (DSA) supports the same QKV and output projection settings.
@@ -196,7 +200,7 @@ configurations.
 `--all2all-backend deepep` moves expert routing off all-gather and onto DeepEP
 dispatch/combine. It requires a MoE backend whose kernels own those legs:
 `--moe-backend deep_gemm` (block-scale FP8), `--moe-backend flashinfer_cutedsl`
-(nvfp4, decode-shaped batches only), or `--moe-backend marlin` (MXFP4 W4A16
+(NVFP4, decode-shaped batches only), or `--moe-backend marlin` (MXFP4 W4A16
 with BF16 activations, normal and low-latency legs). K3 on Hopper uses the
 Marlin bridge with disjoint TP token slices. Its shared experts and restored
 output stay within each attention-TP group. See the
@@ -208,17 +212,18 @@ no model-name-based sizing in `ModelRunner`. For buffer reservation, geometry,
 and reuse checks, see [DeepEP communication buffer
 lifecycle](runtime-notes.md#deepep-communication-buffer-lifecycle).
 
-DeepEP has two sets of legs, and `--deepep-mode` picks between them:
+The following table lists the `--deepep-mode` values and the DeepEP legs that
+each value uses:
 
-| Mode | Legs | Fits |
+| Mode | Legs | Batch shape or serving mode |
 | --- | --- | --- |
 | `low_latency` | IBGDA dispatch into a preallocated per-expert buffer | Decode-shaped batches up to `--low-latency-max-num-tokens-per-gpu` |
 | `normal` | High-throughput dispatch, tokens permuted into per-expert row blocks | Extend-shaped batches of any size |
 | `auto` (default) | Both are allocated; each forward picks | Aggregated serving, which mixes both shapes |
 
 For block-scale FP8 with `deep_gemm`, keep `auto` unless the instance only ever
-sees one shape -- for example, a decode-only worker in a PD split, which can pin
-`low_latency` and skip the normal-mode buffers. The nvfp4
+sees one shape—for example, a decode-only worker in a PD split, which can pin
+`low_latency` and skip the normal-mode buffers. The NVFP4
 `flashinfer_cutedsl` kernel implements only the low-latency legs, so it requires
 an explicit `--deepep-mode low_latency`. TokenSpeed rejects `auto` and
 `normal` while building the execution plan. Every forward on such an

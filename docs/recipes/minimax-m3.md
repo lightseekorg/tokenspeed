@@ -3,13 +3,15 @@
 Serve `nvidia/MiniMax-M3-NVFP4` with an EAGLE3 or DSpark draft on four NVIDIA
 GPUs.
 
-MiniMax M3 uses 128-token MSA blocks. TokenSpeed configures its dense and sparse
-attention layers automatically. Select the dense backend with
-`--attention-backend` and run with `--disable-kvstore`.
+MiniMax M3 uses 128-token MiniMax Sparse Attention (MSA) blocks. TokenSpeed
+configures its dense and sparse attention layers automatically. Select the dense
+backend with `--attention-backend` and run with `--disable-kvstore`.
 
 ## Prerequisites
 
 - Install TokenSpeed and make the `tokenspeed` command available on your `PATH`.
+  For installation instructions, see
+  [Getting started](../guides/getting-started.md).
 - Use four NVIDIA GPUs for the example commands, which set
   `--tensor-parallel-size 4`.
 - Make the `nvidia/MiniMax-M3-NVFP4` target checkpoint and your chosen draft
@@ -60,9 +62,8 @@ attention layers automatically. Select the dense backend with
 
 ## Serve with a DSpark draft
 
-`nvidia/MiniMax-M3-DSpark` is a six-layer Qwen3-shaped GQA block drafter with a
-vanilla Markov head. Keep the target launch shape and swap the speculative
-options.
+`nvidia/MiniMax-M3-DSpark` is a six-layer Qwen3-shaped grouped-query attention
+(GQA) block drafter with a vanilla Markov head.
 
 1. Start the server with the DSpark draft and a 262,144-token context limit.
    The command uses the published checkpoint IDs. If your checkpoints are stored
@@ -109,11 +110,11 @@ options.
   eight draft queries. Startup checks both widths against the checkpoint, so a
   mismatched launch fails fast instead of drafting a wrong-width block. For more
   information about the DSpark and DFlash conventions, see
-  [Speculative decoding](../configuration/server.md#speculative-decoding).
-- The draft writes its KV at the target's cache locations and shares the
-  target's page table, so it inherits the target's 128-token MSA prefix
-  granularity.
-- The draft's 1024-token sliding window is an attention mask its own layers
+  [Block drafters](../configuration/speculative-decoding.md#block-drafters).
+- The draft writes its key-value (KV) entries at the target's cache locations
+  and shares the target's page table, so it inherits the target's 128-token MSA
+  prefix granularity.
+- The draft's 1,024-token sliding window is an attention mask its own layers
   apply. It is deliberately not a cache-retention policy, because the draft's
   pages are the target's pages.
 - The target model captures features from the residual stream after each
@@ -122,7 +123,8 @@ options.
   `fc`.
 - The draft checkpoint stores fp32 master weights. TokenSpeed loads it in the
   target's dtype rather than the standalone fp32-to-fp16 default, because the
-  two exchange hidden states and share the target's embedding and LM head.
+  two exchange hidden states and share the target's embedding and language model
+  (LM) head.
 - Measured on 4x GB300 with the preceding launch: GSM8K `mean_acc` 0.9719 versus
   0.9704 without speculative decoding (paired disagreement 10 versus 8, McNemar
   p ~ 0.81, within run-to-run noise), so the draft does not move accuracy.

@@ -1,4 +1,5 @@
-# Sampling probability calibration
+<a id="sampling-probability-calibration"></a>
+# Calibrate sampling probabilities
 
 The native calibration runner checks whether generated tokens agree with the
 engine's reported, full-vocabulary probability distribution. It runs through
@@ -33,15 +34,15 @@ prefix, including accepted draft tokens, rejection replacements, and the bonus
 token. Do not test only accepted or only rejected outputs against the target
 distribution: those conditional subsets generally follow different laws.
 Draft trees, EAGLE-Harness, DP sampling, attention DP, pipeline parallelism,
-PD disaggregation, synthetic acceptance and
+PD disaggregation, synthetic acceptance, and
 `TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN` remain unsupported; the engine refuses
 them at startup.
 
-The reported scores precede temperature, top-k/top-p/min-p and penalty
+The reported scores precede temperature, top-k, top-p, min-p, and penalty
 adjustments. The diagnostic normalizes those same score logits independently
 of rounded logprobs; it does not change the reported logprob order. This is
-why calibration requires the neutral sampling parameters above. Greedy can
-report the diagnostic, but its argmax output does not follow the full softmax
+why calibration requires the neutral sampling parameters listed earlier. Greedy
+can report the diagnostic, but its argmax output does not follow the full softmax
 distribution and is not a positive control for the uniform-quantile test.
 
 Both engine flags control computation for the whole batch, including padded
@@ -55,7 +56,7 @@ the feature disabled, the boundary calls the backend without diagnostic
 tensor operations. Each prefill with an output row contributes one score row
 (every prefill, except on attention backends that skip incomplete prefills'
 outputs, such as DeepSeek V4.1's), and decodes their fixed verify width; stop
-trimming selects the same committed prefix from tokens, logprobs and
+trimming selects the same committed prefix from tokens, logprobs, and
 cumulative mass. A token sampled from an invalid row (an all-NaN row, whose
 token a sampler may leave outside the vocabulary) gets NaN.
 
@@ -91,7 +92,8 @@ any false alarm in the single pooled test is at most `alpha`; independence
 between bins is not required. This is a false-alarm bound, not the probability
 that a passing or failing result is correct.
 
-For ten bins and `alpha=0.001`:
+The following table shows rejection thresholds and reference power for ten bins
+and `alpha=0.001`:
 
 | Fixed events | Reject if any bin count is | Power for 10% → 11% | Power for 10% → 12% |
 | ---: | --- | ---: | ---: |
@@ -133,48 +135,48 @@ both.
 
 ### Configure the engine
 
-1. Create an engine configuration as a JSON list of command-line strings.
-   `WireDriver` passes the list unchanged to the engine. Keep model-specific
-   options in this file. The following example enables the required probability
-   outputs; replace `/path/to/model` with your model path:
+Create an engine configuration as a JSON list of command-line strings.
+`WireDriver` passes the list unchanged to the engine. Keep model-specific
+options in this file. The following example enables the required probability
+outputs; replace `/path/to/model` with your model path:
 
-   ```json
-   [
-     "--model", "/path/to/model",
-     "--sampling-backend", "flashinfer",
-     "--sampling-stream", "batch",
-     "--enable-output-logprobs",
-     "--enable-output-cumulative-probs"
-   ]
-   ```
+```json
+[
+  "--model", "/path/to/model",
+  "--sampling-backend", "flashinfer",
+  "--sampling-stream", "batch",
+  "--enable-output-logprobs",
+  "--enable-output-cumulative-probs"
+]
+```
 
 ### Run the GSM8K experiment
 
 Use this mode to generate a predeclared number of tokens from ordered JSONL
 questions.
 
-1. From the checkout, create the output directory and run the experiment. Replace
-   `/path/to/engine.json`, `/path/to/model`, and `/path/to/gsm8k_test.jsonl` with
-   your paths:
+From the checkout, create the output directory and run the experiment. Replace
+`/path/to/engine.json`, `/path/to/model`, and `/path/to/gsm8k_test.jsonl` with
+your paths:
 
-   ```bash
-   mkdir /tmp/calibration-gsm8k
-   python test/runtime/sampling/run_sampling_calibration.py \
-     --mode gsm8k --run-name gsm8k-10000 \
-     --engine-config /path/to/engine.json --model /path/to/model \
-     --num-engines 1 --routing round_robin --startup-timeout 1200 \
-     --no-tokenizer-trust-remote-code --no-add-special-tokens \
-     --samples 10000 --bins 10 --alpha 0.001 \
-     --client-rng-seed random --batch-size 16 \
-     --dataset /path/to/gsm8k_test.jsonl --question-field question \
-     --prompt-template 'Question: {question}
-   Answer:' --tokens-per-request 128 \
-     --output-dir /tmp/calibration-gsm8k
-   ```
+```bash
+mkdir /tmp/calibration-gsm8k
+python test/runtime/sampling/run_sampling_calibration.py \
+  --mode gsm8k --run-name gsm8k-10000 \
+  --engine-config /path/to/engine.json --model /path/to/model \
+  --num-engines 1 --routing round_robin --startup-timeout 1200 \
+  --no-tokenizer-trust-remote-code --no-add-special-tokens \
+  --samples 10000 --bins 10 --alpha 0.001 \
+  --client-rng-seed random --batch-size 16 \
+  --dataset /path/to/gsm8k_test.jsonl --question-field question \
+  --prompt-template 'Question: {question}
+Answer:' --tokens-per-request 128 \
+  --output-dir /tmp/calibration-gsm8k
+```
 
-   A passing run prints a JSON report with `"status": "PASS"`, exits with code
-   `0`, and writes `report.json` to `/tmp/calibration-gsm8k`. For other outcomes,
-   see the [Results and limits](#results-and-limits) section of this document.
+A passing run prints a JSON report with `"status": "PASS"`, exits with code
+`0`, and writes `report.json` to `/tmp/calibration-gsm8k`. For other outcomes,
+see the [Results and limits](#results-and-limits) section of this document.
 
 The GSM8K plan assigns 128 tokens to each of the first 78 questions and 16 tokens
 to question 79, totaling exactly 10,000. Question order follows JSONL line order.
@@ -187,34 +189,35 @@ in the experiment, including EOS tokens. A short response invalidates the run.
 Use this mode to repeatedly generate one token from the same prompt, isolating
 the first output draw. Provide either `--prompt` or `--prompt-file`.
 
-1. From the checkout, create the output directory and run the experiment. Replace
-   `/path/to/engine.json`, `/path/to/model`, and `/path/to/prompt.txt` with your
-   paths:
+From the checkout, create the output directory and run the experiment. Replace
+`/path/to/engine.json`, `/path/to/model`, and `/path/to/prompt.txt` with your
+paths:
 
-   ```bash
-   mkdir /tmp/calibration-prefill
-   python test/runtime/sampling/run_sampling_calibration.py \
-     --mode prefill --run-name prefill-10000 \
-     --engine-config /path/to/engine.json --model /path/to/model \
-     --num-engines 1 --routing round_robin --startup-timeout 1200 \
-     --no-tokenizer-trust-remote-code --no-add-special-tokens \
-     --samples 10000 --bins 10 --alpha 0.001 \
-     --client-rng-seed random --batch-size 16 \
-     --prompt-file /path/to/prompt.txt \
-     --output-dir /tmp/calibration-prefill
-   ```
+```bash
+mkdir /tmp/calibration-prefill
+python test/runtime/sampling/run_sampling_calibration.py \
+  --mode prefill --run-name prefill-10000 \
+  --engine-config /path/to/engine.json --model /path/to/model \
+  --num-engines 1 --routing round_robin --startup-timeout 1200 \
+  --no-tokenizer-trust-remote-code --no-add-special-tokens \
+  --samples 10000 --bins 10 --alpha 0.001 \
+  --client-rng-seed random --batch-size 16 \
+  --prompt-file /path/to/prompt.txt \
+  --output-dir /tmp/calibration-prefill
+```
 
-   A passing run prints a JSON report with `"status": "PASS"`, exits with code
-   `0`, and writes `report.json` to `/tmp/calibration-prefill`. For other
-   outcomes, see the [Results and limits](#results-and-limits) section of this
-   document.
+A passing run prints a JSON report with `"status": "PASS"`, exits with code
+`0`, and writes `report.json` to `/tmp/calibration-prefill`. For other
+outcomes, see the [Results and limits](#results-and-limits) section of this
+document.
 
 When you run either command, each process starts its engine once and submits
 batches through that driver. `--batch-size 1` makes first-token requests
 sequential; larger batches exercise co-batching while retaining the same
 predeclared sample. Batch outputs are consumed in request order, followed by
 output position, rather than arrival order. The client seed controls only
-independent PIT randomization and is never sent as a model-sampling seed.
+independent probability integral transform (PIT) randomization and is never
+sent as a model-sampling seed.
 `random` chooses and records a fresh client seed; an integer permits replay of
 the client randomization for diagnosis.
 
@@ -229,8 +232,8 @@ To exercise multi-token verification without draft weights:
 `DUMMY` proposes deterministic candidates and uses real target-only rejection;
 it does not support `--enable-speculative-sampling` with recorded draft
 probabilities. Keep both acceptance overrides disabled. One-token `prefill`
-runs do not exercise speculative verification. Large-vocabulary DUMMY proposals
-usually reject, so inspect `spec_verify_ct` and `accept_draft_tokens` in the raw
+runs do not exercise speculative verification. Large-vocabulary `DUMMY`
+proposals usually reject, so inspect `spec_verify_ct` and `accept_draft_tokens` in the raw
 completions and use controlled verifier tests for acceptance and bonus coverage.
 
 ### Optional: Reuse a driver for both modes
@@ -254,7 +257,7 @@ file in each output directory.
 is never entered or closed, including when an experiment is invalid. Each call
 still requires and records its engine configuration and a separate empty output
 directory, and a borrowed driver must have been started with exactly that
-configuration (`engine-config`, `--num-engines`, `--routing`, and
+configuration (`--engine-config`, `--num-engines`, `--routing`, and
 `--startup-timeout`): otherwise the run is invalid before it submits anything.
 
 ## Results and limits

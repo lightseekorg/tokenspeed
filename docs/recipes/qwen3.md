@@ -1,4 +1,5 @@
-# Qwen3 dense / Qwen3 30B-A3B
+<a id="qwen3-dense-qwen3-30b-a3b"></a>
+# Serve Qwen3 dense or Qwen3 30B-A3B
 
 Use these recipes to serve unquantized Qwen3-0.6B on one Ascend NPU or Qwen3
 30B-A3B with mixture-of-experts (MoE) and expert parallelism.
@@ -17,7 +18,7 @@ Choose the recipe that matches your checkpoint and hardware:
   supported by the `flashinfer_cutlass` MoE backend. The example uses tensor
   parallel size 2 and expert parallelism. The checkpoint's Hugging Face
   configuration advertises the model type `qwen3_moe` and the architecture
-  `Qwen3MoeForCausalLM`, so launch it as a MoE model.
+  `Qwen3MoeForCausalLM`, so launch it as an MoE model.
 
 ## Serve Qwen3-0.6B on Ascend NPU {#qwen3-06b-on-ascend-npu}
 
@@ -108,22 +109,36 @@ single-NPU eager task does not establish their coverage.
 
 ## Serve Qwen3 30B-A3B with expert parallelism
 
-Start Qwen3 30B-A3B as a MoE model with tensor parallel size 2, expert
-parallelism, the `flashinfer_cutlass` MoE backend, and the `qwen3` reasoning
-parser. The command serves the model as `qwen3-30b-a3b` on port `8000`; no
-placeholder values need replacement:
+1. Start Qwen3 30B-A3B as an MoE model with tensor parallel size 2, expert
+   parallelism, the `flashinfer_cutlass` MoE backend, and the `qwen3` reasoning
+   parser. The command serves the model as `qwen3-30b-a3b` on port `8000`; no
+   placeholder values need replacement:
 
-```bash
-tokenspeed serve Qwen/Qwen3-30B-A3B \
-  --served-model-name qwen3-30b-a3b \
-  --tensor-parallel-size 2 \
-  --enable-expert-parallel \
-  --moe-backend flashinfer_cutlass \
-  --max-model-len 40960 \
-  --reasoning-parser qwen3 \
-  --host 0.0.0.0 \
-  --port 8000
-```
+   ```bash
+   tokenspeed serve Qwen/Qwen3-30B-A3B \
+     --served-model-name qwen3-30b-a3b \
+     --tensor-parallel-size 2 \
+     --enable-expert-parallel \
+     --moe-backend flashinfer_cutlass \
+     --max-model-len 40960 \
+     --reasoning-parser qwen3 \
+     --host 0.0.0.0 \
+     --port 8000
+   ```
 
-Wait for `/readiness` to succeed, and then use `qwen3-30b-a3b` as the model name
-in requests to port `8000`.
+2. After `/readiness` succeeds, verify the chat endpoint with the served model
+   name:
+
+   ```bash
+   curl --fail http://127.0.0.1:8000/v1/chat/completions \
+     -H 'Content-Type: application/json' \
+     -d '{
+       "model": "qwen3-30b-a3b",
+       "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+       "max_tokens": 64,
+       "chat_template_kwargs": {"enable_thinking": false}
+     }'
+   ```
+
+   A successful request returns a chat completion for `qwen3-30b-a3b`, confirming
+   that the server is ready and the served model name matches the request.

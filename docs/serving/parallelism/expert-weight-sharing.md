@@ -11,8 +11,8 @@ keeps resident expert weights.
 DWDP supports the CUDA 12.8 and 13 toolkits.
 
 The initial K3 configuration supports NVFP4 or MXFP4 experts on the FlashInfer
-TRT-LLM kernels. Pass `--moe-backend flashinfer_trtllm` for MXFP4, where `auto`
-may select another kernel. This configuration requires `--attn-tp-size 1
+TRT-LLM kernels. For MXFP4, pass `--moe-backend flashinfer_trtllm` because
+`auto` may select another kernel. This configuration requires `--attn-tp-size 1
 --moe-tp-size 1 --ep-size 1 --all2all-backend none`,
 `--disaggregation-mode prefill`, and a fixed prefill token budget. Eager
 execution and ordinary breakable prefill graphs are supported.
@@ -102,12 +102,12 @@ each prefill node.
        --enable-log-request-stats
    ```
 
-2. Confirm that every prefill rank finalizes DWDP. If you capture a rank's
-   standard output in `<prefill-log>`, replace that placeholder and check its
-   startup log:
+2. Confirm that every prefill rank finalizes DWDP. Replace *`PREFILL_LOG`* with
+   the path to a rank's captured standard output, and then check its startup
+   log:
 
    ```bash
-   grep 'DWDP weights ready' <prefill-log>
+   grep 'DWDP weights ready' PREFILL_LOG
    ```
 
    The log line must contain `DWDP weights ready: owners=16` and report
@@ -139,9 +139,11 @@ staging pools; if startup runs out of memory there, lower
 ## Check feature support
 
 DWDP supports local Device and Host L2 caches and auto/safetensors checkpoint
-loading. Memory-saver sleep/wake is unsupported. Shared L3 cache control and
-online expert rebalancing are unsupported: L3 flushes coordinate across DP
-ranks, and rebalancing changes immutable expert ownership.
+loading. K3 DWDP supports memory-saver sleep/wake with
+`--weight-memory-policy cpu_backup`; the `discard` policy is unsupported.
+Shared L3 cache control and online expert rebalancing are unsupported: L3
+flushes coordinate across DP ranks, and rebalancing changes immutable expert
+ownership.
 
 After startup, [validate the parallel deployment](validation.md) and verify
 output correctness before benchmarking. Include the complete weight-sharing

@@ -110,6 +110,7 @@ def _config() -> SamplingBackendConfig:
         tp_group=tuple(range(RANKS)),
         # One process stands in for the group: nothing to broadcast.
         enable_tp_sync=False,
+        enable_packed_verify=False,
     )
 
 

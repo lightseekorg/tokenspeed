@@ -26,6 +26,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 - <a id="kimi-k25-k26"></a><a id="kimi-k2-5-k2-6"></a>[Serve Kimi K2.5 or K2.6](kimi-k2-5-k2-6.md): Configure NVFP4, long context, reasoning and tool parsers, and optional DFlash for K2.6.
 - <a id="kimi-k3"></a><a id="nvidia"></a><a id="amd"></a>[Serve Kimi K3 on NVIDIA or AMD](kimi-k3.md): Configure hybrid attention, MoE serving, and speculative decoding for your hardware.
+- [Deploy Kimi K3 on Hopper with PD, DeepEP, and DSpark](../guides/kimi-k3-hopper-pd.md): Configure and validate the 64-GPU H200 deployment.
 - <a id="kimi-k3-1-pro"></a><a id="nvidia-1"></a><a id="amd-1"></a>[Serve Kimi K3.1 Pro with DSpark](kimi-k3-1-pro.md): Use DSA on NVIDIA Blackwell or AMD gfx950, including multi-node NVIDIA deployments.
 
 ## GLM
@@ -45,6 +46,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 - <a id="gpt-oss-20b-120b"></a><a id="gluon-petit-megamoe-on-amd-cdna4"></a>[Serve GPT-OSS 20B or 120B](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
 - <a id="deepseek-v41-flash"></a><a id="deepseek-v4-1-flash"></a><a id="gb300-slurm-1p1d-ci"></a>[Serve DeepSeek V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
+- [Configure adaptive DSpark verification for DeepSeek V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
 - <a id="nemotron-3-super"></a>[Serve Nemotron-3 Super](nemotron-3-super.md): Serve the NVFP4 checkpoint with an FP8 KV cache and optional MTP.
 - <a id="beam"></a><a id="amd-gfx950"></a>[Serve Beam on NVIDIA or AMD](beam.md): Choose a checkpoint quantization, hardware topology, and optional DFlash2 drafting.
 

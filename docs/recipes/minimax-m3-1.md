@@ -5,13 +5,17 @@ draft for speculative decoding.
 
 ## Prerequisites
 
-Before you start, make sure that you have:
+Before you start, complete the following preparations:
 
-- Four Blackwell GPUs for this example's `--tensor-parallel-size 4`
+- Prepare four Blackwell GPUs for this example's `--tensor-parallel-size 4`
   configuration.
-- TokenSpeed and the `hf` command. For installation instructions, see
-  [Getting started](../guides/getting-started.md).
-- Access to the `MiniMaxAI/MiniMax-M3.1-Flash` checkpoint on Hugging Face.
+- Install TokenSpeed, the `hf` command, and `curl`. For TokenSpeed installation
+  instructions, see [Getting started](../guides/getting-started.md).
+- Obtain access to the `MiniMaxAI/MiniMax-M3.1-Flash` checkpoint on Hugging
+  Face.
+- Make TCP port `8000` available on the server host.
+- Review and trust the checkpoint's remote code. The server command passes
+  `--trust-remote-code`.
 
 For checkpoints that declare `quant_method: mxfp8` with
 `moe_quant_algo: NVFP4`, TokenSpeed automatically selects `mxfp8_nvfp4`.
@@ -33,7 +37,7 @@ Blackwell.
 2. Start TokenSpeed with the target checkpoint and DSpark draft. This example
    uses seven draft steps and an eight-token verify window. If your DSpark
    checkpoint has a different `block_size`, adjust `7` and `8` as described in
-   [Configure DSpark widths](#configure-dspark-widths) later in this document:
+   [Configure DSpark widths](#configure-dspark-widths):
 
    ```bash
    tokenspeed serve "$model_dir" \

@@ -34,12 +34,15 @@ before you start. Prepare the environment for each gate that you need to run:
 
 ## Gates and their status
 
+The following table summarizes what each gate proves, how it runs, and its
+current status:
+
 | Gate | What it proves | How it runs | Status |
 | --- | --- | --- | --- |
 | G1 CPU/native protocol baseline | The executor's protocol against a live master: byte round trips, objects outliving their writer, KVP owner relocation, tenant isolation, recovery after master restart — repeated, fail-closed | Automated: the `Mooncake L3 Master Test` workflow runs `test/ci_system/l3_native_release_validation.py` | Required for every merge touching L3 |
 | G2 GPU byte gate | Packed-byte D2H → PUT → GET → H2D round trips through the native store, byte-exact, writer process gone before the reader starts | Manual, on separately provisioned GPU hosts: `test/runtime/test_l3_flat_kv_e2e.py` with `MOONCAKE_GPU_TEST_CONFIG` | Required before L3 is enabled on any shared environment |
 | G3 Native model serving gate | Model outputs with L3 match recomputation; prefix actually reused on every owning rank | Not yet established | **Pending — no evidence exists** |
-| G4 Long mixed-workload soak | Hours of mixed read/write load with pressure, retraction and cancellation against the native store | Not yet established | **Pending — no evidence exists** |
+| G4 Long mixed-workload soak | Hours of mixed read/write load with pressure, retraction, and cancellation against the native store | Not yet established | **Pending — no evidence exists** |
 | G5 Production rollout approval | G1–G4 evidence reviewed and accepted | Manual sign-off | **Pending until G1–G4 evidence exists** |
 
 Do not treat G1 repetition as a soak, and do not treat any CPU result as
@@ -128,8 +131,8 @@ touched.
    per iteration. `report.json` records `overall_status: "passed"` only after
    every requested iteration passes.
 
-3. Check the exit code and preserve the evidence directory. Use the result as
-   follows:
+3. Check the exit code and preserve the evidence directory. Use the following
+   table to interpret the result and choose the next action:
 
    | Exit code | Meaning | Operator action |
    | --- | --- | --- |
@@ -146,7 +149,8 @@ touched.
 Pull requests run one iteration automatically. For a repetition run, use the
 GitHub Actions workflow:
 
-1. Open **Actions → Mooncake L3 Master Test → Run workflow**.
+1. In the repository's **Actions** tab, select **Mooncake L3 Master Test**, and
+   then select **Run workflow**.
 2. Set the workflow inputs:
 
    - `iterations`: suite repetitions, bounded to 1–20 (default 3).
@@ -222,11 +226,11 @@ the prerequisites.
    writer exits before its reader starts. Confirm that `pytest` exits `0` and
    that no native case is skipped.
 
-3. Optional: Run `test/runtime/test_l3_kvp_gpu.py` to exercise KVP owner
-   relocation only when `MOONCAKE_GPU_TEST_CONFIG` sets `"protocol": "rdma"`
-   and the host has at least two CUDA GPUs. TCP deployments must skip this
-   test. To collect the recommended additional RDMA evidence, use a separate
-   two-GPU RDMA configuration; do not reuse a TCP configuration.
+3. Optional: If `MOONCAKE_GPU_TEST_CONFIG` sets `"protocol": "rdma"` and the
+   host has at least two CUDA GPUs, run `test/runtime/test_l3_kvp_gpu.py` to
+   exercise KVP owner relocation. TCP deployments must skip this test. To
+   collect the recommended additional RDMA evidence, use a separate two-GPU
+   RDMA configuration; do not reuse a TCP configuration.
 
 Without `MOONCAKE_GPU_TEST_CONFIG`, the native cases skip; a skip is not
 evidence. Stop on a byte mismatch, an unretired or unexpected object failure,

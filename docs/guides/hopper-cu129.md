@@ -1,15 +1,16 @@
-# Experimental Hopper / CUDA 12.9 installation
+<a id="experimental-hopper--cuda-129-installation"></a>
+# Install TokenSpeed on Hopper with CUDA 12.9
 
-This source-install recipe targets H100/H200, CUDA Toolkit 12.9, and Python
-3.11 on Linux. It installs the kernel package, scheduler, and Python runtime
-from this checkout. Perform GPU build and serving validation on the target
-host.
+This experimental source-install recipe targets H100 and H200 GPUs, CUDA
+Toolkit 12.9, and Python 3.11 on Linux. It installs the kernel package,
+scheduler, and Python runtime from this checkout. Perform GPU build and serving
+validation on the target host.
 
 ## Prerequisites
 
 Prepare the following resources before installing:
 
-- An H100/H200 Linux host for GPU build and serving validation.
+- A Linux host with an H100 or H200 GPU for build and serving validation.
 - CUDA Toolkit 12.9, with `nvcc` available at `$CUDA_HOME/bin/nvcc`.
 - Python 3.11 and `uv` to create the fresh environment in this procedure, or an
   existing activated Python 3.11 virtual environment.
@@ -77,8 +78,8 @@ environment-supplied requirements files, and extra package indexes, so pip
 cannot choose native wheels with identical public versions from a cu130 source.
 The installer process clears environment flags that force reinstallation,
 ignore installed packages, or redirect pip outside the active environment. The
-normal checkout pins remain authoritative, including the updated
-`tokenspeed-mla` and scheduler versions from `main`.
+normal checkout pins remain authoritative, including the `tokenspeed-mla` and
+scheduler versions.
 
 The kernel build uses the adjusted dependency metadata, skips its default
 build-time pip install, and rebuilds the in-tree CUDA kernels for `sm90a`.
@@ -99,17 +100,34 @@ DeepEP follows the same pinned installation path as the other native packages.
 The dependency remains `tokenspeed-deepep==2.1.0.post20260810`; pending upstream
 DeepEP changes are maintained separately from TokenSpeed.
 
-To test a temporary build, set `DEEPEP_WHEEL` to the path of its cu129/Python
-3.11 wheel. Install the complete environment first, and then reinstall the
-manual wheel without dependencies:
+To test a temporary build, install the complete environment before replacing
+DeepEP with a manual wheel:
 
-```bash
-CUDA_VARIANT=cu129 bash test/ci_system/install_deps.sh
-python -m pip install --force-reinstall --no-deps "$DEEPEP_WHEEL"
-```
+1. In the activated environment, set `DEEPEP_WHEEL` to the path of the cu129
+   wheel for Python 3.11:
+
+   ```bash
+   export DEEPEP_WHEEL=/path/to/deepep-cu129.whl
+   ```
+
+   Replace `/path/to/deepep-cu129.whl` with the path to your wheel.
+
+2. From the repository root, install the complete environment:
+
+   ```bash
+   CUDA_VARIANT=cu129 bash test/ci_system/install_deps.sh
+   ```
+
+3. Reinstall the manual wheel without dependencies:
+
+   ```bash
+   python -m pip install --force-reinstall --no-deps "$DEEPEP_WHEEL"
+   ```
+
+   A successful reinstall exits with status `0`.
 
 Rerunning the environment installer restores the declared native package pins,
-so apply the manual wheel again afterwards when testing pending upstream work.
+so apply the manual wheel again afterward when testing pending upstream work.
 The installer does not patch DeepEP or add development-version exceptions.
 Update the official dependency pin after upstream releases the changes.
 

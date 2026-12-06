@@ -7,6 +7,8 @@ prefill (P) and four for decode (D). The runtime supports this configuration,
 but you must complete the GPU validation procedures before treating a
 deployment as validated.
 
+The following table summarizes the prefill and decode engine configurations:
+
 | Engine | Attention | Routed experts | Shared experts | Execution |
 | --- | --- | --- | --- | --- |
 | P | PP4, TP8, DP1 | EP8 within each stage, MoE TP1 | Stage TP8 | Eager, DeepEP normal |
@@ -75,8 +77,8 @@ Complete the following steps in order. The argument sets extend your existing
 engine launcher; they are not complete launcher commands.
 
 1. On each GPU host, install this checkout with the standard dependency
-   recipe. For installation details, see the
-   [getting-started guide](getting-started.md).
+   recipe. For installation details, see
+   [Getting started](getting-started.md).
 
    ```bash
    bash test/ci_system/install_deps.sh
@@ -111,7 +113,7 @@ engine launcher; they are not complete launcher commands.
    --disable-kvstore
    ```
 
-   Verify width includes the anchor: eight target rows use seven DSpark
+   The verify width includes the anchor: eight target rows use seven DSpark
    proposal queries. Select a width that the draft checkpoint supports.
 
 3. For each P node, combine the common arguments with the following
@@ -157,11 +159,12 @@ engine launcher; they are not complete launcher commands.
    The `auto` mode keeps ordinary decode on low latency and CUDA graph. If
    cache pressure retracts a request, the scheduler images it to Host and
    restores it by a copy, never by a prefill, so the decode node runs no
-   extend-shaped work. The image pool is sized by default from
-   `--max-num-seqs`. For the effect of `--retraction-snapshot-ratio`, see
-   [Server configuration](../configuration/server.md). An explicit `0` removes
-   the pool so that a capacity-blocked round aborts the newest resident with
-   finish `err_type` 524 instead.
+   extend-shaped work. The image pool's default request capacity derives from
+   `--max-num-seqs`. For pool sizing details and the effect of
+   `--retraction-snapshot-ratio`, see
+   [Retraction snapshot pool](../configuration/runtime.md#retraction-snapshot-pool).
+   An explicit `0` removes the pool so that a capacity-blocked round aborts the
+   newest resident with finish `err_type` 524 instead.
 
    The `--max-num-seqs` value is global across DP: this example allows 32
    requests per D replica and captures through that local batch size. Keep

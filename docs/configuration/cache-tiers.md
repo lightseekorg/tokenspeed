@@ -8,7 +8,7 @@ Host KVStore (`--kvstore-ratio` / `--kvstore-size`) is a compact pinned
 buffer under GPU cache (flat KV). `--kvstore-storage-backend mooncake`
 adds Mooncake Store as L3 under that buffer:
 
-```
+```text
 GPU Device KV (L1)
   ↕ D2H / H2D
 Host pinned buffer (L2 / flat KV)
@@ -32,8 +32,10 @@ State; no group has reserved capacity.
 Mirrored ranks must have the same Host packing; startup refuses local layouts
 that would give the same Host block ID different meanings across ranks.
 
-**Write policy.** `--kvstore-write-policy` chooses when pages of the GPU
-prefix cache are copied to Host L2:
+### Write policy
+
+`--kvstore-write-policy` chooses when pages of the GPU prefix cache are copied
+to Host L2:
 
 - `write_through` (the default): on the fused and prefill roles, every page
   the GPU caches is also copied to the Host, which keeps it after the GPU
@@ -123,11 +125,13 @@ and, for `write_back`,
 fused role,
 [§3.3](../design/scheduler.md#33-fused--one-engine-everything-local).
 
-**Sizing.** `--kvstore-size` (gigabytes per rank) wins over
-`--kvstore-ratio` (a multiple of this rank's Device LCM block count, 2 by
-default). Host parents use compact payload geometry, so the ratio counts
-parents rather than allocated bytes. Use `--kvstore-size` to request a byte
-budget. A parent rounded up to whole KV pages (above) is less than one KV page
+### Host L2 sizing
+
+`--kvstore-size` (gigabytes per rank) wins over `--kvstore-ratio` (a multiple
+of this rank's Device LCM block count, 2 by default). Host parents use compact
+payload geometry, so the ratio counts parents rather than allocated bytes. Use
+`--kvstore-size` to request a byte budget. A parent rounded up to whole KV
+pages, as described earlier, is less than one KV page
 larger than the largest payload, a large share when it holds few pages: with
 Qwen3.8-Flash-Next and FP8 KV it grows 4.3% at attention TP 1 and 2, 16% at
 TP 4 and 39% at TP 8, where the recurrent state keeps splitting across the
@@ -181,9 +185,10 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
-**Requirements and deployment.** L3 requires Host L2 (omit
-`--disable-kvstore`) and currently supports PP=1. Cyclic KV-page sharding
-(`--kv-parallel-size`) is supported when the payload is replicated within
+### Requirements and deployment
+
+L3 requires Host L2 (omit `--disable-kvstore`) and currently supports PP=1.
+Cyclic KV-page sharding (`--kv-parallel-size`) is supported when the payload is replicated within
 each owner subgroup; head-partitioned payloads in a sharded group are
 rejected at startup. Existing model and parallelism restrictions still apply.
 Use a scheduler built from the matching runtime source.
@@ -233,9 +238,10 @@ explicitly. Without JSON connection settings, the client reads
 settings. `global_segment_size` defaults to 4 GiB, so explicitly set `0` for
 clients that must not mount storage. The default tenant is `default`.
 
-**Asynchronous preparation before admission.** Queries and GETs hold no
-Device pages or request-pool slots. Once a GET has retired on every owner,
-rows with full-length success on every owner become ordinary Host entries.
+### Asynchronous preparation before admission
+
+Queries and GETs hold no Device pages or request-pool slots. Once a GET has
+retired on every owner, rows with full-length success on every owner become ordinary Host entries.
 The group matcher chooses the reusable prefix, which may be shorter than
 requested. A soft deadline permits local computation while native I/O keeps
 its Host references until retirement. A result detached by timeout or
@@ -248,14 +254,17 @@ D2H publication and Device-source release
 wait for replica copy agreement, independently of L3 PUT. The PD prefill role
 can prepare L3 hits; decode receives its missing cache from the prefill peer.
 
-The `async` object tunes this single execution path. Unspecified settings use
-the following defaults; unknown options are rejected:
+### Asynchronous settings
+
+The `async` object tunes this single execution path. The following table lists
+its defaults. Unspecified settings use these defaults, and unknown options are
+rejected:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `max_operations` | `32` | Outstanding operations, including undelivered completions, Ready holds and quarantine |
-| `max_keys_per_operation` | `256` | Key limit per query, GET or PUT |
-| `max_host_blocks` | `max(1, min(256, host_blocks // 2))` | Logical Host references across operations, Ready holds and quarantine; `host_blocks` is the Host pool's blocks in its densest group (the usable LCM parents times the largest packing) |
+| `max_operations` | `32` | Outstanding operations, including undelivered completions, Ready holds, and quarantine |
+| `max_keys_per_operation` | `256` | Key limit per query, GET, or PUT |
+| `max_host_blocks` | `max(1, min(256, host_blocks // 2))` | Logical Host references across operations, Ready holds, and quarantine; `host_blocks` is the Host pool's blocks in its densest group (the usable LCM parents times the largest packing) |
 | `metadata_entries` | `max(1, host_blocks * 4)` | Limit for negative-key metadata and for backup candidates |
 | `min_prefetch_tokens` | Model prefix granularity | Minimum extension beyond the local hit worth preparing |
 | `max_prefetch_tokens` | `8192` | Maximum extension beyond the local hit, rather than a prompt-length limit |
@@ -268,8 +277,8 @@ the following defaults; unknown options are rejected:
 | `queue_high_bytes` / `queue_low_bytes` | `268435456` / `134217728` | Queued payload-byte watermarks (256 / 128 MiB) |
 | `operation_high_age_ms` / `operation_low_age_ms` | `500` / `250` | Oldest queued/running operation age watermarks |
 
-Prefetch length is also constrained by keys, Host references and group
-geometry: Full history, SWA windows and State checkpoints must fit together.
+Prefetch length is also constrained by keys, Host references, and group
+geometry: Full history, SWA windows, and State checkpoints must fit together.
 Raising `max_prefetch_tokens` alone does not guarantee a longer restore.
 `max_host_blocks` is a logical-reference budget, not bytes or a per-worker
 quota, and cannot exceed `host_blocks`. A hybrid model's GET holds every KV
@@ -289,13 +298,14 @@ bound the ordinary synchronous remote namespace purge RPC.
 Any high watermark closes new L3 read/write admission; all observations must
 reach their low watermarks before it reopens. The gate bypasses new requests'
 L3 preparation and drops nonowning backup candidates. Already submitted I/O
-keeps its lifetime and deadlines; completions, ordinary forward work and L2
+keeps its lifetime and deadlines; completions, ordinary forward work, and L2
 publication continue. Pressure admission and backend health are independent.
 See [asynchronous L3](../design/async-l3-cache.md) for queue and ownership
 invariants. The four legacy `--kvstore-prefetch-*` arguments are removed.
 
-**Object compatibility and maintenance.** Each packed Host CacheBlock is
-one object, keyed as
+### Object compatibility and maintenance
+
+Each packed Host `CacheBlock` is one object, keyed as
 `{tsl3-<sha256>}_{content_hash}|g{group}|o{page_offset}|r{object_rank}|c0`.
 For replicated groups, `object_rank` is the attention-TP rank; for cyclic
 page groups it is `tp_rank // shard_count`, independent of which cyclic owner
@@ -311,7 +321,7 @@ owners, then gives healthy L3 work its configured drain budget. If it retires,
 the normal clear purges the shared namespace. Otherwise recovery detaches old
 storage tickets, clears local indexes and starts a fresh cache generation while
 retaining every old I/O reference; this path performs no remote purge. Remaining
-Host and operation credits support subsequent L2, L3 and recomputation. Repeated
+Host and operation credits support subsequent L2, L3, and recomputation. Repeated
 unknown I/O can exhaust that retained capacity and still require a restart to
 reclaim it safely. Device/PD/tier transfers and unrelated pinned owners can still
 refuse clear. The normal remote purge remains a synchronous administrative RPC;
@@ -327,7 +337,7 @@ it is separate from Mooncake's distributed DRAM mode. The engine host loads
 the Mooncake store client from the Mooncake wheel's `libmooncake_store.so`
 (the store's C ABI), which `tokenspeed-kernel` installs;
 `TOKENSPEED_MOONCAKE_STORE_LIBRARY` names another build. CPU tests cover the
-scheduler, executor and replica agreement; GPU tests cover packed-byte
+scheduler, executor, and replica agreement; GPU tests cover packed-byte
 D2H/PUT/GET/H2D round trips. See the
 [validation scope](../design/async-l3-cache.md#initial-scope-and-validation)
 for native Mooncake test requirements.
@@ -336,8 +346,8 @@ Mooncake Store is the offload backend. PD KV transfer still uses the
 separate Mooncake TransferEngine (`--disaggregation-transfer-backend`).
 On a host whose address is IPv6, the PD transfer engine sets `MC_USE_IPV6=1`
 (unless it is already set) so Mooncake's handshake uses IPv6. The Mooncake L3
-store client reads `MC_USE_IPV6` on its own when the store starts, so export
-`MC_USE_IPV6=1` yourself when the L3 store runs on an IPv6 host.
+store client reads `MC_USE_IPV6` on its own when the store starts. If the L3
+store runs on an IPv6 host, export `MC_USE_IPV6=1` yourself.
 
 ## Shared L2 pool
 
@@ -347,7 +357,9 @@ policy (the Host L2's), with the bytes spread over the nodes' host memory. A
 prefix one rank computed is loaded by any rank on any node, straight from the
 pool into its GPU cache by RDMA.
 
-**Scope of the first version.** Prefill and fused instances with attention TP 1
+### Scope of the first version
+
+Prefill and fused instances with attention TP 1
 (attention DP is fine), replicated cache groups (no KV sharding:
 `--kv-parallel-size` above 1 is refused) and `--pipeline-parallel-size 1`. A
 rank passes `--disable-kvstore`: the pool takes
@@ -373,20 +385,24 @@ the weights and forward the server started with; restart the ranks and clear
 the pool instead": a rank is admitted by the checkpoint it loaded at start,
 and the pool would go on serving KV of the old weights or the old forward.
 
+### Owner and provider services
+
 Two services run beside the engines (`python -m
 tokenspeed.runtime.cache.shared_l2`); nothing starts them for you. Start the
 owner, then the providers, then the engines.
 
 * `owner`: one per deployment. It serves the cache index and holds no bytes.
-  Every flag is required. Its service runs in the engine's host extension and
-  logs as a rank's host does, to stderr (`TS_HOST_LOG` sets the level).
+  Its service runs in the engine's host extension and logs as a rank's host
+  does, to stderr (`TS_HOST_LOG` sets the level).
+
+  Every flag in the following table is required:
 
   | Flag | Meaning |
-  |---|---|
+  | --- | --- |
   | `--address tcp://HOST:PORT` | Where the ranks and providers reach it. There is no authentication: bind it to a cluster-internal address. |
   | `--num-providers K` | Provider processes to wait for (a node may run several). The pool is built when all `K` have joined and the first rank reports its cache geometry: the owner takes that rank's LCM block size and cuts each provider's bytes into whole blocks (a provider smaller than one block stops the pool from being built: every rank's start fails with that provider's name and both byte counts). The pool's size is fixed from then on. |
   | `--headroom-lcm-blocks H` | When fewer than `H/2` LCM blocks are empty, a write evicts back up to `H` in one pass. |
-  | `--client-timeout-s S` | A rank silent for `S` seconds loses its pins and reservations, and the owner answers its next request with an error, which stops the rank's engine. A rank pings the owner whenever it has had no release or touch to send for 5 seconds; a ping fails after at most the rank's `request_timeout_ms`, and the engine's loop reads the failure at the head of its next round (an idle rank runs a round about every 10 ms). A running rank that cannot reach the owner therefore stops about 5 seconds plus its `request_timeout_ms` after the owner last heard it: keep `S` well above that, so that it stops before the owner drops its pins, and well above any pause a rank process can take (the frozen rank under *Known limits*). |
+  | `--client-timeout-s S` | A rank silent for `S` seconds loses its pins and reservations, and the owner answers its next request with an error, which stops the rank's engine. A rank pings the owner whenever it has had no release or touch to send for 5 seconds; a ping fails after at most the rank's `request_timeout_ms`, and the engine's loop reads the failure at the head of its next round (an idle rank runs a round about every 10 ms). A running rank that cannot reach the owner therefore stops about 5 seconds plus its `request_timeout_ms` after the owner last heard it: keep `S` well above that, so that it stops before the owner drops its pins, and well above any pause a rank process can take (the frozen rank under [Known limits](#known-limits)). |
   | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. A rank sends one lookup for each new prompt its own GPU cache does not cover already; a prompt it covers sends none and is not counted. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
   | `--checkpoint-retention-leaf-distance D` | As the scheduler's option of that name. |
 
@@ -403,7 +419,12 @@ owner, then the providers, then the engines.
   several NUMA domains, run one provider per domain under `numactl` and give
   it the NICs of that domain (`cat /sys/class/infiniband/NIC/device/numa_node`),
   so that a provider's memory and the NICs that read and write it are in one
-  domain. `--num-providers` counts each of these processes:
+  domain. `--num-providers` counts each of these processes.
+
+  The following example starts one provider for each of two NUMA domains.
+  Replace `HOST:PORT` with the owner address, `NODE` with the node's reachable
+  hostname, `B` with the provider's memory size in bytes, and the example NIC
+  names with the NICs for each NUMA domain:
 
   ```bash
   numactl --cpunodebind=0 --membind=0 python -m tokenspeed.runtime.cache.shared_l2 provider \
@@ -416,7 +437,7 @@ The owner keeps everything in memory, and a provider announces its memory
 only when it starts: a restarted owner waits for new providers and knows none
 of the ranks that joined the owner before it. **A restart of the owner is
 therefore a restart of the providers and of the ranks too:** stop the ranks,
-the owner and the providers, then start the owner, the providers and the
+the owner, and the providers, then start the owner, the providers, and the
 ranks again. A rank that is still running when its owner goes away stops by
 itself, at its first request the owner does not answer.
 
@@ -430,8 +451,11 @@ silent for `--client-timeout-s`, which it checks every quarter of that time.
 Until then the pages they cover are not evicted. A restarted rank joins the
 pool as a new client.
 
-**Flushing.** The engine's cache flush clears a rank's Device cache and leaves
-the pool as it is. To empty the pool, send the owner `clear`:
+### Shared L2 pool flushing
+
+The engine's cache flush clears a rank's Device cache and leaves the pool as
+it is. To empty the pool, send the owner `clear`. Replace `HOST:PORT` with the
+owner address:
 
 ```bash
 python -c "from tokenspeed.runtime.cache.shared_l2.wire import OwnerConnection as C; print(C('tcp://HOST:PORT', timeout_ms=5000).request('clear'))"
@@ -443,7 +467,9 @@ them: after stopping the ranks, `clear` succeeds within 1.25 x
 `--client-timeout-s`. `request('stats')` shows the pool's counters, its
 providers and how many ranks have joined.
 
-**Sizing.** The pool is laid out as a rank's compact Host L2: one LCM block is
+### Shared L2 pool sizing
+
+The pool is laid out as a rank's compact Host L2: one LCM block is
 as large as the largest block of any cache group, a KV group packs as many
 pages into a block as fit, and a State checkpoint takes one LCM block for each
 State group. A pool therefore holds about `pool bytes / (State groups x LCM
@@ -453,7 +479,11 @@ bytes`). Measured on K3 with attention DP: an LCM block of about 143 MiB and
 about three LCM blocks (about 429 MiB) a checkpoint, so about 150 checkpoints
 in a 64 GiB pool.
 
-The rank's JSON names every field:
+### Shared L2 pool configuration
+
+The following JSON example shows a rank's shared L2 configuration. Replace
+`HOST:PORT` with the owner address and the example RDMA device names with the
+devices for your local GPUs:
 
 ```json
 {"owner_address": "tcp://HOST:PORT",
@@ -463,8 +493,10 @@ The rank's JSON names every field:
  "scheduler": {"max_writes_in_flight": 4, "max_keys_per_write": 512}}
 ```
 
+The following table describes every field in the rank's JSON configuration:
+
 | Field | Meaning |
-|---|---|
+| --- | --- |
 | `owner_address` | The owner's address. |
 | `device_names` | A list: the RDMA devices of each local GPU index, as Mooncake names them. Name the fastest GPU-side NICs. |
 | `request_timeout_ms` | How long a request may wait for the owner's answer, from the moment the rank sends it. A request that passes it has failed, which stops the rank's engine: set it above the longest pause the owner can have. A lookup holds the rank's scheduling until it is answered or has failed, for up to this long. |
@@ -488,6 +520,8 @@ With `--kv-events-config`, a pool rank reports the Host entries that stand
 for the pages of a hit with the Host medium (`CPU_PINNED`) for as long as it
 holds the hit, although the bytes are in the pool.
 
+### Shared L2 pool failure behavior
+
 A starting rank repeats its hello until the pool is ready; after the join no
 request is sent twice, and a rank does not serve without its pool. Each of
 these failures stops the rank's engine, as a failed forward does; under
@@ -495,16 +529,16 @@ attention DP the other ranks of the instance stop with it (they report that a
 rank left the mesh):
 
 | What fails | How |
-|---|---|
+| --- | --- |
 | A lookup | The owner does not answer within `request_timeout_ms` (after a restart of the owner too: the rank's next request leaves on the connection to the earlier owner and is lost), answers with an error (an owner that does not know the rank answers so: it dropped the rank after `--client-timeout-s` of silence), or answers with anything but one well-formed hit for each prompt. A failed lookup is never taken for a miss. |
 | A write | Its reservation or its commit is not answered within `request_timeout_ms` or is answered with an error, or its RDMA copy fails (a dead provider included). |
-| A release, a touch or a ping | It is not answered within `request_timeout_ms` or is answered with an error. |
+| A release, a touch, or a ping | It is not answered within `request_timeout_ms` or is answered with an error. |
 | A load of an admitted prompt | A provider died or an RDMA read failed (reported after the RDMA retries, some seconds), or a hit named a page the pool does not have (refused before any read). The forward already depends on the pages; none of its results is returned. |
 
 The engine's loop reads a failed write, release, touch or ping at the head of
 its next round, before that round plans, on an idle rank as on a serving one.
 
-Known limits:
+### Known limits
 
 * An owner that is paused or unreachable for longer than `request_timeout_ms`
   stops every rank that uses the pool.
@@ -522,7 +556,7 @@ Known limits:
 The owner admits a rank by two checks: its cache geometry (prefix page, group
 kinds and packing, LCM block bytes) and its deployment identity, the one L3
 names its objects under (checkpoint, cache layout and quantization, attention
-backends, runtime compatibility). The first rank sets both; a rank that
+backends, and runtime compatibility). The first rank sets both; a rank that
 differs is refused at start.
 
 A load reads the pool pages layer by layer, `read_workers` providers at a
@@ -531,7 +565,7 @@ RDMA writes ordered for the GPU that owns the memory and CUDA stream memory
 operations; a rank refuses to start on a device without either.
 
 Not in this version: a pool that survives its owner, providers joining a
-running pool, a quota per rank, one pool for several models, KV sharding and
+running pool, a quota per rank, one pool for several models, KV sharding, and
 attention TP above 1.
 
 ## Peer prefix sharing
@@ -545,6 +579,10 @@ and the remaining prompt. Every replica serves its own
 cache the same way. If the holder does not answer, or a read fails, the
 request computes the prefix itself.
 
+### Peer prefix sharing configuration
+
+The following table lists the peer prefix sharing flags and their defaults:
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
@@ -553,6 +591,8 @@ request computes the prefix itself.
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
 | `--peer-prefix-landing-tier` | required on readers | Prefill and fused readers use `host`. Omit on decode-only holders. Older Decode launchers may still pass `device` or `host`. |
 | `--peer-prefix-max-host-landing-size` | half the usable Host L2 size | Maximum decimal GB per reader rank (1 GB = 10⁹ bytes). In-flight and ready landings share this budget. Values at or above the usable L2 capacity allow the full pool. Omit on decode-only holders. |
+
+### Peer prefix sharing requirements
 
 Peer sharing requires prefix caching. Prefill and fused workers also require
 Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through
@@ -572,7 +612,7 @@ Peer sharing is refused with
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
 RDMA devices come from `--disaggregation-ib-device`. Replicas read
 each other within one namespace when their configured model and draft revisions,
-cache layout and numerical settings are compatible. Deploy the same weights on
+cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At
 startup, rank 0 warns if the version is left at its default and any loaded target
 or draft revision is unpinned. Live peers trust the configured versions.
@@ -598,13 +638,22 @@ is admitted as a Host hit. The file is recreated empty at every start: its
 contents never outlive the process. The directories must be on a file system
 that supports `O_DIRECT` (XFS or ext4, not tmpfs).
 
+### Local Disk configuration
+
+The following table lists the local Disk flags and their defaults:
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--disk-tier-paths` | off | One directory per drive; ranks spread over them. |
 | `--disk-tier-size-gb` | — | The file's size per rank, in gigabytes. |
 | `--disk-tier-io` | required | `io_uring`, or `psync` (a thread pool calling `pread`/`pwrite`) where io_uring is unavailable. |
 | `--disk-tier-write-mbps` | required | The MB per second each rank may write: the SSD's endurance budget. Reads are never throttled and go first. |
-| `--disk-tier-config` | — | A JSON object of the tuning keys below. |
+| `--disk-tier-config` | — | A JSON object with the tuning keys in the following table. |
+
+### Disk tier tuning settings
+
+The following table lists the `--disk-tier-config` tuning keys and their
+defaults:
 
 | `--disk-tier-config` key | Default | Meaning |
 | --- | --- | --- |
@@ -623,6 +672,8 @@ that supports `O_DIRECT` (XFS or ext4, not tmpfs).
 | `min_clean_tokens` | 0 | Minimum prefix branch length (in tokens) required to clean a Host tip to Disk when the branch length is known; `0` disables the length filter. |
 | `require_reuse_for_cleaning` | false | When `true`, skip cleaning Host tips that were never reused after initial publication. |
 
+### Disk tier requirements and behavior
+
 The Disk tier needs `--kvstore-write-policy write_back` and prefix caching,
 and is refused with `--kvstore-storage-backend` and
 `--pipeline-parallel-size > 1`. With it, every Host block is padded to a
@@ -633,9 +684,13 @@ writing it over RDMA as soon as it is read. A cache flush or
 weight update waits up to 30 s for the Disk operations in flight to finish,
 and fails if one does not.
 
-With `--enable-metrics`, every rank exports the tier's state. The
-scheduler's counts are the same on every rank of a replica; do not sum them
-across TP ranks.
+### Disk tier metrics
+
+With `--enable-metrics`, every rank exports the tier's state. The scheduler's
+counts are the same on every rank of a replica; do not sum them across TP
+ranks.
+
+The following table lists the Disk tier metrics:
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
@@ -645,7 +700,7 @@ across TP ranks.
 | `tokenspeed:disk_io_bytes_total` | `direction` | Bytes this rank moved to and from its file. |
 | `tokenspeed:disk_io_queued_bytes` | `state` | `queued_read`, `queued_write` (including what waits for the write budget) and `inflight` bytes. |
 | `tokenspeed:disk_io_failed_jobs_total` | | Executor jobs that failed on this rank. |
-| `tokenspeed:disk_job_seconds` | `direction`, `stage`, `outcome` | Each Disk operation's executor job on this rank: `queued` until its first request reached the kernel (behind reads, other jobs and the write budget), and `total` until it reported. |
+| `tokenspeed:disk_job_seconds` | `direction`, `stage`, `outcome` | Each Disk operation's executor job on this rank: `queued` until its first request reached the kernel (behind reads, other jobs, and the write budget), and `total` until it reported. |
 
 A `/start_profile` trace shows each Disk operation on a `Disk read` or
 `Disk write` row from submission to report, with its `queued` part; a

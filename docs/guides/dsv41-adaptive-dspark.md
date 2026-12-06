@@ -82,11 +82,18 @@ verification. There is no online exploration or per-step timing calibration.
 Confidence feedback is updated asynchronously, and weight reload invalidates
 the costs.
 
+Greedy sampling uses the target argmax verifier. Sonic chain verification
+(`--sampling-backend sonic`, without `--enable-speculative-sampling`) uses
+Sonic's packed CSR (`query_start_loc`) kernels for target-distribution
+verification. Sampled speculative verification uses the FlashInfer / CuTe DSL
+probability sampler and DeepInfer-style chain rejection. For proposal
+distribution, acceptance, rejection, and random-number details, see
+[Sampled verification behavior](#sampled-verification-behavior).
+
 ### Sampled verification behavior
 
-Sampled verification uses the CuTe DSL probability sampler and DeepInfer-style
-chain rejection. The draft applies the request's temperature, top-k, and top-p
-filters and records its proposal distribution in `RuntimeStates`. The first
+The draft applies the request's temperature, top-k, and top-p filters and
+records its proposal distribution in `RuntimeStates`. The first
 decode after a PD landing has no local proposal distribution, so it draws from
 the full target distribution before generating local proposals. Retraction
 carries the recorded distributions with the existing slot state.
@@ -110,8 +117,8 @@ For the counter definition and floating-point sampling contract, see the
 
 ### Grammar masks and output logprobs
 
-Both greedy and sampled adaptive verification support
-`--grammar-backend xgrammar` and `--enable-output-logprobs`, including
+All three adaptive verifiers (greedy, Sonic chain, and sampled FlashInfer)
+support `--grammar-backend xgrammar` and `--enable-output-logprobs`, including
 attention DP with DP-local CUDA graphs. The grammar mask is applied before
 target argmax or probability filtering; ordinary prefill sampling applies the
 same mask. Output logprobs are selected-token FP32 log-softmax values over
@@ -144,11 +151,16 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy verification and fixed-width Sonic sampled verification
-(`--sampling-backend sonic --enable-speculative-sampling`) can use the flag
-without adaptive verification. Sampled adaptive verification uses the existing
-requirements above, including recorded proposals and the per-request sampling
-stream. The flag does not enable adaptive verification by itself. Validate
+Fixed-width greedy verification, fixed-width Sonic verification, and
+fixed-width Sonic sampled verification (`--sampling-backend sonic
+--enable-speculative-sampling`) can use the flag without adaptive verification.
+Sampled adaptive verification uses the existing requirements above, including
+recorded proposals and the per-request sampling stream. With adaptive DSpark
+enabled at attention TP1, DP-local graphs evaluate the budget policy directly
+on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`
+pinned ring transfer and replay the captured `verify_layout` graph against live
+`confidence_scores` without score copies or Gloo collectives. The flag does not
+enable adaptive verification by itself. Validate
 correctness and performance on the intended workload and hardware.
 
 ## Capture and startup overhead

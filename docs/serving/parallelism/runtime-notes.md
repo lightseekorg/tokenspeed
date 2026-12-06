@@ -3,7 +3,8 @@
 These implementation constraints and fallback rules apply to parallel serving,
 communication buffers, and model-specific optimized paths.
 
-## Manage pinned staging buffers
+<a id="manage-pinned-staging-buffers"></a>
+## Pinned staging buffer lifetimes
 
 Overlap scheduling can prepare the next forward on the CPU while the previous
 forward's non-blocking host-to-device copies are still in flight. Any pinned CPU
@@ -106,17 +107,18 @@ to the canonical contract once padding would cost more than the transpose it
 saves — the fused padding quantizer grows with `M` while the transpose does
 not. Decode row counts stay on the prepared path.
 
-## Select collective transports
+<a id="select-collective-transports"></a>
+## Collective transport selection
 
 CUDA IPC collectives are node-local. The mnnvl fabric workspace spans nodes.
 `AutoBackend` serves single-tensor SUM all-reduces (16-bit, or fp32 where a
 single-node workspace was armed for it; mnnvl serves 16-bit only) on groups
-whose fan-in is 2, 4, 8, or 16 through the armed workspace -- one-shot inside
+whose fan-in is 2, 4, 8, or 16 through the armed workspace—one-shot inside
 its traffic window, two-shot up to the workspace token capacity. Where
 FlashInfer's BT presets cover the group (8 ranks, width 7168, SM103), payloads
 of at least 1 MiB per rank instead take its owner reduction, which sums the
-ranks in order in fp32 where the Lamport kernels sum in BF16
-(`tokenspeed_kernel/ops/communication/README.md` has the measurements).
+ranks in order in fp32 where the Lamport kernels sum in BF16. For the
+measurements, see [Communication kernels](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/communication/README.md).
 Cross-node groups arm the full two-shot capacity at startup. Single-node groups
 start at the one-shot window and serve larger shapes once model-level
 preparation widens the shared workspace. Other fan-ins and dtypes, and any
@@ -155,7 +157,8 @@ is the sum itself and outlives the shared partial. Under
 `--batch-invariant-collectives` or `--force-deterministic-rsag` the attention
 keeps its ordinary all-reduce.
 
-## Preserve deterministic collective numerics
+<a id="preserve-deterministic-collective-numerics"></a>
+## Deterministic collective numerics
 
 Under `--numerics rl-bitwise` (`--batch-invariant-collectives`) every reduction
 takes NCCL data movement plus a rank-ordered fp32 fold, and the gathers stay on
@@ -163,10 +166,11 @@ the multicast kernels; the in-switch reduction's order moves with a row's
 offset in the buffer, so it serves only the performance routes. The distributed
 argmax and the fused all-reduce kernels are off.
 `--force-deterministic-rsag` keeps every collective on NCCL (reductions on the
-fold). `AutoBackend.route` is the one place that decides. The
-[numerics design](../../design/numerics.md) has the measured basis.
+fold). `AutoBackend.route` is the one place that decides. For the measured
+basis, see [Numerics envelopes](../../design/numerics.md).
 
-## Shard large GPU DSA sparse prefills
+<a id="shard-large-gpu-dsa-sparse-prefills"></a>
+## Large GPU DSA sparse prefill sharding
 
 Under plain attention TP with replicated MLA latent KV (no KVP, no query
 context parallelism), a GPU DSA sparse prefill of at least 4096 rows runs its

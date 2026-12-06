@@ -84,6 +84,11 @@ around common deployment tasks:
 - [Operate and validate](https://lightseek.org/tokenspeed/serving/parallelism/validation):
   Validate parallel deployments before benchmarking and follow the
   [release guidance](https://lightseek.org/tokenspeed/guides/weekly-release).
+- [Understand the architecture](https://lightseek.org/tokenspeed/design/event-loop):
+  Read current design notes for subsystem invariants and rationale. For proposals
+  and historical decisions, browse the
+  [RFC archive](https://github.com/lightseekorg/tokenspeed/tree/main/docs/rfcs)
+  and check each RFC's status.
 
 ## Citation
 

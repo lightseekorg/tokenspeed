@@ -1,4 +1,5 @@
-# Ascend ACL Graph Memory Saver user guide
+<a id="ascend-acl-graph-memory-saver-user-guide"></a>
+# Use Ascend ACL Graph Memory Saver
 
 Use Memory Saver to release selected physical NPU memory between rollout
 windows without stopping workers. When workers wake, they retain their original
@@ -117,7 +118,8 @@ and verifies parameter, KV, and graph backing against live native VMM segments.
 Views can share segments; eager serving needs no graph pool, and captured pools
 can be allocation-free. Qualify other PTA and CANN builds separately.
 
-## Launch and policies
+<a id="launch-and-policies"></a>
+## Configure and launch Memory Saver
 
 Memory saving is opt-in and requires an explicit weight policy:
 
@@ -169,7 +171,8 @@ the `discard` weight policy.
 The workers stay alive with their original decode graphs and virtual addresses
 when you later release and restore managed memory.
 
-## One checkpoint cycle
+<a id="one-checkpoint-cycle"></a>
+## Update a checkpoint
 
 Send control calls through SMG's `/v1/rl` gateway or the headless message
 transport. Each replica frontend relays the calls to its TP ranks. Wait for each

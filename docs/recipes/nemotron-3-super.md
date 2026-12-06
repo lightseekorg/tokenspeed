@@ -1,4 +1,5 @@
-# Nemotron-3 Super
+<a id="nemotron-3-super"></a>
+# Serve Nemotron-3 Super
 
 Use this recipe to serve `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`
 with TokenSpeed and optionally enable multi-token prediction (MTP) speculative
@@ -9,7 +10,8 @@ decoding.
 Before you start, complete the following setup:
 
 - Install TokenSpeed in an environment that supports the checkpoint's
-  FlashInfer TRT-LLM MoE implementation.
+  FlashInfer TRT-LLM MoE implementation. For installation instructions, see
+  [Getting started](../guides/getting-started.md).
 - Make the `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` checkpoint
   available to the server.
 - Use a single-worker deployment (`--world-size 1`).
@@ -53,7 +55,8 @@ and `--port` if your deployment requires different network settings.
    Confirm that startup completes without errors and that the server listens
    on TCP port `8000`.
 
-## Enable MTP speculative decoding
+<a id="enable-mtp-speculative-decoding"></a>
+## Optional: Enable MTP speculative decoding
 
 The checkpoint's multi-token prediction head serves as the draft model for
 speculative decoding. ReplaySSM is enabled by default: verification leaves the

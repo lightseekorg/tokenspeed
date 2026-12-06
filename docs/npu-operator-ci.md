@@ -21,8 +21,8 @@ The upstream repository enables operator and model CI without repository variabl
 
 For a fork or another allowed repository, enable hardware jobs after you complete the runner deployment:
 
-1. From the repository home page, open **Settings > Secrets and variables > Actions > Variables**.
-2. Configure the required repository variables:
+1. From the repository home page, open the **Variables** page under **Settings**, **Secrets and variables**, and **Actions**.
+2. Configure the required repository variables described in the following table:
 
    | Variable | Purpose |
    | --- | --- |
@@ -100,6 +100,8 @@ The shared workflow checks out the requested SHA with `actions/checkout` and doe
 
 ### Test coverage and performance measurements
 
+The registered operators have the following accuracy and performance coverage:
+
 | Operator | Accuracy cases | Performance configurations | Performance samples |
 | --- | --- | --- | --- |
 | scatter | 5 | 6 | 30 |
@@ -148,7 +150,7 @@ The scheduler retains the NPU allocation for the lifetime of the ephemeral runne
 
 ### Evidence locations
 
-The shared workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches.
+The shared workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
 
 | Location | Contents |
 | --- | --- |
@@ -161,7 +163,8 @@ Summaries are appended to `GITHUB_STEP_SUMMARY`, and the workflow uploads the ar
 
 Use the uploaded artifacts for verification after shared cleanup removes the entire run directory, including checkout and caches. Deploy from a clean baseline worktree rather than reusing a fault-injection branch.
 
-## Adding cases, operators, and structured events
+<a id="adding-cases-operators-and-structured-events"></a>
+## Add cases, operators, and structured events
 
 Use the following procedures to extend the suite without changing the common execution path.
 
@@ -225,7 +228,7 @@ Load the runner image environment and use an existing exclusive allocation. Stan
 
    There is no default mode. `all` performs accuracy and then performance for that operator, preserving distinct `phase=accuracy` and `phase=performance` structured events. Any accuracy failure prevents performance from starting.
 
-2. Confirm that the selected command exits with status zero and prints the expected results. For `--mode all`, verify that accuracy events complete before performance events start.
+2. Confirm that the selected command exits with status zero and emits a `completed` event for each requested phase. For `--mode all`, verify that the accuracy `completed` event appears before the performance `started` event.
 
 ### Run the common phase executor directly
 
@@ -239,7 +242,7 @@ python3 -B -u \
   --output-dir /tmp/npu-accuracy-unique --timeout-seconds 600
 ```
 
-A successful run exits with status zero and writes the phase evidence to the new output directory.
+A successful run exits with status zero and writes `context.json`, `report.json`, and `summary.md` to the new output directory.
 
 ### Emit structured events
 
@@ -274,7 +277,7 @@ For field validation and examples, see [`validate_accuracy` and `validate_perfor
 
 ## Qwen3 model evaluation
 
-The [model workflow](../.github/workflows/ascend-npu-model-tests.yml) in `.github/workflows/ascend-npu-model-tests.yml` runs the separate `test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU.
+The [model workflow](../.github/workflows/ascend-npu-model-tests.yml) in `.github/workflows/ascend-npu-model-tests.yml` runs the separate `test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. The evaluation uses the following settings:
 
 | Setting | Value |
 | --- | --- |

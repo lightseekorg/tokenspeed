@@ -1,20 +1,22 @@
-# Scheduler: admission, retraction and restore
+<a id="scheduler-admission-retraction-and-restore"></a>
+# Scheduler: admission, retraction, and restore
 
 The C++ scheduler (`tokenspeed-scheduler/`) decides, once per round, what each
 engine does next. This document covers one axis of that: **at what granularity
 KV capacity is admitted**, what happens when admission fails, and how a
 retracted request comes back — per engine role.
 
-Companion documents: `event-loop.md` (the control/data plane split that
-consumes these plans), `cache-concepts.md` (the vocabulary below —
-prefix granularity, cache groups, LCM blocks).
+For the control plane and data plane split that consumes these plans, see
+[Event loop: design principles](event-loop.md). For the vocabulary used here—
+prefix granularity, cache groups, and LCM blocks—see
+[Cache concepts: prefix matching vs. storage](cache-concepts.md).
 
 ## Request slots and active decode capacity
 
-The rank-local max_batch_size bounds model forwards and, on a D role, active
-decode permits. The separate max_resident_requests bounds the shared request pool.
-On a D role, disaggregation-decode-extra-slots adds resident rows without
-enlarging model batches. RemotePrefilling and a PrefillDone waiting for its
+The rank-local `max_batch_size` bounds model forwards and, on a D role, active
+decode permits. The separate `max_resident_requests` bounds the shared request
+pool. On a D role, `disaggregation-decode-extra-slots` adds resident rows without
+enlarging model batches. `RemotePrefilling` and a `PrefillDone` waiting for its
 first decode hold a request row and KV pages but no execution permit. All
 these requests share one pool; extra rows are not a dedicated transfer pool.
 
@@ -97,7 +99,7 @@ carries what it computed since its previous admission — the prefix pages
 completed and its computed-token count — which the coordinator publishes
 and reclaims inside the same `Admit` (`AdvanceRequestProgress` in
 `scheduler/operations/progress.h` is the one place that hashes those pages
-and builds it; see [cache-concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)
+and builds it; see [Cache concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)
 for why publication rides with admission).
 
 **Only scheduler admission may grant Device cache pages to a request.**
@@ -150,7 +152,8 @@ State groups use the same checkpoint matcher and fixed two-slot layout as
 local hits. Retraction remains an exact image restore, never an L3 re-prefill.
 The D role probes Device and Host history and receives missing data from
 its peer.
-See [asynchronous L3](async-l3-cache.md) for lifetime and admission limits.
+For lifetime and admission limits, see
+[Asynchronous global L3 cache](async-l3-cache.md).
 
 **A shared L2 pool is asked before admission, never by it.** With
 `shared_l2_config` the rank's Host tier is the proxy of one Host L2 pool that
@@ -221,7 +224,7 @@ and restore admissions keep their existing paths.
 **What the probe may claim.** Before the first chunk, `matchPrefixAtAdmission`
 probes the prefix cache for the prompt's leading pages and for a published
 tail inside the page after them (`PrefixProber::ProbePromptPrefix`, see
-[cache-concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)):
+[Cache concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)):
 the hit boundary `T` is a token count, and `extend_prefix_lens` carries it
 as is. The probe is bounded
 in tokens, and the bound is the minimum of two rules: the configured replay
@@ -2390,7 +2393,7 @@ row budget does not guarantee enough Host space. Rows and image storage
 must both fit; when no eligible image fits, capacity recovery uses the abort
 policy in §2.
 L3 addresses page-cyclic sharded groups through replica-stable
-object keys ([cache concepts](cache-concepts.md)).
+object keys ([Cache concepts](cache-concepts.md)).
 `debug_force_retraction_interval` (§2) is the only
 knob that chooses victims outside capacity pressure, and it is refused
 without a pool. Every diagnostic names the binding field and the server arg
@@ -2649,7 +2652,7 @@ Once the computed frontier reaches a reserved checkpoint,
 Publication moves those outputs into the published holder and registers their
 existing canonical identities. Natural prompt/end filtering is unchanged.
 Retention is a later decision under capacity pressure, using the Device
-LRU/GDS policy described in [cache-concepts](cache-concepts.md#hybrid-recovery-eviction).
+LRU/GDS policy described in [Cache concepts](cache-concepts.md#hybrid-recovery-eviction).
 Explicit demotion causes distinguish superseded retention hints from a peer
 handoff. A policy choice changes retention without adding another forward path
 or requesting different checkpoint targets.

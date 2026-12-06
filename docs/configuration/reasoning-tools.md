@@ -2,61 +2,55 @@
 
 Use this reference to select reasoning and tool-call parsers and to enforce a reasoning-token budget.
 
+## Parser options
+
+The following table summarizes the parser options and their engine-side behavior:
+
 | Parameter | Purpose |
 | --- | --- |
-| `--reasoning-parser` | Parser for extracting reasoning content from model outputs (handled by the smg gateway). The engine also uses its single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`, and to enforce a request's `thinking_budget` (see below), which needs `--grammar-backend xgrammar`; parsers without known markers report zero. |
-| `--tool-call-parser` | Parser for OpenAI-compatible tool-call payloads (handled by the smg gateway). |
+| `--reasoning-parser` | Extracts reasoning content from model outputs in the SMG gateway. The engine also uses the parser's single-token block markers to emit cumulative `reasoning_tokens` in output batches, independently of `--grammar-backend`. The engine uses the same markers to enforce a request's `thinking_budget`, which requires `--grammar-backend xgrammar`. For budget behavior, see [Thinking budget](#thinking-budget) on this page. Parsers without known markers report zero `reasoning_tokens`. |
+| `--tool-call-parser` | Parses OpenAI-compatible tool-call payloads in the SMG gateway. |
+
+## Parser values
+
+Common `--reasoning-parser` values include `kimi_k25`, `base`, `qwen3`, `deepseek_r1`, `deepseek_v31`, and `deepseek_v41`. Common `--tool-call-parser` values include `kimik2`, `qwen`, `deepseek_v4`, `json`, and `passthrough`.
+
+The SMG gateway validates parser names. Use the values accepted by the bundled `tokenspeed-smg` package.
+
+## Default parser selection
+
+When you specify neither parser and the model family has no parser defaults, `ts serve` passes `--reasoning-parser passthrough` to the gateway. If the model's `tokenizer_config.json` declares a `response_template` and you have not supplied another `--tokenizer`, `ts serve` instead passes `--parser symphony`, `--reasoning-parser hf`, and `--tool-call-parser hf`. The bundled `tokenspeed-smg` gateway then selects both parsers from that template. Any parser option that you name keeps its existing behavior.
 
 ## Thinking budget
 
-A request's `thinking_budget` bounds how many tokens its reasoning block may
-hold. The engine reads it from the request's sampling parameters: the Dynamo
-frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`, and a
-gateway whose request schema has no such field cannot pass it on, the block then
-staying unbounded. It needs `--reasoning-parser` with known single-token block
-markers (for example `longcat_xml`) and `--grammar-backend xgrammar`, and applies
-only when
-the prompt ends inside an open block, that is, when the last marker in the
-prompt is the opening marker (a chat template run with thinking on). Once the
-block holds `thinking_budget` tokens, the only token the next position may take
-is the closing marker, and the answer follows. A budget of 0 closes the block at
-the first token. The model may close the block earlier, or leave it through a
-token that implicitly ends it (DeepSeek V4.1's tool-block opener); the budget
-then has nothing left to enforce.
+### Requirements
 
-The closing marker is an ordinary sampled token, enforced through the grammar
-bitmask: speculative verify, the accepted frontier and the request's token
-history see no rewritten token. The count depends only on the prompt and the
-committed output, so it holds the same whether or not a prefix was cached and
-on either role of a disaggregated deployment.
+A request's `thinking_budget` bounds how many tokens its reasoning block may hold. The engine reads the budget from the request's sampling parameters. The Dynamo frontend carries it as `thinking_budget` or `nvext.max_thinking_tokens`. If a gateway's request schema has neither field, the gateway cannot pass on the budget, and the reasoning block remains unbounded.
 
-A budget can be combined with `json_schema`. The reasoning block is then held to
-the budget inside the same structural tag that makes the schema wait for the
-block, so one grammar carries both. Each distinct budget value compiles and
-caches its own grammar for a given schema.
+The engine enforces a budget only when all of the following conditions are true:
 
-A request whose prompt does not end inside an open block, or that runs on a
-server whose parser has no known single-token markers, carries a budget the
-engine has nothing to bound, and runs as if it had none. On an open block these
-are refused as the request's error (HTTP 400):
+- The server sets `--reasoning-parser` to a parser with known single-token block markers, such as `longcat_xml`.
+- The server uses `--grammar-backend xgrammar`.
+- The prompt ends inside an open reasoning block. In other words, the last marker in the prompt is the opening marker, as produced by a chat template that runs with thinking enabled.
 
-- a negative budget (refused on any prompt);
-- a budget when the server runs with `--grammar-backend none`, because the
-  budget rides the grammar bitmask;
-- a budget together with `regex`, `ebnf` or `structural_tag`, or with a
-  json_object response or a `json_schema` that is not valid JSON: these
-  constrain the reply from its first token, the reasoning block included.
+### Budget enforcement
 
-Common reasoning parser values include `kimi_k25`, `base`, `qwen3`,
-`deepseek_r1`, `deepseek_v31`, and `deepseek_v41`. Common tool-call parser values include
-`kimik2`, `qwen`, `deepseek_v4`, `json`, and `passthrough`. The SMG gateway
-validates the parser names, so use the values accepted by the bundled
-`tokenspeed-smg` package.
+Once the reasoning block contains `thinking_budget` tokens, the grammar bitmask permits only the closing marker at the next position. If the model has already started a multi-token implicit closing sequence, the bitmask also permits the next token in that sequence. The answer follows the closing marker. A budget of 0 closes the block at the first token.
 
-When neither parser is named and the model family has no parser defaults,
-`ts serve` passes `--reasoning-parser passthrough` to the gateway, unless the
-model's `tokenizer_config.json` declares a `response_template` and no other
-`--tokenizer` is given: `ts serve` then passes `--parser symphony`,
-`--reasoning-parser hf`, and `--tool-call-parser hf` so the bundled
-`tokenspeed-smg` gateway selects both parsers from that template. Naming any
-parser option keeps its existing behavior.
+The model can close the block before it exhausts the budget. DeepSeek V4.1 can also end reasoning with its tool-block opener, which acts as an implicit closing sequence. After the block ends, the budget no longer constrains generation.
+
+The closing marker remains an ordinary sampled token. Grammar enforcement does not rewrite the tokens seen by speculative verification, the accepted frontier, or the request's token history. The count depends only on the prompt and the committed output, so prefix caching and either role of a disaggregated deployment do not change it.
+
+### JSON Schema compatibility
+
+You can combine a budget with `json_schema`. The engine holds the reasoning block to the budget inside the same structural tag that makes the schema wait for the block, so one grammar carries both constraints. Each distinct budget value compiles and caches its own grammar for a given schema.
+
+### Request validation
+
+A non-negative budget has no effect when the prompt does not end inside an open block or the server's parser has no known single-token markers. In these cases, the request runs as if it had no budget.
+
+The server returns an HTTP `400 Bad Request` status code in the following cases:
+
+- The budget is negative, regardless of the prompt.
+- The prompt ends inside an open block, and the server runs with `--grammar-backend none`. Budget enforcement requires the grammar bitmask.
+- The prompt ends inside an open block, and the request combines the budget with `regex`, `ebnf`, or `structural_tag`; with a `json_object` response; or with a `json_schema` value that is not valid JSON. These options constrain the reply from its first token, including the reasoning block.

@@ -40,8 +40,8 @@ reliable basis for performance results.
    ```
 
    Confirm that every worker PID appears on the intended GPU and that each node
-   uses the GPU visibility and process placement assigned to it. A missing rank
-   or an unexpected GPU assignment must be resolved before benchmarking.
+   uses the GPU visibility and process placement assigned to it. Resolve any
+   missing ranks or unexpected GPU assignments before benchmarking.
 
 ## Check HTTP readiness
 

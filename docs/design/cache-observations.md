@@ -50,6 +50,8 @@ The handoff adds no exporter thread. Identity is never truncated.
 Every record carries `protocol`, `instance_id`, `role`, `dp_rank`,
 `physical_rank`, `scope`, `record_sequence`, and `log_dropped_lines`.
 
+The following table summarizes the event kinds, scopes, and meanings:
+
 | Event | Kind | Scope | Meaning |
 | --- | --- | --- | --- |
 | `slot_assigned`, `slot_released` | `slot` | `scheduler_replica` | Actual native slot ownership and RAII release |

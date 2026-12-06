@@ -1,4 +1,5 @@
-# Launching a server
+<a id="launching-a-server"></a>
+# Launch a server
 
 `tokenspeed serve` starts an OpenAI-compatible HTTP server. Use this guide to
 start a server, confirm that it is ready, and send an inference request.
@@ -11,7 +12,8 @@ start a server, confirm that it is ready, and send an inference request.
 - Install `curl` for the command-line verification examples.
 - Make TCP port `8000` available, or replace the port throughout the examples.
 
-## Minimal launch
+<a id="minimal-launch"></a>
+## Start a minimal server
 
 This example serves `openai/gpt-oss-20b` on port `8000` with tensor parallelism
 set to `1`. If you use another checkpoint, replace the model ID in both the
@@ -63,12 +65,14 @@ If you changed `--host` or `--port`, replace the loopback address or port in the
 verification requests. To verify from another host, replace `127.0.0.1` with the
 server's reachable address.
 
-## Production launch skeleton
+<a id="production-launch-skeleton"></a>
+## Create a production launch command
 
 Use explicit parameters in scripts so a deployment is reproducible. This
 example serves `nvidia/Kimi-K2.5-NVFP4` as `kimi-k2.5` with explicit parallelism,
-quantization, parser, and backend settings. Review the corresponding model
-recipe before adapting these values to another checkpoint or hardware topology.
+quantization, parser, and backend settings. Review the
+[Kimi K2.5 / K2.6 model recipe](../recipes/kimi-k2-5-k2-6.md) before adapting
+these values to another checkpoint or hardware topology.
 
 ```bash
 tokenspeed serve nvidia/Kimi-K2.5-NVFP4 \
@@ -92,7 +96,8 @@ tokenspeed serve nvidia/Kimi-K2.5-NVFP4 \
 After the server reports readiness, use `kimi-k2.5` as the `model` value in API
 requests to this deployment.
 
-## CUDA work queues
+<a id="cuda-work-queues"></a>
+## Configure CUDA work queues
 
 Set `CUDA_DEVICE_MAX_CONNECTIONS` in the environment before starting the server
 to select the CUDA device work-queue limit. The launcher preserves explicit
@@ -123,7 +128,8 @@ Review the following settings before a production launch:
   `--tool-call-parser` when the chat format needs them.
 - Set backend choices explicitly for benchmark or production runs.
 
-## OpenAI-compatible client
+<a id="openai-compatible-client"></a>
+## Send a request with the OpenAI client
 
 This Python example sends a chat completion request to the production example's
 server and prints the generated message. It uses the served model name
@@ -147,7 +153,8 @@ print(response.choices[0].message.content)
 A successful request prints the model's response. The `openai` package is
 included in TokenSpeed's Python runtime dependencies.
 
-## Next
+<a id="next"></a>
+## Next steps
 
 - [Model recipes](../recipes/models.md)
 - [Server parameters](../configuration/server.md)

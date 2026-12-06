@@ -2,8 +2,12 @@
 
 Use this reference to size scheduler work, prefix and graph execution, and snapshot capacity. Review Host allocation and NUMA behavior before choosing pool sizes.
 
+## Host memory allocation
+
+### Pinned-memory registration
+
 By default, Host L2 allocation honors PyTorch's original allocator environment variables;
-TokenSpeed does not temporarily override the user's registration or thread
+TokenSpeed does not temporarily override your registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
 path. On ROCm the launcher instead defaults to parallel registration
 (`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
@@ -41,6 +45,8 @@ use one task in environments with tight thread or virtual-memory limits.
 These options affect all PyTorch pinned allocations, including the snapshot
 pool. They do not bind CPUs or memory to NUMA nodes.
 
+### NUMA binding and buffer alignment
+
 On NVIDIA, TokenSpeed binds the Host L2 and snapshot pools to the host NUMA
 node the GPU reports (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`; this needs libnuma).
 Binding reclaims that node's page cache, such as checkpoint files just read,
@@ -53,6 +59,10 @@ alignment, or on NVIDIA with the native allocator and registration enabled.
 Its alignment padding is included in the Host memory budget. Both ratio and
 explicit sizes stay within their original pinned bucket by dropping whole
 LCM blocks when possible. Other policies keep their original allocation sizes.
+
+## Scheduler and memory parameters
+
+The following table describes the parameters that control scheduling, prefix reuse, graph execution, and snapshot capacity:
 
 | Parameter | Purpose |
 | --- | --- |
@@ -94,6 +104,8 @@ LCM blocks when possible. Other policies keep their original allocation sizes.
 | `--retraction-snapshot-max-requests` | Slot-state image rows of the retraction snapshot pool, that is, the most requests suspended at once, and the request count the derived pool size is multiplied by. `0` (the default) derives to the rank-local resident capacity C: B+E on decode and B on fused, where B is max-num-seqs divided by attention-DP size. An explicit positive cap is preserved. Refused with `--retraction-snapshot-ratio 0`, which has no rows to size. When no row is free the scheduler aborts a resident rather than waiting. |
 | `--debug-force-retraction-interval` | **Test only.** Every `N` scheduler plans retract the oldest quiescent decoding request (`N > 0`), or with `-N` the one prefilling request between its chunks, without capacity pressure, so a test run exercises the suspend/restore path on every request (the bitwise continuation oracle of [Numerics](../design/numerics.md)). Refused with `--retraction-snapshot-ratio 0` (no pool to image into). `0` (the default) is off; never set it in serving. |
 
+## Prefill graph capacity and compatibility
+
 For pure prefill, token capacities count newly computed tokens, not cached
 prefixes or each request's full sequence length. Two requests extending by
 868 and 869 tokens use the 2048-token bucket and request capacity 2 when
@@ -112,6 +124,8 @@ the model context.
 `--chunked-prefill-size` is intentionally separate from
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
+
+## Host L2 registration chunks
 
 For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
 continuous, OS-page-aligned mapping registered in sequential chunks of at most

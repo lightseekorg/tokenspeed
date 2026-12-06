@@ -1,4 +1,5 @@
-# GPT-OSS 20B / 120B
+<a id="gpt-oss-20b-120b"></a>
+# Serve GPT-OSS 20B or 120B
 
 Serve GPT-OSS 20B with one GPU or GPT-OSS 120B with tensor parallelism. For
 larger GPT-OSS deployments, tune tensor parallelism, the scheduler token
@@ -54,14 +55,16 @@ also supports Gluon Petit MegaMoE.
 
 2. After startup, [verify the server](#verify-the-server).
 
+<a id="gluon-petit-megamoe-on-amd-cdna4"></a>
 ## Optional: Use Gluon Petit MegaMoE on AMD CDNA4
 
 Use this configuration for GPT-OSS 120B with MXFP4 weights on one node with
 eight gfx950 GPUs. This backend supports at most 1024 prefill or decode tokens
 per rank.
 
-1. Start the server with TP1, DP8, and EP8, and select Gluon Petit for both the
-   MoE and all-to-all backends:
+1. Start the server with tensor parallelism set to 1, data parallelism set to
+   8, and expert parallelism set to 8. Select Gluon Petit for both the
+   mixture-of-experts and all-to-all backends:
 
    ```bash
    TORCH_NCCL_BLOCKING_WAIT=1 tokenspeed serve openai/gpt-oss-120b \

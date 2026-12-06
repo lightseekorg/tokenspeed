@@ -1,15 +1,16 @@
 # Weight memory policies
 
 For Ascend-specific policies, dependencies, and disk replacement, see the
-[Ascend Memory Saver user guide](ascend-memory-saver.md). This document covers
-the CUDA and ROCm contract.
+[Ascend ACL Graph Memory Saver user guide](ascend-memory-saver.md). This
+document covers the CUDA and ROCm contract.
 
 <a id="policy-and-model-contract"></a>
 ## Choose a weight memory policy
 
 Enable memory saving with an explicit `--weight-memory-policy cpu_backup` or
 `--weight-memory-policy discard`. Both policies use the existing memory tags
-and control routes.
+and control routes. The following table compares each policy's release, wake,
+and weight update behavior:
 
 | Policy | Release and wake behavior | Weight update contract |
 | --- | --- | --- |
@@ -63,7 +64,8 @@ before the model is built, so this state also stays resident across `discard`.
 With memory saving enabled, attention-backend initialization, fixed workspaces,
 runtime inputs and history, and prefill/decode graph metadata use a separate
 CPU-backed allocation pool. Shared workspace growth uses the same pool.
-Allocation sites use `named_region(name)` to describe their owner:
+The following table maps each `named_region(name)` owner to its allocations and
+underlying pool:
 
 | Region name | Allocations | Underlying pool |
 | --- | --- | --- |
@@ -78,7 +80,7 @@ arena's adapter.
 These allocations share the `weights` tag, so they are restored before a weight
 update even while KV remains released. They retain their contents and virtual
 addresses under either weight policy; discarding parameters must not discard
-constant tables, pointer tables or kernel semaphores. Existing Tensor views and
+constant tables, pointer tables, or kernel semaphores. Existing Tensor views and
 captured graphs remain bound to the same addresses.
 
 The persistent-buffer pool is separate from the parameter and KV pools because
@@ -95,7 +97,7 @@ before NCCL resumes; ROCm skips this NVIDIA driver operation. A release or
 resume containing NCCL waits for the corresponding request on every
 attention-DP engine before entering device collectives. Explicit
 `NCCL_CUMEM_ENABLE` and `CUDA_MODULE_LOADING` settings are
-preserved by the launcher. This does not destroy workers, contexts or process
+preserved by the launcher. This does not destroy workers, contexts, or process
 groups. CUDA eager execution also clears PyTorch's cuBLAS workspaces; graph
 execution retains those workspaces because captured kernels may refer to them.
 
@@ -105,8 +107,8 @@ The allocator must recognize managed pointers when they are freed outside their
 allocation region, and must separate pools by both tag and CPU-backup policy.
 Some `0.0.9.post1` binaries lack the former fix. Validate clean process shutdown
 as well as sleep/wake; a successful graph replay alone does not establish this.
-The upstream implementation at
-[`7078bc36`](https://github.com/fzyzcjy/torch_memory_saver/commit/7078bc36ebc926ced1cd6d314b869c0a0d3d1f18)
+The upstream implementation in
+[`torch_memory_saver` commit `7078bc36`](https://github.com/fzyzcjy/torch_memory_saver/commit/7078bc36ebc926ced1cd6d314b869c0a0d3d1f18)
 contains both behaviors and can be built against the deployment's CUDA toolkit.
 Record the exact source and wheel hashes when using a local build.
 

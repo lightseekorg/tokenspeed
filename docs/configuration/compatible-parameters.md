@@ -7,7 +7,8 @@ options, see [Server parameters](./server.md).
 
 ## Directly aligned
 
-These parameters keep their familiar names and operational meaning.
+The following table lists parameters that keep their familiar names and
+operational meaning.
 
 | Parameter | TokenSpeed behavior |
 | --- | --- |
@@ -46,8 +47,8 @@ These parameters keep their familiar names and operational meaning.
 
 ## Similar but not identical
 
-Check these mappings before reusing a recipe value. A matching name can still
-have TokenSpeed-specific behavior.
+The following table shows the mappings to check before you reuse a recipe
+value. A matching name can still have TokenSpeed-specific behavior.
 
 | Recipe parameter | TokenSpeed parameter | Difference |
 | --- | --- | --- |
@@ -57,7 +58,7 @@ have TokenSpeed-specific behavior.
 | `--expert-parallel-size` | `--expert-parallel-size`, `--ep-size` | TokenSpeed supports the familiar name and its existing short form. |
 | `--attention-backend` | `--attention-backend` | Name is aligned; available backend values are TokenSpeed-specific. |
 | `--moe-backend` | `--moe-backend` | Name is aligned; available backend values are TokenSpeed-specific. |
-| `--quantization-param-path` | `--quantization-param-path` | KV caches run unscaled: under an FP8 KV cache the file is accepted only when every factor is `1.0` (other KV dtypes do not read it), and checkpoint KV-cache scales other than `1.0` are rejected at load. |
+| `--quantization-param-path` | `--quantization-param-path` | TokenSpeed reads this file only for an FP8 KV cache, and every factor must be `1.0`. Checkpoint KV-cache scales are handled separately: an FP8 cache can use non-unit per-tensor scales only when the attention backend reads them; other cache dtypes ignore them. |
 | `--mamba-ssm-cache-dtype` | `--mamba-ssm-dtype` | Accepts `float32` (default) or `bfloat16`; there is no `auto` that follows the checkpoint. |
 
 For scheduling and token-pool details, see
@@ -76,8 +77,8 @@ When you adapt a serving recipe, apply the following checks:
   `--gpu-memory-utilization`, `--max-num-seqs`, `--tensor-parallel-size`,
   `--reasoning-parser`, and `--tool-call-parser` when the model needs them.
 - Review the [`--max-num-batched-tokens` mappings](#similar-but-not-identical)
-  before copying that parameter. For per-iteration scheduling, use
-  `--chunked-prefill-size`.
+  in the preceding section before copying that parameter. For per-iteration
+  scheduling, use `--chunked-prefill-size`.
 - Check `--attention-backend` and `--moe-backend` values against
   [Backend selection](./server.md#backend-selection).
 - Keep TokenSpeed-specific `--attn-tp-size`, `--moe-tp-size`,

@@ -18,7 +18,7 @@ Before you start, prepare the following resources:
   instructions, see [Getting started](../guides/getting-started.md).
 - Install a Mooncake build that supports your platform's transport and the
   TokenSpeed transfer entry points on every engine host. For the transfer
-  requirements, see [PD transport](../configuration/server.md#pd-transport).
+  requirements, see [PD transport](../configuration/pd-transport.md).
 - Make the model available at `<model>` to the gateway and every engine.
 - Choose worker addresses that the engines can reach, and reserve ports for
   the gateway, worker handshakes, and prefill or encode bootstrap servers.
@@ -112,7 +112,7 @@ and adjust `CUDA_VISIBLE_DEVICES` and `--tp` for each host.
 
 Prompt logprobs come from the prefill node, and the gateway joins them with
 the decode node's output. For the response fields and limitations, see
-[Logprobs](../configuration/server.md#logprobs).
+[Logprobs](../configuration/api.md#logprobs).
 
 <a id="encodeprefilldecode"></a>
 

@@ -41,14 +41,16 @@ decoding, and Engram table configuration for your deployment.
      --port 8000
    ```
 
-2. From a host that can reach the server, query the readiness endpoint:
+2. From a host that can reach the server, query the readiness endpoint. If you
+   run `curl` from another host or changed `--port`, replace `127.0.0.1:8000`
+   with the server's address:
 
    ```bash
    curl --fail --silent --show-error http://127.0.0.1:8000/readiness
    ```
 
    When the server is ready, the endpoint returns a successful HTTP status and
-   `curl` exits with status 0. Use `deepseek-v41-flash` as the model name in
+   `curl` exits with status `0`. Use `deepseek-v41-flash` as the model name in
    inference requests.
 
 ## Control masked token IDs

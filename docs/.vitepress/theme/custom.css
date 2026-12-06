@@ -246,6 +246,10 @@ body {
   background: var(--ts-surface-muted);
 }
 
+.VPNavBarSearch .DocSearch-Button:focus-visible {
+  outline: 2px solid var(--ts-focus);
+}
+
 .VPNavBarSearch .DocSearch-Button-Placeholder {
   color: var(--ts-secondary);
   font-size: 14px;
@@ -645,7 +649,7 @@ body {
 .vp-doc a {
   color: var(--ts-link);
   font-weight: 400;
-  text-decoration: none;
+  text-decoration: underline;
   text-underline-offset: 3px;
 }
 

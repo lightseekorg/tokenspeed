@@ -1,4 +1,5 @@
-# Muse Spark Open
+<a id="muse-spark-open"></a>
+# Serve Muse Spark Open
 
 Serve [Muse Spark Open](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B)
 with MXFP4 on eight AMD MI355X GPUs or NVFP4 on four NVIDIA B300 GPUs, and
@@ -6,8 +7,10 @@ tune the serving configuration for your workload.
 
 ## Prerequisites
 
-Before you start, prepare the following resources:
+Before you start, complete the following prerequisites:
 
+- Complete the [Getting started](../guides/getting-started.md) setup so that the
+  `ts` command is available. Install `curl` for the verification steps.
 - A checkpoint that exposes the model type `muse_spark` and the architecture
   `MuseSparkForConditionalGeneration`. The runtime reads the sliding-attention
   and no-RoPE schedule from this configuration.
@@ -141,9 +144,9 @@ the small batch sizes that speculative decoding runs at.
 
 ### Tune concurrency and prefill scheduling
 
-For multi-turn agentic traffic, set `--max-num-seqs` and
-`--prefill-decode-interval` by concurrency. The launch command uses the row for
-a concurrency of 2:
+For multi-turn agentic traffic, choose `--max-num-seqs` and
+`--prefill-decode-interval` by concurrency, as listed in the following table.
+The launch command uses the row for a concurrency of 2:
 
 | Concurrency | `--max-num-seqs` | `--prefill-decode-interval` |
 | ----------- | ---------------- | --------------------------- |

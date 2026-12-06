@@ -29,21 +29,21 @@ Before you start, prepare the following resources:
 
 ## Start on NVIDIA
 
-Start the FP8 checkpoint with tensor parallelism across four GPUs and three MTP
-speculative steps:
+1. Start the FP8 checkpoint with tensor parallelism across four GPUs and three
+   MTP speculative steps:
 
-```bash
-ts serve \
-    --model Qwen/Qwen3.8-Flash-Next-FP8 \
-    --trust-remote-code \
-    --tensor-parallel-size 4 \
-    --quantization fp8 \
-    --moe-backend flashinfer_trtllm \
-    --speculative-algorithm MTP \
-    --speculative-num-steps 3
-```
+   ```bash
+   ts serve \
+       --model Qwen/Qwen3.8-Flash-Next-FP8 \
+       --trust-remote-code \
+       --tensor-parallel-size 4 \
+       --quantization fp8 \
+       --moe-backend flashinfer_trtllm \
+       --speculative-algorithm MTP \
+       --speculative-num-steps 3
+   ```
 
-After startup, [verify that the server is ready](#verify-the-server).
+2. After startup, [verify that the server is ready](#verify-the-server).
 
 ### Tune MoE routing on SM107
 
@@ -69,8 +69,10 @@ FlashInfer reads the variable once per process for all of its custom
 (non-grouped) routing, whose default was tuned across expert counts and top-k,
 so set it only for this model.
 
-Routing per MoE layer in the following table runs from the end of the
-hyper-connection mix to the start of FC1:
+The following table compares routing and decode-step timings with FlashInfer's
+default routing and the override. In the routing column, the first value uses
+the default and the second uses the override. Routing per MoE layer runs from
+the end of the hyper-connection mix to the start of FC1:
 
 | Decode batch | Routing per MoE layer | Decode step |
 | --- | --- | --- |
@@ -100,34 +102,36 @@ including the MTP layer, in BF16.
 ### Serve on one GPU
 
 For multi-turn agentic traffic with long, mostly reused prompts, serve one
-replica per GPU at TP1. Replace `<N>` with the maximum sequence count and the
-matching CUDA graph capture size, `<host GB per GPU>` with the Host KV cache
-capacity in GB per GPU, and `<per-concurrency flags below>` with the flags from
-the table row that matches your target concurrency:
+replica per GPU at TP1.
 
-```bash
-ts serve \
-    --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
-    --trust-remote-code \
-    --tensor-parallel-size 1 \
-    --quantization mxfp4 \
-    --max-model-len 262144 \
-    --max-num-seqs <N> \
-    --max-cudagraph-capture-size <N> \
-    --mamba-ssm-dtype bfloat16 \
-    --kvstore-size <host GB per GPU> \
-    --kvstore-write-policy write_back \
-    --enable-state-checkpoint-in-forward \
-    --checkpoint-retention-requests 0 \
-    --retraction-snapshot-host-gb 4 \
-    --speculative-algorithm MTP \
-    --speculative-num-steps 3 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 4 \
-    <per-concurrency flags below>
-```
+1. Start the server. Replace `<N>` with the maximum sequence count and the
+   matching CUDA graph capture size, `<host GB per GPU>` with the Host KV cache
+   capacity in GB per GPU, and `<per-concurrency flags below>` with the flags
+   from the table row that matches your target concurrency:
 
-After startup, [verify that the server is ready](#verify-the-server).
+   ```bash
+   ts serve \
+       --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
+       --trust-remote-code \
+       --tensor-parallel-size 1 \
+       --quantization mxfp4 \
+       --max-model-len 262144 \
+       --max-num-seqs <N> \
+       --max-cudagraph-capture-size <N> \
+       --mamba-ssm-dtype bfloat16 \
+       --kvstore-size <host GB per GPU> \
+       --kvstore-write-policy write_back \
+       --enable-state-checkpoint-in-forward \
+       --checkpoint-retention-requests 0 \
+       --retraction-snapshot-host-gb 4 \
+       --speculative-algorithm MTP \
+       --speculative-num-steps 3 \
+       --speculative-eagle-topk 1 \
+       --speculative-num-draft-tokens 4 \
+       <per-concurrency flags below>
+   ```
+
+2. After startup, [verify that the server is ready](#verify-the-server).
 
 - The Host KV cache, not device kernels, decides throughput here: the next
   turn of a conversation reuses its earlier prompt after the Device cache has
@@ -141,6 +145,8 @@ After startup, [verify that the server is ready](#verify-the-server).
   [Serve on two GPUs](#serve-on-two-gpus).
 - Set `--max-num-seqs` above the target concurrency; the following settings
   were tuned with about twice the concurrency.
+
+Choose the flags for your target concurrency from the following table:
 
 | Concurrency | Per-concurrency flags |
 | --- | --- |
@@ -168,22 +174,22 @@ After startup, [verify that the server is ready](#verify-the-server).
 
 ### Serve on two GPUs
 
-Start the MXFP4 checkpoint with tensor parallelism across two GPUs:
+1. Start the MXFP4 checkpoint with tensor parallelism across two GPUs:
 
-```bash
-ts serve \
-    --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
-    --trust-remote-code \
-    --tensor-parallel-size 2 \
-    --quantization mxfp4 \
-    --max-num-seqs 16 \
-    --max-cudagraph-capture-size 16 \
-    --kvstore-size 32 \
-    --speculative-algorithm MTP \
-    --speculative-num-steps 3
-```
+   ```bash
+   ts serve \
+       --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
+       --trust-remote-code \
+       --tensor-parallel-size 2 \
+       --quantization mxfp4 \
+       --max-num-seqs 16 \
+       --max-cudagraph-capture-size 16 \
+       --kvstore-size 32 \
+       --speculative-algorithm MTP \
+       --speculative-num-steps 3
+   ```
 
-After startup, [verify that the server is ready](#verify-the-server).
+2. After startup, [verify that the server is ready](#verify-the-server).
 
 The preceding configuration caps the batch at 16 sequences for latency; raise
 `--max-num-seqs` and `--max-cudagraph-capture-size` together for throughput.

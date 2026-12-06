@@ -1,4 +1,5 @@
-# Inkling 2
+<a id="inkling-2"></a>
+# Serve Inkling 2 on NVIDIA or AMD
 
 Serve Inkling 2 Small or Inkling 2 Mini with the bundled DSpark draft on a
 validated four-GPU configuration.
@@ -8,6 +9,7 @@ validated four-GPU configuration.
 Before you start, make sure that you have:
 
 - A TokenSpeed installation with Inkling 2 support and the `ts serve` command.
+- The `curl` command for the readiness check.
 - Access to the original Thinking Machines checkpoint for your model:
   - Inkling 2 Small: `thinkingmachines/Inkling-2-Small`.
   - Inkling 2 Mini: `thinkingmachines/Inkling-2-Mini`.

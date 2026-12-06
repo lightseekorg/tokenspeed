@@ -1,4 +1,5 @@
-# Qwen4
+<a id="qwen4"></a>
+# Serve Qwen4
 
 Serve Qwen4-35B-A3B with FP8 or BF16 weights on NVIDIA, or with MXFP4 weights
 on AMD.
@@ -7,9 +8,11 @@ on AMD.
 
 - Complete the [TokenSpeed environment setup](../guides/getting-started.md) and
   make the `ts` command available.
-- Use a TokenSpeed build that supports Qwen4 MoE. The NVIDIA commands also
-  require NVFP4 KV cache support.
-- Use a checkpoint with QSA in both the target model and its MTP head.
+- Make the `curl` command available for the readiness checks.
+- Use a TokenSpeed build that supports Qwen4 mixture-of-experts (MoE) models.
+  The NVIDIA commands also require NVFP4 key-value (KV) cache support.
+- Use a checkpoint with QSA in both the target model and its multi-token
+  prediction (MTP) head.
 - Provide one of the following supported GPUs:
   - One NVIDIA Blackwell or Hopper GPU for FP8 or BF16 weights.
   - One AMD MI350X or MI355X (`gfx950`) GPU for MXFP4 weights.

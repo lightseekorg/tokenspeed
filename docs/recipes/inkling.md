@@ -1,8 +1,10 @@
-# Inkling
+<a id="inkling"></a>
+# Serve Inkling on NVIDIA or AMD
 
 Serve Inkling with its native NVFP4 checkpoint on NVIDIA GPUs or its MXFP4
-checkpoint on AMD GPUs. Both launch commands use four-way attention and MoE
-tensor parallelism, prefix caching, and three-step multi-token prediction (MTP).
+checkpoint on AMD GPUs. Both launch commands use four-way attention and
+mixture-of-experts (MoE) tensor parallelism, prefix caching, and three-step
+multi-token prediction (MTP).
 
 For architecture, kernel, and performance details, see
 [TML Inkling at Day 0: FP4 Inference on NVIDIA and AMD with TokenSpeed](https://lightseek.org/blog/tokenspeed-inkling.html).
@@ -20,8 +22,9 @@ Before you begin, make sure you have:
 
 - Four compatible GPUs for the selected configuration.
 - Access to the selected checkpoint.
-- Docker to use the provided container image, or an existing TokenSpeed
-  environment that provides the `ts serve` command.
+- Docker with GPU support to use the provided container image, or an existing
+  TokenSpeed environment that provides the `ts serve` command.
+- `curl` for the readiness checks.
 
 ## Pull the Docker image
 

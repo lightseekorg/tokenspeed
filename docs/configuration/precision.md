@@ -1,11 +1,11 @@
 # Precision and quantization
 
-Use this reference to select weight, activation, and KV-cache precision and to configure model-specific quantization paths.
+Use the following table to select weight, activation, and KV-cache precision and to configure model-specific quantization paths.
 
 | Parameter | Purpose |
 | --- | --- |
 | `--dtype` | Model weight and activation dtype. `auto` follows model metadata. |
-| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. `nvfp4` stores packed E2M1 payloads with one E4M3 scale per 16 `head_dim` elements (no global scale) for Qwen4-Exp QSA attention. FlatKV stores scales inline by default. `--no-qwen4-exp-flat-kv` uses separate scale planes. Prefill, decode and verify use FlashInfer PrimTS on SM100/SM103 for 256-wide heads and compatible logical top-k metadata, and FlashInfer's default `qsa_sparse_paged_attention` on SM90 for inline-scale 256-wide FlatKV when `flashinfer.sparse` exposes it. Other FP4 QSA calls use Triton. The indexer's compressed keys stay BF16. FP4 KV and `--decode-monokernel` are incompatible. |
+| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. `nvfp4` stores packed E2M1 payloads with one E4M3 scale per 16 `head_dim` elements (no global scale) for Qwen4-Exp QSA attention. FlatKV stores scales inline by default. `--no-qwen4-exp-flat-kv` uses separate scale planes. Prefill, decode, and verify use FlashInfer PrimTS on SM100/SM103 for 256-wide heads and compatible logical top-k metadata, and FlashInfer's default `qsa_sparse_paged_attention` on SM90 for inline-scale 256-wide FlatKV when `flashinfer.sparse` exposes it. Other FP4 QSA calls use Triton. The indexer's compressed keys stay BF16. FP4 KV and `--decode-monokernel` are incompatible. |
 | `--kv-cache-quant-method` | KV cache quantization method. |
 | `--mamba-ssm-dtype` | Stored linear-attention recurrent state dtype (GDN and KDA): `float32` (default) or `bfloat16`. Scans still accumulate in FP32; `bfloat16` halves state memory. |
 | `--enable-deferred-gdn-state` | Defer accepted recurrent replay to the next GDN layer's WY state read. Off by default. NVIDIA BF16 state, K128/V128 chain MTP3/T4 with value-head counts divisible by four and one pipeline stage; convolution commits immediately. Stopped rows and distinct source/destination state blocks commit immediately; unsupported forwards first materialize pending rows. Reserves a second batch payload bank (about 291 MiB at batch 128 and 36 GDN layers) plus small slot metadata. See [the execution contract](../design/unified_path.md#deferred-gdn-accepted-state). |
@@ -29,7 +29,8 @@ The GEMM returns the model's floating activation dtype. On SM100/SM103,
 activation scales directly into the packed layout. The `auto` backend uses
 FP32 scales for this online block FP8 path.
 
-For an NVFP4 checkpoint with floating attention projections, use
+For an NVFP4 checkpoint with floating attention projections, add the following
+options to your server command:
 
 ```bash
 --quantization nvfp4 --enable-fp8-attn-proj
@@ -53,6 +54,6 @@ checkpoint config.
 With packed DeepGEMM scales, eligible BF16 output projections fuse activation
 quantization with the full-attention sigmoid gate or GDN per-head RMSNorm and
 SiLU/sigmoid gate. This path preserves the BF16 rounding boundary and supports
-group128, CUDA Graph and PDL. Fusion requires a power-of-two head width of at
+group128, CUDA Graph, and PDL. Fusion requires a power-of-two head width of at
 least 128 and BF16 norm weights for GDN. Other supported projection layouts
 apply the gate or norm before a separate quantization launch.
