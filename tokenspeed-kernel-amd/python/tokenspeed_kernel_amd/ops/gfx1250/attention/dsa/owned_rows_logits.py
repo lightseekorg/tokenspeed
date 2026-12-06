@@ -243,11 +243,14 @@ def _store_tile_scores(
     NUM_WARPS: gl.constexpr,
     MXFP4: gl.constexpr,
     interior=False,
+    PROPAGATE_NAN: gl.constexpr = True,
 ):
     """Store one key tile's head-weighted ReLU scores for a block of ROWS of
     the group's rows at ``positions``, each row within its ``[begins, ends)``.
     FP8 ``key_scales`` hold one FP32 scale per key. ``interior``: every
-    position is within every row's range, so the store needs no mask."""
+    position is within every row's range, so the store needs no mask.
+    Without PROPAGATE_NAN a NaN head score counts as zero; that ReLU
+    dual-issues, the NaN-propagating one does not."""
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
     out_layout: gl.constexpr = _rows_out_layout(NUM_WARPS, ROWS, BLOCK_N)
     ROW_WARPS: gl.constexpr = _row_warps(NUM_WARPS, ROWS)
@@ -267,7 +270,10 @@ def _store_tile_scores(
             key,
             gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=wmma_layout),
         )
-    head_scores = gl.maximum(head_scores, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    if PROPAGATE_NAN:
+        head_scores = gl.maximum(head_scores, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        head_scores = gl.maximum(head_scores, 0.0)
     contributions = gl.reshape(
         head_scores * head_weights[:, None],
         [ROWS // ROW_WARPS, 2, ROW_WARPS, 16, BLOCK_N],
@@ -815,6 +821,7 @@ def _score_run(
                 NUM_WARPS,
                 MXFP4,
                 (start >= interior_start) & (start + BLOCK_N <= interior_end),
+                PROPAGATE_NAN=False,
             )
             key_offsets = _slot_offsets(
                 key_slots_a, PAGE_SIZE, PAGE_STRIDE_BYTES, KEY_BYTES
@@ -859,6 +866,7 @@ def _score_run(
                     MXFP4,
                     (start + BLOCK_N >= interior_start)
                     & (start + 2 * BLOCK_N <= interior_end),
+                    PROPAGATE_NAN=False,
                 )
             key_offsets = _slot_offsets(
                 key_slots_b, PAGE_SIZE, PAGE_STRIDE_BYTES, KEY_BYTES
@@ -1752,7 +1760,9 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
 
     Returns ``[rows, workspace rows]`` FP32 logits of which only each row's
     range is written, NaN and infinite scores as -inf;
-    :func:`prefill_rows_logits_supported` must hold.
+    :func:`prefill_rows_logits_supported` must hold. A NaN head score (a
+    NaN query or key scale) adds zero to its row's logit, as a negative one
+    does, where the decode scorers make the logit -inf.
     """
     rows = q.shape[0]
     width = kv_workspace_slots.numel()
