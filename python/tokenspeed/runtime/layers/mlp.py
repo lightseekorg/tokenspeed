@@ -177,10 +177,20 @@ class GatedMLP(nn.Module):
         self,
         x: torch.Tensor,
         x_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
+        x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Run the MLP; ``x_nvfp4`` is gate_up_proj's input when its producer quantized ``x``."""
+        """Run the MLP; ``x_nvfp4`` is gate_up_proj's input when its producer quantized ``x``.
+
+        ``x_fp8`` likewise holds ``x``'s group-32 E4M3 codes and canonical
+        UE8M0 scales ``[tokens, K / 32]``, quantized like gate_up_proj's own
+        block-FP8 input; only the unfused path reads it.
+        """
         if x.shape[0] == 0:
             return x
+        if x_fp8 is not None and (
+            x_nvfp4 is not None or self.fusion is not GatedMLPFusion.NONE
+        ):
+            raise ValueError("FP8 MLP input requires the unfused gate/up GEMM")
         if self.fusion.is_nvfp4_gemm_swiglu_quant:
             if x_nvfp4 is None:
                 x_nvfp4 = fp4_quantize(x, self.gate_up_proj.input_scale_inv)
@@ -198,6 +208,11 @@ class GatedMLP(nn.Module):
             )
             output, _ = self.down_proj(activated)
         else:
-            gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
+            if x_fp8 is not None:
+                gate_up, _ = self.gate_up_proj(
+                    x_fp8[0], block_scale=x_fp8[1], output_dtype=x.dtype
+                )
+            else:
+                gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
             output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
         return output

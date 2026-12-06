@@ -450,6 +450,9 @@ class Envs:
     TOKENSPEED_MM_VIDEO_ENCODER_CUDA_GRAPH_MAX_SEQUENCES_PER_BATCH = EnvInt(None)
     # Eager V4.1 vision input tokens, before spatial merging.
     TOKENSPEED_DEEPSEEK_V41_VISION_MAX_BATCH_TOKENS = EnvInt(16384)
+    # On CDNA4, the V4.1 FFN mHC seam also writes the shared expert's
+    # group-32 FP8 input, which then skips its own quantization.
+    TOKENSPEED_DEEPSEEK_V41_FFN_SEAM_FP8 = EnvBool(True)
     TOKENSPEED_MM_SKIP_COMPUTE_HASH = EnvBool(False)
 
     # fmt: on

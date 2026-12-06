@@ -271,8 +271,9 @@ class _DenseFFN(nn.Module):
         ctx,
         comm_manager,
         out=None,
+        hidden_fp8=None,
     ):
-        assert out is None
+        assert out is None and hidden_fp8 is None
         return F.linear(F.silu(x.float()).to(x.dtype), self.weight)
 
 
@@ -657,8 +658,9 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
         )
         return x[:0]
 
-    def ffn(x, mask, total, maximum, *, ctx, comm_manager, out=None):
+    def ffn(x, mask, total, maximum, *, ctx, comm_manager, out=None, hidden_fp8=None):
         events.append("ffn")
+        assert hidden_fp8 is None
         assert x.shape == (0, config.hidden_size) and mask.shape == (0,)
         assert (total, maximum) == (5, 5)
         assert ctx is None and comm_manager is None
@@ -709,7 +711,9 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
     forbidden.assert_not_called()
     if owns_ep:
         with pytest.raises(ValueError, match="cannot defer its reduction"):
-            layer._forward_ffn(hidden[:, 0, :], image_mask, ctx, defer_reduce=True)
+            layer._forward_ffn(
+                hidden[:, 0, :], image_mask, ctx, defer_reduce=True, hidden_fp8=None
+            )
 
 
 @pytest.fixture
@@ -958,14 +962,20 @@ def test_ordinary_dp_gathers_image_mask_with_activations(
     ctx.global_num_tokens = [3, 2]
     expected_mask = torch.tensor([local_images, False, local_images, True, True])
 
-    def ffn(x, image_mask, total, maximum, ctx, comm_manager, out=None):
+    def ffn(
+        x, image_mask, total, maximum, ctx, comm_manager, out=None, hidden_fp8=None
+    ):
         assert (total, maximum) == (5, 3)
+        assert hidden_fp8 is None
         assert x.is_contiguous()
         torch.testing.assert_close(image_mask, expected_mask)
         return x + image_mask[:, None] * 8
 
     monkeypatch.setattr(layer.ffn, "forward", ffn)
-    actual = layer._forward_ffn(x, mask, ctx, defer_reduce=False)
+    # The local rows' FP8 codes do not cover the gathered rows.
+    actual = layer._forward_ffn(
+        x, mask, ctx, defer_reduce=False, hidden_fp8=v41_quantize_fp8(x)
+    )
     torch.testing.assert_close(actual, x + expected_mask[:3, None] * 8)
 
 
@@ -1061,6 +1071,7 @@ def test_cache_only_narrowing_handoff_has_no_pending_hc(monkeypatch, attention_d
             ctx,
             comm_manager,
             out=None,
+            hidden_fp8=None,
             layer_id=layer.layer_id,
         ):
             seen.append(layer_id)
@@ -1588,6 +1599,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         _attention_sublayer = DeepseekV41DecoderLayer._attention_sublayer
         _forward_ffn = DeepseekV41DecoderLayer._forward_ffn
         _ffn_context = DeepseekV41DecoderLayer._ffn_context
+        _ffn_input = DeepseekV41DecoderLayer._ffn_input
 
     layer = Layer(
         layer_id=0,
@@ -1601,6 +1613,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         hc_stream_fork=v41.StreamFork(torch.cuda.Stream() if has_stream else None),
         attn=Attention(),
         ffn=FFN(),
+        ffn_seam_fp8=False,
         attn_norm=norm(),
         ffn_norm=norm(),
         hc_attn_fn=weight(),
@@ -2852,6 +2865,65 @@ def test_upstream_rope_and_hc_methods():
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="requires a CDNA4 GPU",
+)
+@pytest.mark.parametrize("tokens", [1, 6, 48, 300])
+@torch.no_grad()
+def test_ffn_seam_fp8_feeds_shared_expert_bitwise(tokens):
+    """The seam's codes are the ones the shared expert would quantize itself."""
+    torch.manual_seed(tokens)
+    hidden = 5120
+    dense = _mapping(0, 1, 1).dense
+    with torch.device("cuda"):
+        shared = GatedMLP.tensor_parallel(
+            hidden_size=hidden,
+            intermediate_size=576,
+            activation=gated_activation("silu", swiglu_limit=10.0),
+            tp_rank=dense.tp_rank,
+            tp_size=dense.tp_size,
+            tp_group=dense.tp_group,
+            reduce_results=False,
+            fusions=(),
+            quant_config=v41_mxfp8_config(_quant()),
+            prefix="shared",
+        )
+    for linear in (shared.gate_up_proj, shared.down_proj):
+        linear.weight.data.copy_(
+            (torch.rand_like(linear.weight, dtype=torch.float32) - 0.5).to(
+                torch.float8_e4m3fn
+            )
+        )
+        linear.weight_scale_inv.data.copy_(
+            torch.randint_like(linear.weight_scale_inv, 118, 125)
+        )
+        linear.quant_method.process_weights_after_loading(linear)
+
+    class Layer(SimpleNamespace):
+        _ffn_input = DeepseekV41DecoderLayer._ffn_input
+
+    norm = SimpleNamespace(
+        weight=torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5,
+        variance_epsilon=1e-6,
+    )
+    ffn = SimpleNamespace(shared_experts=shared)
+    residual = torch.randn(tokens, 4, hidden, device="cuda", dtype=torch.bfloat16)
+    pre = torch.rand(tokens, 4, device="cuda")
+    base_x, base_fp8 = Layer(ffn_seam_fp8=False, ffn=ffn, ffn_norm=norm)._ffn_input(
+        residual, pre
+    )
+    x, x_fp8 = Layer(ffn_seam_fp8=True, ffn=ffn, ffn_norm=norm)._ffn_input(
+        residual, pre
+    )
+    assert base_fp8 is None and x_fp8 is not None
+    assert torch.equal(x, base_x)
+    codes, scales = v41_quantize_fp8(x)
+    assert torch.equal(x_fp8[0].view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(x_fp8[1], scales)
+    assert torch.equal(shared(x, x_fp8=x_fp8), shared(x))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
