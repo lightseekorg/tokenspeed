@@ -84,7 +84,7 @@ if _HAS_CUDA_KERNEL:
         """CUDA solution of ``attn_res_fwd``.
 
         A nonnegative ``block_write_idx`` copies ``layer_residual``, after any
-        ``delta`` was added into it, into that row of ``block_residual``; a
+        ``delta`` was added into it, into that snapshot of ``block_residual``; a
         negative one writes no snapshot.
         """
         if (

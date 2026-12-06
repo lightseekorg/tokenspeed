@@ -436,16 +436,19 @@ def test_up_proj_inject_ar_mixes_the_next_input_in_the_decode_junction(
     m = 128
     hidden = torch.zeros(m, 16, dtype=torch.bfloat16)
 
-    class RecordingJunction(AttnResJunction):
+    class OneRankJunction(AttnResJunction):
         def __init__(self):
             self.hidden_size, self.min_rows, self.max_rows = 16, 74, 512
-            self.calls = []
 
-        def __call__(self, *args):
-            self.calls.append(args)
+        def __call__(self, partial, parity, residual, has_prefix, *mix):
+            # One rank's all-reduce is its own partial.
+            if has_prefix:
+                residual.add_(partial)
+            else:
+                residual.copy_(partial)
             return hidden
 
-    junction = RecordingJunction()
+    junction = OneRankJunction()
     monkeypatch.setattr(mod.K3AttnComm, "attnres_junction", junction)
     monkeypatch.setattr(mod, "all_reduce", Mock(side_effect=AssertionError("BT")))
     comm = _shared_output_comm()
@@ -474,10 +477,9 @@ def test_up_proj_inject_ar_mixes_the_next_input_in_the_decode_junction(
         latent, shared, None, attention_mix=bank, next_mix=None
     )
     assert bank.out is hidden
-    partial, parity, residual, has_delta, mixed_blocks, valid = junction.calls[0][:6]
-    assert partial.data_ptr() == shared.data_ptr() and torch.all(partial[:, 4:6] == 7)
-    assert parity == mod._MOE_JUNCTION and has_delta is False and valid == 3
-    assert mixed_blocks.shape == (3, m, 16) and junction.calls[0][6:9] == weights
-    assert residual is output and output.shape == (m, 16)
+    expected = torch.ones(m, 16, dtype=torch.bfloat16)
+    expected[:, 4:6] = 7
+    assert torch.equal(output, expected)
     # A block-write layer's snapshot is the junction's residual, not a copy of it.
     assert (output.data_ptr() == blocks[3].data_ptr()) == (block_write_idx == 3)
+    assert torch.equal(blocks[3], expected) == (block_write_idx == 3)

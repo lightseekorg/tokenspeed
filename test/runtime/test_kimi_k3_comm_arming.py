@@ -880,7 +880,7 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
 
 
 def _recording_junction():
-    """An AttnResJunction with the real ``serves`` that records its launches."""
+    """An AttnResJunction with the real ``serves`` that records its launches and sums one rank."""
     from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
     from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
         PLAIN_ALL_REDUCE_MIN_BYTES,
@@ -894,6 +894,12 @@ def _recording_junction():
 
         def __call__(self, *args):
             self.calls.append(args)
+            partial, _, residual, has_prefix = args[:4]
+            # One rank's all-reduce is its own partial.
+            if has_prefix:
+                residual.add_(partial)
+            else:
+                residual.copy_(partial)
             return "hidden"
 
     return RecordingJunction()
@@ -904,10 +910,10 @@ def _junction_mix(monkeypatch, rows, num_valid_blocks, block_write_idx):
 
     junction = _recording_junction()
     monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
-    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    partial = torch.full((rows, 7168), 3, dtype=torch.bfloat16)
     # Before a block-write layer the sum itself is the residual.
-    prefix = torch.empty_like(partial) if block_write_idx < 0 else None
-    blocks = torch.empty((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
+    prefix = torch.ones_like(partial) if block_write_idx < 0 else None
+    blocks = torch.zeros((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
     weights = (Mock(), Mock(), Mock())
     mixed = K3AttnComm.junction_mix(
         partial,
@@ -950,14 +956,11 @@ def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, se
 
 def test_the_attnres_junction_keeps_the_sum_in_the_snapshot_slot(monkeypatch):
     """Before a block-write layer the junction writes the sum into the snapshot it appends."""
-    junction, _, blocks, mixed = _junction_mix(monkeypatch, 128, 2, block_write_idx=2)
+    _, _, blocks, mixed = _junction_mix(monkeypatch, 128, 2, block_write_idx=2)
     residual, hidden = mixed
     assert hidden == "hidden"
-    assert residual.shape == (128, 7168)
     assert residual.data_ptr() == blocks[2].data_ptr()
-    args = junction.calls[0]
-    assert args[2] is residual and args[3] is False and args[5] == 2
-    assert args[4].shape == (2, 128, 7168) and args[4].data_ptr() == blocks.data_ptr()
+    assert torch.all(blocks[2] == 3) and not blocks[:2].any()
 
 
 def test_the_attnres_junction_refuses_a_prefix_before_a_block_write_layer(monkeypatch):
