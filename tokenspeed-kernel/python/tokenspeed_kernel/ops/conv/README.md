@@ -53,3 +53,9 @@ Backends whose scan reads strided q/k/v views (KDA with `cutedsl_kda` or cuDNN) 
 With `l2norm_head_dim=128` the CuTe DSL kernel also L2-normalizes every q and k head on its way out, bit for bit as `l2norm_fwd` would.
 A 128-channel head is one warp, and each lane pair stands for one thread of `l2norm_fwd`: the same FP32 sum order (its eight channels, then a 16-lane butterfly), eps 1e-6, `sqrt.approx.ftz` and division.
 Only that kernel's trait admits the option; `causal_conv1d_qkv_l2norm_supported` tells a caller whether it applies, and GDN prefill then skips the scan's own q/k L2 norm.
+
+## Decode and verify update
+
+`causal_conv1d_update` selects between the portable Triton leaf and, on gfx950, `gluon_causal_conv1d_update_gfx950`, for a width-4 BF16 update that reads one pool row per request and writes each token's state window to its own row (`conv_state_indices` and `output_state_indices`, no circular buffer, tree or accepted-token window) over dense `[rows, dim, 3]` pool rows and channel-contiguous `x` and `out`.
+The traits `window_states` and `dense_rows` describe exactly that; any other call, and any call with `validate_data`, runs the portable leaf.
+The two leaves return the same bits.

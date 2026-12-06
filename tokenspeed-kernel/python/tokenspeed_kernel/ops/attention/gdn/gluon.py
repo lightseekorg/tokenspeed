@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Registration shims for the AMD Gluon GDN decode, verify and prefill kernels."""
+"""Registration shims for the AMD Gluon GDN decode, verify, prefill and
+ReplaySSM commit kernels."""
 
 from __future__ import annotations
 
@@ -63,6 +64,13 @@ if current_platform().is_amd:
         GDN_CHUNK_PREFILL_KEY_DIM,
         GDN_CHUNK_PREFILL_VALUE_DIM,
         launch_gluon_gdn_chunk_prefill_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.replay_commit import (
+        GDN_REPLAY_COMMIT_KEY_DIM,
+        GDN_REPLAY_COMMIT_MAX_TOKENS,
+        GDN_REPLAY_COMMIT_STATE_DTYPES,
+        GDN_REPLAY_COMMIT_VALUE_DIMS,
+        launch_gluon_gdn_replay_commit_gfx950,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -288,4 +296,67 @@ if current_platform().is_amd:
         )
         return GdnChunkPrefillResult(
             out=out, final_state=final_state if output_final_state else None
+        )
+
+    @register_kernel(
+        "attention",
+        "gdn_replay_commit",
+        name="gluon_gdn_replay_commit_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures(
+            ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "flat_state": frozenset({True}),
+            "head_dim": frozenset({GDN_REPLAY_COMMIT_KEY_DIM}),
+            "value_head_dim": GDN_REPLAY_COMMIT_VALUE_DIMS,
+            "state_dtype": GDN_REPLAY_COMMIT_STATE_DTYPES,
+            "verify_tokens": frozenset(range(1, GDN_REPLAY_COMMIT_MAX_TOKENS + 1)),
+        },
+    )
+    def gluon_gdn_replay_commit_gfx950(
+        payload: torch.Tensor,
+        parameters: torch.Tensor,
+        *,
+        state_addresses: torch.Tensor,
+        state_row_strides: torch.Tensor,
+        read_indices: torch.Tensor,
+        write_indices: torch.Tensor,
+        accepted_length: torch.Tensor,
+        request_mask: torch.Tensor | None,
+        request_workspace: torch.Tensor | None,
+        selected_requests: torch.Tensor | None,
+        draft_token_num: int,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        state_dtype: torch.dtype,
+        rows_aligned: bool,
+    ) -> None:
+        """gfx950 ``gdn_replay_commit`` (see ``triton_gdn_replay_commit``).
+
+        The kernel reads ``request_mask`` directly, skipping unselected
+        requests in place, so it needs no compaction and leaves
+        ``request_workspace`` (compaction scratch) unused.
+        """
+        launch_gluon_gdn_replay_commit_gfx950(
+            payload,
+            parameters,
+            state_addresses=state_addresses,
+            state_row_strides=state_row_strides,
+            read_indices=read_indices,
+            write_indices=write_indices,
+            accepted_length=accepted_length,
+            request_mask=request_mask,
+            selected_requests=selected_requests,
+            draft_token_num=draft_token_num,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            state_dtype=state_dtype,
+            rows_aligned=rows_aligned,
         )

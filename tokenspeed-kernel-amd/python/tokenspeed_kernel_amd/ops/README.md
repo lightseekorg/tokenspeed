@@ -2852,13 +2852,14 @@ scheduler, which is 3–5% faster there.
 
 ### gfx950 GDN decode and MTP verify
 
-Two kernels run the sigmoid-gated delta-rule recurrence over the K-last
+Three kernels run the sigmoid-gated delta-rule recurrence over the K-last
 recurrent-state pool: `gluon_gdn_decode_step_gfx950` for `gdn_decode_step`
-(one token) and `gluon_gdn_decode_mtp_gfx950` for chain `gdn_decode_mtp` (T
-tokens). Draft trees, chains longer than 8 tokens, and head dims or pool
-dtypes outside the contracts below stay on the Triton kernel: the
-registrations declare these limits as traits, so selection routes around them
-instead of reaching the launchers' checks.
+(one token), `gluon_gdn_decode_mtp_gfx950` for chain `gdn_decode_mtp` (T
+tokens) and `gluon_gdn_replay_commit_gfx950` for the ReplaySSM commit
+(`gdn_replay_commit`). Draft trees, chains longer than 8 tokens, and head
+dims or pool dtypes outside the contracts below stay on the Triton kernels:
+the registrations declare these limits as traits, so selection routes around
+them instead of reaching the launchers' checks.
 
 #### Decode step
 
@@ -2912,9 +2913,92 @@ needed about 16 vector FLOPs per state entry for T = 4 and was VALU bound.
 
 All activation loads are issued before the state loads and the algebra's
 results are parked in LDS before the state MFMA, so the algebra overlaps the
-state's latency instead of following it. State writes (non-ReplaySSM
+state's latency instead of following it. The state tile, the value rows
+and the norm gate are read once per program and load non-temporal (`nt`);
+q/k rows, shared by the value heads of a key head, keep the default policy.
+Without the hint the verify ran 1.4-2x slower at 8-64 requests (MI350X,
+BF16 state) and 0.2 us faster at 1-2 requests. State writes (non-ReplaySSM
 verify) replay the tokens on the FP32 state in a blocked
 layout; the ReplaySSM verify writes none.
+
+#### ReplaySSM commit
+
+`gluon_gdn_replay_commit_gfx950` serves `gdn_replay_commit`: once per decode
+cycle it replays every request's accepted verify tokens (0..T, at most 8)
+into the state pool, for all GDN layers in one launch. Contract: the payload
+is the runtime's `[L, rows, H*K + HV*V + 2*HV]` raw `[k | v | a | b]` rows
+(request `n`'s token `t` in row `n * T + t`), `parameters` the FP32
+`[L, 2, HV]` A_log/dt_bias table, and each layer's K-last
+`[rows, HV, V, K]` pool (BF16, FP16 or FP32, K = 128, V a multiple of 16 up
+to 256, any row stride) is reached through the `[L]` address and row-stride
+tables. A negative read row starts from a zero state, a negative write row
+skips the request without reading anything, and a request mask or a
+precompacted selection skips unselected requests in place (no compaction
+launch). Batch, T, layer count and the payload layer stride are runtime
+values; the token bucket `next_power_of_2(T)` and the model geometry are the
+only shape constexprs.
+
+Algorithm: one program per (request, layer, value head, 128-row block), four
+waves; each lane holds a `[4, 16]` patch of the state (16-byte K runs, eight
+lanes per row), so the state streams in and out with full-line 16-byte
+accesses (`.cg` loads, streaming `.cs` stores) and a row's K reduction is 16
+in-register products plus a three-step butterfly. The payload loads are
+issued ahead of the state's; the program then normalizes the accepted keys
+once (one key per lane, shared through LDS) while the state is in flight and
+runs the portable kernel's sequential FP32 delta rule per token
+(`S = g S; d = v - S k; S += k (beta d)`, the same operations in the same
+order), rounding to the pool dtype once at the store. Only the K sums are
+ordered differently, so FP32 pools match the Triton commit to FP32 rounding
+and 16-bit pools differ in about 2e-6 of the entries by one unit in the last
+place.
+
+Occupancy is capped on purpose: the key buffer is padded to a power-of-two
+LDS block that admits two four-wave programs per CU (two waves per SIMD),
+although registers would allow four. In serving the commit rewrites each
+state row in place soon after the verify forward read it; with fewer programs
+in flight each tile's store follows its load sooner, and two programs still
+keep the memory pipes busy. Eager Proton profiles of steady Qwen4-35B-A3B
+decode (MI350X, 30 GDN layers, HV = 32, 4.12 GB of BF16 state and payload per
+commit) measured, at 64 requests: Triton 892-899 us; this kernel 1139, 806,
+849 and 919 us with one, two, three and four programs per CU (two: 5.1 TB/s).
+The programs count, not the waves: two-wave programs of 8 rows per lane,
+which registers alone limit to two waves per SIMD but four programs per CU,
+measured 919 us. Hardware counters on an in-place standalone replay agree:
+every variant reads 2.15 GB and writes 2.01 GB, but the uncapped kernel
+stalls on L2-to-memory write requests about six times as often
+(`TCC_EA0_WRREQ_STALL` 13-15 M against 2.2-2.6 M). FP32 pools (8.24 GB):
+Triton 1890 us; this kernel 1840, 1760
+and 1792 us with one, two and four programs. At 8 requests the capped kernel
+matches Triton (BF16 107 against 105-111 us, FP32 221 against 220 us; 120 and
+227 us uncapped). At 16 and 32 requests: 204 and 399 us against Triton's 224
+and 440 us. The `.cg`/`.cs` hints matter as much: plain loads and stores
+measured 940 us, `.cg` loads with plain stores 916 us (both at three programs
+per CU), and a persistent grid of 8192 programs 922 us.
+
+Cold-cache graph replay with distinct read and write rows ranks the variants
+differently (no preceding read of the state, no in-place rewrite). There, at
+8/16/32/64 requests (served acceptance mix, mean 2.9 tokens), the capped
+kernel takes 120/228/435/887 us against Triton's 145/268-296/524-564/1004-1045
+us for BF16 pools and 209/416/833/1630 us against 248/465/916/1830 us for FP32
+pools; uncapped it takes 815-825 us for BF16 at 64 requests, and a plain copy
+of the same tiles with the same hints ~790 us (BF16) and ~1610 us (FP32). The
+Triton kernel's lanes own 4-wide K runs of a 64-row tile and reduce across 16
+lanes per token, which costs it 70-200 us of VALU on top of its 8-byte
+accesses.
+
+Selections (a request mask or a precompacted list) run a capped grid (16
+programs per CU) that splits the selected requests' blocks into contiguous
+shares; the kernel compacts a mask itself (a running prefix count per
+256-request block) and looks a request up once per share, not per block. The
+deferred-state runtime issues four selections per decode cycle (dropouts and
+immediate commits, per payload bank) that almost always select nothing, and
+selects every live request when a prefill flushes pending replays. At a
+64-request capacity (cold-cache graph replay, in place) a full grid of
+programs that test and exit took 47-50 us empty (26-43 us per launch in
+serving) and 850-887 us with all 64 requests selected; the capped grid takes
+15 us empty (7.5 us per launch in serving), 26 us for one request and
+932-946 us for all (2/4/32 programs per CU: 11/11/24 us empty, 2.5 us in
+serving at two, and 1051/1017/941 us full).
 
 ### gfx950 GDN chunked prefill
 
@@ -4472,6 +4556,65 @@ FP32 bits of the quotient, and its codes are the correctly rounded
 `x / scale` cast to E4M3. Each program covers consecutive groups, with four
 threads per group and eight elements per thread: 32 groups and four warps
 below 49,152 groups, and 256 groups and eight warps from there.
+
+## Convolution
+
+### gfx950 chain causal conv1d update
+
+`gluon_causal_conv1d_update_gfx950` serves `causal_conv1d_update` for the chain
+verify and the single-token decode of the GDN layers: a width-4 depthwise
+causal convolution over `x` `[batch, dim, seqlen]` whose per-token state
+windows are written to pool rows of the `[rows, dim, 3]` conv-state pool.
+
+#### Contract
+
+- BF16 `x`, `weight` `[dim, 4]`, optional BF16 `bias`, BF16 state pool,
+  `activation` silu or none, `conv_state_indices` (`[batch]`) and
+  `output_state_indices` (`[batch, seqlen]`) of any integer dtype, entries
+  `-1` skipped (a pad read row skips the request). Outputs, state rows and the
+  optional replay payload (a `[batch * seqlen, width]` row of the channels from
+  `dim + 2 * heads - width` on, then the two gate rows `a` and `b`; banked
+  payloads select their bank on the device) are bit-identical to
+  `triton_causal_conv1d_update`.
+- `x` and `out` need unit channel stride, `dim` a multiple of 8, and every
+  stride even; the pool rows are dense (`stride(1) == 3`, `stride(2) == 1`,
+  `shape[2] == 3`). Anything else, trees, circular buffers, accepted-token
+  windows and intermediate windows run the portable leaf: the registered
+  traits (`window_states`, `dense_rows`, width, dtypes) gate the selection.
+- `seqlen` is a compile-time value (the draft-token count); the batch is the
+  grid, so it never recompiles. Pool offsets are int64: `slot * stride` is
+  added to the base pointer once per program and only offsets inside a row
+  stay 32-bit (buffer instructions).
+
+#### Algorithm
+
+The portable kernel gives each lane one channel and moves the state as three
+two-byte strided loads per channel and, per token, three two-byte strided
+stores: about 7 instructions per channel and 12.6 MB of partial-line writes
+at 64 requests. A wave here owns `64 * VEC` channels of one request (`VEC = 2`:
+128 channels), and a lane owns two consecutive channels, which are 12
+contiguous bytes of state, 16 of weights and 4 of each `x` row: every global
+access is a dword or wider and a wave's accesses are contiguous. The lane
+separates the state run into its three column vectors (`v_perm_b32` through a
+scratch SGPR selector) and the weights into four, computes the tokens from
+registers, and re-interleaves each token's window (columns `t + 1 .. t + 3`)
+into the run it stores. The conv's per-tap product is rounded to BF16 before it
+is accumulated, as in the portable kernel, with `v_cvt_pk_bf16_f32` (Gluon's
+cast compiles to a software rounding sequence, which was a quarter of the
+instructions). Output and state rows are therefore bit-identical, NaNs
+included. Loads that do not depend on the state slot (x, weights, bias, the
+slot tables) issue before the slot is tested; stores of the windows use `.cs`
+(written once, read much later by the commit). All masks are per lane pair, so
+buffer instructions drop the masked lanes without branches.
+
+Measured at the Qwen4 verify shape (dim 8192, 4 tokens, replay payload, warm):
+8 / 32 / 64 requests 3.95 / 6.81 / 10.58 us in the portable kernel, 3.37 /
+5.30 / 7.73 us here. The traffic is 25.7 MB at 64 requests (4 MB `x`, 4 MB
+output, 2.1 MB payload, 3 MB state in, 12.6 MB state windows out): 4.5 us at
+the 5.8 TB/s streaming ceiling plus the 1.4 us launch. Lane widths of 4 and 8
+channels (`vec`) are bit-identical and tested, and were slower at 8 requests
+(3.9 and 5.1 us): fewer, longer waves lengthen the load, compute and store
+chain that a small batch cannot hide.
 
 ## Layernorm
 
