@@ -71,13 +71,13 @@ from tokenspeed_kernel_amd._extern import wave_uniform_i32
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import GRID, Dims
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 
 # Bits of the expert in a routing key (dims.Dims: at most 512 experts).
 EXPERT_BITS = gl.constexpr(9)
 
 
-def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
+def regions(dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of M3 to M5."""
     return (
         ("lg", dims.experts // 2),  # router logits, BF16 pairs
@@ -89,14 +89,14 @@ def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
     )
 
 
-def expert_parts(rows: int, dims: Dims) -> int:
+def expert_parts(rows: int, dims: _dims.Dims) -> int:
     """Parts of the rows that M4 and M5 serve side by side. A task's time
     grows with its rows, and the routed M4 tasks and M5's tasks each take
     about half the grid. Thus an even row count runs as two halves, each
     with its own routed M4 tasks and M5 tasks, when both sets fit the grid
     twice. The shared expert, read once for every row, then has its own
     stage (``m4s``)."""
-    fits = 2 * max(dims.top_k * dims.rank_blocks, dims.column_tasks) <= GRID
+    fits = 2 * max(dims.top_k * dims.rank_blocks, dims.column_tasks) <= _dims.GRID
     return 2 if rows % 2 == 0 and fits else 1
 
 
@@ -110,7 +110,7 @@ def shared_blocks(rows: int) -> int:
     return min(4, 16 // triton.next_power_of_2(rows))
 
 
-def up_tasks(rows: int, dims: Dims) -> int:
+def up_tasks(rows: int, dims: _dims.Dims) -> int:
     """M4's tasks: ``RB`` per routed rank, then the shared expert's; or
     each part's routed tasks (:func:`expert_parts`)."""
     parts = expert_parts(rows, dims)
@@ -127,7 +127,12 @@ def router_rows(rows: int) -> int:
 
 
 def stages(
-    bases: dict[str, int], rows: int, X: str, W: str, OUT: tuple[str, ...], dims: Dims
+    bases: dict[str, int],
+    rows: int,
+    X: str,
+    W: str,
+    OUT: tuple[str, ...],
+    dims: _dims.Dims,
 ) -> tuple[Stage, ...]:
     """M3-M5 for ``rows`` rows, placed by ``bases``. ``X`` is the MLP
     mixer's region prefix and

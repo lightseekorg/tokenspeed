@@ -77,7 +77,8 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     trace,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS, Dims
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS
 
 INJ_TASKS = gl.constexpr(8)  # per row: 4 inject rows x 2 stream halves
 # LDS slots of the up projection's k-iterations (Dims.up_kits, at most 16):
@@ -85,7 +86,7 @@ INJ_TASKS = gl.constexpr(8)  # per row: 4 inject rows x 2 stream halves
 UP_KP = gl.constexpr(16)
 
 
-def regions(prefix: str, mxfp4: bool, dims: Dims) -> tuple[tuple[str, int], ...]:
+def regions(prefix: str, mxfp4: bool, dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of the mixer whose region names have the prefix
     ``prefix`` ("a_" attention, "m_" MLP, "f_" final). With ``mxfp4``, the
     mixer also publishes ``mixed`` as MXFP4."""
@@ -108,7 +109,7 @@ def stages(
     rows: int,
     reads: tuple[str, ...],
     mxfp4: bool,
-    dims: Dims,
+    dims: _dims.Dims,
 ) -> tuple[Stage, ...]:
     """The reduce and mix stages of the mixer whose region names have the
     prefix ``prefix``. ``bases`` names and places the stages (reduce first).

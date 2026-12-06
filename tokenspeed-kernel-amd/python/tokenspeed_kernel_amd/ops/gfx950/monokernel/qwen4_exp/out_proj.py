@@ -35,16 +35,16 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import Dims
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 
 
-def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
+def regions(dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
     """C1's region: BF16 pairs of the 4 combined streams."""
     return (("w", dims.width // 2),)
 
 
 def stages(
-    bases: dict[str, int], P: str, src: tuple[str, ...], dims: Dims
+    bases: dict[str, int], P: str, src: tuple[str, ...], dims: _dims.Dims
 ) -> tuple[Stage, ...]:
     """C1, placed by ``bases``. It reads the attention output (``obf``) and
     the inject logits of the mixer with prefix ``P``. It also reads the

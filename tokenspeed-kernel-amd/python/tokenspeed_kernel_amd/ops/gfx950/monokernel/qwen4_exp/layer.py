@@ -60,6 +60,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     warm,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import LAYER_SLOTS, Plan, Stage
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
     gdn,
     hc,
@@ -68,11 +69,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
     out_proj,
     ple,
     qsa,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    DeltaDims,
-    Dims,
-    QsaDims,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (
     DeltaLayerWeights,
@@ -100,7 +96,7 @@ KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 WARM_TASKS = 28
 
 
-def _mix_base(dims: Dims) -> int:
+def _mix_base(dims: _dims.Dims) -> int:
     """The base of a mixer's mix stage (A2), on the grid's last CTAs. The
     first projection (B1 or Q1) fills the grid from the low CTAs, so it has
     as few tasks as the geometry allows on A2's CTAs, where it would start
@@ -108,7 +104,7 @@ def _mix_base(dims: Dims) -> int:
     return GRID - dims.mix_tasks
 
 
-def _up_base(dims: Dims, down_base: int) -> int:
+def _up_base(dims: _dims.Dims, down_base: int) -> int:
     """The base of the MXFP4 M4 for M5 at ``down_base``: CTA 93 (its routed
     tasks then cover M5's CTAs), or later where the shared expert's tasks,
     which follow the routed ones and end last, would else take CTAs with an
@@ -123,7 +119,7 @@ def _tail(
     experts: str,
     warm_next: bool,
     out_base: int,
-    dims: Dims,
+    dims: _dims.Dims,
 ) -> tuple[Stage, ...]:
     """The output projection (C1, at CTA ``out_base``), the MLP mixer and the
     MoE. ``src`` names the mailbox region of the input streams, if any.
@@ -171,7 +167,7 @@ def _tail(
     )
 
 
-def _regions(attention, final: bool, experts: str, dims: Dims):
+def _regions(attention, final: bool, experts: str, dims: _dims.Dims):
     mxfp4 = experts == "mxfp4"
     final_regions = (
         hc.regions("f_", False, dims) + (("h", dims.width // 2),) if final else ()
@@ -193,7 +189,7 @@ def experts_format(weights: DeltaLayerWeights | QsaLayerWeights) -> str:
 
 @functools.cache
 def delta_plan(
-    dims: DeltaDims, with_ple: bool, rows: int, chain: int, experts: str
+    dims: _dims.DeltaDims, with_ple: bool, rows: int, chain: int, experts: str
 ) -> Plan:
     """The plan of a Gated DeltaNet layer of dimensions ``dims`` for ``rows``
     token rows, ``chain`` consecutive rows per request (``Plan.chain``), with
@@ -236,7 +232,7 @@ def delta_plan(
 
 @functools.cache
 def qsa_plan(
-    dims: QsaDims, final: bool, rows: int, chain: int, experts: str, prefix: bool
+    dims: _dims.QsaDims, final: bool, rows: int, chain: int, experts: str, prefix: bool
 ) -> Plan:
     """The plan of a QSA full-attention layer of dimensions ``dims`` for
     ``rows`` token rows, ``chain`` per request (``Plan.chain``), with

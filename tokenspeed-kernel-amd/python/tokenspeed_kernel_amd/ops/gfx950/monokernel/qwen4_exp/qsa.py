@@ -105,18 +105,13 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    EPS,
-    QSA_HEAD,
-    TILE_ROWS,
-    QsaDims,
-)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS
 
 KV_HEADS = gl.constexpr(2)
-HEAD = gl.constexpr(QSA_HEAD)
+HEAD = gl.constexpr(_dims.QSA_HEAD)
 IDX_HEADS = gl.constexpr(4)
 IDX_DIM = gl.constexpr(128)
-ROWS = gl.constexpr(TILE_ROWS)  # projection rows of a Q1 task
+ROWS = gl.constexpr(_dims.TILE_ROWS)  # projection rows of a Q1 task
 ROT_HALF = gl.constexpr(32)  # NeoX pairs (i, i + 32) over the 64 rotary dims
 COMPRESS = gl.constexpr(_dims.INDEX_COMPRESS)
 TOPK_BLOCKS = gl.constexpr(512)
@@ -148,7 +143,7 @@ MERGE_ROWS = 2
 QK_SCALE = gl.constexpr(0.09016844005556021)  # HEAD ** -0.5 * log2(e)
 
 
-def regions(dims: QsaDims) -> tuple[tuple[str, int], ...]:
+def regions(dims: _dims.QsaDims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of Q1 to Q6."""
     return (
         ("qp", dims.proj_n // 2),  # BF16 pairs of the projections
@@ -169,7 +164,7 @@ def regions(dims: QsaDims) -> tuple[tuple[str, int], ...]:
     )
 
 
-def prologue_tasks(dims: QsaDims) -> int:
+def prologue_tasks(dims: _dims.QsaDims) -> int:
     """Q2 tasks a row: the q heads, 2 k heads, 4 index q heads, the index
     key."""
     return dims.heads + int(KV_HEADS) + int(IDX_HEADS) + 1
@@ -182,7 +177,7 @@ def score_groups(rows: int, chain: int) -> int:
 
 
 def stages(
-    bases: dict[str, int], rows: int, chain: int, X: str, dims: QsaDims
+    bases: dict[str, int], rows: int, chain: int, X: str, dims: _dims.QsaDims
 ) -> tuple[Stage, ...]:
     """Q1-Q6 for ``rows`` rows, ``chain`` per request, placed by ``bases``.
     ``X`` is the region prefix of the mixed row (the row of the attention

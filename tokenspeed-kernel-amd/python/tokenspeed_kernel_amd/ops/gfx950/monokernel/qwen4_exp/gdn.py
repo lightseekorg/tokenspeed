@@ -62,17 +62,13 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    EPS,
-    GDN_HEAD,
-    TILE_ROWS,
-    DeltaDims,
-)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS
 
-HEAD = gl.constexpr(GDN_HEAD)
+HEAD = gl.constexpr(_dims.GDN_HEAD)
 CONV = gl.constexpr(4)
-ROWS = gl.constexpr(TILE_ROWS)  # projection rows of a B1 task
+ROWS = gl.constexpr(_dims.TILE_ROWS)  # projection rows of a B1 task
 # B1 slots of the z tasks (each also computes a b / a logit from the BF16
 # rows, the slowest B1 work). With B1 at base 0 they take the CTAs before
 # A2's (base 176): those start B1 at launch or after A1, not after A2.
@@ -80,7 +76,7 @@ Z_FIRST = gl.constexpr(80)
 SCALE = gl.constexpr(0.08838834764831845)  # HEAD ** -0.5
 
 
-def regions(dims: DeltaDims) -> tuple[tuple[str, int], ...]:
+def regions(dims: _dims.DeltaDims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of B1 and B3."""
     return (
         # BF16 pairs of conv(q | k | v), then z.
@@ -92,7 +88,7 @@ def regions(dims: DeltaDims) -> tuple[tuple[str, int], ...]:
     )
 
 
-def unsupported(dims: DeltaDims) -> list[str]:
+def unsupported(dims: _dims.DeltaDims) -> list[str]:
     """The preconditions of B1's slot map that ``dims`` breaks."""
     if dims.conv_tasks < Z_FIRST:
         return [f"{dims.conv_tasks} B1 conv tasks: fewer than Z_FIRST ({Z_FIRST})"]
@@ -100,7 +96,7 @@ def unsupported(dims: DeltaDims) -> list[str]:
 
 
 def stages(
-    bases: dict[str, int], rows: int, chain: int, X: str, dims: DeltaDims
+    bases: dict[str, int], rows: int, chain: int, X: str, dims: _dims.DeltaDims
 ) -> tuple[Stage, ...]:
     """B1 and B3, placed by ``bases``. ``X`` is the region prefix of the
     mixed row (the attention mixer's)."""
@@ -181,7 +177,7 @@ def projection_stage(mb, task, weights, state, X: gl.constexpr, STAGE: gl.conste
     _projection_finish(mb, work, tiles, weights, state, X, STAGE)
 
 
-def slot_work_host(slot: int, dims: DeltaDims) -> int:
+def slot_work_host(slot: int, dims: _dims.DeltaDims) -> int:
     """:func:`_slot_work` on the host."""
     z_first, conv_tasks = int(Z_FIRST), dims.conv_tasks
     z_tasks = dims.proj_tasks - conv_tasks

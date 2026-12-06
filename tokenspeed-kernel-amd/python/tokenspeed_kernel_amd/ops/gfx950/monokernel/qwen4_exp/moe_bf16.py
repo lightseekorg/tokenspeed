@@ -53,8 +53,8 @@ from tokenspeed_kernel_amd._extern import wave_uniform_i32
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import moe
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import Dims
 
 COLUMNS = gl.constexpr(16)  # intermediate columns of an M4 task
 # Blocks an M4 task streams at one row: two, in flight together (a row's
@@ -69,7 +69,7 @@ def _hi_pairs(inter: int) -> int:
     return max(0, inter // 2 - int(LO_PAIRS))
 
 
-def unsupported(dims: Dims) -> list[str]:
+def unsupported(dims: _dims.Dims) -> list[str]:
     """The preconditions of the BF16 expert stages that ``dims`` breaks."""
     pairs, hi = dims.inter // 2, _hi_pairs(dims.inter)
     if pairs < int(LO_PAIRS) or (hi and hi & (hi - 1)) or (pairs // 64) * 64 != pairs:
@@ -78,18 +78,18 @@ def unsupported(dims: Dims) -> list[str]:
     return []
 
 
-def up_blocks(dims: Dims) -> int:
+def up_blocks(dims: _dims.Dims) -> int:
     """16-column blocks of every rank's intermediate."""
     return dims.ranks * (dims.inter // int(COLUMNS))
 
 
-def up_tasks(rows: int, dims: Dims) -> int:
+def up_tasks(rows: int, dims: _dims.Dims) -> int:
     """M4's tasks at ``rows`` rows: one per block, or past one row one per
     ``ROW_BLOCKS`` blocks of a rank."""
     return up_blocks(dims) // (int(ROW_BLOCKS) if rows == 1 else 1)
 
 
-def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
+def regions(dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of M3 to M5."""
     return (
         ("lg", dims.experts // 2),  # router logits, BF16 pairs
@@ -100,7 +100,12 @@ def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
 
 
 def stages(
-    bases: dict[str, int], rows: int, X: str, W: str, OUT: tuple[str, ...], dims: Dims
+    bases: dict[str, int],
+    rows: int,
+    X: str,
+    W: str,
+    OUT: tuple[str, ...],
+    dims: _dims.Dims,
 ) -> tuple[Stage, ...]:
     """M3-M5 for ``rows`` rows (arguments as ``moe.stages``)."""
     m3, m4, m5 = placement(bases, ("m3", "m4", "m5"))

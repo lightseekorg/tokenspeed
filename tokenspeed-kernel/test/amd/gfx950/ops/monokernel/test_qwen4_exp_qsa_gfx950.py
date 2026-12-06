@@ -32,18 +32,14 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+import qwen4_exp_reference as qref  # noqa: E402
 from monokernel_testing import (  # noqa: E402
     fill,
     payloads,
 )
+from qwen4_exp_reference import a16w8  # noqa: E402
 from qwen4_exp_reference import fp8_rows  # noqa: E402
 from qwen4_exp_reference import rotate  # noqa: E402
-from qwen4_exp_reference import (  # noqa: E402
-    FLASH_NEXT,
-    QWEN4_35B,
-    QWEN4_35B_1M,
-    a16w8,
-)
 from qwen4_exp_reference import bf as _bf  # noqa: E402
 from qwen4_exp_reference import cos_sin as _cos_sin  # noqa: E402
 from qwen4_exp_reference import gemma as _gemma  # noqa: E402
@@ -122,40 +118,40 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
 @pytest.mark.parametrize(
     ("geo", "L", "far", "kv_dtype"),
     [
-        (FLASH_NEXT, 999, None, torch.bfloat16),
-        (FLASH_NEXT, 2601, None, torch.bfloat16),
-        (FLASH_NEXT, 2603, None, torch.bfloat16),
-        (FLASH_NEXT, 1023, "qsa", torch.bfloat16),
-        (FLASH_NEXT, 999, None, torch.float8_e4m3fn),
-        (FLASH_NEXT, 2603, None, torch.float8_e4m3fn),
-        (FLASH_NEXT, 140003, None, torch.float8_e4m3fn),
+        (qref.FLASH_NEXT, 999, None, torch.bfloat16),
+        (qref.FLASH_NEXT, 2601, None, torch.bfloat16),
+        (qref.FLASH_NEXT, 2603, None, torch.bfloat16),
+        (qref.FLASH_NEXT, 1023, "qsa", torch.bfloat16),
+        (qref.FLASH_NEXT, 999, None, torch.float8_e4m3fn),
+        (qref.FLASH_NEXT, 2603, None, torch.float8_e4m3fn),
+        (qref.FLASH_NEXT, 140003, None, torch.float8_e4m3fn),
         # Weight-only FP8 projections (and an FP8 KV cache): the AttnFP8
         # checkpoint's QSA layer.
-        pytest.param(FLASH_NEXT, 2603, None, torch.float8_e4m3fn, id="fp8-proj"),
-        (QWEN4_35B, 999, None, torch.bfloat16),
-        (QWEN4_35B, 2603, None, torch.bfloat16),
-        (QWEN4_35B, 1023, "qsa", torch.bfloat16),
-        (QWEN4_35B, 2560, "kv", torch.bfloat16),
-        (QWEN4_35B, 36003, None, torch.bfloat16),
-        (QWEN4_35B_1M, 2603, None, torch.bfloat16),
-        (QWEN4_35B_1M, 36003, None, torch.bfloat16),
-        (QWEN4_35B_1M, 300003, None, torch.float8_e4m3fn),
-        (QWEN4_35B, 2603, None, torch.float8_e4m3fn),
-        pytest.param(QWEN4_35B, 2603, None, torch.bfloat16, id="qwen4-fp8-proj"),
+        pytest.param(qref.FLASH_NEXT, 2603, None, torch.float8_e4m3fn, id="fp8-proj"),
+        (qref.QWEN4_35B, 999, None, torch.bfloat16),
+        (qref.QWEN4_35B, 2603, None, torch.bfloat16),
+        (qref.QWEN4_35B, 1023, "qsa", torch.bfloat16),
+        (qref.QWEN4_35B, 2560, "kv", torch.bfloat16),
+        (qref.QWEN4_35B, 36003, None, torch.bfloat16),
+        (qref.QWEN4_35B_1M, 2603, None, torch.bfloat16),
+        (qref.QWEN4_35B_1M, 36003, None, torch.bfloat16),
+        (qref.QWEN4_35B_1M, 300003, None, torch.float8_e4m3fn),
+        (qref.QWEN4_35B, 2603, None, torch.float8_e4m3fn),
+        pytest.param(qref.QWEN4_35B, 2603, None, torch.bfloat16, id="qwen4-fp8-proj"),
     ],
 )
 def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
-    HIDDEN, HEADS, QKV_N = geo.hidden, geo.heads, geo.qkv_n
-    K_OFF, V_OFF = 2 * HEADS * HEAD, (2 * HEADS + 2) * HEAD
+    hidden, heads, qkv_n = geo.hidden, geo.heads, geo.qkv_n
+    k_off, v_off = 2 * heads * HEAD, (2 * heads + 2) * HEAD
     dims = geo.qsa_dims()
-    PLAN = qsa_plan(dims, False, 1, 1, "mxfp4", False).only(
+    plan = qsa_plan(dims, False, 1, 1, "mxfp4", False).only(
         ("q1", "q2", "q3", "q4", "q5", "q6")
     )
     g = torch.Generator().manual_seed(L)
     dev = "cuda"
-    mixed = (torch.randn(HIDDEN, generator=g) * 0.5).bfloat16()
+    mixed = (torch.randn(hidden, generator=g) * 0.5).bfloat16()
     # qkv_proj, then index_qk_proj.
-    proj_w = (torch.randn(QKV_N + 640, HIDDEN, generator=g) * 0.02).bfloat16().cuda()
+    proj_w = (torch.randn(qkv_n + 640, hidden, generator=g) * 0.02).bfloat16().cuda()
     fp8_proj = "fp8-proj" in request.node.callspec.id
     proj_s = None
     if fp8_proj:
@@ -216,21 +212,20 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
     rope_position[ring] = (1 << 40) if L % 4 == 0 else (L // 4) * 4
     raw_before = raw_key.clone()
 
-    plan = PLAN
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=dev)
-    fill(scratch, PLAN, "a_xbf", mixed.view(torch.int32).cuda(), TAG)
+    fill(scratch, plan, "a_xbf", mixed.view(torch.int32).cuda(), TAG)
     _qsa_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), STEP, dtype=torch.int32, device=dev),
         (
-            bf16_tiles(proj_w[:QKV_N].contiguous()),
-            bf16_tiles(proj_w[QKV_N:].contiguous()),
+            bf16_tiles(proj_w[:qkv_n].contiguous()),
+            bf16_tiles(proj_w[qkv_n:].contiguous()),
             q_norm_w,
             k_norm_w,
             iq_w,
             ik_w,
-            None if proj_s is None else proj_s[:QKV_N].contiguous(),
-            None if proj_s is None else proj_s[QKV_N:].contiguous(),
+            None if proj_s is None else proj_s[:qkv_n].contiguous(),
+            None if proj_s is None else proj_s[qkv_n:].contiguous(),
         ),
         # One row: nothing uses the per-row strides.
         (
@@ -273,7 +268,7 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
 
     # Projection.
     got = (
-        payloads(scratch, PLAN, "qp", (QKV_N + 640) // 2, TAG)
+        payloads(scratch, plan, "qp", (qkv_n + 640) // 2, TAG)
         .view(torch.bfloat16)
         .float()
     )
@@ -291,20 +286,20 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
     q = torch.stack(
         [
             _bf(rotate(_gemma(proj[h * 512 : h * 512 + 256], q_norm_w), cos_sin, L))
-            for h in range(HEADS)
+            for h in range(heads)
         ]
     )
     k_new = torch.stack(
         [
             rotate(
-                _gemma(proj[K_OFF + kh * 256 : K_OFF + 256 + kh * 256], k_norm_w),
+                _gemma(proj[k_off + kh * 256 : k_off + 256 + kh * 256], k_norm_w),
                 cos_sin,
                 L,
             )
             for kh in range(2)
         ]
     )
-    v_new = proj[V_OFF:QKV_N].view(2, HEAD)
+    v_new = proj[v_off:qkv_n].view(2, HEAD)
     if kv_dtype == torch.bfloat16:
         torch.testing.assert_close(
             k_cache[slot(L)].float(), _bf(k_new), rtol=1e-2, atol=1e-2
@@ -317,15 +312,15 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
         )
     assert torch.equal(v_cache[slot(L)].float(), v_new.to(kv_dtype).float())
     got_q = (
-        payloads(scratch, PLAN, "qn", HEADS * HEAD // 2, TAG)
+        payloads(scratch, plan, "qn", heads * HEAD // 2, TAG)
         .view(torch.bfloat16)
         .float()
-        .view(HEADS, HEAD)
+        .view(heads, HEAD)
     )
     torch.testing.assert_close(got_q, q, rtol=1e-2, atol=1e-2)
 
     # Indexer: ring write, compression.
-    k_raw = proj[QKV_N + 512 : QKV_N + 640]
+    k_raw = proj[qkv_n + 512 : qkv_n + 640]
     assert torch.equal(raw_key[ring, L % 4, 0].float(), k_raw)
     complete = (L + 1) // 4
     comp_ref = compressed.clone()
@@ -346,7 +341,7 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
     # Attended tokens.
     if complete > 512:
         iq = (
-            payloads(scratch, PLAN, "iq", 256, TAG)
+            payloads(scratch, plan, "iq", 256, TAG)
             .view(torch.bfloat16)
             .float()
             .view(4, IDX)
@@ -355,13 +350,13 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
         rows = qsa_table[b // 64].long() * 64 + b % 64
         keys = comp_ref.view(-1, IDX)[rows].float()
         score = torch.relu(keys @ iq.T).sum(-1)
-        got_score = payloads(scratch, PLAN, "isc", complete, TAG).view(torch.float32)
+        got_score = payloads(scratch, plan, "isc", complete, TAG).view(torch.float32)
         torch.testing.assert_close(got_score, score, rtol=1e-4, atol=1e-4)
         # Rank on the kernel's own scores: ties go to the lower block.
         host_score = got_score.tolist()
         order = sorted(range(complete), key=lambda b: (-host_score[b], b))
         sel = sorted(order[:512])
-        assert payloads(scratch, PLAN, "sel", 512, TAG).tolist() == sel
+        assert payloads(scratch, plan, "sel", 512, TAG).tolist() == sel
         tokens = [4 * b + i for b in sel for i in range(4)]
     else:
         tokens = list(range(4 * complete))
@@ -369,7 +364,7 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
     kt = torch.stack([k_cache[slot(t)].float() for t in tokens])
     vt = torch.stack([v_cache[slot(t)].float() for t in tokens])
     outs = []
-    for h in range(HEADS):
+    for h in range(heads):
         kh = h // geo.group
         s = (kt[:, kh] @ q[h]) / 16.0
         p = torch.softmax(s, 0)
@@ -377,17 +372,19 @@ def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
         gate = proj[h * 512 + 256 : h * 512 + 512]
         outs.append(_bf(a * torch.sigmoid(gate)))
     ref = torch.cat(outs)
-    obf = payloads(scratch, PLAN, "obf", HEADS * HEAD // 2, TAG).view(torch.bfloat16)
+    obf = payloads(scratch, plan, "obf", heads * HEAD // 2, TAG).view(torch.bfloat16)
     torch.testing.assert_close(obf.float(), ref, rtol=1e-2, atol=2e-2)
 
 
-TOPK_PLAN = qsa_plan(QWEN4_35B.qsa_dims(), False, 1, 1, "mxfp4", False).only(("q4",))
-TOPK_PLAN_1M = qsa_plan(QWEN4_35B_1M.qsa_dims(), False, 1, 1, "mxfp4", False).only(
+TOPK_PLAN = qsa_plan(qref.QWEN4_35B.qsa_dims(), False, 1, 1, "mxfp4", False).only(
+    ("q4",)
+)
+TOPK_PLAN_1M = qsa_plan(qref.QWEN4_35B_1M.qsa_dims(), False, 1, 1, "mxfp4", False).only(
     ("q4",)
 )
 # 24 chunks a row: three groups of chunks, which is no power of two.
 TOPK_PLAN_786K = qsa_plan(
-    dataclasses.replace(QWEN4_35B, max_positions=786432).qsa_dims(),
+    dataclasses.replace(qref.QWEN4_35B, max_positions=786432).qsa_dims(),
     False,
     1,
     1,
@@ -429,7 +426,7 @@ def _tokenspeeds_blocks(scores):
 # in the 1048576-position plan also 8 chunks and a block, a last chunk of
 # fewer blocks than the top-k, and every chunk full.
 @pytest.mark.parametrize(
-    ("TOPK_PLAN", "blocks"),
+    ("topk_plan", "blocks"),
     [
         *((TOPK_PLAN, blocks) for blocks in (600, 8192, 8193, 20000, 65536)),
         *(
@@ -448,12 +445,12 @@ def _tokenspeeds_blocks(scores):
     ],
     ids=lambda value: str(value) if isinstance(value, int) else "",
 )
-def test_topk_selects_tokenspeeds_blocks(TOPK_PLAN, blocks):
+def test_topk_selects_tokenspeeds_blocks(topk_plan, blocks):
     """The best 512 blocks (ties: the lower block) in ascending order."""
     g = torch.Generator().manual_seed(blocks)
     # Few distinct scores, so ties cross chunk boundaries.
     scores = torch.randint(0, 40, (blocks,), generator=g).float() * 0.25
-    assert _selected(TOPK_PLAN, scores) == _tokenspeeds_blocks(scores)
+    assert _selected(topk_plan, scores) == _tokenspeeds_blocks(scores)
 
 
 def _topk_scores(kind, blocks):
@@ -496,7 +493,7 @@ def _topk_scores(kind, blocks):
     ["equal", "distinct", "low-bits", "last-chunk", "one-chunk-and-ties", "chunk-ties"],
 )
 @pytest.mark.parametrize(
-    ("TOPK_PLAN", "blocks"),
+    ("topk_plan", "blocks"),
     [
         (TOPK_PLAN, 16384),
         (TOPK_PLAN, 65536),
@@ -509,16 +506,16 @@ def _topk_scores(kind, blocks):
     ],
     ids=lambda value: str(value) if isinstance(value, int) else "",
 )
-def test_topk_ties_and_digits(TOPK_PLAN, blocks, kind):
+def test_topk_ties_and_digits(topk_plan, blocks, kind):
     """The selection where blocks tie within and across chunks, where one
     chunk holds all of it, and where the scores differ in any digit."""
     scores = _topk_scores(kind, blocks)
-    assert _selected(TOPK_PLAN, scores) == _tokenspeeds_blocks(scores)
+    assert _selected(topk_plan, scores) == _tokenspeeds_blocks(scores)
 
 
-TOPK_PLAN_ROWS = qsa_plan(QWEN4_35B_1M.qsa_dims(), False, 4, 4, "mxfp4", False).only(
-    ("q4",)
-)
+TOPK_PLAN_ROWS = qsa_plan(
+    qref.QWEN4_35B_1M.qsa_dims(), False, 4, 4, "mxfp4", False
+).only(("q4",))
 
 
 @gluon.constexpr_function

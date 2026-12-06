@@ -42,7 +42,7 @@ kernel boundary's ``prepare_*`` returns None.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import dataclasses
 
 from tokenspeed_kernel_amd._triton import gl
 
@@ -70,7 +70,7 @@ def _pow2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class Dims:
     """The dimensions that every layer kind's stages read (the mixers, the
     output projection's combine and the MoE).
@@ -216,7 +216,7 @@ class Dims:
         return reasons
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class DeltaDims(Dims):
     """The dimensions of a Gated DeltaNet layer.
 
@@ -276,7 +276,7 @@ class DeltaDims(Dims):
         return reasons
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class QsaDims(Dims):
     """The dimensions of a QSA attention layer.
 

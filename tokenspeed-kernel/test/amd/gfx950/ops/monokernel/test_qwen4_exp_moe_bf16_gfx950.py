@@ -33,8 +33,8 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+import qwen4_exp_reference as qref  # noqa: E402
 from monokernel_testing import fill  # noqa: E402
-from qwen4_exp_reference import FLASH_NEXT, QWEN4_35B, Geometry  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
@@ -57,7 +57,7 @@ STEP = 13
 TAG = launch_tag(STEP, 0)
 
 
-def _plan(geo: Geometry, rows: int):
+def _plan(geo: qref.Geometry, rows: int):
     return qsa_plan(geo.qsa_dims(), False, rows, 1, "bf16", False).only(
         ("m3", "m4", "m5")
     )
@@ -81,22 +81,22 @@ def _moe_kernel(scratch, step, experts, out, trace_buf, PLAN: gl.constexpr):
 
 
 @functools.cache
-def _weights(geo: Geometry):
+def _weights(geo: qref.Geometry):
     """Random BF16 experts (about 6.7 GB at the Qwen3.8-Flash-Next
     dimensions), shared by the tests of a geometry."""
-    HIDDEN, EXPERTS, INTER = geo.hidden, geo.experts, geo.inter
+    hidden, experts, inter = geo.hidden, geo.experts, geo.inter
     g = torch.Generator(device="cuda").manual_seed(0)
 
     def bf16(*shape, scale):
         return (torch.randn(*shape, generator=g, device="cuda") * scale).bfloat16()
 
     return {
-        "router_w": bf16(EXPERTS, HIDDEN, scale=0.02),
-        "gate_w": bf16(HIDDEN, scale=0.02),
-        "w13": bf16(EXPERTS, 2 * INTER, HIDDEN, scale=0.02),
-        "w2": bf16(EXPERTS, HIDDEN, INTER, scale=0.04),
-        "shared_gu": bf16(2 * INTER, HIDDEN, scale=0.02),
-        "shared_dn": bf16(HIDDEN, INTER, scale=0.04),
+        "router_w": bf16(experts, hidden, scale=0.02),
+        "gate_w": bf16(hidden, scale=0.02),
+        "w13": bf16(experts, 2 * inter, hidden, scale=0.02),
+        "w2": bf16(experts, hidden, inter, scale=0.04),
+        "shared_gu": bf16(2 * inter, hidden, scale=0.02),
+        "shared_dn": bf16(hidden, inter, scale=0.04),
     }
 
 
@@ -160,14 +160,17 @@ def _bf(t):
 # The geometries run one after another: each holds its random experts.
 @pytest.mark.parametrize(
     "geo, rows",
-    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (1, 4)]
-    + [pytest.param(QWEN4_35B, r, id=f"{QWEN4_35B.name}-{r}") for r in (1, 3, 8)],
+    [pytest.param(qref.FLASH_NEXT, r, id=f"{qref.FLASH_NEXT.name}-{r}") for r in (1, 4)]
+    + [
+        pytest.param(qref.QWEN4_35B, r, id=f"{qref.QWEN4_35B.name}-{r}")
+        for r in (1, 3, 8)
+    ],
 )
 def test_moe_bf16_matches_tokenspeed_math(geo, rows):
     """TokenSpeed's BF16 MoE at one row: FP32 gate / up and down of a routed
     expert (the routed sum rounded once), BF16 gate / up and down of the
     shared expert."""
-    HIDDEN, INTER = geo.hidden, geo.inter
+    hidden, inter = geo.hidden, geo.inter
     x, residual, inject = _inputs(geo, rows, rows)
     out, logits = _run(geo, x, residual, inject)
     w = _weights(geo)
@@ -186,23 +189,29 @@ def test_moe_bf16_matches_tokenspeed_math(geo, rows):
         for k, e in enumerate(top_e.tolist()):
             gu = w["w13"][e].float() @ xr
             routed = routed + top_w[k] * (
-                w["w2"][e].float() @ act(gu[:INTER], gu[INTER:])
+                w["w2"][e].float() @ act(gu[:inter], gu[inter:])
             )
         gu = _bf(w["shared_gu"].float() @ xr)
-        shared = _bf(w["shared_dn"].float() @ act(gu[:INTER], gu[INTER:]))
+        shared = _bf(w["shared_dn"].float() @ act(gu[:inter], gu[inter:]))
         shared_gate = torch.sigmoid(w["gate_w"].float() @ xr)
         block = _bf(_bf(routed) + shared_gate * shared)
         mix = 2 * torch.sigmoid(_bf(inject[r].sum(0)))
-        ref = _bf(residual[r].float().view(4, HIDDEN) + block[None, :] * mix[:, None])
+        ref = _bf(residual[r].float().view(4, hidden) + block[None, :] * mix[:, None])
         torch.testing.assert_close(
-            out[r].view(4, HIDDEN).float(), ref, rtol=2e-2, atol=2e-2
+            out[r].view(4, hidden).float(), ref, rtol=2e-2, atol=2e-2
         )
 
 
 @pytest.mark.parametrize(
     "geo, rows",
-    [pytest.param(FLASH_NEXT, r, id=f"{FLASH_NEXT.name}-{r}") for r in (2, 4, 8)]
-    + [pytest.param(QWEN4_35B, r, id=f"{QWEN4_35B.name}-{r}") for r in (2, 5, 8)],
+    [
+        pytest.param(qref.FLASH_NEXT, r, id=f"{qref.FLASH_NEXT.name}-{r}")
+        for r in (2, 4, 8)
+    ]
+    + [
+        pytest.param(qref.QWEN4_35B, r, id=f"{qref.QWEN4_35B.name}-{r}")
+        for r in (2, 5, 8)
+    ],
 )
 def test_moe_bf16_rows_equal_one_row_launches(geo, rows):
     """Each row of a multi-row launch is bitwise its own one-row launch."""

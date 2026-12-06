@@ -29,7 +29,7 @@ from __future__ import annotations
 import functools
 import os
 import sys
-from types import SimpleNamespace
+import types
 
 import pytest
 import torch
@@ -39,9 +39,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
-from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
-    UnquantizedLinearMethod,
-)
+from tokenspeed.runtime.layers.dense import unquant  # noqa: E402
 from tokenspeed.runtime.models import qwen4_exp_monokernel as seam  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -78,7 +76,7 @@ def _module(**params) -> torch.nn.Module:
 def _linear(rows: int, cols: int) -> torch.nn.Module:
     """A BF16 linear layer as TokenSpeed holds it."""
     layer = torch.nn.Module()
-    layer.quant_method = UnquantizedLinearMethod()
+    layer.quant_method = unquant.UnquantizedLinearMethod()
     with torch.device("cuda"):
         layer.quant_method.create_weights(
             layer, cols, [rows], cols, rows, torch.bfloat16, weight_loader=None
@@ -87,9 +85,9 @@ def _linear(rows: int, cols: int) -> torch.nn.Module:
     return layer
 
 
-def _hyper_connection() -> SimpleNamespace:
+def _hyper_connection() -> types.SimpleNamespace:
     """A ``GatedResidualSimple``: its injection rows padded to 8."""
-    return SimpleNamespace(
+    return types.SimpleNamespace(
         hc_norm=_module(weight=_weight(WIDTH, scale=0.1)),
         mix_inject_proj=_module(weight=_weight(LOWRANK + 8, WIDTH)),
         input_mix_weight_up=_module(weight=_weight(WIDTH, LOWRANK)),
@@ -107,24 +105,25 @@ def _experts() -> torch.nn.Module:
     return experts
 
 
-def _layer(**attrs) -> SimpleNamespace:
+def _layer(**attrs) -> types.SimpleNamespace:
     """A decoder layer's modules as the seam reads them: a sparse MoE with a
     shared expert, attention TP 1, no expert parallelism."""
-    mlp = SimpleNamespace(
+    mlp = types.SimpleNamespace(
         experts=_experts(),
         gate=_module(weight=_weight(EXPERTS, HIDDEN)),
         shared_expert_gate=_module(weight=_weight(1, HIDDEN)),
-        shared_expert=SimpleNamespace(
+        shared_expert=types.SimpleNamespace(
             gate_up_proj=_linear(2 * INTER, HIDDEN),
             down_proj=_linear(HIDDEN, INTER),
         ),
-        topk=SimpleNamespace(topk_config=SimpleNamespace(top_k=TOP_K)),
+        topk=types.SimpleNamespace(topk_config=types.SimpleNamespace(top_k=TOP_K)),
     )
-    return SimpleNamespace(
+    return types.SimpleNamespace(
         is_moe=True,
         mlp=mlp,
-        mapping=SimpleNamespace(
-            attn=SimpleNamespace(tp_size=1), moe=SimpleNamespace(world_size=1)
+        mapping=types.SimpleNamespace(
+            attn=types.SimpleNamespace(tp_size=1),
+            moe=types.SimpleNamespace(world_size=1),
         ),
         attn_hyper_connection=_hyper_connection(),
         mlp_hyper_connection=_hyper_connection(),
@@ -155,7 +154,7 @@ def test_a_gated_deltanet_layer_packs_at_its_dimensions(monkeypatch) -> None:
 
     calls = _recording(monkeypatch, "prepare_qwen4_exp_delta_layer")
     layer = _layer(
-        linear_attn=SimpleNamespace(
+        linear_attn=types.SimpleNamespace(
             _split_in_proj=False,
             in_proj_qkvzba=_linear(QKV + VALUE + 2 * VALUE_HEADS, HIDDEN),
             out_proj=_linear(HIDDEN, VALUE),
@@ -193,7 +192,7 @@ def test_a_qsa_layer_packs_at_its_dimensions(monkeypatch) -> None:
 
     calls = _recording(monkeypatch, "prepare_qwen4_exp_qsa_layer")
     layer = _layer(
-        indexer=SimpleNamespace(
+        indexer=types.SimpleNamespace(
             index_qk_proj=_linear(640, HIDDEN),
             q_layernorm=_module(weight=_weight(128, scale=0.1)),
             k_layernorm=_module(weight=_weight(128, scale=0.1)),
@@ -201,7 +200,7 @@ def test_a_qsa_layer_packs_at_its_dimensions(monkeypatch) -> None:
             block_topk=TOPK_BLOCKS,
         ),
         attn_output_gate=True,
-        rotary_emb=SimpleNamespace(
+        rotary_emb=types.SimpleNamespace(
             cos_sin_cache=torch.zeros(MAX_POSITIONS, 64, device="cuda")
         ),
         qkv_proj=_linear((2 * HEADS + 2 * KV_HEADS) * 256, HIDDEN),

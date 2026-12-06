@@ -25,17 +25,13 @@ Qwen4-35B-A3B), shared by the monokernel tests."""
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass
 
 import pytest
 import torch
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    DeltaDims,
-    QsaDims,
-)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class Geometry:
     """A checkpoint's Qwen4-Exp layer dimensions (``dims.DeltaDims`` and
     ``dims.QsaDims``)."""
@@ -85,17 +81,17 @@ class Geometry:
             "inter": self.inter,
         }
 
-    def delta_dims(self) -> DeltaDims:
-        return DeltaDims(
+    def delta_dims(self) -> _dims.DeltaDims:
+        return _dims.DeltaDims(
             **self._shared(), key_heads=self.key_heads, value_heads=self.value_heads
         )
 
-    def qsa_dims(self) -> QsaDims:
-        return QsaDims(
+    def qsa_dims(self) -> _dims.QsaDims:
+        return _dims.QsaDims(
             **self._shared(),
             heads=self.heads,
             kv_heads=self.kv_heads,
-            max_blocks=QsaDims.blocks_of(self.max_positions),
+            max_blocks=_dims.QsaDims.blocks_of(self.max_positions),
         )
 
 

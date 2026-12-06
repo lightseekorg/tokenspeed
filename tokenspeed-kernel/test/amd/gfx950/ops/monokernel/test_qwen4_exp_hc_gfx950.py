@@ -30,11 +30,11 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+import qwen4_exp_reference as qref  # noqa: E402
 from monokernel_testing import (  # noqa: E402
     mxfp4,
     payloads,
 )
-from qwen4_exp_reference import FLASH_NEXT, QWEN4_35B  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
     mailbox,
@@ -102,28 +102,28 @@ def _bf16(x: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize(
     "geo, mlp, rows, one_row",
     [
-        pytest.param(FLASH_NEXT, *case, id=f"{FLASH_NEXT.name}-{case}")
+        pytest.param(qref.FLASH_NEXT, *case, id=f"{qref.FLASH_NEXT.name}-{case}")
         for case in [(False, 1, False), (False, 1, True), (False, 3, False)]
         + [(True, 1, False), (True, 4, False), (True, 8, False), (False, 6, False)]
     ]
     + [
-        pytest.param(QWEN4_35B, *case, id=f"{QWEN4_35B.name}-{case}")
+        pytest.param(qref.QWEN4_35B, *case, id=f"{qref.QWEN4_35B.name}-{case}")
         for case in [(False, 1, False), (False, 1, True), (True, 2, False)]
         + [(True, 5, False), (True, 8, False), (False, 8, False)]
     ],
 )
 def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
-    HIDDEN, WIDTH, LOWRANK = geo.hidden, geo.width, geo.lowrank
+    hidden, width, lowrank = geo.hidden, geo.width, geo.lowrank
     generator = torch.Generator().manual_seed(rows)
-    h = (torch.randn(rows, WIDTH, generator=generator) * 3).bfloat16().cuda()
+    h = (torch.randn(rows, width, generator=generator) * 3).bfloat16().cuda()
     if one_row:
-        h = h[:, :HIDDEN].repeat(1, 4)
-    norm_w = (torch.randn(WIDTH, generator=generator) * 0.1).bfloat16().cuda()
-    down = (torch.randn(LOWRANK, WIDTH, generator=generator) * 0.01).bfloat16()
-    inject = (torch.randn(4, WIDTH, generator=generator) * 0.01).bfloat16()
-    up = (torch.randn(WIDTH, LOWRANK, generator=generator) * 0.05).bfloat16().cuda()
+        h = h[:, :hidden].repeat(1, 4)
+    norm_w = (torch.randn(width, generator=generator) * 0.1).bfloat16().cuda()
+    down = (torch.randn(lowrank, width, generator=generator) * 0.01).bfloat16()
+    inject = (torch.randn(4, width, generator=generator) * 0.01).bfloat16()
+    up = (torch.randn(width, lowrank, generator=generator) * 0.05).bfloat16().cuda()
     # TokenSpeed pads the projection's storage to whole 8-row groups.
-    pad = torch.zeros(4, WIDTH, dtype=torch.bfloat16)
+    pad = torch.zeros(4, width, dtype=torch.bfloat16)
     dims = geo.delta_dims()
     w = pack_mixer(norm_w, torch.cat([down, inject, pad]).cuda(), up, dims)
     names = ("m1", "m2") if mlp else ("a1", "a2")
@@ -139,12 +139,12 @@ def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
             )
         assert "w" in plan.external
     step = torch.full((1,), STEP, dtype=torch.int32, device="cuda")
-    mixed_out = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    mixed_out = torch.zeros(rows, hidden, dtype=torch.bfloat16, device="cuda")
     _mixer_kernel[(plan.grid,)](
         scratch,
         step,
-        h[:, :HIDDEN].contiguous() if one_row else h,
-        0 if one_row else HIDDEN,
+        h[:, :hidden].contiguous() if one_row else h,
+        0 if one_row else hidden,
         w.kernel_args(),
         mixed_out,
         None,
@@ -156,22 +156,22 @@ def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
 
     # Reference: TokenSpeed's two-launch mix
     # (gluon_hyperconnection_mix_gfx950 and its up kernel).
-    streams = h.float().view(rows, 4, HIDDEN)
+    streams = h.float().view(rows, 4, hidden)
     inv = torch.rsqrt(streams.square().mean(-1) + 1e-6)
-    y = _bf16(streams * inv[..., None] * (1.0 + norm_w.float().view(4, HIDDEN)))
-    y = y.view(rows, WIDTH)
+    y = _bf16(streams * inv[..., None] * (1.0 + norm_w.float().view(4, hidden)))
+    y = y.view(rows, width)
     for r in range(rows):
         got_inj = payloads(scratch, plan, P + "inj", 8, TAG, r).view(torch.float32)
-        ref_inj = (y[r].view(2, 2 * HIDDEN) * inject.cuda().float().view(4, 2, -1)).sum(
+        ref_inj = (y[r].view(2, 2 * hidden) * inject.cuda().float().view(4, 2, -1)).sum(
             -1
         )
         # An inverse RMS one FP32 ulp apart can flip the BF16 rounding of a
         # normalized value: one flip moves a logit by about 1e-2 * 2**-8 * |y|.
         torch.testing.assert_close(got_inj.view(2, 4), ref_inj.T, rtol=1e-4, atol=1e-4)
-        got_lr = payloads(scratch, plan, P + "lr", 4 * LOWRANK, TAG, r)
-        got_lr = got_lr.view(torch.float32).view(4, LOWRANK)
+        got_lr = payloads(scratch, plan, P + "lr", 4 * lowrank, TAG, r)
+        got_lr = got_lr.view(torch.float32).view(4, lowrank)
         ref_lr = torch.einsum(
-            "bk,nbk->bn", y[r].view(4, HIDDEN), down.cuda().float().view(-1, 4, HIDDEN)
+            "bk,nbk->bn", y[r].view(4, hidden), down.cuda().float().view(-1, 4, hidden)
         )
         torch.testing.assert_close(
             got_lr, ref_lr, rtol=1e-4, atol=1e-4 * ref_lr.abs().max().item()
@@ -180,8 +180,8 @@ def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
         value = _bf16(got_lr.sum(0))
         activated = _bf16(value * torch.sigmoid(value))
         gate = _bf16(up.float() @ activated)
-        ref_mixed = (torch.sigmoid(gate).view(4, HIDDEN) * y[r].view(4, HIDDEN)).mean(0)
-        got_mixed = payloads(scratch, plan, P + "xbf", HIDDEN // 2, TAG, r).view(
+        ref_mixed = (torch.sigmoid(gate).view(4, hidden) * y[r].view(4, hidden)).mean(0)
+        got_mixed = payloads(scratch, plan, P + "xbf", hidden // 2, TAG, r).view(
             torch.bfloat16
         )
         torch.testing.assert_close(
@@ -192,7 +192,7 @@ def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
         if mlp:
             # The MXFP4 copy is TokenSpeed's quantization of the BF16 row.
             ref_q, ref_e = mxfp4(got_mixed[None])
-            x4 = payloads(scratch, plan, "m_x4", HIDDEN // 8, TAG, r)
-            xe = payloads(scratch, plan, "m_xe", HIDDEN // 32, TAG, r)
+            x4 = payloads(scratch, plan, "m_x4", hidden // 8, TAG, r)
+            xe = payloads(scratch, plan, "m_xe", hidden // 32, TAG, r)
             assert torch.equal(x4.view(torch.uint8), ref_q.view(-1))
             assert torch.equal(xe.to(torch.uint8), ref_e.view(-1))

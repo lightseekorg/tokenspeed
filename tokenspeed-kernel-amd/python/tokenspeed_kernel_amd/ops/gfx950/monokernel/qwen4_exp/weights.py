@@ -32,20 +32,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
     gdn,
     moe_bf16,
     ple,
     qsa,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    GDN_HEAD,
-    INDEX_ROWS,
-    QSA_HEAD,
-    STREAMS,
-    DeltaDims,
-    Dims,
-    QsaDims,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
@@ -72,7 +64,7 @@ def pack_mixer(
     norm_w: torch.Tensor,
     projection: torch.Tensor,
     up: torch.Tensor,
-    dims: Dims,
+    dims: _dims.Dims,
 ) -> MixerWeights:
     """Pack TokenSpeed's ``GatedResidualSimple`` weights for the monokernel.
 
@@ -171,7 +163,7 @@ def pack_moe(
     shared_gu: tuple[torch.Tensor, torch.Tensor],
     shared_dn: tuple[torch.Tensor, torch.Tensor],
     dense_tiled: bool,
-    dims: Dims,
+    dims: _dims.Dims,
 ) -> MoeWeights:
     """Pack a layer's MoE block.
 
@@ -258,7 +250,7 @@ def pack_moe_bf16(
     w2: torch.Tensor,
     shared_gu: torch.Tensor,
     shared_dn: torch.Tensor,
-    dims: Dims,
+    dims: _dims.Dims,
 ) -> MoeBf16Weights:
     """Pack a layer's MoE block whose experts are BF16 (TokenSpeed's
     unquantized MoE weights and BF16 shared expert). The kernel reads the
@@ -396,7 +388,7 @@ def pack_ple(
     sizes: torch.Tensor,
     offsets: torch.Tensor,
     eos: int,
-    dims: Dims,
+    dims: _dims.Dims,
 ) -> PleWeights:
     """Pack a PLE block.
 
@@ -463,7 +455,7 @@ def pack_ple(
 class DeltaLayerWeights:
     """One Gated DeltaNet decoder layer, in the layouts ``layer.py`` reads."""
 
-    dims: DeltaDims  # the layer's dimensions (the plans' Plan.dims)
+    dims: _dims.DeltaDims  # the layer's dimensions (the plans' Plan.dims)
     attn_mixer: MixerWeights
     # in_proj_qkvzba, BF16 or FP8 E4M3 [QKV + VALUE + 2 * VALUE_HEADS,
     # HIDDEN] (bf16_tiles), and for FP8 the FP32 scale of each row.
@@ -499,7 +491,7 @@ class DeltaLayerWeights:
 
 def pack_delta_layer(
     *,
-    dims: DeltaDims,
+    dims: _dims.DeltaDims,
     attn_mixer: MixerWeights,
     qkvzba: DenseWeight,
     conv_w: torch.Tensor,
@@ -554,7 +546,7 @@ def pack_delta_layer(
 class QsaLayerWeights:
     """One QSA full-attention decoder layer, in the layouts ``layer.py`` reads."""
 
-    dims: QsaDims  # the layer's dimensions (the plans' Plan.dims)
+    dims: _dims.QsaDims  # the layer's dimensions (the plans' Plan.dims)
     attn_mixer: MixerWeights
     # qkv_proj ([q | gate] per head, k, v) and index_qk_proj, BF16 or FP8
     # E4M3 (bf16_tiles), with FP32 row scales for FP8 (else None).
@@ -595,7 +587,7 @@ class QsaLayerWeights:
 
 def pack_qsa_layer(
     *,
-    dims: QsaDims,
+    dims: _dims.QsaDims,
     attn_mixer: MixerWeights,
     qkv: DenseWeight,
     index_qk: DenseWeight,
@@ -644,7 +636,7 @@ def pack_qsa_layer(
         return (w.to(torch.bfloat16) + 1.0).to(torch.bfloat16).contiguous()
 
     qkv_w, qkv_s = _dense_weight("qkv", qkv, (dims.qkv_n, hidden))
-    idx_w, idx_s = _dense_weight("index_qk", index_qk, (INDEX_ROWS, hidden))
+    idx_w, idx_s = _dense_weight("index_qk", index_qk, (_dims.INDEX_ROWS, hidden))
     if (qkv_s is None) != (idx_s is None):
         # Q1 tasks pick either weight at run time: one format.
         raise ValueError("qkv and index_qk must both be BF16 or both FP8")
@@ -693,25 +685,27 @@ def _shared_dims(t: dict[str, Any]) -> tuple[dict[str, int], list[str]]:
         "inter": inter,
     }
     reasons = []
-    if norm_w.numel() != int(STREAMS) * fields["hidden"]:
-        reasons.append(f"{norm_w.numel()} mixer norm weights: not {STREAMS} streams")
+    if norm_w.numel() != int(_dims.STREAMS) * fields["hidden"]:
+        reasons.append(
+            f"{norm_w.numel()} mixer norm weights: not {_dims.STREAMS} streams"
+        )
     return fields, reasons
 
 
-def delta_dims(t: dict[str, Any]) -> tuple[DeltaDims, list[str]]:
+def delta_dims(t: dict[str, Any]) -> tuple[_dims.DeltaDims, list[str]]:
     """``(dims, reasons)`` of a Gated DeltaNet layer's prepare tensors ``t``:
     its dimensions, and why the stages do not serve it (empty when they
     do)."""
     fields, reasons = _shared_dims(t)
     value_heads = t["a_log"].numel()
     qkv = t["conv_w"].shape[0]
-    dims = DeltaDims(
+    dims = _dims.DeltaDims(
         **fields,
-        key_heads=(qkv - value_heads * GDN_HEAD) // (2 * GDN_HEAD),
+        key_heads=(qkv - value_heads * _dims.GDN_HEAD) // (2 * _dims.GDN_HEAD),
         value_heads=value_heads,
     )
-    if t["norm_w"].numel() != GDN_HEAD:
-        reasons.append(f"GDN heads of {t['norm_w'].numel()}: not {GDN_HEAD}")
+    if t["norm_w"].numel() != _dims.GDN_HEAD:
+        reasons.append(f"GDN heads of {t['norm_w'].numel()}: not {_dims.GDN_HEAD}")
     if t["conv_w"].reshape(qkv, -1).shape[1] != int(gdn.CONV):
         reasons.append(f"GDN conv: not {gdn.CONV} taps")
     if dims.qkv != qkv:
@@ -732,24 +726,26 @@ def delta_dims(t: dict[str, Any]) -> tuple[DeltaDims, list[str]]:
     return dims, reasons
 
 
-def qsa_dims(t: dict[str, Any]) -> tuple[QsaDims, list[str]]:
+def qsa_dims(t: dict[str, Any]) -> tuple[_dims.QsaDims, list[str]]:
     """``(dims, reasons)`` of a QSA layer's prepare tensors ``t`` (see
     :func:`delta_dims`)."""
     fields, reasons = _shared_dims(t)
-    heads = _rows(t["out"])[1] // QSA_HEAD
+    heads = _rows(t["out"])[1] // _dims.QSA_HEAD
     qkv_n = _rows(t["qkv"])[0]
-    dims = QsaDims(
+    dims = _dims.QsaDims(
         **fields,
         heads=heads,
-        kv_heads=(qkv_n - 2 * heads * QSA_HEAD) // (2 * QSA_HEAD),
+        kv_heads=(qkv_n - 2 * heads * _dims.QSA_HEAD) // (2 * _dims.QSA_HEAD),
         # The contexts the layer serves: every position of the rotary cache.
-        max_blocks=QsaDims.blocks_of(t["index_max_positions"]),
+        max_blocks=_dims.QsaDims.blocks_of(t["index_max_positions"]),
     )
-    if t["q_norm_w"].numel() != QSA_HEAD or _rows(t["out"])[1] % QSA_HEAD:
-        reasons.append(f"attention heads of {t['q_norm_w'].numel()}: not {QSA_HEAD}")
+    if t["q_norm_w"].numel() != _dims.QSA_HEAD or _rows(t["out"])[1] % _dims.QSA_HEAD:
+        reasons.append(
+            f"attention heads of {t['q_norm_w'].numel()}: not {_dims.QSA_HEAD}"
+        )
     if dims.qkv_n != qkv_n:
         reasons.append(f"{qkv_n} qkv_proj rows: no whole KV heads")
-    if _rows(t["index_qk"])[0] != INDEX_ROWS or t["iq_norm_w"].numel() != int(
+    if _rows(t["index_qk"])[0] != _dims.INDEX_ROWS or t["iq_norm_w"].numel() != int(
         qsa.IDX_DIM
     ):
         reasons.append(
@@ -768,7 +764,7 @@ def qsa_dims(t: dict[str, Any]) -> tuple[QsaDims, list[str]]:
     return dims, reasons
 
 
-def _expert_reasons(t: dict[str, Any], dims: Dims) -> list[str]:
+def _expert_reasons(t: dict[str, Any], dims: _dims.Dims) -> list[str]:
     return moe_bf16.unsupported(dims) if t["experts"] == "bf16" else []
 
 

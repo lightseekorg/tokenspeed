@@ -64,12 +64,9 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import (
-    EPS,
-    TILE_ROWS,
-    Dims,
-)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS
 
 CHUNK = gl.constexpr(128)  # channels of one P2 pass
 PASSES = gl.constexpr(2)  # passes of a P2 task
@@ -77,12 +74,12 @@ STATE = gl.constexpr(9)  # (kernel 4 - 1) * dilation 3
 NGRAM_HEADS = gl.constexpr(16)  # 8 bigram heads, then 8 trigram heads
 
 
-def conv_tasks(dims: Dims) -> int:
+def conv_tasks(dims: _dims.Dims) -> int:
     """P2 tasks a row: 256 channels of one stream."""
     return dims.width // (int(CHUNK) * int(PASSES))
 
 
-def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
+def regions(dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
     """The mailbox regions of P1 and P2."""
     return (
         ("pkv", dims.ple_rows // 2),  # BF16 pairs of the key and value projections
@@ -90,11 +87,11 @@ def regions(dims: Dims) -> tuple[tuple[str, int], ...]:
     )
 
 
-def stages(bases: dict[str, int], rows: int, dims: Dims) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], rows: int, dims: _dims.Dims) -> tuple[Stage, ...]:
     """P1 and P2, placed by ``bases``."""
     p1, p2 = placement(bases, ("p1", "p2"))
     return (
-        Stage("p1", dims.ple_rows // TILE_ROWS, p1, writes=("pkv",)),
+        Stage("p1", dims.ple_rows // _dims.TILE_ROWS, p1, writes=("pkv",)),
         Stage("p2", conv_tasks(dims) * rows, p2, reads=("pkv",), writes=("ph",)),
     )
 
