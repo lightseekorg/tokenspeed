@@ -764,7 +764,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         draft_token_num: int,
         req_pool_indices: torch.Tensor,
     ) -> None:
-        self._record_slots[:bs].copy_(req_pool_indices[:bs])
         if self._replay_record_metadata is not None and seq_lens.is_cuda:
             from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
                 prepare_recoverssm_metadata,
@@ -780,7 +779,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 batch=bs,
                 generation=self._replay_record_generation,
                 draft_token_num=draft_token_num,
+                slots=(req_pool_indices[:bs], self._record_slots[:bs]),
             )
+        else:
+            self._record_slots[:bs].copy_(req_pool_indices[:bs])
 
     @override
     def refresh_decode_metadata(

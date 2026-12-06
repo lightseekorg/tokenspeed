@@ -167,7 +167,15 @@ __all__ = ["vllm_triton_kda_recoverssm_verify"]
 
 @triton.jit(do_not_specialize=["batch", "generation"])
 def _prepare_record_metadata_kernel(
-    seq_lens, metadata, batch, generation, draft_token_num, BLOCK: tl.constexpr
+    seq_lens,
+    metadata,
+    slots,
+    slots_out,
+    batch,
+    generation,
+    draft_token_num,
+    COPY_SLOTS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = row < batch
@@ -177,6 +185,9 @@ def _prepare_record_metadata_kernel(
     tl.store(metadata + row * 3, row.to(tl.int64), mask=live)
     tl.store(metadata + row * 3 + 1, generation.to(tl.int64), mask=live)
     tl.store(metadata + row * 3 + 2, position, mask=live)
+    if COPY_SLOTS:
+        slot = tl.load(slots + row, mask=live, other=0)
+        tl.store(slots_out + row, slot.to(slots_out.dtype.element_ty), mask=live)
 
 
 def prepare_recoverssm_metadata(
@@ -186,6 +197,7 @@ def prepare_recoverssm_metadata(
     batch: int,
     generation: int,
     draft_token_num: int,
+    slots: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Refresh the per-round slot, generation and checkpoint-position view.
 
@@ -193,7 +205,9 @@ def prepare_recoverssm_metadata(
     verify window; its checkpoint position is ``seq_lens - draft_token_num``.
     metadata is caller-owned, contiguous INT64 [max_batch, 3] storage. Only
     the first batch rows change. generation identifies this round's workspace
-    ownership. Return None.
+    ownership. ``slots``, a ``(source, destination)`` pair of dense integer
+    vectors, has the launch also copy ``source[:batch]`` into
+    ``destination[:batch]``. Return None.
     """
     if seq_lens.dtype not in (torch.int32, torch.int64):
         raise ValueError("record metadata reads INT32 or INT64 cache lengths")
@@ -205,8 +219,25 @@ def prepare_recoverssm_metadata(
         raise ValueError("record metadata must be contiguous [max_batch, 3]")
     if batch > min(seq_lens.numel(), metadata.shape[0]) or generation < 0:
         raise ValueError("invalid record metadata batch or generation")
+    if slots is not None and any(
+        t.ndim != 1
+        or t.stride(0) != 1
+        or t.numel() < batch
+        or t.dtype not in (torch.int32, torch.int64)
+        for t in slots
+    ):
+        raise ValueError("record slots must be dense integer vectors of the batch")
     if batch == 0:
         return
+    source, destination = (seq_lens, seq_lens) if slots is None else slots
     _prepare_record_metadata_kernel[triton.cdiv(batch, 128),](
-        seq_lens, metadata, batch, generation, draft_token_num, BLOCK=128
+        seq_lens,
+        metadata,
+        source,
+        destination,
+        batch,
+        generation,
+        draft_token_num,
+        COPY_SLOTS=slots is not None,
+        BLOCK=128,
     )
