@@ -2292,6 +2292,76 @@ def test_dsa_dense_fp8_ignores_poisoned_unselected_rows(api) -> None:
     torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 prefill splits for four waves")
+@pytest.mark.parametrize(
+    ("tokens", "expected_splits"), [(96, 8), (160, 4), (288, 2), (448, 2), (600, 1)]
+)
+def test_dsa_dense_prefill_splits_keys_for_four_waves(
+    tokens, expected_splits, monkeypatch
+) -> None:
+    # Short prefill chunks split each token's keys for four waves of 16-head
+    # workgroups; decode keeps its own split rule.
+    device = "cuda"
+    num_heads, num_slots, topk = 12, 4160, 2048
+    gen = _generator(device, 413)
+    q = _randn_bf16((tokens, num_heads, 576), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    kv_cache = _randn_bf16((num_slots, 576), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    topk_slots = torch.stack(
+        [
+            torch.randperm(num_slots, device=device, generator=gen)[:topk]
+            for _ in range(tokens)
+        ]
+    ).to(torch.int32)
+    topk_lens = torch.full((tokens,), topk, device=device, dtype=torch.int32)
+    kwargs = dict(
+        q=q,
+        kv_cache=kv_cache,
+        sparse_kv_cache=None,
+        topk_slots=topk_slots,
+        topk_lens=topk_lens,
+        max_seqlen_k=num_slots,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=576**-0.5,
+        page_size=64,
+    )
+    select = gfx1250_dsa_backend._select_num_kv_splits
+    picked = []
+
+    def record(**options):
+        picked.append(select(**options))
+        return picked[-1]
+
+    monkeypatch.setattr(gfx1250_dsa_backend, "_select_num_kv_splits", record)
+    split = gfx1250_dsa_backend.launch_gluon_dsa_prefill_gfx1250(**kwargs)
+    assert picked == [expected_splits]
+    monkeypatch.setattr(gfx1250_dsa_backend, "_select_num_kv_splits", lambda **_: 1)
+    whole = gfx1250_dsa_backend.launch_gluon_dsa_prefill_gfx1250(**kwargs)
+    torch.testing.assert_close(split.float(), whole.float(), rtol=2e-2, atol=2e-2)
+    assert _decode_splits_unchanged(select)
+
+
+def _decode_splits_unchanged(select) -> bool:
+    """The decode rule still targets two waves at 512 latent columns."""
+    return (
+        select(
+            num_tokens=160,
+            num_heads=12,
+            topk_width=2048,
+            max_seqlen_k=1 << 20,
+            block_h=16,
+            block_k=64,
+            kv_lora_rank=512,
+        )
+        == 2
+    )
+
+
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense prefill stores into out")
 @pytest.mark.parametrize("tokens", [5, 600], ids=["split", "unsplit"])
 def test_dsa_dense_prefill_stores_into_the_callers_out(tokens) -> None:
