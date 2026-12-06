@@ -707,6 +707,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         *,
         pages_out: Mapping[str, torch.Tensor],
         live_pages_out: Mapping[str, torch.Tensor] | None = None,
+        records: tuple | None = None,
     ) -> dict[str, torch.Tensor]:
         # The scheduler names input and live pages in fixed table slots.
         tables = super()._verify_state_blocks(
@@ -715,6 +716,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             block_tables,
             pages_out=pages_out,
             live_pages_out=live_pages_out,
+            records=records,
         )
         if (
             self._replay_commit_tables is not None
@@ -755,6 +757,31 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 )
                 self._replay_commit_table_descriptors_host = table_descriptors
         return tables
+
+    @override
+    def _verify_record_args(
+        self,
+        bs: int,
+        seq_lens: torch.Tensor,
+        draft_token_num: int,
+        req_pool_indices: torch.Tensor,
+    ) -> tuple | None:
+        if (
+            self._replay_record_metadata is None
+            or not seq_lens.is_cuda
+            or req_pool_indices.device != seq_lens.device
+        ):
+            return None
+        # A new generation, as _prepare_verify_records takes.
+        self._replay_record_generation += 1
+        return (
+            seq_lens,
+            self._replay_record_metadata,
+            self._replay_record_generation,
+            draft_token_num,
+            req_pool_indices[:bs],
+            self._record_slots[:bs],
+        )
 
     @override
     def _prepare_verify_records(

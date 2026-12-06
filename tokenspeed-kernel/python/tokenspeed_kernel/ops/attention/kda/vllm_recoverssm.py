@@ -190,25 +190,16 @@ def _prepare_record_metadata_kernel(
         tl.store(slots_out + row, slot.to(slots_out.dtype.element_ty), mask=live)
 
 
-def prepare_recoverssm_metadata(
+def check_record_metadata(
     seq_lens: torch.Tensor,
     metadata: torch.Tensor,
     *,
     batch: int,
     generation: int,
-    draft_token_num: int,
-    slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+    slots: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> None:
-    """Refresh the per-round slot, generation and checkpoint-position view.
-
-    seq_lens holds each request's INT32 or INT64 cache length after the
-    verify window; its checkpoint position is ``seq_lens - draft_token_num``.
-    metadata is caller-owned, contiguous INT64 [max_batch, 3] storage. Only
-    the first batch rows change. generation identifies this round's workspace
-    ownership. ``slots``, a ``(source, destination)`` pair of dense integer
-    vectors on seq_lens's device, has the launch also copy ``source[:batch]``
-    into ``destination[:batch]``. Return None.
-    """
+    """Raise ValueError unless :func:`prepare_recoverssm_metadata` takes these
+    arguments; the launches that write the record metadata share the checks."""
     if seq_lens.dtype not in (torch.int32, torch.int64):
         raise ValueError("record metadata reads INT32 or INT64 cache lengths")
     if metadata.dtype != torch.int64:
@@ -231,6 +222,30 @@ def prepare_recoverssm_metadata(
             "record slots must be dense integer vectors of the batch on the "
             "cache lengths' device"
         )
+
+
+def prepare_recoverssm_metadata(
+    seq_lens: torch.Tensor,
+    metadata: torch.Tensor,
+    *,
+    batch: int,
+    generation: int,
+    draft_token_num: int,
+    slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> None:
+    """Refresh the per-round slot, generation and checkpoint-position view.
+
+    seq_lens holds each request's INT32 or INT64 cache length after the
+    verify window; its checkpoint position is ``seq_lens - draft_token_num``.
+    metadata is caller-owned, contiguous INT64 [max_batch, 3] storage. Only
+    the first batch rows change. generation identifies this round's workspace
+    ownership. ``slots``, a ``(source, destination)`` pair of dense integer
+    vectors on seq_lens's device, has the launch also copy ``source[:batch]``
+    into ``destination[:batch]``. Return None.
+    """
+    check_record_metadata(
+        seq_lens, metadata, batch=batch, generation=generation, slots=slots
+    )
     if batch == 0:
         return
     source, destination = (seq_lens, seq_lens) if slots is None else slots

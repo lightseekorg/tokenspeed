@@ -2430,6 +2430,29 @@ def test_a_masked_overlap_row_keeps_its_count():
         )
 
 
+def test_verify_records_ride_the_state_page_launch_with_device_slots():
+    """Device-resident request slots hand the state-page launch the round's
+    records under a new generation; slots on the host leave them to
+    _prepare_verify_records, the generation untouched."""
+    backend = KdaAttnBackend.__new__(KdaAttnBackend)
+    backend._replay_record_metadata = torch.zeros((4, 3), dtype=torch.int64, device=DEV)
+    backend._replay_record_generation = 6
+    backend._record_slots = torch.zeros((4,), dtype=torch.int64, device=DEV)
+    seq_lens = torch.tensor([20, 30, 40, 50], dtype=torch.int32, device=DEV)
+    host = torch.tensor([3, 1, 2], dtype=torch.int32)
+    assert backend._verify_record_args(2, seq_lens, 4, host) is None
+    assert backend._replay_record_generation == 6
+    device = host.to(DEV)
+    records = backend._verify_record_args(2, seq_lens, 4, device)
+    assert backend._replay_record_generation == 7
+    lengths, metadata, generation, width, sources, slots = records
+    assert lengths is seq_lens and metadata is backend._replay_record_metadata
+    assert (generation, width) == (7, 4)
+    assert sources.data_ptr() == device.data_ptr() and sources.shape == (2,)
+    assert slots.data_ptr() == backend._record_slots.data_ptr()
+    assert slots.shape == (2,)
+
+
 def test_verify_records_take_request_slots_from_either_device():
     """The record launch copies device-resident request slots; slots on the
     host are copied beside it. Either way the round's rows get their slots

@@ -170,6 +170,7 @@ def _verify_group_rows(
         "stride1",
         "stride2",
         "stride3",
+        "record_generation",
     ],
     do_not_specialize_on_alignment=["table0", "table1", "table2", "table3"],
 )
@@ -193,9 +194,16 @@ def _verify_state_groups_kernel(
     bs,
     padded_bs,
     pad_page,
+    record_seq_lens,
+    record_metadata,
+    record_slots,
+    record_slots_out,
+    record_generation,
+    record_draft_tokens,
     NUM_GROUPS: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    RECORDS: tl.constexpr,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -209,6 +217,23 @@ def _verify_state_groups_kernel(
         _verify_group_rows(table2, stride2, pages2, live2, row, live, rows, pad_page)
     if NUM_GROUPS > 3:
         _verify_group_rows(table3, stride3, pages3, live3, row, live, rows, pad_page)
+    if RECORDS:
+        # prepare_recoverssm_metadata's rows, slot copy included.
+        position = (
+            tl.load(record_seq_lens + row, mask=live, other=0).to(tl.int64)
+            - record_draft_tokens
+        )
+        tl.store(record_metadata + row * 3, row.to(tl.int64), mask=live)
+        tl.store(
+            record_metadata + row * 3 + 1, record_generation.to(tl.int64), mask=live
+        )
+        tl.store(record_metadata + row * 3 + 2, position, mask=live)
+        slot = tl.load(record_slots + row, mask=live, other=0)
+        tl.store(
+            record_slots_out + row,
+            slot.to(record_slots_out.dtype.element_ty),
+            mask=live,
+        )
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -221,6 +246,9 @@ def verify_state_groups(
     pages_out: Sequence[torch.Tensor],
     live_pages_out: Sequence[torch.Tensor] | None,
     pad_page: int,
+    records: (
+        tuple[torch.Tensor, torch.Tensor, int, int, torch.Tensor, torch.Tensor] | None
+    ) = None,
 ) -> None:
     """Resolve every state group's verify pages and pad the graph rows at once.
 
@@ -237,6 +265,10 @@ def verify_state_groups(
         live_pages_out: Per-group INT32 live-page destinations of the same
             shape, or None to resolve only the source pages.
         pad_page: The page padding rows get in every output.
+        records: ``(seq_lens, metadata, generation, draft_token_num, slots,
+            slots_out)``, or None: also write the KDA verify round's records
+            for the live rows, as ``prepare_recoverssm_metadata`` with
+            ``slots=(slots, slots_out)`` does, in the same launch.
     """
     if len(pages_out) != len(tables) or (
         live_pages_out is not None and len(live_pages_out) != len(tables)
@@ -252,11 +284,39 @@ def verify_state_groups(
             raise ValueError("verify state pages must be unit-stride INT32 rows")
         if out.numel() < padded_batch_size:
             raise ValueError("outputs cannot hold padded_batch_size rows")
+    if records is not None:
+        # Imported here: the kda package imports this module.
+        from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
+            check_record_metadata,
+            prepare_recoverssm_metadata,
+        )
+
+        seq_lens, metadata, generation, draft_token_num, slots, slots_out = records
+        check_record_metadata(
+            seq_lens,
+            metadata,
+            batch=batch_size,
+            generation=generation,
+            slots=(slots, slots_out),
+        )
+    fused = (
+        padded_batch_size > 0
+        and 0 < len(tables) <= MAX_VERIFY_GROUPS
+        and all(t.is_cuda for t in [*tables, *outputs])
+        and (records is None or seq_lens.device == tables[0].device)
+    )
+    if records is not None and not fused:
+        prepare_recoverssm_metadata(
+            seq_lens,
+            metadata,
+            batch=batch_size,
+            generation=generation,
+            draft_token_num=draft_token_num,
+            slots=(slots, slots_out),
+        )
     if padded_batch_size == 0 or not tables:
         return
-    if len(tables) > MAX_VERIFY_GROUPS or not all(
-        t.is_cuda for t in [*tables, *outputs]
-    ):
+    if not fused:
         for i, table in enumerate(tables):
             live = None if live_pages_out is None else live_pages_out[i]
             verify_state_blocks(
@@ -280,15 +340,22 @@ def verify_state_groups(
             pages_out[j],
             None if live_pages_out is None else live_pages_out[j],
         ]
+    record_args = (
+        [pages_out[0]] * 4 + [0, 0]
+        if records is None
+        else [seq_lens, metadata, slots, slots_out, generation, draft_token_num]
+    )
     block = 256
     _verify_state_groups_kernel[(triton.cdiv(padded_batch_size, block),)](
         *args,
         batch_size,
         padded_batch_size,
         pad_page,
+        *record_args,
         NUM_GROUPS=len(tables),
         BLOCK=block,
         ENABLE_PDL=enable_pdl,
+        RECORDS=records is not None,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
 

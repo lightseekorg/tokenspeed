@@ -527,6 +527,19 @@ class MambaAttnBackend(AttentionBackend):
         committed positions only to identify their current-round records.
         """
 
+    def _verify_record_args(
+        self,
+        bs: int,
+        seq_lens: torch.Tensor,
+        draft_token_num: int,
+        req_pool_indices: torch.Tensor,
+    ) -> tuple | None:
+        """The ``records`` of ``verify_state_groups`` that do this round's
+        :meth:`_prepare_verify_records` in the state-page launch, or None
+        for a family that prepares them itself. Arguments as there."""
+        del bs, seq_lens, draft_token_num, req_pool_indices
+        return None
+
     def _verify_state_blocks(
         self,
         bs: int,
@@ -535,6 +548,7 @@ class MambaAttnBackend(AttentionBackend):
         *,
         pages_out: Mapping[str, torch.Tensor],
         live_pages_out: Mapping[str, torch.Tensor] | None = None,
+        records: tuple | None = None,
     ) -> dict[str, torch.Tensor]:
         """Target-verify state paging: per-group committed-state pages.
 
@@ -545,6 +559,7 @@ class MambaAttnBackend(AttentionBackend):
         ``pages_out[group][:bs]`` and ``pad_slot_id`` into rows
         ``[bs, padded_bs)``, in one launch for up to four groups on CUDA, and
         returns the per-group tables (kept for the commit's page resolve).
+        ``records`` (from :meth:`_verify_record_args`) rides the same launch.
         """
         groups = self._state_groups()
         tables = {
@@ -561,6 +576,7 @@ class MambaAttnBackend(AttentionBackend):
                 else [live_pages_out[group_id] for group_id in groups]
             ),
             pad_page=self.pad_slot_id,
+            records=records,
         )
         return tables
 
@@ -1522,6 +1538,9 @@ class MambaAttnBackend(AttentionBackend):
                 for group_id in self._state_groups()
             }
             if real_bs > 0:
+                records = self._verify_record_args(
+                    real_bs, seq_lens, draft_token_num, req_pool_indices
+                )
                 # The commit runs before the next refresh, so it may read the captured pages.
                 verify_tables = self._verify_state_blocks(
                     real_bs,
@@ -1529,15 +1548,17 @@ class MambaAttnBackend(AttentionBackend):
                     block_tables,
                     pages_out=state_in_blocks_by_group,
                     live_pages_out=state_out_blocks_by_group,
+                    records=records,
                 )
                 self._verify_commit_ctx = (
                     verify_tables,
                     draft_token_num,
                     state_in_blocks_by_group,
                 )
-                self._prepare_verify_records(
-                    real_bs, seq_lens, draft_token_num, req_pool_indices
-                )
+                if records is None:
+                    self._prepare_verify_records(
+                        real_bs, seq_lens, draft_token_num, req_pool_indices
+                    )
             else:
                 self._verify_commit_ctx = None
                 for group_id in self._state_groups():

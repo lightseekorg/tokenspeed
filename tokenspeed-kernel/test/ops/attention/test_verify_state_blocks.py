@@ -208,6 +208,92 @@ def test_grouped_resolve_compiles_once_across_batches_and_offsets():
             resolve(batch_size, padded_batch_size)
 
 
+@pytest.mark.parametrize("groups", [1, 3, 5])
+@pytest.mark.parametrize("batch_size, padded_batch_size", [(1, 1), (3, 4), (0, 2)])
+def test_grouped_resolve_writes_the_kda_records_as_their_own_launch(
+    groups, batch_size, padded_batch_size
+):
+    """With records the launch also writes prepare_recoverssm_metadata's rows
+    and slot copy; five groups resolve per group beside the records' launch."""
+    from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
+        prepare_recoverssm_metadata,
+    )
+
+    tables = _packed_group_tables(groups, max(batch_size, 1), 2, seed=40 + groups)
+    width = padded_batch_size + 3
+    seq_lens = torch.arange(width, dtype=torch.int32, device="cuda") * 7 + 20
+    sources = torch.arange(width, dtype=torch.int32, device="cuda") + 100
+    results = []
+    for fused in (False, True):
+        pages = [
+            torch.full((width,), -9, dtype=torch.int32, device="cuda") for _ in tables
+        ]
+        lives = [
+            torch.full((width,), -9, dtype=torch.int32, device="cuda") for _ in tables
+        ]
+        metadata = torch.full((width, 3), -5, dtype=torch.int64, device="cuda")
+        slots = torch.full((width,), -3, dtype=torch.int64, device="cuda")
+        records = (seq_lens, metadata, 9, 4, sources[:batch_size], slots[:batch_size])
+        verify_state_groups(
+            tables,
+            batch_size=batch_size,
+            padded_batch_size=padded_batch_size,
+            pages_out=pages,
+            live_pages_out=lives,
+            pad_page=-1,
+            records=records if fused else None,
+        )
+        if not fused:
+            prepare_recoverssm_metadata(
+                seq_lens,
+                metadata,
+                batch=batch_size,
+                generation=9,
+                draft_token_num=4,
+                slots=records[4:],
+            )
+        results.append([*pages, *lives, metadata, slots])
+    for want, got in zip(*results, strict=True):
+        assert torch.equal(want, got)
+    metadata, slots = results[1][-2:]
+    rows = torch.arange(batch_size, device="cuda")
+    assert torch.equal(metadata[:batch_size, 0], rows)
+    assert (metadata[:batch_size, 1] == 9).all()
+    assert torch.equal(metadata[:batch_size, 2], seq_lens[:batch_size].long() - 4)
+    assert (metadata[batch_size:] == -5).all()
+    assert torch.equal(slots[:batch_size], sources[:batch_size].long())
+    assert (slots[batch_size:] == -3).all()
+
+
+def test_grouped_resolve_compiles_once_across_record_generations():
+    """Each verify round brings a new generation; that must not recompile."""
+    tables = _packed_group_tables(3, 2, 2, seed=5)
+    pages = [torch.empty(4, dtype=torch.int32, device="cuda") for _ in tables]
+    lives = [torch.empty(4, dtype=torch.int32, device="cuda") for _ in tables]
+    seq_lens = torch.full((4,), 30, dtype=torch.int32, device="cuda")
+    metadata = torch.zeros(4, 3, dtype=torch.int64, device="cuda")
+    sources = torch.arange(4, dtype=torch.int64, device="cuda")
+    slots = torch.zeros(4, dtype=torch.int64, device="cuda")
+
+    def resolve(generation):
+        verify_state_groups(
+            tables,
+            batch_size=2,
+            padded_batch_size=4,
+            pages_out=pages,
+            live_pages_out=lives,
+            pad_page=-1,
+            records=(seq_lens, metadata, generation, 8, sources[:2], slots[:2]),
+        )
+
+    resolve(1)
+    resolve(2)
+    with assert_no_triton_compile(_verify_state_groups_kernel):
+        for generation in (16, 17, 32, 2**31 - 1):
+            resolve(generation)
+            assert (metadata[:2, 1] == generation).all()
+
+
 def test_grouped_resolve_rejects_mismatched_outputs():
     tables = _packed_group_tables(2, 4, 2, seed=3)
     pages = [torch.empty(4, dtype=torch.int32, device="cuda") for _ in tables]
