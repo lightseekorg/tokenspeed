@@ -65,6 +65,7 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import (
     add3,
+    attnres_column_partials_available,
     attnres_combine,
     attnres_combine_partial_dual,
     attnres_partial,
@@ -2369,6 +2370,43 @@ def _attnres_scratch(
     return sc[slot]
 
 
+_ATTNRES_SCORES: torch.Tensor | None = None
+# The most snapshots attnres_column_partials_available takes.
+_ATTNRES_SCORE_BLOCKS = 11
+
+
+def _attnres_scores(like: torch.Tensor, slot: int) -> torch.Tensor:
+    """Shared FP32 ``[3, blocks, tokens]`` snapshot scores (two dots and the
+    inverse RMS) that a fast-path combined launch stores for the next one.
+
+    Slots 0/1 follow the parity of the layer whose partials they score: a
+    launch reads one slot while it fills the other for the launch after it.
+    """
+    global _ATTNRES_SCORES
+    scores = _ATTNRES_SCORES
+    if scores is None or scores.device != like.device:
+        scores = torch.empty(
+            2,
+            3,
+            _ATTNRES_SCORE_BLOCKS,
+            ATTNRES_FAST_PATH_MAX_TOKENS,
+            dtype=torch.float32,
+            device=like.device,
+        )
+        _ATTNRES_SCORES = scores
+    return scores[slot]
+
+
+def _pair_attnres_scores(layers, start: int, end: int) -> None:
+    """Let each fast-path combined launch also score the snapshots for the
+    next one where that launch hoists the following layer's partials over
+    the same blocks; a block-write layer mixes its input on another path."""
+    for i in range(start, end - 2):
+        cur, nxt = layers[i], layers[i + 1]
+        if not cur.is_block_write_layer and cur._hoist_next_mlp and nxt._hoist_next_mlp:
+            cur._attnres_score_next = layers[i + 2]
+
+
 _IRIS_MAX_TOKENS = 8192
 _IRIS_BASELINE_PRODUCER_DIRECT_MAX_TOKENS = 48
 _IRIS_MOE_ROW_SHARD_MIN_TOKENS = 40
@@ -4409,6 +4447,12 @@ class KimiLinearDecoderLayer(nn.Module):
         # Our attention input, mixed by the previous layer's MoE tail; the
         # next forward consumes it.
         self._premixed_input = None
+        # The snapshot scores the previous layer's combined launch stored for
+        # ours (``_attnres_score_args``); the next forward consumes them.
+        self._attnres_scores = None
+        # The layer after next, whose snapshot scores our combined launch
+        # stores for the next layer's; set by the backbone.
+        self._attnres_score_next = None
         # The fused MoE layer tail that runs this layer's decode steps after
         # attention; bound by prepare_communication_runtime.
         self.moe_tail: _MoeTailBinding | None = None
@@ -4862,6 +4906,28 @@ class KimiLinearDecoderLayer(nn.Module):
             return None
         return args
 
+    def _attnres_score_args(
+        self, hidden_states: torch.Tensor, scores: torch.Tensor | None
+    ) -> tuple:
+        """The snapshot-score operands our combined launch adds to the
+        hoisted partials: ``scores`` that the previous launch stored for
+        them, and the layer after next's scores to store for the next
+        launch, where it hoists that layer's partials over the same blocks.
+        Empty where the launch at this size takes no scores."""
+        next_layer, valid_blocks = self._next_attn_mix
+        num_tokens = hidden_states.shape[0]
+        if not attnres_column_partials_available(num_tokens, valid_blocks):
+            return ()
+        following = self._attnres_score_next
+        next_scores = None
+        if following is not None:
+            out = _attnres_scores(hidden_states, following.layer_id % 2)[
+                :, :valid_blocks, :num_tokens
+            ]
+            next_scores = (following._mlp_wp, following._attn_wp, out)
+            next_layer._attnres_scores = out
+        return scores, next_scores
+
     def _forward_moe_tail(
         self,
         positions: torch.Tensor,
@@ -4991,6 +5057,7 @@ class KimiLinearDecoderLayer(nn.Module):
         residual_stream: _ShardedResidualStream | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         premixed, self._premixed_input = self._premixed_input, None
+        scores, self._attnres_scores = self._attnres_scores, None
         if self.moe_tail is not None and self.moe_tail.serves(
             hidden_states.shape[0], ctx
         ):
@@ -5014,6 +5081,8 @@ class KimiLinearDecoderLayer(nn.Module):
             hidden_states = stream.unshard(hidden_states, block_residual)
 
         mix_partials = self._mix_partial_args(hidden_states, block_residual, premixed)
+        if mix_partials is not None:
+            mix_partials += self._attnres_score_args(hidden_states, scores)
         h, prefix_sum = self._mix_into_attention(
             hidden_states, block_residual, premixed, mix_partials
         )
@@ -5354,6 +5423,7 @@ class KimiLinearModel(nn.Module):
                 # A block-write layer's own block does not exist a layer earlier.
                 cur._hoist_next_mlp = not nxt.is_block_write_layer
                 nxt._mlp_split = cur._hoist_next_mlp
+        _pair_attnres_scores(self.layers, self.pp_start_layer, self.pp_end_layer)
 
         if mapping.is_last_pp_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
