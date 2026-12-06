@@ -46,13 +46,24 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 - <a id="qwen4"></a><a id="qwen4-35b-a3b"></a><a id="fp8-weights"></a><a id="bf16-weights"></a><a id="amd-4"></a>[Serve Qwen4](qwen4.md): Use FP8 or BF16 weights on NVIDIA, or MXFP4 weights on AMD.
 - <a id="qwen38-flash-next"></a><a id="qwen3-8-flash-next"></a><a id="nvidia-4"></a><a id="amd-5"></a><a id="one-gpu"></a><a id="two-gpus"></a><a id="optional-hf-overrides"></a><a id="optional-ple-hot-cache"></a><a id="flatkv-cache"></a>[Serve Qwen3.8 Flash Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
 
-### Other model families
+<a id="other-model-families"></a>
 
-- <a id="gpt-oss-20b-120b"></a><a id="gluon-petit-megamoe-on-amd-cdna4"></a>[Serve GPT-OSS 20B or 120B](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
+### DeepSeek
+
 - <a id="deepseek-v41-flash"></a><a id="deepseek-v4-1-flash"></a><a id="gb300-slurm-1p1d-ci"></a>[Serve DeepSeek V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
 - [Configure adaptive DSpark verification for DeepSeek V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
-- <a id="nemotron-3-super"></a>[Serve Nemotron-3 Super](nemotron-3-super.md): Serve the NVFP4 checkpoint with an FP8 KV cache and optional MTP.
-- <a id="beam"></a><a id="amd-gfx950"></a>[Serve Beam on NVIDIA or AMD](beam.md): Choose a checkpoint quantization, hardware topology, and optional DFlash2 drafting.
+
+### GPT-OSS
+
+<a id="gpt-oss-20b-120b"></a><a id="gluon-petit-megamoe-on-amd-cdna4"></a>[Serve GPT-OSS 20B or 120B](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
+
+### Nemotron
+
+<a id="nemotron-3-super"></a>[Serve Nemotron-3 Super](nemotron-3-super.md): Serve the NVFP4 checkpoint with an FP8 KV cache and optional MTP.
+
+### Beam
+
+<a id="amd-gfx950"></a>[Serve Beam on NVIDIA or AMD](beam.md): Choose a checkpoint quantization, hardware topology, and optional DFlash2 drafting.
 
 ## Tuning order
 
