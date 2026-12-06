@@ -156,8 +156,9 @@ def _snapshot_tile(
     BLOCK_ROWS: gl.constexpr,
     tile_layout: gl.constexpr,
 ):
-    """One token's snapshots as a [BLOCK_ROWS, H/2] tile of BF16-pair words
-    with every row of a column in the same lane; rows past NUM_BLOCKS are zero.
+    """One token's snapshots over the ``token_pairs`` columns as a
+    [BLOCK_ROWS, columns] tile of BF16-pair words with every row of a column
+    in the same lane; rows past NUM_BLOCKS are zero.
     """
     words = _join_rows(
         block_residual.to(gl.pointer_type(gl.int32)),
@@ -172,7 +173,9 @@ def _snapshot_tile(
     if BLOCK_ROWS == 1:
         words = gl.expand_dims(words, 0)
     else:
-        words = gl.permute(gl.reshape(words, [_BLOCK_P, BLOCK_ROWS]), [1, 0])
+        words = gl.permute(
+            gl.reshape(words, [token_pairs.shape[0], BLOCK_ROWS]), [1, 0]
+        )
     return gl.convert_layout(words, tile_layout, assert_trivial=True)
 
 
@@ -654,9 +657,15 @@ def _partial_launch_metadata(grid, kernel, args):
     two score vectors are read once. A combine also reads each token's prefix
     and FP32 partial and writes its mix, and reads two more vectors.
     """
-    tokens = grid[0] // 2 if args.get("SPLIT_COMBINE") else grid[0]
     hidden = args["H"]
     blocks = args["NUM_BLOCKS"]
+    tokens = grid[0] // _programs_per_token(
+        hidden,
+        blocks,
+        args.get("COLUMN_PAIRS", 0),
+        args.get("SPLIT_COMBINE", False),
+        args.get("NEXT_SCORES", False),
+    )
     combine = args["COMBINE"]
     return {
         "name": f"{kernel.name}_n{blocks}" + ("_combine" if combine else ""),
@@ -685,6 +694,177 @@ def _store_partial(
     cdna5.buffer_store(accumulator, accumulator_ptr, offsets, mask=mask)
     gl.store(max_ptr + token, max_score)
     gl.store(sum_ptr + token, gl.sum(weights, axis=0))
+
+
+@gluon.jit
+def _store_column_partial(
+    scores, even, odd, max_ptr, sum_ptr, accumulator_ptr, token, chunk, offsets, mask
+):
+    """``_store_partial`` over one chunk of columns. Every chunk of a token
+    computes the same maximum and sum; the first one stores them."""
+    max_score = gl.max(scores, axis=0)
+    weights = gl.exp(scores - max_score)
+    lane_weights = gl.expand_dims(weights, 1)
+    accumulator = gl.join(
+        gl.sum(lane_weights * even, axis=0), gl.sum(lane_weights * odd, axis=0)
+    )
+    accumulator = gl.convert_layout(
+        gl.reshape(accumulator, [offsets.shape[0]]),
+        offsets.type.layout,
+        assert_trivial=True,
+    )
+    cdna5.buffer_store(accumulator, accumulator_ptr, offsets, mask=mask)
+    if chunk == 0:
+        gl.store(max_ptr + token, max_score)
+        gl.store(sum_ptr + token, gl.sum(weights, axis=0))
+
+
+@gluon.jit
+def _column_partials(
+    block_residual,
+    scores,
+    max_a,
+    sum_a,
+    accumulator_a,
+    max_b,
+    sum_b,
+    accumulator_b,
+    token,
+    chunk,
+    stride_block_t: gl.constexpr,
+    stride_block_n,
+    STRIDE_SCORE_KIND: gl.constexpr,
+    STRIDE_SCORE_BLOCK: gl.constexpr,
+    H: gl.constexpr,
+    NUM_BLOCKS: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    COLUMN_PAIRS: gl.constexpr,
+    COLUMN_WORDS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Both sides' partials over one chunk of a token's pair columns, from
+    the snapshot dots and inverse RMS that an earlier launch's score programs
+    reduced as the partial programs do. They are stored apart and multiplied
+    here, as there, so the softmax rounds alike."""
+    tile_layout: gl.constexpr = gl.BlockedLayout(
+        [BLOCK_ROWS, COLUMN_WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
+    )
+    row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
+    pairs = chunk * COLUMN_PAIRS + gl.arange(
+        0, COLUMN_PAIRS, layout=gl.SliceLayout(0, tile_layout)
+    )
+    words = _snapshot_tile(
+        block_residual,
+        token * (stride_block_t // 2) + pairs,
+        pairs < H // 2,
+        stride_block_n,
+        NUM_BLOCKS,
+        BLOCK_ROWS,
+        tile_layout,
+    )
+    rows = gl.arange(0, BLOCK_ROWS, layout=row_layout)
+    valid = rows < NUM_BLOCKS
+    score_offsets = rows * STRIDE_SCORE_BLOCK + token
+    dots_a = cdna5.buffer_load(scores, score_offsets, mask=valid, other=0.0)
+    dots_b = cdna5.buffer_load(
+        scores, score_offsets + STRIDE_SCORE_KIND, mask=valid, other=0.0
+    )
+    inverse_rms = cdna5.buffer_load(
+        scores, score_offsets + 2 * STRIDE_SCORE_KIND, mask=valid, other=0.0
+    )
+    even, odd = _unpack(words)
+    element_layout: gl.constexpr = gl.BlockedLayout(
+        [2 * COLUMN_WORDS], [32], [NUM_WARPS], [0]
+    )
+    elements = chunk * (2 * COLUMN_PAIRS) + gl.arange(
+        0, 2 * COLUMN_PAIRS, layout=element_layout
+    )
+    offsets = token * H + elements
+    mask = elements < H
+    _store_column_partial(
+        gl.where(valid, dots_a * inverse_rms, -float("inf")),
+        even,
+        odd,
+        max_a,
+        sum_a,
+        accumulator_a,
+        token,
+        chunk,
+        offsets,
+        mask,
+    )
+    _store_column_partial(
+        gl.where(valid, dots_b * inverse_rms, -float("inf")),
+        even,
+        odd,
+        max_b,
+        sum_b,
+        accumulator_b,
+        token,
+        chunk,
+        offsets,
+        mask,
+    )
+
+
+@gluon.jit
+def _snapshot_scores(
+    block_residual,
+    score_weight_a,
+    score_weight_b,
+    scores,
+    eps,
+    token,
+    block,
+    stride_block_t: gl.constexpr,
+    stride_block_n,
+    STRIDE_SCORE_KIND: gl.constexpr,
+    STRIDE_SCORE_BLOCK: gl.constexpr,
+    H: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """One snapshot row's dots with two score vectors and its inverse RMS,
+    reduced in the partial programs' tile at this warp count, which fixes
+    every row's reduction tree: ``_column_partials``' inputs, bit for bit."""
+    tile_layout: gl.constexpr = gl.BlockedLayout(
+        [1, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
+    )
+    pairs = gl.arange(0, _BLOCK_P, layout=gl.SliceLayout(0, tile_layout))
+    pair_mask = pairs < H // 2
+    words = _snapshot_tile(
+        block_residual + block.to(gl.int64) * stride_block_n,
+        token * (stride_block_t // 2) + pairs,
+        pair_mask,
+        stride_block_n,
+        1,
+        1,
+        tile_layout,
+    )
+    a_even, a_odd = _load_pairs(score_weight_a, pairs, pair_mask)
+    b_even, b_odd = _load_pairs(score_weight_b, pairs, pair_mask)
+    even, odd = _unpack(words)
+    a_even = gl.expand_dims(a_even, 0)
+    a_odd = gl.expand_dims(a_odd, 0)
+    b_even = gl.expand_dims(b_even, 0)
+    b_odd = gl.expand_dims(b_odd, 0)
+    square_sums, dots_a, dots_b = gl.reduce(
+        (
+            even * even + odd * odd,
+            even * a_even + odd * a_odd,
+            even * b_even + odd * b_odd,
+        ),
+        1,
+        _add_triple,
+    )
+    inverse_rms = gl.rsqrt(square_sums * (1.0 / H) + eps)
+    offsets = (
+        block * STRIDE_SCORE_BLOCK
+        + token
+        + gl.arange(0, 1, layout=gl.SliceLayout(1, tile_layout))
+    )
+    gl.store(scores + offsets, dots_a)
+    gl.store(scores + STRIDE_SCORE_KIND + offsets, dots_b)
+    gl.store(scores + 2 * STRIDE_SCORE_KIND + offsets, inverse_rms)
 
 
 @gluon.jit
@@ -817,6 +997,10 @@ def gluon_attn_res_partial_dual_gfx1250(
     output,
     combine_eps,
     output_eps,
+    scores,
+    next_score_weight_a,
+    next_score_weight_b,
+    next_scores,
     stride_block_t: gl.constexpr,
     stride_block_n: tl.int64,
     stride_prefix_t: gl.constexpr,
@@ -827,6 +1011,11 @@ def gluon_attn_res_partial_dual_gfx1250(
     NUM_WARPS: gl.constexpr,
     COMBINE: gl.constexpr,
     SPLIT_COMBINE: gl.constexpr = False,
+    COLUMN_PAIRS: gl.constexpr = 0,
+    COLUMN_WORDS: gl.constexpr = 0,
+    NEXT_SCORES: gl.constexpr = False,
+    STRIDE_SCORE_KIND: gl.constexpr = 0,
+    STRIDE_SCORE_BLOCK: gl.constexpr = 0,
 ):
     # Both block-side softmax partials of one token in the forward kernel's
     # tile: every snapshot load issues up front, one reduction yields each
@@ -839,7 +1028,12 @@ def gluon_attn_res_partial_dual_gfx1250(
     # snapshots', so it finishes while they are in flight, and the barrier
     # keeps the partial stores behind every wave's reads. SPLIT_COMBINE (a
     # combine partial in neither side's buffers) gives the combines the
-    # grid's second half instead, beside the sweeps.
+    # programs after the sweeps instead, beside them.
+    #
+    # With SPLIT_COMBINE, COLUMN_PAIRS > 0 replaces each token's sweep by
+    # programs over that many pair columns that take the snapshot scores from
+    # ``scores``, and NEXT_SCORES adds a program per token and snapshot after
+    # the combines that stores the scores for ``next_score_weight_a/b``.
     token = gl.program_id(0)
     tile_layout: gl.constexpr = gl.BlockedLayout(
         [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
@@ -848,10 +1042,36 @@ def gluon_attn_res_partial_dual_gfx1250(
     row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
     pairs = gl.arange(0, _BLOCK_P, layout=pair_layout)
     pair_mask = pairs < H // 2
+    CHUNKS: gl.constexpr = (
+        (H // 2 + COLUMN_PAIRS - 1) // COLUMN_PAIRS if COLUMN_PAIRS > 0 else 1
+    )
+    gl.static_assert(
+        COLUMN_PAIRS == 0 or SPLIT_COMBINE, "column programs need split combines"
+    )
+    gl.static_assert(not NEXT_SCORES or SPLIT_COMBINE, "scores follow the combines")
     if SPLIT_COMBINE:
-        tokens = gl.num_programs(0) // 2
-        if token >= tokens:
-            combine_token = token - tokens
+        tokens = gl.num_programs(0) // (CHUNKS + 1 + (NUM_BLOCKS if NEXT_SCORES else 0))
+        if NEXT_SCORES:
+            if token >= tokens * (CHUNKS + 1):
+                row = token - tokens * (CHUNKS + 1)
+                _snapshot_scores(
+                    block_residual,
+                    next_score_weight_a,
+                    next_score_weight_b,
+                    next_scores,
+                    eps,
+                    row // NUM_BLOCKS,
+                    row % NUM_BLOCKS,
+                    stride_block_t,
+                    stride_block_n,
+                    STRIDE_SCORE_KIND,
+                    STRIDE_SCORE_BLOCK,
+                    H,
+                    NUM_WARPS,
+                )
+                return
+        if token >= tokens * CHUNKS:
+            combine_token = token - tokens * CHUNKS
             (
                 prefix_words,
                 combine_partial,
@@ -890,6 +1110,30 @@ def gluon_attn_res_partial_dual_gfx1250(
                 H,
             )
             return
+    if COLUMN_PAIRS > 0:
+        _column_partials(
+            block_residual,
+            scores,
+            max_a,
+            sum_a,
+            accumulator_a,
+            max_b,
+            sum_b,
+            accumulator_b,
+            token // CHUNKS,
+            token % CHUNKS,
+            stride_block_t,
+            stride_block_n,
+            STRIDE_SCORE_KIND,
+            STRIDE_SCORE_BLOCK,
+            H,
+            NUM_BLOCKS,
+            BLOCK_ROWS,
+            COLUMN_PAIRS,
+            COLUMN_WORDS,
+            NUM_WARPS,
+        )
+        return
     if COMBINE and not SPLIT_COMBINE:
         (
             prefix_words,
@@ -1046,7 +1290,8 @@ def attn_res_partial_dual_gfx1250(
             accumulator.zero_()
         return
     num_warps = _partial_num_warps(tokens, num_blocks)
-    # Without COMBINE the combine operands are never read.
+    # Without COMBINE the combine operands are never read, nor the scores
+    # without COLUMN_PAIRS or NEXT_SCORES.
     gluon_attn_res_partial_dual_gfx1250[(tokens,)](
         blocks,
         score_weight_a,
@@ -1061,6 +1306,10 @@ def attn_res_partial_dual_gfx1250(
         blocks,
         1.0,
         1.0,
+        scratch_a[0],
+        score_weight_a,
+        score_weight_a,
+        scratch_a[0],
         stride_block_t=blocks.stride(1),
         stride_block_n=blocks.stride(0),
         stride_prefix_t=0,
@@ -1088,6 +1337,8 @@ def attn_res_combine_partial_dual_gfx1250(
     eps: float,
     scratch_a: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     scratch_b: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    scores: torch.Tensor | None = None,
+    next_scores: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """``attnres_combine`` and then ``attn_res_partial_dual_gfx1250`` in one
     launch.
@@ -1099,6 +1350,13 @@ def attn_res_combine_partial_dual_gfx1250(
     runs on a workgroup of its own beside the token's partials, with the same
     results.
 
+    Where :func:`attn_res_column_partials_serve` holds and the combine has
+    programs of its own, the partials can split each token's columns over
+    many programs instead, given every snapshot's score dots and inverse RMS:
+    ``next_scores`` stores them for another pair of score vectors over the
+    same snapshots, and a later launch at the same size takes them as
+    ``scores``, with the same partials as without them.
+
     Args:
         prefix: BF16 residual rows ``[T, H]``.
         combine_weight: The combine's ``rms_weight * res_weight``, BF16 ``[H]``.
@@ -1109,6 +1367,12 @@ def attn_res_combine_partial_dual_gfx1250(
         output: Contiguous BF16 ``[T, H]`` destination.
         blocks, score_weight_a, score_weight_b, eps, scratch_a, scratch_b:
             As for ``attn_res_partial_dual_gfx1250``; at least one snapshot.
+        scores: FP32 ``[3, KB, T]`` (side A's dots, side B's dots, inverse
+            RMS) for ``score_weight_a``/``score_weight_b`` over ``blocks``,
+            from an earlier launch's ``next_scores``.
+        next_scores: ``(score_weight_a, score_weight_b, scores)`` of a later
+            launch over ``blocks``: BF16 ``[H]`` vectors and the FP32
+            ``[3, KB, T]`` destination of their scores.
 
     Returns:
         ``output``.
@@ -1161,7 +1425,35 @@ def attn_res_combine_partial_dual_gfx1250(
         for read in combine_scratch
         for written in (*scratch_a, *scratch_b)
     )
-    gluon_attn_res_partial_dual_gfx1250[(2 * tokens if split else tokens,)](
+    next_weight_a, next_weight_b, next_out = (
+        (score_weight_a, score_weight_b, None) if next_scores is None else next_scores
+    )
+    score_views = [t for t in (scores, next_out) if t is not None]
+    if score_views:
+        if not split or not attn_res_column_partials_serve(tokens, num_blocks):
+            raise ValueError(
+                "gfx1250 AttnRes column partials need combines apart from "
+                "the partials, at a size attn_res_column_partials_serve takes"
+            )
+        _check_partial_inputs(blocks, next_weight_a, next_weight_b)
+        if any(
+            t.dtype != torch.float32
+            or t.shape != (3, num_blocks, tokens)
+            or t.stride(2) != 1
+            or t.stride()[:2] != score_views[0].stride()[:2]
+            for t in score_views
+        ):
+            raise ValueError(
+                "gfx1250 AttnRes scores must be FP32 [3, KB, T] views with "
+                "contiguous tokens and one layout"
+            )
+    column_pairs, column_words = (
+        _COLUMN_TILES[num_warps] if scores is not None else (0, 0)
+    )
+    grid = tokens * _programs_per_token(
+        hidden, num_blocks, column_pairs, split, next_out is not None
+    )
+    gluon_attn_res_partial_dual_gfx1250[(grid,)](
         blocks,
         score_weight_a,
         score_weight_b,
@@ -1175,6 +1467,10 @@ def attn_res_combine_partial_dual_gfx1250(
         output,
         float(combine_eps),
         float(output_eps),
+        scratch_a[0] if scores is None else scores,
+        next_weight_a,
+        next_weight_b,
+        scratch_a[0] if next_out is None else next_out,
         stride_block_t=blocks.stride(1),
         stride_block_n=blocks.stride(0),
         stride_prefix_t=prefix.stride(0),
@@ -1185,9 +1481,48 @@ def attn_res_combine_partial_dual_gfx1250(
         NUM_WARPS=num_warps,
         COMBINE=True,
         SPLIT_COMBINE=split,
+        COLUMN_PAIRS=column_pairs,
+        COLUMN_WORDS=column_words,
+        NEXT_SCORES=next_out is not None,
+        STRIDE_SCORE_KIND=score_views[0].stride(0) if score_views else 0,
+        STRIDE_SCORE_BLOCK=score_views[0].stride(1) if score_views else 0,
         num_warps=num_warps,
     )
     return output
+
+
+# Pair columns per column-partial program and words per lane, by the
+# combined launch's warp count. With one word per lane the accumulators
+# round differently from the sweep's four-word lanes.
+_COLUMN_TILES = {4: (512, 4), 8: (512, 2)}
+_COLUMN_MAX_TOKENS = 32
+
+
+def attn_res_column_partials_serve(tokens: int, num_blocks: int) -> bool:
+    """Whether ``attn_res_combine_partial_dual_gfx1250`` takes and stores
+    snapshot scores for column partials at this size.
+
+    A snapshot score is a row reduction whose order follows the launch's
+    warp count, which follows the snapshot count, so the scores a launch
+    stores serve a later launch over the same snapshots. One snapshot's
+    sixteen-warp launch already runs at the combines' pace.
+    """
+    return (
+        0 < tokens <= _COLUMN_MAX_TOKENS
+        and 1 <= num_blocks <= 11
+        and _combine_partial_num_warps(num_blocks) in _COLUMN_TILES
+    )
+
+
+def _programs_per_token(
+    hidden: int, num_blocks: int, column_pairs: int, split: bool, next_scores: bool
+) -> int:
+    """A token's programs in a dual-partial launch: its sweep (or column
+    chunks), then its combine and its snapshot score programs."""
+    sweeps = (hidden // 2 + column_pairs - 1) // column_pairs if column_pairs else 1
+    if not split:
+        return sweeps
+    return sweeps + 1 + (num_blocks if next_scores else 0)
 
 
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -1262,6 +1597,7 @@ def _combine_partial_num_warps(num_blocks: int) -> int:
 
 
 __all__ = [
+    "attn_res_column_partials_serve",
     "attn_res_combine_partial_dual_gfx1250",
     "attn_res_partial_dual_gfx1250",
     "attn_res_rmsnorm_gfx1250",
