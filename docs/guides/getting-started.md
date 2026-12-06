@@ -10,7 +10,7 @@ Prepare the resources required by your installation path:
 - For CUDA nightly wheels, use an NVIDIA GPU host with CUDA 13. For ROCm
   nightly wheels, use a ROCm 7.2 GPU host on Linux x86_64.
 - Use an activated Python 3.11–3.13 environment for nightly wheels, or an
-  activated Python 3.11 environment for a source installation.
+  activated Python 3.11 or later environment for a source installation.
 - If you use the runner container, install Docker with GPU support and provide
   enough shared memory for model serving.
 - If you build the engine from source, install Rust, CMake, and the OpenSSL
@@ -161,7 +161,7 @@ For H100/H200 with CUDA Toolkit 12.9, follow the
 procedure.
 
 For the default runner environment, install the packages from a checkout in an
-activated Python 3.11 environment:
+activated Python 3.11 or later environment:
 
 1. Clone the repository and change to its root directory:
 

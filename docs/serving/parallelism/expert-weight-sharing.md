@@ -138,8 +138,8 @@ staging pools; if startup runs out of memory there, lower
 
 ## Check feature support
 
-DWDP supports local Device and Host L2 caches and auto/safetensors checkpoint
-loading. K3 DWDP supports memory-saver sleep/wake with
+DWDP supports local Device and Host L2 caches and `auto`, `safetensors`, or
+`dummy` checkpoint loading. K3 DWDP supports memory-saver sleep/wake with
 `--weight-memory-policy cpu_backup`; the `discard` policy is unsupported.
 Shared L3 cache control and online expert rebalancing are unsupported: L3
 flushes coordinate across DP ranks, and rebalancing changes immutable expert

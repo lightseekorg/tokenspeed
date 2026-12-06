@@ -14,7 +14,6 @@ Before you start, complete the following setup:
   [Getting started](../guides/getting-started.md).
 - Make the `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` checkpoint
   available to the server.
-- Use a single-worker deployment (`--world-size 1`).
 
 ## Model architecture and cache settings
 
