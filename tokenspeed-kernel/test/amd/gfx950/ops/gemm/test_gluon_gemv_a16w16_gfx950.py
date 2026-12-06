@@ -509,3 +509,33 @@ def test_selection_leaves_rows_past_the_last_measured_win_to_the_default():
             m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
         )
         assert (selected is registered_gemv) is expected, m
+
+
+# Qwen3.8-27B TP1 shapes whose tuned hipBLASLt solutions beat the GEMV from
+# the given row count through 16 rows: MLP gate-up, GDN in_proj, MLP down and
+# attention QKV.
+_TUNED_DEFAULT_FROM = {
+    (34816, 5120): 11,
+    (16480, 5120): 5,
+    (5120, 17408): 12,
+    (14336, 5120): 13,
+}
+
+
+@pytest.mark.parametrize("n, k", list(_TUNED_DEFAULT_FROM))
+def test_selection_leaves_rows_with_a_faster_tuned_default(n, k):
+    from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
+
+    path = tuning.find_hipblaslt_tuned_file("gfx950:sramecc+:xnack-")
+    with open(path) as f:
+        tuned = {line.split(",")[1] for line in f if not line.startswith("Validator")}
+    first = _TUNED_DEFAULT_FROM[(n, k)]
+    for m in range(5, 17):
+        selected = _select_mv(
+            m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
+        )
+        assert (selected is registered_gemv) is (m < first), m
+        if m >= first:
+            # The default these rows fall to has a tuned solution to load.
+            assert selected.__name__ == "torch_decode_gemv", m
+            assert f"tn_{n}_{m}_{k}_ld_{k}_{k}_{n}" in tuned, m
