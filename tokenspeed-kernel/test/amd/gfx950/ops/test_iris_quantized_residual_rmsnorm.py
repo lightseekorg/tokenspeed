@@ -21,9 +21,10 @@
 """Quantized two-shot all-reduce + residual RMSNorm: bitwise against a
 reference of its documented arithmetic, across row counts on reused
 mailboxes, beside another collective, in graph replay under rank skew, with
-the FP8 norm-output epilogue, without recompiling for new row counts, and
-with flags left 2^31 launches behind; on real ranks and on mock ranks sharing
-one GPU."""
+the FP8 norm-output epilogue, with the MoE finalize folded into the read of
+the partial (bitwise the separate finalize), without recompiling for new row
+counts, and with flags left 2^31 launches behind; on real ranks and on mock
+ranks sharing one GPU."""
 
 import socket
 import traceback
@@ -129,9 +130,10 @@ def _assert_fp8_matches_quantizer(norm_out, codes, scales):
 
 
 # Formats and groups on real ranks; widths whose chunk is 2048 (GLM-5) and
-# 1024 (DeepSeek's 7168).
+# 1024 (DeepSeek's 7168). The capacity gives a program more than one slot to
+# send, so launches near it split senders from normalizers.
 CASES = (("int8", 32, 6144), ("fp8", 128, 6144), ("fp8", 32, 7168))
-MAX_ROWS = 1024
+MAX_ROWS = 2048
 
 
 def _worker(rank, world_size, port, error_dict):
@@ -240,6 +242,11 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
     _assert_matches(out, partials, residual, weight, fmt, group)
     _assert_fp8_matches_quantizer(out[0], codes, scales)
 
+    # The MoE finalize folded into the read of the partial: bitwise the
+    # separate finalize followed by run, with and without a shared expert and
+    # the FP8 epilogue, at a new row count each.
+    _check_moe_combine(state, rank, world_size, device, width, weight)
+
     # New row counts, with and without the epilogue, compile nothing: the
     # row count is a runtime argument.
     with assert_no_triton_compile(iris_quantized_residual_rmsnorm):
@@ -294,6 +301,87 @@ def _check_flags_2_31_launches_behind(rank, world_size, device):
     dist.barrier()
 
 
+def _moe_routes(rows, width, top_k, with_shared, seed, device):
+    """One rank's deferred MoE routes: heavy-tailed route rows, a dropped
+    (all-zero) route per 7 rows, FP32 weights, optional shared rows."""
+    g = torch.Generator(device=device).manual_seed(seed)
+    routes = torch.randn(rows * top_k, width, device=device, generator=g)
+    routes *= torch.exp(torch.randn(width, device=device, generator=g))
+    routes = routes.bfloat16()
+    routes.view(rows, top_k, width)[::7, top_k - 1] = 0
+    weights = torch.rand(rows, top_k, device=device, generator=g)
+    shared = None
+    if with_shared:
+        shared = torch.randn(rows, width, device=device, generator=g).bfloat16()
+    return routes, weights, shared
+
+
+def _check_moe_combine(state, rank, world_size, device, width, weight):
+    from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
+    from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
+        iris_quantized_residual_rmsnorm,
+    )
+    from utils import assert_no_triton_compile
+
+    for rows, top_k, with_shared, fp8 in (
+        (MAX_ROWS, 8, True, True),
+        (301, 8, False, False),
+        (5, 2, True, False),
+    ):
+        routes, route_weights, shared = _moe_routes(
+            rows, width, top_k, with_shared, 31 * rows + rank, device
+        )
+        residual = torch.randn(rows, width, device=device).bfloat16()
+        dist.broadcast(residual, 0)
+        outputs = {}
+        for name in ("separate", "folded"):
+            codes = scales = None
+            if fp8:
+                codes = torch.empty(
+                    rows, width, device=device, dtype=torch.float8_e4m3fn
+                )
+                scales = torch.empty(rows, width // 128, device=device)
+            if name == "separate":
+                partial = moe_finalize_add_shared(
+                    routes, None, route_weights, shared, width
+                )
+                out = state.run(
+                    partial,
+                    residual,
+                    weight,
+                    EPS,
+                    fp8_out=codes,
+                    fp8_scales_out=scales,
+                )
+            else:
+                out = state.run_moe_combine(
+                    routes,
+                    route_weights,
+                    shared,
+                    residual,
+                    weight,
+                    EPS,
+                    fp8_out=codes,
+                    fp8_scales_out=scales,
+                )
+            outputs[name] = (*out, codes, scales)
+        for want, got in zip(outputs["separate"], outputs["folded"]):
+            if want is None:
+                assert got is None
+            elif want.dtype == torch.float8_e4m3fn:
+                assert torch.equal(want.view(torch.uint8), got.view(torch.uint8))
+            else:
+                assert torch.equal(want, got)
+    # A new row count of a known route shape (the 301-row case's) compiles
+    # nothing.
+    routes, route_weights, shared = _moe_routes(77, width, 8, False, rank, device)
+    residual = torch.randn(77, width, device=device).bfloat16()
+    with assert_no_triton_compile(iris_quantized_residual_rmsnorm):
+        state.run_moe_combine(routes, route_weights, shared, residual, weight, EPS)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_quantized_residual_rmsnorm_matches_the_reference(world_size):
     if world_size > torch.cuda.device_count():
@@ -344,6 +432,7 @@ class _MockPeers:
 def _check_on_one_gpu(world_size):
     """Mock ranks on one GPU, one stream each; few programs per rank, so
     every rank's launch is resident beside the others it waits for."""
+    from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
     )
@@ -377,6 +466,28 @@ def _check_on_one_gpu(world_size):
             torch.cuda.synchronize()
             for out in outputs:
                 _assert_matches(out, partials, residual, weight, fmt, group)
+        # The folded MoE finalize: each rank's partial is the finalize of
+        # its routes.
+        rows = 37
+        routes = [
+            _moe_routes(rows, width, 3, True, 100 + rank, device)
+            for rank in range(world_size)
+        ]
+        partials = [
+            moe_finalize_add_shared(route_rows, None, route_weights, shared, width)
+            for route_rows, route_weights, shared in routes
+        ]
+        residual = torch.randn(rows, width, device=device).bfloat16()
+        torch.cuda.synchronize()
+        outputs = []
+        for rank in range(world_size):
+            with torch.cuda.stream(streams[rank]):
+                outputs.append(
+                    states[rank].run_moe_combine(*routes[rank], residual, weight, EPS)
+                )
+        torch.cuda.synchronize()
+        for out in outputs:
+            _assert_matches(out, partials, residual, weight, fmt, group)
 
 
 def _one_gpu_worker(world_size, error_dict):

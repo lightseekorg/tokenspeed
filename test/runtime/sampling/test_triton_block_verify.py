@@ -139,6 +139,7 @@ def _config(device: str) -> SamplingBackendConfig:
         vocab_size=VOCAB,
         device=device,
         spec_reject_draft_prob_threshold=THRESHOLD,
+        enable_packed_verify=False,
     )
 
 

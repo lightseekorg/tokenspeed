@@ -301,6 +301,68 @@ TEST_P(PeerPrefillProgressTest, HostFetchOverlapsResidentWithoutConsumingItsDevi
     EXPECT_EQ(completed, (std::vector<std::string>{"A", "B"}));
 }
 
+void LandPeerPrefixBesideResident(Scheduler& reader, std::vector<std::int32_t> peer_tokens) {
+    reader.SubmitRequests({{.request_id = "resident", .tokens = MakeAlignedTokens(24, kP)},
+                           {.request_id = "peer", .peer_holder = "holder", .tokens = std::move(peer_tokens)}});
+    Send(reader, pd::BootstrappedEvent{"resident"});
+    Send(reader, pd::BootstrappedEvent{"peer"});
+
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    Send(reader, forward::ExtendResult{"resident", {}});
+    Send(reader, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 12});
+    const auto fetching = Plan(reader);
+    ASSERT_EQ(fetching.peer_fetches.size(), 1u);
+    Send(reader, forward::ExtendResult{"resident", {}});
+    Send(reader, cache::PeerFetchDone{.request_id = "peer", .num_tokens = 12, .lease = fetching.peer_fetches[0].lease});
+}
+
+TEST_P(PeerPrefillProgressTest, AConfirmedHostSuffixCompletesBesideTheYieldingResident) {
+    auto cfg = Config(64);
+    cfg.max_scheduled_tokens = 8;
+    cfg.prefill_chunk_yield_tokens = 4;
+    Scheduler reader{cfg};
+    ASSERT_NO_FATAL_FAILURE(LandPeerPrefixBesideResident(reader, MakeAlignedTokens(7, kP, 100)));
+
+    const auto carried = Plan(reader);
+    const auto* batch = FindForwardBatch(carried);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"peer", "resident"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 6}));
+    EXPECT_EQ(batch->extend_prefix_lens.front(), 12);
+    EXPECT_FALSE(CacheOpIds<LoadBackBatch>(carried).empty());
+}
+
+TEST_P(PeerPrefillProgressTest, AConfirmedHostPrefixYieldsBudgetBeforeAdmissionChecksTheJunction) {
+    auto cfg = Config(64);
+    cfg.max_scheduled_tokens = 8;
+    cfg.prefill_chunk_yield_tokens = 4;
+    Scheduler reader{cfg};
+
+    // Publish 14 shared KV tokens. The seed's final State belongs to its own last page.
+    auto peer_tokens = MakeAlignedTokens(8, kP, 100);
+    auto seed_tokens = peer_tokens;
+    seed_tokens[14] += 1000;
+    reader.SubmitRequests({{.request_id = "seed", .tokens = std::move(seed_tokens)}});
+    Send(reader, pd::BootstrappedEvent{"seed"});
+    Plan(reader);
+    Send(reader, forward::ExtendResult{"seed", {}});
+    Plan(reader);
+    Send(reader, forward::ExtendResult{"seed", {17}});
+    const auto handoff = Plan(reader);
+    ASSERT_TRUE(handoff.remote_decode);
+    Send(reader, pd::SucceededEvent{"seed"});
+
+    // The landing at 12 leaves four tokens. Exact admission sees the KV junction at 14.
+    ASSERT_NO_FATAL_FAILURE(LandPeerPrefixBesideResident(reader, std::move(peer_tokens)));
+    const auto plan = Plan(reader);
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{4}));
+}
+
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
                          ::testing::Values(PrefillSchedulingPolicyKind::kFifo,
                                            PrefillSchedulingPolicyKind::kShortPrefillFirst));

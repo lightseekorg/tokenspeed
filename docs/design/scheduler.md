@@ -1,20 +1,22 @@
-# Scheduler: admission, retraction and restore
+<a id="scheduler-admission-retraction-and-restore"></a>
+# Scheduler: admission, retraction, and restore
 
 The C++ scheduler (`tokenspeed-scheduler/`) decides, once per round, what each
 engine does next. This document covers one axis of that: **at what granularity
 KV capacity is admitted**, what happens when admission fails, and how a
 retracted request comes back — per engine role.
 
-Companion documents: `event-loop.md` (the control/data plane split that
-consumes these plans), `cache-concepts.md` (the vocabulary below —
-prefix granularity, cache groups, LCM blocks).
+For the control plane and data plane split that consumes these plans, see
+[Event loop: design principles](event-loop.md). For the vocabulary used here—
+prefix granularity, cache groups, and LCM blocks—see
+[Cache concepts: prefix matching vs. storage](cache-concepts.md).
 
 ## Request slots and active decode capacity
 
-The rank-local max_batch_size bounds model forwards and, on a D role, active
-decode permits. The separate max_resident_requests bounds the shared request pool.
-On a D role, disaggregation-decode-extra-slots adds resident rows without
-enlarging model batches. RemotePrefilling and a PrefillDone waiting for its
+The rank-local `max_batch_size` bounds model forwards and, on a D role, active
+decode permits. The separate `max_resident_requests` bounds the shared request
+pool. On a D role, `disaggregation-decode-extra-slots` adds resident rows without
+enlarging model batches. `RemotePrefilling` and a `PrefillDone` waiting for its
 first decode hold a request row and KV pages but no execution permit. All
 these requests share one pool; extra rows are not a dedicated transfer pool.
 
@@ -73,6 +75,7 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   victim retracted before its first resumed forward emits no fold, preventing
   stale records from a prior owner overwriting its restored live block.
 
+<a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk
 
 An optional `--chunk-prefill-kv-size` also bounds the KV read by a local
@@ -96,7 +99,7 @@ carries what it computed since its previous admission — the prefix pages
 completed and its computed-token count — which the coordinator publishes
 and reclaims inside the same `Admit` (`AdvanceRequestProgress` in
 `scheduler/operations/progress.h` is the one place that hashes those pages
-and builds it; see [cache-concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)
+and builds it; see [Cache concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)
 for why publication rides with admission).
 
 **Only scheduler admission may grant Device cache pages to a request.**
@@ -149,7 +152,8 @@ State groups use the same checkpoint matcher and fixed two-slot layout as
 local hits. Retraction remains an exact image restore, never an L3 re-prefill.
 The D role probes Device and Host history and receives missing data from
 its peer.
-See [asynchronous L3](async-l3-cache.md) for lifetime and admission limits.
+For lifetime and admission limits, see
+[Asynchronous global L3 cache](async-l3-cache.md).
 
 **A shared L2 pool is asked before admission, never by it.** With
 `shared_l2_config` the rank's Host tier is the proxy of one Host L2 pool that
@@ -220,7 +224,7 @@ and restore admissions keep their existing paths.
 **What the probe may claim.** Before the first chunk, `matchPrefixAtAdmission`
 probes the prefix cache for the prompt's leading pages and for a published
 tail inside the page after them (`PrefixProber::ProbePromptPrefix`, see
-[cache-concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)):
+[Cache concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)):
 the hit boundary `T` is a token count, and `extend_prefix_lens` carries it
 as is. The probe is bounded
 in tokens, and the bound is the minimum of two rules: the configured replay
@@ -377,6 +381,7 @@ attention that reads them back proposes garbage. What P does *not* reserve is
 decode growth: no admission headroom, no overlap protection (§3.1). The
 capacity model (§1.4) states the same split.
 
+<a id="11-head-of-line-an-incomplete-prefill-holds-the-queue"></a>
 ### 1.1 Head-of-line: an incomplete prefill holds the queue
 
 Local prefill scheduling is selected once when Scheduler is constructed.
@@ -444,13 +449,19 @@ shares its forward with waiting bootstrapped prompts that fit whole: they
 fill the budget it leaves and, with `prefill_chunk_yield_tokens` N
 (`--prefill-chunk-yield-tokens`, opt-in), it first gives way to them. Once per
 round, `wholePromptsAfter` probes up to eight `Submitted` candidates (for a
-new prompt's chunk, only those behind it) the way admission would. A
-candidate qualifies when its first chunk could complete it: no eviction store
-pending on its prefix, no junction cut, no in-forward checkpoint spanned from
-inside a page, and — beside a resident chunk on a model with State groups,
-with prefix caching — no page shared with what that chunk's admission is
-about to publish (its probe would be stale). What it takes is counted past its hit, replay
-included: a 100k-token prompt with 1k uncached tokens takes 1k. With N > 0,
+new prompt's chunk, only those behind it). With chunk yield enabled, a
+candidate whose confirmed peer Host prefix is still held can use its published
+end to estimate the input tokens, replay included, when they fit the yield
+budget. Other candidates use prefix matching, which screens out a pending
+eviction store that would extend the prefix or a junction that would cut the
+first chunk short. Both estimates exclude a chunk that would span an in-forward
+checkpoint from inside a page. With State groups and prefix caching, both also
+exclude a candidate whose first missing KV page the resident is about to publish.
+After the holder's chunk, complete-only Device admission matches every carried
+prompt against the current cache and checks capacity. For a candidate sized
+from its published end, this is where pending stores and junctions can prevent
+it from running, leaving some of the yielded budget unused. A 100k-token prompt
+with 1k input tokens left, including replay, needs 1k tokens of budget. With N > 0,
 `carriedPrompts` keeps those of at most N tokens in FIFO order while together
 they fit N, the batch, the free request slots and, with `max_kv_page_num`, the
 page budget. The chunk then ends on the last page (with aligned State
@@ -540,6 +551,7 @@ short work beyond the front of a deep queue, but adds prefix-index lookup
 cost on each such round. Request hashes and keys are reused; cache matches are not
 cached across rounds because publication, eviction and transfers can change them.
 
+<a id="12-state-groups-two-slots-natural-checkpoints"></a>
 ### 1.2 State groups: two slots, natural checkpoints
 
 A State group (a recurrent layer's state, `AttnKind::kState`) keeps no
@@ -908,6 +920,7 @@ pair in place (`StateStep::kKeep`), copying the published slot 1 into a fresh
 block rather than claiming it — the resumed request writes it next — so a
 resumed request needs no checkpoint it did not already own (§4).
 
+<a id="13-bounded-replay"></a>
 ### 1.3 Bounded replay
 
 A sliding History group can be declared **replayable** (`CacheGroupConfig::
@@ -1011,6 +1024,7 @@ decode role computes no prompt rows, so
 alone; the landed tail is what the first decode steps read, with no
 regeneration anywhere.
 
+<a id="14-what-bounds-a-single-request"></a>
 ### 1.4 What bounds a single request
 
 The runtime's usable request length is the minimum of the model context and
@@ -1295,6 +1309,7 @@ checkpoint can be evicted to fund slot 1. Tests cover small pools that must
 reject an oversized request instead of accepting a request that can never
 produce a forward.
 
+<a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
 `maybeRetractForCapacity` fires when **no prefill made progress** this round
@@ -1703,6 +1718,7 @@ zero) and an `AdmissionFeedback` (`admission_failed`, `capacity_blocker`, the
 `capacity_blocked` list the grant may be redirected to), so it can report
 outcomes but never compose the batch.
 
+<a id="31-p--prefill-worker"></a>
 ### 3.1 P — prefill worker
 
 **Phases:** completed prompts out on `plan.remote_decode` (their pages stay
@@ -1865,6 +1881,7 @@ published or retracted from that state.
 **Restore: n/a.** Nothing on this role is ever `Retracted`, so the restore
 phase does not exist in its grammar; `Validate` refuses a snapshot pool on it.
 
+<a id="32-d--decode-worker"></a>
 ### 3.2 D — decode worker
 
 **Phases:**
@@ -1951,6 +1968,7 @@ decode engine whose attention layout cannot run an extend (head TP,
 `--attn-head-tp-size`; see `docs/serving/parallelism.md`) retracts and
 restores like any other.
 
+<a id="33-fused--one-engine-everything-local"></a>
 ### 3.3 Fused — one engine, everything local
 
 **Phases, mixed mode** (`enable_mixed_prefill_decode`): forced retraction
@@ -2084,6 +2102,7 @@ pool the rest. The fused role adds three shapes to what the P role sees:
   not pinned, the forward reuses them, so the copy cannot wait for a later
   plan.
 
+<a id="4-suspend-and-resume"></a>
 ## 4. Suspend and resume
 
 What the scheduler keeps across requests for retraction is **one integer**
@@ -2374,7 +2393,7 @@ row budget does not guarantee enough Host space. Rows and image storage
 must both fit; when no eligible image fits, capacity recovery uses the abort
 policy in §2.
 L3 addresses page-cyclic sharded groups through replica-stable
-object keys ([cache concepts](cache-concepts.md)).
+object keys ([Cache concepts](cache-concepts.md)).
 `debug_force_retraction_interval` (§2) is the only
 knob that chooses victims outside capacity pressure, and it is refused
 without a pool. Every diagnostic names the binding field and the server arg
@@ -2633,7 +2652,7 @@ Once the computed frontier reaches a reserved checkpoint,
 Publication moves those outputs into the published holder and registers their
 existing canonical identities. Natural prompt/end filtering is unchanged.
 Retention is a later decision under capacity pressure, using the Device
-LRU/GDS policy described in [cache-concepts](cache-concepts.md#hybrid-recovery-eviction).
+LRU/GDS policy described in [Cache concepts](cache-concepts.md#hybrid-recovery-eviction).
 Explicit demotion causes distinguish superseded retention hints from a peer
 handoff. A policy choice changes retention without adding another forward path
 or requesting different checkpoint targets.

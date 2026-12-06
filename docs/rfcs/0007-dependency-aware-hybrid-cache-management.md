@@ -6,21 +6,22 @@ Status: Draft
 
 Make a recoverable hybrid prefix the unit of retention policy. A checkpoint
 at token position T is useful only with its State components, attention
-history, partial KV tail, and required sliding window at that same position.
-Track these dependencies explicitly, and use them both when publishing a
-recovery point and when deciding which cached allocations can leave.
+history, partial key-value (KV) tail, and required sliding window at that same
+position. Track these dependencies explicitly, and use them both when
+publishing a recovery point and when deciding which cached allocations can
+leave.
 
 Add `--prefix-cache-evict-policy {lru,gds}`, with `lru` as the default.
-`lru` preserves the existing aged/retention ranking, segment selection,
-cascades, block minimization, Host allocation and write-back settlement.
-Default and explicit LRU must agree, and adding GDS must not change that
-baseline behavior.
+The least recently used (LRU) policy, selected by `lru`, preserves the existing
+aged/retention ranking, segment selection, cascades, block minimization, Host
+allocation, and write-back settlement. Default and explicit LRU must agree, and
+adding GDS must not change that baseline behavior.
 With Disk, both policies retain the separately implemented RFC 0006
-clean-before-dirty Host placement. `gds` implements a FlashStates-inspired GreedyDual-Size
-policy: rank recovery points by the recomputation they avoid per unit of
-capacity their removal actually releases in the pressured tier, with watermarks that age
-unused entries. Recompute that value when sharing or fallback dependencies
-change.
+clean-before-dirty Host placement. `gds` implements a FlashStates-inspired
+GreedyDual-Size (GDS) policy: rank recovery points by the recomputation they
+avoid per unit of capacity their removal actually releases in the pressured
+tier, with watermarks that age unused entries. Recompute that value when
+sharing or fallback dependencies change.
 
 The GDS implementation covers hybrid logical retention across Device and Host, existing
 natural checkpoints, the existing in-forward production path, L2
@@ -32,8 +33,8 @@ route discovery and valuation. Disk retains its existing LRU/retention policy;
 unallocated Disk space or a queued cleaning write is not a preservation
 guarantee. Separate logical
 selection from physical reclamation and write-back construction, within the
-existing scheduler, allocator, and execution path. The sections below specify
-the target architecture and required refactoring.
+existing scheduler, allocator, and execution path. The following sections
+specify the target architecture and required refactoring.
 
 ## Motivation
 
@@ -62,9 +63,10 @@ blocks without tracking recovery can discard the value those exports created.
 
 Host is an intended extension of the working cache: Device pressure should
 be able to preserve useful recovery points there. Disk extends recoverability
-further, but repeated SSD reads must not become a free substitute for memory
-residency in the valuation. Keep a positive Disk read penalty to discourage
-retaining points whose apparent savings depend on frequent, substantial Disk
+further, but repeated solid-state drive (SSD) reads must not become a free
+substitute for memory residency in the valuation. Keep a positive Disk read
+penalty to discourage retaining points whose apparent savings depend on
+frequent, substantial Disk
 reads, while allowing ordinary recovery through Host.
 
 ### Baseline behavior
@@ -88,10 +90,10 @@ TokenSpeed already provides important parts of this design:
 - [RFC 0006][disk-rfc] and its implementation are already in the baseline.
   BoundaryTree judges gaps across Device, Host, and Disk. Disk prefetch fills
   missing Host components through the ordinary Host-suffix matcher.
-  Cleaning queues follow write-back ACK order in the implementation; Host
-  victim selection does not yet implement RFC 0006's clean-before-dirty
-  invariant. GDS must close that gap rather than assume the invariant is
-  already enforced.
+  Cleaning queues follow write-back acknowledgment (ACK) order in the
+  implementation; Host victim selection does not yet implement RFC 0006's
+  clean-before-dirty invariant. GDS must close that gap rather than assume the
+  invariant is already enforced.
 
 That last mechanism is already more than independent block LRU. However,
 its candidate value is still recency/retention, and Device segment selection
@@ -105,7 +107,7 @@ is enabled.
 
 The design has four responsibilities: produce and publish exact checkpoints,
 establish their recovery dependencies, value their retention, and commit
-capacity changes under existing ownership rules. The flows below compare
+capacity changes under existing ownership rules. The following flows compare
 the baseline with GDS; default LRU keeps its existing planner and settlement.
 
 ```text
@@ -135,15 +137,19 @@ Physical placement may remove a copy while preserving recovery. Only the
 joint retention plan may authorize a Device/Host decision that loses a
 recovery point. Disk LRU and I/O invalidation remain independent sources of
 route loss and must notify the dependency index before its next decision.
+The following table connects each design question to its corresponding
+responsibility:
 
 | Question | Key design |
 | --- | --- |
-| When is a checkpoint produced and published? | 1. Separate execution and publication from cache retention. |
-| What makes a recovery point usable? | 2. Share one dependency model with prefix matching. |
-| Which point should survive pressure? | 3. Compare marginal recovery benefit per released capacity. |
-| How are those decisions applied across tiers? | 4. Plan placement jointly and commit under existing ownership rules. |
+| When is a checkpoint produced and published? | Separate execution and publication from cache retention. |
+| What makes a recovery point usable? | Share one dependency model with prefix matching. |
+| Which point should survive pressure? | Compare marginal recovery benefit per released capacity. |
+| How are those decisions applied across tiers? | Plan placement jointly and commit under existing ownership rules. |
 
-### 1. Separate checkpoint production from cache retention
+<a id="1-separate-checkpoint-production-from-cache-retention"></a>
+<a id="_1-separate-checkpoint-production-from-cache-retention"></a>
+### Separate checkpoint production from cache retention
 
 The first boundary is between paying to compute a checkpoint and deciding
 how long to cache it. An in-forward checkpoint shapes chunks, allocates
@@ -211,7 +217,9 @@ the same point is computed without changing what the cache retains. Once
 components are published, the next question is whether they form an
 executable recovery point.
 
-### 2. Use one dependency model for matching and eviction
+<a id="2-use-one-dependency-model-for-matching-and-eviction"></a>
+<a id="_2-use-one-dependency-model-for-matching-and-eviction"></a>
+### Use one dependency model for matching and eviction
 
 Published State is useful only with the attention data needed to resume
 at the same T. Conversely, several checkpoints can share most of that
@@ -225,7 +233,8 @@ using the same rules as prefix matching.
 Place a `RecoveryIndex` at the cache coordinator, reusing `CheckpointTree`
 lineage, canonical cache entries, and group geometry. Its identity is the
 namespace, prefix content, exact T, and checkpoint semantics, independent
-of request slots and physical locations.
+of request slots and physical locations. The following states distinguish
+the readiness and recoverability of each recovery point:
 
 | State | Meaning |
 | --- | --- |
@@ -245,8 +254,8 @@ The route follows the [Host-suffix rule][host-suffix]. At `T=p+t`, with p
 the full-page boundary, all attention groups share one split F. Required
 history below F comes from Device; required history from F to p comes from
 Host. A partial KV tail comes whole from one tier; each State group at T
-can independently use Device or Host. SWA windows and sinks can lower F,
-requiring additional Host history. A per-key union in
+can independently use Device or Host. Sliding-window attention (SWA) windows
+and sinks can lower F, requiring additional Host history. A per-key union in
 `Device / Host / Device` order does not establish a legal route.
 
 For Disk discovery, use the existing
@@ -290,7 +299,9 @@ shared ranges and route summaries persistently. Candidate coverage and
 selection are still built per pressure plan; a resident range index does
 not imply a persistent priority queue.
 
-### 3. Use one GDS comparison for retention admission and eviction
+<a id="3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
+<a id="_3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
+### Use one GDS comparison for retention admission and eviction
 
 Recency alone cannot express the cost of losing a checkpoint. Its value
 depends on the nearest surviving fallback; its capacity cost depends on
@@ -370,16 +381,18 @@ the estimate deterministic; local measured latency must not change decisions.
 
 Keep this positive penalty despite asynchronous prefetch. The requesting
 prompt waits for all owners before admission; overlapping the read with
-other work can hide latency but still consumes SSD bandwidth/IOPS, Host
-landing capacity and credits. Pricing every read as free encourages more
-Disk reliance until that overlap no longer holds. R prices recovery work and
+other work can hide latency but still consumes SSD bandwidth, I/O operations
+per second (IOPS), Host landing capacity, and credits. Pricing every read as
+free encourages more Disk reliance until that overlap no longer holds. R prices
+recovery work and
 contention risk, not the entire I/O duration on a request's critical path.
 Validate it under both low load and sustained read pressure.
 
 Memory-ready Device/Host routes have R=0: Host is an ordinary L2 recovery
-tier, so Host use alone incurs no Disk penalty. Leaving H2D unpriced is an
-explicit approximation even with layerwise overlap. Record actual Host-load
-duration and bytes to assess it; overlap does not establish zero overhead.
+tier, so Host use alone incurs no Disk penalty. Leaving Host-to-Device (H2D)
+transfer unpriced is an explicit approximation even with layerwise overlap.
+Record actual Host-load duration and bytes to assess it; overlap does not
+establish zero overhead.
 
 For an actual logical-loss candidate u in the current shadow S:
 
@@ -395,8 +408,8 @@ Evaluate `after` with u's proposed removal closure. A descendant State does
 not numerically depend on an ancestor State. If all R values are zero, the
 minimum is the nearest surviving ancestor and this reduces to the original
 formula. With Disk, a farther memory-ready point can be cheaper than a nearer
-Disk fallback: with the 1K cost units below, R6 needing a read of cost 3
-reaches R8 at cost `3+2=5`, while memory-ready R4 reaches it at cost 4.
+Disk fallback: with the 1K cost units in this example, R6 needing a read of
+cost 3 reaches R8 at cost `3+2=5`, while memory-ready R4 reaches it at cost 4.
 Include the cold route so an expensive read is never credited
 with more savings than recomputation. A structurally valid route can have
 zero estimated benefit; that is different from being broken. Guaranteed
@@ -444,8 +457,9 @@ Lambda. Ties retain the fresh point; with no competitor, use ordinary
 pressure selection. An actual resume ends unused freshness.
 
 Thus GDS chooses which recovery capability to forgo. Optional-copy rejection,
-duplicate removal and migration leave that capability intact. Design 4
-turns these decisions into physical changes under each demand's contract.
+duplicate removal, and migration leave that capability intact. The joint
+transaction turns these decisions into physical changes under each demand's
+contract.
 
 #### A concrete example
 
@@ -462,6 +476,9 @@ KV:     [B1 B2 B3 B4][B5 B6 B7 B8]
 State:             S4            S8
 recovery:          R4            R8
 ```
+
+The following table compares each candidate's fallback, released capacity,
+and score:
 
 | Candidate | Fallback | What removing it releases | Gain g | Size s | H |
 | --- | --- | --- | --- | --- | --- |
@@ -500,6 +517,8 @@ State:               S4     S6     S8
 recovery:            R4     R6     R8
 ```
 
+The following table compares the three recovery points before eviction:
+
 | Candidate | Fallback | What removing it releases | g | s | stamp | H |
 | --- | --- | --- | --- | --- | --- | --- |
 | R4 | 0 | S4 only | 4 | 1 | 2 | 6 |
@@ -519,7 +538,8 @@ usable, publication recreates R6 using the canonical cached B1-B6, so the
 retained KV footprint does not increase. Temporary forward allocations still
 follow ordinary admission. After the producer releases its output holds, the
 new R6 is a fresh candidate with initial stamp 2. Publication itself does not
-refresh R8's stamp or decide R6's retention under future pressure.
+refresh R8's stamp or decide R6's retention under future pressure. The
+following table shows how evicting and republishing R6 changes R8:
 
 | Effect on R8 | After evicting R6 | After publishing R6 again |
 | --- | --- | --- |
@@ -541,18 +561,20 @@ The examples show why publication and eviction both change other points'
 priorities. The remaining issue is to realize a chosen loss or migration
 without letting an independent tier decision invalidate another survivor.
 
-### 4. Commit Device and Host changes in one transaction
+<a id="4-commit-device-and-host-changes-in-one-transaction"></a>
+<a id="_4-commit-device-and-host-changes-in-one-transaction"></a>
+### Commit Device and Host changes in one transaction
 
 Device pressure can often preserve a point on Host; Host pressure can destroy
-a point whose other components remain on Device. Apply design 3's retention
+a point whose other components remain on Device. Apply the GDS retention
 decisions in one shared preview, then commit capacity and ownership changes.
 The L2 modes differ in the demand they authorize and the lifetime of their
 sources, not in how recovery dependencies are defined.
 
 #### Plan placement and logical loss together
 
-A joint plan overlays tentative residency on the index from design 2 and
-records:
+A joint plan overlays tentative residency on the recovery index and records
+the following sets:
 
 | Set | Purpose |
 | --- | --- |
@@ -626,14 +648,17 @@ has H_H=12 and cancelling A
 has H_H=14, both relieving two eligible units in the required bucket, choose
 B and reserve A. Commit `Lambda_D=max(old,4)` and `Lambda_H=max(old,12)`;
 A's migration adds no watermark update. The comparison never pits 4 against
-12 or 14. Fresh rejection follows design 3; a failed whole plan commits none
-of these changes.
+12 or 14. Fresh rejection follows the GDS admission rules; a failed whole plan
+commits none of these changes.
 
 #### Distinguish required capacity from optional copies
 
+The following table distinguishes the capacity and ownership contracts for
+each Host demand:
+
 | Host demand | Allowed capacity decisions | Ownership and completion |
 | --- | --- | --- |
-| Write-back preservation | Fund W_H through the joint plan, including Host logical losses or cancellation of a proposed migration. | Reserve all destinations and hold K_H before Device release; eviction D2H remains unpinned and stream-ordered before address reuse. |
+| Write-back preservation | Fund W_H through the joint plan, including Host logical losses or cancellation of a proposed migration. | Reserve all destinations and hold K_H before Device release; the eviction Device-to-Host (D2H) transfer remains unpinned and stream-ordered before address reuse. |
 | Write-through replication | Use free or safely reclaimable capacity only; skip copies that do not fit. | Keep Device sources pinned until ACK; each completed copy adds residency. Rejection does not reject the Device point or advance a watermark. |
 | Disk prefetch / peer Host landing | Fund required request demand through Host placement and eligible idle logical losses. It is neither fresh cache admission nor `cancel_H`. | The existing request/transfer ticket owns sources and landing capacity until completion or retirement. |
 
@@ -743,6 +768,8 @@ The following refactors implement the four design responsibilities above.
 They preserve the existing LRU planner, Host admission and write-back lifecycle.
 Shared production, publication and observation changes must preserve LRU
 behavior. The interfaces name responsibilities and may use existing adapters.
+The following table maps each current coupling or assumption to its required
+change:
 
 | Current coupling or assumption | Required change |
 | --- | --- |
@@ -785,11 +812,15 @@ outside prefix retention, and admission, restore, PD, overlap, speculation,
 and compaction continue through their established paths.
 
 Bound dependency-update work and selection metadata growth. If selection
-becomes incremental, preserve design 3's treatment of score decreases and
-design 4's transaction boundary. The agreed peer clock continues to control
+becomes incremental, preserve the GDS comparison's treatment of score decreases
+and the joint transaction boundary. The agreed peer clock continues to control
 lease deadlines.
 
 ### Configuration and scope
+
+The following examples show the policy values and explicit cost parameters.
+Use the calibration tools described in the following paragraph to replace `D`,
+`E`, `A`, and `B`:
 
 ```text
 --prefix-cache-evict-policy lru          # default: recency/retention ranking
@@ -823,7 +854,6 @@ replacement policy, or claim on future Disk capacity is introduced.
 Peer ownership and transfer protocols are unchanged; local Host landing
 capacity goes through the same dependency-aware retention interface.
 
-
 ## References
 
 The TokenSpeed implementation baseline is `0e6b107c3a5afa96e38038aec831965e4a5111ce`.
@@ -832,7 +862,7 @@ The FlashStates implementation baseline is
 the draft RFC supplies structure and protocol context, while current behavior
 is grounded in the implementation.
 
-- [FlashStates paper][paper];
+- [FlashStates paper][paper].
 - [RFC 0004: Sharing cached prefixes between engines][peer-rfc].
 - [RFC 0006: Disk tier][disk-rfc]; [Disk read/cleaning lifecycle][disk-manager];
   [storage reservation and Host-hit hook][storage-reservation]; [Disk behavior tests][disk-tests].
