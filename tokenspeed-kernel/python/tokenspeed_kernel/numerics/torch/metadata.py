@@ -132,3 +132,12 @@ def torch_prepare_decode_tables(
                 for src in (floored[target[2]], tables[g, :bs, : pages[g]])
             ],
         )
+        for _, target in copies:
+            if len(target) < 4 or target[3] is None:
+                continue
+            rows, causal_rows, k = target[3]
+            rows.view(bs, k).copy_(lengths.unsqueeze(1))
+            if causal_rows is not None:
+                steps = torch.arange(k, device=lengths.device, dtype=torch.int32)
+                causal = floored[target[2]].to(torch.int32).unsqueeze(1) + steps
+                causal_rows.view(bs, k).copy_((causal - (k - 1)).clamp_min(0))

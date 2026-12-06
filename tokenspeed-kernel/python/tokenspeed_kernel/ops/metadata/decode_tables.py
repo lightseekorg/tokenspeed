@@ -41,6 +41,8 @@ class _GroupBuffers(NamedTuple):
     leaf_table: torch.Tensor
     leaf_lengths: torch.Tensor
     leaf_strides: tuple[int, int, int]
+    leaf_rows: torch.Tensor
+    leaf_causal_rows: torch.Tensor
 
     # Triton's field-level contract also covers nested stride tuples and
     # changing source-view alignment; top-level JIT flags do not recurse.
@@ -51,6 +53,8 @@ class _GroupBuffers(NamedTuple):
         "leaf_table",
         "leaf_lengths",
         "leaf_strides",
+        "leaf_rows",
+        "leaf_causal_rows",
     )
 
 
@@ -86,6 +90,9 @@ def _decode_tables_kernel(
     PAGE_SIZES: tl.constexpr,
     FLOORS: tl.constexpr,
     COPIES: tl.constexpr,
+    ROWS: tl.constexpr,
+    ROWS_PAD: tl.constexpr,
+    CAUSAL_ROWS: tl.constexpr,
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -129,6 +136,23 @@ def _decode_tables_kernel(
                         + row * group_buffers.leaf_strides[2],
                         value,
                     )
+                    if ROWS[g] > 0:
+                        # expand_k_row_lengths over the length and its copy.
+                        token = tl.arange(0, ROWS_PAD[g])
+                        in_rows = token < ROWS[g]
+                        offsets = row * ROWS[g] + token
+                        tl.store(
+                            group_buffers.leaf_rows + offsets,
+                            length.to(group_buffers.leaf_rows.dtype.element_ty),
+                            in_rows,
+                        )
+                        if CAUSAL_ROWS[g]:
+                            causal = tl.maximum(value + token - (ROWS[g] - 1), 0)
+                            tl.store(
+                                group_buffers.leaf_causal_rows + offsets,
+                                causal.to(tl.int32),
+                                in_rows,
+                            )
                 for start in range(0, tokens_per_req, BLOCK):
                     step = start + tl.arange(0, BLOCK)
                     pos = tl.maximum(length - tokens_per_req + step, 0)
@@ -183,6 +207,11 @@ def prepare_decode_tables(
     Each target is None or a disjoint
     (length buffer, page table, length floor) tuple owned by its leaf. Destinations
     must not alias live sources or each other. Length floors <= 1 preserve the input.
+    A fourth element, None or ``(rows, causal_rows, k)``, also gets every
+    request's ``k`` per-token rows: ``rows`` (``[bs * k]`` contiguous int32 or
+    int64) the request's length, ``causal_rows`` (``[bs * k]`` contiguous int32,
+    or None) ``max(floored length + t - (k - 1), 0)``, as
+    ``expand_k_row_lengths`` writes them from the lengths and their copy.
     CUDA/ROCm and Ascend int32 page tables use the kernel registry.
     """
     if locations.dtype != torch.int64:
@@ -240,6 +269,10 @@ def triton_prepare_decode_tables(
     targets,
 ):
     """Portable implementation of :func:`prepare_decode_tables`."""
+    rows = tuple(_target_rows(target) for target in targets)
+    for target_rows in rows:
+        if target_rows is not None:
+            _check_target_rows(target_rows, lengths)
     groups = tuple(
         _GroupBuffers(
             source=source,
@@ -252,8 +285,14 @@ def triton_prepare_decode_tables(
                 if target is not None
                 else (0, 0, 0)
             ),
+            leaf_rows=lengths if target_rows is None else target_rows[0],
+            leaf_causal_rows=(
+                lengths
+                if target_rows is None or target_rows[1] is None
+                else target_rows[1]
+            ),
         )
-        for source, target in zip(sources, targets, strict=True)
+        for source, target, target_rows in zip(sources, targets, rows, strict=True)
     )
     _decode_tables_kernel[
         (lengths.numel(), len(ratios), triton.cdiv(tables.shape[2], 256))
@@ -273,9 +312,32 @@ def triton_prepare_decode_tables(
         PAGE_SIZES=page_sizes,
         FLOORS=tuple(t[2] if t is not None else 1 for t in targets),
         COPIES=tuple(t is not None for t in targets),
+        ROWS=tuple(0 if r is None else r[2] for r in rows),
+        ROWS_PAD=tuple(1 if r is None else triton.next_power_of_2(r[2]) for r in rows),
+        CAUSAL_ROWS=tuple(r is not None and r[1] is not None for r in rows),
         CAPACITY=tables.shape[2],
         BLOCK=256,
     )
+
+
+def _target_rows(target):
+    """A target's ``(rows, causal_rows, k)``, or None."""
+    return target[3] if target is not None and len(target) > 3 else None
+
+
+def _check_target_rows(target_rows, lengths: torch.Tensor) -> None:
+    rows, causal_rows, k = target_rows
+    count = lengths.numel() * k
+    if k < 1 or rows.numel() != count or not rows.is_contiguous():
+        raise ValueError(f"per-token rows must be {count} contiguous values")
+    if rows.dtype not in (torch.int32, torch.int64):
+        raise ValueError("per-token rows are int32 or int64")
+    if causal_rows is not None and (
+        causal_rows.numel() != count
+        or not causal_rows.is_contiguous()
+        or causal_rows.dtype != torch.int32
+    ):
+        raise ValueError(f"causal per-token rows must be {count} contiguous int32")
 
 
 if current_platform().is_npu:

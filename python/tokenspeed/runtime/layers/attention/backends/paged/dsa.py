@@ -366,6 +366,8 @@ class DSABackend(PagedAttentionBackend):
         self._dense_backend = self._make_dense_leaf(
             config, spec, platform, kernel_page_size
         )
+        # The per-bs metadata whose rows the router writes this refresh.
+        self._routed_rows = None
         self.kvp_group = tuple(config.kvp_group)
         self.kvp_rank = config.kvp_rank
         self.kvp_block_granularity: int | None = None
@@ -1308,6 +1310,8 @@ class DSABackend(PagedAttentionBackend):
             num_extends=num_extends,
             for_graph_replay=for_graph_replay,
         )
+        # Its own refresh writes its own rows.
+        self._routed_rows = None
         self._publish_decode_rows(bs, seq_lens)
 
     def decode_buffer_targets(
@@ -1322,6 +1326,21 @@ class DSABackend(PagedAttentionBackend):
     def decode_seq_lens_floor(self) -> int:
         return self._dense_backend.decode_seq_lens_floor
 
+    def decode_row_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor | None, int] | None:
+        # The rows of a bs exist once a refresh at that bs allocated them.
+        metadata = self._dense_backend._decode_views(bs)
+        rows = metadata._dsa_seq_lens_2d
+        k = self.spec_num_tokens
+        if rows is None or rows.shape[0] != bs * k:
+            return None
+        causal = metadata._dsa_kv_seq_lens
+        if causal is None and not self.is_draft and k > 1:
+            return None
+        self._routed_rows = metadata
+        return rows.view(-1), causal, k
+
     def publish_decode_metadata(
         self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
     ) -> None:
@@ -1335,7 +1354,17 @@ class DSABackend(PagedAttentionBackend):
         metadata, as ``refresh_decode_metadata`` and ``publish_decode_metadata``
         finish."""
         metadata = self.forward_decode_metadata
-        if metadata._dsa_seq_lens_2d is None:
+        routed, self._routed_rows = self._routed_rows is metadata, None
+        if routed:
+            # The router wrote the rows (decode_row_targets); refresh the plan.
+            dsa_plan(
+                seq_lens_2d=metadata._dsa_seq_lens_2d,
+                page_size=self.kernel_page_size,
+                out=metadata._dsa_plan,
+            )
+            if metadata._dsa_kv_seq_lens is None:
+                self._publish_kv_seq_lens(metadata, bs)
+        elif metadata._dsa_seq_lens_2d is None:
             # First refresh at a lazily-built bs (no capture ran): allocate the
             # per-token rows once on the dense leaf's per-bs view; later
             # refreshes (and the drafter's re-anchor) rewrite them in place.

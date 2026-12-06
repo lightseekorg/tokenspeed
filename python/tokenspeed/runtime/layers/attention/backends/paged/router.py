@@ -831,6 +831,7 @@ class CacheGroupRouter(AttentionBackend):
             block_tables,
             seq_lens,
             replay=for_graph_replay and actual_bs > 0,
+            publish=True,
         )
         # Draft refreshes after mixed rounds still publish only their decode tail.
         self._decode_request_offset = num_extends
@@ -859,12 +860,14 @@ class CacheGroupRouter(AttentionBackend):
         seq_lens: torch.Tensor,
         *,
         replay: bool = False,
+        publish: bool = False,
     ) -> dict:
         """Fill the stacks, the decode write window and the leaves' copy-only
         buffers for a decode step of ``actual_bs`` live requests (0: idle);
         returns each leaf's buffer targets (None for a leaf that refreshes
         itself). ``replay``: a live graph replay, as ``decode_buffer_targets``
-        takes it."""
+        takes it. ``publish``: the leaves with buffer targets publish next,
+        so their per-token rows (``decode_row_targets``) ride along too."""
         targets = {
             gid: leaf.decode_buffer_targets(bs, replay=replay)
             for gid, leaf in self.leaves.items()
@@ -876,7 +879,11 @@ class CacheGroupRouter(AttentionBackend):
             seq_lens,
             self._decode_tokens_per_req,
             targets={
-                gid: (*pair, self.leaves[gid].decode_seq_lens_floor)
+                gid: (
+                    *pair,
+                    self.leaves[gid].decode_seq_lens_floor,
+                    self.leaves[gid].decode_row_targets(bs) if publish else None,
+                )
                 for gid, pair in targets.items()
                 if pair is not None
             },
