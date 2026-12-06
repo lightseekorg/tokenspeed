@@ -1294,9 +1294,10 @@ def _select_num_kv_splits(
     block_k: int,
     kv_lora_rank: int,
     target_waves: int | None = None,
+    max_splits: int = 16,
 ) -> int:
     """Select the occupancy-based power-of-two split count for dense decode,
-    or for ``target_waves`` waves of CTAs."""
+    or for ``target_waves`` waves of CTAs, at most ``max_splits``."""
     # Keep very small workloads unsplit.
     effective_topk = min(int(topk_width), int(max_seqlen_k))
     work_tiles = max(1, triton.cdiv(effective_topk, block_k))
@@ -1318,8 +1319,6 @@ def _select_num_kv_splits(
     # Cap split count where reduction overhead outweighs additional parallelism.
     if kv_lora_rank == 128 and block_k == 32 and effective_topk <= 1024:
         max_splits = 8
-    else:
-        max_splits = 16
     num_kv_splits = min(work_tiles, max_splits, occupancy_splits)
 
     # The reducer maps the full split axis into one BlockedLayout/TDM tile,
@@ -1361,6 +1360,42 @@ def _select_decode_block_h(
     return 16 if ctas >= _GFX1250_COMPUTE_UNITS else 8
 
 
+def _select_decode_schedule(
+    *,
+    num_tokens: int,
+    num_heads: int,
+    topk_width: int,
+    max_seqlen_k: int,
+    block_k: int,
+    kv_lora_rank: int,
+) -> dict[str, int | None]:
+    """The dense decode's head tile and split limits, as :func:`_run_dense`'s
+    ``block_h``, ``split_waves`` and ``max_splits``.
+
+    Nine to fifteen FP8 heads (K3.1 TP8's 12) over at most 16 tokens take one
+    16-head tile, which pads as many heads as two 8-head tiles but gathers
+    each selected row once per token instead of twice, with splits for one
+    wave of CTAs, up to 32 (12 heads, attention + reduce/project on MI455X:
+    8 rows 10.78 -> 10.53 us at 32 splits, 16 rows 13.66 -> 12.63 us at 16).
+    """
+    if (
+        8 < num_heads < 16
+        and block_k == 64
+        and kv_lora_rank == 512
+        and num_tokens * 16 <= _GFX1250_COMPUTE_UNITS
+    ):
+        return dict(block_h=16, split_waves=1, max_splits=32)
+    block_h = _select_decode_block_h(
+        num_tokens=num_tokens,
+        num_heads=num_heads,
+        topk_width=topk_width,
+        max_seqlen_k=max_seqlen_k,
+        block_k=block_k,
+        kv_lora_rank=kv_lora_rank,
+    )
+    return dict(block_h=block_h, split_waves=None, max_splits=16)
+
+
 def _run_dense(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -1379,6 +1414,7 @@ def _run_dense(
         tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None
     ) = None,
     split_waves: int | None = None,
+    max_splits: int = 16,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The dense-cache decode; with ``value_projection`` (``weight``,
     ``gate``, ``out``) its latent projected as
@@ -1414,6 +1450,7 @@ def _run_dense(
             block_k=block_k,
             kv_lora_rank=kv_lora_rank,
             target_waves=split_waves,
+            max_splits=max_splits,
         )
     else:
         num_kv_splits = 1
@@ -1754,7 +1791,7 @@ def launch_gluon_dsa_decode_gfx1250(
             out, q, kv_cache, topk_slots, topk_lens, kv_lora_rank
         )
         is_fp8 = q.dtype == kv_cache.dtype and q.dtype in _FP8_DTYPES
-        block_h = _select_decode_block_h(
+        schedule = _select_decode_schedule(
             num_tokens=q.shape[0],
             num_heads=q.shape[1],
             topk_width=topk_slots.shape[1],
@@ -1770,11 +1807,11 @@ def launch_gluon_dsa_decode_gfx1250(
             softmax_scale=scale,
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
-            block_h=block_h,
             max_seqlen_k=max_seqlen_k,
             split_kv=True,
             out=out_view,
             return_lse=return_lse,
+            **schedule,
         )
     else:
         raise ValueError("Gluon DSA requires kv_cache or sparse_kv_cache")
@@ -1897,7 +1934,7 @@ def launch_gluon_dsa_decode_projected_value_gfx1250(
         qk_rope_head_dim=qk_rope_head_dim,
         page_size=page_size,
     )
-    block_h = _select_decode_block_h(
+    schedule = _select_decode_schedule(
         num_tokens=tokens,
         num_heads=heads,
         topk_width=topk_slots.shape[1],
@@ -1913,10 +1950,10 @@ def launch_gluon_dsa_decode_projected_value_gfx1250(
         softmax_scale=float(softmax_scale) * float(k_scale),
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
-        block_h=block_h,
         max_seqlen_k=max_seqlen_k,
         split_kv=True,
         value_projection=(value_weight, gate, out),
+        **schedule,
     )
 
 
