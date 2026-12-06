@@ -1209,7 +1209,7 @@ impl PendingRemotePrefill {
     /// destination manifest fails. On error, no manifests are sent and every
     /// tracked room in the batch is failed before returning the error.
     pub fn hand_over(mut self) -> Result<(), String> {
-        let Some(rows) = self.rows.take() else {
+        let Some(rows) = self.rows.as_ref() else {
             return Ok(());
         };
         let layout = &self.shared.layout;
@@ -1218,7 +1218,7 @@ impl PendingRemotePrefill {
             let Some(room) = self.shared.state().rooms_by_rid.get(rid).copied() else {
                 continue;
             };
-            let manifest = build_manifest(
+            let manifest = match build_manifest(
                 &rows.tables,
                 layout,
                 index,
@@ -1229,12 +1229,16 @@ impl PendingRemotePrefill {
             .and_then(|manifest| {
                 validate_manifest(&manifest, layout, "destination")?;
                 manifest.to_wire()
-            })
-            .map_err(|error| {
-                let message = error.0;
-                fail_rooms(&self.shared, &rows.request_ids, &message);
-                message
-            })?;
+            }) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let message = error.0;
+                    if let Some(rows) = self.rows.take() {
+                        fail_rooms(&self.shared, &rows.request_ids, &message);
+                    }
+                    return Err(message);
+                }
+            };
             tracing::debug!(
                 rid,
                 room,
@@ -1243,11 +1247,18 @@ impl PendingRemotePrefill {
                 request_pool_index = rows.request_pool_indices[index],
                 "decode landing manifest prepared"
             );
-            pending.push((rid, room, rows.request_pool_indices[index], manifest));
+            pending.push((index, room, manifest));
         }
-        for (rid, room, request_pool_index, manifest) in pending {
-            receive_manifest(&self.shared, rid, room, request_pool_index, &manifest);
+        for (index, room, manifest) in pending {
+            receive_manifest(
+                &self.shared,
+                &rows.request_ids[index],
+                room,
+                rows.request_pool_indices[index],
+                &manifest,
+            );
         }
+        self.rows = None;
         Ok(())
     }
 
@@ -1299,7 +1310,7 @@ fn fail_rooms(shared: &Shared, request_ids: &[String], reason: &str) {
 /// A request's pages are admitted: send its manifest to its Prefill
 /// ranks; its KV lands at `request_pool_index`.
 fn receive_manifest(
-    shared: &Arc<Shared>,
+    shared: &Shared,
     rid: &str,
     room: u64,
     request_pool_index: i32,

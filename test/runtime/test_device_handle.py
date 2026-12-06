@@ -1199,7 +1199,7 @@ def test_the_remote_decode_keeps_the_forward_order():
     assert trace == ["forward", ("send", remote_decode)]
 
 
-def _decode_peer(trace, *, captured_fences=None, captured_devices=None):
+def _decode_peer(trace, *, captured_fences=None):
     """A D-role transfer peer the handle recognizes by type; records its
     pulls and any landing fences passed for off-thread completion."""
 
@@ -1207,10 +1207,9 @@ def _decode_peer(trace, *, captured_fences=None, captured_devices=None):
         mode = "decode"
 
         def execute(self, op, *, landing_fences, fence_device=None) -> None:
+            del fence_device
             if captured_fences is not None:
                 captured_fences.extend(landing_fences)
-            if captured_devices is not None:
-                captured_devices.append(fence_device)
             trace.append(("pull", op))
 
     return _Peer()
@@ -1396,15 +1395,17 @@ class _LandingFenceDevice:
 
     mode = "decode"
 
-    def __init__(self):
-        self.device = "cpu"
+    def __init__(self, device: str | torch.device = "cpu"):
+        self.device = device
         self.device_module = _LandingFenceDeviceModule()
         self.default_stream = _OrderedDeviceStream()
         self.execution_stream = _OrderedDeviceStream()
         self.load_stream = _OrderedDeviceStream()
         self.loaded = False
         self.forward_saw_load = None
+        self.execute_entered_with_load = None
         self.landing_saw_load = None
+        self.landing_device = None
 
     def complete_pending_drafting(self):
         pass
@@ -1434,7 +1435,9 @@ class _LandingFenceDevice:
         self.execution_stream.wait_stream(self.default_stream)
 
     def execute(self, op, *, landing_fences, fence_device=None):
-        del op, fence_device
+        del op
+        self.execute_entered_with_load = self.loaded
+        self.landing_device = fence_device
         for fence in landing_fences:
             fence.synchronize()
         self.landing_saw_load = self.loaded
@@ -1445,10 +1448,14 @@ class _LandingFenceDevice:
 
 @pytest.mark.parametrize("landing", ["pd", "peer"])
 @pytest.mark.parametrize("forwards", [True, False])
+@pytest.mark.parametrize(
+    ("device_spec", "expected_fence_device"),
+    [("cpu", None), (torch.device("cuda:3"), ("cuda", 3))],
+)
 def test_landing_waits_for_host_load_without_delaying_current_forward(
-    wire_ops, landing, forwards
+    wire_ops, landing, forwards, device_spec, expected_fence_device
 ):
-    device = _LandingFenceDevice()
+    device = _LandingFenceDevice(device=device_spec)
     handle = DeviceHandle(
         device,
         host_cache_executor=device,
@@ -1467,7 +1474,9 @@ def test_landing_waits_for_host_load_without_delaying_current_forward(
     )
 
     assert device.forward_saw_load is (False if forwards else None)
+    assert device.execute_entered_with_load is (False if landing == "pd" else None)
     assert device.landing_saw_load is (True if landing == "pd" else None)
+    assert device.landing_device == (expected_fence_device if landing == "pd" else None)
 
 
 def test_a_failed_slot_preparation_never_triggers_the_pull():
@@ -1489,45 +1498,6 @@ def test_a_failed_slot_preparation_never_triggers_the_pull():
 
     assert "forward" not in trace
     assert not any(isinstance(entry, tuple) and entry[0] == "pull" for entry in trace)
-
-
-def test_remote_prefill_handoff_passes_device_tuple_without_forward_thread_sync():
-    """Verify DeviceHandle forwards fences and device tuple without syncing.
-
-    Uses a recording decode peer to verify that ``DeviceHandle`` forwards
-    ``landing_fences`` and the ``(device_type, device_index)`` tuple while never
-    calling ``fence.synchronize()`` on the forward thread.
-    """
-    trace: list = []
-    fences: list = []
-    devices: list = []
-    handle = _receiving_handle(
-        trace,
-        kv_transfer=_decode_peer(
-            trace, captured_fences=fences, captured_devices=devices
-        ),
-    )
-    handle._executor.device = torch.device("cuda:3")
-    remote_prefill = _remote_prefill()
-
-    def forbidden_sync():
-        raise AssertionError("forward thread must not synchronize landing fences")
-
-    for cls_event in [handle._executor.device_module.Event]:
-        orig_sync = cls_event.synchronize
-        cls_event.synchronize = lambda self: forbidden_sync()
-        try:
-            _execute(
-                handle,
-                _plan(pages_to_zero=[5], remote_prefill=remote_prefill),
-                _planned(num_extends=0),
-            )
-        finally:
-            cls_event.synchronize = orig_sync
-
-    assert devices == [("cuda", 3)]
-    assert len(fences) == 1
-    assert "wait_fence" not in trace
 
 
 # ----------------------------------------------------------------------

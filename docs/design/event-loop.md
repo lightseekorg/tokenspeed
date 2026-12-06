@@ -1883,11 +1883,11 @@ For orientation, one `EventLoop::round`:
    event and arms no layerwise fence, its request being unschedulable until
    the ACK -- then the plan's remote streams to the transfer peer (a D-node
    remote prefill submits only its stream-ordered slot preparation here),
-   then the plan's batch to the model, then the D-node remote prefill's
-   pull, which hands the staged batch and zeroing/load landing fences to the
-   host outbox's ordered worker thread (`ts-pd-handoff`) so `ts-forward` does
-   not stall behind the step in flight while manifest dispatch still waits on
-   those fences before issuing CPU-side RDMA work. A
+   then the plan's batch to the model, then the D-node remote prefill's pull,
+   which hands the staged batch and zeroing/load landing fences to the host
+   outbox's ordered worker thread (`ts-pd-handoff`). That worker waits for the
+   fences before issuing CPU-side RDMA work so `ts-forward` can proceed without
+   blocking behind the step in flight. A
    store names the victim's request-pool slot, which the scheduler
    freed in the same plan build: its next owner first writes it in a
    forward, and every forward is enqueued behind the store fence, so the
