@@ -80,6 +80,7 @@ if _HAS_CUDA_KERNEL:
         delta=None,
         num_valid_blocks=None,
         block_write_idx=-1,
+        live_rows=None,
     ) -> torch.Tensor:
         """CUDA solution of ``attn_res_fwd``.
 

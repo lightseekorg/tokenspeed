@@ -1867,6 +1867,101 @@ def _manual_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float):
     return (xf * rs * weight.float()).to(x.dtype)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("bucket", [256, 640])
+def test_padded_prefill_replay_keeps_every_attnres_row(bucket):
+    """A padded prefill-graph replay hands the model's AttnRes mixes its live
+    row count. Padded rows enter zero (the graph zeroes their embeddings and
+    each break's tail) and stay zero, so every row of every mix, padded rows
+    included, keeps the bits the unpadded eager mixes store."""
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        break_here,
+    )
+
+    hidden = 7168
+    generator = torch.Generator(device="cuda").manual_seed(bucket)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(
+            torch.bfloat16
+        )
+
+    def weights():
+        # Signed output weights: a zero mix stores -0.0 under a negative one.
+        return (
+            SimpleNamespace(weight=randn(1, hidden, scale=0.05)),
+            SimpleNamespace(weight=1 + randn(hidden, scale=0.1), variance_epsilon=_EPS),
+            SimpleNamespace(weight=randn(hidden), variance_epsilon=_EPS),
+        )
+
+    attention_weights, mlp_weights, register_weights = weights(), weights(), weights()
+    prefix = torch.empty(bucket, hidden, device="cuda", dtype=torch.bfloat16)
+    blocks = torch.empty(8, bucket, hidden, device="cuda", dtype=torch.bfloat16)
+    attention_rows = torch.empty_like(prefix)
+    attention_out = torch.empty_like(prefix)
+
+    def layer(attention):
+        # A block-write layer's attention mix (staged past 256 rows), the
+        # following mlp mix with the attention output as delta, and a mix of
+        # two snapshots (register tile).
+        mixed = kimi_k3._apply_attn_res(
+            prefix,
+            blocks,
+            *attention_weights[:2],
+            4,
+            attention_weights[2],
+            block_write_idx=4,
+        )
+        delta = attention()
+        after = kimi_k3._apply_attn_res(
+            prefix, blocks, *mlp_weights[:2], 5, mlp_weights[2], delta=delta
+        )
+        two = kimi_k3._apply_attn_res(
+            prefix, blocks, *register_weights[:2], 2, register_weights[2]
+        )
+        return mixed, after, two
+
+    def fill(live):
+        prefix.copy_(randn(bucket, hidden))
+        prefix[live:] = 0
+        blocks.copy_(randn(8, bucket, hidden))
+        blocks[:4, live:] = 0
+        attention_rows.copy_(randn(bucket, hidden))
+        # The replay scrubs the break's tail; the eager mixes get it scrubbed.
+        attention_rows[live:] = 1e4
+
+    def bits(tensors):
+        return [t.view(torch.int16).clone() for t in tensors]
+
+    fill(bucket)
+    layer(lambda: attention_rows)
+    cap = BreakableCapture(live_rows=True)
+    with cap:
+        captured = layer(lambda: break_here(torch.clone, attention_out, attention_rows))
+    for live in (bucket, bucket - 1, bucket // 2 + 3, 1, None):
+        rows = bucket if live is None else live
+        fill(rows)
+        state = (prefix.clone(), blocks.clone(), attention_rows.clone())
+        scrubbed = attention_rows.clone()
+        scrubbed[rows:] = 0
+        expected = bits((*layer(lambda: scrubbed), prefix, blocks))
+        prefix.copy_(state[0])
+        blocks.copy_(state[1])
+        attention_rows.copy_(state[2])
+        cap.replay(valid_rows=live)
+        assert int(cap.live_rows) == (rows if live is not None else (1 << 31) - 1)
+        actual = bits((*captured, prefix, blocks))
+        for name, got, want in zip(
+            ("attention mix", "mlp mix", "two-snapshot mix", "prefix", "blocks"),
+            actual,
+            expected,
+            strict=True,
+        ):
+            assert torch.equal(got, want), (name, live)
+        assert not any(t[rows:].any() for t in captured)
+
+
 class TestAttnResOutNormTests:
     def test_output_eps_is_ignored_without_output_norm(self):
         prefix_sum, block_residual, proj, norm = _make_inputs(11, seed=4)

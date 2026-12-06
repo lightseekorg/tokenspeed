@@ -179,6 +179,52 @@ def _snapshot_tile(
     return gl.convert_layout(words, tile_layout, assert_trivial=True)
 
 
+@gluon.jit
+def _store_padding_row(
+    layer_residual,
+    block_residual,
+    output_rms_weight,
+    output,
+    token,
+    stride_layer_t: gl.constexpr,
+    stride_block_t: gl.constexpr,
+    stride_block_n,
+    stride_output_t: gl.constexpr,
+    H: gl.constexpr,
+    BLOCK_WRITE_IDX: gl.constexpr,
+    HAS_DELTA: gl.constexpr,
+    WRITE_BLOCK: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """A padding row's stores, which its zero candidates and delta make: the
+    zero residual (and snapshot) and the zero mix times the output RMSNorm
+    weight, signed as the full mix rounds it."""
+    layout: gl.constexpr = gl.BlockedLayout([_WORDS], [32], [NUM_WARPS], [0])
+    pairs = gl.arange(0, _BLOCK_P, layout=layout)
+    mask = pairs < H // 2
+    zero = gl.zeros([_BLOCK_P], gl.float32, layout)
+    if HAS_DELTA:
+        _store_pairs(
+            layer_residual, token * (stride_layer_t // 2) + pairs, mask, zero, zero
+        )
+    if WRITE_BLOCK:
+        _store_pairs(
+            block_residual + BLOCK_WRITE_IDX * stride_block_n.to(gl.int64),
+            token * (stride_block_t // 2) + pairs,
+            mask,
+            zero,
+            zero,
+        )
+    out_even, out_odd = _load_pairs(output_rms_weight, pairs, mask)
+    _store_pairs(
+        output,
+        token * (stride_output_t // 2) + pairs,
+        mask,
+        zero * out_even,
+        zero * out_odd,
+    )
+
+
 def _launch_metadata(grid, kernel, args):
     """Report the modeled HBM traffic of one AttnRes launch to Proton.
 
@@ -206,6 +252,8 @@ def gluon_attn_res_fwd_gfx1250(
     score_rms_weight,
     output_rms_weight,
     output,
+    live_rows,
+    live_floor,
     stride_layer_t: gl.constexpr,
     stride_delta_t: gl.constexpr,
     stride_block_t: gl.constexpr,
@@ -220,6 +268,7 @@ def gluon_attn_res_fwd_gfx1250(
     SCORE_EPS: gl.constexpr,
     OUTPUT_EPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    HAS_LIVE_ROWS: gl.constexpr = False,
 ):
     # One workgroup per token. The N - 1 snapshots form one [BLOCK_ROWS, H/2]
     # tile of BF16 pairs whose rows all live in the same lane: every load is
@@ -227,6 +276,26 @@ def gluon_attn_res_fwd_gfx1250(
     # lane-local. A spare tile row, when there is one, holds the current
     # residual so it is scored by the same reduction.
     token = gl.program_id(0)
+    if HAS_LIVE_ROWS:
+        live = gl.load(live_rows, mask=token >= live_floor, other=2147483647)
+        if token >= live:
+            _store_padding_row(
+                layer_residual,
+                block_residual,
+                output_rms_weight,
+                output,
+                token,
+                stride_layer_t,
+                stride_block_t,
+                stride_block_n,
+                stride_output_t,
+                H,
+                BLOCK_WRITE_IDX,
+                HAS_DELTA,
+                WRITE_BLOCK,
+                NUM_WARPS,
+            )
+            return
     tile_layout: gl.constexpr = gl.BlockedLayout(
         [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
     )
@@ -362,6 +431,8 @@ def gluon_attn_res_staged_fwd_gfx1250(
     score_rms_weight,
     output_rms_weight,
     output,
+    live_rows,
+    live_floor,
     stride_layer_t: gl.constexpr,
     stride_delta_t: gl.constexpr,
     stride_block_t: gl.constexpr,
@@ -376,6 +447,7 @@ def gluon_attn_res_staged_fwd_gfx1250(
     SCORE_EPS: gl.constexpr,
     OUTPUT_EPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    HAS_LIVE_ROWS: gl.constexpr = False,
 ):
     # gluon_attn_res_fwd_gfx1250 with the token's snapshots staged in LDS by
     # one TDM load and read back in column chunks, once to score and once to
@@ -383,6 +455,26 @@ def gluon_attn_res_staged_fwd_gfx1250(
     # chunk of the snapshots rather than all of them, so two tokens'
     # workgroups share a compute unit.
     token = gl.program_id(0)
+    if HAS_LIVE_ROWS:
+        live = gl.load(live_rows, mask=token >= live_floor, other=2147483647)
+        if token >= live:
+            _store_padding_row(
+                layer_residual,
+                block_residual,
+                output_rms_weight,
+                output,
+                token,
+                stride_layer_t,
+                stride_block_t,
+                stride_block_n,
+                stride_output_t,
+                H,
+                BLOCK_WRITE_IDX,
+                HAS_DELTA,
+                WRITE_BLOCK,
+                NUM_WARPS,
+            )
+            return
     NUM_BLOCKS: gl.constexpr = N - 1
     gl.static_assert(NUM_BLOCKS > 0, "the staged mix needs a snapshot")
     CHUNK: gl.constexpr = 32 * _WORDS * NUM_WARPS
@@ -563,8 +655,14 @@ def attn_res_rmsnorm_gfx1250(
     num_valid_blocks: int,
     delta: torch.Tensor | None = None,
     block_write_idx: int = -1,
+    live_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mix AttnRes candidates and apply the following RMSNorm in one launch."""
+    """Mix AttnRes candidates and apply the following RMSNorm in one launch.
+
+    ``live_rows``, an int32 device count, marks the rows from it on as zero
+    padding (zero residual, delta and snapshots): their workgroups store
+    what those zeros make without reading anything but the output weight.
+    """
     tokens, hidden = layer_residual.shape
     if layer_residual.dtype != torch.bfloat16 or hidden not in {
         4096,
@@ -615,6 +713,12 @@ def attn_res_rmsnorm_gfx1250(
         stride % 2 for t in pair_views for stride in t.stride()[:-1]
     ):
         raise ValueError("gfx1250 AttnRes reads BF16 rows as 4-byte pairs")
+    if live_rows is not None and (
+        live_rows.dtype != torch.int32
+        or live_rows.numel() != 1
+        or live_rows.device != layer_residual.device
+    ):
+        raise ValueError("gfx1250 AttnRes live_rows must be one int32 on the device")
 
     output = torch.empty_like(layer_residual)
     if _use_staged_tile(tokens, num_valid_blocks):
@@ -631,6 +735,8 @@ def attn_res_rmsnorm_gfx1250(
         score_rms_weight,
         output_rms_weight,
         output,
+        layer_residual if live_rows is None else live_rows,
+        0 if live_rows is None else _live_floor(tokens),
         stride_layer_t=layer_residual.stride(0),
         stride_delta_t=delta_tensor.stride(0),
         stride_block_t=block_residual.stride(0),
@@ -645,6 +751,7 @@ def attn_res_rmsnorm_gfx1250(
         SCORE_EPS=score_eps,
         OUTPUT_EPS=output_eps,
         NUM_WARPS=num_warps,
+        HAS_LIVE_ROWS=live_rows is not None,
         num_warps=num_warps,
     )
     return output
@@ -1549,6 +1656,17 @@ def _use_staged_tile(tokens: int, num_valid_blocks: int) -> bool:
     without delta. Through a token per CU the register tile is as fast.
     """
     return tokens > _NUM_CUS and 4 <= num_valid_blocks <= 8
+
+
+def _live_floor(tokens: int) -> int:
+    """The first row whose workgroup reads the live-row count.
+
+    A prefill graph's buckets at most double, so a replay's live rows exceed
+    half its bucket, and the workgroups of the rows before need not wait for
+    the count: a zero padding row among them runs the full mix, which stores
+    the same zeros.
+    """
+    return tokens // 2
 
 
 def _num_warps(tokens: int, num_valid_blocks: int) -> int:

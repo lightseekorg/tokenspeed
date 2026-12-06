@@ -47,6 +47,7 @@ def torch_attn_res_fwd(
     delta=None,
     num_valid_blocks=None,
     block_write_idx=-1,
+    live_rows=None,
 ) -> torch.Tensor:
     valid_blocks = (
         block_residual.shape[0] if num_valid_blocks is None else num_valid_blocks
