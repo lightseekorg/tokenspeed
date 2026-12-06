@@ -1142,22 +1142,33 @@ class SonicSamplingBackend(SamplingBackend):
         """Chain speculative verification via sonic's ``verify``.
 
         ``candidates`` is ``[bs, n]`` (n = γ+1): column 0 is the last verified
-        token, 1..γ the drafts. sonic compares its per-position selection against
-        ``drafted[s]`` at the same index, so we pass ``drafted = candidates[:, 1:]``
-        and read back ``drafted`` (the accepted prefix + next token) with
-        ``accept_length = accepted + 1``. Greedy and stochastic rows resolve in
-        one pipeline via per-row indicators; the drafts are point draws, handled
-        natively by sonic's masked-rejection regime (``draft_probabilities=None``:
-        accept iff u <= p(draft), residual = p with the drafted token zeroed).
-        When ``query_start_loc`` is passed, ``logits`` holds CSR-packed target
-        rows (possibly with trailing padding) while ``candidates`` and
-        returned ``predict`` retain the fixed ``[bs, n]`` width.
+        token, 1..γ the drafts. sonic compares its per-position selection
+        against ``drafted[s]`` at the same index, so we pass
+        ``drafted = candidates[:, 1:]`` and read back ``drafted`` (the accepted
+        prefix + next token) with ``accept_length = accepted + 1``. Greedy and
+        stochastic rows resolve in one pipeline via per-row indicators; point
+        drafts use masked rejection (``draft_probabilities=None``).
 
         ``n == 1`` is non-speculative decode (the runtime's unified sampling
-        rule): nothing to accept, one token to draw, ``accept_length == 1`` —
-        exactly ``sample()``, so it takes the ``sample`` path. Widths
-        other than 1 and ``n_max`` are refused (``v_drafted`` is ``[max_bs,
-        n_max]``). A draft tree takes ``_verify_tree``."""
+        rule): one token to draw, ``accept_length == 1``. Widths other than 1
+        and ``n_max`` are refused (``v_drafted`` is ``[max_bs, n_max]``). A
+        draft tree takes ``_verify_tree``.
+
+        Args:
+            logits_output: Target logits (full-width ``[bs * n, V]`` or
+                CSR-packed when ``query_start_loc`` is set, possibly with
+                trailing graph padding rows).
+            sampling_info: Per-step sampling metadata and request pool indices.
+            candidates: Fixed-width ``[bs, n]`` int32 candidate token window.
+            tree: Optional draft-tree topology; incompatible with
+                ``query_start_loc``.
+            query_start_loc: Optional ``[bs + 1]`` CSR row boundaries into
+                packed target logits; ``None`` selects fixed-width layout.
+
+        Returns:
+            Tuple ``(predict, accept_lengths)`` with fixed-width ``[bs * n]``
+            int32 verified tokens and ``[bs]`` int32 accepted lengths.
+        """
 
         if tree is not None:
             if query_start_loc is not None:

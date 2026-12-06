@@ -42,6 +42,13 @@ register_cuda_ci(
 )
 
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (  # noqa: E402
+    multistep,
+    prologue,
+)
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (  # noqa: E402
+    verify as verify_ops,
+)
 
 from tokenspeed.runtime.grammar.base_grammar_backend import (  # noqa: E402
     get_apply_vocab_mask_func,
@@ -59,6 +66,7 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
+from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch  # noqa: E402
 from tokenspeed.runtime.utils.server_args import prepare_server_args  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -99,6 +107,7 @@ def _make_backend(
     enable_output_logprobs: bool = False,
     synthetic_acceptance_length: float | None = None,
 ) -> SonicSamplingBackend:
+    """Construct a CUDA SonicSamplingBackend for packed verification tests."""
     config = SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_acceptance_length,
         enable_speculative_sampling=False,
@@ -136,6 +145,7 @@ def _masked_logprobs(
     query_start_loc: torch.Tensor,
     width: int,
 ) -> torch.Tensor:
+    """Compute reference masked log-probabilities for packed accepted tokens."""
     starts = query_start_loc.tolist()
     counts = [starts[i + 1] - starts[i] for i in range(len(starts) - 1)]
     rows = []
@@ -385,8 +395,6 @@ def test_sonic_packed_verify_n1_handles_empty_and_padded_rows():
 
 def test_sonic_packed_verify_rejects_unsupported_modes():
     """Verify packed Sonic rejects tree, synthetic, and speculative modes."""
-    from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
-
     vocab = 1024
     tree_cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
@@ -440,12 +448,6 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
 
 def test_sonic_packed_verify_cuda_graph_replay_and_no_compile():
     """Verify packed Sonic replays in CUDA graphs with zero Triton JITs."""
-    from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
-        multistep,
-        prologue,
-    )
-    from tokenspeed_kernel.thirdparty.sonic_sampler.ops import verify as verify_ops
-
     vocab = 1024
     utils = _kernel_test_utils()
     backend = _make_backend(vocab, enable_packed_verify=True)

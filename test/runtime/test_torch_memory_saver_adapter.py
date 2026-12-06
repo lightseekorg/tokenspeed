@@ -2363,6 +2363,7 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
                 enable_speculative_sampling=True,
                 sampling_stream="batch",
                 logprob_order="torch",
+                enable_packed_verify=False,
                 max_bs=max_bs,
                 max_draft_tokens_per_req=width,
                 max_req_pool_size=pool,
@@ -2445,26 +2446,17 @@ def test_sonic_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes()
         )
 
 
-def _check_dspark_adaptive_budget_buffers_on_cuda():
-    """Keep DSpark persistent and lazy calibration buffers out of (0, 0)."""
-    import gc
-
+def _build_dspark_adaptive_budget_drafter(saver):
+    """Build a memory-saver-backed DeepseekV41DSpark drafter for CUDA tests."""
     from tokenspeed.runtime.distributed.mapping import Mapping
-    from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
         DeepseekV41DSpark,
     )
-    from tokenspeed.runtime.execution.drafter.verify_calibration import (
-        VerifyCalibration,
-    )
-    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     vocab, pool_rows, width, steps, max_bs = 64, 8, 6, 5, 4
-    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     mapping = Mapping(rank=0, world_size=1)
     draft_model = SimpleNamespace(
         mapping=mapping,
@@ -2520,6 +2512,42 @@ def _check_dspark_adaptive_budget_buffers_on_cuda():
     drafter.start_pos_buf.copy_(torch.arange(max_bs, dtype=torch.int64, device="cuda"))
     drafter.confidence_scores[1] = 8.0
     drafter.confidence_scores[2:5] = -8.0
+    return drafter
+
+
+def _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots):
+    """Pause/resume weights and assert zero (0, 0) bytes and data."""
+    import gc
+
+    torch.cuda.synchronize()
+    saver.pause(tag="weights")
+    torch.cuda.synchronize()
+    gc.collect()
+    torch.cuda.empty_cache()
+    ordinary_bytes = sum(
+        segment["total_size"]
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == torch.cuda.current_device()
+        and tuple(segment["segment_pool_id"]) == (0, 0)
+    )
+    assert ordinary_bytes == 0, ordinary_bytes
+    saver.resume(tag="weights")
+    for tensor, pointer, reference in snapshots:
+        assert tensor.data_ptr() == pointer
+        torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def _check_dspark_adaptive_budget_buffers_on_cuda():
+    """Keep DSpark persistent and lazy calibration buffers out of (0, 0)."""
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    drafter = _build_dspark_adaptive_budget_drafter(saver)
 
     stream = torch.cuda.Stream()
     pool = torch.cuda.graph_pool_handle()
@@ -2554,22 +2582,7 @@ def _check_dspark_adaptive_budget_buffers_on_cuda():
     ]
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for _ in range(3):
-        torch.cuda.synchronize()
-        saver.pause(tag="weights")
-        torch.cuda.synchronize()
-        gc.collect()
-        torch.cuda.empty_cache()
-        ordinary_bytes = sum(
-            segment["total_size"]
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == torch.cuda.current_device()
-            and tuple(segment["segment_pool_id"]) == (0, 0)
-        )
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume(tag="weights")
-        for tensor, pointer, reference in snapshots:
-            assert tensor.data_ptr() == pointer
-            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+        _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots)
 
     # Post-resume execution and calibration replacement keep (0, 0) empty too.
     drafter.install_verify_calibration(
@@ -2607,22 +2620,7 @@ def _check_dspark_adaptive_budget_buffers_on_cuda():
             buffers.device_cal.step_ms,
         )
     ]
-    torch.cuda.synchronize()
-    saver.pause(tag="weights")
-    torch.cuda.synchronize()
-    gc.collect()
-    torch.cuda.empty_cache()
-    ordinary_bytes = sum(
-        segment["total_size"]
-        for segment in torch.cuda.memory_snapshot()
-        if segment["device"] == torch.cuda.current_device()
-        and tuple(segment["segment_pool_id"]) == (0, 0)
-    )
-    assert ordinary_bytes == 0, ordinary_bytes
-    saver.resume(tag="weights")
-    for tensor, pointer, reference in post_resume_snapshots:
-        assert tensor.data_ptr() == pointer
-        torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+    _assert_sleep_cycle_zero_ordinary_bytes(saver, post_resume_snapshots)
     drafter._verify_budget_graphs.clear()
     drafter.release_round_graphs()
 
@@ -2632,6 +2630,7 @@ def _check_dspark_adaptive_budget_buffers_on_cuda():
     reason="requires native CUDA VMM memory-saver hooks",
 )
 def test_dspark_adaptive_budget_buffers_survive_sleep_with_zero_ordinary_bytes():
+    """Verify DSpark budget buffers stay in named regions across sleep."""
     memory_saver = pytest.importorskip("torch_memory_saver")
     with memory_saver.configure_subprocess():
         subprocess.run(

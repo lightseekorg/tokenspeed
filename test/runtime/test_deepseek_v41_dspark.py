@@ -52,10 +52,16 @@ from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
     DeepseekV41DSpark,
 )
+from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
+from tokenspeed.runtime.execution.drafter.verify_calibration import VerifyCalibration
+from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
+from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention import registry as attention_registry
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
@@ -82,6 +88,9 @@ from tokenspeed.runtime.moe.expert_location import build_expert_placement
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -1898,12 +1907,9 @@ def test_full_vocab_output_rejects_only_adaptive_dspark(
     "bs,capacity", [(32, 128), (32, 144), (32, 192), (16, 64), (4, 16)]
 )
 def test_verify_graph_token_capacity(bs, capacity):
+    """Verify capture layout counts are valid and sum to capacity."""
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )
@@ -1923,14 +1929,9 @@ def test_verify_graph_token_capacity(bs, capacity):
 
 @pytest.mark.parametrize("actual,padded", [(0, 32), (29, 32), (16, 16)])
 def test_small_or_padded_batches_keep_full_verification(actual, padded):
-    from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
-
+    """Verify batches below min size or padded keep full verify width."""
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )
@@ -1962,14 +1963,9 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
 
 
 def test_fine_verify_graph_capture_plan_and_keys():
-    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
-
+    """Verify capture plan and CUDA graph keys match fine query capacities."""
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )
@@ -2033,24 +2029,14 @@ def test_budget_switch_validation_is_repeatable():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @torch.inference_mode()
 def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch):
+    """Verify budget graphs are prepared, reused, cached, and invalidated."""
     from tokenspeed_kernel.ops.attention.dsv41 import verify_layout
-
-    from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )
-    from tokenspeed.runtime.execution.drafter.verify_calibration import (
-        VerifyCalibration,
-    )
-    from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
-    from tokenspeed.runtime.execution.model_runner import ModelRunner
 
     tp = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
@@ -2153,10 +2139,6 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     profile = VerifyCalibration(4, 100, 125, 6, 10.0, ((12, 1.0),), 3)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 24
-    from tokenspeed.runtime.execution.context import ForwardContext
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-
     drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
     drafter.input_buffers.req_pool_indices_buf[:4].copy_(torch.arange(4, device="cuda"))
     drafter.input_buffers.seq_lens_buf[:4].fill_(120)
@@ -2339,6 +2321,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
         enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
+        enable_packed_verify=False,
         max_bs=4,
         max_draft_tokens_per_req=width,
         max_req_pool_size=pool,
@@ -2361,6 +2344,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
             enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
             max_bs=4,
             max_draft_tokens_per_req=width,
             max_req_pool_size=pool,
@@ -2422,6 +2406,7 @@ def test_bind_sampling_backend_rejects_fixed_width_flashinfer():
             enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
+            enable_packed_verify=False,
             max_bs=4,
             max_draft_tokens_per_req=width,
             max_req_pool_size=pool,
@@ -2514,6 +2499,7 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
             enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
             max_bs=n,
             max_draft_tokens_per_req=width,
             max_req_pool_size=8,
@@ -2635,22 +2621,8 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
 @torch.inference_mode()
 def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     """Verify TP1 DP-local GPU budget selection, replay, and invalidation."""
-    from tokenspeed.runtime.execution.context import ForwardContext
-    from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
-    from tokenspeed.runtime.execution.drafter.verify_calibration import (
-        VerifyCalibration,
-    )
-    from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-    from tokenspeed.runtime.execution.model_runner import ModelRunner
-    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = True
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )

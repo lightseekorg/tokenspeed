@@ -6627,19 +6627,19 @@ def _select_verify_budget_kernel(
     priority=Priority.PORTABLE + 1,
 )
 def triton_dsv41_select_verify_budget(
-    latest_scores,
-    request_slots,
-    seq_lens,
-    profile_ranges,
-    profile_native_ms,
-    profile_capacities,
-    profile_step_ms,
-    selected_out,
-    padded_bs,
-    context_advance,
-    min_batch_size,
-    min_gain,
-):
+    latest_scores: torch.Tensor,
+    request_slots: torch.Tensor,
+    seq_lens: torch.Tensor,
+    profile_ranges: torch.Tensor,
+    profile_native_ms: torch.Tensor,
+    profile_capacities: torch.Tensor,
+    profile_step_ms: torch.Tensor,
+    selected_out: torch.Tensor,
+    padded_bs: int,
+    context_advance: int,
+    min_batch_size: int,
+    min_gain: float,
+) -> None:
     """Select an adaptive verification budget on GPU via Triton.
 
     Args:

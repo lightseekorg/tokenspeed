@@ -37,7 +37,11 @@ from tokenspeed.runtime.execution.drafter.verify_calibration import (
 )
 from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 
 class DraftModel(nn.Module):
@@ -47,10 +51,7 @@ class DraftModel(nn.Module):
 
 
 def _make_drafter(mapping):
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
+    """Build a minimal DeepseekV41DSpark for distributed budget tests."""
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -70,8 +71,6 @@ def _make_drafter(mapping):
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
     drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-
     drafter.confidence_scores = torch.full((4, 5), float("inf"), device="cuda")
     drafter.input_buffers = InputBuffers.__new__(InputBuffers)
     drafter.input_buffers.req_pool_indices_buf = torch.arange(4, device="cuda")
@@ -617,8 +616,6 @@ def test_local_graph_device_budget_runs_independently_per_rank():
         device_id=torch.device("cuda", local_rank),
     )
     process_group_manager.init_process_group(tuple(range(world)), backend="nccl")
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-
     drafter = _make_drafter(mapping)
     drafter.dp_local_graph = True
     drafter.adaptive_min_batch_size = 1

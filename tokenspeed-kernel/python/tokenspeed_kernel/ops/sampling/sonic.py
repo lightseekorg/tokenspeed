@@ -298,7 +298,13 @@ def _reduce(
     steps: Tensor | None = None,
     query_start_loc: Tensor | None = None,
 ) -> None:
-    """The first stage: each block's keys (greedy maximum, or best perturbed value of a whole-vocabulary row) in ``scratchpad``; ``drafted`` is None for one row per request. ``tree_targets`` also passes ``ancestors``, the tokens each row's penalties count, and ``steps``, which key each row's noise."""
+    """Run stage-1 blockwise key reduction into ``scratchpad``.
+
+    Writes each block's greedy maximum or best perturbed value of a
+    whole-vocabulary row into ``scratchpad``. ``drafted`` is ``None`` for one
+    row per request; ``tree_targets`` also passes ``ancestors`` (tokens each
+    row's penalties count) and ``steps`` (which key each row's noise).
+    """
     exact = _exact(logits)
     rows, vocab_size = logits.shape
     if rows == 0:
@@ -553,7 +559,13 @@ def _merged(
     draft_probs: Tensor | None = None,
     query_start_loc: Tensor | None = None,
 ) -> dict:
-    """The selection kernels' candidate arguments: none for whole rows, else every rank's gathered candidates (with ``draft_probs``, carrying them), which they merge."""
+    """Prepare stage-1 candidate arguments for the selection kernels.
+
+    Returns:
+        Empty dict for whole-vocabulary rows (after running ``_reduce``), or
+        gathered candidates per rank (carrying ``draft_probs`` when given) for
+        sharded merging.
+    """
     if shard is None:
         _reduce(
             logits,

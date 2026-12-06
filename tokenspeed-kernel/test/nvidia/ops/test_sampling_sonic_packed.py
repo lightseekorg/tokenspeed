@@ -36,6 +36,13 @@ from tokenspeed_kernel.ops.sampling.sonic import (
     scratchpad_columns,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
+    multistep,
+    prologue,
+)
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops import shard as shard_ops
+from tokenspeed_kernel.thirdparty.sonic_sampler.ops import verify as verify_ops
+from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
@@ -62,9 +69,8 @@ REQUESTS = len(PARAMS)
 SLOTS = REQUESTS + 1
 
 
-def _state(
-    timesteps: int, logits: torch.Tensor, *, point_drafts: bool = False
-) -> SlotState:
+def _state(timesteps: int, logits: torch.Tensor, *, point_drafts: bool) -> SlotState:
+    """Allocate and populate a CUDA SlotState covering mixed sampling modes."""
     state = SlotState.allocate(SLOTS, timesteps, VOCAB, 7, "cuda")
     state.seeds.copy_(torch.arange(SLOTS, dtype=torch.int64, device="cuda") * 1000 + 11)
     scalars = torch.tensor([[1.0, 1.0, 0.0, 1.0, 0.0, 0.0]] * SLOTS).T.contiguous()
@@ -116,6 +122,8 @@ def _scratchpad(logits: torch.Tensor) -> torch.Tensor:
 
 
 class _Ranks:
+    """In-process vocab-shard harness simulating multi-rank Sonic gather."""
+
     def __init__(
         self,
         logits: torch.Tensor,
@@ -152,11 +160,13 @@ class _Ranks:
         self.query_start_loc = query_start_loc
 
     def shard(self, rank: int) -> VocabShard:
+        """Return the VocabShard descriptor for the given simulated rank."""
         return VocabShard(
             rank * self.width, None, None, self.gather, self.landing[rank]
         )
 
     def gather(self, pairs: torch.Tensor) -> torch.Tensor:
+        """Run remaining shard candidates and return the landing buffer."""
         if pairs.numel() > 0:
             assert pairs.data_ptr() == self.landing[0].data_ptr()
         for rank in range(1, RANKS):
@@ -306,7 +316,7 @@ def test_packed_verify_handles_empty_requests_and_zero_rows():
     offsets = torch.full((SLOTS,), 3, dtype=torch.int64, device="cuda")
     logits = _logits(torch.bfloat16, 7, 19)
     logits[5:] = float("nan")
-    state = _state(TIMESTEPS, logits)
+    state = _state(TIMESTEPS, logits, point_drafts=False)
     # Seed a distinct decode count on empty row 1 to verify it stays intact.
     before_row1 = state.decode_counts[1].clone()
     drafted = torch.randint(0, VOCAB, (bs, TIMESTEPS), dtype=torch.int32, device="cuda")
@@ -396,7 +406,7 @@ def test_packed_verify_sharded_matches_whole_rows(dtype, use_draft_probs):
             # Remove tiny near-ties while keeping whole-row argmax separation.
             live_logits = live_logits.round(decimals=2)
         logits[:rows] = live_logits
-        whole = _state(TIMESTEPS, logits)
+        whole = _state(TIMESTEPS, logits, point_drafts=False)
         sharded = _copy_state(whole)
         offsets = torch.full(
             (SLOTS,), step * TIMESTEPS, dtype=torch.int64, device="cuda"
@@ -478,20 +488,12 @@ def test_packed_verify_sharded_matches_whole_rows(dtype, use_draft_probs):
 
 def test_packed_verify_runtime_query_start_loc_does_not_compile():
     """Verify varying CSR layouts and padded rows trigger no Triton JITs."""
-    from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
-        multistep,
-        prologue,
-    )
-    from tokenspeed_kernel.thirdparty.sonic_sampler.ops import shard as shard_ops
-    from tokenspeed_kernel.thirdparty.sonic_sampler.ops import verify as verify_ops
-    from utils import assert_no_triton_compile
-
     bs = 4
     max_rows = bs * TIMESTEPS
     slots = torch.arange(bs, dtype=torch.int64, device="cuda")
     offsets = torch.full((SLOTS,), 5, dtype=torch.int64, device="cuda")
     logits = _logits(torch.bfloat16, max_rows, 51)
-    state = _state(TIMESTEPS, logits)
+    state = _state(TIMESTEPS, logits, point_drafts=False)
     whole_cfg = pick(VOCAB, max_rows)
     drafted = torch.zeros((bs, TIMESTEPS), dtype=torch.int32, device="cuda")
     accepted = torch.empty((bs, 1), dtype=torch.int32, device="cuda")

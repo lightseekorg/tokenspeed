@@ -119,6 +119,7 @@ def test_the_ladder_ascends_whatever_order_the_sizes_come_in(
 def test_the_default_ladder_reaches_a_capture_cap_above_160(
     disable_padding, max_capture, top
 ) -> None:
+    """Verify the default capture ladder extends smoothly above batch 160."""
     config = _config(
         None,
         max_num_seqs=max(256, max_capture),

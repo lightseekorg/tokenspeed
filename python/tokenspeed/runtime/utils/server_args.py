@@ -1237,7 +1237,8 @@ class ServerArgs:
                 "or adaptive DSpark sampling"
             )
 
-    def validate_dsv41_adaptive_dspark(self):
+    def validate_dsv41_adaptive_dspark(self) -> None:
+        """Validate adaptive DeepSeek-V4.1 DSpark flags and backend pairing."""
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
             or self.dsv41_dspark_min_batch_size < 1

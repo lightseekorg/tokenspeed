@@ -487,7 +487,8 @@ def test_gds_refuses_disabled_prefix_cache(flags):
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
-def test_dp_local_cuda_graph_accepts_sonic(adaptive):
+def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
+    """Verify DP-local CUDA graphs allow Sonic with or without adaptive mode."""
     argv = _dp_local_graph_args() + ["--sampling-backend", "sonic"]
     if adaptive:
         argv.extend(["--enable-dsv41-adaptive-dspark", "--disable-prefill-graph"])
@@ -499,6 +500,7 @@ def test_dp_local_cuda_graph_accepts_sonic(adaptive):
 
 
 def test_adaptive_dspark_rejects_sonic_with_speculative_sampling():
+    """Verify adaptive DSpark rejects Sonic with speculative sampling."""
     with pytest.raises(ValueError):
         prepare_server_args(
             _dp_local_graph_args()

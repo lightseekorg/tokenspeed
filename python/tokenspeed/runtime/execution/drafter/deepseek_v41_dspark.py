@@ -101,6 +101,17 @@ _BUDGET_HOST_RING_SLOTS = 4
 
 @dataclass(frozen=True)
 class _VerifyDeviceCalibration:
+    """Device-resident calibration tables for one captured decode bucket.
+
+    Attributes:
+        ranges: Contiguous int32 ``[P, 2]`` inclusive context-length bounds.
+        native_ms: Contiguous FP32 ``[P]`` full-budget step latencies in ms.
+        capacities: Contiguous int32 ``[C]`` candidate query budgets in tokens,
+            sorted descending.
+        step_ms: Contiguous FP32 ``[P, C]`` candidate step latencies in ms
+            (pre-offset by policy overhead).
+    """
+
     ranges: torch.Tensor
     native_ms: torch.Tensor
     capacities: torch.Tensor
@@ -109,6 +120,19 @@ class _VerifyDeviceCalibration:
 
 @dataclass
 class _PendingDeviceBudget:
+    """In-flight async host copy of a GPU-selected verification budget.
+
+    Attributes:
+        ready: CUDA event recorded after copying ``[selected_q, min_ctx,
+            max_ctx]`` to ``host``.
+        host: Pinned CPU int32 ``[3]`` ring slot receiving the device decision.
+        snapshot: Feedback snapshot captured when the budget kernel launched.
+        padded_bs: Captured decode graph batch size for this decision.
+        calibrations: Installed calibration tuple active at launch time.
+        policy_ms: Policy overhead in milliseconds active at launch time.
+        version: Buffer invalidation epoch when this request was enqueued.
+    """
+
     ready: torch.cuda.Event
     host: torch.Tensor
     snapshot: tuple[FeedbackSnapshot, ...]
@@ -120,6 +144,18 @@ class _PendingDeviceBudget:
 
 @dataclass(frozen=True)
 class _CompletedDeviceBudget:
+    """Settled GPU budget decision ready for the next matching decode step.
+
+    Attributes:
+        selected_q: Selected total verification query capacity in tokens.
+        context_bounds: ``(min_ctx, upper_ctx)`` token-length range recorded
+            from the step that produced ``selected_q``.
+        snapshot: Feedback snapshot from the launching step for match checks.
+        padded_bs: Captured decode graph batch size this decision targets.
+        calibrations: Installed calibration tuple this decision was built from.
+        policy_ms: Policy overhead in milliseconds active at selection time.
+    """
+
     selected_q: int
     context_bounds: tuple[int, int]
     snapshot: tuple[FeedbackSnapshot, ...]
@@ -368,6 +404,7 @@ class DeepseekV41DSpark(BaseDrafter):
             super().export_slot_state(slot, out, stream, admission_id=admission_id)
 
     def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
+        """Import slot state and invalidate stale verification budgets."""
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
         if self.verify_feedback is not None:
             self.verify_feedback.invalidate()
@@ -376,6 +413,7 @@ class DeepseekV41DSpark(BaseDrafter):
             self._confidence_admission_ids[slot] = admission_id
 
     def on_target_weights_updated(self) -> None:
+        """Drop cached verification costs and scores after target reload."""
         # A hot reload must not reuse or overwrite the boot checkpoint's costs.
         self._verify_cache = None
         self._cached_verify_profiles = ()
@@ -631,7 +669,7 @@ class DeepseekV41DSpark(BaseDrafter):
     def install_verify_calibration(
         self, profiles: tuple[VerifyCalibration, ...], *, policy_ms: float
     ) -> None:
-        """Install rank-consistent startup measurements, never a serving-time file."""
+        """Install rank-consistent startup measurements (never at serving)."""
         if self.verify_budget_policy is None:
             raise ValueError("verification budget mode is disabled")
         if not math.isfinite(policy_ms) or policy_ms < 0:
@@ -660,6 +698,12 @@ class DeepseekV41DSpark(BaseDrafter):
     def _sync_device_calibration(
         self, buffers: _VerifyBudgetBuffers, graph_bs: int
     ) -> None:
+        """Materialize GPU calibration tables for ``graph_bs`` in memory saver.
+
+        Args:
+            buffers: Persistent budget buffer bundle for ``graph_bs``.
+            graph_bs: Captured decode graph batch size to build tables for.
+        """
         policy_ms = self._verify_policy_ms
         matching = sorted(
             (p for p in self._verify_calibrations if p.batch_size == graph_bs),
@@ -747,6 +791,17 @@ class DeepseekV41DSpark(BaseDrafter):
     def _matching_device_budget(
         self, buffers: _VerifyBudgetBuffers, *, actual_bs: int, padded_bs: int
     ) -> _CompletedDeviceBudget | None:
+        """Return the settled GPU budget if it matches the live decode batch.
+
+        Args:
+            buffers: Persistent budget buffer bundle for ``padded_bs``.
+            actual_bs: Live request count in the current decode batch.
+            padded_bs: Padded graph batch size for the current decode batch.
+
+        Returns:
+            The matching ``_CompletedDeviceBudget`` if slot membership, epochs,
+            generations, and calibrations align, or ``None`` otherwise.
+        """
         completed = buffers.completed_device
         if completed is None or self.verify_feedback is None:
             return None
@@ -904,6 +959,16 @@ class DeepseekV41DSpark(BaseDrafter):
         return selected
 
     def _prepare_calibrated_budget(self, *, actual_bs: int, padded_bs: int) -> int:
+        """Select and prepare the verification query budget for a decode step.
+
+        Args:
+            actual_bs: Number of active requests in the decode batch.
+            padded_bs: Captured graph batch size covering ``actual_bs``.
+
+        Returns:
+            Selected total verification query token capacity (either a packed
+            graph budget or the full ``padded_bs * spec_num_tokens`` budget).
+        """
         full = padded_bs * self.spec_num_tokens
         admitted = (
             actual_bs >= self.adaptive_min_batch_size
@@ -1023,6 +1088,13 @@ class DeepseekV41DSpark(BaseDrafter):
     def capture_round_graphs(
         self, graph_bs: int, *, stream: torch.cuda.Stream, pool: tuple[int, int]
     ) -> None:
+        """Capture adaptive verification layout and packet graphs for graph_bs.
+
+        Args:
+            graph_bs: Padded capture batch size to allocate and capture for.
+            stream: CUDA stream used for graph capture.
+            pool: CUDA graph memory pool handle shared with the decode graphs.
+        """
         if self.verify_budget_policy is None or graph_bs < self.adaptive_min_batch_size:
             return
         if graph_bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS:
@@ -1099,7 +1171,8 @@ class DeepseekV41DSpark(BaseDrafter):
             if capacity == graph_bs * self.spec_num_tokens:
                 continue
 
-            def allocate() -> None:
+            def _allocate() -> None:
+                """Launch verify_layout for the current capacity bucket."""
                 dsv41.verify_layout(
                     buffers.scores,
                     query_capacity=capacity,
@@ -1130,11 +1203,11 @@ class DeepseekV41DSpark(BaseDrafter):
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 for _ in range(3):
-                    allocate()
+                    _allocate()
             torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool, stream=stream):
-                allocate()
+                _allocate()
             self._verify_budget_graphs[(graph_bs, capacity)] = graph
         self._verify_layout_counts = None
         self._restore_verify_calibration(graph_bs)
@@ -1343,10 +1416,11 @@ class DeepseekV41DSpark(BaseDrafter):
     def prepare_verify_budget_layout(
         self, scores: torch.Tensor, *, batch_size: int, query_capacity: int
     ) -> None:
-        """Replay a startup-prepared allocation; never capture on the serving path.
+        """Replay a startup-prepared verify layout allocation graph.
 
-        The budget owner must have validated the feedback and agreed on capacity
-        across ranks. The validity flag remains available for diagnostics.
+        Never captures on the serving path. The budget owner must have
+        validated the feedback and agreed on capacity across ranks. The
+        validity flag remains available for diagnostics.
         """
         graph = self._verify_budget_graphs.get((batch_size, query_capacity))
         if graph is None:
@@ -1380,7 +1454,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 pending.owner_buffers.feedback_free.append(pending.feedback_slot)
 
     def replay_decode_graph(self, graph, *, bs: int, graph_bs: int) -> None:
-        # The draft proposes a full block even when the target packs its queries.
+        # The draft proposes a full block even when the target packs queries.
         placement = self.draft_model_runner.expert_placement
         if placement is None or placement.load_rows is None:
             return super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
@@ -1390,8 +1464,15 @@ class DeepseekV41DSpark(BaseDrafter):
             super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
-        # Runs on the forward thread, outside capture, after draft writes.
-        # Do not wait for feedback; a busy copy queue means native fallback.
+        """Schedule async verification feedback or device budget selection.
+
+        Runs on the forward thread outside graph capture after draft writes.
+        Never blocks waiting for a busy copy queue; falls back to native width.
+
+        Args:
+            ctx: Forward context for the completed decode round.
+            graph_bs: Padded CUDA-graph batch size, or None for eager decode.
+        """
         if (
             self.verify_feedback is None
             or ctx.num_extends

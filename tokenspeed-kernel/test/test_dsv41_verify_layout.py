@@ -23,6 +23,10 @@ import math
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention.dsv41 import select_verify_budget, verify_layout
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    _select_verify_budget_kernel,
+)
+from utils import assert_no_triton_compile
 
 
 def reference_layout(
@@ -432,6 +436,7 @@ def _reference_select_verify_budget(
     min_gain: float,
     policy_ms: float,
 ) -> tuple[int, int, int]:
+    """Compute reference verify budget and context bounds on CPU."""
     bs = int(request_slots.shape[0])
     draft = int(latest_scores.shape[1])
     full = padded_bs * (draft + 1)
@@ -616,11 +621,6 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_select_verify_budget_runtime_shapes_do_not_compile():
     """Verify runtime batch and table sizes trigger no Triton recompiles."""
-    from tokenspeed_kernel.ops.attention.dsv41.triton import (
-        _select_verify_budget_kernel,
-    )
-    from utils import assert_no_triton_compile
-
     draft = 5
     latest_full = torch.randn(64, draft, dtype=torch.float32, device="cuda")
     ranges_full = torch.tensor(

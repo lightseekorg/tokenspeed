@@ -131,7 +131,18 @@ class DecodeLadderArgs:
     max_cudagraph_capture_size: int
 
 
-def get_batch_sizes_to_capture(config: ModelExecutorConfig | DecodeLadderArgs):
+def get_batch_sizes_to_capture(
+    config: ModelExecutorConfig | DecodeLadderArgs,
+) -> list[int]:
+    """Compute the sorted, unique decode CUDA-graph batch sizes to capture.
+
+    Args:
+        config: Executor or ladder configuration supplying explicit
+            ``cudagraph_capture_sizes`` (if set), padding mode, and batch caps.
+
+    Returns:
+        Ascending list of positive batch sizes up to the effective capture cap.
+    """
     capture_bs = config.cudagraph_capture_sizes
     max_bs = config.max_num_seqs // max(config.data_parallel_size, 1)
     effective_max = min(config.max_cudagraph_capture_size, max_bs)
