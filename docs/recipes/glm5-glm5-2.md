@@ -54,7 +54,7 @@ pass an explicit `--reasoning-parser` value.
 
 ## Integrate a custom attention backend
 
-GLM5 DSA prefill planning reuses the host-side request lengths and the packed
-page/row plan across full-indexer layers. When you integrate a custom attention
-backend, keep the scheduler-provided CPU length mirrors populated to avoid
-device synchronization in this path.
+GLM5 DeepSeek Sparse Attention prefill planning reuses the host-side request
+lengths and the packed page/row plan across full-indexer layers. When you
+integrate a custom attention backend, keep the scheduler-provided CPU length
+mirrors populated to avoid device synchronization in this path.

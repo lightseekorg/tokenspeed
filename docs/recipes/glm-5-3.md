@@ -1,8 +1,9 @@
 # GLM 5.3
 
 Serve GLM-5.3 with multi-token prediction (MTP) on NVIDIA or AMD GPUs.
-GLM-5.3 follows the GLM-5.2 DSA serving path. Its base checkpoint includes the
-NextN draft layer, so MTP does not require a separate draft checkpoint.
+GLM-5.3 follows the GLM-5.2 DeepSeek Sparse Attention serving path. Its base
+checkpoint includes the NextN draft layer, so MTP does not require a separate
+draft checkpoint.
 
 ## Prerequisites
 
