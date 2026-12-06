@@ -2032,6 +2032,7 @@ def build_device_side(
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
         prepare_quantized_allreduce,
+        prepare_word_max,
         reserve_quantized_allreduce,
     )
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
@@ -2166,6 +2167,13 @@ def build_device_side(
                 max_forward_tokens,
                 server_args.allreduce_quantization,
             )
+        # The greedy argmax over the vocab-sharded head (target and draft)
+        # reduces one packed key per sampled row.
+        prepare_word_max(
+            server_args.mapping.lm_head.tp_group,
+            max_batch_size * decode_input_tokens,
+            backend=None,
+        )
     if communication_first:
         prepare_multimodal()
 

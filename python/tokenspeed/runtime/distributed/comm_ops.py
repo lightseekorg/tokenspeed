@@ -619,6 +619,27 @@ def prepare_all_reduce_runtime(
     return prepared
 
 
+def prepare_word_max(group: Group, max_rows: int, backend: CommBackend | None) -> bool:
+    """Prepare ``group``'s all-reduce MAX of int64 words before graph capture.
+
+    The greedy argmax over a vocab-sharded LM head reduces one packed key per
+    sampled row (``VocabParallelArgmax``); with the word MAX prepared that is
+    one launch (``CommBackend.try_word_max``) instead of an all-reduce MAX.
+    Collective over ``group``.
+
+    Args:
+        group: The LM head's tensor-parallel group.
+        max_rows: Most rows one argmax reduces.
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether the group's word MAX takes ``max_rows`` words.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_word_max(group, max_rows)
+
+
 def prepare_all_reduce_fusion(
     group: Group,
     hidden_dim: int,

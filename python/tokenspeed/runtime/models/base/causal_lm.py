@@ -763,10 +763,8 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__} shares the target embedding and cannot "
                 "keep its own; it is not a pipeline-capable draft."
             )
-        del self.model.embed_tokens.weight
         del self.lm_head.weight
-
-        self.model.embed_tokens.weight = embed
+        self.model.embed_tokens.alias_weight(embed)
         self.lm_head.weight = head
 
         if embed.device.type == "npu":
