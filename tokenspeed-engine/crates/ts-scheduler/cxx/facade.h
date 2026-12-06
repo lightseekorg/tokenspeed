@@ -81,6 +81,7 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
+std::unique_ptr<tokenspeed::ExecutionPlan> take_completed_shared_l2_writes(tokenspeed::Scheduler& scheduler);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
@@ -156,7 +157,7 @@ bool clear_l1_cache(tokenspeed::Scheduler& scheduler);
 bool can_clear_l1_cache(const tokenspeed::Scheduler& scheduler);
 bool can_clear_cache(const tokenspeed::Scheduler& scheduler);
 std::int32_t max_single_request_tokens(const tokenspeed::Scheduler& scheduler);
-rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler);
+rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler, bool provisional);
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler, rust::Slice<const SharedL2AnswerView> answers);
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan);

@@ -388,6 +388,14 @@ std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Sched
             .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
 }
 
+std::unique_ptr<tokenspeed::ExecutionPlan> take_completed_shared_l2_writes(tokenspeed::Scheduler& scheduler) {
+    auto writes = scheduler.TakeCompletedSharedL2Writes();
+    if (writes.empty()) return nullptr;
+    auto plan = std::make_unique<tokenspeed::ExecutionPlan>();
+    for (auto& write : writes) plan->With(tokenspeed::CacheOperation{std::move(write)});
+    return plan;
+}
+
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events) {
     tokenspeed::ExecutionEvent execution_event;
     {
@@ -879,9 +887,10 @@ std::optional<tokenspeed::TailPublication> to_tail(std::int32_t tail_tokens, con
 
 }  // namespace
 
-rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler, bool provisional) {
     rust::Vec<SharedL2LookupView> out;
-    for (const tokenspeed::SharedL2Lookup& lookup : scheduler.StartSharedL2Lookups()) {
+    const auto lookups = provisional ? scheduler.StartSharedL2WorkEstimates() : scheduler.StartSharedL2Lookups();
+    for (const tokenspeed::SharedL2Lookup& lookup : lookups) {
         out.push_back(SharedL2LookupView{.request_id = rust::String(lookup.request_id),
                                          .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
                                          .tokens = to_rust(lookup.tokens),

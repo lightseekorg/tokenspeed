@@ -22,6 +22,7 @@
 
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 namespace tokenspeed {
 
@@ -29,14 +30,31 @@ void Scheduler::handleEvent(const cache::SharedL2WriteDone& event) {
     tier_transfers_.CompleteSharedL2Write(event);
 }
 
+std::vector<SharedL2WriteOperation> Scheduler::TakeCompletedSharedL2Writes() {
+    return std::exchange(completed_shared_l2_writes_, {});
+}
+
 std::vector<SharedL2Lookup> Scheduler::StartSharedL2Lookups() {
+    return startSharedL2Lookups(/*provisional=*/false);
+}
+
+std::vector<SharedL2Lookup> Scheduler::StartSharedL2WorkEstimates() {
+    return startSharedL2Lookups(/*provisional=*/true);
+}
+
+std::vector<SharedL2Lookup> Scheduler::startSharedL2Lookups(bool provisional) {
     std::vector<SharedL2Lookup> lookups;
     if (!shared_l2_proxy_) {
         return lookups;
     }
     for (const auto& request : requests_) {
         auto* admission = request->AdmissionResourcesPtr();
-        if (admission == nullptr || admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kNotAsked) {
+        if (admission == nullptr) {
+            continue;
+        }
+        const auto state = admission->shared_l2_lookup_state;
+        if (state != fsm::SharedL2LookupState::kNotAsked &&
+            (provisional || state != fsm::SharedL2LookupState::kProvisional)) {
             continue;
         }
         const std::int32_t max_tokens = cacheablePrefixTokens(*request);
@@ -55,7 +73,8 @@ std::vector<SharedL2Lookup> Scheduler::StartSharedL2Lookups() {
             admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
             continue;
         }
-        admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kAsked;
+        admission->shared_l2_lookup_state =
+            provisional ? fsm::SharedL2LookupState::kAskedProvisional : fsm::SharedL2LookupState::kAsked;
         lookups.push_back(SharedL2Lookup{.request_id = request->Id(),
                                          .prefix_hashes = {hashes.begin(), hashes.end()},
                                          .tokens = {prompt.tokens.begin(), prompt.tokens.end()},
@@ -73,7 +92,9 @@ std::vector<SharedL2ProxyBlock> Scheduler::ApplySharedL2Answers(const std::vecto
         // A lookup waits in its request's pre-admission state.
         Request* request = findRequest(answer.request_id);
         auto* admission = request != nullptr ? request->AdmissionResourcesPtr() : nullptr;
-        if (admission == nullptr || admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kAsked) {
+        if (admission == nullptr ||
+            (admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kAsked &&
+             admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kAskedProvisional)) {
             throw std::invalid_argument("a shared L2 answer names no lookup that waits for it");
         }
         const std::int32_t tail_tokens = answer.tail ? answer.tail->tail_tokens : 0;
@@ -98,7 +119,10 @@ std::vector<SharedL2ProxyBlock> Scheduler::ApplySharedL2Answers(const std::vecto
         }
         admission->shared_l2_kv_tokens = answer.kv_tokens;
         admission->shared_l2_hit_prefix_pages = full_pages;
-        admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
+        admission->shared_l2_lookup_state =
+            admission->shared_l2_lookup_state == fsm::SharedL2LookupState::kAskedProvisional
+                ? fsm::SharedL2LookupState::kProvisional
+                : fsm::SharedL2LookupState::kSettled;
         proxy_blocks.insert(proxy_blocks.end(), created.begin(), created.end());
     }
     return proxy_blocks;

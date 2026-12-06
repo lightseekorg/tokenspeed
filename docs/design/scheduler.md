@@ -177,14 +177,19 @@ list of the special cases with where each is handled, is the *Shared L2
 pool* entry of `event-loop.md`.
 
 - *Lookups.* `StartSharedL2Lookups()` hands the runtime each waiting prompt's
-  lookup once, and none for a prompt whose Device prefix already covers what
+  initial lookup, and none for a prompt whose Device prefix already covers what
   it may reuse. Before a plan the runtime asks the owner about all of them
   in one request, waits for the reply and applies the answers
   (`ApplySharedL2Answers`), each of which names its prompt by its request
   id; a `Submitted` prompt is absent from forward candidates until its
-  lookup is settled, that is answered or turned out not to be needed
-  (`AdmissionResources::shared_l2_lookup_state`). A miss is an answer that
-  names no page, and its prompt computes.
+  lookup is answered or turned out not to be needed
+  (`AdmissionResources::shared_l2_lookup_state`). A lookup requested through
+  `StartSharedL2WorkEstimates` while a forward issues is provisional: it estimates queued work and pins
+  its hit. The next normal planning round refreshes provisional answers,
+  including misses, before constructing the forward batch. Another rank may
+  have published their prefix in the meantime. A planning lookup cannot
+  itself become provisional. A settled miss names
+  no page, and its prompt computes.
 - *Hits.* An answer becomes proxy Host entries, each standing for a pool
   page the owner pinned under the answer's ticket; from there admission,
   junction cuts and load-back are the Host L2 code. The prompt's

@@ -83,6 +83,8 @@ public:
     // (CheckpointTree::CheckpointOf); the owner chooses the pool pages. Counted
     // as publication stores.
     std::vector<SharedL2WriteOperation> StartSharedL2Writes(const SharedL2Config& limits);
+    std::vector<SharedL2WriteOperation> StartCompletedSharedL2Writes(
+        const SharedL2Config& limits, std::vector<CacheCoordinator::PinnedStoreSource> sources);
     // The runtime committed the write: its Device sources are let go. Throws
     // std::invalid_argument for a write that is not in flight.
     void CompleteSharedL2Write(const cache::SharedL2WriteDone& event);
@@ -342,6 +344,7 @@ private:
         std::vector<std::uint32_t> group_ids;
         std::vector<std::int32_t> buckets;
     };
+    SharedL2WriteOperation startSharedL2Write(StoreSources sources);
     StoreSources acquireStoreSources(WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
                                      std::size_t max_sources);
     // Wraps by design: an id only tells in-flight ops apart, and none stays in

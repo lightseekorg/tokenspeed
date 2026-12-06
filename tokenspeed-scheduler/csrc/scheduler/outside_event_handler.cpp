@@ -178,6 +178,9 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
         /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
             (config_.role != Role::kD && num_computed_tokens <= request.PrefillSize()),
         /*preserve_source_blocks=*/false, /*publish_to_cache=*/config_.PublishesCompletedPages());
+    auto completed_sources = shared_l2_proxy_ && completed.completed_pages
+                                 ? coordinator_.PinCompletedStoreSources(request.BlockTablesRef(), completed)
+                                 : std::vector<CacheCoordinator::PinnedStoreSource>{};
     if (completed.completed_pages) {
         registerKvEventPublication(request, progress.prefix_hashes, *completed.completed_pages);
         coordinator_.CacheCompletedBlocks(request.BlockTablesRef(), completed, progress.access_epoch);
@@ -247,6 +250,11 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     if (shared_l2_proxy_) {
         // The request's pages are released right after this: the pool writes
         // start here to pin them, and the next plan carries them.
+        for (SharedL2WriteOperation& write :
+             tier_transfers_.StartCompletedSharedL2Writes(*config_.shared_l2_config, std::move(completed_sources))) {
+            completed_shared_l2_writes_.push_back(std::move(write));
+        }
+        // Older cached entries retain their ordinary pinning and forward fence.
         for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
             finish_shared_l2_writes_.push_back(std::move(write));
         }

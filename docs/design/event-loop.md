@@ -1476,7 +1476,10 @@ The loop's part:
 * *Ops.* Each plan's shared L2 ops (write, release, touch) go to the
   client when the plan is dispatched, next to the L3 submit; the client
   carries them out on its own threads. A plan that carries shared L2 ops
-  only is not handed to the data plane.
+  only is not handed to the data plane. Finished requests pin their own
+  completed source views before cache deduplication; feedback dispatches
+  those writes without waiting for another plan or unrelated forwards.
+  Ordinary queued publications keep the existing forward fence.
 
 A hit's load is not the loop's: it is a load-back of the plan, which the
 forward thread hands to the client's loader before it puts the load's waits

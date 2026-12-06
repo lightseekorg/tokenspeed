@@ -160,6 +160,11 @@ const IDLE_WAIT: Duration = Duration::from_millis(10);
 
 const FORWARD_PROGRESS_WAIT: Duration = Duration::from_millis(10);
 
+enum SharedL2LookupPurpose {
+    Admission,
+    WorkEstimate,
+}
+
 /// How long the scheduler's active page count is reused before it is taken
 /// again.
 const ACTIVE_PAGES_REFRESH: Duration = Duration::from_millis(100);
@@ -1363,7 +1368,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 });
             }
         } else {
-            busy |= self.shared_l2_round()?;
+            busy |= self.shared_l2_round(SharedL2LookupPurpose::Admission)?;
             self.send_outputs_and_load(Vec::new());
             let allow_prefill = self.prefill_delay_allows_prefill();
             busy |= self.plan_and_dispatch(
@@ -1433,8 +1438,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .advance_head(&storage, &ready)
                 .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
         }
+        let submitted = self.dispatch_completed_shared_l2_writes()?;
         self.record_storage_metrics()?;
-        Ok(!ready.is_empty() || !storage.done.is_empty() || !storage.disk_done.is_empty())
+        Ok(submitted
+            || !ready.is_empty()
+            || !storage.done.is_empty()
+            || !storage.disk_done.is_empty())
     }
 
     fn advance_forward_feedback(
@@ -1442,7 +1451,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         events: &mut Vec<ForwardEvent>,
     ) -> Result<bool, LoopError> {
         if events.is_empty() {
-            return Ok(false);
+            return self.dispatch_completed_shared_l2_writes();
         }
         if let Some(transfer) = self.transfer.as_mut() {
             for event in events.iter() {
@@ -1455,7 +1464,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .advance(events)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
         events.clear();
+        self.dispatch_completed_shared_l2_writes()?;
         Ok(true)
+    }
+
+    fn dispatch_completed_shared_l2_writes(&mut self) -> Result<bool, LoopError> {
+        let Some(shared_l2) = self.shared_l2.as_mut() else {
+            return Ok(false);
+        };
+        let Some(plan) = self.scheduler.take_completed_shared_l2_writes() else {
+            return Ok(false);
+        };
+        // These tickets pin the completed owner's sources, not the global
+        // store queue's potentially unfinished producers.
+        Ok(shared_l2.dispatch(&plan, 0)?)
     }
 
     fn publish_progress(
@@ -1525,7 +1547,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let forward_allowed =
             !self.controls.forward_blocked() && self.cache_clear_started.is_none();
         changed |= self.advance_head_feedback(&storage_reports, forward_allowed)?;
-        changed |= self.shared_l2_round()?;
+        changed |= self.shared_l2_round(SharedL2LookupPurpose::WorkEstimate)?;
         self.poll_transfers(events, outputs, released)?;
         changed |= self.advance_forward_feedback(events)?;
         if changed || !outputs.is_empty() || !released.is_empty() {
@@ -2049,11 +2071,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// recomputed. An answer is no event of the head's batch: the proxy
     /// blocks it creates go back to the pool's client. Returns whether any
     /// prompt was asked about.
-    fn shared_l2_round(&mut self) -> Result<bool, LoopError> {
+    fn shared_l2_round(&mut self, purpose: SharedL2LookupPurpose) -> Result<bool, LoopError> {
         let Some(shared_l2) = self.shared_l2.as_mut() else {
             return Ok(false);
         };
-        let lookups = self.scheduler.start_shared_l2_lookups();
+        let lookups = match purpose {
+            SharedL2LookupPurpose::Admission => self.scheduler.start_shared_l2_lookups(),
+            SharedL2LookupPurpose::WorkEstimate => self.scheduler.start_shared_l2_work_estimates(),
+        };
         if lookups.is_empty() {
             return Ok(false);
         }

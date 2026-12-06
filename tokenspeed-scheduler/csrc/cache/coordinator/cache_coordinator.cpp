@@ -1086,6 +1086,38 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
     }
 }
 
+std::vector<CacheCoordinator::PinnedStoreSource> CacheCoordinator::PinCompletedStoreSources(
+    std::span<BlockTable> tables, const RequestProgress& progress) {
+    _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
+    _assert(progress.completed_pages.has_value(), "completed sources require published pages");
+    store_.ValidateProgress(progress);
+    const CompletedPages& completed = *progress.completed_pages;
+    std::vector<PinnedStoreSource> sources;
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+        for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, completed)) {
+            if (range.keys.empty()) continue;
+            auto window =
+                store_.Groups()[i].Allocator().BlocksToPublish(tables[i], range.first_cache_block, range.keys.size());
+            const auto blocks = window.Blocks();
+            for (std::size_t j = 0; j < range.keys.size(); ++j) {
+                if (blocks[j]) sources.push_back(PinnedStoreSource{range.keys[j], blocks[j]});
+            }
+        }
+        if (GroupIsState(i) && completed.state_checkpoint_pages > 0 && i < completed.state_checkpoint_blocks.size() &&
+            completed.state_checkpoint_blocks[i]) {
+            const CacheKey key{
+                .group_id = store_.Groups()[i].Id(),
+                .content_hash =
+                    ContentHash{
+                        completed.prefix_hashes[static_cast<std::size_t>(completed.state_checkpoint_pages - 1)]},
+                .page_offset = 0};
+            sources.push_back(PinnedStoreSource{key, completed.state_checkpoint_blocks[i]});
+        }
+    }
+    return sources;
+}
+
 void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                                             std::uint64_t access_epoch) {
     _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
