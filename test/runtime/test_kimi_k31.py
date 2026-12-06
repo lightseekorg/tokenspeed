@@ -2583,6 +2583,66 @@ def _k31_attention_stack(
     return attention, comm, router, pool
 
 
+@requires_gpu
+def test_the_router_fills_the_dsa_leaf_buffers_as_its_own_refresh_does() -> None:
+    """A decode refresh through the router writes the DSA leaf's dense
+    lengths and page table in the router's tables launch (on AMD, whose MLA
+    leaf advertises them); every buffer the decode reads holds what the
+    leaf's own refresh writes, padded rows included."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    _, _, router, _ = _k31_attention_stack(
+        kv_cache_dtype=torch.float8_e4m3fn,
+        spec_width=8,
+        heads=12,
+        index_topk=2048,
+        kvp_size=1,
+        kvp_rank=0,
+        full_blocks=40,
+        context_len=8192,
+        q_lora_rank=1536,
+    )
+    leaf = router.leaves[FULL_ATTENTION]
+    dense = leaf._dense_backend
+    if current_platform().is_amd:
+        assert leaf.decode_buffer_targets(4) is not None
+    tables = {
+        FULL_ATTENTION: torch.tensor(
+            [[3, 9, 4, 11], [7, 0, 0, 0], [12, 5, 0, 0]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+    }
+    requests = torch.arange(4, dtype=torch.int32, device="cuda")
+    for seq_lens in ([500, 9, 200, 1], [501, 10, 201, 1]):
+        lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+
+        def buffers():
+            metadata = leaf.forward_decode_metadata
+            return [
+                dense.seq_lens_buf[:4].clone(),
+                dense.page_table_buf[:4].clone(),
+                metadata._dsa_seq_lens_2d.clone(),
+                metadata._dsa_kv_seq_lens.clone(),
+                torch.tensor([metadata.num_extends]),
+            ]
+
+        router.refresh_decode_metadata(
+            4,
+            3,
+            requests,
+            lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+        )
+        routed = buffers()
+        for buf in (dense.seq_lens_buf, dense.page_table_buf):
+            buf.fill_(-3)
+        leaf.refresh_decode_metadata(4, 3, lens, router.stacks.table(FULL_ATTENTION, 4))
+        for got, want in zip(routed, buffers()):
+            assert torch.equal(got, want)
+
+
 def _dense_gated_mla(attention, hidden: torch.Tensor, heads: int) -> torch.Tensor:
     """FP32 K3 MLA (no rotation, sigmoid output gate) over every causal key:
     what sparse MLA must equal while the history fits in index_topk."""
