@@ -359,7 +359,10 @@ def mla_prologue(
         query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` buffer whose
             leading channels already hold the query's non-RoPE part: the
             absorbed latent query (``q_nope_dim == kv_lora_rank``) or a
-            per-head query that attends expanded keys. For absorbed attention
+            per-head query that attends expanded keys. An FP8 query holds a
+            prepared absorbed NoPE prefix; its tail is filled in place from
+            activation-dtype ``q_pe`` while writing the FP8 latent cache.
+            For absorbed attention
             with a non-FP8 cache (not planes) its RoPE channels receive the
             rotated ``q_pe``; otherwise the returned query is a fresh tensor.
         q_pe: Unrotated query RoPE part ``[num_tokens, num_heads, rope_dim]``;

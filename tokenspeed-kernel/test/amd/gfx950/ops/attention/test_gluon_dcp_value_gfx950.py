@@ -126,10 +126,10 @@ def _reference(xs, lses, w_uv, gate, rank):
 
 
 def _current(xs, lses, w_uv, gate, rank):
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla import mla_project_value
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         combine_dcp_attention_partials,
     )
-    from tokenspeed_kernel.ops.attention.mla import mla_project_value
 
     received = torch.stack([_records(x, l)[rank] for x, l in zip(xs, lses)])
     latent = combine_dcp_attention_partials(

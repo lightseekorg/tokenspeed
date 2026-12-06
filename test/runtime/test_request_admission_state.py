@@ -172,6 +172,7 @@ def _gpu_sampler():
             vocab_size=512,
             device="cuda",
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
 

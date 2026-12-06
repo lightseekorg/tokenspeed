@@ -275,17 +275,17 @@ def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():
     assert task["score_threshold"] == 0.96
 
 
-def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp2():
+def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp1():
     path = EVAL_CONFIG_DIR / "qwen3.8-flash-next-mxfp4-evalscope-gsm8k-amd.yaml"
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     server_tokens = shlex.split(task["server"]["command"])
     eval_tokens = shlex.split(task["eval"]["command"])
 
-    assert task["runner"]["labels"] == ["amd-mi35x-2gpu-test"]
+    assert task["runner"]["labels"] == ["amd-mi35x-1gpu-test"]
     assert task["install"] == ["bash test/ci_system/install_deps_rocm.sh"]
     model = "amd/Qwen3.8-Flash-Next-Quark-MXFP4"
     assert flag_value(server_tokens, "--model") == model
-    assert flag_value(server_tokens, "--tensor-parallel-size") == "2"
+    assert flag_value(server_tokens, "--tensor-parallel-size") == "1"
     assert flag_value(server_tokens, "--quantization") == "mxfp4"
     assert flag_value(server_tokens, "--speculative-algorithm") == "MTP"
     assert flag_value(server_tokens, "--speculative-num-steps") == "3"
@@ -387,10 +387,11 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
 
 
 def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    text = (REPO_ROOT / "docs" / "recipes" / "models.md").read_text(encoding="utf-8")
-    section = text.split("## Kimi K3.1 Pro {#kimi-k3-1-pro}", 1)[1]
-    section = section.split("\n## ", 1)[0].split("\n### AMD\n", 1)[1]
-    section = section.split("\n### ", 1)[0]
+    text = (REPO_ROOT / "docs" / "recipes" / "kimi-k3-1-pro.md").read_text(
+        encoding="utf-8"
+    )
+    section = text.split("## Serve on AMD GPUs\n", 1)[1]
+    section = section.split("\n## ", 1)[0].split("\n### ", 1)[0]
     blocks = section.split("```bash\n")
     assert len(blocks) == 2, "expected one bash block in the Kimi-K3.1 AMD recipe"
     tokens = shlex.split(blocks[1].split("```", 1)[0].replace("\\\n", " "))

@@ -6,6 +6,13 @@ peer reads on both single-member and sharded replicas. The current wire,
 publication and DMA retirement rules are documented in
 [Registered peer prefix reads](../design/cache-concepts.md#registered-peer-prefix-reads).
 
+## Implementation status
+
+Peer readers now use Host landing and enter ordinary Device admission after
+publication. Device landing and its adaptive admission have been retired.
+The Device landing sections in this RFC describe the original proposal. Current
+admission and overlap rules are in the [scheduler design](../design/scheduler.md).
+
 ## Summary
 
 Let any engine reuse a prefix that another engine, or another attention-DP
@@ -29,7 +36,7 @@ show the size of the gap: with the next turn on another rank, turns 2-4 drop
 from 3.1-4.5 s to about 1.8 s TTFT and two thirds of the prefill work
 disappears.
 
-PR #3421 gets there with one owner process that indexes, places, pins and
+PR #3421 gets there with one owner process that indexes, places, pins, and
 evicts every page of a pool the prefill ranks share. That owner is on the path
 of every lookup, holds the whole index, receives every write and touch, and is
 a single point of failure. Its tree also sees only the lineage writes carry,
@@ -60,22 +67,23 @@ engines.
   Host cache holds the pages a reader wants.
 - **Reader**: the replica running the request.
 - **Lease**: the holder's record of one reader's claim on a prefix, with a
-  soft and a hard phase (below). It is scheduler state on the holder.
+  soft and a hard phase. It is scheduler state on the holder.
 - **Servicer**: the thread on the replica's first member that receives peer
   messages and answers them.
 
 Holder and reader must share the cache namespace: the same deployment
-identity (configured model and revision, layout, attention TP, KV parallelism, backends,
-quantization, compatibility epoch) and weight version. Under `numerics=auto`,
-the live peer identity allows different MoE expert-parallel sizes. Other
-numerical policies and persistent L3 keys retain the expert-parallel size.
-Same namespace implies the same per-rank layout, so rank *i* of the reader reads only from rank *i* of the holder. Replicas in
-different namespaces never share: the two compare identities when they first
-connect and before every read (Faults, below).
+identity (configured model and revision, layout, attention TP, KV parallelism,
+backends, quantization, compatibility epoch) and weight version. Under
+`numerics=auto`, the live peer identity allows different MoE expert-parallel
+sizes. Other numerical policies and persistent L3 keys retain the
+expert-parallel size. Same namespace implies the same per-rank layout, so rank
+*i* of the reader reads only from rank *i* of the holder. Replicas in different
+namespaces never share: the two compare identities when they first connect and
+before every read (see [Faults](#faults)).
 
 ### Invariants
 
-1. **Each page has one owner.** A holder's pages are indexed, pinned and
+1. **Each page has one owner.** A holder's pages are indexed, pinned, and
    evicted only by the holder's scheduler. No other process decides about
    them. The holder's `BoundaryTree` stays complete because every page enters
    it through the holder's own publication or write-back.
@@ -97,7 +105,7 @@ connect and before every read (Faults, below).
 
 ### Request flow
 
-```
+```text
 holder H (Device + Host, write-back)                 reader R
                                                      request arrives with a peer hint (H)
    (1) LOOKUP ◄──────────────────────────────────────  sent before admission, never awaited by a plan
@@ -152,14 +160,14 @@ the replica (`sync_peer_holder_changes`) so hard pins are visible before a
 cache clear or next plan runs.
 
 The answers hold until then because nothing leaves a holder's cache outside
-a plan: eviction, dead-entry collection and compaction run only while one is
+a plan: eviction, dead-entry collection, and compaction run only while one is
 built, and the next plan is built after the head that applies the pin. A
 member whose data plane still runs the plan dispatched before the answer
 touches no page an accepted pin named: that plan's evictions were already in
 the scheduler state the answer read, and the pin rejects Device pages whose
 H2D load has not been acknowledged by every replica member, and decoded
 endpoints a retraction published whose deferred state commit has not been
-acknowledged (below).
+acknowledged.
 
 **Lookup and soft pin.** The holder probes its own Device and Host prefix
 with the ordinary matchers, so a hybrid model's reply is already cut to a
@@ -195,7 +203,8 @@ answer queues the hard pin of exactly those pages; a pin that finds them
 changed at the head holds nothing. The hard pin takes block references
 (`CacheBlockRef`), so the pages can neither be evicted, relocated by
 compaction nor moved by write-back. Coordinated holders release expired pins
-and leave a tombstone. Independent holders use the liveness policy below.
+and leave a tombstone. Independent holders use the
+[single-member Device liveness policy](#single-member-device-landings).
 
 **Read.** Readers pull: one-sided reads from the holder's registered Device
 cache or Host pool into the reader's Device pages. The holder's data plane
@@ -233,7 +242,7 @@ admitted boundary. No failure stops the engine.
 ### Faults
 
 **A holder goes down** at any step: a lookup without an answer by its
-deadline admits locally; a pin, a read or a release without an answer by its
+deadline admits locally; a pin, a read, or a release without an answer by its
 deadline gives the landing up. Its leases go with it.
 Outstanding layout queries are coalesced only until their answer deadline;
 a send failure clears the query immediately. Later landings can ask again
@@ -243,7 +252,8 @@ along with the cached layouts.
 **A reader goes down.** Soft leases expire on both drivers. Coordinated
 holders expire hard pins under their existing timing contract. Independent
 holders keep hard references until RELEASE or transport teardown. The
-autonomous liveness policy below reports abandoned pins to the launcher.
+[autonomous liveness policy](#single-member-device-landings) reports abandoned
+pins to the launcher.
 
 **A holder restarts** under the same name: its answers and layout carry its
 incarnation, and a reader drops a layout, and any answer, of another
@@ -257,10 +267,11 @@ or a lease the holder kept for the old one.
 **Different models or weights:** every answer carries the holder's namespace
 identity; a reader reads only from a holder whose identity equals its own.
 Equal token hashes under different weights would otherwise land wrong KV. The
-identity includes the deployment facts described above and the weight version. A weight update
-must flush and name its `weight_version`, as with L3; once every rank holds the new weights the
-replica serves and reads under the new identity and forgets the layouts it
-knew, so replicas mid-rollout never read each other.
+identity includes the deployment facts described in [Terms](#terms) and the
+weight version. A weight update must flush and name its `weight_version`, as
+with L3; once every rank holds the new weights the replica serves and reads
+under the new identity and forgets the layouts it knew, so replicas mid-rollout
+never read each other.
 
 **A late write on the reader:** a read that failed or timed out may still have
 work queued at the NIC. The reader keeps the destinations held for a
@@ -305,7 +316,7 @@ engine can unregister its memory.
 Control messages (lookup, pin, release) travel between the replicas'
 servicers over ZMQ, not through the data plane. A fast demux thread delivers
 replies and answers layout queries without waiting on the scheduler lock,
-while the servicer thread drains queued lookup, pin and release RPCs, releasing
+while the servicer thread drains queued lookup, pin, and release RPCs, releasing
 the scheduler lock after each RPC so a burst does not delay the control loop.
 A holder's name is its
 logical endpoint on its node's shared control port, which the
@@ -331,12 +342,13 @@ decision. From the deepest leased node toward the root, a node is demoted only i
 it has no child outside the leased path and no local access since the lookup;
 the walk stops at the first node that fails. Demotion therefore marks a leaf
 chain, and evicting it never opens a gap under another branch (under
-write-back a gap makes everything below it dead, `cache-concepts.md`).
+write-back, a gap makes everything below it dead, as
+[cache concepts](../design/cache-concepts.md) explains).
 
 The chain is demoted as a superseded State checkpoint already is
 (`CacheCoordinator::DemoteEntries`): each entry is dated back to the oldest
 access epoch and marked demoted, so it leaves first on its tier; an entry
-something holds is skipped; any later local hit, touch or publication dates it
+something holds is skipped; any later local hit, touch, or publication dates it
 forward and ends the demotion. A demoted Device entry is never written back to
 the Host (`DemotedEntriesNotWrittenBack` counts them): a peer took a copy, and
 writing it to the local Host would spend Host capacity and D2H bandwidth on a
@@ -360,7 +372,7 @@ overlap and discounts prefill by shared-cache hits beyond its Device prefix.
 Peer reuse adds one more credit: for candidate `w`, the best holder `h != w`
 whose prefix extends `w`'s own by `Δ` blocks contributes
 
-```
+```text
 peer_credit(w, h) = Δ · block_size · weight − fetch_cost(Δ, w, h)
 fetch_cost        = fixed(link) + per_token(link) · Δ · block_size + copy_price · Δ · block_size
 link              = same node (NVLink)  |  different node (RDMA)
@@ -384,8 +396,8 @@ parallelism. Peer sharing requires a single pipeline stage and a single query
 context rank. A prefill replica keeps Host L2 and transfers its prompt to the
 decode replica through the [ordinary PD path](0005-runtime-pd-roles.md).
 A decode replica serves its prompt and generated history to peers. With
-TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`
-and `--peer-prefix-landing-tier device`. Keep prefix caching enabled and
+TP1/KVP1 it may use `--disable-kvstore` together with `--peer-prefix-port`. Decode holders
+can omit the landing tier with or without Host L2. Keep prefix caching enabled and
 omit the Host write-back policy. This holder registers only its Device
 arena, including draft cache fields when present. Once a prefix leaves
 Device memory, the holder cannot serve it from L2. Retraction snapshots, if
@@ -407,7 +419,7 @@ else the detected local address. A holder hint must name the holder exactly
 so: a reader matches the holder's answers by that name.
 `--peer-prefix-answer-timeout-ms` bounds each wait for the holder (lookup,
 layout, pin, release) and `--peer-prefix-min-fetch-tokens` the smallest read
-worth a landing. Lease lifetimes, the lease limit and the read quarantine are
+worth a landing. Lease lifetimes, the lease limit, and the read quarantine are
 fixed (`cache/peer.py`). A process draws a random nonzero 32-bit incarnation
 at startup, which its attention-TP members share. The engine host starts one
 transfer engine per rank with the Device arena and any Host L2 pool registered,
@@ -417,12 +429,12 @@ serving.
 ### WeightStore maintenance on Ascend
 
 The initial memory-saver configuration is a single-member Ascend P/D replica
-using Device Peer with local cache tiers, target discard and an explicitly
+using Device Peer with local cache tiers, target discard, and an explicitly
 versioned WeightStore checkpoint. The model recipe must identify a transferable
 state ABI and the retained DFlash draft. All ranks in the memory domain must
 agree on the memory transition protocol and on remappable Peer participation.
 
-A KV release closes discovery, new reader attempts and new pins. Granted
+A KV release closes discovery, new reader attempts, and new pins. Granted
 leases still process completion and release messages. Peers in the remappable
 namespace retain holder pins until the reader reports actual READ retirement.
 An unknown retirement or a drain timeout leaves the affected memory mapped.
@@ -465,7 +477,7 @@ leases held by tier, demoted and dropped blocks and their returns.
    Host pool. Holder lease (soft and hard), reader fetch with explicit
    holder in the request, boundary fallback. Two-replica tests on one node and
    across two nodes; token-identical output with and without reuse.
-2. Medium in KV events; Dynamo peer credit, link cost models and hints.
+2. Medium in KV events; Dynamo peer credit, link cost models, and hints.
 3. Holder demotion of the leaf chain a complete read released.
 4. Larger scopes: KV-page sharding. The decode role as a holder came with
    RFC 0005.
@@ -492,7 +504,8 @@ leases held by tier, demoted and dropped blocks and their returns.
 2. Whether a landing should keep a shorter confirmed prefix for groups whose
    tables do not depend on the boundary (full history only).
 
-### Observing peer reuse
+<a id="observing-peer-reuse"></a>
+## Peer reuse metrics
 
 With engine metrics enabled, the attention-DP owner records one
 `tokenspeed:peer_consumed_tokens` sample per finished hinted request. Consumption
@@ -503,23 +516,24 @@ If the router supplied `peer_expected_tokens`, the same request also contributes
 outcome. An older hint with no estimate still contributes consumption.
 
 `tokenspeed:peer_stage_seconds_count` counts visits by stage and outcome.
-Inspect lookup, admission, layout, pin, read_agreement, release and quarantine separately.
-The lookup_to_ready and landing timers span multiple stages. hard_pin uses the
-holder's clock, from PIN application until actual release or expiry.
-`tokenspeed:peer_hard_pin_remaining_seconds` measures deadline minus that time.
-`tokenspeed:peer_shard_seconds` measures device-fence wait, read queue delay and
-transport service on each rank. Sum `tokenspeed:peer_outstanding_read_bytes`
-over reader ranks for bytes queued or executing against a holder; count distinct
-reader replicas with a positive sum to obtain concurrency at scrape time.
-Use `tokenspeed:peer_read_bytes_total` for successful physical payload;
-`tokenspeed:peer_read_source_bytes_total` splits it, and the Disk pages a holder
-pushed with it ([RFC 0006](0006-disk-tier.md)), by the holder's `source_tier`:
-`device`, `host` or `disk`.
-Scheduler gauges track leases, hard-pinned blocks and requests looking or landing.
-A reader process that dies before terminal observation cannot report a completed
-sample; frontend failures and holder expiry remain independently observable.
+Inspect `lookup`, `admission`, `layout`, `pin`, `read_agreement`, `release`, and
+`quarantine` separately. The `lookup_to_ready` and `landing` timers span
+multiple stages. `hard_pin` uses the holder's clock, from PIN application until
+actual release or expiry. `tokenspeed:peer_hard_pin_remaining_seconds` measures
+deadline minus that time. `tokenspeed:peer_shard_seconds` measures device-fence
+wait, read queue delay, and transport service on each rank. Sum
+`tokenspeed:peer_outstanding_read_bytes` over reader ranks for bytes queued or
+executing against a holder; count distinct reader replicas with a positive sum
+to obtain concurrency at scrape time. Use `tokenspeed:peer_read_bytes_total`
+for successful physical payload; `tokenspeed:peer_read_source_bytes_total`
+splits it, and the Disk pages a holder pushed with it
+([RFC 0006](0006-disk-tier.md)), by the holder's `source_tier`: `device`,
+`host`, or `disk`. Scheduler gauges track leases, hard-pinned blocks, and
+requests looking or landing. A reader process that dies before terminal
+observation cannot report a completed sample; frontend failures and holder
+expiry remain independently observable.
 
-### Protocol progress by replica topology
+## Protocol progress by replica topology
 
 When peer prefix sharing is enabled, the runtime selects the protocol owner
 from the number of members in the replica and the scheduler's configured
@@ -548,11 +562,11 @@ An incomplete transfer increments `failed_landings`.
 
 The existing servicer timestamps and forwards incoming messages to the existing
 Host protocol worker. The worker registers its wake handle before draining any
-queue, so the first arrival can also wake an idle worker. A pending lookup, PIN or reservation yields on cache
-contention. RELEASE uses a capability bound to the hard lease's existing
+queue, so the first arrival can also wake an idle worker. A pending lookup, PIN,
+or reservation yields on cache contention. RELEASE uses a capability bound to the hard lease's existing
 source references. It drops their strong counts before acknowledging, including
 while DP is waiting in a forward. Only the cache owner runs uniqueness observers,
-demotes cache entries and returns unused storage to its pool. Duplicate releases
+demotes cache entries, and returns unused storage to its pool. Duplicate releases
 receive the same answer during the record lifetime. No extra thread is needed.
 
 During shutdown the independent worker drops queued reservations and grants,
@@ -571,7 +585,7 @@ Adaptive admission probes the local prefix again when the request reaches
 its place in the prefill queue. It compares the compute saved on the additional
 prefix with the estimated exposed wait for a landing, including failed attempts.
 The estimate starts with experimental Lite17B values and updates from retired
-attempts on this reader, grouped by the combination of Device, Host and Disk
+attempts on this reader, grouped by the combination of Device, Host, and Disk
 sources and by locality. Disk pushes have independent feedback from Host reads. Successful
 samples price the interval from writable pages through RELEASE acknowledgement.
 The first sample replaces the prior. After eight samples the update weight is
@@ -591,7 +605,7 @@ destinations through transfer retirement and cancellation.
 The reader includes the original checkpoint in the PIN. If the lookup's
 soft lease has expired, the holder resolves the same checkpoint and acquires
 references in the same exchange. The reader checks the holder incarnation,
-namespace, prefix length and full source-page mapping against the lookup
+namespace, prefix length, and full source-page mapping against the lookup
 and its writable grant before issuing DMA. Eviction or a changed mapping
 falls back to local prefill without a second lookup. While the holder has
 unretired replay work, both ordinary and checkpoint PINs reject any mapping

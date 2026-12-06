@@ -133,6 +133,9 @@ _ROWS_PER_PROGRAM: dict[tuple[int, int], dict[int, int]] = {
     (16480, 2560): {1: 8, 4: 16, 8: 16, 16: 32},
     # Qwen3.8-Flash-Next TP1 attention q (with the output gate), k, v.
     (13312, 2560): {1: 8, 4: 32, 8: 32, 16: 64},
+    # Qwen4-35B-A3B TP1 at 5-16 rows: 8-11% faster than the narrow programs.
+    (9216, 2048): {8: 24, 16: 48},  # attention QKV with the output gate
+    (10240, 2048): {8: 24, 16: 64},  # PLE projection
 }
 # Outputs wider than _MFMA_MAX_BLOCK_N columns a CU (N above 8192 on 256 CUs)
 # with no measured tile height in _ROWS_PER_PROGRAM split into 32-column
@@ -1143,6 +1146,20 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (16480, 2560): frozenset({1, 4, 16}),  # GDN in_proj
     (13312, 2560): frozenset({1, 4, 16}),  # attention QKV with the output gate
     (2560, 6144): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
+    # Qwen4-35B-A3B TP1 and its MTP draft layer: 2-49% faster than hipBLASLt
+    # at 2-16 rows. Single rows of the other shapes take the row-CTA GEMV.
+    (256, 2048): frozenset({4, 16}),  # MoE router gate
+    (640, 2048): frozenset({4, 16}),  # QSA indexer
+    (2048, 2048): frozenset({4, 16}),  # draft fc
+    (2048, 4096): frozenset({4, 16}),  # GDN out_proj, attention o_proj
+    (9216, 2048): frozenset({4, 16}),  # attention QKV with the output gate
+    (10240, 2048): frozenset({4, 16}),  # PLE projection
+    (12352, 2048): frozenset({4, 16}),  # GDN in_proj
+    # GLM-5.3 NextN eh_proj, row-parallel over attention TP 8 / 4 / 1: beat
+    # hipBLASLt at 1-16 rows in cold-weight graph replay.
+    (6144, 1536): frozenset({1, 4, 16}),
+    (6144, 3072): frozenset({1, 4, 16}),
+    (6144, 12288): frozenset({1, 4, 16}),
 }
 
 

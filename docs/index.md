@@ -1,71 +1,25 @@
 ---
-layout: home
-
-hero:
-  name: TokenSpeed
-  text: Speed-of-light LLM inference
-  tagline: Production-oriented docs for launching, tuning, and operating low-latency OpenAI-compatible serving.
-  actions:
-    - theme: brand
-      text: Get started
-      link: /guides/getting-started
-    - theme: alt
-      text: Launch recipes
-      link: /recipes/models
-    - theme: alt
-      text: Server parameters
-      link: /configuration/server
-
-features:
-  - title: Launch first
-    details: Start with concrete commands, then tune the exact knobs that affect memory, scheduling, parallelism, and kernels.
-  - title: Familiar parameters
-    details: TokenSpeed keeps familiar parameter names where the runtime semantics match, with TokenSpeed-specific knobs documented separately.
-  - title: Model recipes
-    details: Recipes collect the launch patterns used for Kimi and GPT-OSS deployments.
-  - title: Operational surface
-    details: Parallelism and configuration guidance stay close to the serving paths operators actually use.
+layout: doc
+aside: false
+prev: false
+next: false
 ---
 
-## Start here
+<a id="start-here"></a><a id="common-workflow"></a><a id="minimal-server"></a><a id="high-performance-shape"></a>
 
-- [Getting started](./guides/getting-started.md)
-- [Launching a server](./guides/launching.md)
-- [Model recipes](./recipes/models.md)
-- [Server parameters](./configuration/server.md)
-- [Compatible parameters](./configuration/compatible-parameters.md)
-- [Parallelism](./serving/parallelism.md)
+<HomeHero />
 
-## Common workflow
+## Design notes and RFCs
 
-1. Install the runtime and kernel packages.
-2. Pick a launch recipe close to your model family and hardware.
-3. Set model loading, memory, scheduler, and parallelism parameters explicitly.
-4. Validate correctness and throughput together before changing more than one tuning dimension.
+Use the task guides and parameter references to deploy and operate TokenSpeed.
+For architectural context, use the following document types:
 
-## Minimal server
-
-```bash
-tokenspeed serve openai/gpt-oss-20b \
-  --host 0.0.0.0 \
-  --port 8000 \
-  --tensor-parallel-size 1
-```
-
-The server exposes an OpenAI-compatible API under `/v1`.
-
-## High-performance shape
-
-Large MoE deployments usually make the same decisions:
-
-- model path and revision
-- context length and KV cache dtype
-- scheduler token and sequence budgets
-- attention and MoE backends
-- tensor, data, and expert parallelism
-- reasoning, tool-call, and speculative decoding parsers
-
-See [Model recipes](./recipes/models.md) for concrete examples and
-[Server parameters](./configuration/server.md) for the parameter reference.
-
-See [Biweekly releases](./guides/weekly-release.md) for the release sequence and recovery.
+- **Design notes** explain current subsystem architecture, invariants, and
+  rationale. Start with the [event loop design](./design/event-loop.md),
+  [cache concepts](./design/cache-concepts.md),
+  [scheduler design](./design/scheduler.md), or
+  [unified decode path](./design/unified_path.md).
+- **RFCs** record proposals and historical decisions. Check the status at the
+  start of each RFC before using it as architectural context. For example, see
+  the [Rust control plane RFC](./rfcs/0002-rust-control-plane.md) or the
+  [forward reload RFC](./rfcs/0003-forward-reload.md).

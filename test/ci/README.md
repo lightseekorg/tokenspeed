@@ -64,15 +64,16 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
+Parts ii–v run their test files in four pytest-xdist workers that share the
+GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
 kernel suite once. New files enter the corresponding remainder partition.
 
 On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
-`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
-the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
-`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+`test/amd/gfx950/ops/monokernel/` and `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`. `ut-tokenspeed-kernel` runs the rest, preserving its separate
 numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
@@ -80,6 +81,18 @@ All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `est_time` (`run_ci_suite.py --auto-partition-*`). The suite starts one `pytest`
 process per file, so per-file startup is a large share of its time, and
 running it in one job takes longer than the kernel unit tests.
+
+`run_ci_suite.py --max-parallel-files N` runs up to `N` of those processes at
+once on the task's GPUs. A file that reads device-wide free memory, starts an
+engine (which sizes its cache from that memory and binds default ports), or
+asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
+the shared files. A pre-commit check requires it for runtime tests that call
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
+`CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
+that host packed tasks, whose CPUs and host memory carry them, and
+`runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
+in Iris initialization.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
@@ -95,13 +108,12 @@ tensor parallelism 2 and three-step MTP. It keeps KVStore enabled and uses the
 bounded non-thinking chat template for CI stability. The task requires a score
 of at least 0.96.
 
-The AMD variant runs the AMD Quark MXFP4 checkpoint the same way on two MI35x
-GPUs. Its MTP layer is BF16 in the checkpoint, so the draft model runs
+The AMD variant runs the AMD Quark MXFP4 checkpoint the same way, but on one
+MI35x GPU. Its MTP layer is BF16 in the checkpoint, so the draft model runs
 unquantized.
 
 The Qwen3.8 Flash Next MXFP4 monokernel task serves the same checkpoint on
-one GPU with `--decode-monokernel` and three-step MTP. It uses the same 2-GPU
-MI35x runners, whose Hugging Face cache already holds the checkpoint. It sends the first
+one GPU with `--decode-monokernel` and three-step MTP. It sends the first
 128 GSM8K test questions one at a time
 (`test/single_request_benchmark/gsm8k_decode.py`). Every decode step then has
 one request, so the decode monokernel serves every step. The batched GSM8K
@@ -109,7 +121,7 @@ eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
 which leaves out time to first token. The reference comes from main runs on
-that runner and sits just below the latest of them, with a threshold of 0.95.
+the 2-GPU MI35x runners and sits just below the latest of them, with a threshold of 0.95.
 A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
@@ -199,10 +211,10 @@ workflows map that to GitHub Actions `continue-on-error`.
 # whole task can fail without blocking the workflow
 optional: true
 
-# only the MI35x 1-GPU entry is non-blocking; other entries of the same
+# only the MI355 1-GPU entry is non-blocking; other entries of the same
 # task still block on failure
 optional:
-  amd-mi35x-1gpu-test: true
+  amd-mi355-1gpu: true
 ```
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
@@ -526,7 +538,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi350-1gpu-bench` runner pool and
+The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD

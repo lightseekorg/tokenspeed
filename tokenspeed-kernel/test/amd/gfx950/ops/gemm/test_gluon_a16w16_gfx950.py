@@ -693,9 +693,17 @@ _QWEN38_DECODE_CASES = [
     pytest.param((21, 2560, 2560), id="mtp-fc-all-tiles-in-flight"),
 ]
 
+# Qwen4-35B-A3B TP1 verify rows of 5-16 requests.
+_QWEN4_DECODE_CASES = [
+    pytest.param((20, 256, 2048), id="qwen4-router"),
+    pytest.param((64, 640, 2048), id="qwen4-indexer"),
+    pytest.param((28, 2048, 4096), id="qwen4-out-proj"),
+    pytest.param((52, 2048, 4096), id="qwen4-out-proj-64-row-tile"),
+]
 
-@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES)
-def test_qwen38_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
+
+@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES + _QWEN4_DECODE_CASES)
+def test_qwen_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
     torch.manual_seed(0)
     m, n, k = shape
     assert supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
@@ -835,6 +843,17 @@ def test_value_projection_bmm_row_count_does_not_recompile() -> None:
     with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
         for rows in (3, 5, 8, 9, 15, 24, 31, 40, 48, 61):
             run(rows)
+
+
+@pytest.mark.parametrize("rows", [2, 4, 37, 128, 256])
+def test_glm_indexer_key_projection_matches_reference(rows: int) -> None:
+    # GLM-5.3's fused indexer wk + weights_proj: 160 rows over hidden 6144.
+    torch.manual_seed(0)
+    a = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((160, 6144), device="cuda", dtype=torch.bfloat16) * 0.02
+    assert supports_gluon_mm_a16w16_decode_gfx950(rows, 160, 6144)
+    out = _decode(a, b, torch.bfloat16)
+    torch.testing.assert_close(out, torch.mm(a, b.T), atol=1e-3, rtol=_RTOL)
 
 
 def test_grouped_bmm_without_a_config_matches_reference() -> None:

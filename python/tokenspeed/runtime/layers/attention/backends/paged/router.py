@@ -596,6 +596,19 @@ class CacheGroupRouter(AttentionBackend):
         if self._offload_adapter is not None:
             self._offload_adapter.prefetch(layer, selection, positions)
 
+    def offloads_sparse_kv(self, layer) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        return (
+            self._offload_adapter is not None
+            and self._offload_adapter.offloads_layer(layer.layer_id)
+        )
+
+    def sparse_kv_read_indices(self, layer, selection):
+        """Return prepared hot-buffer read slots for an offloaded layer."""
+        if self._offload_adapter is not None:
+            return self._offload_adapter.read_indices(layer, selection)
+        return selection
+
     def write_locations(
         self, layer: PagedAttention, forward_mode: ForwardMode
     ) -> torch.Tensor:

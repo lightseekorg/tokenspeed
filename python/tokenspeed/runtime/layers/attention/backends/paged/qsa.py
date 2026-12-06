@@ -285,32 +285,15 @@ class QSAAttnBackend(MHAAttnBackend):
                 query_positions = draft_rows.query_positions
             elif selection.selected_slots.shape[0] != rows:
                 raise RuntimeError("QSA selection must have one row per query")
-            if (
-                self._bf16_scratch is not None
-                and max_seqlen_q is None
-                and ctx.draft_narrowing is None
-            ):
-                # A large target extend attends a BF16 copy of its pages;
-                # None keeps the FP8 path below.
-                output = self._bf16_scratch.attention(
-                    q,
-                    k_cache,
-                    v_cache,
-                    topk_indices,
-                    page_table=layout.full_page_table,
-                    seq_lens=layout.seq_lens,
-                    lengths=self._extend_lengths,
-                    scale=layer.scaling,
-                )
-                if output is not None:
-                    return output.reshape(rows, -1)
             if max_seqlen_q is None:
                 metadata = self.forward_extend_metadata
                 if metadata is None:
                     raise RuntimeError("QSA ragged queries require extend metadata")
-                offsets = tuple(metadata.cu_extend_seq_lens_cpu)
+                offsets = tuple(metadata.cu_extend_seq_lens_cpu[: ctx.bs + 1])
+                cu_query_lens = metadata.cu_extend_seq_lens[: ctx.bs + 1]
             else:
                 offsets = tuple(range(0, rows + 1, max_seqlen_q))
+                cu_query_lens = None
             # Graph breaks may copy physical slots into a stable buffer;
             # logical candidates stay in the indexer's per-forward memo.
             sparse_metadata = QSASparseMetadata(
@@ -327,7 +310,26 @@ class QSAAttnBackend(MHAAttnBackend):
                     self._metadata_capacity_rows // self.spec_num_tokens,
                     self.spec_num_tokens,
                 ),
+                cu_query_lens=cu_query_lens,
             )
+            if (
+                self._bf16_scratch is not None
+                and max_seqlen_q is None
+                and ctx.draft_narrowing is None
+            ):
+                output = self._bf16_scratch.attention(
+                    q,
+                    k_cache,
+                    v_cache,
+                    topk_indices,
+                    page_table=layout.full_page_table,
+                    seq_lens=layout.seq_lens,
+                    lengths=self._extend_lengths,
+                    scale=layer.scaling,
+                    sparse_metadata=sparse_metadata,
+                )
+                if output is not None:
+                    return output.reshape(rows, -1)
         if k_cache.dtype == torch.uint8:
             # Inline FP4 carries the E4M3 bytes in the payload rows.
             k_scale, v_scale = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)

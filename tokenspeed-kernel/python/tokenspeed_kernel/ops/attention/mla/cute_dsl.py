@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL MLA value projection for NVIDIA Blackwell.
+"""CuTe DSL MLA query and value projections for NVIDIA Blackwell.
 
 Registers the headwise BF16 value projection for
 ``mla_project_value``: one launch projects the absorbed latent through ``w_vc``
@@ -37,6 +37,7 @@ from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
+    pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -44,6 +45,66 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 _LATENT, _VALUE = 512, 128
 
 logger = logging.getLogger(__name__)
+
+
+@register_kernel(
+    "attention",
+    "mla_project_query_fp8",
+    name="cute_dsl_mla_project_query_fp8",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0), vendors=frozenset({"nvidia"})
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(torch.bfloat16),
+                weight=dense_tensor_format(torch.bfloat16),
+            )
+        }
+    ),
+    priority=Priority.PERFORMANT,
+    traits={
+        "input_dim_align": frozenset({8}),
+        "kv_lora_rank_align": frozenset({16}),
+        "inputs_aligned": frozenset({True}),
+    },
+)
+def cute_dsl_mla_project_query_fp8(
+    query: torch.Tensor, weight: torch.Tensor, rope_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return an absorbed FP8 prefix and the packed query's original tail view."""
+    from tokenspeed_kernel.thirdparty.cute_dsl.bmm_fp8_quantize import bmm_fp8_quantize
+
+    rows = query.shape[0]
+    heads, latent_dim, input_dim = weight.shape
+    packed = query.view(rows, heads, input_dim + rope_dim)
+    q_nope, q_pe = packed.split((input_dim, rope_dim), dim=-1)
+    out = torch.empty(
+        (rows, heads, latent_dim + rope_dim),
+        device=query.device,
+        dtype=torch.float8_e4m3fn,
+    )
+    bmm_fp8_quantize(
+        q_nope.transpose(0, 1),
+        weight,
+        out[..., :latent_dim].transpose(0, 1),
+        enable_pdl=pdl_enabled(),
+    )
+    return out, q_pe
+
+
+def _rows_addressable(tensor: torch.Tensor, elements: int, align: int) -> bool:
+    """Whether vector accesses of ``elements`` reach every row of ``tensor``.
+
+    Row offsets stay int32: decode batches span far fewer than 2**31 elements.
+    """
+    return (
+        tensor.stride(-1) == 1
+        and all(s % elements == 0 for s in tensor.stride()[:-1])
+        and tensor.data_ptr() % align == 0
+        and tensor.shape[0] * tensor.stride(0) < 2**31
+    )
 
 
 def _addressable(
@@ -59,17 +120,10 @@ def _addressable(
     ``attention`` must hold ``heads`` heads.
     """
     rows = [(attention, 8, 16)] + [(t, 2, 4) for t in (gate, out) if t is not None]
-    # Row offsets stay int32: decode batches span far fewer than 2**31 elements.
     return (
         weight.stride() == (_LATENT * _VALUE, 1, _LATENT)
         and weight.data_ptr() % 16 == 0
-        and all(
-            t.stride(-1) == 1
-            and all(s % elements == 0 for s in t.stride()[:-1])
-            and t.data_ptr() % align == 0
-            and t.shape[0] * t.stride(0) < 2**31
-            for t, elements, align in rows
-        )
+        and all(_rows_addressable(*row) for row in rows)
         and attention.shape[1] == heads
     )
 
@@ -145,14 +199,21 @@ class DcpValueTail:
     Every rank's BF16 attention partials of ``heads`` local heads per rank go
     to their head owners through Lamport mailboxes, which merge them as
     ``combine_dcp_attention_partials`` does and project them as
-    ``cute_dsl_mla_project_value`` does, in one launch.
+    ``cute_dsl_mla_project_value`` does, in one launch; :meth:`merge` stops
+    at the merged latent. A tail that does not ``project`` serves merges only.
 
     Built by :func:`create_dcp_value_tail`; holds ``2 * ranks * rows * heads``
     partial rows of 1 KiB in symmetric memory.
+
+    Attributes:
+        mailbox: The group's symmetric-memory mailboxes and call count.
+        project: Whether :meth:`serves` admits projecting calls; when false,
+            the tail serves merges only (:meth:`merge`).
     """
 
-    def __init__(self, mailbox) -> None:
+    def __init__(self, mailbox, *, project: bool) -> None:
         self.mailbox = mailbox
+        self.project = project
 
     def serves(
         self,
@@ -164,13 +225,14 @@ class DcpValueTail:
     ) -> bool:
         """Whether :meth:`__call__` serves these tensors.
 
-        Only sizes, dtypes, and the weight's layout decide, which every rank
-        of a call shares.
+        Only the tail's ``project``, sizes, dtypes, and the weight's layout
+        decide, which every rank of a call shares.
         """
         box = self.mailbox
         rows = partials.shape[0]
         return (
-            partials.dtype == torch.bfloat16
+            self.project
+            and partials.dtype == torch.bfloat16
             and partials.dim() == 3
             and partials.shape[1:] == (box.size * box.heads, _LATENT)
             and 0 < rows <= box.cap
@@ -205,14 +267,72 @@ class DcpValueTail:
             ValueError: If a stride, an alignment, or a row span past int32
                 offsets is one the kernel cannot address.
         """
-        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import stream
-
         box = self.mailbox
         if not _addressable(partials, weight, gate, out, heads=box.size * box.heads):
             raise ValueError("the DCP value tail cannot address these tensors")
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_value
 
-        dcp_value(partials, lse, self.mailbox, weight, gate, out, stream(out.device))
+        dcp_value(partials, lse, self.mailbox, weight, gate, out)
+        return out
+
+    def serves_merge(self, partials: torch.Tensor, lse: torch.Tensor) -> bool:
+        """Whether :meth:`merge` serves these partials.
+
+        Only sizes, dtypes and the LSE's unit inner stride decide, which every
+        rank of a call shares.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` attention
+                partials for every rank's heads, with ``rows`` > 0.
+            lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
+                partials, with unit inner stride.
+
+        Returns:
+            True when :meth:`merge` takes these inputs.
+        """
+        box = self.mailbox
+        return (
+            partials.dtype == torch.bfloat16
+            and partials.dim() == 3
+            and partials.shape[1:] == (box.size * box.heads, _LATENT)
+            and partials.shape[0] > 0
+            and lse.dtype == torch.float32
+            and lse.shape == partials.shape[:2]
+            and lse.stride(-1) == 1
+        )
+
+    def merge(self, partials: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+        """Merge every rank's partials of this rank's heads, without projecting.
+
+        ``partials`` and their natural-log ``lse`` merge into a new contiguous
+        ``[rows, heads, 512]`` BF16 latent: the bits of the records all-to-all
+        and ``combine_dcp_attention_partials``. More rows than the mailbox
+        holds (a prefill's) stream through it in rounds of its capacity, in one
+        launch. Calls share the mailbox with :meth:`__call__`; every rank of the
+        group makes the same calls; see :meth:`serves_merge`.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` partials that
+                :meth:`serves_merge` accepts.
+            lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
+                partials.
+
+        Returns:
+            A new contiguous BF16 ``[rows, heads, 512]`` merged latent for
+            this rank's heads.
+
+        Raises:
+            ValueError: If a stride, an alignment, or a row span past int32
+                offsets is one the kernel cannot address.
+        """
+        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_merge
+
+        box = self.mailbox
+        out = partials.new_empty((partials.shape[0], box.heads, _LATENT))
+        # Every round addresses at most cap rows from its own 64-bit base.
+        if not _rows_addressable(partials[: box.cap], 8, 16):
+            raise ValueError("the DCP merge cannot address these partials")
+        dcp_merge(partials, lse, box, out)
         return out
 
 
@@ -242,7 +362,11 @@ def create_dcp_value_tail(
         eligible: The caller's own verdict for this rank, voted on with the rest.
 
     Returns:
-        The tail, or None on every rank.
+        The tail, or None on every rank. On SM107 the tail only merges and
+        leaves the projection to ``mla_project_value``, which keeps the
+        unfused numerics: the tail would project as
+        ``cute_dsl_mla_project_value``, which SM107's ``mla_project_value``
+        does not run.
     """
     from tokenspeed_kernel.ops.communication.fabric import symm_mem_reachable
 
@@ -252,9 +376,11 @@ def create_dcp_value_tail(
         and current_platform().is_nvidia
         and device.type == "cuda"
         and device.index is not None
-        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
         and degree in (2, 4, 8)
         and 0 < heads
+        # A merge past the mailbox splits the SMs between merging and pushing CTAs.
+        and 2 * heads <= torch.cuda.get_device_properties(device).multi_processor_count
         and 0 < rows
         # The merge reads the local mailbox through int32 element offsets.
         and 2 * degree * rows * heads * _LATENT < 2**31
@@ -283,5 +409,7 @@ def create_dcp_value_tail(
     if not ok:
         return None
     return DcpValueTail(
-        DcpValueMailbox(group, device, heads=heads, cap=rows, timeout_ns=timeout_ns)
+        DcpValueMailbox(group, device, heads=heads, cap=rows, timeout_ns=timeout_ns),
+        # It projects as cute_dsl_mla_project_value, not as SM107's mla_project_value.
+        project=torch.cuda.get_device_capability(device) in ((10, 0), (10, 3)),
     )

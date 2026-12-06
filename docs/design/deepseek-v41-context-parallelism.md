@@ -1,9 +1,13 @@
 # DeepSeek V4.1 context parallelism
 
-V4.1 has three independent responsibilities: QCP partitions prefill queries,
-KVP partitions persistent global KV and indexer K pages, and DCP computes
-decode attention over those pages. All groups are subgroups of attention TP;
-these modes do not add devices.
+DeepSeek V4.1 separates three independent responsibilities:
+
+- Query context parallelism (QCP) partitions prefill queries.
+- KV parallelism (KVP) partitions persistent global KV and indexer K pages.
+- Decode context parallelism (DCP) computes decode attention over those pages.
+
+All three groups are subgroups of attention tensor parallelism (TP); these
+modes do not add devices.
 
 ## Query computation
 
@@ -15,17 +19,20 @@ CED-tail Reindex remain on their existing paths.
 
 Attention QCP exchanges local-head queries for a contiguous subset of query
 rows with all heads. Selected prefill attention computes that subset, then an
-inverse exchange restores the TP head layout. SWA-only and global-attention
-layers have separate minimum query counts to amortize communication.
+inverse exchange restores the TP head layout. Layers with only sliding-window
+attention (SWA) and global-attention layers have separate minimum query counts
+to amortize communication.
 
-These are operator-local partitions. Hidden states, Engram, MoE, compressor
-work, and DSpark auxiliary states retain their existing layouts. The
-model-wide `--query-context-parallel-size` layout below is separate; the two
-cannot be enabled together.
+These are operator-local partitions. Hidden states, Engram, mixture-of-experts
+(MoE), compressor work, and DSpark auxiliary states retain their existing
+layouts. The model-wide `--query-context-parallel-size` layout described in
+[Model-wide QCP](#model-wide-qcp) is separate; the two cannot be enabled
+together.
 
 ## Model-wide QCP
 
-On the PD prefill role, `--query-context-parallel-size` shards each extend
+On the prefill role in prefill/decode disaggregation (PD),
+`--query-context-parallel-size` shards each extend
 forward's rows in per-request zigzag order over attention TP (`QueryShardPlan`), from
 the embedding through the final norm. Attention heads stay replicated, so a
 rank attends its own rows with every head against the complete history and
@@ -42,7 +49,7 @@ coordinates always describe the complete span; only compute rows are local.
   selected rows back into canonical order, without redistribution. The backend plans these row maps once
   per forward from host spans.
 - Ranks without local rows still join every collective: projection and SWA
-  gathers, KVP history gathers, Engram and MoE.
+  gathers, KVP history gathers, and Engram and MoE.
 - With TP-sharded Engram tables, Engram gathers hash IDs and reduce-scatters
   table contributions back to local rows. A shared host table or a group of
   peer-mapped Engram shards reads each rank’s local query IDs directly.
@@ -52,17 +59,17 @@ coordinates always describe the complete span; only compute rows are local.
 
 KVP is either 1 (replicated KV) or equal to QCP, in which case every rank
 gathers the same per-request history from the page owners. Model-wide QCP
-requires eager, text-only pure prefill without PP.
+requires eager, text-only pure prefill without pipeline parallelism (PP).
 
 ## Cache ownership
 
 The global ratio-1 and ratio-2 cache groups use existing page-cyclic KVP
 ownership. Indexer K shares the ownership of its global KV group. Writes
 translate virtual slots to local slots and mask nonowners; logical selections
-remain valid across all owners. Prefix matching, allocation, transfer and
+remain valid across all owners. Prefix matching, allocation, transfer, and
 eviction continue to use LCM cache groups.
 
-SWA, compressor tails and DSpark state remain replicated. Prefill materializes
+SWA, compressor tails, and DSpark state remain replicated. Prefill materializes
 one request's packed history at a time. Communication copies complete packed
 pages, preserving quantized values and scale offsets without dequantizing
 and requantizing them.
@@ -73,7 +80,7 @@ Decode and DSpark verification share the metadata-refresh path for eager
 execution and CUDA Graph replay. Query heads are gathered across the KVP
 group; each rank attends its owned global pages. Replicated SWA contributes
 on one rank, and the attention sink is applied once when merging the partial
-outputs by log-sum-exp.
+outputs by log-sum-exp (LSE).
 
 On supported Hopper indexer paths, ordinary Full and Reindex compute local
 Top-k candidates and merge their scores and logical IDs across ranks.
@@ -112,7 +119,8 @@ For V4.1 aggregated KVP+DCP, select the backend and matching sizes:
 KVP may be any supported divisor of attention TP. Shared launch validation
 requires matching KVP/DCP sizes for aggregated and PD decode engines, and
 separate prefill/decode rounds for aggregated DCP. QCP can be enabled with
-either replicated or sharded KV. V4.1-specific restrictions are listed below.
+either replicated or sharded KV. The following V4.1-specific restrictions
+apply.
 
 For model-wide QCP on PD prefill, with the global cache replicated
 (`--kv-parallel-size 1`) or sharded over the query group:
@@ -136,10 +144,10 @@ supported.
 ## Validation and tradeoffs
 
 Runtime tests cover query ordering, head exchange, packed-page transport,
-cache ownership, metadata refresh and selection reuse. Kernel tests compare
+cache ownership, metadata refresh, and selection reuse. Kernel tests compare
 partial outputs/LSE against a reference, local Top-k against replicated
 scoring, and repeated graph replay with changing lengths. A four-GPU
-reduced-model test (torchrun) checks model-wide QCP sampled outputs against
+reduced-model test (`torchrun`) checks model-wide QCP sampled outputs against
 the unsharded model, and QCP with KVP against QCP with replicated KV exactly,
 including empty query owners and CED narrowing.
 

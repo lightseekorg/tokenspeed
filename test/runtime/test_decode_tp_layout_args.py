@@ -424,6 +424,7 @@ class TestModuleRefusals:
                 topk_slots=torch.empty(0, 0, dtype=torch.int32),
                 topk_lens=torch.empty(0, dtype=torch.int32),
                 max_seq_len=0,
+                output_fp8=None,
             )
             is output
         )
@@ -462,7 +463,7 @@ class TestModuleRefusals:
         del attn.attn_mqa
         attn.attn_mqa = Core()
         projected: list[torch.Tensor] = []
-        attn.project_attended_heads = lambda out, ctx, output, gate: (
+        attn.project_attended_heads = lambda out, ctx, output, gate, output_fp8: (
             projected.append(output) or output
         )
 

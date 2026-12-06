@@ -362,8 +362,8 @@ public:
         assertStateTable(table);
         table.take(0).reset();
     }
-    // Slot 0 receives a block the admission acquired: a Host checkpoint's
-    // fresh destination, or the zeroed block a prompt starts from.
+    // Slot 0 receives a block the admission acquired (a Host checkpoint's
+    // fresh destination).
     void InstallStateInput(BlockTable& table, CacheBlockRef input) const {
         assertStateTable(table);
         _assert(!table.blocks_[0], "the input slot is installed only when empty");
@@ -379,12 +379,6 @@ public:
         assertStateTable(table);
         _assert(!table.blocks_[1], "the live slot is acquired only once per step");
         return acquireStateSlot(pool, table, 1);
-    }
-    // A fresh block for an empty slot 0: the zero state a prompt starts from.
-    bool AcquireStateInput(BlockPool& pool, BlockTable& table) const {
-        assertStateTable(table);
-        _assert(!table.blocks_[0], "the input slot is acquired only when empty");
-        return acquireStateSlot(pool, table, 0);
     }
     // A fresh block for an in-forward State checkpoint (StateStep::checkpoint),
     // placed like the table's own slots but held outside them; null when the

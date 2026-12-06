@@ -50,6 +50,7 @@ from tokenspeed.runtime.engine.io_struct import (
 )
 from tokenspeed.runtime.engine.request_timing import RequestTiming
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.network import get_free_port
 
 # How long one message may wait for an engine's socket.
 _SEND_TIMEOUT_S = 60.0
@@ -159,7 +160,9 @@ class WireDriver:
 
         Args:
             server_args: The engine's command line (``ServerArgs``), without
-                the frontend address, which the driver adds.
+                the frontend address, which the driver adds. Without
+                ``--port``, the engine gets a free one, since it derives its
+                internal ports from it and engines on one host must differ.
             num_engines: The engine's attention-DP ranks.
             routing: How requests are placed on them: ``"round_robin"``,
                 ``"least_in_flight"`` or ``"minimum_cache_usage"``, or
@@ -189,12 +192,15 @@ class WireDriver:
         self.routing = routing
         self.startup_timeout_s = startup_timeout_s
         self._encoder = MsgpackEncoder()
+        has_port = any(a == "--port" or a.startswith("--port=") for a in server_args)
+        port_args = [] if has_port else ["--port", str(get_free_port())]
         self.process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "tokenspeed.runtime.entrypoints.engine",
                 *server_args,
+                *port_args,
                 "--data-parallel-address",
                 "127.0.0.1",
                 "--data-parallel-rpc-port",
