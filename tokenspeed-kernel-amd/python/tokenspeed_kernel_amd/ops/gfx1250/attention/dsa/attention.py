@@ -49,6 +49,11 @@ __all__ = [
 _REGISTERED_TOPK_WIDTHS = (512, 1024, 2048, 2049, 2050, 2051)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _GFX1250_COMPUTE_UNITS = 256
+# Prefill splits each token's selected keys for four waves of 16-head
+# workgroups; chunks of a few hundred tokens otherwise leave CUs idle
+# (12 heads over 217k-token rows: 160 tokens 34.0 -> 27.6 us on 4 splits,
+# 288 tokens 53.8 -> 42.7 on 2, 448 tokens 56.4 -> 53.7 on 2; MI455X).
+_PREFILL_SPLIT_WAVES = 4
 # Value columns and warps of one projected-reduction program.
 _PROJECT_BLOCK_N = 64
 _PROJECT_NUM_WARPS = 8
@@ -1288,8 +1293,10 @@ def _select_num_kv_splits(
     block_h: int,
     block_k: int,
     kv_lora_rank: int,
+    target_waves: int | None = None,
 ) -> int:
-    """Select the occupancy-based power-of-two split count for dense decode."""
+    """Select the occupancy-based power-of-two split count for dense decode,
+    or for ``target_waves`` waves of CTAs."""
     # Keep very small workloads unsplit.
     effective_topk = min(int(topk_width), int(max_seqlen_k))
     work_tiles = max(1, triton.cdiv(effective_topk, block_k))
@@ -1298,12 +1305,13 @@ def _select_num_kv_splits(
 
     # Choose how many full waves of CTAs are needed to occupy the GPU.
     base_ctas = max(1, int(num_tokens) * triton.cdiv(int(num_heads), block_h))
-    if kv_lora_rank == 512:
-        target_waves = 2
-    elif block_k == 64:
-        target_waves = 2
-    else:
-        target_waves = 4
+    if target_waves is None:
+        if kv_lora_rank == 512:
+            target_waves = 2
+        elif block_k == 64:
+            target_waves = 2
+        else:
+            target_waves = 4
     target_ctas = _GFX1250_COMPUTE_UNITS * target_waves
     occupancy_splits = max(1, target_ctas // base_ctas)
 
@@ -1370,6 +1378,7 @@ def _run_dense(
     value_projection: (
         tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None
     ) = None,
+    split_waves: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The dense-cache decode; with ``value_projection`` (``weight``,
     ``gate``, ``out``) its latent projected as
@@ -1404,6 +1413,7 @@ def _run_dense(
             block_h=block_h,
             block_k=block_k,
             kv_lora_rank=kv_lora_rank,
+            target_waves=split_waves,
         )
     else:
         num_kv_splits = 1
@@ -1969,6 +1979,7 @@ def launch_gluon_dsa_prefill_gfx1250(
             max_seqlen_k=max_seqlen_k,
             split_kv=True,
             out=_dense_out_view(out, q, kv_cache, topk_slots, topk_lens, kv_lora_rank),
+            split_waves=_PREFILL_SPLIT_WAVES,
         )
     else:
         raise ValueError("Gluon DSA requires kv_cache or sparse_kv_cache")
