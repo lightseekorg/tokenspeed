@@ -612,6 +612,32 @@ def _dsa_persistent_topk():
     )
 
 
+def _dsa_prefill_union_build():
+    # The union of two rows' top-2048 selections (16 heads a rank).
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import union_prefill
+
+    types = {
+        "topk_slots": "*i32",
+        "topk_lens": "*i32",
+        "union_entries": "*i32",
+        "union_lens": "*i32",
+        "stride_topk_t": "i32",
+        "num_rows": "i32",
+    }
+    constexprs = dict(
+        TOPK=2048, ROWS=2, UNION_CAP=union_prefill.union_capacity(2, 2048),
+        TABLE_BITS=union_prefill._union_table_bits(2 * 2048),
+        UNCHECKED_PROBES=union_prefill._UNION_UNCHECKED_PROBES,
+    )  # fmt: skip
+    return _compile_gfx950(
+        union_prefill.gluon_dsa_prefill_union_build_gfx950,
+        types,
+        constexprs,
+        union_prefill._UNION_BUILD_NUM_WARPS,
+        ("num_rows",),
+    )
+
+
 # ---------------------------------------------------------------------------
 # The Muse Spark monokernels, through their own launchers
 # ---------------------------------------------------------------------------
@@ -848,6 +874,7 @@ VARIANTS = {
     "mha_extend_warp_pipelined": _mha_extend_warp_pipelined,
     "mla_prefill_8wave": _mla_prefill_8wave,
     "dsa_persistent_topk": _dsa_persistent_topk,
+    "dsa_prefill_union_build": _dsa_prefill_union_build,
     "kimi_k3_moe_tail-rows8": _kimi_k3_moe_tail,
     # The target layer: decode (1 row), one verify (8) and two (16).
     "muse_layer-rows1-sliding": lambda: _layer(1, 1, False),
@@ -942,6 +969,13 @@ INLINE_ASM = {
         "a shared-memory allocation's LDS address, for the extern library's"
         " masked accesses that add no workgroup barrier",
         "a Gluon op that exposes a shared-memory allocation's address",
+    ),
+    # The DSA union build's hash table (an empty type bridge).
+    "_lds_address": (
+        _AMD + "attention.dsa.union_prefill:_lds_address",
+        "a shared-memory allocation's LDS address, for the extern library's"
+        " LDS atomics",
+        "Gluon shared-memory atomics, or an op that exposes the address",
     ),
 }
 # Inline asm that existed before this gate, which the kernels above compile in.

@@ -80,3 +80,34 @@ write:
 done:
   ret i32 0
 }
+
+; Unmasked accesses and atomics, for kernels whose every lane holds an index
+; inside the allocation (no branch around the access).
+
+define i32 @__tokenspeed_shared_load_i32(i32 %address, i32 %index) alwaysinline {
+entry:
+  %base = inttoptr i32 %address to ptr addrspace(3)
+  %ptr = getelementptr i32, ptr addrspace(3) %base, i32 %index
+  %value = load i32, ptr addrspace(3) %ptr, align 4
+  ret i32 %value
+}
+
+; Where the element equals %compare, replace it with %value; return the old
+; element.
+define i32 @__tokenspeed_shared_compare_swap_i32(i32 %address, i32 %index, i32 %compare, i32 %value) alwaysinline {
+entry:
+  %base = inttoptr i32 %address to ptr addrspace(3)
+  %ptr = getelementptr i32, ptr addrspace(3) %base, i32 %index
+  %pair = cmpxchg ptr addrspace(3) %ptr, i32 %compare, i32 %value syncscope("workgroup") monotonic monotonic, align 4
+  %old = extractvalue { i32, i1 } %pair, 0
+  ret i32 %old
+}
+
+; OR %value into the element; return the old element.
+define i32 @__tokenspeed_shared_or_i32(i32 %address, i32 %index, i32 %value) alwaysinline {
+entry:
+  %base = inttoptr i32 %address to ptr addrspace(3)
+  %ptr = getelementptr i32, ptr addrspace(3) %base, i32 %index
+  %old = atomicrmw or ptr addrspace(3) %ptr, i32 %value syncscope("workgroup") monotonic, align 4
+  ret i32 %old
+}
