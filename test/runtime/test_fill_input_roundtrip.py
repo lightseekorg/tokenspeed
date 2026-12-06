@@ -276,6 +276,39 @@ def test_decode_rows_take_their_slots_lengths_and_cache_starts(buffers):
     assert ib.positions_buf.tolist() == starts + [0] * (MAX_TOKENS - 3)
 
 
+def test_runtime_update_clamps_output_tokens_where_asked(buffers):
+    """The cache-length update clamps the round's output tokens into the
+    vocabulary when asked and says so; otherwise it leaves them alone."""
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+    ib, runtime = buffers
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.drafter = object()
+    executor.runtime_states = runtime
+    executor.input_buffers = ib
+    ib.state_write_req_pool_indices_buf[:2] = torch.tensor([3, 1])
+    ib.input_lengths_buf[:2] = 1
+    accepts = torch.tensor([1, 1], dtype=torch.int32, device=ib.device)
+    raw = [VOCAB_SIZE + 7, -3]
+    for clamp, expected in ((False, raw), (True, [VOCAB_SIZE - 1, 0])):
+        tokens = torch.tensor(raw, dtype=torch.int32, device=ib.device)
+        before = runtime.valid_cache_lengths[[3, 1]].tolist()
+        clamped = ModelExecutor._update_runtime_state(
+            executor,
+            ib.state_write_req_pool_indices_buf[:2],
+            tokens,
+            accepts,
+            ib.input_lengths_buf[:2],
+            0,
+            output_layout=ForwardOutputLayout(0, 0, 2, 1),
+            clamp_output_tokens=clamp,
+        )
+        assert clamped is clamp
+        assert tokens.tolist() == expected
+        assert runtime.valid_cache_lengths[[3, 1]].tolist() == [n + 1 for n in before]
+
+
 def test_decode_inputs_take_their_rows_clamped_into_the_vocab(buffers):
     """A decode round gathers each request's next-input row from
     future_input_map and clamps it into the embedding's range, a stale or

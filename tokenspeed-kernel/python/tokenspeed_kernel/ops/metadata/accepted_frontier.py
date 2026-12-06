@@ -37,7 +37,7 @@ __all__ = ["advance_accepted_frontier"]
 _BLOCK = 128
 
 
-@triton.jit(do_not_specialize=["batch_size", "num_extends"])
+@triton.jit(do_not_specialize=["batch_size", "num_extends", "num_tokens"])
 def _advance_accepted_frontier_kernel(
     req_pool_indices_ptr,
     input_lengths_ptr,
@@ -46,8 +46,18 @@ def _advance_accepted_frontier_kernel(
     batch_size,
     num_extends,
     padding_index,
+    tokens_ptr,
+    num_tokens,
+    high,
     BLOCK: tl.constexpr,
+    CLAMP_TOKENS: tl.constexpr,
 ):
+    if CLAMP_TOKENS:
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        in_range = offsets < num_tokens
+        tokens = tl.load(tokens_ptr + offsets, mask=in_range, other=0)
+        clamped = tl.minimum(tl.maximum(tokens, 0), high)
+        tl.store(tokens_ptr + offsets, clamped.to(tokens.dtype), mask=in_range)
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row_mask = rows < batch_size
     slots = tl.load(req_pool_indices_ptr + rows, mask=row_mask, other=padding_index)
@@ -71,10 +81,15 @@ def _advance_accepted_frontier_torch(
     valid_cache_lengths: torch.Tensor,
     num_extends: int,
     padding_index: int,
+    *,
+    clamp_tokens: tuple[torch.Tensor, int] | None = None,
 ) -> None:
     deltas = torch.cat([input_lengths[:num_extends], accept_lengths[num_extends:]])
     deltas = torch.where(req_pool_indices != padding_index, deltas, 0).to(torch.int32)
     valid_cache_lengths.index_add_(0, req_pool_indices, deltas)
+    if clamp_tokens is not None:
+        tokens, high = clamp_tokens
+        tokens.clamp_(0, high)
 
 
 def advance_accepted_frontier(
@@ -84,11 +99,15 @@ def advance_accepted_frontier(
     valid_cache_lengths: torch.Tensor,
     num_extends: int,
     padding_index: int,
+    *,
+    clamp_tokens: tuple[torch.Tensor, int] | None = None,
 ) -> None:
     """Add each request's accepted tokens to its cache length.
 
     Models with n-gram history commit it together with the cache length
-    through ``ngram.commit_ngram_inputs`` instead.
+    through ``ngram.commit_ngram_inputs`` instead. ``clamp_tokens``, a
+    ``(tokens, high)`` pair, also clamps the contiguous integer ``tokens``
+    into ``[0, high]`` in place, in the same launch.
 
     Args:
         req_pool_indices: ``[batch]`` int64 state slot of every request;
@@ -100,6 +119,7 @@ def advance_accepted_frontier(
         valid_cache_lengths: ``[pool]`` int32 cache lengths, advanced in place.
         num_extends: Leading requests that are extends.
         padding_index: Slot value of a padding row.
+        clamp_tokens: Optional ``(tokens, high)`` to clamp in place.
 
     Returns:
         None. ``valid_cache_lengths`` is updated in place.
@@ -129,7 +149,21 @@ def advance_accepted_frontier(
         raise ValueError("advance_accepted_frontier needs contiguous tensors")
     if any(t.device != req_pool_indices.device for t in tensors):
         raise ValueError("advance_accepted_frontier needs colocated tensors")
+    if clamp_tokens is not None:
+        tokens, high = clamp_tokens
+        if (
+            not tokens.is_contiguous()
+            or tokens.dtype not in (torch.int32, torch.int64)
+            or tokens.device != req_pool_indices.device
+            or high < 0
+        ):
+            raise ValueError(
+                "clamp_tokens takes colocated contiguous int32/int64 tokens and "
+                "a non-negative bound"
+            )
     if batch_size == 0:
+        if clamp_tokens is not None:
+            clamp_tokens[0].clamp_(0, clamp_tokens[1])
         return
     if not req_pool_indices.is_cuda:
         _advance_accepted_frontier_torch(
@@ -139,10 +173,15 @@ def advance_accepted_frontier(
             valid_cache_lengths,
             num_extends,
             padding_index,
+            clamp_tokens=clamp_tokens,
         )
         return
 
-    _advance_accepted_frontier_kernel[(triton.cdiv(batch_size, _BLOCK),)](
+    tokens, high = (req_pool_indices, 0) if clamp_tokens is None else clamp_tokens
+    num_tokens = 0 if clamp_tokens is None else tokens.numel()
+    _advance_accepted_frontier_kernel[
+        (triton.cdiv(max(batch_size, num_tokens), _BLOCK),)
+    ](
         req_pool_indices,
         input_lengths,
         accept_lengths,
@@ -150,6 +189,10 @@ def advance_accepted_frontier(
         batch_size,
         num_extends,
         padding_index,
+        tokens,
+        num_tokens,
+        high,
         BLOCK=_BLOCK,
+        CLAMP_TOKENS=clamp_tokens is not None,
         num_warps=4,
     )
