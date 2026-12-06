@@ -36,7 +36,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 from runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=10, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 from tokenspeed.runtime.execution import cudagraph_memory  # noqa: E402
 from tokenspeed.runtime.execution import memory_delta  # noqa: E402
