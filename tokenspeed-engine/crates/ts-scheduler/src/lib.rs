@@ -659,6 +659,14 @@ mod ffi {
         prefill_inflight: usize,
         /// Cache blocks holding nothing.
         empty_lcm_blocks: i32,
+        /// Host physical LCM parent-pool capacity.
+        host_total_blocks: i32,
+        /// Unallocated Host LCM blocks.
+        host_free_blocks: i32,
+        /// Reusable per-group Host cache entries; not physical LCM parents.
+        host_cached_entries: i32,
+        /// Pinned Host cache entries; a subset of cached entries, not LCM parents.
+        host_pinned_entries: i32,
     }
 
     /// A prefix-cache mutation (`KvBlockStoredEvent` / `KvBlockRemovedEvent`).
