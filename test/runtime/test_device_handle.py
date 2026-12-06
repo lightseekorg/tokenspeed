@@ -344,7 +344,8 @@ def _peer(trace=None):
     class _Peer:
         mode = "prefill"
 
-        def execute(self, op) -> None:
+        def execute(self, op, *, landing_fences, fence_device=None) -> None:
+            del landing_fences, fence_device
             if trace is not None:
                 trace.append(("send", op))
 
@@ -1198,23 +1199,27 @@ def test_the_remote_decode_keeps_the_forward_order():
     assert trace == ["forward", ("send", remote_decode)]
 
 
-def _decode_peer(trace):
-    """A D-role transfer peer the handle recognizes by type; records its
-    pulls."""
+def _decode_peer(trace, *, captured_fences=None):
+    """Build a D-role transfer peer that records pulls and landing fences."""
 
     class _Peer:
         mode = "decode"
 
-        def execute(self, op) -> None:
+        def execute(self, op, *, landing_fences, fence_device=None) -> None:
+            del fence_device
+            if captured_fences is not None:
+                captured_fences.extend(landing_fences)
             trace.append(("pull", op))
 
     return _Peer()
 
 
-def _receiving_handle(trace, *, prepare=None, host_cache_executor=None):
+def _receiving_handle(
+    trace, *, prepare=None, host_cache_executor=None, kv_transfer=None
+):
     handle = _handle(
         trace,
-        kv_transfer=_decode_peer(trace),
+        kv_transfer=kv_transfer if kv_transfer is not None else _decode_peer(trace),
         host_cache_executor=host_cache_executor,
         fence_l2_transfers_before_forward=False,
     )
@@ -1257,12 +1262,18 @@ def _remote_prefill():
 @pytest.mark.parametrize("forwards", [True, False])
 @pytest.mark.parametrize("zeroes", [True, False])
 def test_a_remote_prefill_pulls_behind_the_rounds_forward(forwards, zeroes):
-    """The landing fence the pull waits on is recorded on the default stream
-    behind the zeroing and the forwards in flight, whether or not the plan
-    zeroes anything; the round's forward is launched first so that wait never
-    delays its launch. A round without a batch still pulls."""
+    """Verify remote_prefill hands landing fences to the peer unblocked.
+
+    The landing fence is recorded on the default stream behind the zeroing and
+    the forwards in flight, whether or not the plan zeroes anything; the
+    round's forward is launched first and the forward thread hands fences to
+    the peer without blocking on them.
+    """
     trace: list = []
-    handle = _receiving_handle(trace)
+    fences: list = []
+    handle = _receiving_handle(
+        trace, kv_transfer=_decode_peer(trace, captured_fences=fences)
+    )
     remote_prefill = _remote_prefill()
 
     _execute(
@@ -1278,20 +1289,31 @@ def test_a_remote_prefill_pulls_behind_the_rounds_forward(forwards, zeroes):
         ("prepare", [3]),
         "reset",
         *(["forward"] if forwards else []),
-        "wait_fence",
         ("pull", remote_prefill),
     ]
+    assert len(fences) == 1
+    for fence in fences:
+        fence.synchronize()
+    assert trace[-1] == "wait_fence"
 
 
 def test_a_remote_prefill_pulls_behind_the_loads_of_its_host_hit(wire_ops):
-    """A D admission's Host hit loads below its landing. The landed request's
+    """Verify remote_prefill hands Host-load fences to the peer off-thread.
+
+    A D admission's Host hit loads below its landing. The landed request's
     first forward runs in a later plan, whose layerwise load waits name only
     that plan's loads, so the pull -- whose end releases the request -- waits
-    for this plan's loads, and for the stores reading the victims it
-    regranted."""
+    off-thread for this plan's loads, and for the stores reading the victims it
+    regranted.
+    """
     trace: list = []
+    fences: list = []
     store, load = _WriteBackOp("store"), _LoadBackOp("load")
-    handle = _receiving_handle(trace, host_cache_executor=_l2_with_load_stream(trace))
+    handle = _receiving_handle(
+        trace,
+        host_cache_executor=_l2_with_load_stream(trace),
+        kv_transfer=_decode_peer(trace, captured_fences=fences),
+    )
     remote_prefill = _remote_prefill()
 
     _execute(
@@ -1310,10 +1332,12 @@ def test_a_remote_prefill_pulls_behind_the_loads_of_its_host_hit(wire_ops):
         ("record", "load-stream"),
         ("prepare", [3]),
         "reset",
-        "wait_fence",
-        "wait_fence",
         ("pull", remote_prefill),
     ]
+    assert len(fences) == 2
+    for fence in fences:
+        fence.synchronize()
+    assert trace[-2:] == ["wait_fence", "wait_fence"]
 
 
 class _PendingDeviceWork:
@@ -1376,15 +1400,17 @@ class _LandingFenceDevice:
 
     mode = "decode"
 
-    def __init__(self):
-        self.device = "cpu"
+    def __init__(self, device: str | torch.device = "cpu"):
+        self.device = device
         self.device_module = _LandingFenceDeviceModule()
         self.default_stream = _OrderedDeviceStream()
         self.execution_stream = _OrderedDeviceStream()
         self.load_stream = _OrderedDeviceStream()
         self.loaded = False
         self.forward_saw_load = None
+        self.execute_entered_with_load = None
         self.landing_saw_load = None
+        self.landing_device = None
 
     def complete_pending_drafting(self):
         pass
@@ -1413,7 +1439,12 @@ class _LandingFenceDevice:
     def reset_remote_prefill_cache_lengths(self, op):
         self.execution_stream.wait_stream(self.default_stream)
 
-    def execute(self, op):
+    def execute(self, op, *, landing_fences, fence_device=None):
+        del op
+        self.execute_entered_with_load = self.loaded
+        self.landing_device = fence_device
+        for fence in landing_fences:
+            fence.synchronize()
         self.landing_saw_load = self.loaded
 
     def reads_ready(self):
@@ -1422,10 +1453,20 @@ class _LandingFenceDevice:
 
 @pytest.mark.parametrize("landing", ["pd", "peer"])
 @pytest.mark.parametrize("forwards", [True, False])
+@pytest.mark.parametrize(
+    ("device_spec", "expected_fence_device"),
+    [("cpu", None), (torch.device("cuda:3"), ("cuda", 3))],
+)
 def test_landing_waits_for_host_load_without_delaying_current_forward(
-    wire_ops, landing, forwards
+    wire_ops, landing, forwards, device_spec, expected_fence_device
 ):
-    device = _LandingFenceDevice()
+    """Verify landing fences defer load waits without delaying the forward.
+
+    Also verifies that ``DeviceHandle`` enters ``peer.execute`` before the Host
+    load finishes, passes the executor's ``fence_device`` tuple, and lets the
+    peer observe the completed load once it synchronizes ``landing_fences``.
+    """
+    device = _LandingFenceDevice(device=device_spec)
     handle = DeviceHandle(
         device,
         host_cache_executor=device,
@@ -1444,7 +1485,9 @@ def test_landing_waits_for_host_load_without_delaying_current_forward(
     )
 
     assert device.forward_saw_load is (False if forwards else None)
+    assert device.execute_entered_with_load is (False if landing == "pd" else None)
     assert device.landing_saw_load is (True if landing == "pd" else None)
+    assert device.landing_device == (expected_fence_device if landing == "pd" else None)
 
 
 def test_a_failed_slot_preparation_never_triggers_the_pull():
@@ -2015,7 +2058,8 @@ class _RegisteringDecodePeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del landing_fences, fence_device
         self._trace.append(("receive", op))
 
     def release_cache_registration(self) -> None:

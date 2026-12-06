@@ -54,6 +54,7 @@ def test_chunked_prefill_commits_the_same_sample_and_history_as_one_chunk(
         logprob_order="torch",
         device="npu",
         enable_tp_sync=False,
+        enable_packed_verify=False,
     )
     whole = AscendFullSamplingBackend(config)
     split = AscendFullSamplingBackend(config)

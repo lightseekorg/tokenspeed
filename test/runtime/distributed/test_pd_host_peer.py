@@ -229,10 +229,13 @@ class _Outbox:
     """Stands in for the Rust host: records what the peer hands it."""
 
     def __init__(self) -> None:
-        self.calls: list[str] = []
+        self.calls: list[object] = []
 
-    def remote_stream_ready(self) -> None:
-        self.calls.append("remote_stream_ready")
+    def remote_stream_ready(
+        self, fences: list, device_type=None, device_index=None
+    ) -> None:
+        del device_type, device_index
+        self.calls.append(("remote_stream_ready", list(fences)))
 
     def release_registration(self) -> None:
         self.calls.append("release_registration")
@@ -304,7 +307,7 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
     assert prefill.mode == "prefill"
     # The device fence passed: the host reads the stream off the plan it
     # staged.
-    prefill.execute(object())
+    prefill.execute(object(), landing_fences=())
     prefill.release_cache_registration()
     prefill.restore_cache_registration()
     decode = HostDecodePeer(
@@ -322,12 +325,12 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
         ),
     )
     assert decode.mode == "decode"
-    decode.execute(object())
+    decode.execute(object(), landing_fences=())
     assert outbox.calls == [
-        "remote_stream_ready",
+        ("remote_stream_ready", []),
         "release_registration",
         "restore_registration",
-        "remote_stream_ready",
+        ("remote_stream_ready", []),
     ]
 
 

@@ -874,6 +874,7 @@ def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
             max_req_pool_size=request_slots,
             vocab_size=_VOCAB,
             device=device,
+            enable_packed_verify=False,
         )
     )
     states = RuntimeStates(

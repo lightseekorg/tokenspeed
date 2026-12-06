@@ -106,6 +106,10 @@ The vendored sources differ from `src/sonic_sampler` at that commit only by:
   the kernels only the class-based interfaces launch,
   `ops/topk/bitpack.py:bitpacked_reduction_kernel` and
   `ops/topk/unpack.py:merge_unpack_kernel`, and `__version__`;
+- packed varlen chain verification: `ops/base.py`, `ops/prologue.py`,
+  `ops/multistep.py`, `ops/shard.py` and `ops/verify.py` accept a trailing
+  CSR `query_start_loc` tensor so adaptive chain verification can pack
+  variable-length candidate windows without expanding logits to `[B, N, V]`;
 - repository formatting (black, isort).
 
 The upstream docs, assets and packaging are not vendored. To update, copy

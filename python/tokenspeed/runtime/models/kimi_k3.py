@@ -212,6 +212,7 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     K3_SHARED_RS_MAX_TOKENS,
     K3AttnComm,
     K3MoeTailComm,
+    moe_takes_owned_rows,
     project_attention_partial,
 )
 from tokenspeed.runtime.models.kimi_k3_projection import (
@@ -4091,11 +4092,7 @@ class KimiLinearMoE(nn.Module):
         residual, setting its ``out``.
         """
         if prefix_is_sharded and (
-            self.mapping.attn.dp_size > 1
-            or self.mapping.attn.tp_size != 8
-            or self.mapping.moe.tp_size != 8
-            or self.mapping.moe.ep_size != 1
-            or self.mapping.attn.tp_group != self.mapping.moe.tp_ep_group
+            not moe_takes_owned_rows(self.mapping)
             or self.native_latent_moe is not None
             or prefix_sum.shape[1] != hidden_states.shape[1]
             or prefix_sum.shape[0] > ceil_div(hidden_states.shape[0], 8)
@@ -4789,7 +4786,7 @@ class KimiLinearDecoderLayer(nn.Module):
             and self.is_moe_layer
             and isinstance(self.block_sparse_moe, KimiLinearMoE)
             and self.block_sparse_moe.native_latent_moe is None
-            and self.mapping.attn.dp_size == 1
+            and moe_takes_owned_rows(self.mapping)
         ):
             mixed = self.k3_comm.mix_for_moe(
                 attn_partial,
@@ -5568,11 +5565,7 @@ class KimiLinearModel(nn.Module):
         mapping = self.mapping
         if (
             mapping.pp_size != 1
-            or mapping.attn.dp_size != 1
-            or mapping.attn.tp_size != 8
-            or mapping.moe.tp_size != 8
-            or mapping.moe.ep_size != 1
-            or mapping.attn.tp_group != mapping.moe.tp_ep_group
+            or not moe_takes_owned_rows(mapping)
             or self.norm is None
         ):
             return None

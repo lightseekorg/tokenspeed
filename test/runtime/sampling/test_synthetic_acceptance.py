@@ -62,6 +62,7 @@ def _config(al, bs, width, device):
         vocab_size=512,
         device=device,
         random_seed=48,
+        enable_packed_verify=False,
     )
 
 
@@ -74,6 +75,7 @@ def test_config_requires_explicit_synthetic_acceptance():
             enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
         )
         assert config.synthetic_acceptance_length == length
 
@@ -343,6 +345,7 @@ def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
         vocab_size=vocab,
         device="cuda",
         random_seed=48,
+        enable_packed_verify=False,
     )
     backend = fi.FlashInferSamplingBackend(config)
     rids = [f"block-synthetic-{i}" for i in range(5)]

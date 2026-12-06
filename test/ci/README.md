@@ -80,6 +80,18 @@ All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 process per file, so per-file startup is a large share of its time, and
 running it in one job takes longer than the kernel unit tests.
 
+`run_ci_suite.py --max-parallel-files N` runs up to `N` of those processes at
+once on the task's GPUs. A file that reads device-wide free memory, starts an
+engine (which sizes its cache from that memory and binds default ports), or
+asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
+the shared files. A pre-commit check requires it for runtime tests that call
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
+`CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
+that host packed tasks, whose CPUs and host memory carry them, and
+`runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
+in Iris initialization.
+
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
 normal path during prefill and low-latency path during decode, and the task
