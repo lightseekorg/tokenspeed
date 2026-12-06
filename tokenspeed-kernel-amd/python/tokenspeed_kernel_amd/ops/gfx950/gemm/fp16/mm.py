@@ -2391,7 +2391,11 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     out: torch.Tensor | None = None,
     warm_variants: bool = False,
 ) -> torch.Tensor:
-    """Compute decode-sized dense ``A @ B.T`` with measured split-K tiling.
+    """Compute decode-sized dense ``A @ B.T`` with measured or derived tiling.
+
+    The split-K config comes from the measured table of the weight's
+    ``(N, K)`` or, for a shape with derived buckets only, is computed from
+    the shape and the device's CU count.
 
     Args:
         A: Contiguous fp16/bf16 activation ``[M, K]``.
@@ -2401,8 +2405,9 @@ def launch_gluon_mm_a16w16_decode_gfx950(
             ``gluon_mm_a16w16_decode_num_counters_gfx950(M, N, K)`` of them;
             the launch leaves them zeroed (see ``splitk.py``).
         out: Optional ``[M, N]`` destination with unit inner stride.
-        warm_variants: Also compile the configs of every other row bucket
-            measured for this ``(N, K)``, for startup warmup.
+        warm_variants: Also compile the configs (measured or derived) of
+            every other configured row bucket for this ``(N, K)``, for
+            startup warmup.
 
     Returns:
         ``[M, N]`` product in ``out_dtype``.

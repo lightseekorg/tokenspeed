@@ -21,11 +21,12 @@
 """Dense16 decode GEMV ``y = x @ w.T`` (M <= 16) for gfx950.
 
 One program computes ``rows`` consecutive output columns over the full K, so
-a launch has one program per CU (``rows = cdiv(N, CUs)``, or the measured
-tile height in ``_ROWS_PER_PROGRAM``; several 16- or 32-column programs for
-other outputs wider than ``_MFMA_MAX_BLOCK_N`` a CU at M > 1) and every
-program issues its whole weight share without split-K or cross-CU
-reductions:
+a launch has one program per CU (``rows = cdiv(N, CUs)``) or several: the
+measured tile height in ``_ROWS_PER_PROGRAM``, rows capped at
+``_MAX_ROWS_PER_PROGRAM`` for an unmeasured output wider than that a CU at
+M = 1, or 16- or 32-column programs for an unmeasured output wider than
+``_MFMA_MAX_BLOCK_N`` a CU at M > 1. Every program issues its whole weight
+share without split-K or cross-CU reductions:
 
 * M = 1, ``BLOCK_M == 1``: FMA tile. Waves split the rows, lanes split each
   K chunk with 16-byte loads (one load instruction reads a 1 KB contiguous
