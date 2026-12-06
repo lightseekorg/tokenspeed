@@ -1380,6 +1380,7 @@ already exported to its transfers. Ordinary fused/D publication deduplicates;
 an owner that will write past a published tail follows the reserved copy-in
 contract below.
 
+<a id="the-coordinator-layer-csrccachecoordinator"></a>
 ## The coordinator layer (`csrc/cache/coordinator/`)
 
 The coordinator is the scheduler's *sole* entry point into the cache

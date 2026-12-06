@@ -73,6 +73,7 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   victim retracted before its first resumed forward emits no fold, preventing
   stale records from a prior owner overwriting its restored live block.
 
+<a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk
 
 An optional `--chunk-prefill-kv-size` also bounds the KV read by a local
@@ -377,6 +378,7 @@ attention that reads them back proposes garbage. What P does *not* reserve is
 decode growth: no admission headroom, no overlap protection (§3.1). The
 capacity model (§1.4) states the same split.
 
+<a id="11-head-of-line-an-incomplete-prefill-holds-the-queue"></a>
 ### 1.1 Head-of-line: an incomplete prefill holds the queue
 
 Local prefill scheduling is selected once when Scheduler is constructed.
@@ -540,6 +542,7 @@ short work beyond the front of a deep queue, but adds prefix-index lookup
 cost on each such round. Request hashes and keys are reused; cache matches are not
 cached across rounds because publication, eviction and transfers can change them.
 
+<a id="12-state-groups-two-slots-natural-checkpoints"></a>
 ### 1.2 State groups: two slots, natural checkpoints
 
 A State group (a recurrent layer's state, `AttnKind::kState`) keeps no
@@ -908,6 +911,7 @@ pair in place (`StateStep::kKeep`), copying the published slot 1 into a fresh
 block rather than claiming it — the resumed request writes it next — so a
 resumed request needs no checkpoint it did not already own (§4).
 
+<a id="13-bounded-replay"></a>
 ### 1.3 Bounded replay
 
 A sliding History group can be declared **replayable** (`CacheGroupConfig::
@@ -1011,6 +1015,7 @@ decode role computes no prompt rows, so
 alone; the landed tail is what the first decode steps read, with no
 regeneration anywhere.
 
+<a id="14-what-bounds-a-single-request"></a>
 ### 1.4 What bounds a single request
 
 The runtime's usable request length is the minimum of the model context and
@@ -1295,6 +1300,7 @@ checkpoint can be evicted to fund slot 1. Tests cover small pools that must
 reject an oversized request instead of accepting a request that can never
 produce a forward.
 
+<a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
 `maybeRetractForCapacity` fires when **no prefill made progress** this round
@@ -1703,6 +1709,7 @@ zero) and an `AdmissionFeedback` (`admission_failed`, `capacity_blocker`, the
 `capacity_blocked` list the grant may be redirected to), so it can report
 outcomes but never compose the batch.
 
+<a id="31-p--prefill-worker"></a>
 ### 3.1 P — prefill worker
 
 **Phases:** completed prompts out on `plan.remote_decode` (their pages stay
@@ -1865,6 +1872,7 @@ published or retracted from that state.
 **Restore: n/a.** Nothing on this role is ever `Retracted`, so the restore
 phase does not exist in its grammar; `Validate` refuses a snapshot pool on it.
 
+<a id="32-d--decode-worker"></a>
 ### 3.2 D — decode worker
 
 **Phases:**
@@ -1951,6 +1959,7 @@ decode engine whose attention layout cannot run an extend (head TP,
 `--attn-head-tp-size`; see `docs/serving/parallelism.md`) retracts and
 restores like any other.
 
+<a id="33-fused--one-engine-everything-local"></a>
 ### 3.3 Fused — one engine, everything local
 
 **Phases, mixed mode** (`enable_mixed_prefill_decode`): forced retraction
@@ -2084,6 +2093,7 @@ pool the rest. The fused role adds three shapes to what the P role sees:
   not pinned, the forward reuses them, so the copy cannot wait for a later
   plan.
 
+<a id="4-suspend-and-resume"></a>
 ## 4. Suspend and resume
 
 What the scheduler keeps across requests for retraction is **one integer**

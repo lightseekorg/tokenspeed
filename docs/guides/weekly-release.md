@@ -1,5 +1,19 @@
 # Biweekly releases
 
+Use this guide to publish nightly, biweekly, scheduler, and MLA releases and to
+recover interrupted publication runs.
+
+## Prerequisites
+
+For biweekly, scheduler, and MLA releases, configure `LIGHTSEEK_BOT_TOKEN` for
+the `lightseek-bot` account with repository and workflow access. For biweekly
+releases, also configure the existing `DOCKERHUB_USERNAME` variable and
+`DOCKERHUB_TOKEN` secret. Component workflows continue to use the `pypi`
+environment and their existing PyPI trusted publishers. Environment approvals
+still apply.
+
+## Release sequence
+
 The **Biweekly release** workflow starts every two weeks on Sunday at 20:00 in
 `America/Los_Angeles`, including daylight saving changes. The weekly cron checks
 the calendar-date distance from Sunday, January 2, 2000. Alternate weeks finish
@@ -54,11 +68,7 @@ The workflow completes these stages in order:
    and unrelated branches remain available. Cleanup is safe to retry. A moved
    branch stops cleanup for inspection.
 
-Configure `LIGHTSEEK_BOT_TOKEN` for the `lightseek-bot` account with repository
-and workflow access, and the existing `DOCKERHUB_USERNAME` variable and
-`DOCKERHUB_TOKEN` secret. Component workflows continue to use the `pypi`
-environment and their existing PyPI trusted publishers. Environment approvals
-still apply. Generated version PRs run full non-C++ pre-commit before committing,
+Generated version PRs run full non-C++ pre-commit before committing,
 but do not wait for their repeated lint or GPU CI. The controller replays the
 expected version and dependency-pin updates and compares the complete diff,
 rejecting other changes even inside a metadata file. Each PR must contain one
@@ -113,6 +123,60 @@ branch after a rejected push, preserving concurrent nightly updates. Three
 rejected attempts stop the stage for manual recovery. Docker currently follows
 the existing NVIDIA release workflow. The release publishes AMD kernel wheels
 in the ROCm index.
+
+## Nightly releases
+
+The **Publish nightly** workflow is the single nightly entry point. It runs
+daily at 01:00 UTC, or manually from `main`. Nightlies publish to the wheel
+indexes, not PyPI. Stable release workflows remain separate. Scheduled and
+manual nightly runs share one concurrency group.
+
+### Publish or resume a nightly
+
+1. In GitHub Actions, open **Publish nightly** and select `main`.
+2. Set the following inputs as needed:
+
+   | Input | Meaning |
+   | --- | --- |
+   | `version_date` | `YYYYMMDD`, or blank for the run's creation date in UTC. |
+   | `replace_nightly` | Defaults to `false`; enable to replace existing assets for every package. |
+   | `release_candidate` | Optional `N` or `rcN` for a CUDA-only candidate; leave blank for both backends. |
+
+3. Start the workflow and wait for publication to finish. A regular nightly
+   publishes, in order, `tokenspeed-kernel-amd`, the CUDA and ROCm
+   `tokenspeed-kernel` wheels, `tokenspeed-engine`, and `tokenspeed`.
+
+Every stage uses the run's source commit and date, and TokenSpeed pins the exact
+kernel and engine versions. A regular nightly's engine uses the same date;
+rerunning it does not silently allocate tomorrow's engine version.
+
+By default, an existing version from the same commit is resumed: published files
+keep their bytes and hashes, missing assets are uploaded, and indexes are
+repaired. An existing version from another commit, or without source provenance,
+fails the preflight before publication.
+
+### Replace a nightly
+
+With `replace_nightly=true`, all four packages are rebuilt and existing assets
+are overwritten. Both CUDA and ROCm indexes receive the new hashes and
+cache-busting download URLs.
+
+Replacement is not atomic across assets or packages. If a stage fails after
+uploading, installs may fail hash verification until its index is repaired. Use
+**Re-run all jobs** on the same run to retain the original source, date, and
+replacement setting and complete the entire downstream chain. A new run on
+`main` uses its new source commit.
+
+### Publish a nightly release candidate
+
+A release candidate publishes only the CUDA kernel, engine, and TokenSpeed
+candidates, all using `rcN.postYYYYMMDD` versions. For example, candidate `1`
+gives `tokenspeed==0.1.1rc1.post20261108` and
+`tokenspeed-kernel==0.1.4rc1.post20261108`. It sorts below the normal nightly of
+the same base version.
+
+AMD and ROCm are skipped for candidates. The replacement option replaces all
+three candidate packages without consuming a future nightly date.
 
 ## Scheduler releases
 

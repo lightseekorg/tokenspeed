@@ -467,6 +467,7 @@ the current callers.
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
 
+<a id="draft-forward-batch-invariance---enable-draft-forward-batch-invariant"></a>
 ### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
 
 Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served

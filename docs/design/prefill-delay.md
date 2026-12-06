@@ -23,6 +23,7 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
+<a id="1-the-two-attempt-points"></a>
 ## 1. The two attempt points
 
 The gate counts rounds since the last round that scheduled prefill work
@@ -129,6 +130,7 @@ the watermark before admitting new prompts in that plan.
 Without attention DP there is no group to agree with: the same gate runs on
 the rank's own probe, and only its batching effect remains.
 
+<a id="4-what-the-gate-does-not-hold"></a>
 ## 4. What the gate does not hold
 
 `allow_prefill=false` skips `scheduleLocalPrefillWork` on the fused role:
