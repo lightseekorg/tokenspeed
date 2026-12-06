@@ -224,19 +224,24 @@ class IrisBackend(CommBackend):
     def _pull_word_max(self, words: torch.Tensor, group: Group) -> bool:
         """MAX of int64 words through the group's pull exchange, for groups the
         Lamport word MAX does not serve (two ranks): every rank's words are
-        gathered and reduced locally, exactly."""
+        gathered and reduced locally, exactly. The exchange moves 16-byte
+        shares, so an odd count gains a pad word holding the MAX identity."""
         exchange = self._pull_exchanges.get(group)
         if exchange is None or words.dtype != torch.int64 or words.dim() != 1:
             return False
-        source = exchange.input(words.nbytes)
+        numel = words.numel()
+        padded = numel + numel % 2
+        source = exchange.input(padded * words.element_size())
         gathered = torch.empty(
-            (len(group), words.numel()), dtype=torch.int64, device=words.device
+            (len(group), padded), dtype=torch.int64, device=words.device
         )
         if source is None or not exchange.can_all_gather(gathered, source):
             return False
-        source.copy_(words.contiguous().view(torch.uint8))
+        source = source.view(torch.int64)
+        source[:numel].copy_(words)
+        source[numel:].fill_(torch.iinfo(torch.int64).min)
         exchange.all_gather(gathered, source)
-        words.copy_(gathered.amax(dim=0))
+        words.copy_(gathered[:, :numel].amax(dim=0))
         return True
 
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:

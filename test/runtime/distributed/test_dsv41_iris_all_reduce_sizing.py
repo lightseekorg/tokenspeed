@@ -116,6 +116,30 @@ def test_distinct_moe_group_is_prepared_too(v41, backend):
     assert groups == [attn, moe]
 
 
+def test_reservation_covers_every_new_group(v41, backend, monkeypatch):
+    from tokenspeed_kernel.ops.communication import iris
+
+    reserved = []
+    monkeypatch.setattr(
+        iris.IrisAllReduce, "heap_bytes", staticmethod(lambda s, p, w, d: s + p)
+    )
+    monkeypatch.setattr(
+        iris.IrisAllReduce, "lamport_heap_bytes", staticmethod(lambda s, p, w, d: 0)
+    )
+    monkeypatch.setattr(
+        iris, "reserve_iris_heap", lambda owner, nbytes: reserved.append(nbytes)
+    )
+    attn, moe = (0, 1, 2, 3), (0, 1, 2, 3, 4, 5, 6, 7)
+    mapping = _mapping(attn, moe_group=moe)
+    # Groups with a state (the draft's call) reserve nothing.
+    v41.reserve_v41_all_reduce_heap(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    assert reserved == []
+    backend.iris.state.return_value = None
+    v41.reserve_v41_all_reduce_heap(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    producer = 32 * 6 * _HIDDEN
+    assert reserved == [8192 * (_ENGRAM_WIDTH + _HIDDEN) + 2 * producer]
+
+
 def test_capacity_is_bounded(v41, backend, monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -126,6 +150,9 @@ def test_capacity_is_bounded(v41, backend, monkeypatch):
     kwargs = backend.prepare_all_reduce_buffers.call_args.kwargs
     rows = v41._IRIS_PRODUCER_DIRECT_MAX_BYTES // (_HIDDEN * 2)
     assert kwargs["producer_direct_max_numel"] == rows * _HIDDEN
+    # Without chunked prefill, the staged buffers stay bounded too.
+    rows = v41._IRIS_STAGED_MAX_BYTES // (_HIDDEN * 2)
+    assert kwargs["staged_max_numel"] == rows * _HIDDEN
 
 
 def test_default_producer_capacity_is_kept(v41, backend, monkeypatch):
@@ -188,6 +215,7 @@ def _tp4_worker(rank, world_size, port, error_dict):
         )
         from tokenspeed.runtime.models.deepseek_v41 import (
             prepare_v41_all_reduce_buffers,
+            reserve_v41_all_reduce_heap,
         )
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -202,6 +230,7 @@ def _tp4_worker(rank, world_size, port, error_dict):
         shape = (rows, _HIDDEN)
         # The 1 MiB default holds 102 rows: this step took RCCL.
         assert not can_acquire_all_reduce_outputs((shape,), like, group)
+        reserve_v41_all_reduce_heap(_mapping(group), _HIDDEN, 0, 8192)
         assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
         # The draft prepares the same group again; the state already fits.
         assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)

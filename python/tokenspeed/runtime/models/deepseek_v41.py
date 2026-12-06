@@ -982,12 +982,16 @@ def _all_reduce_output(
 # Producer-direct capacity bound for the decode all-reduces: covers c128 at
 # verify width 6 with hidden 5120 BF16, inside Iris's minimum heap.
 _IRIS_PRODUCER_DIRECT_MAX_BYTES = 8 << 20
+# Staged capacity bound: an 8192-token prefill chunk at the Engram width 6144.
+# A group's staged buffers take about 3.3x this in symmetric heap; larger
+# payloads, as from a forward without chunked prefill, keep RCCL.
+_IRIS_STAGED_MAX_BYTES = 96 << 20
 
 
-def prepare_v41_all_reduce_buffers(
+def _v41_all_reduce_capacities(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
-) -> bool:
-    """Size the gfx950 Iris all-reduces for V4.1's largest forward.
+) -> dict[Group, tuple[int, int]]:
+    """Each group's gfx950 Iris all-reduce capacities for V4.1's largest forward.
 
     wo_b and the MoE sum write straight into the all-reduce's symmetric
     memory (``_all_reduce_output``), but only while the payload fits the
@@ -998,10 +1002,8 @@ def prepare_v41_all_reduce_buffers(
     default it took RCCL: prefill's wo_b and MoE sums, the Engram embedding
     reduce (``engram_width`` columns on the attention TP group) from 43 decode
     rows, and the vocab-parallel embeddings from 52. The staged buffers cover
-    ``max_num_tokens`` rows of each group's widest reduce. Collective: every
-    rank decides alike, before cache sizing and graph capture. The target and
-    the DSpark draft share the groups; the second call finds the state large
-    enough.
+    ``max_num_tokens`` rows of each group's widest reduce, capped at
+    ``_IRIS_STAGED_MAX_BYTES``.
 
     Args:
         mapping: The model's parallel mapping.
@@ -1011,24 +1013,25 @@ def prepare_v41_all_reduce_buffers(
         max_num_tokens: Most tokens one forward carries.
 
     Returns:
-        Whether a group was prepared.
+        (staged, producer-direct) elements by group; empty off gfx950 or
+        without the auto backend.
     """
     if not current_platform().is_cdna4:
-        return False
+        return {}
     from tokenspeed.runtime.distributed.comm_backend import get_global_backend
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
 
     backend = get_global_backend()
     if not isinstance(backend, AutoBackend):
-        return False
-    dtype = torch.bfloat16
+        return {}
+    itemsize = torch.bfloat16.itemsize
     rows = min(
         _decode_all_reduce_rows(),
         max_num_tokens,
-        _IRIS_PRODUCER_DIRECT_MAX_BYTES // (hidden_size * dtype.itemsize),
+        _IRIS_PRODUCER_DIRECT_MAX_BYTES // (hidden_size * itemsize),
     )
     producer_numel = max(
-        rows * hidden_size, backend.iris.producer_direct_max_bytes // dtype.itemsize
+        rows * hidden_size, backend.iris.producer_direct_max_bytes // itemsize
     )
     widths: dict[Group, int] = {}
     if mapping.attn.head_tp_size > 1:
@@ -1038,23 +1041,94 @@ def prepare_v41_all_reduce_buffers(
     if mapping.attn.tp_size > 1:
         group = mapping.attn.tp_group
         widths[group] = max(widths.get(group, 0), hidden_size, engram_width)
+    return {
+        group: (
+            min(max_num_tokens, _IRIS_STAGED_MAX_BYTES // (width * itemsize)) * width,
+            producer_numel,
+        )
+        for group, width in widths.items()
+    }
+
+
+def reserve_v41_all_reduce_heap(
+    mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
+) -> None:
+    """Reserve the Iris heap for the all-reduce states that
+    ``prepare_v41_all_reduce_buffers`` creates with the same arguments.
+
+    The heap does not grow once created, and its creator sizes it for one
+    state only, so every group's staged buffers are reserved up front, before
+    anything (the decode monokernel) creates it. Groups with a state already,
+    as at the DSpark draft's call, reserve nothing.
+    """
+    capacities = _v41_all_reduce_capacities(
+        mapping, hidden_size, engram_width, max_num_tokens
+    )
+    if not capacities:
+        return
+    from tokenspeed_kernel.ops.communication.iris import (
+        IrisAllReduce,
+        reserve_iris_heap,
+    )
+
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+
+    iris_backend = get_global_backend().iris
+    dtype = torch.bfloat16
+    nbytes = sum(
+        IrisAllReduce.heap_bytes(staged, producer, len(group), dtype)
+        + IrisAllReduce.lamport_heap_bytes(staged, producer, len(group), dtype)
+        for group, (staged, producer) in capacities.items()
+        if iris_backend.state(group, dtype) is None
+    )
+    if nbytes:
+        reserve_iris_heap("deepseek-v41-all-reduce", nbytes)
+
+
+def prepare_v41_all_reduce_buffers(
+    mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
+) -> bool:
+    """Size the gfx950 Iris all-reduces for V4.1's largest forward
+    (``_v41_all_reduce_capacities``).
+
+    Call ``reserve_v41_all_reduce_heap`` first. Collective: every rank decides
+    alike, before cache sizing and graph capture. The target and the DSpark
+    draft share the groups; the second call finds the states large enough.
+
+    Returns:
+        Whether a group was prepared.
+    """
+    capacities = _v41_all_reduce_capacities(
+        mapping, hidden_size, engram_width, max_num_tokens
+    )
+    if not capacities:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+
+    backend = get_global_backend()
+    dtype = torch.bfloat16
+    if any(backend.iris.state(group, dtype) is None for group in capacities):
+        from tokenspeed_kernel.ops.communication.iris import create_iris_heap
+
+        # At the minimum size plus the reservations, rather than sized for
+        # the first state alone.
+        create_iris_heap()
     prepared = False
-    for group, width in widths.items():
+    for group, (staged, producer) in capacities.items():
         # A state created earlier below these capacities raises: it cannot grow.
         prepared = (
             backend.prepare_all_reduce_buffers(
                 group,
-                staged_max_numel=max_num_tokens * width,
-                producer_direct_max_numel=producer_numel,
+                staged_max_numel=staged,
+                producer_direct_max_numel=producer,
                 dtype=dtype,
             )
             or prepared
         )
     if prepared:
         logger.info(
-            f"V4.1 Iris all-reduces prepared: producer-direct {rows} rows "
-            f"({producer_numel * dtype.itemsize / (1 << 20):.2f} MiB), staged "
-            f"{max_num_tokens} rows of widths {sorted(set(widths.values()))}"
+            "V4.1 Iris all-reduces prepared (staged, producer-direct elements): "
+            f"{list(capacities.values())}"
         )
     return prepared
 
@@ -4214,32 +4288,34 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare the model's communication before cache sizing and capture.
 
-        The decode monokernel goes first: it reserves its share of the Iris
-        heap, which must happen before the heap exists. Then the decode
-        all-reduce buffers are sized before the greedy exchanges create the LM
-        head group's Iris state, which cannot grow afterwards.
+        The all-reduce buffers and the decode monokernel reserve their shares
+        of the Iris heap first, which must happen before the heap exists; the
+        monokernel then creates it. Then the all-reduce buffers are sized
+        before the greedy exchanges create the LM head group's Iris state,
+        which cannot grow afterwards.
         """
+        all_reduce = None
+        if self.model is not None:
+            all_reduce = (
+                self.mapping,
+                int(self.model.config.hidden_size),
+                max(
+                    (
+                        layer.engram.reduce_width
+                        for layer in self.model.layers
+                        if layer.engram is not None
+                    ),
+                    default=0,
+                ),
+                max_num_tokens,
+            )
+            reserve_v41_all_reduce_heap(*all_reduce)
         prepared = False
         if self.monokernel is not None:
             self.monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
             prepared = True
-        if self.model is not None:
-            prepared = (
-                prepare_v41_all_reduce_buffers(
-                    self.mapping,
-                    int(self.model.config.hidden_size),
-                    max(
-                        (
-                            layer.engram.reduce_width
-                            for layer in self.model.layers
-                            if layer.engram is not None
-                        ),
-                        default=0,
-                    ),
-                    max_num_tokens,
-                )
-                or prepared
-            )
+        if all_reduce is not None:
+            prepared = prepare_v41_all_reduce_buffers(*all_reduce) or prepared
         return self._prepare_v41_greedy_exchanges() or prepared
 
     def _prepare_v41_greedy_exchanges(self) -> bool:
