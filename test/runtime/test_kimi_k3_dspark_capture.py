@@ -72,6 +72,43 @@ def test_negative_taps_are_rejected() -> None:
         holder.set_dflash_layers_to_capture([-1, 23])
 
 
+def test_prefix_taps_reach_their_consumers_without_a_copy() -> None:
+    """A sink or context producer reads the prefix tap as the target hands it
+    over, so it gets the live stream; only a stored hidden capture is a copy
+    the later layers' prefix updates cannot change."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models.kimi_k3 import KimiLinearModel
+
+    model = SimpleNamespace(dflash_aux_stream="prefix", _dflash_capture_idx_map={5: 2})
+    for name in ("_dspark_capture_stream", "_capture_tap"):
+        setattr(model, name, getattr(KimiLinearModel, name).__get__(model))
+    prefix = torch.ones(2, 4)
+    seen = []
+    sink = SimpleNamespace(on_target_capture=lambda i, hidden: seen.append((i, hidden)))
+    aux = []
+    ctx = SimpleNamespace(dspark_context_producer=None, target_capture_sink=sink)
+    model._capture_tap(ctx, 5, prefix, None, None, aux)
+    assert len(seen) == 1 and seen[0][0] == 2 and seen[0][1] is prefix
+    assert aux == []
+
+    added = []
+    producer = SimpleNamespace(
+        add_capture=lambda projected, i, hidden: added.append((projected, i, hidden))
+    )
+    ctx = SimpleNamespace(dspark_context_producer=producer, target_capture_sink=sink)
+    model._capture_tap(ctx, 5, prefix, None, "projected", None)
+    assert len(added) == 1 and added[0][:2] == ("projected", 2)
+    assert added[0][2] is prefix
+    assert len(seen) == 1
+
+    ctx = SimpleNamespace(dspark_context_producer=None, target_capture_sink=None)
+    model._capture_tap(ctx, 5, prefix, None, None, aux)
+    (stored,) = aux
+    assert stored is not prefix
+    torch.testing.assert_close(stored, prefix, atol=0, rtol=0)
+
+
 # --------------------------------------------------------------------------
 # Latent KV injection
 # --------------------------------------------------------------------------
