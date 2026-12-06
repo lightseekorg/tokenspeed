@@ -33,6 +33,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import tokenspeed_kernel.ops.attention.qsa  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
     gluon_qsa_sparse_attention_gfx950,
     gluon_qsa_sparse_attention_merge_gfx950,
@@ -124,19 +125,188 @@ def test_gluon_qsa_sparse_attention_matches_reference(
     assert torch.all(output[-1] == 0)
 
 
+# Prefill rows (``max_seqlen_q`` None): up to 16 rows gather non-temporally as
+# decode rows do, more rows with cached loads; split and unsplit grids.
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_gluon_qsa_sparse_attention_reads_caches_beyond_2gib(cache_dtype) -> None:
+@pytest.mark.parametrize("rows", [3, 16, 17, 192, 1500])
+def test_gluon_qsa_sparse_attention_prefill_rows_match_reference(
+    cache_dtype, rows
+) -> None:
+    q, k_cache, v_cache, selected = _inputs(rows, 24, 2, cache_dtype)
+    scale = 256**-0.5
+    fp8 = cache_dtype == torch.float8_e4m3fn
+    output = launch_gluon_qsa_sparse_attention_gfx950(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=None,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+    )
+    # The gathers' cache hint changes no bit: one-row decode requests always
+    # gather non-temporally.
+    decode = launch_gluon_qsa_sparse_attention_gfx950(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=1,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+    )
+    assert torch.equal(output, decode)
+    check = sorted({0, 1, 2, rows // 2, rows - 2, rows - 1})
+    expected = _reference(q[check], k_cache, v_cache, selected[check], scale)
+    torch.testing.assert_close(output[check], expected, atol=4e-3, rtol=1e-2)
+    assert torch.all(output[-1] == 0)
+
+
+# Through the op, with and without the logical metadata the per-row kernel
+# ignores: a prefill and one-row decode requests of the same rows.
+@pytest.mark.parametrize("max_seqlen_q", [None, 1])
+@pytest.mark.parametrize("rows", [9, 40])
+def test_gluon_qsa_sparse_attention_runs_through_the_op(max_seqlen_q, rows) -> None:
+    q, k_cache, v_cache, selected = _inputs(rows, 24, 2, torch.bfloat16)
+    scale = 256**-0.5
+    output = qsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=max_seqlen_q,
+        metadata_capacity_rows=None,
+        k_scale=None,
+        v_scale=None,
+        override="gluon_qsa_sparse_attention_gfx950",
+        solution=None,
+        sparse_metadata=None,
+    )
+    expected = _reference(q, k_cache, v_cache, selected, scale)
+    torch.testing.assert_close(output, expected, atol=4e-3, rtol=1e-2)
+
+
+def _request_inputs(rows, q_len, num_heads, num_kv_heads, cache_dtype, share, seed=0):
+    """Decode rows of requests of ``q_len`` rows; row j of a request selects its
+    request's slots in increasing order up to its causal position, so rows
+    of a request share a prefix of their compacted lists as the indexer's
+    increasing block ids make them. ``share`` False keeps the rows' lists
+    independent. Holes, an empty row and a short row exercise the compaction."""
+
+    q, k_cache, v_cache, _ = _inputs(rows, num_heads, num_kv_heads, cache_dtype, seed)
+    generator = torch.Generator(device="cuda").manual_seed(seed + 1)
+    lengths = torch.randint(
+        300, 2000, (rows,), generator=torch.Generator().manual_seed(seed + 2)
+    ).tolist()
+    selected = torch.full((rows, _WIDTH), -1, dtype=torch.int32, device="cuda")
+    for request in range((rows + q_len - 1) // q_len):
+        first = request * q_len
+        length = lengths[request]
+        slots = (
+            torch.randperm(_SLOTS - 2, generator=generator, device="cuda")[:length]
+            .sort()
+            .values.int()
+            + 2
+        )
+        for row in range(first, min(first + q_len, rows)):
+            if share:
+                own = slots[: length - (q_len - 1 - (row - first))]
+            else:
+                own = (
+                    torch.randperm(_SLOTS - 2, generator=generator, device="cuda")[
+                        :length
+                    ]
+                    .sort()
+                    .values.int()
+                    + 2
+                )
+            selected[row, : own.numel()] = own
+            # A hole in the middle, a different one per row.
+            selected[row, 100 + 3 * (row - first)] = -1
+    selected[rows // 3, :] = -1
+    selected[rows - 1, 5:] = -1
+    return q, k_cache, v_cache, selected
+
+
+# Row pairs: consecutive rows of a request share a compacted prefix that is
+# gathered once for the pair. Pairs stay within a request (q_len 4), straddle
+# two requests (q_len 3) or hold an odd last row; lists that share nothing
+# take the pair's separate tiles; groups of 8 and 4 heads fill half the MFMA
+# rows; 1100 rows leave the pairs unsplit and 520 split them in two.
+@pytest.mark.parametrize(
+    ("cache_dtype", "rows", "q_len", "num_heads", "num_kv_heads", "share"),
+    [
+        pytest.param(torch.bfloat16, 520, 4, 16, 2, True, id="16-2-520-bf16-shared"),
+        pytest.param(
+            torch.float8_e4m3fn, 521, 4, 16, 2, True, id="16-2-521-fp8-shared"
+        ),
+        pytest.param(torch.bfloat16, 1100, 3, 16, 2, True, id="16-2-1100-q3-bf16"),
+        pytest.param(torch.float8_e4m3fn, 520, 4, 16, 2, False, id="16-2-520-fp8-own"),
+        pytest.param(torch.bfloat16, 515, 5, 8, 1, True, id="8-1-515-q5-bf16"),
+        pytest.param(torch.bfloat16, 600, 4, 8, 2, True, id="8-2-600-bf16"),
+        pytest.param(torch.float8_e4m3fn, 777, 4, 4, 2, True, id="4-2-777-fp8"),
+    ],
+)
+def test_gluon_qsa_sparse_attention_row_pairs_match_reference(
+    cache_dtype, rows, q_len, num_heads, num_kv_heads, share
+) -> None:
+    q, k_cache, v_cache, selected = _request_inputs(
+        rows, q_len, num_heads, num_kv_heads, cache_dtype, share
+    )
+    scale = 256**-0.5
+    fp8 = cache_dtype == torch.float8_e4m3fn
+    output = launch_gluon_qsa_sparse_attention_gfx950(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        scale=scale,
+        max_seqlen_q=q_len,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+    )
+    check = sorted(
+        {0, 1, 2, 3, 4, rows // 3, rows // 2, rows // 2 + 1, rows - 2, rows - 1}
+    )
+    expected = _reference(q[check], k_cache, v_cache, selected[check], scale)
+    torch.testing.assert_close(output[check], expected, atol=4e-3, rtol=1e-2)
+    assert torch.all(output[rows // 3] == 0)
+
+
+# Single rows (12 heads, one KV head) and row pairs (16 heads, two KV heads, 520
+# rows of four) both gather from the far end of the caches.
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    ("rows", "q_len", "num_heads", "num_kv_heads"),
+    [(5, 1, 12, 1), (520, 4, 16, 2)],
+    ids=["rows", "pairs"],
+)
+def test_gluon_qsa_sparse_attention_reads_caches_beyond_2gib(
+    cache_dtype, rows, q_len, num_heads, num_kv_heads
+) -> None:
     # Serving caches exceed the 32-bit byte reach of buffer loads; select
     # slots at the end of > 2 GiB K and V caches.
-    rows, small = 5, 8192
-    q, k_small, v_small, selected = _inputs(rows, 12, 1, cache_dtype)
-    slots = 2**31 // (256 * k_small.element_size()) + 2 * small
-    k_cache = torch.empty((slots, 1, 256), dtype=cache_dtype, device="cuda")
+    small = 8192
+    q, k_small, v_small, selected = _request_inputs(
+        rows, q_len, num_heads, num_kv_heads, cache_dtype, True
+    )
+    slots = 2**31 // (num_kv_heads * 256 * k_small.element_size()) + 2 * small
+    k_cache = torch.empty((slots, num_kv_heads, 256), dtype=cache_dtype, device="cuda")
     v_cache = torch.empty_like(k_cache)
     k_cache[:2] = k_small[:2]
     v_cache[:2] = v_small[:2]
-    k_cache[-small:] = torch.randn((small, 1, 256), device="cuda").to(cache_dtype)
-    v_cache[-small:] = torch.randn((small, 1, 256), device="cuda").to(cache_dtype)
+    k_cache[-small:] = torch.randn((small, num_kv_heads, 256), device="cuda").to(
+        cache_dtype
+    )
+    v_cache[-small:] = torch.randn((small, num_kv_heads, 256), device="cuda").to(
+        cache_dtype
+    )
     selected = torch.where(selected > 0, selected + (slots - _SLOTS), selected)
     scale = 256**-0.5
     output = launch_gluon_qsa_sparse_attention_gfx950(
@@ -145,13 +315,14 @@ def test_gluon_qsa_sparse_attention_reads_caches_beyond_2gib(cache_dtype) -> Non
         v_cache,
         selected,
         scale=scale,
-        max_seqlen_q=1,
+        max_seqlen_q=q_len,
         metadata_capacity_rows=None,
         k_scale=1.0 if cache_dtype == torch.float8_e4m3fn else None,
         v_scale=1.0 if cache_dtype == torch.float8_e4m3fn else None,
     )
-    expected = _reference(q, k_cache, v_cache, selected, scale)
-    torch.testing.assert_close(output, expected, atol=4e-3, rtol=1e-2)
+    check = sorted({0, 1, rows // 3, rows // 2, rows - 2, rows - 1})
+    expected = _reference(q[check], k_cache, v_cache, selected[check], scale)
+    torch.testing.assert_close(output[check], expected, atol=4e-3, rtol=1e-2)
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -175,27 +346,37 @@ def test_gluon_qsa_sparse_attention_rejects_unaligned_cache_rows(cache_dtype) ->
         )
 
 
-def test_gluon_qsa_sparse_attention_does_not_recompile_per_batch() -> None:
+@pytest.mark.parametrize(
+    ("num_heads", "num_kv_heads", "max_seqlen_q"),
+    [(12, 1, None), (16, 2, 4)],
+    ids=["12-1-ragged", "16-2-verify"],
+)
+def test_gluon_qsa_sparse_attention_does_not_recompile_per_batch(
+    num_heads, num_kv_heads, max_seqlen_q
+) -> None:
     def run(rows):
-        q, k_cache, v_cache, selected = _inputs(rows, 12, 1, torch.bfloat16)
+        q, k_cache, v_cache, selected = _inputs(
+            rows, num_heads, num_kv_heads, torch.bfloat16
+        )
         launch_gluon_qsa_sparse_attention_gfx950(
             q,
             k_cache,
             v_cache,
             selected,
             scale=0.0625,
-            max_seqlen_q=None,
+            max_seqlen_q=max_seqlen_q,
             metadata_capacity_rows=None,
             k_scale=None,
             v_scale=None,
         )
 
-    # Warm the split (small batches) and unsplit (large batches) variants.
-    for rows in (1, 16, 2048):
+    # Warm the unsplit and split variants, with and without row pairs, and one
+    # merge kernel per power-of-two split bucket (1 to 32 splits).
+    for rows in (1, 9, 40, 100, 150, 220, 300, 400, 500, 800, 1100, 2048):
         run(rows)
     with assert_no_triton_compile(
         gluon_qsa_sparse_attention_gfx950,
         gluon_qsa_sparse_attention_merge_gfx950,
     ):
-        for rows in (2, 5, 17, 33, 64, 100, 3000):
+        for rows in (2, 5, 17, 33, 64, 99, 129, 191, 257, 511, 1025, 3000):
             run(rows)
