@@ -55,8 +55,9 @@ _LARGEM_TAIL_MAX_N = 256
 # Likewise, fewer rows than the large-M kernels take past the most 256-row
 # tiles that one round fewer of warp pipeline CTAs holds run as their own row
 # count would, instead of in a mostly idle extra round, on reductions this
-# deep, where a round is long (qkvfab 2576 rows 144.9 -> 94.1 us).
-_LARGEM_ROW_TAIL_MIN_K = 7168
+# deep, where a round is long (qkvfab 2576 rows 144.2 -> 94.1 us, latent up
+# 2560 71.0 -> 57.2).
+_LARGEM_ROW_TAIL_MIN_K = 3584
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
