@@ -41,7 +41,7 @@ from utils import assert_no_cute_compile
 HEADS, LATENT, VALUE = 12, 512, 128
 CAP = 128
 BATCHES = (1, 8, 17, 64, 128)
-# A prefill's merges through a decode-sized mailbox, decode merges between them.
+# Prefill merges go through a decode-sized mailbox, with decode merges between them.
 PREFILL_CAP = 512
 PREFILL_BATCHES = (512, 513, 8, 1024, 2048, 1, 2014, 512, 8192, 16384, 24)
 TIMEOUT_NS = 60 * 10**9

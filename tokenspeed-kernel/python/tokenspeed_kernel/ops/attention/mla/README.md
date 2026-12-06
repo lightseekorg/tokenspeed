@@ -93,11 +93,11 @@ so a prefill takes the same path without a larger mailbox:
 
 - Each round is a use of the next parity. Half the SMs merge round after
   round; the other CTAs push the next round while the current one merges.
-- A round refills the parity of the round two before it, so a rank sends that
-  round to an owner only once that owner's credit reaches the earlier round.
+- A round refills the parity used two rounds earlier, so a rank sends that
+  round to an owner only after that owner's credit reaches the earlier round.
   The credit records the last round that the owner merged and re-armed, and
   the owner raises it in every peer's symmetric memory.
-- Such a call raises its credit when it starts and ends only once every peer
+- Such a call raises its credit when it starts and ends only after every peer
   has merged all of its rounds but the last, so the next call's first round, like
   every single-round call, waits for no credit.
 
