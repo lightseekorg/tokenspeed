@@ -81,6 +81,12 @@ if _HAS_CUDA_KERNEL:
         num_valid_blocks=None,
         block_write_idx=-1,
     ) -> torch.Tensor:
+        """CUDA solution of ``attn_res_fwd``.
+
+        A nonnegative ``block_write_idx`` copies ``layer_residual``, after any
+        ``delta`` was added into it, into that row of ``block_residual``; a
+        negative one writes no snapshot.
+        """
         if (
             out_norm_weight is not None
             and out_norm_eps is not None
