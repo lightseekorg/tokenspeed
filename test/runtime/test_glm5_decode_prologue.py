@@ -57,6 +57,10 @@ def _attention(*, absorption_kernel_plan) -> glm5.GlmMoeDsaAttention:
     """GLM-5.3's attention at TP8 with only what the decode prologue reads."""
     attention = object.__new__(glm5.GlmMoeDsaAttention)
     torch.nn.Module.__init__(attention)
+    # GLM keeps its RoPE (no skip_rope): the layer and its core share one.
+    attention.rotary_emb = get_rope(
+        _ROPE, rotary_dim=_ROPE, max_position=4096, base=10000, is_neox_style=False
+    ).cuda()
     attention.attn_mqa = PagedAttention(
         _HEADS,
         _RANK + _ROPE,
@@ -64,9 +68,7 @@ def _attention(*, absorption_kernel_plan) -> glm5.GlmMoeDsaAttention:
         num_kv_heads=1,
         layer_id=0,
         v_head_dim=_RANK,
-        rotary_emb=get_rope(
-            _ROPE, rotary_dim=_ROPE, max_position=4096, base=10000, is_neox_style=False
-        ).cuda(),
+        rotary_emb=attention.rotary_emb,
         qk_norm=None,
     )
     attention.num_local_heads = _HEADS

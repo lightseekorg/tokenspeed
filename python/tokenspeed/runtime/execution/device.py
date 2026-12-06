@@ -2045,7 +2045,9 @@ def build_device_side(
     # import execution types — a module-level import would cycle.
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
+        prepare_quantized_allreduce,
         prepare_word_max,
+        reserve_quantized_allreduce,
     )
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
@@ -2101,7 +2103,22 @@ def build_device_side(
         max_forward_tokens,
         max_batch_size * decode_input_tokens,
     )
+    # The quantized fused all-reduce runs the target's fused norms and a
+    # draft's, whose width may differ; each width gets its own state.
+    quantized_allreduce_widths: set[int] = set()
+    if server_args.allreduce_quantization != "none":
+        quantized_allreduce_widths.add(model_config.hidden_size)
+        if draft_model_config is not None:
+            quantized_allreduce_widths.add(draft_model_config.hidden_size)
     with startup_phase("communication.prepare"):
+        # The quantized fused all-reduce's mailboxes join the Iris heap,
+        # which the preparations below create.
+        for hidden_size in sorted(quantized_allreduce_widths):
+            reserve_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                hidden_size,
+                max_forward_tokens,
+            )
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
@@ -2151,6 +2168,19 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        # The fused all-reduce + norm launches past the exact kernels' rows
+        # (CommManager.should_fuse), on the attention TP group: the same
+        # ranks as the dense TP group of the final norms, since
+        # resolve_communication turns the fusion off when their sizes
+        # differ. A width the kernel does not serve fails here, not on the
+        # first large prefill chunk.
+        for hidden_size in sorted(quantized_allreduce_widths):
+            prepare_quantized_allreduce(
+                server_args.mapping.attn.tp_group,
+                hidden_size,
+                max_forward_tokens,
+                server_args.allreduce_quantization,
+            )
         # The greedy argmax over the vocab-sharded head (target and draft)
         # reduces one packed key per sampled row.
         prepare_word_max(

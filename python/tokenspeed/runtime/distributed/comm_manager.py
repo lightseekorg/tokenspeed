@@ -25,6 +25,7 @@ import torch
 from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     all_to_all_transpose,
+    quantized_allreduce_selected,
     token_all_gather,
     token_all_gather_rows,
     token_reduce_scatter,
@@ -739,7 +740,8 @@ class CommManager:
         veto, not only in ``resolve_numerics``: the unfused boundary norm needs
         the bf16 ``hidden + residual`` materialized first, and the slot-order
         MoE combine returns complete rows a fused all-reduce would sum
-        ``tp_size`` times.
+        ``tp_size`` times. Rows past ``--comm-fusion-max-num-tokens`` fuse
+        only with ``--allreduce-quantization`` (``quantized_allreduce_selected``).
         """
         return self._should_fuse(num_tokens, is_moe=self.is_moe)
 
@@ -762,7 +764,10 @@ class CommManager:
         return (
             self.use_all_reduce_norm_fusion(is_moe)
             and num_tokens > 0
-            and num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
+            and (
+                num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
+                or quantized_allreduce_selected(num_tokens)
+            )
         )
 
     def _fused_add_norm(

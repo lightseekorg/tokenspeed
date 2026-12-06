@@ -94,13 +94,12 @@ tensor parallelism 2 and three-step MTP. It keeps KVStore enabled and uses the
 bounded non-thinking chat template for CI stability. The task requires a score
 of at least 0.96.
 
-The AMD variant runs the AMD Quark MXFP4 checkpoint the same way on two MI35x
-GPUs. Its MTP layer is BF16 in the checkpoint, so the draft model runs
+The AMD variant runs the AMD Quark MXFP4 checkpoint the same way, but on one
+MI35x GPU. Its MTP layer is BF16 in the checkpoint, so the draft model runs
 unquantized.
 
 The Qwen3.8 Flash Next MXFP4 monokernel task serves the same checkpoint on
-one GPU with `--decode-monokernel` and three-step MTP. It uses the same 2-GPU
-MI35x runners, whose Hugging Face cache already holds the checkpoint. It sends the first
+one GPU with `--decode-monokernel` and three-step MTP. It sends the first
 128 GSM8K test questions one at a time
 (`test/single_request_benchmark/gsm8k_decode.py`). Every decode step then has
 one request, so the decode monokernel serves every step. The batched GSM8K
@@ -108,7 +107,7 @@ eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
 which leaves out time to first token. The reference comes from main runs on
-that runner and sits just below the latest of them, with a threshold of 0.95.
+the 2-GPU MI35x runners and sits just below the latest of them, with a threshold of 0.95.
 A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.

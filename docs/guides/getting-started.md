@@ -58,26 +58,20 @@ For ROCm 7.2 on Linux x86_64, first install ROCm PyTorch in a fresh Python
 ```bash
 python -m pip install "torch==2.14.0" "torchvision==0.29.0" \
   --index-url https://download.pytorch.org/whl/rocm7.2
-python -m pip install "tokenspeed-mooncake==0.3.13.post20261119+rocm7.2" \
-  --extra-index-url https://lightseek.org/whl/nightly/rocm7.2
 python -m pip install --upgrade tokenspeed \
   --extra-index-url https://lightseek.org/whl/nightly/rocm7.2
 python -c 'import torch; assert torch.version.hip, torch.__version__'
-python -c 'from importlib.metadata import version as v; m = v("tokenspeed-mooncake"); assert m.endswith("+rocm7.2"), m'
 python -m pip check
 ```
 
-The ROCm index supplies ROCm `tokenspeed-kernel` and `tokenspeed-mooncake`
-wheels, while both indexes link the same pure-Python TokenSpeed wheel. Do not
-configure both the CUDA and ROCm nightly indexes at once: kernel wheels have
-the same version but different backend dependencies. Preinstalling ROCm
-PyTorch and the ROCm `tokenspeed-mooncake` matters because pip's extra index
-does not take priority over PyPI when selecting dependencies. PyPI's
-`tokenspeed-mooncake` wheels are CUDA builds; the second check fails if one
-replaced the ROCm build, whose version carries the `+rocm7.2` tag. You can
-pin `tokenspeed==0.1.1.postYYYYMMDD` once that date is present in both ROCm
-nightly package indexes. When upgrading, avoid accidentally choosing a newer
-CUDA-only PyPI release.
+The ROCm index supplies ROCm `tokenspeed-kernel` wheels, while both indexes
+link the same pure-Python TokenSpeed wheel. Do not configure both the CUDA and
+ROCm nightly indexes at once: kernel wheels have the same version but
+different backend dependencies. Preinstalling ROCm PyTorch matters because
+pip's extra index does not take priority over PyPI when selecting
+dependencies. You can pin `tokenspeed==0.1.1.postYYYYMMDD` once that date is
+present in both ROCm nightly package indexes. When upgrading, avoid
+accidentally choosing a newer CUDA-only PyPI release.
 
 The **Publish nightly** workflow is the single nightly entry point. It runs
 daily at 01:00 UTC, or manually from `main`. It publishes, in order,
@@ -135,11 +129,9 @@ export PIP_BREAK_SYSTEM_PACKAGES=1
 pip install -e "./python" --no-build-isolation
 ```
 
-On ROCm, first install the ROCm `tokenspeed-mooncake` as in
-[Nightly wheels](#nightly-wheels); otherwise this resolves PyPI's CUDA build.
-
 Install the kernel package. Its Python package metadata installs the selected
-backend dependencies automatically.
+backend dependencies automatically, including the backend's Mooncake build
+(see [Nightly wheels](#nightly-wheels)).
 
 ```bash
 pip install -e tokenspeed-kernel/python/ --no-build-isolation

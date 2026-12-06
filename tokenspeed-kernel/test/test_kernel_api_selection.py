@@ -6795,9 +6795,13 @@ _CASES = [
             "cdna4",
             "attention",
             operation,
-            # FP8 queries take the multi-row scorers; BF16 queries the standard ones.
-            f"gluon_{operation}_{'fp8_rows' if dtype == torch.float8_e4m3fn else 'standard'}"
-            "_gfx950",
+            # Decode queries take the standard scorer; FP8 prefill queries the
+            # multi-row one, BF16 prefill queries the standard one.
+            (
+                "gluon_dsa_prefill_topk_fp8_rows_gfx950"
+                if operation == "dsa_prefill_topk" and dtype == torch.float8_e4m3fn
+                else f"gluon_{operation}_standard_gfx950"
+            ),
             lambda heads=heads, dtype=dtype, layout=layout, invoke=invoke: invoke(
                 heads, dtype, layout
             ),

@@ -336,6 +336,10 @@ profiling. Large warmup batches can select RCCL while a later small prefix hit
 selects Iris, so warmup traversal alone cannot initialize every serving route.
 Preparation reuses model-owned capacities and follows the mapping's group-role
 order on every rank, so overlapping groups retain symmetric heap offsets.
+With `--allreduce-quantization`, the quantized fused all-reduce of the
+attention TP group reserves its Iris heap bytes at the start of this phase,
+before any preparation creates the heap, and allocates its mailboxes after
+the ordinary reductions, sized by the largest forward.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 

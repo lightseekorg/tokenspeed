@@ -99,6 +99,13 @@ Runner names are dynamic; no fixed runner-name variable or username is required.
 For an organization runner scale set, register at organization scope and grant the repository access through its runner group.
 If no available runner has the required label, the job waits for scheduling and cannot execute runtime checks.
 The image must provide Python, PyYAML, PyTorch, TorchNPU, Triton Ascend, and a compatible CANN environment on `PATH` before the runner starts.
+Model runner images can also preinstall runtime dependencies, Rust, and the engine's declared build requirements and advertise `NPU_CI_PREINSTALLED=1`.
+Images advertising this marker must also provide ccache 4.5 or newer.
+The model workflow resolves build requirements before computing the existing source/environment wheel key, restores a matching Actions cache into `RUNNER_TEMP`, and saves only a successfully imported wheel under that exact key.
+The `Ascend NPU Model Tests` push-to-main job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
+On a wheel miss, the model workflow restores job-local compiler caches. CMake's C/C++ compilation, including the scheduler and xgrammar, uses ccache capped at 256 MB. Images can additionally provide sccache 0.21.0 at a versioned executable path to cache Rust libraries and dependencies, capped at 512 MB; older images continue without Rust caching. Rust binaries, dynamic libraries, procedural macros and build-script executables still compile and link normally.
+A matching build environment can reuse unchanged compilation results across source revisions; compiler, flags, source and header checks remain enabled. Checkout paths are normalized for cache lookup, while Rust environment dependencies that embed manifest paths retain their original values in the key. Both caches use the wheel cache's fork isolation and report per-job hits and misses. Each job owns its sccache socket and stops the server before publishing the compiler cache.
+An image can expose a separate EvalScope 1.15.1 environment through `EVALSCOPE_VENV`; the model task validates and reuses it. Older images keep the task-local installation path.
 The workflow checks NPU availability before checkout. Installing the runner alone is insufficient.
 The deployment must provide an exclusive NPU allocation for the entire job and account for workloads outside its scheduler; do not use unreserved host devices.
 The runner account must be able to create and remove job directories under `GITHUB_WORKSPACE`. No fixed host environment path or host-wide lock is used.
