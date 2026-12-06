@@ -42,6 +42,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (  # noqa: 
     _kimi3_sigmoid_bias_topk_gfx1250_kernel,
     kimi3_sigmoid_bias_topk_gfx1250,
 )
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.routing import (  # noqa: E402
+    invoke_sigmoid_bias_topk_route_prefill_gluon,
+)
 from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (  # noqa: E402
     gluon_sigmoid_bias_topk_route_gfx1250,
     launch_gluon_sigmoid_bias_topk_route_gfx1250,
@@ -316,6 +319,48 @@ def test_kimi3_prefill_route_matches_fp32_reference(
         override="gluon_sigmoid_bias_topk_gfx1250",
     )
     _assert_matches_fp32_reference(logits, bias, weights, ids, 16, normalize, scale)
+
+
+# Rows past the Kimi K3 kernel's own range keep the one-row prefill kernel's
+# bits: its ids, order and weights, ties and infinite logits included.
+@pytest.mark.parametrize("tokens", [2, 513, 3072])
+@pytest.mark.parametrize("normalize,scale", [(True, 2.5), (True, 1.0), (False, 1.0)])
+def test_kimi3_prefill_route_keeps_the_one_row_kernels_bits(
+    tokens: int, normalize: bool, scale: float
+) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(tokens)
+    logits = torch.randn(tokens, 896, device="cuda", generator=gen) * 2
+    bias = torch.randn(896, device="cuda", generator=gen) * 0.1
+    tied = (logits * 4).round() / 4
+    infinite = logits.clone()
+    infinite[:, ::7] = float("inf")
+    infinite[:, 3::11] = -float("inf")
+    for rows, row_bias in (
+        (logits, bias),
+        (tied, torch.zeros_like(bias)),
+        (infinite, bias),
+    ):
+        expected_ids, expected_weights = invoke_sigmoid_bias_topk_route_prefill_gluon(
+            rows,
+            row_bias,
+            16,
+            routed_scaling_factor=scale,
+            normalize_topk_weights=normalize,
+        )
+        weights, ids = moe_topk(
+            rows,
+            16,
+            score_function="sigmoid",
+            selection_method="topk",
+            renormalize=normalize,
+            routed_scaling_factor=scale,
+            correction_bias=row_bias,
+            override="gluon_sigmoid_bias_topk_gfx1250",
+        )
+        assert torch.equal(ids, expected_ids)
+        assert torch.equal(
+            weights.view(torch.int32), expected_weights.view(torch.int32)
+        )
 
 
 def test_kimi3_prefill_route_ties_choose_lowest_ids() -> None:
