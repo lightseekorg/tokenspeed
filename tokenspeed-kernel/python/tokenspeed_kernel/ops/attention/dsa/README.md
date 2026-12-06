@@ -438,6 +438,12 @@ batch-invariant. With ascending positions, a request's verify rows gather the
 keys they share at about the same time, which the 64-key-tile decode core
 turns into L2 hits.
 
+The top-k leaves establish the order: besides the CuTe DSL decode leaf, the
+gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
+`gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
+and order a row's selection by position in one extra launch (see the
+tokenspeed-kernel-amd ops README).
+
 ## Hopper BF16 paged scoring
 
 `dsa_paged_score` takes consecutive `q_len_per_req` query rows per request and
@@ -501,6 +507,27 @@ same order) and of `quantize_index_query_weights`, so the plane's bytes and
 the query and weights are bit-identical to the two separate launches. Mixed
 rounds and prefill keep the separate write; decode rounds of the K3 decode
 chain, KV-parallel or not, run the fused decode front below instead.
+
+A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
+LayerNorm and its key and query RoPE to the write:
+`index_k_layernorm_rope_fp8_scatter` (`kvcache/triton.py`) runs, per row,
+`index_k_layernorm_fp8_scatter`'s LayerNorm (one warp), then `apply_rope`'s
+rotation of the leading `rotary_dim` lanes of the key (rounded to the key
+dtype) and of every query head, then the same quantization and scatter. One
+launch replaces the LayerNorm, the dtype casts, the RoPE launch and the
+quantize and scatter launches, in decode and prefill rounds alike. A token's
+key runs in one program and its query heads in others beside it (blocks of
+four heads), so the query adds no latency to the key's chain.
+
+Where the platform registers both paged top-k scorers for E4M3 queries (AMD),
+GLM-DSA hands them FP8 index queries (`index_query_fp8`), as DeepSeek-V3.2's
+indexer quantizes its query: one FP32 scale `max(amax, 1e-10) / 448` per
+(token, head), codes `RNE(x / scale)`. A decode round quantizes them in the
+same launch, `index_k_layernorm_rope_fp8_scatter_and_quantize_query`, from the
+rotated BF16 values (bit-identical to `quantize_fp8`'s token-group-128
+division path); prefill and mixed rounds quantize the rotated query with
+`quantize_fp8`. On NVIDIA the BF16 query goes to the top-k leaf, which
+quantizes it itself.
 
 ## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
 

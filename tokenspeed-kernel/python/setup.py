@@ -31,7 +31,8 @@ Dependency handling
 Dependencies are split by purpose:
 
 * requirements/<backend>.txt contains core build and runtime dependencies.
-* requirements/<backend>-thirdparty.txt contains external kernel packages.
+* requirements/<backend>-thirdparty.txt contains external packages built for
+  that backend, such as kernel libraries and Mooncake.
 
 Both files are combined into install_requires and recorded in wheel
 metadata. During a source or editable build, the native build step also

@@ -36,6 +36,9 @@ from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris import IrisGroup
+    from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
+        QuantizedResidualRMSNorm,
+    )
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
     )
@@ -61,6 +64,8 @@ _PRODUCER_DIRECT_GL_DTYPES = (
     else {}
 )
 IRIS_AR_RMSNORM_STATES: dict = {}
+# Prepared quantized reductions, by (id(group), width, quantization, group).
+IRIS_QUANTIZED_AR_RMSNORM_STATES: dict = {}
 
 
 def configure_iris(*, heap_size: int | None, allocator_type: str | None) -> None:
@@ -592,6 +597,89 @@ def iris_lamport_residual_rmsnorm(
         the sum taken in FP32 rank order and rounded once to BF16.
     """
     return state.run(tensor, residual, weight, eps)
+
+
+def iris_quantized_residual_rmsnorm_supported(
+    world_size: int, hidden_size: int, group_size: int
+) -> bool:
+    """Whether the quantized two-shot reduction + residual RMSNorm serves a
+    group (``QuantizedResidualRMSNorm``).
+
+    Args:
+        world_size: Number of ranks in the group.
+        hidden_size: BF16 row width in elements.
+        group_size: Elements per quantization scale.
+
+    Returns:
+        Whether this device has the kernel for this group size and width.
+    """
+    # Iris is installed only on ROCm, so check the device before importing it.
+    if not _platform.is_cdna4:
+        return False
+    from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
+        QuantizedResidualRMSNorm,
+    )
+
+    return QuantizedResidualRMSNorm.supported(world_size, hidden_size, group_size)
+
+
+def iris_quantized_residual_rmsnorm_heap_bytes(
+    world_size: int, max_rows: int, hidden_size: int, group_size: int
+) -> int:
+    """Symmetric heap bytes ``prepare_iris_quantized_residual_rmsnorm``
+    allocates, to reserve (``reserve_iris_heap``) before the heap exists."""
+    from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
+        QuantizedResidualRMSNorm,
+    )
+
+    return QuantizedResidualRMSNorm.heap_bytes(
+        world_size, max_rows, hidden_size, group_size
+    )
+
+
+def prepare_iris_quantized_residual_rmsnorm(
+    group: dist.ProcessGroup,
+    rank_in_group: int,
+    max_rows: int,
+    hidden_size: int,
+    quantization: str,
+    group_size: int,
+) -> "QuantizedResidualRMSNorm":
+    """Allocate the quantized reduction's mailboxes on the shared heap.
+
+    Collective: every rank of the group calls it in the same order, before
+    graph capture and after the heap exists; its bytes must have been
+    reserved (``iris_quantized_residual_rmsnorm_heap_bytes``) before the
+    heap was created.
+
+    Args:
+        group: The tensor-parallel group the partials are summed over.
+        rank_in_group: This process's rank in ``group``.
+        max_rows: Most rows one call reduces.
+        hidden_size: BF16 row width in elements.
+        quantization: Payload format, ``"int8"`` or ``"fp8"``.
+        group_size: Elements per quantization scale, 32 or 128.
+
+    Returns:
+        The prepared operation (``QuantizedResidualRMSNorm.run``).
+    """
+    from tokenspeed_kernel.ops.communication._iris import IrisGroup, existing_context
+    from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
+        QuantizedResidualRMSNorm,
+    )
+
+    device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    peers = IrisGroup(existing_context(), group, rank_in_group, device)
+    state = QuantizedResidualRMSNorm(
+        peers,
+        max_rows,
+        hidden_size,
+        quantization,
+        group_size,
+        QuantizedResidualRMSNorm.programs_for(device),
+    )
+    peers.finish_prepare()
+    return state
 
 
 def iris_lamport_word_max_supported(world_size: int) -> bool:

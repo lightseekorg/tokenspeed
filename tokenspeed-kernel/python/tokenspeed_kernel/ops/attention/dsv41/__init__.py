@@ -120,6 +120,7 @@ __all__ = [
     "rope_pad_query_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
+    "select_verify_budget",
     "dspark_rows",
     "dspark_anchors",
     "dspark_block",
@@ -2417,3 +2418,144 @@ def prepare_index_query(
             (data, scales), scaled = index_query_rope_quant(*args, dtype, num_live_rows)
             return PreparedIndexQuery(data, scales), scaled
     return index_query_rope_weights(*args)
+
+
+def select_verify_budget(
+    latest_scores: torch.Tensor,
+    *,
+    request_slots: torch.Tensor,
+    seq_lens: torch.Tensor,
+    profile_ranges: torch.Tensor,
+    profile_native_ms: torch.Tensor,
+    profile_capacities: torch.Tensor,
+    profile_step_ms: torch.Tensor,
+    selected_out: torch.Tensor,
+    padded_bs: int,
+    context_advance: int,
+    min_batch_size: int,
+    min_gain: float,
+) -> None:
+    """Select the optimal verify query budget directly on device.
+
+    Matches ``max(seq_lens) + context_advance`` against the calibration
+    profiles, evaluates expected accepted tokens per millisecond across
+    candidate budgets, and writes int32 ``[selected_q, min_ctx, max_ctx]`` to
+    ``selected_out``. Missing profiles, non-finite slots, non-positive context
+    lengths, invalid latencies, or batches smaller than ``min_batch_size`` fall
+    back to the full budget ``padded_bs * (D + 1)``.
+
+    Args:
+        latest_scores: FP32 device tensor of shape ``[slots, D]`` (unit column
+            stride) holding per-slot confidence logits for each draft position.
+        request_slots: Contiguous ``int32`` or ``int64`` device tensor of shape
+            ``[bs]`` (``bs <= padded_bs``) mapping each live request to its row
+            in ``latest_scores``.
+        seq_lens: Contiguous ``int32`` or ``int64`` device tensor of shape
+            ``[bs]`` giving each live request's context length in tokens.
+        profile_ranges: Contiguous ``int32`` device tensor of shape ``[P, 2]``
+            with inclusive ``[min_ctx, max_ctx]`` token bounds per profile; the
+            first matching profile is selected.
+        profile_native_ms: Contiguous FP32 device tensor of shape ``[P]``
+            holding the full-budget step latency in milliseconds per profile.
+        profile_capacities: Contiguous ``int32`` device tensor of shape ``[C]``
+            of candidate total verification query budgets in tokens, ordered
+            descending so ties favor the larger budget. Only budgets in
+            ``[padded_bs, padded_bs * (D + 1))`` are eligible.
+        profile_step_ms: Contiguous FP32 device tensor of shape ``[P, C]``
+            giving each candidate budget's calibrated step latency in
+            milliseconds (including policy overhead) for each profile.
+        selected_out: Contiguous ``int32`` device tensor of shape ``[3]``
+            mutated in place with ``[selected_q, min_ctx, max_ctx]`` in tokens.
+        padded_bs: Positive padded graph batch size used to compute the full
+            budget ``padded_bs * (D + 1)``.
+        context_advance: Non-negative token offset added to ``max(seq_lens)``
+            when matching ``profile_ranges``.
+        min_batch_size: Minimum live request count ``bs`` (>= 1) required
+            before packed budget reduction is considered.
+        min_gain: Relative throughput-rate improvement threshold in ``[0, 1)``
+            that the winning candidate must strictly exceed over the native
+            rate ``full_reward / native_ms``.
+    """
+    if latest_scores.ndim != 2 or latest_scores.dtype != torch.float32:
+        raise ValueError("latest verification scores must be FP32 [slots, draft width]")
+    if latest_scores.stride(1) != 1:
+        raise ValueError("latest verification scores require unit column stride")
+    draft_width = latest_scores.shape[1]
+    if draft_width < 1 or type(padded_bs) is not int or padded_bs < 1:
+        raise ValueError("invalid draft width or padded batch size")
+    if padded_bs * (draft_width + 1) > VERIFY_LAYOUT_MAX_TOKENS:
+        raise ValueError(
+            "device budget selection requires batch * (draft width + 1) "
+            f"<= {VERIFY_LAYOUT_MAX_TOKENS}"
+        )
+    if (
+        type(context_advance) is not int
+        or context_advance < 0
+        or type(min_batch_size) is not int
+        or min_batch_size < 1
+        or type(min_gain) not in (int, float)
+        or not 0 <= float(min_gain) < 1
+    ):
+        raise ValueError("invalid adaptive verify policy threshold")
+    bs = int(request_slots.shape[0])
+    if (
+        request_slots.ndim != 1
+        or bs > padded_bs
+        or request_slots.dtype not in (torch.int32, torch.int64)
+        or request_slots.device != latest_scores.device
+        or not request_slots.is_contiguous()
+    ):
+        raise ValueError("request_slots must match [<= padded_bs] on device")
+    if (
+        seq_lens.shape != (bs,)
+        or seq_lens.dtype not in (torch.int32, torch.int64)
+        or seq_lens.device != latest_scores.device
+        or not seq_lens.is_contiguous()
+    ):
+        raise ValueError("seq_lens must match request_slots on device")
+    profiles = int(profile_ranges.shape[0])
+    candidates = int(profile_capacities.shape[0])
+    if profiles < 1 or candidates < 1:
+        raise ValueError("calibration tables must be non-empty")
+    if (
+        profile_ranges.shape != (profiles, 2)
+        or profile_ranges.dtype != torch.int32
+        or profile_native_ms.shape != (profiles,)
+        or profile_native_ms.dtype != torch.float32
+        or profile_capacities.shape != (candidates,)
+        or profile_capacities.dtype != torch.int32
+        or profile_step_ms.shape != (profiles, candidates)
+        or profile_step_ms.dtype != torch.float32
+        or any(
+            t.device != latest_scores.device or not t.is_contiguous()
+            for t in (
+                profile_ranges,
+                profile_native_ms,
+                profile_capacities,
+                profile_step_ms,
+            )
+        )
+    ):
+        raise ValueError("calibration tables must be contiguous device tensors")
+    if (
+        selected_out.shape != (3,)
+        or selected_out.dtype != torch.int32
+        or selected_out.device != latest_scores.device
+        or not selected_out.is_contiguous()
+    ):
+        raise ValueError("selected_out must be contiguous int32 [3] on device")
+    implementation = _kernel("select_verify_budget", latest_scores)
+    implementation(
+        latest_scores,
+        request_slots,
+        seq_lens,
+        profile_ranges,
+        profile_native_ms,
+        profile_capacities,
+        profile_step_ms,
+        selected_out,
+        padded_bs,
+        context_advance,
+        min_batch_size,
+        float(min_gain),
+    )

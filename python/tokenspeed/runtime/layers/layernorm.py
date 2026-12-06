@@ -31,6 +31,8 @@ from tokenspeed_kernel.ops.communication import (
 from tokenspeed_kernel.ops.communication import (
     allreduce_sandwich_rmsnorm,
     moe_combine_allreduce_residual_rmsnorm,
+    quantized_allreduce_residual_rmsnorm,
+    quantized_moe_combine_allreduce_residual_rmsnorm,
 )
 from tokenspeed_kernel.ops.communication.trtllm import (
     allreduce_residual_rmsnorm as trtllm_allreduce_residual_rmsnorm,
@@ -47,7 +49,11 @@ from tokenspeed_kernel.ops.layernorm import (
 from tokenspeed_kernel.ops.layernorm.triton import rmsnorm as triton_rmsnorm
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.distributed.comm_ops import all_reduce
+from tokenspeed.runtime.distributed.comm_ops import (
+    QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+    all_reduce,
+    quantized_allreduce_selected,
+)
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
@@ -191,6 +197,20 @@ class RMSNorm(torch.nn.Module):
 
         if residual is not None:
 
+            if len(group) > 1 and quantized_allreduce_selected(x.shape[0]):
+                if (
+                    fuse_block_quant_fp8
+                    or residual_reduce_scattered
+                    or max_sm_to_use is not None
+                    or trigger_completion_at_end
+                    or has_partial_norm_out
+                ):
+                    raise ValueError(
+                        "the quantized fused all-reduce has no block-FP8 output, "
+                        "scattered residual, SM limit, completion trigger or "
+                        "partial norm output"
+                    )
+                return (*self._quantized_allreduce_fusion(group, x, residual), None)
             if len(group) > 1:
                 fused_result = _allreduce_residual_rmsnorm(
                     input_tensor=x,
@@ -234,6 +254,12 @@ class RMSNorm(torch.nn.Module):
             raise ValueError("A selected RMSNorm kernel cannot use all-reduce fusion")
         if not _is_amd:
             raise ValueError("fused group-FP8 norm outputs are implemented on AMD")
+        if len(group) > 1 and quantized_allreduce_selected(x.shape[0]):
+            codes, scales = _group_fp8_buffers(x)
+            normed, residual_out = self._quantized_allreduce_fusion(
+                group, x, residual, codes, scales
+            )
+            return normed, residual_out, (codes, scales)
         if len(group) > 1:
             codes, scales = _group_fp8_buffers(x)
             fused_result = _allreduce_residual_rmsnorm(
@@ -251,6 +277,56 @@ class RMSNorm(torch.nn.Module):
                 return fused_result[0], fused_result[1], (codes, scales)
         normed, residual_out = self.forward(x, residual)
         return normed, residual_out, None
+
+    def _quantized_allreduce_fusion(
+        self,
+        group: tuple[int, ...],
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused all-reduce + residual + RMSNorm of rows that
+        ``quantized_allreduce_selected`` gives to the quantized payloads,
+        with the optional per-128-column FP8 norm output."""
+        return quantized_allreduce_residual_rmsnorm(
+            x,
+            residual,
+            self.weight,
+            _get_process_group(group),
+            self.variance_epsilon,
+            quantization=global_server_args_dict["allreduce_quantization"],
+            group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+            fp8_out=fp8_out,
+            fp8_scales_out=fp8_scales_out,
+        )
+
+    def _quantized_moe_combine_allreduce_fusion(
+        self,
+        group: tuple[int, ...],
+        route_outputs: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        residual: torch.Tensor,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_quantized_allreduce_fusion`` on the finalize of a MoE layer's
+        deferred routes, which the quantized kernel computes as it reads the
+        partial (bitwise the separate finalize, one launch less)."""
+        return quantized_moe_combine_allreduce_residual_rmsnorm(
+            route_outputs,
+            route_weights,
+            shared_outputs,
+            residual,
+            self.weight,
+            _get_process_group(group),
+            self.variance_epsilon,
+            quantization=global_server_args_dict["allreduce_quantization"],
+            group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+            fp8_out=fp8_out,
+            fp8_scales_out=fp8_scales_out,
+        )
 
     def forward_with_moe_combine_allreduce_fusion_group_fp8(
         self,
@@ -272,6 +348,17 @@ class RMSNorm(torch.nn.Module):
         if len(group) <= 1:
             return None
         codes, scales = _group_fp8_buffers(residual)
+        if quantized_allreduce_selected(residual.shape[0]):
+            normed, residual_out = self._quantized_moe_combine_allreduce_fusion(
+                group,
+                route_outputs,
+                route_weights,
+                shared_outputs,
+                residual,
+                codes,
+                scales,
+            )
+            return normed, residual_out, (codes, scales)
         fused = moe_combine_allreduce_residual_rmsnorm(
             route_outputs,
             route_weights,
@@ -304,14 +391,20 @@ class RMSNorm(torch.nn.Module):
         launch; see ``DeferredMoECombine``).
 
         One kernel finalizes this rank's routes, all-reduces them and adds
-        the residual before the norm. Returns ``(normed, residual_out)``, or
-        None when no such kernel serves the group: the caller then finalizes
-        and calls ``forward_with_allreduce_fusion``.
+        the residual before the norm; rows that ``quantized_allreduce_selected``
+        gives to the quantized payloads take the quantized kernel's MoE
+        combine. Returns ``(normed, residual_out)``, or None when no such
+        kernel serves the group: the caller then finalizes and calls
+        ``forward_with_allreduce_fusion``.
         """
         if self.kernel is not rmsnorm:
             raise ValueError("A selected RMSNorm kernel cannot use all-reduce fusion")
         if len(group) <= 1:
             return None
+        if quantized_allreduce_selected(residual.shape[0]):
+            return self._quantized_moe_combine_allreduce_fusion(
+                group, route_outputs, route_weights, shared_outputs, residual
+            )
         return moe_combine_allreduce_residual_rmsnorm(
             route_outputs,
             route_weights,

@@ -43,7 +43,7 @@ pub(super) struct Report {
     quarantine_us: i64,
     can_serve_disk: bool,
     proposals: Vec<(i64, Message, Message)>,
-    messages: Vec<(i64, bool, Message)>,
+    messages: Vec<(i64, Message)>,
     deadlines: Vec<(u64, i64)>,
     votes: Vec<Vote>,
 }
@@ -69,9 +69,8 @@ impl Report {
             write_msg(&mut w, &a);
         }
         w.count(self.messages.len());
-        for (received, economical, m) in self.messages {
+        for (received, m) in self.messages {
             w.i64(received);
-            w.flag(economical);
             write_msg(&mut w, &m);
         }
         w.count(self.deadlines.len());
@@ -98,7 +97,7 @@ impl Report {
             .map(|_| Some((r.i64()?, msg(&mut r)?, msg(&mut r)?)))
             .collect::<Option<Vec<_>>>()?;
         let messages = (0..r.count()?)
-            .map(|_| Some((r.i64()?, r.flag()?, msg(&mut r)?)))
+            .map(|_| Some((r.i64()?, msg(&mut r)?)))
             .collect::<Option<Vec<_>>>()?;
         let deadlines = (0..r.count()?)
             .map(|_| Some((r.u64()?, r.i64()?)))
@@ -189,93 +188,7 @@ impl PendingReleases {
     }
 }
 
-// Leader-only observations. Classify by topology and source tier so a
-// cross-node host read cannot set the price of a local device read.
-#[derive(Clone, Copy, Default)]
-struct ReadCost {
-    samples: u32,
-    scale: f64,
-    next_probe_us: i64,
-}
-impl ReadCost {
-    const BASE_READ_US: f64 = 80_000.0;
-    const LOCAL_READ_US_PER_TOKEN: f64 = 15.0;
-    const REMOTE_READ_US_PER_TOKEN: f64 = 30.0;
-    const PREFILL_US_PER_TOKEN: f64 = 80.0;
-    const MARGIN_US: f64 = 20_000.0;
-    const PROBE_INTERVAL_US: i64 = 30_000_000;
-    const PROBE_COST_FRACTION: f64 = 0.25;
-
-    fn nominal(extra: i32, remote: bool) -> f64 {
-        let per_token = if remote {
-            Self::REMOTE_READ_US_PER_TOKEN
-        } else {
-            Self::LOCAL_READ_US_PER_TOKEN
-        };
-        Self::BASE_READ_US + f64::from(extra) * per_token
-    }
-    fn observe(&mut self, extra: i32, remote: bool, us: i64) {
-        if extra <= 0 || us <= 0 {
-            return;
-        }
-        let scale = (us as f64 / Self::nominal(extra, remote)).clamp(1.0 / 64.0, 64.0);
-        self.samples = (self.samples + 1).min(8);
-        self.scale += (scale - self.scale) / f64::from(self.samples);
-    }
-    fn economical(&mut self, extra: i32, remote: bool, now: i64) -> bool {
-        if extra <= 0 {
-            return false;
-        }
-        // DP's saved-compute estimate and margin. Use the measured group
-        // critical path for the transfer estimate; periodically re-sample.
-        let saved = f64::from(extra) * Self::PREFILL_US_PER_TOKEN;
-        let nominal = Self::nominal(extra, remote);
-        if self.samples == 0 || saved > self.scale * nominal + Self::MARGIN_US {
-            return true;
-        }
-        if now >= self.next_probe_us
-            && saved > nominal * Self::PROBE_COST_FRACTION + Self::MARGIN_US
-        {
-            self.next_probe_us = now.saturating_add(Self::PROBE_INTERVAL_US);
-            return true;
-        }
-        false
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ReadPath {
-    bucket: usize,
-    remote: bool,
-}
-
-impl ReadPath {
-    pub(super) fn from_tiers(
-        key: &Key,
-        width: usize,
-        mut tiers: impl Iterator<Item = ts_scheduler::PeerTier>,
-    ) -> Option<Self> {
-        use ts_scheduler::PeerTier;
-        let mask = tiers.try_fold(0, |mask, tier| {
-            Some(
-                mask | match tier {
-                    PeerTier::Device => 1,
-                    PeerTier::Host => 2,
-                    PeerTier::Disk => 4,
-                    _ => return None,
-                },
-            )
-        })?;
-        let remote = key.reader.name.rsplit_once(':').map(|p| p.0)
-            != key.holder.name.rsplit_once(':').map(|p| p.0);
-        (mask != 0).then_some(Self {
-            bucket: usize::from(remote) * 16 + usize::from(width == 8) * 8 + mask,
-            remote,
-        })
-    }
-}
-
 pub(super) struct Control {
-    costs: [ReadCost; 32],
     origin: Instant,
     deadlines: Vec<(u64, i64)>,
     pub layout: Arc<Replica>,
@@ -322,7 +235,6 @@ impl Control {
         let (tx, signaled) = mpsc::channel();
         (
             Self {
-                costs: [ReadCost::default(); 32],
                 origin,
                 deadlines: Vec::new(),
                 layout,
@@ -437,10 +349,6 @@ impl Control {
         lookups: Vec<PeerLookupView>,
         now: i64,
     ) {
-        if !fetches.is_empty() {
-            self.fences
-                .push_back(fetches.iter().map(|f| f.lease.id).collect());
-        }
         for f in fetches {
             let failed = PeerEventView {
                 kind: PeerEventKind::FetchDone,
@@ -524,28 +432,7 @@ impl Control {
             .into_iter()
             .map(|(at, m)| {
                 let received = at.saturating_duration_since(self.origin).as_micros() as i64;
-                let mut economical = true;
-                if let Message::Offered(k, Some((o, _, pages))) = &m {
-                    if let Some(a) = self
-                        .attempts
-                        .get(&k.lease)
-                        .filter(|a| a.awaiting_answer(k, received))
-                    {
-                        let extra = o.end.saturating_sub(a.lookup.local_tokens);
-                        let path = a.estimated_read_path(k, &self.layout, o.end, pages);
-                        economical = path.is_some_and(|p| {
-                            self.costs[p.bucket].economical(extra, p.remote, received)
-                        });
-                        tracing::debug!(
-                            lease = k.lease,
-                            extra,
-                            ?path,
-                            economical,
-                            "sharded peer group choice"
-                        );
-                    }
-                }
-                (received, economical, m)
+                (received, m)
             })
             .collect();
         Report {
@@ -566,14 +453,7 @@ impl Control {
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
             .collect()
     }
-    fn receive(
-        &mut self,
-        received: i64,
-        economical: bool,
-        m: Message,
-        s: &mut Scheduler,
-        round: &mut PeerRound,
-    ) {
+    fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
             Message::LayoutReply(id, g, sid, d, wire) => {
@@ -653,7 +533,7 @@ impl Control {
                     }
                     let count = round.events.len();
                     let decisions = round.decisions.len();
-                    a.answer(&m, received, economical, round);
+                    a.answer(&m, received, round);
                     if self.rank == 0 && round.decisions.len() != decisions {
                         if let Some(meter) = &self.meter {
                             meter.decision(
@@ -796,8 +676,8 @@ impl Control {
                 a.set_lookup_deadline(deadline);
             }
         }
-        for (received, economical, m) in first.messages.drain(..) {
-            self.receive(received, economical, m, s, round);
+        for (received, m) in first.messages.drain(..) {
+            self.receive(received, m, s, round);
         }
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
@@ -849,24 +729,6 @@ impl Control {
                 now,
                 round,
             );
-            if self.rank == 0 {
-                if let Some((path, extra, elapsed, hit)) = a.take_read_sample(now) {
-                    let measured = if hit {
-                        elapsed
-                    } else {
-                        elapsed.max(i64::from(extra) * ReadCost::PREFILL_US_PER_TOKEN as i64)
-                    };
-                    self.costs[path.bucket].observe(extra, path.remote, measured);
-                    tracing::debug!(
-                        lease = a.lookup.lease.id,
-                        ?path,
-                        extra,
-                        elapsed,
-                        hit,
-                        "sharded peer read outcome"
-                    );
-                }
-            }
             if let Some(v) = v {
                 self.votes.push(v);
             }
@@ -903,21 +765,6 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn group_cost_uses_incremental_tokens_and_periodically_rechecks_a_slow_path() {
-        let mut cost = ReadCost::default();
-        assert!(!cost.economical(0, true, 1));
-        assert!(cost.economical(1280, true, 1));
-        cost.observe(1280, true, 72_000);
-        assert!(cost.economical(1280, true, 2));
-        assert!(!cost.economical(128, true, 2));
-        let mut slow = ReadCost::default();
-        slow.observe(8192, true, 2_000_000);
-        assert!(slow.economical(8192, true, 1));
-        assert!(!slow.economical(8192, true, 2));
-        assert!(slow.economical(8192, true, 30_000_001));
-    }
 
     #[test]
     fn late_releases_retry_fairly_and_only_matching_terminal_acks_unblock_a_holder() {

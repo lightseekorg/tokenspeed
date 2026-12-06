@@ -215,7 +215,6 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         if ((resident ? !request->Is<fsm::Prefilling>() : !request->Is<fsm::Submitted>()) ||
             !context.Eligible(*request))
             continue;
-        if (context.TryPeerLanding(*candidate)) continue;
         if (!context.PrefillAllowed(*request)) return false;
         const std::size_t from = config.role == Role::kP && !resident ? candidate->index + 1 : 0;
         std::vector<WholePrompt> carried;
