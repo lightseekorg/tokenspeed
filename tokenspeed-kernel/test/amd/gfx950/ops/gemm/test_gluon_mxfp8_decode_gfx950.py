@@ -61,7 +61,9 @@ def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
 
 def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
     counters = zeroed_state(
-        gluon_mm_mxfp8_decode_num_counters_gfx950(a.shape[0], b.shape[0], a.shape[1]),
+        gluon_mm_mxfp8_decode_num_counters_gfx950(
+            a.shape[0], b.shape[0], a.shape[1], fp32_scales=False
+        ),
         dtype=torch.int32,
         device=a.device,
     )

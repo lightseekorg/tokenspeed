@@ -188,6 +188,7 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
             max_req_pool_size=4,
             vocab_size=128,
             device=device,
+            enable_packed_verify=False,
         )
     )
     candidates = torch.tensor(
@@ -263,6 +264,7 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
             max_req_pool_size=4,
             vocab_size=vocab,
             device=device,
+            enable_packed_verify=False,
         )
     )
     targets = torch.tensor(
@@ -367,6 +369,7 @@ def test_packed_verification_rejects_synthetic_acceptance(device, length):
             max_req_pool_size=2,
             vocab_size=128,
             device=device,
+            enable_packed_verify=False,
         )
     )
     candidates = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32, device=device)

@@ -118,7 +118,7 @@ fn scheduler(name: &str, incarnation: u64, holder: bool) -> Scheduler {
     } else {
         "cfg.num_device_pages = 64\n\
          cfg.num_snapshot_pages = 1\n\
-         cfg.disable_l2_cache = True\n\
+         cfg.disable_l2_cache = False; cfg.num_host_pages = 9; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
          device_pages = 64"
             .to_owned()
     };
@@ -139,8 +139,8 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity={PAGE
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
                                 soft_pin_us=1_000_000, hard_pin_us=1_000_000,
                                 lookup_timeout_us=1_000_000, min_fetch_tokens={PAGE},
-                                landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0,
-                                host_ready_timeout_us=0, versioned_shards=True)
+                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={HOST_BLOCKS} * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}], host_rank_count=1,
+                                host_ready_timeout_us=1_000_000, versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#
         );
@@ -178,7 +178,7 @@ fn geometry(base: u64, push: &str) -> RankGeometry {
             bytes: BLOCK_BYTES as u64,
         }],
         host: Some(HostPool {
-            address: 0,
+            address: base + (DEVICE_PAGES * BLOCK_BYTES) as u64,
             groups: vec![HostGroup {
                 parent_bytes: BLOCK_BYTES as u64,
                 packing: 1,
@@ -324,7 +324,7 @@ impl Replica {
                 geometry: geometry.clone(),
                 bounds: vec![(HOST_BLOCKS + 1) as i64],
                 disk_bounds: Vec::new(),
-                regions: vec![(base, (DEVICE_PAGES * BLOCK_BYTES) as u64)],
+                regions: vec![(base, ((DEVICE_PAGES + HOST_BLOCKS) * BLOCK_BYTES) as u64)],
             };
             Arc::new(
                 RegisteredReplica::register(

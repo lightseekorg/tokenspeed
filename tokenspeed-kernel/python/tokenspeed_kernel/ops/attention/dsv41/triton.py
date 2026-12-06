@@ -644,7 +644,7 @@ def selected_attention(
 ):
     if attn_sink is not None:
         attn_sink = attn_sink[: q.shape[1]]
-    from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     if prefill_kv is not None:
         if prefill_indices is None:
@@ -653,7 +653,7 @@ def selected_attention(
         lengths = torch.full(
             (q.shape[0],), prefill_indices.shape[-1], dtype=torch.int32, device=q.device
         )
-        dsv4_prefill(
+        dense_prefill(
             q=q.contiguous(),
             kv=prefill_kv,
             indices=prefill_indices,
@@ -733,7 +733,7 @@ def selected_attention(
         ).view(end - start, width)
         indices = indices.masked_fill(~valid, -1)
         lens = torch.full((end - start,), width, dtype=torch.int32, device=q.device)
-        dsv4_prefill(
+        dense_prefill(
             q=q[start:end].contiguous(),
             kv=kv,
             indices=indices,
@@ -1503,7 +1503,66 @@ def _swa_rope_insert(
     HAS_OUT: tl.constexpr,
     PREFILL_COUNTS=None,
 ):
-    token = tl.program_id(0).to(tl.int64)
+    _swa_rope_insert_row(
+        tl.program_id(0).to(tl.int64),
+        X,
+        W,
+        EPS,
+        HAS_NORM,
+        POS,
+        CS,
+        CACHE,
+        SLOTS,
+        OUT,
+        X0,
+        X1,
+        POS0,
+        CS0,
+        C0,
+        S0,
+        O0,
+        O1,
+        P,
+        NP,
+        MAX_POS,
+        GROUP,
+        VALUES,
+        SCALE_BYTES,
+        HAS_OUT,
+        PREFILL_COUNTS,
+    )
+
+
+@triton.jit
+def _swa_rope_insert_row(
+    token,
+    X,
+    W,
+    EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    POS,
+    CS,
+    CACHE,
+    SLOTS,
+    OUT,
+    X0,
+    X1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    O0,
+    O1: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+    HAS_OUT: tl.constexpr,
+    PREFILL_COUNTS,
+):
+    """Token ``token``'s SWA row of :func:`_swa_rope_insert`."""
     if PREFILL_COUNTS is not None:
         if token >= tl.load(PREFILL_COUNTS + 1):
             return
@@ -1799,8 +1858,42 @@ def _rope_pad_query(
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
 ):
-    token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    _rope_pad_query_head(
+        tl.program_id(0).to(tl.int64),
+        tl.program_id(1).to(tl.int64),
+        X,
+        POS,
+        CS,
+        OUT,
+        X0,
+        X1,
+        P0,
+        CS0,
+        H,
+        HP,
+        R,
+        MAX_POS,
+    )
+
+
+@triton.jit
+def _rope_pad_query_head(
+    token,
+    head,
+    X,
+    POS,
+    CS,
+    OUT,
+    X0: tl.constexpr,
+    X1: tl.constexpr,
+    P0: tl.constexpr,
+    CS0: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    R: tl.constexpr,
+    MAX_POS: tl.constexpr,
+):
+    """Head ``head`` of token ``token`` of :func:`_rope_pad_query`."""
     d = tl.arange(0, 512)
     position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
     valid_position = position < MAX_POS
@@ -1845,6 +1938,174 @@ def _launch_query(values, positions, cache, output, heads_to_write):
             hp,
             cache.shape[1],
             cache.shape[0],
+            num_warps=4,
+            enable_fp_fusion=False,
+            debug=True,
+        )
+    return output
+
+
+@triton.jit(
+    do_not_specialize=["NP"], do_not_specialize_on_alignment=["SWA_POS", "SLOTS"]
+)
+def _rope_pad_query_swa_insert(
+    Q,
+    Q_POS,
+    Q_CS,
+    Q_OUT,
+    Q0: tl.constexpr,
+    Q1: tl.constexpr,
+    QP0: tl.constexpr,
+    Q_CS0: tl.constexpr,
+    H: tl.constexpr,
+    HP: tl.constexpr,
+    R: tl.constexpr,
+    Q_MAX_POS: tl.constexpr,
+    HEADS: tl.constexpr,
+    X,
+    W,
+    EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    SWA_POS,
+    CS,
+    CACHE,
+    SLOTS,
+    X0,
+    X1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+):
+    """:func:`_rope_pad_query` (programs ``(t, h < HEADS)``) and
+    :func:`_swa_rope_insert` without ``out`` (programs ``(t, HEADS)``) in one
+    launch, each program bit for bit its kernel's."""
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    if head < HEADS:
+        _rope_pad_query_head(
+            token, head, Q, Q_POS, Q_CS, Q_OUT, Q0, Q1, QP0, Q_CS0, H, HP, R, Q_MAX_POS
+        )
+    else:
+        _swa_rope_insert_row(
+            token,
+            X,
+            W,
+            EPS,
+            HAS_NORM,
+            SWA_POS,
+            CS,
+            CACHE,
+            SLOTS,
+            X,
+            X0,
+            X1,
+            POS0,
+            CS0,
+            C0,
+            S0,
+            0,
+            0,
+            P,
+            NP,
+            MAX_POS,
+            GROUP,
+            VALUES,
+            SCALE_BYTES,
+            False,
+            None,
+        )
+
+
+@_register_rope("dsv41_rope_pad_query_swa_scatter")
+def rope_pad_query_swa_scatter(
+    values,
+    positions,
+    cache,
+    swa,
+    swa_positions,
+    swa_cos_sin_cache,
+    swa_cache,
+    slots,
+    cache_format,
+    norm_weight,
+    norm_eps,
+    heads_out,
+):
+    n, h, _ = values.shape
+    hp = (64 if h <= 64 else 128) if heads_out is None else heads_out
+    if hp < h:
+        raise ValueError(f"heads_out {hp} is below the query's {h} heads")
+    output = torch.empty((n, hp, 512), dtype=values.dtype, device=values.device)
+    if cache_format not in _PAGED_FORMATS["swa"].values():
+        raise ValueError(f"{cache_format!r} is not a SWA row format")
+    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
+    _cache(swa_cache, cache_format)
+    _same_device(swa, (swa_positions, swa_cos_sin_cache, swa_cache, slots, norm_weight))
+    if norm_weight is not None and (
+        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or norm_eps <= 0
+    ):
+        raise ValueError(
+            "SWA normalization requires contiguous [512] weights and positive epsilon"
+        )
+    if swa.dtype != torch.bfloat16 or swa.shape != (n, 512):
+        raise ValueError("SWA values must be BF16 [tokens,512], a row a query token")
+    _integers(swa_positions, swa.shape[:1], "positions")
+    _integers(slots, swa.shape[:1], "slots")
+    if (
+        swa_cos_sin_cache.ndim != 2
+        or swa_cos_sin_cache.shape[1] != 64
+        or swa_cos_sin_cache.dtype != torch.float32
+        or swa_cos_sin_cache.stride(1) != 1
+    ):
+        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
+    if swa_cache.stride(1) != row_bytes or swa_cache.stride(2) != 1:
+        raise ValueError("Fused SWA requires contiguous page bytes")
+    page_size = 64
+    swa_cache = swa_cache.as_strided(
+        (swa_cache.shape[0], page_size * row_bytes), (swa_cache.stride(0), 1)
+    )
+    if n:
+        _rope_pad_query_swa_insert[(n, hp + 1)](
+            values,
+            positions,
+            cache,
+            output,
+            values.stride(0),
+            values.stride(1),
+            positions.stride(0),
+            cache.stride(0),
+            h,
+            hp,
+            cache.shape[1],
+            cache.shape[0],
+            hp,
+            swa,
+            norm_weight,
+            norm_eps,
+            norm_weight is not None,
+            swa_positions,
+            swa_cos_sin_cache,
+            swa_cache,
+            slots,
+            swa.stride(0),
+            swa.stride(1),
+            swa_positions.stride(0),
+            swa_cos_sin_cache.stride(0),
+            swa_cache.stride(0),
+            slots.stride(0),
+            page_size,
+            swa_cache.shape[0],
+            swa_cos_sin_cache.shape[0],
+            group,
+            value_bytes,
+            _scale_bytes(cache_format),
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -4763,6 +5024,14 @@ def _global_slots_kernel(
 def global_slots(rows, positions, requests, table, ratio, pages):
     """Map selected logical rows, applying per-query causality and page bounds."""
     out = torch.empty(rows.shape, device=rows.device, dtype=torch.int32)
+    write_global_slots(rows, positions, requests, table, ratio, pages, out)
+    return out
+
+
+def write_global_slots(rows, positions, requests, table, ratio, pages, out):
+    """global_slots into a caller-owned contiguous int32 out shaped like rows."""
+    if out.shape != rows.shape or out.dtype != torch.int32 or not out.is_contiguous():
+        raise ValueError("out must be contiguous int32 shaped like rows")
     if rows.numel():
         _global_slots_kernel[(triton.cdiv(rows.numel(), 256),)](
             rows,
@@ -4781,7 +5050,6 @@ def global_slots(rows, positions, requests, table, ratio, pages):
             pages,
             BLOCK=256,
         )
-    return out
 
 
 @triton.jit(
@@ -6201,5 +6469,223 @@ def triton_dsv41_snapshot_swa_prefix(cache, descriptor, cache_format):
         _scale_bytes(cache_format),
         cache_format,
         row_bytes,
+        num_warps=4,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "bs",
+        "padded_bs",
+        "context_advance",
+        "min_batch_size",
+        "min_gain",
+        "num_profiles",
+        "num_candidates",
+        "latest_rows",
+        "latest_stride",
+        "prof_stride",
+    ]
+)
+def _select_verify_budget_kernel(
+    latest_ptr,
+    slots_ptr,
+    seq_lens_ptr,
+    prof_ranges_ptr,
+    prof_native_ms_ptr,
+    prof_capacities_ptr,
+    prof_step_ms_ptr,
+    out_ptr,
+    bs,
+    padded_bs,
+    context_advance,
+    min_batch_size,
+    min_gain,
+    num_profiles,
+    num_candidates,
+    latest_rows,
+    latest_stride,
+    prof_stride,
+    draft: tl.constexpr,
+    block: tl.constexpr,
+    req_block: tl.constexpr,
+    prof_block: tl.constexpr,
+    cap_block: tl.constexpr,
+):
+    full = (padded_bs * (draft + 1)).to(tl.int32)
+    req = tl.arange(0, req_block)
+    req_ok = req < bs
+    seq_len = tl.load(seq_lens_ptr + req, mask=req_ok, other=0).to(tl.int32)
+    has_zero_ctx = tl.sum((req_ok & (seq_len <= 0)).to(tl.int32), axis=0) > 0
+    min_ctx = tl.where(
+        bs > 0, tl.min(tl.where(req_ok, seq_len, 0x7FFFFFFF), axis=0), 0
+    ).to(tl.int32)
+    max_ctx = tl.where(bs > 0, tl.max(tl.where(req_ok, seq_len, 0), axis=0), 0).to(
+        tl.int32
+    )
+    upper_ctx = max_ctx + context_advance
+
+    index = tl.arange(0, block).to(tl.int64)
+    request = index // draft
+    column = index % draft
+    live = request < bs
+    slot = tl.load(slots_ptr + request, mask=live, other=0).to(tl.int64)
+    slot_ok = live & (slot >= 0) & (slot < latest_rows)
+
+    finite = slot_ok
+    survival = tl.full((block,), 1.0, tl.float32)
+    for j in tl.static_range(draft):
+        value = tl.load(latest_ptr + slot * latest_stride + j, mask=slot_ok, other=0.0)
+        finite = finite & (tl.abs(value) < float("inf"))
+        clamped = tl.minimum(tl.maximum(value, -60.0), 60.0)
+        prob = tl.div_rn(1.0, 1.0 + libdevice.exp(-clamped))
+        survival = survival * tl.where(j <= column, prob, 1.0)
+    invalid_slots = tl.sum((live & ~finite).to(tl.int32), axis=0)
+
+    masked_gain = tl.where(live, survival, -1.0)
+    sorted_gains = tl.sort(masked_gain, descending=True)
+    positive_gains = tl.where(sorted_gains >= 0.0, sorted_gains, 0.0)
+    cum_gains = tl.cumsum(positive_gains, axis=0)
+
+    prof_idx = tl.arange(0, prof_block)
+    prof_ok = prof_idx < num_profiles
+    p_min = tl.load(prof_ranges_ptr + prof_idx * 2, mask=prof_ok, other=0).to(tl.int32)
+    p_max = tl.load(prof_ranges_ptr + prof_idx * 2 + 1, mask=prof_ok, other=0).to(
+        tl.int32
+    )
+    prof_match = prof_ok & (upper_ctx >= p_min) & (upper_ctx <= p_max)
+    best_prof = tl.min(tl.where(prof_match, prof_idx, prof_block), axis=0)
+    has_profile = best_prof < num_profiles
+
+    native_vals = tl.load(prof_native_ms_ptr + prof_idx, mask=prof_ok, other=1.0).to(
+        tl.float32
+    )
+    native_ms = tl.sum(tl.where(prof_idx == best_prof, native_vals, 0.0), axis=0)
+    safe_prof = tl.minimum(best_prof, tl.maximum(num_profiles - 1, 0)).to(tl.int64)
+
+    cap_idx = tl.arange(0, cap_block)
+    cap_ok = cap_idx < num_candidates
+    caps = tl.load(prof_capacities_ptr + cap_idx, mask=cap_ok, other=full).to(tl.int32)
+    step_vals = tl.load(
+        prof_step_ms_ptr + safe_prof * prof_stride + cap_idx, mask=cap_ok, other=-1.0
+    ).to(tl.float32)
+
+    extra_k = tl.minimum(tl.maximum(caps - padded_bs, 0), bs * draft)
+    pos_k = tl.maximum(extra_k - 1, 0)
+    prefix_k = tl.gather(cum_gains, pos_k, axis=0)
+    prefix_k = tl.where(extra_k > 0, prefix_k, 0.0)
+    reward_k = bs.to(tl.float32) + prefix_k
+
+    full_k = bs * draft
+    full_pos = tl.maximum(full_k - 1, 0)
+    full_prefix = tl.sum(tl.where(index == full_pos, cum_gains, 0.0), axis=0)
+    full_reward = tl.where(
+        full_k > 0, bs.to(tl.float32) + full_prefix, bs.to(tl.float32)
+    )
+    threshold = (full_reward / tl.maximum(native_ms, 1e-30)) * (1.0 + min_gain)
+
+    cand_ok = (
+        cap_ok
+        & (caps >= padded_bs)
+        & (caps < full)
+        & (step_vals > 0.0)
+        & (step_vals < float("inf"))
+    )
+    rates = tl.where(cand_ok, reward_k / step_vals, -1.0)
+    best_rate = tl.max(rates, axis=0)
+    improved = (
+        (bs >= min_batch_size)
+        & (bs > 0)
+        & (~has_zero_ctx)
+        & (invalid_slots == 0)
+        & has_profile
+        & (native_ms > 0.0)
+        & (native_ms < float("inf"))
+        & (best_rate > threshold)
+    )
+    winner_idx = tl.min(
+        tl.where(cand_ok & (rates == best_rate), cap_idx, cap_block), axis=0
+    )
+    winner_q = tl.sum(tl.where(cap_idx == winner_idx, caps, 0), axis=0).to(tl.int32)
+    selected_q = tl.where(improved, winner_q, full).to(tl.int32)
+
+    out_idx = tl.arange(0, 4)
+    out_vals = tl.where(
+        out_idx == 0, selected_q, tl.where(out_idx == 1, min_ctx, max_ctx)
+    )
+    tl.store(out_ptr + out_idx, out_vals, mask=out_idx < 3)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_select_verify_budget",
+    name="triton_dsv41_select_verify_budget",
+    solution="triton",
+    capability=_CAPABILITY,
+    signatures=[format_signature(x=dense_tensor_format(torch.float32))],
+    traits={},
+    priority=Priority.PORTABLE + 1,
+)
+def triton_dsv41_select_verify_budget(
+    latest_scores: torch.Tensor,
+    request_slots: torch.Tensor,
+    seq_lens: torch.Tensor,
+    profile_ranges: torch.Tensor,
+    profile_native_ms: torch.Tensor,
+    profile_capacities: torch.Tensor,
+    profile_step_ms: torch.Tensor,
+    selected_out: torch.Tensor,
+    padded_bs: int,
+    context_advance: int,
+    min_batch_size: int,
+    min_gain: float,
+) -> None:
+    """Select an adaptive verification budget on GPU via Triton.
+
+    Args:
+        latest_scores: Slot-indexed FP32 confidence logits ``[slots, draft]``.
+        request_slots: Active request slot indices ``[bs]`` on device.
+        seq_lens: Active request sequence lengths ``[bs]`` on device.
+        profile_ranges: Calibration context intervals ``[P, 2]`` in int32.
+        profile_native_ms: Full-width latency ``[P]`` in FP32 milliseconds.
+        profile_capacities: Candidate query capacities ``[C]`` in int32.
+        profile_step_ms: Candidate latencies ``[P, C]`` in FP32 milliseconds.
+        selected_out: Output int32 buffer ``[3]`` receiving
+            ``[selected_q, min_ctx, max_ctx]``.
+        padded_bs: Captured decode graph batch size.
+        context_advance: Context headroom added to ``max(seq_lens)``.
+        min_batch_size: Minimum live batch size eligible for shortening.
+        min_gain: Minimum relative throughput gain required to shorten.
+    """
+    if not latest_scores.is_cuda:
+        raise ValueError("device budget selection requires a CUDA or ROCm GPU")
+    bs = int(request_slots.shape[0])
+    draft = int(latest_scores.shape[1])
+    num_profiles = int(profile_ranges.shape[0])
+    num_candidates = int(profile_capacities.shape[0])
+    _select_verify_budget_kernel[(1,)](
+        latest_scores,
+        request_slots,
+        seq_lens,
+        profile_ranges,
+        profile_native_ms,
+        profile_capacities,
+        profile_step_ms,
+        selected_out,
+        bs,
+        padded_bs,
+        context_advance,
+        min_batch_size,
+        float(min_gain),
+        num_profiles,
+        num_candidates,
+        latest_scores.shape[0],
+        latest_scores.stride(0),
+        profile_step_ms.stride(0),
+        draft=draft,
+        block=triton.next_power_of_2(max(padded_bs * draft, 1)),
+        req_block=triton.next_power_of_2(max(padded_bs, 1)),
+        prof_block=triton.next_power_of_2(max(num_profiles, 16)),
+        cap_block=triton.next_power_of_2(max(num_candidates, 128)),
         num_warps=4,
     )

@@ -100,6 +100,8 @@ public:
     // demoted entries (SetCheckpointDemotion): free Host space would take
     // them back.
     void QueueCachedBlocksForStore(std::span<const std::string> content_hashes);
+    // Same as QueueCachedBlocksForStore, restricted to State cache groups.
+    void QueueCachedStateBlocksForStore(std::span<const std::string> content_hashes);
     // The oldest store candidates, at most max_candidates of them (all of
     // them by default); the rest stay queued for a later drain. A candidate
     // of an ended session is dropped.
@@ -274,6 +276,7 @@ private:
 
     HostAllocationBatch acquireGdsBlocks(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
+    void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
 
     CacheStore& store_;
     CacheEvictor& evictor_;

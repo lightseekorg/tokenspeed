@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import run_eager
+from tokenspeed.runtime.layers.dense.peer_weights import DensePeerWeights
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class MoEPeerWeights:
         self._first_layer: int | None = None
         self._finalized = False
         self._owned_updates = False
+        self.dense_weights: DensePeerWeights | None = None
 
     def publish(
         self,
@@ -108,10 +110,43 @@ class MoEPeerWeights:
             f"staging_bytes={self.store.staging_bytes}"
         )
 
+    def attach_dense_weights(self, dense: DensePeerWeights) -> None:
+        if self.dense_weights is not None:
+            raise RuntimeError("Dense peer weights are already attached")
+        if (
+            dense.partition.size != self.partition.size
+            or dense.partition.rank != self.partition.rank
+        ):
+            raise ValueError("Dense and expert weight owners must share a group")
+        self.dense_weights = dense
+
+    @contextmanager
+    def read_dense(self, layer: int, *, num_tokens: int):
+        dense = self.dense_weights
+        if dense is None or not num_tokens or not dense.has_layer(layer):
+            yield
+            return
+
+        def acquire_and_prefetch() -> None:
+            dense.acquire(layer)
+            dense.prefetch_next(layer)
+
+        run_eager(acquire_and_prefetch)
+        try:
+            yield
+        finally:
+            run_eager(lambda: dense.release(layer))
+
     def prefetch_first(self) -> None:
         if self._first_layer is None:
             raise RuntimeError("Finalize peer weights before execution")
-        run_eager(lambda: self.store.prefetch(self._first_layer))
+
+        def prefetch() -> None:
+            if self.dense_weights is not None:
+                self.dense_weights.prefetch_first()
+            self.store.prefetch(self._first_layer)
+
+        run_eager(prefetch)
 
     def acquire(self, layer: int) -> None:
         # Stable views are bound at finalize; only the stream ordering and
@@ -165,10 +200,23 @@ class MoEPeerWeights:
 
     def managed_parameters(self) -> tuple[torch.nn.Parameter, ...]:
         """Return every registered layer parameter bound to this controller in layer order."""
-        return tuple(
+        parameters = tuple(
             binding.module.get_parameter(name)
             for binding in self._layers.values()
             for name in binding.names
+        )
+        return (
+            parameters
+            if self.dense_weights is None
+            else (*parameters, *self.dense_weights.managed_parameters())
+        )
+
+    def vmm_managed_tensors(self) -> tuple[torch.Tensor, ...]:
+        tensors = self.store.vmm_managed_tensors()
+        return (
+            tensors
+            if self.dense_weights is None
+            else (*tensors, *self.dense_weights.vmm_managed_tensors())
         )
 
     def vmm_managed_storages(self) -> frozenset[tuple[int, int]]:
@@ -181,7 +229,7 @@ class MoEPeerWeights:
             raise RuntimeError("Finalize peer weights before inspecting storage")
         storages = frozenset(
             (tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes())
-            for tensor in self.store.vmm_managed_tensors()
+            for tensor in self.vmm_managed_tensors()
             if tensor.numel()
         )
         if storages and self.store.physical_bytes <= 0:
@@ -214,6 +262,8 @@ class MoEPeerWeights:
         """Release VMM physical storage after finalization, backing up owned shards to CPU when ``backup`` is True."""
         if not self._finalized:
             raise RuntimeError("Finalize peer weights before releasing storage")
+        if self.dense_weights is not None:
+            self.dense_weights.store.release_storage(backup=backup)
         self.store.release_storage(backup=backup)
 
     def resume_storage(self, *, backup: bool) -> None:
@@ -221,6 +271,10 @@ class MoEPeerWeights:
         if not self._finalized:
             raise RuntimeError("Finalize peer weights before resuming storage")
         self.store.resume_storage(backup=backup)
+        if self.dense_weights is not None:
+            self.dense_weights.store.resume_storage(backup=backup)
 
     def close(self) -> None:
+        if self.dense_weights is not None:
+            self.dense_weights.close()
         self.store.close()

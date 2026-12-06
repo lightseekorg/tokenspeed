@@ -555,7 +555,7 @@ TEST(DiskTierTest, APeerListingNamesEachPageFromTheFastestTierHoldingIt) {
                                    .lookup_timeout_us = 100,
                                    .min_fetch_tokens = 1,
                                    .landing_tier = PeerLandingTier::kDevice,
-                                   .max_host_landing_blocks = 0,
+                                   .max_host_landing_bytes = 0,
                                    .host_ready_timeout_us = 0}};
     exports.Lookup(cache.coordinator, lookup, /*now_us=*/0);
     exports.Pin(cache.coordinator,
@@ -1148,7 +1148,7 @@ TEST(DiskTierTest, HybridPeerListAndPinKeepsDeviceStateWhenKvIsOnDisk) {
                         .lookup_timeout_us = 1000,
                         .min_fetch_tokens = kGrain,
                         .landing_tier = PeerLandingTier::kDevice,
-                        .max_host_landing_blocks = 0,
+                        .max_host_landing_bytes = 0,
                         .host_ready_timeout_us = 0,
                         .versioned_shards = true};
     PeerExports exports{peer_cfg};

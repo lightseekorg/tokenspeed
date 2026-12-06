@@ -36,7 +36,7 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     mark_forced_initial_local_logits,
     quantize_index_query_weights,
 )
-from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import _mxfp4_cache_view
+from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import _mxfp4_cache_view
 from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
 from tokenspeed_kernel.platform import (
@@ -425,20 +425,22 @@ def _query_scales(q_fp8: torch.Tensor) -> torch.Tensor | None:
     return words.view(q_fp8.shape[:-1])
 
 
-def _request_rows(rows: int, device: torch.device) -> torch.Tensor | None:
-    """The request of every query row for the sm100 paged scheduler.
-
-    sm100 schedules one query row per request entry and takes each row's
-    request through ``indices``; the flattened rows scored here are each
-    their own request. sm90 takes no ``indices``.
-    """
+def _request_rows(
+    rows: int, device: torch.device, query_group_size: int
+) -> torch.Tensor | None:
+    """Contiguous request IDs for sm100's per-token paged scheduler."""
     if not _MX_SCORING:
         return None
-    return _grown_constant(
+    indices = _grown_constant(
         _request_row_ids,
         device,
         rows,
         lambda size: torch.arange(size, dtype=torch.int32, device=device),
+    )
+    return (
+        indices
+        if query_group_size == 1
+        else indices.div(query_group_size, rounding_mode="floor")
     )
 
 
@@ -535,10 +537,12 @@ if _HAS_DEEP_GEMM:
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
         refreshed = deep_gemm.get_paged_mqa_logits_metadata(
-            seq_lens_2d,
+            seq_lens_2d.reshape(-1, 1),
             page_size,
             deep_gemm.get_num_sms(),
-            indices=_request_rows(seq_lens_2d.shape[0], seq_lens_2d.device),
+            indices=_request_rows(
+                seq_lens_2d.numel(), seq_lens_2d.device, seq_lens_2d.shape[1]
+            ),
         )
         if out is None:
             with torch.inference_mode(False):
@@ -643,17 +647,8 @@ if _HAS_DEEP_GEMM:
             device=device,
         )
 
-        # This DeepGEMM build's paged MQA logits kernel only supports next_n == 1:
-        # for a grouped q ([num_reqs, next_n>1, ...]) it derives num_kv_multicast
-        # from next_n but the schedule_meta was built for multicast 1, tripping an
-        # internal size assertion. So flatten the verify window into per-token
-        # rows -- each spec token becomes its own request row with next_n == 1 --
-        # exactly the layout DeepSeek-V4's indexer uses. The caller builds the
-        # per-token ``seq_lens_2d`` ([tokens, 1]) and matching ``plan`` (so the
-        # plan buffer stays graph-managed by the backend); here we only expand the
-        # per-request block table to per-token. Row order is unchanged (token t =
-        # req t // q_len_per_req), so the downstream top-k and slot mapping, which
-        # read the per-request block_table + seq_lens + q_len_per_req, are untouched.
+        # DeepGEMM takes per-token rows; repeated request IDs preserve KV reuse
+        # across a request's speculative queries in both the plan and scorer.
         logits_block_table = (
             block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
             if q_len_per_req > 1
@@ -665,11 +660,11 @@ if _HAS_DEEP_GEMM:
             queries,
             index_k_cache,
             weights,
-            seq_lens_2d,
+            seq_lens_2d.reshape(-1, 1),
             logits_block_table,
             plan,
             max_seq_len,
-            indices=_request_rows(tokens, device),
+            indices=_request_rows(tokens, device, q_len_per_req),
         )
         logits_full = _widen_logits_rows(logits)
         use_gvr = not batch_invariant and has_gvr_topk()
@@ -1153,12 +1148,21 @@ if _HAS_DEEP_GEMM:
         if tokens == 0:
             return out, lens_out
 
-        seq_len_sum = max(int(keys[0].shape[0]), 1)
+        max_row_keys = _resolve_prefill_tile_max_seqlen_k(
+            candidate_lens,
+            candidate_lens_cpu,
+            start=0,
+            end=tokens,
+            max_seqlen_k=max_seqlen_k,
+        )
         if max_logits_bytes is None:
             max_query_rows = tokens
         else:
+            # Each logits row holds its own history, not the whole KV workspace.
             max_query_rows = max(
-                1, int(max_logits_bytes) // (seq_len_sum * weights.element_size())
+                1,
+                int(max_logits_bytes)
+                // (max(max_row_keys, 1) * weights.element_size()),
             )
         local_starts_i32 = torch.zeros_like(row_starts)
         fused = _fused_scoring_topk(
@@ -1169,13 +1173,7 @@ if _HAS_DEEP_GEMM:
             row_ends,
             out,
             dense_rows=max_query_rows,
-            max_row_keys=_resolve_prefill_tile_max_seqlen_k(
-                candidate_lens,
-                candidate_lens_cpu,
-                start=0,
-                end=tokens,
-                max_seqlen_k=max_seqlen_k,
-            ),
+            max_row_keys=max_row_keys,
             ranks_every_candidate=(
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
@@ -1284,7 +1282,7 @@ if _HAS_DEEP_GEMM:
         # owns no rows. Read the reserved null page for empty rows, then mask
         # every dummy score using the original (zero) lengths below.
         scoring_lengths = lengths.clamp_min(1)
-        rows = _request_rows(queries[0].shape[0], queries[0].device)
+        rows = _request_rows(queries[0].shape[0], queries[0].device, 1)
         plan = deep_gemm.get_paged_mqa_logits_metadata(
             scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
         )

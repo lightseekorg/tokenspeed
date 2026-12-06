@@ -177,7 +177,7 @@ def test_recipe_prices_residents_without_growing_execution_workspace():
         pages[index]
         for index, (group, _) in enumerate(groups)
         if group.attn_kind == "state"
-    ] == [10, 10, 10]
+    ] == [5, 5, 5]
 
 
 def test_probe_keeps_fabricated_batch_small_with_extra_residents():

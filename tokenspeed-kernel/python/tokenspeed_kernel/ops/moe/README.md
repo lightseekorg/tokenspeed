@@ -118,7 +118,8 @@ stale, so `gather_moe_routes` still zeros them.
 rounding, then an optional shared-expert row added and rounded again. Every
 provider computes the same bits. The portable Triton kernel takes a row map or
 token order; on gfx950 token-order routes up to 8192 columns and top-8 take
-`gluon_moe_finalize_add_shared_gfx950`.
+`gluon_moe_finalize_add_shared_gfx950` (`DeferredMoECombine.finalize`, which
+runs when the fused all-reduce after the block does not serve the group).
 
 The solution modules register these operations. Shared Triton helpers live in
 `_triton/`, and the CuTe DSL routed reduction lives in `_cute_dsl/`. They use
@@ -1014,6 +1015,39 @@ the routed output then includes the shared expert. The input staging kernel
 also writes the activation scales the shared expert reads: MN-major, with rows
 grouped by the BLOCK_M MegaMoE picks for the token count. The shared expert's
 SwiGLU uses the routed experts' clamp.
+
+## gfx950 A4W4 shared expert (`gluon.py`)
+
+`gluon_mxfp4_a4w4_moe_apply_gfx950` exposes `fuse_shared_expert` too:
+`MoEBlock` (with `MoEBlockFusion.SHARED_EXPERT_IN_ROUTED`) hands over an MXFP4
+shared expert of the routed experts' intermediate size (a multiple of 128)
+before the dense projections process their weights. The packed weights are
+re-laid out in place into the dense MXFP4 GEMMs' MFMA-tile order, which the
+routed kernels read directly, and the scales get single-expert N16 banks on
+the layer's backend state. Every token then routes to it as one more expert,
+and the combine adds its BF16 output to the BF16 routed sum, so the shared
+expert's three dense kernels, its second stream and the residual addition
+leave the decode step.
+
+The shared expert takes part in the deferred finalize too: with
+`do_finalize=False` the per-route outputs gain one row per token after the
+`tokens * top_k` routed rows, holding the shared expert's output, and the
+finalize adds it to the rounded routed sum (`moe_finalize_add_shared`'s
+arithmetic). With `MoEBlockFusion.COMBINE_IN_ALLREDUCE`, a DeepSeek-V3
+decoder layer whose MoE output is all-reduced inside the next layer's input
+norm (or the final norm) returns those deferred outputs instead
+(`MoEBlock.forward_deferred_combine`, which needs a kernel declaring
+`deferred_finalize_is_slot_sum` with token-order rows), and
+`communication.moe_combine_allreduce_residual_rmsnorm` finalizes them as it
+reads the partial, bitwise the kernel's own combine. Where no such fused
+kernel serves the group, the communication manager runs
+`moe_finalize_add_shared` first.
+
+The A4W4 kernel can also take its routing from a fused router launch
+(`MoEBlockFusion.ROUTER_TOPK`): the plan's `prepare_routing` hands the
+router (`moe_topk(prepared_routing=...)`) the buffers the kernel's prep
+launch would fill, MXFP4 tokens and the expert grouping, and the experts then
+skip that launch (`routing_prepared`).
 
 ## DeepSeek V4 MegaMoE filler rows (`deep_gemm.py`)
 

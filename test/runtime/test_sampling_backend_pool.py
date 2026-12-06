@@ -97,6 +97,7 @@ def _make_config() -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device="cuda",
+        enable_packed_verify=False,
     )
 
 
@@ -569,6 +570,7 @@ class TestTritonRouteSelection:
                 max_req_pool_size=POOL + bs,
                 vocab_size=vocab,
                 device="cuda",
+                enable_packed_verify=False,
             )
         )
         backend.prepare_step(
@@ -656,6 +658,7 @@ class TestTritonRouteSelection:
                 max_req_pool_size=POOL + bs,
                 vocab_size=vocab,
                 device="cuda",
+                enable_packed_verify=False,
             )
         )
         backend.prepare_step(

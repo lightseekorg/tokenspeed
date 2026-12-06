@@ -3,8 +3,8 @@
 Distributed Weight Data Parallelism (DWDP) separates expert-weight ownership
 from execution parallelism. Each worker permanently stores a contiguous expert
 shard, but runs its own token batch through every logical expert. Attention,
-dense layers, and MoE execute locally. Weight owners do not have to execute the
-same layer or have requests at the same time.
+dense layers, and mixture-of-experts (MoE) layers execute locally. Weight owners
+do not have to execute the same layer or have requests at the same time.
 
 `Mapping.moe_weight_group` identifies storage peers. It does not replace
 attention DP ranks, request routing, P/D rank pins, or an execution group.
@@ -12,7 +12,8 @@ attention DP ranks, request routing, P/D rank pins, or an execution group.
 `MoELayer._spec` describes compute-visible experts. Kernel selection and routing
 use the compute specification.
 
-## Loading and memory ownership
+<a id="loading-and-memory-ownership"></a>
+## Weight loading and memory ownership
 
 The MoE kernel declares `supports_peer_weights` when its preprocessor returns
 a `PreparedExpertWeights` manifest: a layout identity, processed expert-major
@@ -49,6 +50,31 @@ Partial exchanges and failed imports close every descriptor they acquired.
 Physical source storage, both staging pools, full per-expert metadata, kernel
 workspace, and maximum-batch activations must be accounted for before sizing KV
 cache. Reserved virtual addresses are not physical cache consumption.
+Unused startup allocator blocks are released before serving, including eager
+execution, so freed processed weights do not occupy runtime driver headroom.
+
+<a id="optional-dense-weight-sharing"></a>
+## Optional: Dense-weight sharing
+
+`--dense-weight-sharing-size` extends CUDA DWDP to processed dense weights.
+It must match `--moe-weight-sharing-size` and requires eager prefill
+(`--enforce-eager --disable-prefill-graph`). Omitting it keeps dense weights
+resident and preserves MoE-only DWDP.
+
+A model declares the eligible layers and processed non-parameter tensors.
+`DensePeerWeights` packs large non-expert weight storage, preserves aliases,
+strides and offsets, and binds stable views before cache sizing. Small weights
+and storage shared across layers remain replicated. Weight ownership does not
+change the worker's local execution groups.
+
+Dense and expert stores have separate staging slots and layer descriptors on
+the same copy stream. One worker submits both stores' jobs in FIFO order, so
+prefetch preserves layer lookahead without blocking the forward thread on a
+future layer's submission. Each acquire still waits for its own ready write to
+be submitted before enqueuing the GPU wait. Each dense layer releases its slot
+after its readers are enqueued; teardown drains each store's submissions before
+freeing its storage. CPU-backed sleep/wake releases and restores both stores;
+online updates retain the model owner's existing opt-in requirements.
 
 ## Forward ordering
 
@@ -101,9 +127,10 @@ operations; capture itself records compute without reading the weights. A
 plain decode graph capture cannot replay these host-side operations, so
 decode and aggregated workers using DWDP require `--enforce-eager`.
 
-Both the CUDA and Ascend `PeerWeightStore` implementations support RL lifecycles
-while keeping stable VA reservations and full-expert view layouts (`data_ptr`,
-`shape`, `stride`): resident online weight updates (Mooncake SDK and disk),
+Both the CUDA and Ascend `PeerWeightStore` implementations support reinforcement
+learning (RL) lifecycles while keeping stable VA reservations and full-expert
+view layouts (`data_ptr`, `shape`, `stride`): resident online weight updates
+(Mooncake SDK and disk),
 co-located sleep/wake through `--enable-memory-saver` (`cpu_backup` and
 `discard`), and `--load-format dummy` startup (skipping re-randomizing finalized
 composite views over shared staging pools). During live updates and wake/sleep

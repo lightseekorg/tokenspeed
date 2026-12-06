@@ -30,6 +30,9 @@ pub struct Peer {
     epoch: u64,
     device_pin_gate: Arc<servicer::DevicePinGate>,
     port: Option<u16>,
+    published: PublishedLayout,
+    registration: Option<Box<dyn Registration>>,
+    unregister_started: bool,
     fence: PeerFence,
     origin: Instant,
     member: usize,
@@ -62,8 +65,9 @@ impl Peer {
             epoch: 1,
         };
         let port = listener.as_ref().map(PeerListener::port);
+        let published = Arc::new(Mutex::new(Some((generation.clone(), layout.clone()))));
         let channel = listener
-            .map(|l| start_endpoint(l, layout.clone(), generation.clone()))
+            .map(|l| start_endpoint(l, published.clone()))
             .transpose()?;
         let device_pin_gate = Arc::default();
         let (mut control, fence) = coordinated::Control::new(
@@ -78,16 +82,14 @@ impl Peer {
             settings.timeouts.quarantine_us.max(0),
             Duration::from_micros(settings.timeouts.push_us.max(0) as u64),
         );
-        if control.reader() {
+        if control.reader() && control.layout.members.len() == 1 {
             let mut sched = scheduler.lock();
-            if !sched.enable_async_device_peer(false) && control.layout.members.len() == 1 {
-                if !sched.enable_async_host_peer() {
-                    return Err(PeerError::Configuration(
-                        "a registered reader requires peer exports",
-                    ));
-                }
-                control.async_host = true;
+            if !sched.enable_async_host_peer() {
+                return Err(PeerError::Configuration(
+                    "a registered reader requires peer exports",
+                ));
             }
+            control.async_host = true;
         }
         let reads = read::Reads::start(transfers.reader, transfers.pusher, READ_CONCURRENCY)?;
         Ok(Self {
@@ -98,6 +100,9 @@ impl Peer {
             epoch: 0,
             device_pin_gate,
             port,
+            published,
+            registration: None,
+            unregister_started: false,
             fence,
             origin,
             member,
@@ -191,6 +196,66 @@ impl Peer {
     pub fn num_landings(&self) -> usize {
         self.control.lock().len()
     }
+    /// Supply native registration ownership for coordinated KV memory transitions.
+    pub fn enable_memory_transitions(&mut self, registration: Box<dyn Registration>) {
+        self.control.lock().require_retirement = true;
+        self.registration = Some(registration);
+    }
+
+    pub(crate) fn follows_memory(&self) -> bool {
+        self.registration.is_some()
+    }
+
+    pub(crate) fn pause_for_memory(&mut self) {
+        let mut control = self.control.lock();
+        self.published.lock().take();
+        control.pause_admission();
+    }
+
+    pub(crate) fn cancel_memory_drain(&mut self) {
+        // Before deregistration the old mapped arena and published weight
+        // version are still valid. A failed or partial deregistration must
+        // leave discovery closed until a new layout is unanimously installed.
+        if !self.unregister_started {
+            self.publish_registration();
+        }
+    }
+
+    pub(crate) fn memory_drained(&self, scheduler: &Scheduler) -> bool {
+        let control = self.control.lock();
+        let stats = scheduler.peer_stats();
+        control.len() == 0
+            && stats.leases == 0
+            && stats.frozen_targets == 0
+            && self.reads.lock().idle()
+    }
+
+    pub(crate) fn release_registration(&mut self) -> Result<(), String> {
+        self.unregister_started = true;
+        self.registration.as_mut().expect("memory peer").release()
+    }
+
+    pub(crate) fn prepare_registration(
+        &mut self,
+        geometry: RegistrationGeometry,
+    ) -> Result<Arc<registered::Replica>, String> {
+        self.registration
+            .as_mut()
+            .expect("memory peer")
+            .prepare(geometry)
+    }
+
+    pub(crate) fn install_registration(&mut self, layout: Arc<registered::Replica>) {
+        self.reads.lock().reset_sessions();
+        self.control.lock().install_layout(layout);
+        self.unregister_started = false;
+    }
+
+    pub(crate) fn publish_registration(&mut self) {
+        let mut control = self.control.lock();
+        *self.published.lock() = Some(control.resume_admission());
+    }
+
     /// Update logical and per-rank observations.
     pub fn set_metrics(
         &mut self,

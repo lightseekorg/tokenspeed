@@ -614,16 +614,16 @@ def supports_gluon_hyperconnection_mix_gfx950(
 ) -> bool:
     """Whether the two-launch mix supports (and was tuned for) this shape."""
     wide = hc_count * hidden_size
-    # The up kernel splits the rank into a 256 head and a power-of-two tail
+    # The down projection splits K into 1024-deep tiles (_down_config). The up
+    # kernel splits the rank into a 256 head and an optional power-of-two tail
     # that fills at least one 32-deep MFMA K step.
     tail = lowrank - 256
     return (
         1 <= rows <= MAX_ROWS
         and hc_count == 4
         and hidden_size % 16 == 0
-        and wide % 10240 == 0
-        and tail >= 32
-        and tail & (tail - 1) == 0
+        and wide % 1024 == 0
+        and (tail == 0 or (tail >= 32 and tail & (tail - 1) == 0))
     )
 
 
@@ -678,7 +678,7 @@ def launch_gluon_hyperconnection_mix_gfx950(
         raise ValueError(
             "GFX950 hyper-connection mix requires contiguous FP16/BF16 tensors, "
             f"1..{MAX_ROWS} rows, four branches, a wide dimension divisible by "
-            "10240 and a rank of 256 plus a power of two of at least 32"
+            "1024 and a rank of 256, or 256 plus a power of two of at least 32"
         )
     device = normalized.device
     dtype = normalized.dtype

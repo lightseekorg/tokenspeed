@@ -710,9 +710,6 @@ impl HostConfig {
             finish_log: FinishLog {
                 enabled: config.getattr("finish_log")?.extract()?,
                 request_stats: config.getattr("log_request_stats")?.extract()?,
-                ttft_percentage: config
-                    .getattr("ttft_trace_sampling_percentage")?
-                    .extract()?,
             },
             trace: match config
                 .getattr("otlp_traces_endpoint")?
@@ -1107,6 +1104,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 scheduler.clone(),
                 peer_outbox.get(),
                 disk.as_ref(),
+                config.controls.replica_memory_transitions,
             )
         })
         .transpose()
