@@ -2326,10 +2326,9 @@ class ModelExecutor:
             ):
                 if requests.start == requests.stop:
                     continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
+                self.runtime_states.publish_drafted_rows(
+                    indices[requests], next_round_input_ids[requests]
                 )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
                 if self.tree_spec is not None:
                     self.runtime_states.future_parent_map[indices[requests]] = (
                         self.tree_spec.draft_parent_buf[requests]

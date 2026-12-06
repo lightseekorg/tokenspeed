@@ -391,9 +391,10 @@ def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
     landed without them -- whose stale candidate columns must not be verified."""
     states = _runtime_states(draft_probs=False, trees=False, history=False)
     width = states.future_input_map.shape[1]
-    states.future_input_map[3] = torch.arange(1, width + 1)
+    row = torch.arange(1, width + 1)
+    states.future_input_map[3] = row
     if candidates_real:
-        states.mark_spec_candidates_drafted(torch.tensor([3]))
+        states.publish_drafted_rows(torch.tensor([3]), row[None])
     else:
         states.reset_states(torch.tensor([3]), torch.tensor([40], dtype=torch.int32))
     assert bool(states.spec_candidates_ready[3]) is candidates_real

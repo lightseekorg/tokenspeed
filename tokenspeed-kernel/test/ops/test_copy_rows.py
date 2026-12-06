@@ -18,11 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``copy_rows``: a row copy into a strided destination, as ``copy_``."""
+"""``copy_rows`` and ``scatter_rows``: row copies into strided destinations
+and scattered slots, as ``copy_`` and ``index_put_`` + ``index_fill_``."""
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.copy.triton import copy_rows
+from tokenspeed_kernel.ops.copy.triton import copy_rows, scatter_rows
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -70,3 +71,44 @@ def test_copy_rows_falls_back_to_copy_for_other_views():
         expected.copy_(src)
         copy_rows(actual, src)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "slots,rows,cols,src_dtype,flagged",
+    [
+        (1, 1, 1, torch.int32, True),
+        (17, 1, 8, torch.int32, True),
+        (17, 5, 8, torch.int64, True),
+        (257, 33, 16, torch.int32, False),
+        (9, 4, 2500, torch.int64, True),
+    ],
+)
+def test_scatter_rows_is_index_put_then_index_fill(
+    slots, rows, cols, src_dtype, flagged
+):
+    gen = torch.Generator(device="cuda").manual_seed(slots * 100 + rows)
+    index = torch.randperm(slots, generator=gen, device="cuda")[:rows]
+    # Rows of a wider block, as the drafter's proposals sit.
+    src = torch.randint(
+        -(2**40), 2**40, (rows, cols + 3), generator=gen, device="cuda"
+    ).to(src_dtype)[:, 3:]
+    dst = torch.full((slots, cols), 11, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(slots, dtype=torch.bool, device="cuda")
+    expected, expected_flags = dst.clone(), flags.clone()
+    expected[index] = src.to(torch.int32)
+    expected_flags.index_fill_(0, index, True)
+
+    scatter_rows(dst, index, src, flags=flags if flagged else None)
+
+    assert torch.equal(dst, expected)
+    assert torch.equal(flags, expected_flags if flagged else torch.zeros_like(flags))
+
+
+def test_scatter_rows_takes_the_indexing_ops_where_it_does_not_fit():
+    dst = torch.zeros((4, 3), dtype=torch.int32, device="cuda")
+    flags = torch.zeros(4, dtype=torch.bool, device="cuda")
+    index = torch.tensor([2], device="cuda")
+    # One column broadcast over the row, which index_put allows.
+    scatter_rows(dst, index, torch.tensor([[5]], device="cuda"), flags=flags)
+    assert dst.tolist() == [[0, 0, 0], [0, 0, 0], [5, 5, 5], [0, 0, 0]]
+    assert flags.tolist() == [False, False, True, False]
