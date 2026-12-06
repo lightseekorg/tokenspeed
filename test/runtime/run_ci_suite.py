@@ -9,11 +9,12 @@ plan of which files run lives in ci_system/runtime_suite.py, which the CI scan
 also uses to skip invocations that would run none.
 
 Usage:
-    python run_ci_suite.py --device cuda --suite runtime-1gpu
-    python run_ci_suite.py --device cuda --suite runtime-1gpu --auto-partition-id 0 --auto-partition-size 2
+    python run_ci_suite.py --device cuda --suite runtime-1gpu --max-parallel-files 1
+    python run_ci_suite.py --device cuda --suite runtime-1gpu --max-parallel-files 4 --auto-partition-id 0 --auto-partition-size 2
 """
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import List
@@ -70,6 +71,19 @@ def pretty_print_tests(
     print(msg, flush=True)
 
 
+def device_memory_mib() -> int:
+    """Memory of the smallest visible GPU, read in a child process so the
+    runner holds no device context while tests run."""
+    probe = (
+        "import torch; print(min(torch.cuda.get_device_properties(i).total_memory "
+        "for i in range(torch.cuda.device_count())))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
+    )
+    return int(result.stdout) >> 20
+
+
 def run_a_suite(args):
     """Collect, filter, partition, and run a test suite."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -103,6 +117,8 @@ def run_a_suite(args):
     return run_unittest_files(
         ci_tests,
         timeout_per_file=timeout,
+        max_parallel_files=args.max_parallel_files,
+        device_memory_mib=device_memory_mib(),
         continue_on_error=args.continue_on_error,
         enable_retry=args.enable_retry,
         max_attempts=args.max_attempts,

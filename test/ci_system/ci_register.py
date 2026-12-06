@@ -36,6 +36,8 @@ _PARAM_ORDER = (
     "disabled",
     "disabled_on_runners",
     "disabled_on_runners_reason",
+    "exclusive_gpu",
+    "gpu_memory_gb",
 )
 _UNSET = object()
 
@@ -58,6 +60,12 @@ class CIRegistry:
     # ["h100-1gpu", "b200-*"]. Empty / None => no per-runner restriction.
     disabled_on_runners: Optional[List[str]] = None
     disabled_on_runners_reason: Optional[str] = None
+    # Why the file needs its GPUs to itself, e.g. it reads device-wide free
+    # memory or asserts on timing. None = it may share them with other files.
+    exclusive_gpu: Optional[str] = None
+    # Peak GB per GPU when above the default share (device memory divided by
+    # the files run at once). None = it stays within that share.
+    gpu_memory_gb: Optional[float] = None
 
 
 def register_cuda_ci(
@@ -67,6 +75,8 @@ def register_cuda_ci(
     disabled: Optional[str] = None,
     disabled_on_runners: Optional[List[str]] = None,
     disabled_on_runners_reason: Optional[str] = None,
+    exclusive_gpu: Optional[str] = None,
+    gpu_memory_gb: Optional[float] = None,
 ):
     """Marker for CUDA CI registration (parsed via AST; runtime no-op)."""
     return None
@@ -97,9 +107,16 @@ class RegistryVisitor(ast.NodeVisitor):
             return values
         return _UNSET
 
-    def _parse_call_args(
-        self, func_call: ast.Call
-    ) -> tuple[float, str, bool, Optional[str], Optional[List[str]], Optional[str]]:
+    def _parse_call_args(self, func_call: ast.Call) -> tuple[
+        float,
+        str,
+        bool,
+        Optional[str],
+        Optional[List[str]],
+        Optional[str],
+        Optional[str],
+        Optional[float],
+    ]:
         args = {name: _UNSET for name in _PARAM_ORDER}
         seen = set()
 
@@ -189,6 +206,33 @@ class RegistryVisitor(ast.NodeVisitor):
                 f"string in {func_call.func.id}()"
             )
 
+        exclusive_gpu = args["exclusive_gpu"]
+        if exclusive_gpu is _UNSET or exclusive_gpu is None:
+            exclusive_gpu = None
+        elif not isinstance(exclusive_gpu, str) or not exclusive_gpu:
+            raise ValueError(
+                f"{self.filename}: exclusive_gpu must be a non-empty reason "
+                f"string in {func_call.func.id}()"
+            )
+
+        gpu_memory_gb = args["gpu_memory_gb"]
+        if gpu_memory_gb is _UNSET or gpu_memory_gb is None:
+            gpu_memory_gb = None
+        elif (
+            isinstance(gpu_memory_gb, bool)
+            or not isinstance(gpu_memory_gb, (int, float))
+            or gpu_memory_gb <= 0
+        ):
+            raise ValueError(
+                f"{self.filename}: gpu_memory_gb must be a positive number in "
+                f"{func_call.func.id}()"
+            )
+        if exclusive_gpu is not None and gpu_memory_gb is not None:
+            raise ValueError(
+                f"{self.filename}: an exclusive_gpu file holds the whole GPU; "
+                f"drop gpu_memory_gb in {func_call.func.id}()"
+            )
+
         return (
             float(est_time),
             suite,
@@ -196,6 +240,8 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled,
             disabled_on_runners,
             disabled_on_runners_reason,
+            exclusive_gpu,
+            None if gpu_memory_gb is None else float(gpu_memory_gb),
         )
 
     def _collect_ci_registry(self, func_call: ast.Call):
@@ -213,6 +259,8 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled,
             disabled_on_runners,
             disabled_on_runners_reason,
+            exclusive_gpu,
+            gpu_memory_gb,
         ) = self._parse_call_args(func_call)
         return CIRegistry(
             backend=backend,
@@ -223,6 +271,8 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled=disabled,
             disabled_on_runners=disabled_on_runners,
             disabled_on_runners_reason=disabled_on_runners_reason,
+            exclusive_gpu=exclusive_gpu,
+            gpu_memory_gb=gpu_memory_gb,
         )
 
     def visit_Module(self, node):

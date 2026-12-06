@@ -89,6 +89,13 @@ def suite_argument_parser() -> argparse.ArgumentParser:
         help="The time limit for running one file in seconds (default: 1800).",
     )
     parser.add_argument(
+        "--max-parallel-files",
+        type=int,
+        required=True,
+        help="Most test files running at once on the runner's GPUs; 1 runs "
+        "them serially. Files registered with exclusive_gpu always run alone.",
+    )
+    parser.add_argument(
         "--continue-on-error",
         action="store_true",
         default=False,
@@ -135,6 +142,8 @@ def parse_suite_arguments(argv: List[str]) -> argparse.Namespace:
     """Parse and validate ``run_ci_suite.py`` arguments; exit on invalid ones."""
     parser = suite_argument_parser()
     args = parser.parse_args(argv)
+    if args.max_parallel_files < 1:
+        parser.error("--max-parallel-files must be positive.")
     if (args.auto_partition_id is not None) != (args.auto_partition_size is not None):
         parser.error(
             "--auto-partition-id and --auto-partition-size must be specified together."

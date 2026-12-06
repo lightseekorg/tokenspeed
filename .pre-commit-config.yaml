@@ -61,3 +61,10 @@ repos:
         language: pygrep
         entry: '^\s*(from|import)\s+tokenspeed(\.|\s|$)'
         files: ^tokenspeed-kernel/test/.*\.py$
+      # Runtime test files share a GPU in CI unless they register exclusive_gpu.
+      - id: runtime-tests-device-memory-exclusive
+        name: runtime tests reading device-wide free memory register exclusive_gpu
+        language: pygrep
+        entry: '\A(?!.*\bexclusive_gpu=).*\bmem_get_info\('
+        args: [--multiline]
+        files: ^test/runtime/.*\.py$
