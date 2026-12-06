@@ -958,10 +958,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             "an admission claims exactly the prefix it probed");
     _assert(admission->junction_tokens == junction_tokens, "the junction changed between probe and admission");
     recordAdmittedPages(plan, *admission);
-    // host_prefix_tokens is a boundary: the Host loads the KV that lies beyond
-    // the Device's prefix (0 when only checkpoints come from Host), and
-    // nothing when the Device won.
-    const std::int32_t host_hit_tokens = std::max(admission->host_prefix_tokens - admission->device_prefix_tokens, 0);
+    const std::int32_t host_hit_tokens = admission->host_kv_load_tokens;
     if (!match.prefix_diagnostic.empty()) {
         spdlog::info("[PrefixCacheDiagnostic] {} device_hit_tokens={} host_hit_tokens={} host_gain_tokens={}",
                      match.prefix_diagnostic, hit_tokens - host_hit_tokens, host_hit_tokens, host_gain_tokens);

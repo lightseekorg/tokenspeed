@@ -119,15 +119,9 @@ public:
         PrefixProbe::Tier device;
         PrefixProbe::Tier host;
     };
-    // The Host-suffix probe over boundaries beyond above_tokens: the Device's KV
-    // prefix (device.kv_tokens, of the Device-only probe, bounds it), then a
-    // Host suffix, the State checkpoints from either tier. extra_hits are
-    // assumed on the Host tier only. Returns both tiers together. On a hit the Device part
-    // is trimmed to its share; otherwise it keeps the supplied Device probe
-    // and host.num_common_tokens is 0. Either way host.kv_tokens is the longest
-    // boundary whose KV the two tiers hold together when the Host holds part of
-    // it -- the KV reach the Host adds past the Device's own -- and 0
-    // otherwise.
+    // Probe beyond the Device-only boundary. Each group may use Host blocks
+    // interleaved with Device blocks. Extra hits model incoming Host data in
+    // a storage query. Admission receives only currently readable hits.
     HostSuffixProbe ProbeHostSuffix(const PromptPrefix& prompt, std::span<const std::vector<CacheKey>> group_keys,
                                     std::span<const std::size_t> match_order, std::int32_t above_tokens,
                                     const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,

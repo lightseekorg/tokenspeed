@@ -79,12 +79,15 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
     };
     std::unordered_set<CacheKey, CacheKeyHash> known;
     for (const auto& point : points_) {
-        const auto route =
-            ResolveRecoveryRanges(store, point.tokens, store.HostPool() != nullptr, true,
-                                  [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
-                                      while (first < end && contains(key_at(point, group, first), tier)) ++first;
-                                      return first;
-                                  });
+        const auto route = ResolveRecoveryRanges(
+            store, point.tokens, store.HostPool() != nullptr, true,
+            [&](std::size_t group, std::int32_t first, std::int32_t end, RecoveryScan scan) {
+                const auto tier = scan == RecoveryScan::kHost ? CacheTier::kHost : CacheTier::kDevice;
+                while (first < end &&
+                       contains(key_at(point, group, first), tier) != (scan == RecoveryScan::kWithoutDevice))
+                    ++first;
+                return first;
+            });
         if (!route) continue;  // Incomplete output never becomes a usable fallback.
         RecoveryIndex::Entry entry{.ready = true, .device_ready = route->device_only};
         for (const auto& range : route->dependencies) {

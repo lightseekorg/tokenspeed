@@ -793,7 +793,9 @@ protected:
                 groups_[i].Index().MatchedLocations(pool_, tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]);
             // Key j of the tail is the j-th block of its page.
             const std::int32_t first_slot =
-                tailSlots(geometry_[i], prefix_granularity_, prefix_.device.num_common_tokens).first;
+                tailSlots(geometry_[i], prefix_granularity_,
+                          std::max(prefix_.device.num_common_tokens, prefix_.host.num_common_tokens))
+                    .first;
             auto source = copied.begin();
             for (std::size_t j = 0; j < tail->per_group[i].hits.size(); ++j) {
                 if (tail->per_group[i].hits[j] == 0) {
@@ -807,6 +809,8 @@ protected:
             allocation.any_bucket_adjustment +=
                 static_cast<std::int64_t>(tail->group_keys[i].size()) - static_cast<std::int64_t>(copied.size()) -
                 FirstTailBlockNeeded(groups_[i].Spec(), block_granularity, tail->tail_tokens);
+            if (prefix_.host.tail && !prefix_.host.tail->group_keys[i].empty())
+                allocation.any_bucket_adjustment -= std::ranges::count(prefix_.host.tail->per_group[i].hits, 1);
             if (const auto* dense = std::get_if<DenseGrowth>(&demands_[i].extent)) {
                 const std::int32_t partial_rows = tail->tail_tokens % block_granularity;
                 const std::int32_t available = partial_rows == 0 ? 0 : block_granularity - partial_rows;

@@ -67,6 +67,7 @@ struct PrefixProbe {
     struct TailHit {
         std::int32_t tail_tokens{0};
         ContentHash hash;
+        std::optional<std::int32_t> full_page_tokens;
         std::vector<std::vector<CacheKey>> group_keys;
         std::vector<GroupPrefixProbe> per_group;
     };
@@ -85,6 +86,8 @@ struct PrefixProbe {
         // Device prefix-closed coverage before windows or State shorten
         // the hit. Reused only within this probe and its storage queries.
         std::int32_t closed_kv_tokens{0};
+        // Token positions that require a Host KV transfer, counted once across groups.
+        std::int32_t kv_load_tokens{0};
         // Hits over group_keys (the full pages): a token-spanned group's
         // relative to the tier's floor (the Device's full pages for the
         // Host tier), a State group's from page 0 on both tiers, since a
@@ -101,15 +104,10 @@ struct PrefixProbe {
     // slot 0 so the peer's transfer can omit the state. Absent when any
     // State group lacks it.
     std::optional<TailHit> state_at_prompt_end;
-    // The Host-suffix rule: a hit at T takes the Device's KV pages up to
-    // its full_page_tokens and the Host's from there on (the Host's floor),
-    // the KV tail whole from one tier, and each State group's checkpoint
-    // from whichever tier holds it, the Device first. When the Device alone
-    // resumes furthest the Host tier mirrors its boundary and claims
-    // nothing.
+    // Device hits use absolute block slots. Host hits start at the first
+    // page requiring Host KV, recorded in device.full_page_tokens. Each
+    // required slot belongs to one source even when the mask extents overlap.
     Tier device;
-    // The Host suffix of the hit. Admission loads these; nothing an
-    // admission touches can miss.
     Tier host;
     // The Device-only boundary before a Host suffix replaced it. Zero
     // without a Host pool and on the D role. Accounting, and read by one
@@ -127,6 +125,7 @@ struct CopyInPoint {
 struct AdmissionResult {
     std::int32_t device_prefix_tokens{0};
     std::int32_t host_prefix_tokens{0};
+    std::int32_t host_kv_load_tokens{0};
     // The KV groups' boundary when it exceeds the admitted one (a State
     // group had no checkpoint there): the junction a later chunk is cut
     // at so its natural checkpoint lands where the KV is already cached.

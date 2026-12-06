@@ -5266,7 +5266,7 @@ TEST_F(DeviceStateHostWindowPressureTest, HostWindowNeededByDeviceStateIsNotDead
     EXPECT_EQ(hit, 16);
     EXPECT_TRUE(coordinator_.GroupPrefixIndex(1).Contains(device_, Key(hashes_.back(), 1)));
     EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_.back(), 2)));
-    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(older_checkpoint_, 1)));
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(older_checkpoint_, 1)));
 }
 
 // Host State eviction must not take history used by a Device checkpoint,
@@ -5328,7 +5328,7 @@ protected:
         return coordinator_.Host().AcquireHostSegments(groups, buckets, segments);
     }
 
-    void ExpectOldStateLeavesWithoutLosingDeviceHit(const std::vector<std::int32_t>& tokens) {
+    void ExpectHostAllocationPreservesDeviceHit(const std::vector<std::int32_t>& tokens, bool keeps_old_state) {
         const auto length = static_cast<std::int32_t>(tokens.size());
         const PromptPrefix prompt{.prefix_hashes = hashes_, .tokens = tokens, .max_tokens = length};
         const auto before = coordinator_.Prober().ProbePromptPrefix(prompt);
@@ -5336,7 +5336,7 @@ protected:
         HoldHostCapacity();
         const auto allocated = AllocateState(1);
         ASSERT_EQ(allocated.stats.allocated, 1u);
-        EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(old_checkpoint_, 1)));
+        EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(old_checkpoint_, 1)), keeps_old_state);
         EXPECT_TRUE(coordinator_.GroupPrefixIndex(1).Contains(device_, Key(hashes_.back(), 1)));
         EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_.back(), 2)));
         auto after = coordinator_.Prober().ProbePromptPrefix(prompt);
@@ -5356,7 +5356,7 @@ protected:
 TEST_F(HostCheckpointDependenciesTest, ADeeperDeviceCheckpointKeepsItsHostWindow) {
     SeedHostState(MakeTokens(12));
     SeedDeviceStateWithHostWindow(tokens_);
-    ExpectOldStateLeavesWithoutLosingDeviceHit(tokens_);
+    ExpectHostAllocationPreservesDeviceHit(tokens_, /*keeps_old_state=*/true);
 }
 
 TEST_F(HostCheckpointDependenciesTest, TheClimbStopsBeforeADeviceCheckpointOnAnotherBranch) {
@@ -5364,20 +5364,20 @@ TEST_F(HostCheckpointDependenciesTest, TheClimbStopsBeforeADeviceCheckpointOnAno
     older.back() += 100;
     SeedHostState(older);
     SeedDeviceStateWithHostWindow(tokens_);
-    ExpectOldStateLeavesWithoutLosingDeviceHit(tokens_);
+    ExpectHostAllocationPreservesDeviceHit(tokens_, /*keeps_old_state=*/true);
 }
 
 TEST_F(HostCheckpointDependenciesTest, TheClimbStopsBelowAnAncestorDeviceCheckpoint) {
     SeedHostState(tokens_);
     const auto shorter = MakeTokens(12);
     SeedDeviceStateWithHostWindow(shorter);
-    ExpectOldStateLeavesWithoutLosingDeviceHit(shorter);
+    ExpectHostAllocationPreservesDeviceHit(shorter, /*keeps_old_state=*/false);
 }
 
 TEST_F(HostCheckpointDependenciesTest, ADeviceCopyAtTheSameBoundaryKeepsItsHostWindow) {
     SeedHostState(tokens_);
     SeedDeviceStateWithHostWindow(tokens_);
-    ExpectOldStateLeavesWithoutLosingDeviceHit(tokens_);
+    ExpectHostAllocationPreservesDeviceHit(tokens_, /*keeps_old_state=*/true);
 }
 
 TEST_F(HostCheckpointDependenciesTest, RemovingTheDeviceCheckpointMakesItsUnusedWindowReclaimable) {
@@ -5476,12 +5476,12 @@ TEST_F(HostSlidingSuffixTest, FullDeviceKvResumesWithAHostWindowAndCheckpoint) {
     ASSERT_TRUE(result);
     EXPECT_EQ(result->device_prefix_tokens, 12);
     EXPECT_EQ(result->host_prefix_tokens, 16);
-    ASSERT_EQ(result->load_pairs.size(), 3u) << "one Full page, one checkpoint, one window block";
+    ASSERT_EQ(result->load_pairs.size(), 2u) << "one checkpoint and one window block";
     std::array<std::int32_t, 3> loads{};
     for (const auto& pair : result->load_pairs) {
         ++loads[pair.group_id];
     }
-    EXPECT_EQ(loads, (std::array<std::int32_t, 3>{1, 1, 1}));
+    EXPECT_EQ(loads, (std::array<std::int32_t, 3>{0, 1, 1}));
     coordinator_.Free(tables);
 }
 
@@ -5900,7 +5900,7 @@ TEST_P(HostSuffixHitTest, AGapDegradesToTheLongestContiguousRun) {
     PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(Prompt());
     EXPECT_EQ(probe.device.full_page_tokens, 8);
     EXPECT_EQ(probe.host.num_common_tokens, 16);
-    EXPECT_EQ(probe.host.per_group[0].hits, (std::vector<std::uint8_t>{1, 1})) << "h2 and h3 from the Host";
+    EXPECT_EQ(probe.host.per_group[0].hits, (std::vector<std::uint8_t>{1, 0})) << "only h2 from the Host";
 }
 
 // A checkpoint is matched only when every State group holds it on some tier:
@@ -5960,7 +5960,7 @@ TEST_P(HostSuffixHitTest, EachStateGroupMayComeFromEitherTier) {
 // -- a hit the probe from the Device's full pages (0) misses for want of a
 // Host h0. (b) Once the Device holds block 1 the split stays at 12 and only
 // the checkpoint loads.
-TEST(HostSuffixHitSlidingWindowTest, ASlidingWindowCapLowersTheSplit) {
+TEST(HostSuffixHitSlidingWindowTest, WindowAndFullHistoryChooseTheirOwnSources) {
     BlockPool device(64, {1, 1, 1});
     BlockPool host(64, {1, 1, 1});
     CacheCoordinator coordinator = MakeCoordinator(
@@ -5991,16 +5991,16 @@ TEST(HostSuffixHitSlidingWindowTest, ASlidingWindowCapLowersTheSplit) {
         EXPECT_EQ(probe.device_only_hit_tokens, 0);
         EXPECT_EQ(probe.device.kv_tokens, 16);
         EXPECT_EQ(probe.device.full_page_tokens, 4) << "the window behind 12 lowers the split";
-        EXPECT_EQ(probe.device.per_group[0].hits, (std::vector<std::uint8_t>{1}));
-        EXPECT_EQ(probe.device.per_group[1].hits, (std::vector<std::uint8_t>{0}));
+        EXPECT_EQ(probe.device.per_group[0].hits, (std::vector<std::uint8_t>{1, 1, 1}));
+        EXPECT_EQ(probe.device.per_group[1].hits, (std::vector<std::uint8_t>{0, 0, 1}));
         EXPECT_EQ(probe.host.num_common_tokens, 12);
         EXPECT_EQ(probe.host.full_page_tokens, 12);
-        EXPECT_EQ(probe.host.per_group[0].hits, (std::vector<std::uint8_t>{1, 1}));
-        EXPECT_EQ(probe.host.per_group[1].hits, (std::vector<std::uint8_t>{1, 1}));
+        EXPECT_EQ(probe.host.per_group[0].hits, (std::vector<std::uint8_t>{0, 0}));
+        EXPECT_EQ(probe.host.per_group[1].hits, (std::vector<std::uint8_t>{1, 0}));
         std::vector<BlockTable> tables(3);
         const auto result = AdmitForTest(coordinator, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{4}});
         ASSERT_TRUE(result);
-        EXPECT_EQ(result->load_pairs.size(), 5u) << "h1, h2 in both KV groups and the checkpoint";
+        EXPECT_EQ(result->load_pairs.size(), 2u) << "one window block and the checkpoint";
     }
     CacheForGroup(coordinator, device, hashes[1], 1);
     PrefixProbe probe = coordinator.Prober().ProbePrefix(hashes);
@@ -10985,18 +10985,18 @@ TEST_F(HostKvDuplicateReclaimTest, OldStateCapacityCanBeReusedByKvInTheSharedPoo
     EXPECT_EQ(coordinator_.Evictor().HostEvictions().duplicate_kv.blocks, 0u);
 }
 
-TEST_F(HostKvDuplicateReclaimTest, ADeviceKvSuffixBeyondAGapDoesNotReplaceHostKv) {
+TEST_F(HostKvDuplicateReclaimTest, ADeviceKvSuffixBeyondAGapCanReplaceHostKv) {
     PublishKvCopiesAndHostOnlyCheckpoints();
     EvictOnDevice(Key(hashes_.front(), 0));
     const CacheBlockRef checkpoint = coordinator_.Store().AcquireHostCachedBlock(Key(hashes_.back(), 1));
     HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
     const auto batch = Allocate(std::array<std::uint32_t, 1>{0});
-    EXPECT_EQ(batch.stats.allocated, 0u);
-    EXPECT_EQ(coordinator_.Evictor().HostEvictions().duplicate_kv.blocks, 0u);
-    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 7);
+    EXPECT_EQ(batch.stats.allocated, 1u);
+    EXPECT_EQ(coordinator_.Evictor().HostEvictions().duplicate_kv.blocks, 1u);
+    EXPECT_EQ(coordinator_.Host().NumHostCachedBlocks(), 6);
     const auto probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = hashes_, .tokens = MakeTokens(16), .max_tokens = 16});
-    EXPECT_EQ(probe.host.num_common_tokens, 16) << "Host KV above the Device gap stays contiguous";
+    EXPECT_EQ(probe.host.num_common_tokens, 16) << "the Host-only gap and later Device pages resume together";
 }
 
 TEST_F(HostKvDuplicateReclaimTest, RepublishingTheDeviceGapMakesItsHostCopiesReclaimable) {
@@ -11104,7 +11104,12 @@ TEST_F(HostSlidingSuffixTest, EveryPlanRechecksDeviceWindowResidency) {
     const std::array<std::uint32_t, 1> groups{0};
     const std::array<std::int32_t, 1> buckets{0};
     const std::array segments{HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
-    EXPECT_EQ(coordinator_.Host().AcquireHostSegments(groups, buckets, segments).stats.allocated, 0u);
+    {
+        auto reclaimed = coordinator_.Host().AcquireHostSegments(groups, buckets, segments);
+        ASSERT_EQ(reclaimed.stats.allocated, 1u);
+        EXPECT_EQ(coordinator_.Prober().ProbePromptPrefix(Prompt()).host.num_common_tokens, 16);
+        coordinator_.Host().CacheHostBlock(reclaimed.blocks.front(), Key(hashes_.back(), 0), std::nullopt);
+    }
     {
         CacheBlockRef window = device_.AcquireBlock(2);
         coordinator_.CacheDeviceBlock(window, Key(hashes_.back(), 2), 3, CacheBoundaryKind::kEndpoint,
@@ -11118,7 +11123,12 @@ TEST_F(HostSlidingSuffixTest, EveryPlanRechecksDeviceWindowResidency) {
     const auto window = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, 2, Key(hashes_.back(), 2));
     ASSERT_TRUE(window);
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator_, 2, *window));
-    EXPECT_EQ(coordinator_.Host().AcquireHostSegments(groups, buckets, segments).stats.allocated, 0u);
+    {
+        auto reclaimed = coordinator_.Host().AcquireHostSegments(groups, buckets, segments);
+        ASSERT_EQ(reclaimed.stats.allocated, 1u);
+        EXPECT_EQ(coordinator_.Prober().ProbePromptPrefix(Prompt()).host.num_common_tokens, 16);
+        coordinator_.Host().CacheHostBlock(reclaimed.blocks.front(), Key(hashes_.back(), 0), std::nullopt);
+    }
     EXPECT_EQ(coordinator_.Prober().ProbePromptPrefix(Prompt()).host.num_common_tokens, 16);
 }
 

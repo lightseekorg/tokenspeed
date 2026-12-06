@@ -361,17 +361,6 @@ public:
     // The oldest Host leaf; next_host_leaf walks the rest.
     const Node* FirstHostLeaf() const { return first_host_leaf_; }
 
-    // Whether the Device holds `node`'s page whole -- every prefix-closed block
-    // of a chain hash -- and the page continues its parent's boundary (page 0:
-    // no parent). The Device prefix up to a page is complete when this holds
-    // for the page and every page above it.
-    bool DeviceKvPageExtendsPrefix(const Node& node) const noexcept {
-        return config_.has_prefix_closed_groups && node.tail_tokens == 0 &&
-               node.closed_entries_[kDevice] == config_.closed_blocks_per_page &&
-               node.boundary_tokens ==
-                   (node.parent == nullptr ? 0 : node.parent->boundary_tokens) + config_.prefix_granularity;
-    }
-
     // A State checkpoint's residency as its node's counts give it: complete on
     // a tier when every State group holds it there, held while some State
     // entry or a checkpoint's store on its way to the Host holds it.
@@ -387,18 +376,15 @@ public:
         };
     }
 
-    // Only a complete Device prefix without a pending store at or above it can
-    // replace a Host copy. Prune whole blocked subtrees and stop at the first
-    // possible duplicate; pins and checkpoint windows are checked by the
-    // coordinator. The walk enters a node only under a parent it found
-    // covered, so the node's own page decides there.
+    // A paired logical block can release its Host copy. Pending store chains
+    // stay protected while their writes are in flight.
     bool HasHostKvDuplicateCandidate() const {
         if (host_kv_duplicates_ == 0) {
             return false;
         }
         const Node* node = first_root_;
         while (node != nullptr) {
-            if (DeviceKvPageExtendsPrefix(*node) && node->pending_stores_ == 0) {
+            if (node->pending_stores_ == 0) {
                 if (node->HasHostKvDuplicate()) {
                     return true;
                 }

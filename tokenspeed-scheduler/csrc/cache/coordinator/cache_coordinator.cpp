@@ -492,10 +492,12 @@ void CacheCoordinator::recordDeviceHits(std::span<const CacheKey> keys, std::spa
 CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& probe, std::uint64_t access_epoch) {
     ProfileSpan profile_span{"CacheCoordinator::acquirePrefix"};
     AcquiredPrefix out;
-    // The Host floor is the Device's full-page coverage: the Host's KV pages
-    // start there (a Device KV tail means the Host holds none, only State
-    // checkpoints at the tail).
+    // Host masks start at the first page containing a Host KV source. Later
+    // Device slots retain their absolute positions and may overlap that span.
     const std::int32_t device_full_tokens = probe.device.full_page_tokens;
+    if (probe.device.tail) {
+        for (const auto& keys : probe.device.tail->group_keys) out.device_tail_groups.push_back(!keys.empty());
+    }
     // A hit keeps its tail young under the per-prior cap.
     for (const PrefixProbe::Tier* tier : {&probe.device, &probe.host}) {
         if (tier->tail && tier->tail->tail_tokens > 0) {
@@ -557,6 +559,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
     // State checkpoint or tail paired with a Host KV suffix (split_tokens == 0);
     // the Host suffix's hits follow them in the table.
     const bool device_claims = !probe.device.per_group.empty();
+    const auto host_floor = probe.device.full_page_tokens;
     out.access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
     const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
@@ -595,7 +598,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
             }
         };
         export_tier(device_blocks, CacheTier::kDevice, 0);
-        export_tier(host_blocks, CacheTier::kHost, static_cast<std::int32_t>(device_blocks.size()));
+        export_tier(host_blocks, CacheTier::kHost, host_floor / store_.Geometry()[i].BlockGranularity());
     }
     return out;
 }

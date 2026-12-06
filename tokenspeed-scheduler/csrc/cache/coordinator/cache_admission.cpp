@@ -174,6 +174,8 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         std::max(plan.prefix.device.num_common_tokens, plan.prefix.host.num_common_tokens);
     const std::int32_t kv_tokens = std::max(plan.prefix.device.kv_tokens, plan.prefix.host.kv_tokens);
     const bool state_prefix_cached = plan.prefix.state_at_prompt_end.has_value();
+    const auto host_floor = plan.prefix.device.full_page_tokens;
+    const auto host_kv_load_tokens = plan.prefix.host.kv_load_tokens;
     AcquiredPrefix acquired_prefix = acquirePrefix(std::move(plan.prefix), access_epoch);
     if (!request_access_epoch.has_value()) {
         history_.RecordAdmission(access_epoch);
@@ -181,6 +183,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     AdmissionResult result{
         .device_prefix_tokens = acquired_prefix.device.num_common_tokens,
         .host_prefix_tokens = acquired_prefix.host.num_common_tokens,
+        .host_kv_load_tokens = host_kv_load_tokens,
         .junction_tokens = kv_tokens > admitted_tokens ? kv_tokens : 0,
         .state_prefix_cached = state_prefix_cached,
         .access_epoch = access_epoch,
@@ -194,7 +197,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         if (GroupIsState(i)) {
             continue;  // a State hit is installed below, as slot 0
         }
-        if (acquired_prefix.device.num_common_tokens > 0) {
+        if (!acquired_prefix.device.per_group[i].blocks.empty()) {
             store_.Groups()[i].Allocator().ClaimHitBlocks(*demands[i].table,
                                                           std::move(acquired_prefix.device.per_group[i]));
         }
@@ -366,14 +369,19 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         }
         // A first admission's table ends in the tail's blocks: shared full
         // pages, then this request's own copies.
-        if (!GroupIsState(i) && device_tail_tokens > 0 && table.NumBlocks() > 0) {
-            const TailSlots slots =
-                tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), acquired_prefix.device.num_common_tokens);
+        if (!GroupIsState(i) && device_tail_tokens > 0 && table.NumBlocks() > 0 &&
+            !acquired_prefix.device_tail_groups.empty() && acquired_prefix.device_tail_groups[i]) {
+            const TailSlots slots = tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), admitted_tokens);
             _assert(slots.past_end == table.NumBlocks(), "the Device tail's blocks end the claimed table");
             // A sliding group's tail blocks below its window stay holes.
             const std::int32_t first =
                 slots.first + store_.FirstTailBlockNeeded(static_cast<std::int32_t>(i), device_tail_tokens);
             for (std::int32_t slot = first; slot < slots.past_end; ++slot) {
+                const auto host_slot = slot - host_floor / store_.Geometry()[i].BlockGranularity();
+                if (!acquired_prefix.host.per_group.empty() && host_slot >= 0 &&
+                    static_cast<std::size_t>(host_slot) < acquired_prefix.host.per_group[i].blocks.size() &&
+                    acquired_prefix.host.per_group[i].blocks[host_slot])
+                    continue;
                 privatize_slot(i, table, slot, slots.available_tokens);
             }
         }
@@ -426,16 +434,16 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             continue;
         }
         if (!acquired_prefix.host.per_group.empty() && !acquired_prefix.host.per_group[i].blocks.empty()) {
-            const std::int32_t available = host_tail_tokens > 0
+            const std::int32_t available = host_tail_tokens > 0 || device_tail_tokens > 0
                                                ? tailSlots(store_.Geometry()[i], store_.PrefixGranularity(),
                                                            acquired_prefix.host.num_common_tokens)
                                                      .available_tokens
                                                : 0;
             // A Host tail's blocks land on fresh destinations (one load row
             // each); a sliding group's tail blocks below its window stay holes.
-            store_.Groups()[i].Allocator().AppendHostExtension(store_.DevicePool(), table,
-                                                               std::move(acquired_prefix.host.per_group[i].blocks),
-                                                               result.load_pairs, available);
+            store_.Groups()[i].Allocator().InstallHostHits(
+                store_.DevicePool(), table, host_floor / store_.Geometry()[i].BlockGranularity(),
+                std::move(acquired_prefix.host.per_group[i].blocks), result.load_pairs, available);
         }
         // The copy-in blocks this admission reserves, each with the block it
         // serves (acquireCopyIns), the paired ones placed by the growth.

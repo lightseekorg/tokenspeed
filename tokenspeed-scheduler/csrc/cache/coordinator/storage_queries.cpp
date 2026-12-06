@@ -52,7 +52,7 @@ void StorageQueries::forEachStorageDependency(const PrefixProbe::Tier& probe,
         if (!probe.tail) continue;
         const auto& tail = *probe.tail;
         const auto full_blocks =
-            probe.full_page_tokens /
+            (tail.full_page_tokens.value_or(probe.full_page_tokens)) /
             (store_.GroupIsState(i) ? store_.PrefixGranularity() : store_.Geometry()[i].BlockGranularity());
         for (std::size_t j = 0; j < tail.per_group[i].hits.size(); ++j) {
             if (tail.per_group[i].hits[j]) {
@@ -169,9 +169,8 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
         }
     }
 
-    // Each candidate above the local hit resumes at the Device's KV prefix
-    // plus a Host suffix: only the suffix's keys missing from Host are asked
-    // for, never a Device-resident checkpoint or KV page below the split.
+    // The optimistic matcher chooses Device first at each slot. Request the
+    // selected Host keys absent locally, including exact State and tail keys.
     std::unordered_set<CacheKey, CacheKeyHash> selected;
     for (const auto& boundary : candidates) {
         auto candidate = prompt;

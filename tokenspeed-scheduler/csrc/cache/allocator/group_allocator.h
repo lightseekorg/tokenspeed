@@ -303,40 +303,29 @@ public:
         return table.exchange(group_id_, static_cast<std::size_t>(slot), std::move(block));
     }
 
-    // Appends one Device destination per Host hit, each in its Host block's
-    // bucket so the copy's two ends share an owner under page-cyclic sharding.
-    // tail_available_tokens is the capacity left in the last appended block
-    // when the Host hit ends inside it (0 on a block boundary).
-    void AppendHostExtension(BlockPool& pool, BlockTable& table, std::vector<CacheBlockRef>&& host_block_refs,
-                             std::vector<BlockTransfer>& load_pairs, std::int32_t tail_available_tokens) const {
-        _assert(table.available_tokens_ == 0, "host extension must append on a full-page boundary");
-        _assert(tail_available_tokens >= 0, "tail capacity must be non-negative");
+    // Host hits may fill holes between claimed Device blocks. Reserve their
+    // bucket-matched destinations together and install them at logical slots.
+    void InstallHostHits(BlockPool& pool, BlockTable& table, std::int32_t first_slot,
+                         std::vector<CacheBlockRef>&& host_blocks, std::vector<BlockTransfer>& load_pairs,
+                         std::int32_t available_tokens) const {
         std::vector<std::int32_t> buckets;
-        for (const CacheBlockRef& block_ref : host_block_refs) {
-            if (block_ref) {
-                buckets.push_back(BucketOf(block_ref->Location()));
-            }
+        for (const auto& block : host_blocks)
+            if (block) buckets.push_back(BucketOf(block->Location()));
+        auto destinations = pool.AcquireBlocksInBuckets(group_id_, buckets);
+        FatalCheck(destinations.size() == buckets.size(), "admission plan no longer fits the block pool");
+        const auto end = static_cast<std::size_t>(first_slot) + host_blocks.size();
+        if (end > table.blocks_.size()) table.resize(end);
+        auto destination = destinations.begin();
+        for (std::size_t j = 0; j < host_blocks.size(); ++j) {
+            if (!host_blocks[j]) continue;
+            const auto slot = static_cast<std::size_t>(first_slot) + j;
+            _assert(!table.blocks_[slot], "a prefix slot has only one source");
+            table.assign(group_id_, slot, std::move(*destination++));
+            table.reclaimed_prefix_blocks_ = std::min(table.reclaimed_prefix_blocks_, static_cast<std::int32_t>(slot));
+            load_pairs.push_back(
+                {.group_id = group_id_, .source = std::move(host_blocks[j]), .destination = table.blocks_[slot]});
         }
-        table.reserve(table.blocks_.size() + host_block_refs.size());
-        std::vector<CacheBlockRef> destination_refs = pool.AcquireBlocksInBuckets(group_id_, buckets);
-        FatalCheck(destination_refs.size() == buckets.size(), "admission plan no longer fits the block pool");
-        auto destination_it = destination_refs.begin();
-        for (CacheBlockRef& host_block_ref : host_block_refs) {
-            if (!host_block_ref) {
-                table.append(group_id_, {});
-                continue;
-            }
-            _assert(destination_it != destination_refs.end(), "missing host extension destination");
-            table.append(group_id_, std::move(*destination_it));
-            ++destination_it;
-            load_pairs.push_back(BlockTransfer{
-                .group_id = group_id_,
-                .source = std::move(host_block_ref),
-                .destination = table.blocks_.back(),
-            });
-        }
-        _assert(destination_it == destination_refs.end(), "unused host extension destination");
-        table.available_tokens_ = tail_available_tokens;
+        table.available_tokens_ = available_tokens;
     }
 
     // --- two-slot State tables -------------------------------------------

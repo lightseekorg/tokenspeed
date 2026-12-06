@@ -41,7 +41,16 @@
 
 namespace tokenspeed {
 namespace {
-enum Column : std::size_t { kDevice, kHost, kHostPending, kDisk, kHostDisk, kHostDiskPending, kColumns };
+enum Column : std::size_t {
+    kDevice,
+    kHost,
+    kHostPending,
+    kDisk,
+    kHostDisk,
+    kHostDiskPending,
+    kWithoutDevice,
+    kColumns
+};
 using Counts = std::array<std::int32_t, kColumns>;
 std::size_t PhysicalColumn(CacheTier tier) {
     switch (tier) {
@@ -56,6 +65,7 @@ std::size_t PhysicalColumn(CacheTier tier) {
     return kDevice;
 }
 void UpdateUnions(Counts& values, bool pending) {
+    values[kWithoutDevice] = !values[kDevice];
     values[kHostPending] = values[kHost] || pending;
     values[kHostDisk] = values[kHost] || values[kDisk];
     values[kHostDiskPending] = values[kHostPending] || values[kDisk];
@@ -108,8 +118,6 @@ struct RecoveryIndex::Impl {
         std::int32_t tokens;
         std::vector<std::vector<std::shared_ptr<Node>>> roots;
         Entry entry;
-        std::int32_t split_tokens{0};
-        bool device_tail{false};
         bool counted{false};
         bool queued{false};
         std::uint64_t visited{0};
@@ -223,15 +231,18 @@ struct RecoveryIndex::Impl {
     Entry Resolve(const Record& record, bool allow_copy, const MissingRange& missing, const ReadCounts& counts,
                   Record* resident = nullptr) const {
         const auto resolve = [&](std::size_t host_column, bool copy) {
-            return ResolveRecoveryRanges(store, record.tokens, store.HostPool() != nullptr, true,
-                                         [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
-                                             const auto column = tier == CacheTier::kDevice ? kDevice : host_column;
-                                             for (const auto& root : record.roots[group]) {
-                                                 const auto at = missing(*root, first, end, column, copy);
-                                                 if (at != end) return at;
-                                             }
-                                             return end;
-                                         });
+            return ResolveRecoveryRanges(
+                store, record.tokens, store.HostPool() != nullptr, true,
+                [&](std::size_t group, std::int32_t first, std::int32_t end, RecoveryScan scan) {
+                    const auto column = scan == RecoveryScan::kDevice          ? kDevice
+                                        : scan == RecoveryScan::kWithoutDevice ? kWithoutDevice
+                                                                               : host_column;
+                    for (const auto& root : record.roots[group]) {
+                        const auto at = missing(*root, first, end, column, copy && scan == RecoveryScan::kHost);
+                        if (at != end) return at;
+                    }
+                    return end;
+                });
         };
         Entry result;
         if (resident) {
@@ -261,10 +272,6 @@ struct RecoveryIndex::Impl {
         }
         result.pending = !result.ready && include_pending;
         if (!route) return result;
-        if (resident) {
-            resident->split_tokens = route->split_tokens;
-            resident->device_tail = route->device_tail;
-        }
         const auto add = [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
             if (first >= end) return;
             auto& paths = tier == CacheTier::kDevice ? result.device_paths
@@ -350,26 +357,11 @@ struct RecoveryIndex::Impl {
         FatalCheck(epoch != 0, "recovery mutation epoch overflow");
     }
 
-    // A ready diskless route reads one Device prefix, one Host suffix and
-    // the exact tail on a single tier. A new Device page beyond the first
-    // hole cannot extend that prefix. Removing a copy on the unused tier
-    // cannot change the chosen source. State has independent placement.
     bool NeedsRefresh(const Record& record, const Node& leaf, std::size_t column, bool present) const {
-        const auto& route = record.entry;
-        if (column != kDevice && route.device_ready) return false;
-        if (store.DiskPool() || !route.ready) return true;
-        if (column != kDevice && (present || column == kHostPending)) return false;
-        if (present && route.device_ready) return false;
-        const auto group = leaf.key.last.group_id;
-        if (store.GroupIsState(group)) return true;
-        const auto position = std::int64_t{leaf.first} * store.Geometry()[group].BlockGranularity();
-        const auto page = store.PrefixGranularity();
-        const auto full = record.tokens - record.tokens % page;
-        if (!present) {
-            const bool reads_device = position < record.split_tokens || (position >= full && record.device_tail);
-            return (column == kDevice) == reads_device;
-        }
-        return position >= record.split_tokens && position < std::int64_t{record.split_tokens} + page;
+        if (column == kDevice) return true;
+        if (record.entry.device_ready || leaf.counts[kDevice]) return false;
+        if (!record.entry.ready || store.DiskPool()) return true;
+        return column == kHost && !present;
     }
 
     void Changed(Node& leaf, std::size_t column, bool present) {
@@ -458,49 +450,23 @@ struct RecoveryIndex::PlacementProtection::State {
         value = result ? Coverage::kRequired : Coverage::kUnused;
         return result;
     }
-    // Node bounds represent required blocks only, including sliding windows
-    // and sinks. A complete Host subtree needs no descent.
-    template <typename ReadCounts>
-    static std::int32_t LastMissing(const Impl::Node& node, std::size_t column, const ReadCounts& counts) {
-        const auto count = counts(node)[column];
-        if (count == node.past_end - node.first) return -1;
-        if (!count) return node.past_end - 1;
-        const auto right = LastMissing(*node.right, column, counts);
-        return right >= 0 ? right : LastMissing(*node.left, column, counts);
-    }
+    // Every root covers only blocks required at this boundary (including
+    // sink, window, exact tail and State). Entire mirrored subtrees can leave.
     template <typename ReadCounts>
     void ProtectDevice(const Impl::Record& record, std::size_t column, const ReadCounts& counts) {
-        const auto& store = index.store;
-        const auto page = store.PrefixGranularity();
-        const auto full = record.tokens - record.tokens % page;
-        auto split = std::int64_t{0};
-        bool needs_device_tail = false;
-        for (std::size_t group = 0; group < record.roots.size(); ++group) {
-            const auto& roots = record.roots[group];
-            if (store.GroupIsState(group)) {
-                for (const auto& root : roots)
-                    if (!counts(*root)[column]) AddRoot(*root);
-                continue;
+        const auto visit = [&](auto&& self, const Impl::Node& node) -> void {
+            if (coverage[node.slot] == Coverage::kRequired) return;
+            const auto backed = counts(node)[column];
+            if (backed == node.past_end - node.first) return;
+            if (!backed) {
+                AddRoot(node);
+                return;
             }
-            const auto grain = store.Geometry()[group].BlockGranularity();
-            for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
-                const auto last = LastMissing(**it, column, counts);
-                if (last < 0) continue;
-                const auto end = (std::int64_t{last} + 1) * grain;
-                needs_device_tail |= end > full;
-                split = std::max(split, (end + page - 1) / page * page);
-                break;
-            }
-        }
-        // All groups share one page-aligned split. A missing Host block in
-        // the exact tail forces every group to retain its tail on Device.
-        for (std::size_t group = 0; group < record.roots.size(); ++group) {
-            if (store.GroupIsState(group)) continue;
-            const auto end = needs_device_tail
-                                 ? std::numeric_limits<std::int32_t>::max()
-                                 : static_cast<std::int32_t>(split / store.Geometry()[group].BlockGranularity());
-            for (const auto& root : record.roots[group]) Protect(*root, 0, end);
-        }
+            self(self, *node.left);
+            self(self, *node.right);
+        };
+        for (const auto& group : record.roots)
+            for (const auto& root : group) visit(visit, *root);
     }
     void ProtectHost(const Impl::Record& record) {
         for (const auto& path : record.entry.host_paths) {
@@ -557,28 +523,6 @@ struct RecoveryIndex::View::State {
         if (rejection_epoch == index->epoch) return;
         required_device_keys.clear();
         rejection_epoch = index->epoch;
-    }
-    void RequireDevicePrefix(const Impl::Record& record, const Impl::Node& leaf) {
-        const auto group = leaf.key.last.group_id;
-        if (index->store.GroupIsState(group) || !index->store.Groups()[group].Matcher().IsPrefixClosed()) return;
-        // An earlier missing full-history key forces an at-least-as-long Host
-        // suffix. Failure at this key therefore proves the earlier required
-        // keys cannot leave either, until residency or the survivor set changes.
-        if (required_device_keys.empty()) required_device_keys.reserve(index->leaves.size());
-        std::vector<const Impl::Node*> pending;
-        pending.reserve(record.roots[group].size() + 32);
-        for (const auto& root : record.roots[group]) pending.push_back(root.get());
-        while (!pending.empty()) {
-            const auto* node = pending.back();
-            pending.pop_back();
-            if (node->first > leaf.first) continue;
-            if (node->left) {
-                pending.push_back(node->left.get());
-                pending.push_back(node->right.get());
-            } else {
-                required_device_keys.insert(node->key.last);
-            }
-        }
     }
     const tokenspeed::Counts& Counts(const Impl::Node& node) const {
         const auto found = counts.find(&node);
@@ -740,61 +684,26 @@ bool RecoveryIndex::View::TryRemoveDeviceCopy(const CacheKey& key) {
         for (const auto* node = leaf; node; node = node->parents.size() == 1 ? node->parents.front() : nullptr)
             for (const auto* record : node->watchers)
                 if (At(record->hash).Available()) {
-                    state_->RequireDevicePrefix(*record, *leaf);
+                    state_->required_device_keys.insert(key);
                     return false;
                 }
 
-    std::vector<const Impl::Node*> nodes{leaf};
-    std::unordered_set<const Impl::Node*> ancestors{leaf};
-    for (std::size_t i = 0; i < nodes.size(); ++i)
-        for (const auto* parent : nodes[i]->parents)
-            if (ancestors.insert(parent).second) nodes.push_back(parent);
+    if (!backed) {
+        std::vector<const Impl::Node*> nodes{leaf};
+        std::unordered_set<const Impl::Node*> ancestors{leaf};
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+            for (const auto* parent : nodes[i]->parents)
+                if (ancestors.insert(parent).second) nodes.push_back(parent);
 
-    std::vector<const Impl::Record*> affected;
-    std::unordered_set<const Impl::Record*> seen;
-    std::vector<Entry> routes;
-    // Broad shared ranges and recent consumers are more likely to expose an
-    // incomplete suffix. Check them first; a successful release still checks
-    // every affected route before any overlay mutation.
-    for (auto node_it = nodes.rbegin(); node_it != nodes.rend(); ++node_it) {
-        const auto* node = *node_it;
-        for (auto record_it = node->watchers.rbegin(); record_it != node->watchers.rend(); ++record_it) {
-            const auto* record = *record_it;
-            if (!At(record->hash).Available()) continue;
-            // Every watching point requires this key. No backup means a
-            // definite loss; stop before walking the rest of its consumers.
-            if (!backed) {
-                state_->RequireDevicePrefix(*record, *leaf);
-                return false;
-            }
-            if (!seen.insert(record).second) continue;
-            auto route = state_->index->Resolve(
-                *record, false,
-                [&](const Impl::Node& node, auto first, auto end, auto column, bool copy) {
-                    const auto missing = state_->Missing(node, first, end, column, copy);
-                    // Pretend just this leaf is absent, without modifying counts.
-                    // A same-key Host copy can still fail the legal suffix split.
-                    return column == kDevice && first <= leaf->first && leaf->first < end && ancestors.contains(&node)
-                               ? std::min(missing, leaf->first)
-                               : missing;
-                },
-                [&](const Impl::Node& node) -> const tokenspeed::Counts& { return state_->Counts(node); });
-            if (!route.Available()) {
-                state_->RequireDevicePrefix(*record, *leaf);
-                return false;
-            }
-            affected.push_back(record);
-            routes.push_back(std::move(route));
-        }
+        for (const auto* node : nodes)
+            for (const auto* record : node->watchers)
+                if (At(record->hash).Available()) {
+                    state_->required_device_keys.insert(key);
+                    return false;
+                }
     }
-    // Device removal changes only its own count column. Each shared ancestor
-    // contains this leaf once; Host/Disk unions and unrelated routes stay put.
-    for (const auto* node : nodes) {
-        auto values = state_->Counts(*node);
-        --values[kDevice];
-        state_->SetCounts(*node, values);
-    }
-    for (std::size_t i = 0; i < affected.size(); ++i) state_->SetRoute(affected[i]->hash, std::move(routes[i]));
+    const Change change{key, CacheTier::kDevice, false};
+    Apply({&change, 1});
     return true;
 }
 

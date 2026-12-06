@@ -92,7 +92,7 @@ public:
     class PlacementProtection {
     public:
         PlacementProtection(const RecoveryIndex& index, CacheTier tier);
-        // Protect the minimum Device prefix that keeps each available route
+        // Protect the Device blocks that keep each available route
         // usable, including reserved Host copies and the view's publications.
         explicit PlacementProtection(const View& view);
         ~PlacementProtection();

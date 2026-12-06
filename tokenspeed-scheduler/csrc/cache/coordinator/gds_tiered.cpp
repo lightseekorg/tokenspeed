@@ -463,10 +463,8 @@ private:
                 return (!store_.HostPool() || group.Index().NumEntries(*store_.HostPool()) == 0) &&
                        (!store_.DiskPool() || group.Index().NumEntries(*store_.DiskPool()) == 0);
             });
-        // The last missing Host block fixes one minimum Device split across all
-        // groups. Protection visits just the required window, sink and tail
-        // blocks. Removing keys beyond that split leaves a legal route jointly.
-        // Publications and reservations must use the current overlay's counts.
+        // A diskless batch can drop each Device copy backed by the current
+        // Host overlay while retaining the last copy of every required key.
         std::optional<RecoveryIndex::PlacementProtection> overlay;
         if (protection && required_device.empty()) overlay.emplace(work_.view);
         std::vector<RecoveryIndex::View::Change> changes;

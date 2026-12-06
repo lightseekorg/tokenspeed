@@ -472,11 +472,11 @@ TEST(BoundaryTreeTest, DuplicatePreflightPrunesPendingAndIncompletePrefixesAcros
     kv["other"][0].SetPaired(true);
     EXPECT_TRUE(tree.HasHostKvDuplicateCandidate()) << "another root is not covered";
     kv["other"][1].reset();
-    EXPECT_FALSE(tree.HasHostKvDuplicateCandidate()) << "a page the Device no longer holds whole backs nothing";
+    EXPECT_TRUE(tree.HasHostKvDuplicateCandidate()) << "the paired block remains readable on Device";
     root_store.reset();
     EXPECT_TRUE(tree.HasHostKvDuplicateCandidate());
     kv["root"][1].reset();
-    EXPECT_FALSE(tree.HasHostKvDuplicateCandidate()) << "the Device gap also covers the descendant";
+    EXPECT_TRUE(tree.HasHostKvDuplicateCandidate()) << "the descendant has its own Device copy";
     kv["root"][1] = tree.HoldEntry(ContentHash{"root"}, kDeviceKv);
     EXPECT_TRUE(tree.HasHostKvDuplicateCandidate());
 

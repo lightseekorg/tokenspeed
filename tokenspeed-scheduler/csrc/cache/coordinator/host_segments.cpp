@@ -48,16 +48,10 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
     }
     std::pmr::monotonic_buffer_resource scratch;
     std::int64_t lookback_tokens = 0;
-    // The leading tokens whose pages hold some group's sink blocks.
-    std::int64_t sink_span_tokens = 0;
     std::vector<std::size_t> closed_groups;
     for (std::size_t i = 0; i < store.Groups().size(); ++i) {
         if (store.Groups()[i].Matcher().IsPrefixClosed()) {
             closed_groups.push_back(i);
-        }
-        if (const std::int32_t sink_blocks = store.Groups()[i].Allocator().KeptHeadBlocks(); sink_blocks > 0) {
-            sink_span_tokens = std::max(
-                sink_span_tokens, static_cast<std::int64_t>(sink_blocks) * store.Geometry()[i].BlockGranularity());
         }
         if (!store.GroupIsReplayable(i) && !store.GroupIsState(i) && !store.Groups()[i].Matcher().IsPrefixClosed()) {
             lookback_tokens = std::max(lookback_tokens,
@@ -67,82 +61,27 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
     }
     std::vector<const BoundaryTree::Node*> ancestors;
     std::vector<const BoundaryTree::Node*> pending;
-    std::pmr::unordered_map<const BoundaryTree::Node*, std::int32_t> device_window_splits{&scratch};
-    const auto device_window_split = [&](const BoundaryTree::Node& boundary) {
-        const auto found = device_window_splits.find(&boundary);
-        if (found != device_window_splits.end()) {
-            return found->second;
-        }
-        // Match the Host-suffix split: only a missing Device window block
-        // below the full-page frontier forces closed KV onto the Host.
-        // Several duplicate pages can depend on the same checkpoint window.
-        std::int32_t split = boundary.boundary_tokens - boundary.tail_tokens;
-        const BoundaryTree::Node* page = boundary.tail_tokens > 0 ? boundary.parent : &boundary;
-        const std::int64_t first_window_token = std::max<std::int64_t>(0, boundary.boundary_tokens - lookback_tokens);
-        while (page != nullptr && page->boundary_tokens > first_window_token) {
-            const std::int32_t page_start = page->boundary_tokens - store.PrefixGranularity();
-            store.ForEachBoundaryKey(
-                CacheKey{.content_hash = page->hash}, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& key) {
-                    if (store.GroupIsState(i) || store.Groups()[i].Matcher().IsPrefixClosed()) {
-                        return;
-                    }
-                    const std::int32_t block = page_start / store.Geometry()[i].BlockGranularity() + key.page_offset;
-                    const CacheStore::BlockRange window =
-                        store.SlidingWindowBlocks(static_cast<std::int32_t>(i), boundary.boundary_tokens);
-                    if (block >= window.first && block < window.past_end &&
-                        !store.Groups()[i].Index().Contains(store.DevicePool(), key)) {
-                        split = std::min(split, page_start);
-                    }
-                });
-            page = page->parent;
-        }
-        device_window_splits.emplace(&boundary, split);
-        return split;
-    };
-    // Whether the Device holds every sink block keyed under this page. A
-    // missing one lowers the Host-suffix split of every boundary above the
-    // page to it, so the Host KV from there on is no duplicate.
-    const auto device_holds_sink_blocks = [&](const BoundaryTree::Node& page) {
-        const std::int32_t page_start = page.boundary_tokens - store.PrefixGranularity();
-        bool held = true;
-        store.ForEachBoundaryKey(
-            CacheKey{.content_hash = page.hash}, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& key) {
-                const std::int32_t sink_blocks = store.Groups()[i].Allocator().KeptHeadBlocks();
-                if (sink_blocks == 0) {
-                    return;
-                }
-                const std::int32_t block = page_start / store.Geometry()[i].BlockGranularity() + key.page_offset;
-                held = held && (block >= sink_blocks || store.Groups()[i].Index().Contains(store.DevicePool(), key));
-            });
-        return held;
-    };
-    // Only a complete Device prefix with no store on its way to the Host at or
-    // above it can replace a Host copy: every page from the root down is whole
-    // on the Device, sink blocks included, and continues its parent. Candidate
-    // chains share ancestors, so each answer is kept for the rest of this
-    // scan, while entries, stores and links cannot change.
-    std::pmr::unordered_map<const BoundaryTree::Node*, bool> device_prefix_backed{&scratch};
-    const auto device_prefix_backs = [&](const BoundaryTree::Node& node) {
+    // A same-key readable Device copy can supply this slot, even when its
+    // neighbors are Host-only. Keep in-flight store chains protected.
+    std::pmr::unordered_map<const BoundaryTree::Node*, bool> settled_chains{&scratch};
+    const auto chain_settled = [&](const BoundaryTree::Node& node) {
         ancestors.clear();
         const BoundaryTree::Node* ancestor = &node;
         bool backed = true;
         while (ancestor != nullptr) {
-            if (const auto known = device_prefix_backed.find(ancestor); known != device_prefix_backed.end()) {
+            if (const auto known = settled_chains.find(ancestor); known != settled_chains.end()) {
                 backed = known->second;
                 break;
             }
             ancestors.push_back(ancestor);
-            if (ancestor->PendingHostStores() > 0 || !store.Boundaries().DeviceKvPageExtendsPrefix(*ancestor) ||
-                (ancestor->tail_tokens == 0 &&
-                 ancestor->boundary_tokens - store.PrefixGranularity() < sink_span_tokens &&
-                 !device_holds_sink_blocks(*ancestor))) {
+            if (ancestor->PendingHostStores() > 0) {
                 backed = false;
                 break;
             }
             ancestor = ancestor->parent;
         }
         for (const BoundaryTree::Node* visited : ancestors) {
-            device_prefix_backed.emplace(visited, backed);
+            settled_chains.emplace(visited, backed);
         }
         return backed;
     };
@@ -155,7 +94,7 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
         if (!inserted) {
             return entry->second;
         }
-        if (!device_prefix_backs(node)) {
+        if (!chain_settled(node)) {
             return false;
         }
         // A checkpoint can need this page only within its lookback distance.
@@ -168,10 +107,7 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
             while (!pending.empty()) {
                 const BoundaryTree::Node& boundary = *pending.back();
                 pending.pop_back();
-                if (boundary.PendingHostStores() > 0 ||
-                    ((store.NumStateGroups() == 0 || boundary.HasCheckpoint(BoundaryTree::kDevice) ||
-                      boundary.HasCheckpoint(BoundaryTree::kHost)) &&
-                     device_window_split(boundary) < node.boundary_tokens)) {
+                if (boundary.PendingHostStores() > 0) {
                     return false;
                 }
                 for (const BoundaryTree::Node* child = boundary.first_child; child != nullptr;

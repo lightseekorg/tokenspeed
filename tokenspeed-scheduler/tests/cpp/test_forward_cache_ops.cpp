@@ -1188,7 +1188,8 @@ TEST(BlockTablePageIdsExport, AHostExtensionExportsItsDeviceDestinations) {
     host_blocks.emplace_back();
     std::vector<BlockTransfer> loads;
 
-    allocator.AppendHostExtension(device, table, std::move(host_blocks), loads, /*tail_available_tokens=*/0);
+    allocator.InstallHostHits(device, table, table.NumBlocks(), std::move(host_blocks), loads,
+                              /*tail_available_tokens=*/0);
 
     ASSERT_EQ(loads.size(), 1u);
     EXPECT_EQ(allocator.BlockTablePageIds(table),

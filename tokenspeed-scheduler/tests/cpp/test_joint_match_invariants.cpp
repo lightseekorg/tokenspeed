@@ -371,7 +371,8 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
             };
             const std::int32_t device_kv = device_pages * kP;  // L
             std::int32_t host_pages = device_pages;
-            while (host_pages < kPages && present[kHost][static_cast<std::size_t>(host_pages)][0]) {
+            while (host_pages < kPages && (present[kHost][static_cast<std::size_t>(host_pages)][0] ||
+                                           present[kDevice][static_cast<std::size_t>(host_pages)][0])) {
                 ++host_pages;
             }
             const std::int32_t host_kv = host_pages * kP;  // C
@@ -397,7 +398,7 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
             }
             for (std::size_t t = 0; t < kNumTails; ++t) {
                 const std::size_t row = kFirstTailRow + t;
-                const bool kv_tail_on_device = tail_page_tokens <= device_kv && present[kDevice][row][0];
+                const bool kv_tail_on_device = present[kDevice][row][0];
                 if (hinted[t] && tail_boundary[t] > device_hit && tail_page_tokens <= host_kv &&
                     (kv_tail_on_device || present[kHost][row][0]) && checkpoints_anywhere(row)) {
                     best = std::max(best, tail_boundary[t]);
@@ -433,7 +434,7 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
                 }
                 const auto slot = std::ranges::find(tables[0].Blocks(), load.destination) - tables[0].Blocks().begin();
                 if (slot < hit_pages) {
-                    EXPECT_GE(slot * kP, device_kv) << "round " << round << ": a Device KV page was loaded";
+                    EXPECT_FALSE(present[kDevice][slot][0]) << "round " << round << ": a Device KV page was loaded";
                 }
             }
             std::size_t missing_on_device = 0;

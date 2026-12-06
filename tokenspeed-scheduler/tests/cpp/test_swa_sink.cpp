@@ -231,7 +231,7 @@ TEST(SwaSink, HostOnlyMatchLoadsHeadAndWindow) {
     coordinator.Free(tables);
 }
 
-TEST(SwaSink, MixedHostHitUsesTheOrdinarySuffixSplit) {
+TEST(SwaSink, MixedHostHitLoadsOnlyMissingSinkAndWindowBlocks) {
     for (const bool sink_on_device : {false, true}) {
         SCOPED_TRACE(sink_on_device);
         BlockPool pool(32, {1, 1});
@@ -268,7 +268,7 @@ TEST(SwaSink, MixedHostHitUsesTheOrdinarySuffixSplit) {
         auto admitted = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
                                           /*cache_group_id=*/{});
         ASSERT_TRUE(admitted);
-        EXPECT_EQ(admitted->load_pairs.size(), sink_on_device ? 4 : 9);
+        EXPECT_EQ(admitted->load_pairs.size(), sink_on_device ? 2 : 3);
         EXPECT_TRUE(tables[1].Blocks()[0]);
         EXPECT_FALSE(tables[1].Blocks()[1]);
         coordinator.Free(tables);

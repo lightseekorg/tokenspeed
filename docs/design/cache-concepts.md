@@ -1447,33 +1447,17 @@ Its responsibilities:
   `[T − W + 1, T)` the first query after `T` attends --
   `CacheStore::SlidingWindowBlocks`, one block more than behind a
   page-aligned boundary when the window's first row falls inside a block;
-  the tail's blocks below that window stay holes). The Host tier extends
-  the Device under the **Host-suffix rule**
-  (`PrefixProber::ProbeHostSuffix`): a hit at `T = p + t` takes the
-  Device's KV pages below a split `F` -- the Device's prefix-closed KV coverage `L` in
-  full pages, or `p` when lower, lowered further to the page of the first
-  block a sliding group's window behind `T` needs and the Device lacks,
-  even when no Device window can resume on its own --
-  the Host's KV pages `[F, p)`, the KV tail whole from one tier (the
-  Device's only when `F == p`), and each State group's checkpoint at `T`
-  from the Device when it holds it, else from the Host. So Device KV plus a
-  Host checkpoint resumes -- a checkpoint on the Device's last full page, or
-  a shorter one under longer Device KV -- and a Host hit never reloads KV
-  the Device holds below the split. (A sliding window that lowers the split
-  does load the pages `[F, min(L, p))` from the Host though the Device holds
-  them: the split is one page for every KV group.) Boundaries are tried
-  longest first above the Device-only hit, longer tails in its page
-  included; a gap stops a tier's run, so a hit is always one
-  contiguous Device prefix plus one Host suffix (KV interleaved
-  Device/Host/Device is not stitched together). `PrefixProbe::device` then
-  holds the Device part (`full_page_tokens == F`, a Device KV tail and the
-  Device's checkpoints), `PrefixProbe::host` the Host part from `F` on (a
-  State group's hits count from page 0 on both tiers, since a Host
-  checkpoint may sit on the Device's last page); when the Device alone
-  resumes furthest the Host tier mirrors its boundary and claims nothing.
-  Without KV groups the Host-suffix split is zero: State-only hits claim
-  the actual checkpoints, never an implicit Device prefix. This also lets
-  an empty-Device shared L2 pool pin Host checkpoints through the same probe.
+  the tail's blocks below that window stay holes). A joint prefix hit chooses a
+  source for each required logical slot. A readable Device block wins, followed
+  by Host. Full history stops at the first slot absent from both tiers. The
+  boundary must also supply its exact State in each group, its partial tail,
+  and the active sliding window and sink. State-only hits use their checkpoints.
+  A Device-only probe supplies the lower bound. Longer candidates use prepared
+  keys, and each selected source run carries its logical position. Host masks
+  start at the first full page requiring a Host KV source. Device masks use
+  absolute offsets and may cover later pages. Admission protects both sets of
+  sources and charges only the Host destinations plus ordinary growth and private
+  writable tail blocks. It installs each block in its logical slot.
   The probe records the longest usable KV boundary even when its State is
   missing, since admission uses that reach for the junction cut; with a
   State group the reach is at least the prefix-closed groups' coverage (on
@@ -3800,9 +3784,10 @@ distinct causes, and precise demotion results identify the keys and tiers
 actually changed. They do not introduce a second event queue or allocator.
 
 Recovery availability counters update with the index and are sampled in O(1).
-A committed admission, eviction or Host write ACK applies each physical residency change immediately. Within the operation, checkpoints affected by multiple keys resolve once before a route observation or the end of the batch. Registration, removal, and a Disk loss flush pending routes so lifetime and loss attribution retain their event order. Diskless Host paths can represent an entire contiguous range with its endpoints. A ready diskless point stores its page split and exact-tail tier. Removing an unused copy or restoring a later Device page while an earlier hole remains updates the range counts without resolving an identical route. A repair in the first missing page recomputes the split across groups. A Host-warm admission registers its contiguous full-page Device extension in one publication so the split advances once for the restored span.
-Metrics distinguish Host-loaded KV suffix tokens from the additional resume
-tokens supplied by Host State. Neither is a historical-compute missed-token
+A committed admission, eviction or Host write ACK applies each physical residency change immediately. Within the operation, checkpoints affected by multiple keys resolve once before a route observation or the end of the batch. Registration, removal, and a Disk loss flush pending routes so lifetime and loss attribution retain their event order. Diskless Host paths can represent an entire contiguous range with its endpoints. One ready point can contain several Device and Host runs. A residency change
+updates the watched ranges and their preferred sources. Metrics count token
+positions that require a Host KV block once across relevant groups and track
+the additional resume tokens supplied by Host State. Neither is a historical-compute missed-token
 oracle. Selection time counts committed plans; failed attempts leave retention
 statistics unchanged.
 
@@ -3845,40 +3830,23 @@ shared ancestors and affected cached routes. Planners share immutable path coord
 while the registered leaf topology is unchanged. Adding or retiring a leaf
 invalidates the cached coordinates. A publication preview with new leaves owns
 its expanded layout until the trial ends. Each plan evaluates current residency,
-held pages, capacity and checkpoint scores independently. Under diskless write-through pressure,
-each available checkpoint needs Device blocks up to its last missing Host
-block, rounded up to the common prefix page. A missing Host tail requires the
-whole tail on Device. State groups protect their own checkpoint copy, and
-sliding groups cover only the window and sink. Compute this union from the
-admission overlay, including pending Host copies when testing availability.
-Ordered removals outside the union can update the affected routes in one batch. Destroy registrations before
-cache groups so callbacks cannot query destroyed matchers. LRU does not
-register ranges. Matching and planning share the exact-boundary resolver:
-one Device-prefix/Host-suffix split, whole tails on one tier, independent
-State groups and required windows. Arbitrary per-key tier unions are invalid.
-
-The Host-suffix probe asks the range resolver only for its split and tail tier.
-It reuses prepared full-page keys and the Device and Host runs already proved
-for closed groups. If a window moves the split earlier, its Host prefix gap
-is still checked, as are exact-tail slots and pending Host keys.
+held pages, capacity and checkpoint scores independently. Under diskless write-through pressure, the range counts identify the required
+keys with no backup in the plan's view. A subtree fully backed on Host can
+release its Device copies together. Every group checks its exact required
+slots at the same checkpoint. The probe can read a key after publication
+or successful transfer. The eviction planner can additionally account for
+guaranteed Host reservations while the source remains held. Registration
+lifetime ends before the cache groups that own the indexes. LRU uses the same
+joint matcher without maintaining the GDS recovery range index.
 
 When a diskless Device plan cannot migrate, it checks pinned and protected
 Host State at each point. It fetches eligible Host victims from the chosen
 unit's exclusive Host paths and State only if the plan drops that point.
-The Host suffix probe retains validated location hints for admission when
-the matched floor agrees with the chosen split.
-
-For a diskless write-through Device placement without a publication preview
-or pending Host writes, a plan-local protection snapshot exposes the Device
-ranges required by the currently available recovery routes. The planner maps
-those ranges to its candidate layout once and uses the mask while scanning
-capacity candidates, instead of resolving every proposed removal separately.
-Candidates outside the indexed ranges, including State where no KV position
-exists, retain the direct protection check. Publication previews and pending
-writes keep the per-removal route validation because their prospective routes
-are not represented by the snapshot. This mask is read-only and belongs to
-one planning attempt. It does not change candidate order, commit boundaries,
-Host funding, or logical-loss ranking.
+A plan-local protection mask covers the committed state or the prospective
+overlay when publication and pending writes are present. Candidate selection
+respects held blocks, placement buckets and the current plan's capacity.
+A successful batch applies the selected residency changes and updates watches
+once per affected point.
 
 The recovery range index points at nodes owned by the range DAG. Each node
 removes its index entry on destruction. Active ranges have reusable slot IDs
@@ -3934,26 +3902,11 @@ and cleaning retain both tiers' candidates and held checks. This changes the
 metadata prepared by the same planner, not its placement or retention rules.
 
 Device pressure first tries eligible copy-only releases across the candidate
-census before migration or logical loss. Each release must preserve complete
-routes, including the single Device-prefix/Host-suffix split; a same-key Host
-copy does not prove safety. This pass creates no Host demand and advances no
-watermark. It checks only routes watching the candidate's leaf, stops at the
-first broken route, and changes the shadow only after every affected route
-passes. Required keys without backups fail before route resolution. One
-physical capacity shadow tracks relief incrementally; trials neither clone
-the growing plan nor scan unrelated checkpoints. LRU and no-pressure admission
-are unchanged.
-
-Failed full-history releases also prove a required Device prefix for their
-available consumer: a missing earlier key would require an at-least-as-long
-Host suffix, so it cannot be safer. A view remembers only those rejected keys,
-and never infers this ordering for State or sliding-window groups. Successful
-copy releases preserve the consumer and can reuse that proof; an overlay
-update, transaction retirement or resident index change invalidates it.
-The proof expires with the view. Eligible releases still validate every
-affected recovery result before changing residency. Checking broad shared
-ranges and recent consumers first exposes incomplete suffixes sooner without
-changing the accepted placements.
+census before migration or logical loss. A batch preserves each available route by protecting its last required copy.
+The trial view can memoize the rejection of the exact key until a residency
+or transaction change. A neighboring key can have a different backup.
+Copy-only relief advances neither watermark. The physical capacity shadow
+keeps the actual bucket and parent relief for the chosen candidates.
 
 Remaining preservation trials may reserve Host capacity. Failure to preserve
 cache content is not itself an admission failure or fresh rejection: the
@@ -4005,17 +3958,11 @@ Sources stay pinned until ACK; pending copies cannot supply Device capacity.
 After ACK, Device duplicate removal can use the legal Host route. Under
 diskless write-through pressure the planner first tries the physical candidate
 order up to the requested group/bucket capacity. It checks the whole mirrored
-cut in one recovery overlay. Device placement can switch a point to a legal
-Host suffix. Optional Host placement requires all selected routes to remain
-identical. Diskless optional single-row publication can select unused Host copies
-with one iterator across rows, preserve other buckets after a refusal, and
-restore excess tentative victims against the final accepted demand. If the first candidates include a required copy, aligned recovery
-ranges identify the Device prefix through the last missing Host page, or the
-currently selected Host paths. State availability and the exact tail are
-checked across groups. The planner can skip protected copies and check another
-physical cut before building global ownership. With full-history pages and
-State only, a diskless placement without pending copies or a preview can apply
-the safe suffix releases in depth order as one batch. When placement still
+cut in one recovery overlay. Device placement may move individual source runs onto Host.
+Optional Host placement preserves all selected routes. It can select resources
+for several rows in one iteration and restore tentative victims beyond the
+accepted demand. A diskless Device batch can release any candidate whose
+removal preserves each required logical slot in its overlay. When placement still
 needs logical loss, full logical planning starts with the
 original placement. A fully Device-resident route needs no re-resolution on
 Host publication, although the range counts still record every mirror. This mode
@@ -4029,7 +3976,7 @@ stores. Explicit peer handoff keeps its no-write-back disposition and access
 epoch race checks. Imports hold metadata through their owning transfer;
 metadata alone makes no recovery point readable.
 
-Disk is a source for the existing logical Host suffix, not a third GDS domain.
+Disk can back individual missing Host keys through the existing prefetch protocol.
 The range index tracks published Disk residency and distinguishes a ready
 memory route from one requiring prefetch. Read cost is the explicit per-block
 fixed cost plus the aligned Host block bytes times the byte coefficient;
