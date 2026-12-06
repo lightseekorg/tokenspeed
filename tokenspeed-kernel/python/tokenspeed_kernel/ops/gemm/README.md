@@ -133,8 +133,11 @@ Callers that publish directly into a collective buffer pass that buffer as
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at
 load. Activations stay 16-bit, so the only roundings past the weight's are
 the FP32 sums' and the output's. The `("gemm", "mv_fp8_weight")` operation
-takes up to `MV_FP8_WEIGHT_MAX_M` rows a launch, larger calls run in chunks of
-that many, and the Torch reference upcasts the weight a chunk at a time.
+takes up to `MV_FP8_WEIGHT_MAX_M` (64) rows a selection, larger calls run in
+chunks of that many, and the Torch reference upcasts the weight a chunk at a
+time. A registered kernel may split its rows further (the gfx950 GEMV
+launches 32 at a time); kernels that need 16-byte aligned operands or output
+declare the alignment traits, and an offset view selects the next match.
 
 `mv_weightless_rmsnorm_gated_sigmoid` normalizes, gates and projects one row
 through the `("gemm", "mv_weightless_rmsnorm_gated_sigmoid")` operation. A
@@ -346,9 +349,12 @@ would only add a launch and a rounding. The result is the weight-only FP8
 product (more precise than the W8A8 one, not bit-identical to it); a decode
 row and a prefill row of the same token can therefore differ in the last
 bits, as they already can between any two GEMMs. Past those rows, the skinny
-FP8 GEMM, the Triton row-wise GEMM or, for prefill rows of the measured
-shapes, the Gluon per-channel GEMM (`gluon_mm_fp8_channel_gfx950`) run on the
-quantized rows. The AMD ops README documents these kernels and their shapes.
+FP8 GEMM (the Qwen3.8 and Muse Spark shapes at 17-128 rows, Qwen4-35B-A3B's
+four TP1 projections at 1-128 rows, on rows quantized per token as before:
+one more launch, the same activation rounding), the Triton row-wise GEMM or,
+for prefill rows of the measured shapes, the Gluon per-channel GEMM
+(`gluon_mm_fp8_channel_gfx950`) run on the quantized rows. The AMD ops
+README documents these kernels and their shapes.
 
 ## Startup tuning coverage
 
