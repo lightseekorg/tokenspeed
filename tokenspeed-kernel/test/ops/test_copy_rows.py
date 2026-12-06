@@ -18,12 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``copy_rows`` and ``scatter_rows``: row copies into strided destinations
-and scattered slots, as ``copy_`` and ``index_put_`` + ``index_fill_``."""
+"""``copy_rows``, ``scatter_rows`` and ``gather_rows``: row copies into
+strided destinations, scattered slots and gathered rows, as ``copy_``,
+``index_put_`` + ``index_fill_`` and ``index_select`` + ``clamp_``."""
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.copy.triton import copy_rows, scatter_rows
+from tokenspeed_kernel.ops.copy.triton import copy_rows, gather_rows, scatter_rows
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -112,3 +113,33 @@ def test_scatter_rows_takes_the_indexing_ops_where_it_does_not_fit():
     scatter_rows(dst, index, torch.tensor([[5]], device="cuda"), flags=flags)
     assert dst.tolist() == [[0, 0, 0], [0, 0, 0], [5, 5, 5], [0, 0, 0]]
     assert flags.tolist() == [False, False, True, False]
+
+
+@pytest.mark.parametrize(
+    "slots,rows,cols,dtype,clamp",
+    [
+        (1, 1, 1, torch.int32, (0, 127)),
+        (9, 1, 1, torch.int32, (0, 127)),
+        (9, 4, 8, torch.int32, (0, 163839)),
+        (257, 33, 16, torch.int64, (0, 127)),
+        (9, 4, 2500, torch.int32, None),
+        (9, 4, 8, torch.int32, (5, 5)),
+    ],
+)
+def test_gather_rows_is_index_select_then_clamp(slots, rows, cols, dtype, clamp):
+    gen = torch.Generator(device="cuda").manual_seed(slots * 100 + rows + cols)
+    src = torch.randint(
+        -400000, 400000, (slots, cols), generator=gen, device="cuda"
+    ).to(dtype)
+    index = torch.randint(0, slots, (rows,), generator=gen, device="cuda")
+    expected = torch.empty((rows, cols), dtype=dtype, device="cuda")
+    torch.index_select(src, 0, index, out=expected)
+    if clamp is not None:
+        expected.clamp_(*clamp)
+    # Rows of a wider buffer, as the input ids sit.
+    out = torch.full((rows * cols + 7,), 1, dtype=dtype, device="cuda")
+
+    gather_rows(out[: rows * cols].view(rows, cols), src, index, clamp=clamp)
+
+    assert torch.equal(out[: rows * cols].view(rows, cols), expected)
+    assert out[rows * cols :].tolist() == [1] * 7

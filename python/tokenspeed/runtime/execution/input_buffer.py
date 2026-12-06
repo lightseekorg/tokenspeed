@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from tokenspeed_kernel.ops.copy.triton import gather_rows
 from tokenspeed_kernel.ops.metadata import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
@@ -659,6 +660,8 @@ class InputBuffers:
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
+        # The defensive input-id clamp, when a decode gather already applied it.
+        clamp = None
 
         def write_decode_input_ids(
             decode_req_pool_indices: torch.Tensor,
@@ -762,11 +765,15 @@ class InputBuffers:
                     "decode forward",
                 )
             width = runtime_states.future_input_map.shape[1]
-            torch.index_select(
+            # Without n-gram buffers nothing reads the raw ids before the
+            # defensive clamp below, so the gather applies it.
+            if self.ngram_previous_tokens_buf is None:
+                clamp = (0, runtime_states.input_vocab_size - 1)
+            gather_rows(
+                self.input_ids_buf[:total_tokens].view(-1, width),
                 runtime_states.future_input_map,
-                0,
                 req_pool_indices_device,
-                out=self.input_ids_buf[:total_tokens].view(-1, width),
+                clamp=clamp,
             )
 
         width = runtime_states.future_input_map.shape[1]
@@ -795,7 +802,8 @@ class InputBuffers:
         # substituted in-vocab by construction.
         vocab_size = runtime_states.input_vocab_size
         self.fill_ngram_inputs(ngram_inputs, total_tokens, runtime_states, forward_op)
-        self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
+        if clamp is None:
+            self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""
