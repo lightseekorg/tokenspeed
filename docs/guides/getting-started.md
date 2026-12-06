@@ -45,11 +45,17 @@ On a CUDA 13 GPU host, in an activated Python 3.11–3.13 environment:
 python -m pip install --upgrade tokenspeed --extra-index-url https://lightseek.org/whl/nightly
 ```
 
-Each TokenSpeed nightly uses a `.postYYYYMMDD` version and depends on the exact
-same-date `tokenspeed-kernel` nightly. To select a particular date, for example:
+Nightly packages use `.postYYYYMMDD` versions. To select a particular date,
+explicitly pin `tokenspeed`, `tokenspeed-kernel`, and `tokenspeed-engine` in the
+same installation command. This keeps all three packages on the selected date
+when newer nightlies are available. This example selects December 5, 2026:
 
 ```bash
-python -m pip install "tokenspeed==0.1.0.post20260930" --extra-index-url https://lightseek.org/whl/nightly
+python -m pip install \
+  "tokenspeed==0.1.1.post20261205" \
+  "tokenspeed-kernel==0.1.5.post20261205" \
+  "tokenspeed-engine==0.1.1.post20261205" \
+  --extra-index-url https://lightseek.org/whl/nightly
 ```
 
 For ROCm 7.2 on Linux x86_64, first install ROCm PyTorch in a fresh Python
@@ -69,9 +75,11 @@ link the same pure-Python TokenSpeed wheel. Do not configure both the CUDA and
 ROCm nightly indexes at once: kernel wheels have the same version but
 different backend dependencies. Preinstalling ROCm PyTorch matters because
 pip's extra index does not take priority over PyPI when selecting
-dependencies. You can pin `tokenspeed==0.1.1.postYYYYMMDD` once that date is
-present in both ROCm nightly package indexes. When upgrading, avoid
-accidentally choosing a newer CUDA-only PyPI release.
+dependencies. For a dated ROCm installation, pin `tokenspeed`,
+`tokenspeed-kernel`, and `tokenspeed-engine` as above, but use
+`https://lightseek.org/whl/nightly/rocm7.2` as the extra index once all three
+versions are available there. When upgrading, avoid accidentally choosing a
+newer CUDA-only PyPI release.
 
 The **Publish nightly** workflow is the single nightly entry point. It runs
 daily at 01:00 UTC, or manually from `main`. It publishes, in order,
