@@ -261,6 +261,40 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     assert ib.fresh_execution_slots().numel() == 0
 
 
+def test_decode_rows_take_their_slots_lengths_and_cache_starts(buffers):
+    """A decode round writes each request's slots, input length, seq len and
+    positions over whatever the buffers held, and scrubs the tails."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    for rid in ("a", "b", "c"):
+        _submit(scheduler, rid, [300, 301, 302, 303])
+    _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 0 and len(op.request_ids) == 3
+    slots = list(op.request_pool_indices)
+    starts = [11, 4, 29]
+    for slot, start in zip(slots, starts):
+        runtime.valid_cache_lengths[slot] = start
+    for buf in (
+        ib.req_pool_indices_buf,
+        ib.state_write_req_pool_indices_buf,
+        ib.input_lengths_buf,
+        ib.seq_lens_buf,
+        ib.positions_buf,
+    ):
+        buf.fill_(-7)
+    total = _fill(ib, runtime, op)
+    assert total == 3 and list(op.input_lengths) == [1, 1, 1]
+
+    assert ib.req_pool_indices_buf.tolist() == slots + [0] * (MAX_BS - 3)
+    assert ib.state_write_req_pool_indices_buf.tolist() == slots + [PAD_POOL] * (
+        MAX_BS - 3
+    )
+    assert ib.input_lengths_buf.tolist() == [1] * 3 + [0] * (MAX_TOKENS - 3)
+    assert ib.seq_lens_buf.tolist() == [s + 1 for s in starts] + [1] * (MAX_BS - 3)
+    assert ib.positions_buf.tolist() == starts + [0] * (MAX_TOKENS - 3)
+
+
 def test_decode_inputs_take_their_rows_clamped_into_the_vocab(buffers):
     """A decode round gathers each request's next-input row from
     future_input_map and clamps it into the embedding's range, a stale or

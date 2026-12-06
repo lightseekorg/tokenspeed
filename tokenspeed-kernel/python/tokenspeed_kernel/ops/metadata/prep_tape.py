@@ -126,8 +126,10 @@ class PrepTape:
         self._stage_extents: int | tuple[int, ...] = 0
         self._regs_dev = torch.zeros(32, dtype=torch.int64, device=self._device)
         # Sticky register values live here; the host block the async copy reads
-        # from is allocated per run (see run()).
+        # from is allocated per upload (see run()).
         self._regs_host = torch.zeros(32, dtype=torch.int64)
+        # The values _regs_dev holds, as the last upload left them.
+        self._regs_values = [0] * 32
 
     # -- recording ---------------------------------------------------------
 
@@ -296,8 +298,9 @@ class PrepTape:
     def run(self, regs: dict) -> None:
         """Execute the tape with this step's register values.
 
-        Uses one pinned write and async H2D upload. Operations in a stage run
-        in one parallel kernel launch; explicit barriers add ordered launches.
+        Uses one pinned write and async H2D upload, skipped when the registers
+        hold the values given already. Operations in a stage run in one
+        parallel kernel launch; explicit barriers add ordered launches.
 
         The staging block is allocated per call and never reused directly. A
         caller dispatches step N+1 before step N commits, so a persistent
@@ -311,9 +314,15 @@ class PrepTape:
 
         if self._descs is None:
             raise RuntimeError("finalize() the tape before run()")
+        changed = False
         for k, v in regs.items():
-            self._regs_host[int(k)] = v.data_ptr() if isinstance(v, torch.Tensor) else v
-        staging = torch.empty(32, dtype=torch.int64, pin_memory=True)
-        staging.copy_(self._regs_host)
-        self._regs_dev.copy_(staging, non_blocking=True)
+            value = v.data_ptr() if isinstance(v, torch.Tensor) else v
+            if self._regs_values[int(k)] != value:
+                self._regs_values[int(k)] = value
+                self._regs_host[int(k)] = value
+                changed = True
+        if changed:
+            staging = torch.empty(32, dtype=torch.int64, pin_memory=True)
+            staging.copy_(self._regs_host)
+            self._regs_dev.copy_(staging, non_blocking=True)
         run_tape(self._descs, self._regs_dev, self._stage_extents)

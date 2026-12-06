@@ -231,6 +231,30 @@ def test_stage_extents_size_each_launch():
     assert (wide[4:] == 2).all() and (wide[:4] == 0).all()
 
 
+def test_runs_with_the_registers_already_uploaded_skip_the_upload(monkeypatch):
+    """A run whose registers hold the given values reads them without a copy."""
+    dst = torch.zeros(64, dtype=torch.int32, device="cuda")
+    tape = PrepTape("cuda")
+    tape.filltail(dst, live=Reg.BS, total=64, value=Reg.USER0)
+    tape.finalize()
+    uploads = []
+    empty = torch.empty
+
+    def counting_empty(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            uploads.append(args)
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", counting_empty)
+    steps = [(5, 9), (5, 9), (5, 4), (7, 4), (7, 4), (0, 0), (0, 0)]
+    for bs, value in steps:
+        dst.fill_(-1)
+        tape.run({Reg.BS: bs, Reg.USER0: value})
+        torch.cuda.synchronize()
+        assert dst.tolist() == [-1] * bs + [value] * (64 - bs), (bs, value)
+    assert len(uploads) == 4
+
+
 def test_filltail_rejects_a_width_it_cannot_address():
     tape = PrepTape("cuda")
     with pytest.raises(TypeError):
