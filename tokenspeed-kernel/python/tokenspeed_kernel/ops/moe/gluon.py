@@ -3290,7 +3290,7 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
         """Route by softmax top-k and apply SiLU experts with dynamic MXFP4
         activations and MXFP4 weights.
 

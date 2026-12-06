@@ -3139,7 +3139,7 @@ program (no handoff) was slower: about a microsecond per pass of rows, 5.7 to
 
 Selection: `moe_plan(routing_method="softmax_topk")` (the layer states its
 router) selects `gluon_mxfp4_a4w4_routed_moe_apply_gfx950`
-(priority `SPECIALIZED + 1`, `routing_mode="kernel_routing"`). A kernel that
+(priority `SPECIALIZED + 2`, `routing_mode="kernel_routing"`). A kernel that
 declares `routing_method` is selected only by requests that state it, so
 sigmoid, sqrt-softplus and unstated routers keep the precomputed kernel. The
 plan is per layer, so the registered function splits by route count: above
