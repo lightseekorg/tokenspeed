@@ -345,19 +345,28 @@ def gluon_gdn_decode_mtp_gfx950(
     )  # fmt: skip
     a_layout: gl.constexpr = gl.DotOperandLayout(0, mfma_layout, 8)
     b_layout: gl.constexpr = gl.DotOperandLayout(1, mfma_layout, 8)
-    # Per-row algebra: rows over lanes, the (t, i) token pairs in registers;
-    # its dim-0 slice is the T x T algebra, in registers of every lane.
+    # Per-row output: rows over lanes, the (t, i) token pairs in registers;
+    # its dim-0 slice holds the T x T mix in every lane.
     L3: gl.constexpr = gl.BlockedLayout(
         [1, TB, TB], [64, 1, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
     )
     rows_t: gl.constexpr = gl.SliceLayout(2, L3)  # [V, t]
     rows_i: gl.constexpr = gl.SliceLayout(1, L3)  # [V, i]
-    pairs: gl.constexpr = gl.SliceLayout(0, L3)  # [t, i]
+    mix_pairs: gl.constexpr = gl.SliceLayout(0, L3)  # [t, i] in every lane
+    # The T x T algebra is spread over the lanes (one (t, i) pair each at
+    # TB = 8, repeated across lanes for smaller buckets and across the waves of
+    # an FP32 head), and its products keep only the inner index in registers:
+    # per-lane work and registers grow with T, not T^3 (at T = 8 a whole
+    # T x T x T product per lane overflowed the VGPRs into AGPRs and halved
+    # occupancy).
+    pairs: gl.constexpr = gl.BlockedLayout(
+        [1, 1], [TB, 64 // TB], [NUM_WARPS, 1], [1, 0]
+    )
     by_t: gl.constexpr = gl.SliceLayout(1, pairs)
     by_i: gl.constexpr = gl.SliceLayout(0, pairs)
-    # Products of T x T matrices, all in registers.
+    # [t, inner, n] products: lanes over (t, n), the inner index in registers.
     L3_pairs: gl.constexpr = gl.BlockedLayout(
-        [TB, TB, TB], [64, 1, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
+        [1, TB, 1], [TB, 1, 64 // TB], [NUM_WARPS, 1, 1], [2, 1, 0]
     )
 
     sequence_head = gl.program_id(0)
@@ -417,7 +426,6 @@ def gluon_gdn_decode_mtp_gfx950(
     neg_a = -gl.exp(gl.load(A_log + head_v).to(gl.float32))
     bias = gl.load(dt_bias + head_v).to(gl.float32)
     log_decay_t, beta_t = _gdn_gate_values(a_raw, b_raw, live, neg_a, bias)
-    # Every lane holds all T gates, so re-indexing them moves no data.
     log_decay_i = gl.convert_layout(log_decay_t, by_i)
 
     x_a = _gdn_bf16_parts(_gdn_merge_rows(x_a))
@@ -504,7 +512,7 @@ def gluon_gdn_decode_mtp_gfx950(
     decay_t = vectors.index(0).load(gl.SliceLayout(0, rows_t))
     decay_i = vectors.index(1).load(gl.SliceLayout(0, rows_i))
     beta_rows = vectors.index(2).load(gl.SliceLayout(0, rows_i))
-    mix = smem_mix.load(pairs)
+    mix = smem_mix.load(mix_pairs)
     # u_i = beta_i (v_i - G_i S0 k_i) per state row.
     update = beta_rows[None, :] * (v_tokens - decay_i[None, :] * proj_k)
     out = decay_t[None, :] * proj_q + gl.sum(

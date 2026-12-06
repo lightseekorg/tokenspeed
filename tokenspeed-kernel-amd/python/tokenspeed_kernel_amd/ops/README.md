@@ -2896,8 +2896,9 @@ constexpr.
 
 #### Verify algorithm
 
-One wave owns one (request, value head). The outputs use the chunk (WY)
-form: with normalized q/k, cumulative decays `G`, `D[t, i] = G_t / G_i`,
+One wave (four for FP32 pools, each repeating the T x T algebra) owns one
+(request, value head). The outputs use the chunk (WY) form: with normalized
+q/k, cumulative decays `G`, `D[t, i] = G_t / G_i`,
 `A = beta D (k k^T)` (strictly lower) and `N = (D q k^T) (I + A)^-1`,
 
     o_t = G_t (S0 q_t) + sum_i N[t, i] beta_i (v_i - G_i (S0 k_i))
@@ -2906,8 +2907,12 @@ so the state is read once, straight from the pool into MFMA A operands, and
 multiplied by the raw q/k rows (`[V, K] x [K, 2T]`, exact BF16 products with
 FP32 sums; FP32 pools are split into three BF16 terms). The same raw rows give
 the Gram matrix (norms and `k k^T`, `q k^T`) through one more MFMA tile; the
-T x T algebra (`(I + A)^-1` as `(I - A)(I + A^2)...`) runs in registers while
-the state streams in, and the rest is O(V T^2) per head. The sequential form
+T x T algebra (`(I + A)^-1` as `(I - A)(I + A^2)...`) runs while the state
+streams in, spread over the wave's lanes (one `(t, i)` pair per lane at a token
+bucket of 8, only the inner index of each product in registers), and the rest
+is O(V T^2) per head. Keeping whole T x T x T products in every lane took
+400-510 registers at T = 8, spilling to AGPRs and dropping to one wave per
+SIMD; the T = 8 verify was 1.4-2.9x slower. The sequential form
 needed about 16 vector FLOPs per state entry for T = 4 and was VALU bound.
 
 All activation loads are issued before the state loads and the algebra's
