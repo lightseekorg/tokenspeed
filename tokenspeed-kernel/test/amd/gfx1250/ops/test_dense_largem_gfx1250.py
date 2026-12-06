@@ -193,9 +193,10 @@ def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
 
 
 # Under 512 rows past the most 256-row tiles one round fewer of warp pipeline
-# CTAs holds run on their own on 7168-deep reductions: qkvfab past 2560 rows,
-# MLA qkv-a (one round through 4096 rows) past 4096 and 8192. Longer tails,
-# single rounds and shorter reductions keep one launch.
+# CTAs holds run on their own on reductions from 3584 deep: qkvfab past 2560
+# rows, MLA qkv-a (one round through 4096 rows) past 4096 and 8192, latent up
+# past 2304. Longer tails, single rounds and shorter reductions keep one
+# launch.
 @pytest.mark.parametrize(
     "m,n,k,lead",
     [
@@ -207,6 +208,7 @@ def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
         (3072, 3648, 7168, 3072),
         (4112, 3648, 7168, 4096),
         (8480, 3648, 7168, 8192),
+        (2560, 7168, 3584, 2304),
         (4352, 7168, 4224, 4352),
         (8208, 7168, 1536, 8208),
     ],
