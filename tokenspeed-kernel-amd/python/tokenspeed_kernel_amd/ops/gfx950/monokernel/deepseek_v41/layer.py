@@ -132,8 +132,7 @@ BASES = {
     # The attention core and output projections, in place of aput.
     "att": 0,
     "atc": 128,
-    "woa": 0,
-    "woq": 0,
+    "woa": 192,
     "wob": 96,
     "xa": 40,
     "amix": 80,
@@ -192,7 +191,7 @@ def ffn_plan(
             + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
             + seam.tail_stages(bases("join", "amix"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
-            + head.stages(bases("woa", "woq", "wob"), rows, H, dims.world)
+            + head.stages(bases("woa", "wob"), rows, H, dims.world)
             + (
                 core.stages(
                     bases("att", "atc"), rows, dims.world, core.tiles(*core_widths)
@@ -204,7 +203,7 @@ def ffn_plan(
     }
     order = ORDER_TAIL if tail else ORDER
     if proj:
-        order = ("woa", "woq", "wob") + order[1:]
+        order = ("woa", "wob") + order[1:]
     if core_widths:
         order = ("att", "atc") + order
     stages = tuple(by_name[name] for name in order)
@@ -303,10 +302,6 @@ def gluon_deepseek_v41_ffn_gfx950(
         task, active = schedule.stage_task(PLAN, "woa")
         if active:
             head.woa_stage(mb, task, hops, CORE, "woa")
-        gl.amd.hint.sched_barrier()
-        task, active = schedule.stage_task(PLAN, "woq")
-        if active:
-            head.woq_stage(mb, task, "woq")
         gl.amd.hint.sched_barrier()
         task, active = schedule.stage_task(PLAN, "wob")
         if active:
