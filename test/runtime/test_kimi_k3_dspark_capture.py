@@ -109,6 +109,128 @@ def test_prefix_taps_reach_their_consumers_without_a_copy() -> None:
     torch.testing.assert_close(stored, prefix, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("sink_armed", [False, True])
+def test_a_k3_forward_with_a_sink_stores_no_capture_at_the_logits(
+    monkeypatch, sink_armed
+) -> None:
+    """A decode round under FULL capture: with the drafter's sink armed every
+    prefix tap reaches it as the layer leaves it, the forward returns no tap
+    list and the logits store no capture; without it the logits store the
+    taps' copies, concatenated."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import (
+        CaptureHiddenMode,
+        ForwardMode,
+    )
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers import logits_processor as logits_module
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsMetadata,
+        LogitsProcessor,
+    )
+    from tokenspeed.runtime.models import kimi_k3
+
+    # The portable logits path, as test_logits_processor's fixture takes it.
+    platform = replace(logits_module.current_platform(), vendor="nvidia")
+    monkeypatch.setattr(logits_module, "current_platform", lambda: platform)
+
+    class Layer:
+        def __init__(self, index):
+            self.index = index
+
+        def __call__(self, positions, prefix, ctx, residual):
+            return prefix + self.index + 1, residual
+
+    class Sink:
+        def __init__(self):
+            self.seen = []
+
+        def on_target_capture(self, index, hidden):
+            self.seen.append((index, hidden.clone()))
+
+    monkeypatch.setattr(
+        kimi_k3, "_apply_attn_res", lambda prefix, *args, **kwargs: prefix + 1000
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=4, attn_res_block_size=2),
+        mapping=SimpleNamespace(is_first_pp_rank=True, is_last_pp_rank=True),
+        pp_start_layer=0,
+        pp_end_layer=4,
+        layers=[Layer(i) for i in range(4)],
+        layers_to_capture=[1, 3],
+        _dflash_capture_idx_map={1: 0, 3: 1},
+        eagle3_layers_to_capture=(),
+        decode_chain=None,
+        dflash_aux_stream="prefix",
+        output_attn_res_proj=None,
+        output_attn_res_norm=None,
+        norm=None,
+        decode_final=None,
+        peer_weights=None,
+    )
+    for name in ("_dspark_capture_stream", "_capture_tap", "_write_dspark_context"):
+        setattr(model, name, getattr(kimi_k3.KimiLinearModel, name).__get__(model))
+    sink = Sink()
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, 1, 2),
+        input_num_tokens=2,
+        forward_mode=ForwardMode.DECODE,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        target_capture_sink=sink if sink_armed else None,
+    )
+    hidden, aux = kimi_k3.KimiLinearModel.forward(
+        model,
+        input_ids=torch.tensor([1, 2]),
+        positions=torch.tensor([7, 8]),
+        ctx=ctx,
+        input_embeds=torch.ones(2, 3),
+    )
+    # Layer 1's output is 1 + 1 + 2, layer 3's that plus 3 + 4.
+    taps = [torch.full((2, 3), 4.0), torch.full((2, 3), 11.0)]
+    if sink_armed:
+        assert aux is None
+        assert [i for i, _ in sink.seen] == [0, 1]
+        for (_, seen), want in zip(sink.seen, taps, strict=True):
+            torch.testing.assert_close(seen, want, atol=0, rtol=0)
+    else:
+        assert not sink.seen
+        for got, want in zip(aux, taps, strict=True):
+            torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    processor = LogitsProcessor(
+        attn_tp_size=1,
+        config=SimpleNamespace(model_type="test", vocab_size=4),
+        skip_all_gather=True,
+        do_argmax=False,
+        logit_scale=None,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+        dp_lm_head_tp=False,
+    )
+    output = processor(
+        None,
+        hidden,
+        SimpleNamespace(weight=torch.randn(4, 3)),
+        LogitsMetadata.from_forward_context(ctx),
+        aux,
+    )
+    assert output.next_token_logits.shape == (2, 4)
+    if sink_armed:
+        assert output.hidden_states is None
+    else:
+        torch.testing.assert_close(
+            output.hidden_states, torch.cat(taps, dim=-1), atol=0, rtol=0
+        )
+
+
 # --------------------------------------------------------------------------
 # Latent KV injection
 # --------------------------------------------------------------------------
