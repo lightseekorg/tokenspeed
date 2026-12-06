@@ -1767,6 +1767,7 @@ def _build_traits(
     activation: str | None,
     requires_deferred_finalize: bool,
     routing_mode: str | None,
+    routing_method: str | None,
     a2a_backend: str | None,
     ep_size: int | None,
     ispp: int | None,
@@ -1804,6 +1805,8 @@ def _build_traits(
         traits["supports_finalize"] = True
     if routing_mode is not None:
         traits["routing_mode"] = routing_mode
+    if routing_method is not None:
+        traits["routing_method"] = routing_method
 
     all_to_all_ep = _uses_all_to_all_ep(a2a_backend)
     traits["supports_all_to_all_ep"] = all_to_all_ep
@@ -2150,6 +2153,7 @@ def moe_plan(
     ep_size: int | None = None,
     ispp: int | None = None,
     *,
+    routing_method: str | None = None,
     hidden: int | None,
     swiglu_form: str | None,
     activation_clamped: bool,
@@ -2185,6 +2189,11 @@ def moe_plan(
             weights (for models whose routing function the fused kernels
             cannot reproduce); "kernel_routing" requires in-kernel routing
             from logits. None (default) leaves routing mode unconstrained.
+        routing_method: The routing function the layer applies to its logits,
+            when a kernel may route in-kernel: ``"softmax_topk"`` (softmax over
+            all experts, top-k, optional renormalization and scaling). A kernel
+            declaring a routing method is selected only by a request that
+            states it; None leaves such kernels out.
         a2a_backend: Optional all-to-all backend. deepep selects the DeepEP
             solution when solution is not set.
         ep_size: Optional expert-parallel size. Values > 1 require EP support.
@@ -2294,6 +2303,7 @@ def moe_plan(
         activation=activation,
         requires_deferred_finalize=requires_deferred_finalize,
         routing_mode=routing_mode,
+        routing_method=routing_method,
         a2a_backend=a2a_backend,
         ep_size=ep_size,
         ispp=ispp,
