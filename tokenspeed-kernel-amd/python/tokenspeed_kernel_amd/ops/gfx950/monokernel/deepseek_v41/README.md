@@ -94,7 +94,7 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order:
 | `sha` | `shared.py` | 18 | The splits summed in order, SwiGLU (limit 10), group-32 E4M3. |
 | `up` | `experts.py` | rows x 6 x 18 (x 9 past one row) | A route's 64 interleaved gate / up columns at one row: the regular stage 1's MXFP4 chain over K, SwiGLU and MXFP4 quantization. Past one row, 128 columns of one of the launch's distinct experts, for every row that picked it (one MFMA row a pick, the same chain); the tasks past the last distinct expert do nothing. |
 | `shd` | `shared.py` | 160 | The shared expert's down projection of 32 columns. |
-| `down` | `experts.py` | rows x 80 | 64 output columns of a row: the 6 routes' chains, each rounded to BF16 and weighted, in route order (the regular slot-parallel stage 2), plus the shared expert's output; the partial to every rank. |
+| `down` | `experts.py` | rows x 80 (x 40 past one row) | 64 output columns of a row (128 past one row): the 6 routes' chains, each rounded to BF16 and weighted, in route order (the regular slot-parallel stage 2), plus the shared expert's output; the partial to every rank. |
 | `red` | `experts.py` | 80 | The ranks' MoE partials folded in rank order: the launch's output. |
 | `mix` | `seam.py` | 1 a row | The FFN sublayer's mixes (sigmoid, softmax, 20 Sinkhorn steps). Last: only an output. |
 
