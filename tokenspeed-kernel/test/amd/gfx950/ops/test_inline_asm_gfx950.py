@@ -624,17 +624,15 @@ def _dsa_prefill_union_build():
         "stride_topk_t": "i32",
         "num_rows": "i32",
     }
-    constexprs = dict(
-        TOPK=2048, ROWS=2, UNION_CAP=union_prefill.union_capacity(2, 2048),
-        TABLE_BITS=union_prefill._union_table_bits(2 * 2048),
-        UNCHECKED_PROBES=union_prefill._UNION_UNCHECKED_PROBES,
-    )  # fmt: skip
+    constexprs, options = union_prefill._union_build_config(2, 2048)
+    num_warps = options.pop("num_warps")
     return _compile_gfx950(
         union_prefill.gluon_dsa_prefill_union_build_gfx950,
         types,
         constexprs,
-        union_prefill._UNION_BUILD_NUM_WARPS,
+        num_warps,
         ("num_rows",),
+        options,
     )
 
 

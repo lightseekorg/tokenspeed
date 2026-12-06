@@ -724,8 +724,9 @@ if current_platform().is_amd:
         ),
         # Above gluon_dsa_prefill_fp8_dense_gfx950: faster at GLM-5.3's prefill
         # shapes (8192 rows over 2048 slots) at 16 and 8 heads, where adjacent
-        # rows share most of their keys; rows that share none run 5-13%
-        # slower (see the ops README).
+        # rows share most of their keys. Rows that share almost none run 2-4%
+        # slower, and launches of a few hundred rows slower still, even with
+        # shared keys (see the ops README).
         priority=Priority.SPECIALIZED + 1,
         traits={
             "q_len": frozenset({1}),

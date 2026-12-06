@@ -34,10 +34,12 @@ selections:
 
 ``gluon_dsa_prefill_union_build_gfx950`` builds the unions: per group of
 rows, the distinct selected slots in first-selection order with their
-membership bits. A row's keys then meet in an order, and in softmax tiles,
-that its neighbours shape, so the result depends on the neighbouring rows
-at FP8-probability rounding level: the kernel serves ``--dsa-slot-order
-selection`` only. It is deterministic. The ops README describes the design.
+membership bits, or, where the rows share few slots, the rows' own entries
+one after another. A row's keys then meet in an order, and in softmax
+tiles, that its neighbours shape, so the result depends on the neighbouring
+rows at FP8-probability rounding level: the kernel serves
+``--dsa-slot-order selection`` only. It is deterministic. The ops README
+describes the design.
 """
 
 from __future__ import annotations
@@ -45,9 +47,9 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import (
     extern_compile_options,
-    shared_compare_swap_i32,
-    shared_load_i32,
-    shared_or_i32,
+    shared_compare_swap_i32_masked,
+    shared_load_i32_masked,
+    shared_or_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
@@ -116,9 +118,22 @@ def _lds_address(descriptor):
 
 # Words of the union build's hash table at most (64 KB of LDS).
 _UNION_TABLE_WORDS = 16384
-# Waves of a union build program: a few entries a lane, few registers,
-# several programs a CU.
+# Words of the union build's overlap sketch (8 KB of LDS; with the 64 KB
+# table, two programs still share a CU).
+_UNION_SKETCH_WORDS = 2048
+# One slot in this many, by hash, joins the overlap sketch: a sample large
+# enough to measure the overlap, small enough to leave the sketch's bits at
+# most 1/64 set (false repeats).
+_UNION_SKETCH_SAMPLING = 8
+# A group deduplicates its union when more than one sampled entry in this
+# many repeats a slot. Deduplicating costs the build 3-8 ps an entry, a
+# repeated union key costs the core about 80 ps, so the break-even is 4-9%.
+_UNION_DEDUP_RATIO = 16
+# Waves of a union build program: a few entries a lane, few registers.
 _UNION_BUILD_NUM_WARPS = 16
+# Two 16-wave programs share a CU only at 8 waves a SIMD: without the bound,
+# the 4-row build's registers left room for one (1.4-2x slower).
+_UNION_BUILD_WAVES_PER_EU = 8
 # Hash-table probes of the union build before it tests for pending entries.
 _UNION_UNCHECKED_PROBES = 3
 
@@ -129,13 +144,21 @@ def _probe(table, index, pending, word, slot, bit):
     OR the entry's bit into its slot's word. Returns the entries still
     pending."""
     EMPTY: gl.constexpr = -1
-    NEVER: gl.constexpr = -2
-    old = shared_compare_swap_i32(
-        _lds_address(table), index, gl.where(pending, EMPTY, NEVER), word
+    old = shared_compare_swap_i32_masked(
+        _lds_address(table), index, EMPTY, word, pending.to(gl.int32)
     )
     same = pending & (old != EMPTY) & ((old >> 4) == slot)
-    shared_or_i32(_lds_address(table), index, gl.where(same, bit, 0))
+    shared_or_i32_masked(_lds_address(table), index, bit, same.to(gl.int32))
     return pending & (old != EMPTY) & ~same
+
+
+@gluon.jit
+def _mix(x):
+    """murmur3's 32-bit finalizer of ``x``: a bijection of 32 bits."""
+    x = x.to(tl.uint32)
+    x = (x ^ (x >> 16)) * 0x85EBCA6B
+    x = (x ^ (x >> 13)) * 0xC2B2AE35
+    return x ^ (x >> 16)
 
 
 @gluon.jit
@@ -145,10 +168,7 @@ def _rehash(slot, probe, TABLE_BITS: gl.constexpr):
     steps. Each probe is a fresh word, not a fixed stride on from the last,
     so the probes of a strided slot set do not line up with the words such
     a set fills first."""
-    mixed = slot.to(tl.uint32) + probe.to(tl.uint32) * 0x9E3779B9
-    mixed = (mixed ^ (mixed >> 16)) * 0x85EBCA6B
-    mixed = (mixed ^ (mixed >> 13)) * 0xC2B2AE35
-    mixed = mixed ^ (mixed >> 16)
+    mixed = _mix(slot.to(tl.uint32) + probe.to(tl.uint32) * 0x9E3779B9)
     return (mixed >> (32 - TABLE_BITS)).to(tl.int32)
 
 
@@ -167,26 +187,41 @@ def gluon_dsa_prefill_union_build_gfx950(
     ROWS: gl.constexpr,
     UNION_CAP: gl.constexpr,
     TABLE_BITS: gl.constexpr,
+    SKETCH_BITS: gl.constexpr,
+    SKETCH_SAMPLING: gl.constexpr,
+    DEDUP_RATIO: gl.constexpr,
     UNCHECKED_PROBES: gl.constexpr,
 ):
     """The union of ``ROWS`` consecutive rows' selections, one program per
     group, as ``union_entries[group, :union_lens[group]]`` of ``slot << ROWS
     | bits``: bit ``r`` of ``bits`` is set where row ``r`` of the group
     selected ``slot`` among its live entries (column below its
-    ``topk_lens``, slot not -1; a row's live slots are distinct).
+    ``topk_lens``, slot not -1; a row's live slots are distinct). Each live
+    (slot, row) pair is in exactly one entry.
 
-    The slots appear in order of first selection: row 0's live slots in its
-    order, then row 1's not in row 0, and so on, whatever the timing of the
-    build, so a launch is deterministic. Each live entry joins an LDS hash
-    table of ``slot << 4 | bits`` words: it claims an empty word or ORs its
-    bit into its slot's word. All entries of a slot probe the same words in
-    the same steps, so they meet. The table has a word for every entry, and
-    a slot's probes reach every word (the finalizer is a bijection), so
-    probing ends; at the table's load of at most about a half, each probe
-    finds a free word at least half the time. An entry then lists its slot
-    when no lower row selected it."""
+    A group whose rows share slots gets each slot once, in order of first
+    selection: row 0's live slots in its order, then row 1's not in row 0,
+    and so on. Each live entry joins an LDS hash table of ``slot << 4 |
+    bits`` words: it claims an empty word or ORs its bit into its slot's
+    word. All entries of a slot probe the same words in the same steps, so
+    they meet. The table has a word for every entry, and a slot's probes
+    reach every word (the finalizer is a bijection), so probing ends; at the
+    table's load of at most about a half, each probe finds a free word at
+    least half the time. An entry then lists its slot when no lower row
+    selected it.
+
+    A group whose rows share few slots skips that: its entries are the rows'
+    live entries in row order, one bit each, and a slot two rows share
+    appears twice (one gather more in the core). To choose, the entries
+    whose slot hashes into a sample of one in ``SKETCH_SAMPLING`` first set
+    the slot's bit in a sketch of ``2**SKETCH_BITS`` bits; those that find
+    it set (repeated slots, plus false repeats on bits at most 1/64 set)
+    decide: more than one sampled entry in ``DEDUP_RATIO`` deduplicates. The
+    count does not depend on the order of the updates, so the choice, and a
+    launch's output, are deterministic."""
     EMPTY: gl.constexpr = -1
     TABLE: gl.constexpr = 1 << TABLE_BITS
+    SKETCH_WORDS: gl.constexpr = 1 << (SKETCH_BITS - 5)
     W: gl.constexpr = gl.num_warps()
     LANES: gl.constexpr = 64 * W
     ENTRIES: gl.constexpr = ROWS * TOPK
@@ -195,27 +230,36 @@ def gluon_dsa_prefill_union_build_gfx950(
     gl.static_assert(ROWS <= 4)
     gl.static_assert(TABLE % LANES == 0)
     gl.static_assert(TABLE >= ENTRIES)
+    gl.static_assert(SKETCH_WORDS % LANES == 0)
+    # The counts below pack into one int32 sum.
+    gl.static_assert(ENTRIES < 1 << 15)
     layout: gl.constexpr = gl.BlockedLayout([PER_LANE], [64], [W], [0])
-    table_layout: gl.constexpr = gl.BlockedLayout([TABLE // LANES], [64], [W], [0])
-    table = gl.allocate_shared_memory(
-        gl.int32, [TABLE], gl.SwizzledSharedLayout(1, 1, 1, [0])
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    table = gl.allocate_shared_memory(gl.int32, [TABLE], shared)
+    sketch = gl.allocate_shared_memory(gl.int32, [SKETCH_WORDS], shared)
+    sketch.store(
+        gl.zeros(
+            [SKETCH_WORDS],
+            gl.int32,
+            gl.BlockedLayout([SKETCH_WORDS // LANES], [64], [W], [0]),
+        )
     )
-    table.store(gl.full([TABLE], EMPTY, gl.int32, table_layout))
     group = gl.program_id(0)
 
     offs = gl.arange(0, SPAN, layout=layout)
     rank = offs // TOPK
     col = offs % TOPK
     row = group * ROWS + rank
-    live = (offs < ENTRIES) & (row < num_rows)
+    in_group = (offs < ENTRIES) & (row < num_rows)
     # Buffer accesses: masked lanes neither fault nor branch. The launcher
-    # bounds the selection and the union below 2**31 bytes.
-    lens = gl.amd.cdna4.buffer_load(ptr=topk_lens, offsets=row, mask=live, other=0)
-    live = live & (col < lens)
+    # bounds the selection and the union below 2**31 bytes. The slots load
+    # for whole rows, so the mask is uniform over a lane's run of columns
+    # and the load vectorizes; the row length applies after.
+    lens = gl.amd.cdna4.buffer_load(ptr=topk_lens, offsets=row, mask=in_group, other=0)
     slot = gl.amd.cdna4.buffer_load(
-        ptr=topk_slots, offsets=row * stride_topk_t + col, mask=live, other=-1
+        ptr=topk_slots, offsets=row * stride_topk_t + col, mask=in_group, other=-1
     )
-    live = live & (slot >= 0)
+    live = in_group & (col < lens) & (slot >= 0)
     bit = gl.where(live, 1 << rank, 0)
     # The launcher bounds the pool to 2**27 slots, so the word stays positive.
     word = (slot << 4) | bit
@@ -226,36 +270,83 @@ def gluon_dsa_prefill_union_build_gfx950(
     # on a lattice of words that its strides keep landing on, and such a
     # group took hundreds of probes instead of about ten.
     index = ((slot.to(tl.uint32) * 2654435769) >> (32 - TABLE_BITS)).to(tl.int32)
+    # The sketch samples slots by the low bits of an independent hash and
+    # takes their bit from its high bits.
+    mixed = _mix(slot)
+    sampled = live & ((mixed & (SKETCH_SAMPLING - 1)) == 0)
+    sketch_bit = (mixed >> (32 - SKETCH_BITS)).to(tl.int32)
+    sketch_mask = 1 << (sketch_bit & 31)
     # Gluon's barrier analysis does not see the extern library's raw-address
-    # LDS accesses: the barriers here order them after the table's
-    # initialization, across the waves, and before scratch that the scan
-    # below may place over the table.
+    # LDS accesses: the barriers here order them after the initialization,
+    # across the waves, and before scratch that the scan below may place
+    # over the table.
     gl.barrier()
-    pending = _probe(table, index, live, word, slot, bit)
-    probe = gl.to_tensor(1)
-    # A few probes settle nearly every entry (the table is mostly empty);
-    # the loop, whose test is a workgroup reduction, finishes the rest.
-    for _ in gl.static_range(UNCHECKED_PROBES - 1):
-        index = gl.where(pending, _rehash(slot, probe, TABLE_BITS), index)
-        pending = _probe(table, index, pending, word, slot, bit)
-        probe += 1
-    while gl.max(pending.to(gl.int32), axis=0) > 0:
-        index = gl.where(pending, _rehash(slot, probe, TABLE_BITS), index)
-        pending = _probe(table, index, pending, word, slot, bit)
-        probe += 1
-    gl.barrier()
-
-    bits = gl.where(live, shared_load_i32(_lds_address(table), index) & 15, 0)
-    gl.barrier()
-    first = live & ((bits & (bit - 1)) == 0)
-    first_i = first.to(gl.int32)
-    gl.amd.cdna4.buffer_store(
-        stored_value=(slot << ROWS) | bits,
-        ptr=union_entries,
-        offsets=group * UNION_CAP + gl.cumsum(first_i, 0) - first_i,
-        mask=first,
+    seen = shared_or_i32_masked(
+        _lds_address(sketch), sketch_bit >> 5, sketch_mask, sampled.to(gl.int32)
     )
-    gl.store(union_lens + group, gl.sum(first_i, 0))
+    repeated = sampled & ((seen & sketch_mask) != 0)
+    # The counts of sampled and repeated entries, in one reduction.
+    counts = gl.sum((repeated.to(gl.int32) << 15) | sampled.to(gl.int32), 0)
+    # A use of the sketch after the reduction: its scratch stays off the
+    # sketch, which other waves may still be updating.
+    _lds_address(sketch)
+    if (counts >> 15) * DEDUP_RATIO > (counts & ((1 << 15) - 1)):
+        table.store(
+            gl.full(
+                [TABLE],
+                EMPTY,
+                gl.int32,
+                gl.BlockedLayout([TABLE // LANES], [64], [W], [0]),
+            )
+        )
+        gl.barrier()
+        pending = _probe(table, index, live, word, slot, bit)
+        probe = gl.to_tensor(1)
+        # A few probes settle nearly every entry (the table is mostly
+        # empty); the loop, whose test is a workgroup reduction, finishes
+        # the rest.
+        for _ in gl.static_range(UNCHECKED_PROBES - 1):
+            index = gl.where(pending, _rehash(slot, probe, TABLE_BITS), index)
+            pending = _probe(table, index, pending, word, slot, bit)
+            probe += 1
+        while gl.max(pending.to(gl.int32), axis=0) > 0:
+            index = gl.where(pending, _rehash(slot, probe, TABLE_BITS), index)
+            pending = _probe(table, index, pending, word, slot, bit)
+            probe += 1
+        gl.barrier()
+        bits = (
+            shared_load_i32_masked(_lds_address(table), index, live.to(gl.int32)) & 15
+        )
+        gl.barrier()
+        first = live & ((bits & (bit - 1)) == 0)
+        first_i = first.to(gl.int32)
+        gl.amd.cdna4.buffer_store(
+            stored_value=(slot << ROWS) | bits,
+            ptr=union_entries,
+            offsets=group * UNION_CAP + gl.cumsum(first_i, 0) - first_i,
+            mask=first,
+        )
+        gl.store(union_lens + group, gl.sum(first_i, 0))
+    else:
+        live_i = live.to(gl.int32)
+        num_live = gl.sum(live_i, 0)
+        if num_live == ENTRIES:
+            # Every entry live: each takes its own position, a coalesced
+            # store.
+            gl.amd.cdna4.buffer_store(
+                stored_value=(slot << ROWS) | bit,
+                ptr=union_entries,
+                offsets=group * UNION_CAP + offs,
+                mask=offs < ENTRIES,
+            )
+        else:
+            gl.amd.cdna4.buffer_store(
+                stored_value=(slot << ROWS) | bit,
+                ptr=union_entries,
+                offsets=group * UNION_CAP + gl.cumsum(live_i, 0) - live_i,
+                mask=live,
+            )
+        gl.store(union_lens + group, num_live)
 
 
 def _union_prefill_launch_metadata(grid, kernel, args):
@@ -680,6 +771,27 @@ def _union_table_bits(entries: int) -> int:
     return words.bit_length() - 1
 
 
+def _union_build_config(rows: int, topk: int) -> tuple[dict, dict]:
+    """``(constexprs, launch options)`` of the union build of ``rows``-row
+    groups over top-``topk`` selections."""
+    constexprs = dict(
+        TOPK=topk,
+        ROWS=rows,
+        UNION_CAP=union_capacity(rows, topk),
+        TABLE_BITS=_union_table_bits(rows * topk),
+        SKETCH_BITS=(_UNION_SKETCH_WORDS * 32).bit_length() - 1,
+        SKETCH_SAMPLING=_UNION_SKETCH_SAMPLING,
+        DEDUP_RATIO=_UNION_DEDUP_RATIO,
+        UNCHECKED_PROBES=_UNION_UNCHECKED_PROBES,
+    )
+    options = dict(
+        num_warps=_UNION_BUILD_NUM_WARPS,
+        waves_per_eu=_UNION_BUILD_WAVES_PER_EU,
+        **extern_compile_options(),
+    )
+    return constexprs, options
+
+
 def build_union_selection(
     topk_slots: torch.Tensor,
     topk_lens: torch.Tensor,
@@ -698,6 +810,7 @@ def build_union_selection(
     union_lens = torch.empty((groups,), dtype=torch.int32, device=topk_slots.device)
     if groups == 0:
         return union_entries, union_lens
+    constexprs, options = _union_build_config(rows, topk)
     gluon_dsa_prefill_union_build_gfx950[(groups,)](
         topk_slots,
         topk_lens,
@@ -705,13 +818,8 @@ def build_union_selection(
         union_lens,
         topk_slots.stride(0),
         num_rows,
-        TOPK=topk,
-        ROWS=rows,
-        UNION_CAP=cap,
-        TABLE_BITS=_union_table_bits(rows * topk),
-        UNCHECKED_PROBES=_UNION_UNCHECKED_PROBES,
-        num_warps=_UNION_BUILD_NUM_WARPS,
-        **extern_compile_options(),
+        **constexprs,
+        **options,
     )
     return union_entries, union_lens
 

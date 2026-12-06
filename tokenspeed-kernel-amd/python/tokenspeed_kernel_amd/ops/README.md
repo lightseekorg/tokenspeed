@@ -1476,20 +1476,36 @@ of four 1.18 times). A program takes
 row), and walks the union of their selections in 128-key tiles:
 
 1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
-   launch: every live entry joins an LDS hash table (`slot << 4 | bits`
-   words, at most a quarter full where 64 KB allows) by compare-and-swap or
-   OR, through the extern library's LDS atomics (three probes
-   unconditionally, then a loop until none is pending); then each entry
-   whose slot no lower row selected writes `slot << ROWS | bits` in
-   row-major entry order (first selection order), positions from one scan.
-   The order does not depend on the slot values or the build's timing, so
-   pools of any size reproduce the same bits. An entry's first probe is its
-   slot's Fibonacci hash, which spreads a run of consecutive slots evenly
-   over the table; each later probe is a fresh word, murmur3's finalizer of
-   the slot plus the probe number in golden-ratio steps. Double hashing (a
-   fixed odd stride on from the first word) took hundreds of probes on
-   strided slot sets (arithmetic progressions, every 64th slot): their first
-   words fall on a lattice that the strides keep landing on.
+   launch. First the entries whose slot falls in a one-in-eight hash sample
+   set the slot's bit in an 8 KB LDS sketch; those that find it set count
+   the group's repeated slots (false repeats stay under 1/64), and one
+   reduction chooses:
+   - More than one sampled entry in 16 repeats a slot: every live entry
+     joins an LDS hash table (`slot << 4 | bits` words, at most a quarter
+     full where 64 KB allows), claiming an empty word by compare-and-swap
+     or ORing its bit into its slot's word, through the extern library's
+     masked LDS atomics (three probes unconditionally, then a loop until
+     none is pending); then each entry whose slot no lower row selected
+     writes `slot << ROWS | bits` in row-major entry order (first
+     selection order), positions from one scan.
+   - Otherwise the union is the rows' live entries in row order, one row
+     bit each, at their own positions when every entry is live (one
+     coalesced store) or compacted by a scan. A slot two rows share
+     appears twice, one gather more in the core (about 80 ps an entry);
+     deduplicating costs the build 3-8 ps an entry, so below about 1/16
+     repeated entries it costs more than it saves.
+
+   The count does not depend on the order of the atomic updates, and the
+   union's order not on the slot values or the build's timing, so pools of
+   any size reproduce the same bits. An entry's first probe is its slot's
+   Fibonacci hash, which spreads a run of consecutive slots evenly over the
+   table; each later probe is a fresh word, murmur3's finalizer of the slot
+   plus the probe number in golden-ratio steps. Double hashing (a fixed odd
+   stride on from the first word) took hundreds of probes on strided slot
+   sets (arithmetic progressions, every 64th slot): their first words fall
+   on a lattice that the strides keep landing on. Sixteen waves of a
+   program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
+   the 4-row build otherwise took registers for one.
 2. The attention gathers each tile's 128 rows from the pool into LDS once
    for all `ROWS` rows (asynchronous buffer copies; the tile's entries reach
    the gather and mask layouts through LDS, prefetched a tile ahead). The
@@ -1511,13 +1527,19 @@ row), and walks the union of their selections in 128-key tiles:
 
 At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
 times one row) the core with its build is faster than the one-row core at 16
-and at 8 heads over every prefix length measured. Rows that share no keys
-(unions of 1.98 times one row at 16 heads, 3.9 at 8) gain nothing from the
-union: over a 131K-token prefix the core matches the one-row core (1379
-against 1404 us at 16 heads, 1346 against 1388 at 8), and the build (102
-and 231 us) makes the pair 5% and 13% slower. The build depends only on the
-selection, which GLM-5.3 shares across about 3.6 layers: building it once
-per selection would save most of its cost.
+and at 8 heads over every prefix length measured. Rows that share almost no
+keys (the kernel benchmark's extend selections over a 131K-token prefix,
+whose adjacent rows share 1-2% of their slots by chance) gain nothing from
+the union: there the build keeps the rows' entries (about 24 us at 16 heads,
+39 at 8, for 8192 rows) and the pair runs 2.4% and 4.0% slower than the
+one-row core (1459 against 1424 us, 1465 against 1408). The core has one
+program per group and no split of the keys, so launches of a few hundred
+rows leave most CUs idle: at drift-model selections (unions of 1.09 and
+1.27 times one row) 64 rows take 52 against 30 us at 16 heads and 64
+against 22 at 8, and the union core catches up near 256 rows at 16 heads
+and between 256 and 512 at 8. The build depends only on the selection,
+which GLM-5.3 shares across about 3.6 layers: building it once per
+selection would save most of its cost.
 
 ### gfx950 128-key-tile sparse MLA decode
 

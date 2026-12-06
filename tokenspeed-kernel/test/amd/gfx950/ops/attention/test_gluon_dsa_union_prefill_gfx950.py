@@ -139,26 +139,33 @@ def _union_pairs(entries, length, rows):
     return pairs
 
 
-def _assert_union(sel, lens, rows, entries, union_lens):
-    """Each group's union lists every live (slot, row) pair of its rows once,
-    in first selection order: row 0's slots as listed, then the slots row 1
-    adds, and so on."""
-    tokens = sel.shape[0]
+def _live_entries(sel, lens, rows, group):
+    """The group's live (slot, row) pairs in row-major entry order."""
+    pairs = []
+    for r in range(rows):
+        t = group * rows + r
+        if t >= sel.shape[0]:
+            continue
+        live = sel[t, : lens[t]]
+        pairs += [(s, r) for s in live[live >= 0].tolist()]
+    return pairs
+
+
+def _assert_union(sel, lens, rows, entries, union_lens, *, deduplicated):
+    """Each group's union lists every live (slot, row) pair of its rows once.
+    A deduplicated union lists each slot once, in first selection order: row
+    0's slots as listed, then the slots row 1 adds, and so on; the other
+    lists the rows' live entries in row order, one row bit each."""
     for group in range(entries.shape[0]):
         length = int(union_lens[group])
-        expected, order, seen = [], [], set()
-        for r in range(rows):
-            t = group * rows + r
-            if t >= tokens:
-                continue
-            live = sel[t, : lens[t]]
-            for s in live[live >= 0].tolist():
-                expected.append((s, r))
-                if s not in seen:
-                    seen.add(s)
-                    order.append(s)
+        expected = _live_entries(sel, lens, rows, group)
         assert sorted(_union_pairs(entries[group], length, rows)) == sorted(expected)
-        assert [e >> rows for e in entries[group, :length].tolist()] == order
+        listed = entries[group, :length].tolist()
+        if deduplicated:
+            order = list(dict.fromkeys(s for s, _ in expected))
+            assert [e >> rows for e in listed] == order
+        else:
+            assert listed == [(s << rows) | (1 << r) for s, r in expected]
 
 
 @pytest.mark.parametrize("rows", (1, 2, 4))
@@ -175,23 +182,64 @@ def test_union_lists_each_live_pair_once_in_first_selection_order(
         length = int(union_lens[group])
         # Deterministic, whatever the timing of the hash-table build.
         assert torch.equal(entries[group, :length], again[group, :length])
-    _assert_union(sel, lens, rows, entries, union_lens)
+    # Neighbouring rows share 90% of their slots: every group of more than
+    # one row deduplicates.
+    _assert_union(sel, lens, rows, entries, union_lens, deduplicated=True)
 
 
 @pytest.mark.parametrize("rows", (2, 4))
 def test_union_of_strided_selections(rows: int) -> None:
     """Strided slot sets, whose first hash words fall on a lattice: each
     row an arithmetic progression of its own step over a 131K-token prefix
-    (the kernel benchmark's extend selections), and every 64th slot with
-    pairs of rows sharing their slots."""
+    (the kernel benchmark's extend selections; adjacent rows share 1-2% of
+    their slots, so the groups do not deduplicate), and every 64th slot with
+    pairs of rows sharing their slots (deduplicated)."""
     topk, prefix, tokens = 2048, 131072, 4 * rows
     t = torch.arange(tokens, dtype=torch.int64)[:, None]
     c = torch.arange(topk, dtype=torch.int64)[None, :]
     lens = torch.full((tokens,), topk, device="cuda", dtype=torch.int32)
-    for sel in ((c * 1_000_003 + t * 7_919) % (prefix + t + 1), c * 64 + t // 2):
+    for sel, deduplicated in (
+        ((c * 1_000_003 + t * 7_919) % (prefix + t + 1), False),
+        (c * 64 + t // 2, True),
+    ):
         sel = sel.to(torch.int32).cuda()
         entries, union_lens = union_prefill.build_union_selection(sel, lens, rows=rows)
-        _assert_union(sel, lens, rows, entries, union_lens)
+        _assert_union(sel, lens, rows, entries, union_lens, deduplicated=deduplicated)
+
+
+@pytest.mark.parametrize("rows", (2, 4))
+@pytest.mark.parametrize("short_rows", (False, True))
+def test_union_deduplicates_rows_sharing_enough_slots(
+    rows: int, short_rows: bool
+) -> None:
+    """A group deduplicates when more than one sampled entry in
+    ``_UNION_DEDUP_RATIO`` repeats a slot: rows sharing 1% of their slots
+    keep their entries (a shared slot listed once per row), rows sharing a
+    quarter list each slot once. Short rows and -1 holes take the compacting
+    store either way."""
+    topk, tokens = 2048, 3 * rows
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    for shared, deduplicated in ((topk // 100, False), (topk // 4, True)):
+        pool = torch.randperm(1 << 22, device="cuda", generator=generator)
+        common = pool[:shared]
+        rows_sel = [
+            torch.cat(
+                [common, pool[shared + t * topk : shared + (t + 1) * topk - shared]]
+            )
+            for t in range(tokens)
+        ]
+        sel = torch.stack(
+            [
+                r[torch.randperm(topk, device="cuda", generator=generator)]
+                for r in rows_sel
+            ]
+        ).to(torch.int32)
+        lens = torch.full((tokens,), topk, device="cuda", dtype=torch.int32)
+        if short_rows:
+            lens[1::3] = topk - 300
+            sel[2::3, -50:] = -1
+        entries, union_lens = union_prefill.build_union_selection(sel, lens, rows=rows)
+        _assert_union(sel, lens, rows, entries, union_lens, deduplicated=deduplicated)
 
 
 def test_union_resolves_colliding_slots() -> None:
