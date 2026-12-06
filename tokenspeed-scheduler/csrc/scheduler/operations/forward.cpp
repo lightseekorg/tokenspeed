@@ -2237,15 +2237,25 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
 
 std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Request* resident_holder,
                                                          bool has_state_group) {
-    const AdmissionMatch match = matchPrefixAtAdmission(&request);
-    if (match.waits_for_eviction_store) {
-        return std::nullopt;
+    const auto& ready = request.GetIf<fsm::Submitted>()->admission.storage_hold;
+    std::int32_t hit_tokens = 0;
+    if (config_.prefill_chunk_yield_tokens > 0 && ready && peer_host_landings_) {
+        const auto landed = peer_host_landings_->PublishedPrefixTokens(ready->lease);
+        if (landed > 0 && landed <= cacheablePrefixTokens(request) &&
+            request.PrefillSize() - landed + coordinator_.ReplayTokens(landed) <= config_.prefill_chunk_yield_tokens) {
+            // Only size the carry here. Complete-only admission probes the current
+            // KV/State junction, pending stores and Device capacity after the holder.
+            hit_tokens = landed;
+        }
     }
-    const std::int32_t hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
-    // KV coverage past the hit is a junction, where the first chunk is cut.
-    const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
-    if (kv_tokens > hit_tokens) {
-        return std::nullopt;
+    std::int32_t kv_tokens = hit_tokens;
+    if (hit_tokens == 0) {
+        const AdmissionMatch match = matchPrefixAtAdmission(&request);
+        if (match.waits_for_eviction_store) return std::nullopt;
+        hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
+        // KV coverage past the hit is a junction, where the first chunk is cut.
+        kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
+        if (kv_tokens > hit_tokens) return std::nullopt;
     }
     // A resident holder's admission first publishes the pages its last chunk
     // completed. With a State group, a prompt sharing the first page its KV
