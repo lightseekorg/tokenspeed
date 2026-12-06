@@ -317,7 +317,8 @@ def seam_stage(
     YFLAG: gl.constexpr = "yflag2" if JOIN else "yflag"
     SPR: gl.constexpr = "sp2" if JOIN else "sp"
     if JOIN:
-        # A down task's flag covers 64 columns (experts.DOWN_N) of one row.
+        # A flag covers 64 columns (experts.DOWN_N) of one row; a down task
+        # raises one for each 64 of its columns.
         jl: gl.constexpr = gl.BlockedLayout(
             [1, 1], [16, 4], [gl.num_warps(), 1], [1, 0]
         )

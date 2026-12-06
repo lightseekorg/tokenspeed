@@ -30,7 +30,11 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm  # noqa: E402
+from test_deepseek_v41_shared_gfx950 import (  # noqa: E402
+    _assert_near,
+    _e4m3,
+    _regular_mm,
+)
 from tokenspeed_kernel.ops.attention import dsv41  # noqa: E402
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     rmsnorm_quantize_fp8_group32,
@@ -124,9 +128,10 @@ def test_front_matches_regular_path(rows, dims):
         override=None,
         solution="triton",
     )
-    # The norm sums in another order: a code may sit one step off.
-    assert (qc.view(torch.uint8) != want_qc.view(torch.uint8)).float().mean() < 1e-2
-    assert (qs != want_qs).float().mean() < 1e-2
+    # wq_a_wkv's sums and the norm add in another order than the regular
+    # kernels': a code may sit one step off.
+    _assert_near(qs, want_qs)
+    _assert_near(qc, want_qc, (qs, want_qs))
     # wq_b and the query's RoPE of the launch's own codes.
     q = _regular_mm(qc, qs, wqb, wqb_s).unflatten(-1, (heads, 512))
     want_swa = _swa_cache()
@@ -145,8 +150,8 @@ def test_front_matches_regular_path(rows, dims):
         heads,
         None,
     )
-    # wq_b's four warp-group chains add in another order than the regular
-    # GEMM's single chain.
+    # wq_b's warp-group chains add in another order than the regular GEMM's
+    # single chain.
     torch.testing.assert_close(
         q_out.float(),
         want_q.float(),
@@ -154,8 +159,9 @@ def test_front_matches_regular_path(rows, dims):
         atol=2**-7 * want_q.float().abs().max().item(),
     )
     # The SWA rows (a page: 64 rows of codes, then their exponents), up to
-    # the kv norm's order.
+    # wq_a_wkv's and the kv norm's order.
     got, want = swa.view(PAGES, -1), want_swa.view(PAGES, -1)
-    assert (got[:, : 64 * 512] != want[:, : 64 * 512]).float().mean() < 1e-2
-    assert (got[:, 64 * 512 :] != want[:, 64 * 512 :]).float().mean() < 1e-2
+    got_s, want_s = got[:, 64 * 512 :], want[:, 64 * 512 :]
+    _assert_near(got_s, want_s)
+    _assert_near(got[:, : 64 * 512], want[:, : 64 * 512], (got_s, want_s))
     assert got.count_nonzero() > 0

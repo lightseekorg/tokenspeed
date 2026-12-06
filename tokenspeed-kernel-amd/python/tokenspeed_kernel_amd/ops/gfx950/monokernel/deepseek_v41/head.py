@@ -20,8 +20,10 @@
 
 """The attention's output projections at the head of a DeepSeek V4.1 FFN
 launch: from the attention output to this rank's ``wo_b`` partial at every
-rank (``aput``'s output), bit for bit TokenSpeed's gfx950 decode path
-(``grouped_bf16_projection_quantize_fp8``, then the MXFP8 decode GEMM).
+rank (``aput``'s output), as TokenSpeed's gfx950 decode path computes it
+(``grouped_bf16_projection_quantize_fp8``, then the MXFP8 decode GEMM):
+``woa``'s codes bit for bit, ``wob``'s sums within the GEMM's rounding
+(another order).
 
 * woa, ``groups x (1024 / 32)`` tasks: ``wo_a`` for 32 of a group's output
   columns for every row: the grouped decode GEMM's 4 K splits (1024 values)
@@ -29,8 +31,8 @@ rank (``aput``'s output), bit for bit TokenSpeed's gfx950 decode path
   order through LDS, rounded to BF16 and quantized to group-32 E4M3 with a
   UE8M0 exponent (the GEMM's quantizing epilogue), stored as words under one
   flag a task (``wow``, ``woqf``).
-* wob, ``H / 64`` tasks: ``wo_b`` for 64 output columns over its one K split
-  for every row (``shared.py``'s group chain), rounded to BF16, to every
+* wob, ``H / 64`` tasks: ``wo_b`` for 64 output columns for every row
+  (``shared.py``'s scaled E4M3 chain), rounded to BF16, to every
   rank's ``apart`` under ``aflag`` (a flag a 32 columns) as aput puts the
   partial.
 """

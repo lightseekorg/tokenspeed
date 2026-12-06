@@ -56,6 +56,26 @@ H = FLASH_TP4.hidden
 I = FLASH_TP4.inter
 
 
+def _assert_near(got, want, scales=None):
+    """At most 1% of ``got``'s bytes differ from ``want``'s, each by a little.
+    With ``(got, want)`` group-32 ``scales`` the bytes are E4M3 codes: in a
+    group whose exponents agree, a code sits at most one step off, or within
+    7 (1/64 of the E4M3 range: the sums' rounding near zero) of the other.
+    Without them they are UE8M0 exponents, at most one apart."""
+    differ = got.view(torch.uint8) != want.view(torch.uint8)
+    assert differ.float().mean().item() < 1e-2, differ.float().mean().item()
+    if scales is None:
+        diff = got.view(torch.uint8).int() - want.view(torch.uint8).int()
+        assert (diff.abs() <= 1).all()
+        return
+    same = scales[0].view(torch.uint8) == scales[1].view(torch.uint8)
+    same = same.repeat_interleave(32, -1).reshape(got.shape)
+    g = got.view(torch.float8_e4m3fn).float()
+    w = want.view(torch.float8_e4m3fn).float()
+    near = (g - w).abs() <= torch.maximum(g.abs(), w.abs()) / 8 + 7
+    assert (near | ~same).all(), (g - w)[same].abs().max().item()
+
+
 def _e4m3(shape, g):
     """Random E4M3 codes (finite) and UE8M0 group scales near 1."""
     codes = torch.randint(0, 126, shape, generator=g, dtype=torch.uint8)
@@ -143,9 +163,8 @@ def test_shared_expert_matches_regular_kernels(rows):
     # MFMA K steps on warp-group chains), and the sigmoid is TokenSpeed's
     # math, not its libdevice call: a code may land one step off where the
     # product sits on a rounding boundary.
-    mismatch = (got_codes != h_codes.view(torch.uint8)).float().mean().item()
-    assert mismatch < 1e-2, mismatch
-    assert (got_scales != h_scales.view(torch.uint8)).float().mean().item() < 1e-2
+    _assert_near(got_scales, h_scales)
+    _assert_near(got_codes, h_codes, (got_scales, h_scales))
     # The down projection of the kernel's own intermediate (its warp-group
     # chains add in another order than the regular GEMM's).
     want = _regular_mm(

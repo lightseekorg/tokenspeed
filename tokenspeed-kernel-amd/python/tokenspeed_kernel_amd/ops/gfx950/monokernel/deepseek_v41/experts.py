@@ -119,7 +119,8 @@ def regions(hidden: int, inter: int) -> tuple[tuple[str, int], ...]:
         # the scratch out alike.
         ("hflag", dims.TOP_K * up_blocks(inter, 1)),
         ("mpart", 4 * hidden // 4),  # [source rank][H / 2 words] (words)
-        ("mflag", 4 * (hidden // int(DOWN_N))),  # [source rank][down task]
+        # [source rank][64 columns]: a down task raises one flag a 64 columns.
+        ("mflag", 4 * (hidden // int(DOWN_N))),
     )
 
 

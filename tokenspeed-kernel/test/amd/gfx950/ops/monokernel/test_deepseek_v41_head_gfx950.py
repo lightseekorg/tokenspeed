@@ -109,7 +109,7 @@ def test_output_projections_match_regular_kernels(rows, dims):
     apart = torch.stack(
         [words(scratch, plan, "apart", H // 2, row=r) for r in range(rows)]
     ).view(torch.bfloat16)
-    # wo_b's four warp-group chains add in another order than the regular
+    # wo_b's warp-group chains add in another order than the regular
     # GEMM's single chain.
     torch.testing.assert_close(
         apart.float(),

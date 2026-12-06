@@ -22,12 +22,12 @@
 group-32 E4M3 codes (the previous launch's xa) to the rotated query and this
 step's SWA rows, as TokenSpeed's gfx950 decode path computes them
 (``wq_a_wkv``, ``rmsnorm_quantize_fp8_group32``, ``wq_b`` and
-``rope_pad_query_swa_scatter``), bit for bit up to the two norms' reduction
-order.
+``rope_pad_query_swa_scatter``), up to the order of the two GEMMs' sums
+(``shared.py``'s scaled E4M3 chain) and of the two norms' reductions.
 
 * qkv, ``5 x (1792 / 64)`` tasks: ``wq_a_wkv`` for 64 of its ``[q | kv]``
   columns over one of the regular decode GEMM's 5 K splits (1024 values) for
-  every row, with that GEMM's arithmetic (``shared.py``'s group chain). Puts
+  every row (``shared.py``'s scaled E4M3 chain). Puts
   the split's FP32 partials (``qkvp``).
 * qn, a task a row: the q columns' splits added in split order and rounded
   to BF16 (the GEMM's output), the q norm, and its group-32 E4M3 codes and
@@ -36,8 +36,8 @@ order.
 * kv, a task a row: the kv columns' splits, then ``swa_rope_insert``'s row:
   the kv norm, the RoPE of dims 448.., and group-32 E4M3 at the row's SWA
   slot.
-* wqb, ``heads 512 / 32`` tasks: ``wq_b`` for 32 query columns over its one
-  K split for every row, rounded to BF16, then ``rope_pad_query``'s RoPE of
+* wqb, ``heads 512 / 32`` tasks: ``wq_b`` for 32 query columns for every
+  row (the same chain), rounded to BF16, then ``rope_pad_query``'s RoPE of
   each head's dims 448.., to the query.
 """
 
