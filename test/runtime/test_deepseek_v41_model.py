@@ -6143,8 +6143,27 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
     moe.warmup_router(4096)
     assert [kwargs["hidden_states"].shape[0] for _, kwargs in calls] == [1]
 
-    # post_quant_warmup deduplicates identical CUDA routers and uses fallback token limits.
+    # post_quant_warmup deduplicates identical CUDA routers and static load
+    # recording warmups, using fallback token limits.
+    from tokenspeed.runtime.moe.expert_load_rows import (
+        ExpertLoadRowMask,
+        LayerExpertLoad,
+    )
+
     warm_calls = []
+    load_warm_calls = []
+    monkeypatch.setattr(
+        v41,
+        "kernel_record_expert_load",
+        lambda ids, mask, phys, recording_enabled=None: load_warm_calls.append(
+            (ids.dtype, phys.dtype, recording_enabled is not None)
+        ),
+    )
+    row_mask = ExpertLoadRowMask(SimpleNamespace(rank=0, world_size=1), local_rows=True)
+    row_mask.recording_enabled = torch.zeros((), dtype=torch.bool)
+    fake_load = LayerExpertLoad(
+        torch.zeros(4, dtype=torch.int64).as_subclass(_FakeCudaTensor), row_mask
+    )
 
     class _WarmupHost(nn.Module):
         def __init__(self):
@@ -6152,6 +6171,8 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
             self.model = None
             first = _router_moe(experts=256, hidden=1024)
             second = _router_moe(experts=256, hidden=1024)
+            first.static_dispatch = SimpleNamespace(load=fake_load)
+            second.static_dispatch = SimpleNamespace(load=fake_load)
             cpu_router = _router_moe(experts=256, hidden=1024)
             cpu_router.gate.weight = nn.Parameter(
                 torch.randn(256, 1024, dtype=torch.bfloat16)
@@ -6175,6 +6196,10 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", None)
     v41.DeepseekV41ForCausalLM.post_quant_warmup(host)
     assert warm_calls == [(host.layers[0], 3072)]
+    assert load_warm_calls == [
+        (torch.int32, torch.int64, True),
+        (torch.int64, torch.int64, True),
+    ]
 
 
 @pytest.mark.skipif(

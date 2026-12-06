@@ -1107,6 +1107,19 @@ and `mega_gate_warmup_token_counts` mirrors that heuristic to return one count
 per configuration up to `MEGA_GATE_MAX_TOKENS` (65536). Larger batches take the
 unfused router (the kernel's `tokens_max` trait).
 
+## Masked expert load recording (`record_expert_load`)
+
+`record_expert_load(topk_ids, live_rows, physical_load, *, recording_enabled=None)`
+accumulates non-negative physical expert IDs on active (`live_rows[row] == True`)
+rows into `physical_load` in one portable Triton launch (`triton_record_expert_load`),
+with a PyTorch path for CPU tensors. Tile dimensions stay fixed (`32 x 8`),
+while row counts, `top_k`, physical slot count, strides, and base pointer
+alignments use `do_not_specialize` / `do_not_specialize_on_alignment` and
+`int64` offsets so varying serving shapes and sliced layer counters trigger
+zero recompilations. Passing a 1-element boolean device toggle (scalar `()` or
+`(1,)`) for `recording_enabled` specializes only on toggle presence, allowing
+the window to turn on and off inside captured graphs without recompiling.
+
 ## Kimi-K3 TP8 decode chain (`_cute_dsl/k3_decode.py`)
 
 On Blackwell with one TP8 group shared by attention and MoE, a decode forward

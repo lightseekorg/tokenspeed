@@ -107,6 +107,7 @@ from tokenspeed_kernel.ops.moe import (
     mega_gate_warmup_token_counts,
     moe_topk,
 )
+from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
 from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
     rmsnorm_quantize_fp8_group32,
@@ -5381,9 +5382,44 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         ]
         if attentions:
             _warmup_query_projections(attentions, _max_forward_tokens())
+        warmed_loads = set()
         for module in self.modules():
             if isinstance(module, DeepseekV4MoE):
                 module.warmup()
+                load = (
+                    None
+                    if module.static_dispatch is None
+                    else module.static_dispatch.load
+                )
+                if load is not None and load.physical_load.is_cuda:
+                    has_toggle = load.rows.recording_enabled is not None
+                    load_key = (
+                        load.physical_load.device,
+                        load.physical_load.dtype,
+                        has_toggle,
+                    )
+                    if load_key not in warmed_loads:
+                        device, load_dtype, _ = load_key
+                        dummy_mask = torch.zeros((1,), dtype=torch.bool, device=device)
+                        dummy_load = torch.zeros((1,), dtype=load_dtype, device=device)
+                        toggle = (
+                            torch.zeros((), dtype=torch.bool, device=device)
+                            if has_toggle
+                            else None
+                        )
+                        for id_dtype in (torch.int32, torch.int64):
+                            dummy_ids = torch.zeros(
+                                (1, module.topk.topk_config.top_k),
+                                dtype=id_dtype,
+                                device=device,
+                            )
+                            kernel_record_expert_load(
+                                dummy_ids,
+                                dummy_mask,
+                                dummy_load,
+                                recording_enabled=toggle,
+                            )
+                        warmed_loads.add(load_key)
         max_tokens = _max_forward_tokens() if attentions else None
         routers = [
             module
