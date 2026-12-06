@@ -323,10 +323,11 @@ def test_recipe_plans_the_route_the_kernel_package_picks(
     "arch,heads,reads",
     [
         (ArchVersion(10, 7), (24, 2), True),
+        (ArchVersion(10, 7), (16, 2), True),
         # Other GPUs keep the scratch.
-        (ArchVersion(10, 0), (24, 2), False),
         (ArchVersion(10, 3), (24, 2), False),
-        # Only twelve query heads per KV head over two KV heads have the tactic.
+        (ArchVersion(10, 0), (16, 2), False),
+        # The grouped kernel requires two KV heads.
         (ArchVersion(10, 7), (12, 1), False),
         (ArchVersion(10, 7), (6, 1), False),
     ],
@@ -1263,11 +1264,16 @@ def test_direct_route_matches_the_scratch_route_bitwise(requests, shared):
 @pytest.mark.skipif(
     not qsa_prefill_reads_fp8_cache(24, 2), reason="grouped FP8 prefill requires SM107"
 )
-def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output():
+@pytest.mark.parametrize("heads", [(16, 2), (24, 2)])
+def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(heads):
     from tokenspeed_kernel.ops.attention.qsa import QSASparseMetadata, QSAWorkspace
 
-    call = _GpuCall(_SEVERAL_REQUESTS, page_size=64, pool_pages=320, shared=7, seed=31)
-    scratch = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=True), device="cuda")
+    call = _GpuCall(
+        _SEVERAL_REQUESTS, page_size=64, pool_pages=320, heads=heads, shared=7, seed=31
+    )
+    scratch = QSABf16PrefillScratch(
+        _gpu_plan(heads, reads_fp8_cache=True), device="cuda"
+    )
     # A service page table reserves its full context. Only the live columns
     # fit in the union builder's bitmap for this call.
     reserved = torch.nn.functional.pad(call.table, (0, 131072))
@@ -1316,11 +1322,13 @@ def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output():
     )
     expected = call.bf16_reference()
     torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
-    # Physical-slot callers can omit the GPU offsets. Startup also compiled
-    # their original tactic and it retains the BF16 path's bitwise result.
+    # Without logical offsets only 24 query heads have a physical-slot tactic.
     with _kernel_test_utils().assert_no_cute_compile():
         physical = attend(replace(logical, cu_query_lens=None))
-    assert torch.equal(_bits(physical), _bits(expected))
+    if heads == (24, 2):
+        assert torch.equal(_bits(physical), _bits(expected))
+    else:
+        assert physical is None
 
 
 @requires_cute_qsa

@@ -582,17 +582,20 @@ slots fit in int32.
 The target's FP8 prefill plan selects this kernel for pure eager extends within
 its row budget. The builder supports up to 512 four-token blocks per query and
 page sizes divisible by four tokens. The longest visible KV sequence bounds
-the page bitmap. Unsupported page geometry or a bitmap that exceeds the
-builder's shared-memory budget sends the call to the physical-slot tactic.
+the page bitmap. When logical metadata or the page layout cannot support
+the builder, 24 query heads use the physical-slot tactic and 16 use ordinary
+sparse attention.
 
-A 128-token by 72-head CuTe kernel gathers physical E4M3FN keys and values
-and converts each live tile once per KV head. It writes BF16 results to their
-original rows in the reserved output. An empty group executes one zero-masked
-tile and writes zeros. The temporary union and packed queries are released
-after the call. The grouped reduction order can change BF16 rounding relative
-to the physical-slot tactic.
+Each CTA serves up to six query rows and one KV head. It reads the union in
+tiles of 128 tokens and converts the E4M3FN keys and values once per tile.
+The MMA spans 48 columns for 16 query heads and 72 columns for 24 query
+heads. The kernel writes BF16 results to the original rows in the reserved
+output. An empty group executes one zero-masked tile and writes zeros.
+The temporary union and packed queries are released after the call. The
+grouped reduction order can change rounding relative to the physical-slot
+tactic.
 
-Three softmax warpgroups each handle 24 consecutive heads in eight-column
+Each of the three softmax warpgroups handles two queries in eight-column
 TMEM stripes. Each four-head slice shares one query membership bit. A
 warpgroup uses a zero pivot while its absolute base-2 logits stay within
 64. When a tile crosses the bound, the group switches to online maxima for
