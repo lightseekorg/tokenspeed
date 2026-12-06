@@ -70,21 +70,23 @@ from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (  # noqa: E40
 
 HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
-# q|k|v|g, f_a, beta and padding, as in the Kimi-K3 TP8 projection row.
-PROJECTION = 4 * WIDTH + RANK + HEADS + 4
 CORRECTION_FILL, KEY_GATE_FILL, ORIGINAL_FILL = 13.0, 5.0, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
 
-def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0):
+def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0, heads=HEADS):
     """Request 1 has padding page 0 and request 2 page -1 (zero history)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
     def randn(*shape, scale=1.0):
         return torch.randn(*shape, device="cuda", generator=gen) * scale
 
+    width = heads * DIM
+    # Keep projection row stride 16-byte aligned (multiple of 8 BF16 elements).
+    proj_pad = (8 - (heads % 8)) % 8
+    projection_width = 4 * width + RANK + heads + proj_pad
     rows = batch * window
-    projection = randn(rows, PROJECTION + f_a_pitch).bfloat16()
+    projection = randn(rows, projection_width + f_a_pitch).bfloat16()
     pages = batch + 6
     state_indices = torch.randperm(pages - 1, device="cuda")[:batch].to(torch.int32) + 1
     if batch > 2:
@@ -92,22 +94,23 @@ def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0):
         state_indices[2] = -1
     slots = batch + 2
     return dict(
-        mixed_qkv=projection[:, : 3 * WIDTH],
-        out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
-        f_a_out=projection[:, 4 * WIDTH + f_a_pitch : 4 * WIDTH + f_a_pitch + RANK],
-        beta_logits=projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
-        conv_weights=randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
+        mixed_qkv=projection[:, : 3 * width],
+        out_gate=projection[:, 3 * width : 4 * width],
+        f_a_out=projection[:, 4 * width + f_a_pitch : 4 * width + f_a_pitch + RANK],
+        beta_logits=projection[:, 4 * width + f_a_pitch + RANK :][:, :heads],
+        conv_weights=randn(3 * width, 4, scale=0.5).bfloat16(),
         # Pages carry more channels than q|k|v, as serving pools may.
-        conv_states=randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
-        f_b_weight=randn(WIDTH, RANK, scale=0.1).bfloat16(),
-        A_log=randn(HEADS, scale=0.5),
-        dt_bias=randn(HEADS * DIM, scale=0.5),
-        state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
+        conv_states=randn(pages, 3 * width + 64, 3).bfloat16(),
+        f_b_weight=randn(width, RANK, scale=0.1).bfloat16(),
+        A_log=randn(heads, scale=0.5),
+        dt_bias=randn(heads * DIM, scale=0.5),
+        state_pool=randn(pages, heads, DIM, DIM, scale=0.02),
         state_indices=state_indices,
         query_start_loc=torch.arange(
             0, rows + 1, window, device="cuda", dtype=torch.int32
         ),
         slots=slots,
+        heads=heads,
         window=window,
         lower_bound=lower_bound,
     )
@@ -118,23 +121,25 @@ def _records(x, *, original, capacity, correction_stride=1, history_length=0):
 
     With ``history_length``, every slot first holds that many accepted records.
     """
+    heads = x["heads"]
+    width = heads * DIM
     slots, rows = x["slots"], x["mixed_qkv"].shape[0]
     correction_rows = torch.full(
-        (slots, capacity * WIDTH * correction_stride + CORRECTION_ROW_PAD),
+        (slots, capacity * width * correction_stride + CORRECTION_ROW_PAD),
         CORRECTION_FILL,
         device="cuda",
     )
     key_gate_rows = torch.full(
-        (slots, capacity * 2 * WIDTH + KEY_GATE_ROW_PAD), KEY_GATE_FILL, device="cuda"
+        (slots, capacity * 2 * width + KEY_GATE_ROW_PAD), KEY_GATE_FILL, device="cuda"
     )
     packed = (
-        key_gate_rows[:, : capacity * 2 * WIDTH]
-        .view(slots, capacity, HEADS, 2 * DIM)
+        key_gate_rows[:, : capacity * 2 * width]
+        .view(slots, capacity, heads, 2 * DIM)
         .transpose(1, 2)
     )
     history = KdaRetainedHistory(
-        correction_rows[:, : capacity * WIDTH * correction_stride]
-        .view(slots, capacity, HEADS, DIM * correction_stride)
+        correction_rows[:, : capacity * width * correction_stride]
+        .view(slots, capacity, heads, DIM * correction_stride)
         .transpose(1, 2)[..., ::correction_stride],
         packed[..., :DIM],
         packed[..., DIM:],
@@ -144,7 +149,7 @@ def _records(x, *, original, capacity, correction_stride=1, history_length=0):
     )
     if history_length:
         gen = torch.Generator(device="cuda").manual_seed(history_length)
-        shape = (slots, HEADS, history_length, DIM)
+        shape = (slots, heads, history_length, DIM)
         accepted = slice(0, history_length)
         history.correction[:, :, accepted] = 0.02 * torch.randn(
             shape, device="cuda", generator=gen
@@ -157,10 +162,10 @@ def _records(x, *, original, capacity, correction_stride=1, history_length=0):
         )
         history.length.fill_(history_length)
     retained = torch.full(
-        (rows, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
+        (rows, 3 * width + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
-        original_qkv=retained[:, : 3 * WIDTH] if original else None,
+        original_qkv=retained[:, : 3 * width] if original else None,
         history=history,
         query_start_loc=x["query_start_loc"],
     )
@@ -187,7 +192,7 @@ def _verify(x, records, output_norm, *, override=None, **producers):
         x["dt_bias"],
         state_pool=x["state_pool"],
         read_indices=x["state_indices"],
-        num_heads=HEADS,
+        num_heads=x["heads"],
         head_dim=DIM,
         draft_token_num=x["window"],
         lower_bound=x["lower_bound"],
@@ -463,6 +468,81 @@ def test_grids_of_one_to_two_ctas_per_sm_spread_over_all_sms():
     assert 2 * (floor + 1024) <= capacity < 3 * (floor + 1024)
     for ctas in (sms, 2 * sms + 1):
         assert window_kernel._smem_floor(ctas, torch.device("cuda", 0)) == 0
+
+
+def test_smem_floor_below_tile_smem_reuses_one_compiled_kernel():
+    """A 128-row tile exceeds the floor and reuses one compiled kernel.
+
+    Grids in (sms, 2 * sms] and > 2 * sms produce identical shared-memory
+    footprints for 128-row tiles and therefore share one compiled entry.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    window = 4
+    # Choose enough heads so both spread_batch and full_batch stay within
+    # cute_dsl_kda_fused_paged_verify_window's batch_size_max=16 trait while
+    # spanning (sms, 2 * sms] and > 2 * sms with 128-row tiles (pairs > 192).
+    heads = max(24, ((2 * sms) // 15 + 8) // 8 * 8)
+    spread_batch = max(192 // heads + 1, sms // heads + 1)
+    full_batch = (2 * sms) // heads + 1
+    assert full_batch <= 16
+    assert (
+        window_kernel._window_value_tile_rows(spread_batch, heads, window, device)
+        == 128
+    )
+    assert (
+        window_kernel._window_value_tile_rows(full_batch, heads, window, device) == 128
+    )
+    assert sms < spread_batch * heads <= 2 * sms
+    floor = window_kernel._smem_floor(spread_batch * heads, device)
+    assert floor > 0
+    assert window_kernel._smem_floor(full_batch * heads, device) == 0
+    # The floor applies to the CTA's full footprint (including gated_norm): it
+    # clamps smaller tiles to the floor and leaves 128-row tiles untouched.
+    for rows in (64, 128):
+        base_with_norm = window_kernel._base_smem(
+            heads, window, rows, window, True, True, True, False
+        )
+        floored = window_kernel.FusedVerifyWindow(
+            heads, window, rows, window, True, True, True, floor, False, False
+        )
+        assert floored.smem_bytes == max(base_with_norm, floor)
+        if rows == 128:
+            assert base_with_norm >= floor
+
+    window_kernel._compile.cache_clear()
+    _fused(_inputs(full_batch, window, seed=61, heads=heads), window)
+    assert window_kernel._compile.cache_info().currsize == 1
+    with assert_no_cute_compile():
+        _fused(_inputs(spread_batch, window, seed=62, heads=heads), window)
+    assert window_kernel._compile.cache_info().currsize == 1
+    torch.cuda.synchronize()
+
+
+def test_smem_floor_above_tile_smem_keeps_separate_compiled_kernel(monkeypatch):
+    """A 64-row tile stays below the floor and compiles a floored binary."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    window = 4
+    # Pin 64-row tiles (ctas == 2 * batch * HEADS) so both grid buckets stay on
+    # the same tile regardless of SM count or SM107's 32-row window override.
+    monkeypatch.setattr(window_kernel, "_window_value_tile_rows", lambda *_: 64)
+    ctas_per_req = 2 * HEADS
+    spread_batch = sms // ctas_per_req + 1
+    full_batch = (2 * sms) // ctas_per_req + 1
+    assert sms < spread_batch * ctas_per_req <= 2 * sms
+    assert full_batch * ctas_per_req > 2 * sms
+    floor = window_kernel._smem_floor(spread_batch * ctas_per_req, device)
+    base = window_kernel._base_smem(HEADS, window, 64, window, True, True, False, False)
+    assert base < floor
+    assert window_kernel._smem_floor(full_batch * ctas_per_req, device) == 0
+
+    window_kernel._compile.cache_clear()
+    _fused(_inputs(full_batch, window, seed=63), window)
+    assert window_kernel._compile.cache_info().currsize == 1
+    _fused(_inputs(spread_batch, window, seed=64), window)
+    assert window_kernel._compile.cache_info().currsize == 2
+    torch.cuda.synchronize()
 
 
 def _output_norm(x, weight_dtype):
