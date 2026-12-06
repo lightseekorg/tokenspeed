@@ -39,6 +39,7 @@ from tokenspeed_kernel.platform import current_platform  # noqa: E402
 if not current_platform().is_cdna4:
     pytest.skip("the absorbing decode prologue is gfx950's", allow_module_level=True)
 
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
     SparseTopKShare,
 )
@@ -97,6 +98,7 @@ def _ctx(kv_cache: torch.Tensor) -> SimpleNamespace:
             )
         ),
         query_shard=None,
+        forward_mode=ForwardMode.DECODE,
     )
 
 

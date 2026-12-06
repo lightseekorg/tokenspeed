@@ -550,7 +550,8 @@ class PagedAttention(nn.Module):
     ) -> MLAPrologueOutput:
         """Run an MLA layer's prologue: rotate, write the latent rows to
         ``slots``, and return attention inputs (FP8 for an FP8 cache, not
-        per-token-head planes).
+        per-token-head planes; a decode's packed MXFP8 query where the
+        backend ``reads_mxfp8_decode_query``).
 
         Args:
             query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` whose
@@ -573,13 +574,22 @@ class PagedAttention(nn.Module):
             None if self.rotary_emb is None else self.rotary_emb.as_rotary(positions)
         )
         if key_rows is None:
+            cache = self._local_target(slots, ctx)
+            if (
+                expanded is None
+                and ctx.forward_mode.is_decode()
+                and cache.format is KVCacheFormat.MXFP4
+                and ctx.attn_backend.reads_mxfp8_decode_query(self)
+            ):
+                # The decode reads the query as the store packs it.
+                cache = replace(cache, mxfp8_query=True)
             return mla_prologue(
                 query,
                 q_pe,
                 latent_cache,
                 expanded=expanded,
                 rotary=rotary,
-                cache=self._local_target(slots, ctx),
+                cache=cache,
                 solution=None,
                 override=None,
             )

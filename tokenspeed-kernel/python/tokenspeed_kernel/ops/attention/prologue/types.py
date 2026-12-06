@@ -55,6 +55,9 @@ class KVCacheFormat(Enum):
     FP4 = "fp4"
     FP8_PER_TENSOR = "fp8_per_tensor"
     FP8_PER_TOKEN_HEAD = "fp8_per_token_head"
+    # MLA latent rows of nibble-packed E2M1 codes, one UE8M0 exponent per 32
+    # latent values and the BF16 RoPE key (ops.kvcache.mla_mxfp4).
+    MXFP4 = "mxfp4"
 
 
 @dataclass(frozen=True)
@@ -357,18 +360,25 @@ class LatentKVCache:
 
     Attributes:
         kv_cache: ``[slots, 1, kv_lora_rank + rope_dim]`` FP8 e4m3 or native
-            rows, a strided [pages, page_size, 1, width] view of those rows,
-            the planes of an FP8_PER_TOKEN_HEAD cache, or packed MXFP8 rows.
+            rows, uint8 ``[slots, 1, mla_mxfp4_row_bytes]`` MXFP4 rows, a
+            strided [pages, page_size, 1, width] view of those rows, the
+            planes of an FP8_PER_TOKEN_HEAD cache, or packed MXFP8 rows.
         sanitize: Replace NaN/Inf with finite values before storing.
         slots: Dense 1-D destination slot of each written row.
         write_mask: True for each row to store, or None to store every row;
             a skipped row's slot is still a valid address.
+        mxfp8_query: MXFP4 rows only: return the absorbed query as the
+            packed MXFP8 decode query the MXFP4 decode reads (uint8
+            ``[num_tokens, num_heads, mla_mxfp8_query_bytes]``: E4M3 latent
+            codes, UE8M0 exponents, BF16 RoPE channels), quantized in the
+            store's launch instead of in every key split of the decode.
     """
 
     kv_cache: torch.Tensor | PerTokenHeadPlanes | PackedMXFP8Rows
     sanitize: bool
     slots: torch.Tensor
     write_mask: torch.Tensor | None
+    mxfp8_query: bool = False
 
     @property
     def format(self) -> KVCacheFormat:
@@ -378,6 +388,8 @@ class LatentKVCache:
             return KVCacheFormat.FP8_PER_TOKEN_HEAD
         if self.kv_cache.dtype == torch.float8_e4m3fn:
             return KVCacheFormat.FP8
+        if self.kv_cache.dtype == torch.uint8:
+            return KVCacheFormat.MXFP4
         return KVCacheFormat.NATIVE
 
 
@@ -421,7 +433,9 @@ class MLAPrologueOutput:
         query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]``, FP8 for an
             FP8 cache (not per-token-head planes), else in the activation dtype;
             a fresh tensor for expanded attention or an FP8 cache, else the
-            given query.
+            given query. For an MXFP4 cache with ``mxfp8_query`` a fresh
+            packed MXFP8 decode query, uint8 ``[num_tokens, num_heads,
+            mla_mxfp8_query_bytes]``.
         key: Per-head ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` keys
             in the returned query's dtype for expanded attention, else ``None``.
         value: Per-head values in the returned query's dtype for expanded attention,

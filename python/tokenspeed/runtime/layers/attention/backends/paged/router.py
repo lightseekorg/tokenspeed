@@ -1059,6 +1059,9 @@ class CacheGroupRouter(AttentionBackend):
     def reads_fp8_kv_scales(self, layer):
         return self._leaf_for(layer).reads_fp8_kv_scales(layer)
 
+    def reads_mxfp8_decode_query(self, layer):
+        return self._leaf_for(layer).reads_mxfp8_decode_query(layer)
+
     def gates_decode_output(self, layer):
         return self._leaf_for(layer).gates_decode_output(layer)
 

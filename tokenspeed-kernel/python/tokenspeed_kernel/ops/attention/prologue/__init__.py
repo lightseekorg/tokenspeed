@@ -388,6 +388,8 @@ def mla_prologue(
     Returns:
         The query, plus the per-head keys and values of expanded attention:
         FP8 e4m3 for an FP8 cache (not per-token-head planes), else in the query dtype.
+        A ``cache.mxfp8_query`` request returns the packed MXFP8 decode query
+        instead: uint8 ``[num_tokens, num_heads, mla_mxfp8_query_bytes(...)]``.
     """
     check_mla_request(query, q_pe, latent_cache, expanded, rotary, cache)
     num_tokens, num_heads, width = query.shape
