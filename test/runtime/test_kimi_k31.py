@@ -2726,8 +2726,9 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
 def test_the_router_fills_the_dsa_leaf_buffers_as_its_own_refresh_does() -> None:
     """A decode refresh through the router writes the DSA leaf's dense
     lengths and page table in the router's tables launch (on AMD, whose MLA
-    leaf advertises them); every buffer the decode reads holds what the
-    leaf's own refresh writes, padded rows included."""
+    leaf advertises them), and, once a refresh allocated them, its per-token
+    rows; every buffer the decode reads holds what the leaf's own refresh
+    writes, padded rows included."""
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
     _, _, router, _ = _k31_attention_stack(
@@ -2753,7 +2754,7 @@ def test_the_router_fills_the_dsa_leaf_buffers_as_its_own_refresh_does() -> None
         )
     }
     requests = torch.arange(4, dtype=torch.int32, device="cuda")
-    for seq_lens in ([500, 9, 200, 1], [501, 10, 201, 1]):
+    for step, seq_lens in enumerate(([500, 9, 200, 1], [501, 10, 201, 1])):
         lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
 
         def buffers():
@@ -2766,6 +2767,12 @@ def test_the_router_fills_the_dsa_leaf_buffers_as_its_own_refresh_does() -> None
                 torch.tensor([metadata.num_extends]),
             ]
 
+        if step and current_platform().is_amd:
+            # The first refresh allocated the rows; the router writes them now.
+            assert leaf.decode_row_targets(4) is not None
+            metadata = leaf.forward_decode_metadata
+            metadata._dsa_seq_lens_2d.fill_(-3)
+            metadata._dsa_kv_seq_lens.fill_(-3)
         router.refresh_decode_metadata(
             4,
             3,

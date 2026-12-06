@@ -488,12 +488,13 @@ class GroupTableStacks:
         seq_lens: torch.Tensor,
         tokens_per_req: int,
         *,
-        targets: Mapping[str, tuple[torch.Tensor, torch.Tensor, int]],
+        targets: Mapping[str, tuple],
     ) -> None:
         """Refresh tables, write slots and disjoint leaf buffers in place.
 
-        Targets map group IDs to (lengths, table, floor), as advertised by
-        ``decode_buffer_targets``. Leaves without copy-only refreshes are absent.
+        Targets map group IDs to (lengths, table, floor, rows), as advertised
+        by ``decode_buffer_targets``, ``decode_seq_lens_floor`` and
+        ``decode_row_targets``. Leaves without copy-only refreshes are absent.
         The existing buffers remain graph-stable; no intermediate table read
         is needed to derive write slots from the scheduler blocks.
         """
