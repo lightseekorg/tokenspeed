@@ -394,11 +394,11 @@ _BOOT_B = (
 
 def _kimi_prefill_ladder() -> CapturedLadder:
     """An ordinary graph and inline variants per bucket, widest first."""
-    graphs = [
-        (width, variant)
-        for width in sorted(_KIMI_BUCKETS, reverse=True)
-        for variant in ("ordinary", "inline@1", "inline@64")[: 3 if width >= 64 else 2]
-    ]
+    graphs = []
+    for width in sorted(_KIMI_BUCKETS, reverse=True):
+        variants = ("ordinary", "inline@1", "inline@64")[: 3 if width >= 64 else 2]
+        for variant in variants:
+            graphs.append((width, variant))
     return ladder_from_plan(graphs, PROBE_ENTRIES_PER_LADDER)
 
 
@@ -414,22 +414,31 @@ def test_a_pinned_eager_segment_no_longer_prices_the_ladder() -> None:
     assert len(ladder.widths) == 165
     assert ladder.sampled == [*range(9), 54, 55, 56, 111, 112, 113]
 
-    a, b = _boot_estimate(_BOOT_A, net=True), _boot_estimate(_BOOT_B, net=True)
+    estimate_a = _boot_estimate(_BOOT_A, net=True)
+    estimate_b = _boot_estimate(_BOOT_B, net=True)
     # B's sixth capture pinned a 540 MiB eager segment; unpinned it reads its graph memory.
     unpinned = _BOOT_B[:5] + ((16, 0),) + _BOOT_B[6:]
-    assert _boot_estimate(unpinned, net=True) == b
+    assert _boot_estimate(unpinned, net=True) == estimate_b
     # Both boots price every skipped entry at the window's net rate.
     rate = _rate(144, 8)
-    assert a.series["prefill"].unsampled == b.series["prefill"].unsampled == 150 * rate
-    assert a.series["prefill"].measured == MIB * (4840 + 256)
-    assert b.series["prefill"].measured == MIB * (4740 + 256)
+    assert (
+        estimate_a.series["prefill"].unsampled
+        == estimate_b.series["prefill"].unsampled
+        == 150 * rate
+    )
+    assert estimate_a.series["prefill"].measured == MIB * (4840 + 256)
+    assert estimate_b.series["prefill"].measured == MIB * (4740 + 256)
 
     # Raw readings priced B's lump into the window and A's releases out of it.
     raw_a, raw_b = _boot_estimate(_BOOT_A, net=False), _boot_estimate(
         _BOOT_B, net=False
     )
-    assert raw_b.series["prefill"].unsampled > 1.6 * b.series["prefill"].unsampled
-    assert raw_a.series["prefill"].unsampled < 0.9 * a.series["prefill"].unsampled
+    assert (
+        raw_b.series["prefill"].unsampled > 1.6 * estimate_b.series["prefill"].unsampled
+    )
+    assert (
+        raw_a.series["prefill"].unsampled < 0.9 * estimate_a.series["prefill"].unsampled
+    )
 
 
 def _probe(
