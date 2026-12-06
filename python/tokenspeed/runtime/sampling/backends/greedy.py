@@ -371,9 +371,10 @@ class GreedySamplingBackend(SamplingBackend):
                     predict,
                     accept_index,
                     accept_length,
+                    count_bonus=True,
                 )
-
-            accept_length += 1
+            else:
+                accept_length += 1
 
         # TP-rank sync on the full verify-output triple, mirrors
         # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length

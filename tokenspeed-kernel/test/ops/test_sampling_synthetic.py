@@ -72,12 +72,14 @@ def _expected(candidates, targets, lengths):
     return predict.view(-1), index, accepted
 
 
+@pytest.mark.parametrize("count_bonus", [False, True])
 @pytest.mark.parametrize("target_rows", [False, True])
 @pytest.mark.parametrize("width", [1, 2, 7, 8, 16])
-def test_outputs_match_the_reference_on_both_devices(width, target_rows):
+def test_outputs_match_the_reference_on_both_devices(width, target_rows, count_bonus):
     rows = 37
     candidates, targets, lengths = _inputs(rows, width, target_rows, seed=width)
-    expected = _expected(candidates, targets, lengths)
+    predict, index, accepted = _expected(candidates, targets, lengths)
+    expected = (predict, index, accepted + int(count_bonus))
     for device in ("cpu", "cuda"):
         outputs = _outputs(rows, width, device)
         write_synthetic_verify_outputs(
@@ -85,6 +87,7 @@ def test_outputs_match_the_reference_on_both_devices(width, target_rows):
             targets.to(device),
             lengths.to(device),
             *outputs,
+            count_bonus=count_bonus,
         )
         for actual, reference in zip(outputs, expected):
             assert torch.equal(actual.cpu(), reference), device
