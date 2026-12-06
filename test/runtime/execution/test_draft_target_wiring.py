@@ -1444,10 +1444,13 @@ def test_unsupported_stream_fails_before_installing_capture(dflash_model):
     setter.assert_not_called()
 
 
-def test_the_drafter_continues_each_decode_request_from_at_least_one_token():
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_the_drafter_continues_each_decode_request_from_at_least_one_token(device):
     """A stopped decode request (0 accepted) still hands the drafter its last
     position; prefill rows and the reported lengths are left alone."""
-    accept_lengths = torch.tensor([0, 3, 0, 2], dtype=torch.int32)
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    accept_lengths = torch.tensor([0, 3, 0, 2], dtype=torch.int32, device=device)
 
     lengths = drafter_accept_lengths(accept_lengths, slice(1, 4))
 
