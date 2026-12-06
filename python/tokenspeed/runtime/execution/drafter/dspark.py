@@ -129,16 +129,17 @@ class DSpark(DFlash):
         next_tokens: torch.Tensor,
     ) -> torch.Tensor:
         """Semi-autoregressive proposal using the configured shared draft sampler."""
-        next_tokens[:, 0] = block_ids[:, 0]
         sampled = self.draft_sampler is not None
         # Only the bias follows the previous token; the projection does not.
         full_vocab = sampled and not self._samples_vocab_shard
         block_logits = self._block_base_logits(draft_hidden, full_vocab=full_vocab)
+        if not sampled and self._fused_walk_fits(block_logits):
+            # Its first round writes the anchor into the block.
+            self._fused_greedy_walk(block_logits, next_tokens, block_ids[:, 0])
+            return next_tokens
+        next_tokens[:, 0] = block_ids[:, 0]
         if sampled and self._samples_vocab_shard:
             self._sampled_shard_walk(block_logits, next_tokens)
-            return next_tokens
-        if not sampled and self._fused_walk_fits(block_logits):
-            self._fused_greedy_walk(block_logits, next_tokens)
             return next_tokens
         workspace = None if sampled else self._resolve_markov_argmax(block_logits)
         for k in range(1, self.spec_num_tokens):
@@ -337,9 +338,12 @@ class DSpark(DFlash):
         return self._walk_words, self._walk_gathered
 
     def _fused_greedy_walk(
-        self, block_logits: torch.Tensor, next_tokens: torch.Tensor
+        self,
+        block_logits: torch.Tensor,
+        next_tokens: torch.Tensor,
+        anchor: torch.Tensor,
     ) -> None:
-        """Fill ``next_tokens[:, 1:]`` from the anchor in column 0."""
+        """Fill ``next_tokens`` from ``anchor``, its column 0 included."""
         rows = int(next_tokens.shape[0])
         rounds = self.spec_num_tokens - 1
         tp = int(self.logits_processor.tp_size)
@@ -348,8 +352,10 @@ class DSpark(DFlash):
         latent_table = self.markov_head.markov_w1.weight
         bias_weight = self.markov_head.markov_w2.weight[start : start + num_org]
         words, gathered = self._ensure_walk_buffers(block_logits.device)
+        # The words start and end every block zero: round k zeroes round
+        # k - 2's, whose readers (round k - 1 and that round's exchange, which
+        # only pushes) are done, and the finish zeroes the last two.
         words = words[:, :rows]
-        words.zero_()
         group = self.logits_processor.tp_group
         backend = get_global_backend()
         previous = None
@@ -367,13 +373,21 @@ class DSpark(DFlash):
                 column=k,
                 vocab_start=start,
                 tp=previous_words,
+                anchor=anchor if k == 1 else None,
+                clear=words[k - 3 : k - 2] if k >= 3 else None,
             )
             if tp == 1 or backend.try_word_max(word, group):
                 previous, previous_words = word, 1
             else:
                 previous, previous_words = gathered[k - 1, : tp * rows], tp
                 all_gather_single(previous, word, group)
-        dspark_walk_finish(next_tokens, previous, column=rounds, tp=previous_words)
+        dspark_walk_finish(
+            next_tokens,
+            previous,
+            column=rounds,
+            tp=previous_words,
+            clear=words[max(0, rounds - 2) :],
+        )
 
     def _make_step_bias_fn(self, prev_tokens: torch.Tensor):
         """Build the per-position additive-bias hook for the Markov head.
